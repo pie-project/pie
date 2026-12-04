@@ -40,7 +40,18 @@ impl Shell {
         let Some(flight) = self.inflight.pop_front() else {
             return Ok(());
         };
-        let waited = flight.pending.wait();
+        // A host-bridged exchange the service failed never landed its result
+        // (the GPU was let go on), so a fire harvested after it fails.
+        let waited = flight
+            .pending
+            .wait()
+            .and_then(|()| match self.device.host_service_fault() {
+                Some(why) => Err(crate::error::Fault::Device {
+                    call: "host collective",
+                    why,
+                }),
+                None => Ok(()),
+            });
         // Each attached instance's epilogue, settled once the buffer
         // completed: one that did not commit faults its own lanes alone,
         // and the rest of the step commits.
@@ -79,11 +90,14 @@ impl Shell {
         }
         fire_trace(|| {
             let (start, end) = flight.pending.gpu_span_us();
+            let spans = flight.pending.buffer_spans_us();
+            let busy: u64 = spans.iter().map(|(s, e, _)| e.saturating_sub(*s)).sum();
             format!(
-                "device-done seq={} rows={} gpu_us={}",
+                "device-done seq={} rows={} gpu_us={} busy_us={busy} buffers={}",
                 flight.seq,
                 flight.lanes,
-                end.saturating_sub(start)
+                end.saturating_sub(start),
+                spans.len()
             )
         });
         if let Err(fault) = waited {

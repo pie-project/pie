@@ -193,6 +193,11 @@ pub(super) fn deployed_fixture(name: &str) -> Fixture {
         .or_else(|| poem_compiler::catalog::repository().parse(name))
         .unwrap_or_else(|| panic!("no package spells `{name}`"))
         .trace(Platform::Metal);
+    deployed_fixture_of(trace, name)
+}
+
+/// [`deployed_fixture`] of `trace`, its files written under `name`.
+pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
     let encoded = trace
         .params
         .iter()

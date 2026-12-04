@@ -71,6 +71,7 @@ fn an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them() {
             t(&eb, rows, blocks, Dtype::E8m0),
             None,
             rows,
+            0,
             t(&yb, tokens, heads * width, Dtype::Bf16),
         )
         .expect("the rows gather");

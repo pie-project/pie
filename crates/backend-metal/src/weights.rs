@@ -62,6 +62,11 @@ pub struct Weights {
     /// mapping and each one's offset in it, so a pool slot is filled from
     /// the file without touching the mapping's pages.
     filed: BTreeMap<usize, (std::sync::Arc<Mapping>, u64, u64)>,
+    /// Of `filed`, the tensor-parallel rank's shares of planes the file
+    /// stores whole that lie in no one run of it: each is read only into
+    /// the weight cache's slots, an entry's runs at a time
+    /// (`store::streamed::Plane::share`), and never through a window.
+    shares: BTreeMap<usize, crate::store::streamed::Share>,
     /// Of `filed`, the windows past the first of a weight read in place
     /// through more than one (`Weights::open_filed`).
     pieces: BTreeMap<usize, Vec<Buffer>>,
@@ -180,8 +185,9 @@ impl Weights {
                 weights.window_ceiling = plan.window_ceiling();
                 return Ok(weights);
             }
-            Err(None) => {}
-            Err(Some(why)) => {
+            Err(Unwarmed::Refused(fault)) => return Err(fault),
+            Err(Unwarmed::Cold(None)) => {}
+            Err(Unwarmed::Cold(Some(why))) => {
                 let held = std::fs::metadata(path).map(|it| it.len()).unwrap_or(0);
                 tracing::warn!(
                     "backend-metal: {} loads cold — {why}.\n\
@@ -299,6 +305,7 @@ impl Weights {
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
+            shares: BTreeMap::new(),
             pieces: BTreeMap::new(),
             window_ceiling: None,
             places,
@@ -515,6 +522,7 @@ impl Weights {
     /// (`store::streamed`): answers whether there was one. No fire reads it.
     pub fn release_hosted(&mut self, param: usize) -> bool {
         self.filed.remove(&param);
+        self.shares.remove(&param);
         self.pieces.remove(&param);
         self.hosted.remove(&param).is_some()
     }
@@ -540,6 +548,14 @@ impl Weights {
         let Some((map, offset, bytes)) = self.filed.get(&param).cloned() else {
             return Ok(None);
         };
+        if self.shares.contains_key(&param) {
+            return Err(Fault::Param {
+                name: format!("param {param}"),
+                why: "is a tensor-parallel rank's share of a plane the serving file stores \
+                      whole, which lies in no one run of the file: no window reads it in \
+                      place, only the weight cache's ring of slots filled from the file",
+            });
+        }
         // A window spans whole pages around its bytes: a page either side.
         let most = mapping::ceiling(device.max_buffer())
             .min(self.window_ceiling.unwrap_or(u64::MAX))
@@ -626,6 +642,15 @@ impl Weights {
         };
         let mut whole = Vec::new();
         for param in unclaimed {
+            if self.shares.contains_key(&param) {
+                return Err(Fault::Param {
+                    name: named(param),
+                    why: "is a tensor-parallel rank's share of a plane the serving file \
+                          stores whole, in no one run of it, kept apart for the weight \
+                          cache, and no cache shape takes it: no window reads it in place, \
+                          so it would be read from no memory",
+                });
+            }
             let handle = match self.table.0.get(param).copied().flatten() {
                 Some(WeightRow::Dense(plane)) => plane.buf,
                 Some(WeightRow::Planes(bank)) => bank.codes.buf,
@@ -669,6 +694,15 @@ impl Weights {
     #[must_use]
     pub fn filed_bytes(&self) -> u64 {
         self.filed.values().map(|(_, _, bytes)| *bytes).sum()
+    }
+
+    /// How `param`'s bytes lie in the serving file where they are a
+    /// tensor-parallel rank's share of a plane it stores whole, in no one
+    /// run of it (see `shares`): the weight cache fills its entries run by
+    /// run.
+    #[must_use]
+    pub fn share(&self, param: usize) -> Option<&crate::store::streamed::Share> {
+        self.shares.get(&param)
     }
 
     /// Where `param` lies in the serving file, where a warm held load
@@ -1136,6 +1170,219 @@ enum Seat {
     Apart(u64),
 }
 
+/// Why a warm load did not happen: a road the cold load still takes (with
+/// what kept the warm one shut, where anything is worth saying), or a
+/// refusal of the load itself, naming the plane, where the cold road would
+/// be the wrong answer (a tensor-parallel rank's share it cannot read in
+/// place is no reason to read the whole artifact through the executor).
+#[derive(Debug)]
+enum Unwarmed {
+    Cold(Option<String>),
+    Refused(Fault),
+}
+
+impl From<Option<String>> for Unwarmed {
+    fn from(why: Option<String>) -> Unwarmed {
+        Unwarmed::Cold(why)
+    }
+}
+
+use crate::store::streamed::Share;
+
+/// The share of the stored plane `object` (`len` bytes laid out as its
+/// logical `shape` states, row-major, at one width of bits an element) that
+/// the contract's `expr` reads for `partition`'s rank: the cuts a TP
+/// import states (`Shard` of the plane, of a `Slice` of it, a `Concat` of
+/// such legs along one axis). Anything else names no byte range of the
+/// stored plane, and is answered with why.
+fn share_of(
+    expr: &checkpoint::contract::Expr,
+    object: &str,
+    shape: &[u64],
+    len: u64,
+    partition: checkpoint::contract::Partition,
+) -> std::result::Result<Share, String> {
+    let elements: u64 = shape.iter().product();
+    if elements == 0 || !(len * 8).is_multiple_of(elements) {
+        return Err(format!(
+            "its stored plane is {len} bytes over {elements} elements, no whole number \
+             of bits an element"
+        ));
+    }
+    let bits = len * 8 / elements;
+    let Some((axis, picked)) = picks(expr, object, shape, partition)? else {
+        return Ok(Share {
+            outer: 1,
+            pitch: len,
+            runs: vec![(0, len)],
+        });
+    };
+    let outer: u64 = shape[..axis].iter().product();
+    let inner_bits = bits * shape[axis + 1..].iter().product::<u64>();
+    let pitch_bits = inner_bits * shape[axis];
+    let mut runs: Vec<(u64, u64)> = Vec::with_capacity(picked.len());
+    for (start, len) in picked {
+        let (from, bits) = (start * inner_bits, len * inner_bits);
+        if !from.is_multiple_of(8) || !bits.is_multiple_of(8) || !pitch_bits.is_multiple_of(8) {
+            return Err(format!(
+                "its cut along axis {axis} falls inside a byte of the stored plane \
+                 ({bits} bits at bit {from} of a {pitch_bits}-bit block)"
+            ));
+        }
+        let (from, len) = (from / 8, bits / 8);
+        match runs.last_mut() {
+            Some((at, held)) if *at + *held == from => *held += len,
+            _ => runs.push((from, len)),
+        }
+    }
+    Ok(Share {
+        outer,
+        pitch: pitch_bits / 8,
+        runs,
+    })
+}
+
+/// The axis a rank's share of a plane picks along, and the runs of indices
+/// along it, `(first, count)` in order.
+type Picks = (usize, Vec<(u64, u64)>);
+
+/// The indices along one axis of `shape` (the stored plane's) that `expr`
+/// reads for `partition`'s rank, in order: `None` for the whole plane.
+fn picks(
+    expr: &checkpoint::contract::Expr,
+    object: &str,
+    shape: &[u64],
+    partition: checkpoint::contract::Partition,
+) -> std::result::Result<Option<Picks>, String> {
+    use checkpoint::contract::Expr;
+    let extent = |axis: usize| {
+        shape.get(axis).copied().ok_or_else(|| {
+            format!(
+                "its contract cuts axis {axis} of a plane stored {}-dimensional",
+                shape.len()
+            )
+        })
+    };
+    // One run along `axis` of what `src` reads: the whole axis, or the one
+    // run a slice or a cut of it reads there.
+    let run = |src: &Expr, axis: usize| -> std::result::Result<(u64, u64), String> {
+        match picks(src, object, shape, partition)? {
+            None => Ok((0, extent(axis)?)),
+            Some((along, read)) if along == axis && read.len() == 1 => Ok(read[0]),
+            Some(_) => Err(format!(
+                "its contract cuts axis {axis} of what it already reads as more than one \
+                 run, or along another axis"
+            )),
+        }
+    };
+    match expr {
+        Expr::Src(name) if name == object => Ok(None),
+        Expr::Src(name) => Err(format!(
+            "its contract reads `{name}`, and the artifact stores it as `{object}`"
+        )),
+        Expr::Slice {
+            src,
+            axis,
+            start,
+            len,
+        } => {
+            let axis = usize::from(axis.0);
+            let (at, held) = run(src, axis)?;
+            let (start, len) = (u64::try_from(*start), u64::try_from(*len));
+            let (Ok(start), Ok(len)) = (start, len) else {
+                return Err(format!(
+                    "its contract slices axis {axis} at a negative index"
+                ));
+            };
+            if start + len > held {
+                return Err(format!(
+                    "its contract slices {start}..{} of axis {axis}, which holds {held}",
+                    start + len
+                ));
+            }
+            Ok(Some((axis, vec![(at + start, len)])))
+        }
+        Expr::Shard {
+            src,
+            axis,
+            replicas,
+        } => {
+            let axis = usize::from(axis.0);
+            let (at, held) = run(src, axis)?;
+            let part = partition
+                .grouped(*replicas)
+                .map_err(|why| why.to_string())?;
+            let held = i64::try_from(held).map_err(|_| "an extent past i64".to_string())?;
+            let (start, len) =
+                checkpoint::contract::local_range(held, part.world, part.rank, object)
+                    .map_err(|why| why.to_string())?;
+            Ok(Some((
+                axis,
+                vec![(at + start.unsigned_abs(), len.unsigned_abs())],
+            )))
+        }
+        Expr::Concat { axis, parts } => {
+            let axis = usize::from(axis.0);
+            let mut read = Vec::with_capacity(parts.len());
+            for part in parts {
+                read.push(run(part, axis)?);
+            }
+            Ok(Some((axis, read)))
+        }
+        other => Err(format!(
+            "its contract reads it through `{}`, which names no byte range of the \
+             plane the artifact stores",
+            other.node_name()
+        )),
+    }
+}
+
+/// Where a warm load seats a plane the artifact stores whole and this
+/// tensor-parallel rank holds a share of (`share`, of the stored plane at
+/// `offset`): in place where the share is one run starting on a matrix
+/// operand's alignment (`Apart` for a weight the cache streams); a weight
+/// the cache streams whose share is anything else is filled into its slots
+/// from the file, an entry's runs at a time (`store::streamed::Plane::share`),
+/// and read from nowhere else; any other is gathered into the store, run by
+/// run, read from the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shared {
+    InPlace(u64),
+    Gathered(Vec<(u64, u64)>),
+    Filled,
+}
+
+fn seat_share(share: &Share, offset: u64, streamed: bool) -> Shared {
+    if let Some(start) = share.contiguous()
+        && (offset + start).is_multiple_of(ALIGN)
+    {
+        return Shared::InPlace(offset + start);
+    }
+    if streamed {
+        return Shared::Filled;
+    }
+    Shared::Gathered(
+        share
+            .spans()
+            .map(|(start, len)| (offset + start, len))
+            .collect(),
+    )
+}
+
+/// The refusal of a load whose tensor-parallel rank `partition` holds a
+/// share of `name` it cannot read out of the artifact at `path`, and why:
+/// the load stops here, naming the plane, rather than read the whole
+/// artifact through the executor.
+fn unshared(name: &str, partition: (u32, u32), path: &Path, why: &str) -> Fault {
+    Fault::Load(LoadError::Unsupported(format!(
+        "tensor-parallel rank {} of {} cannot read its share of `{name}` out of {}: \
+         `{name}` {why}",
+        partition.0,
+        partition.1,
+        path.display(),
+    )))
+}
+
 const PROBE: usize = 32;
 
 #[allow(clippy::too_many_arguments)]
@@ -1151,9 +1398,9 @@ fn warm(
     places: &[Place],
     pairings: &BTreeMap<&str, Pairing>,
     apart: &std::collections::BTreeSet<usize>,
-) -> std::result::Result<Weights, Option<String>> {
+) -> std::result::Result<Weights, Unwarmed> {
     if path.is_dir() {
-        return Err(None);
+        return Err(Unwarmed::Cold(None));
     }
     let partition = (target.tp_rank, target.tp_size);
     let artifact = Artifact::open(path).map_err(|_| None)?;
@@ -1163,12 +1410,25 @@ fn warm(
         return Err(Some(format!(
             "its serving offsets are aligned to {align} and a matrix operand on this \
              device wants {ALIGN}"
-        )));
+        ))
+        .into());
     }
-    let locate = |name: &str| -> Option<(u64, u64)> {
+    let locate = |name: &str| -> Option<(u64, u64, Vec<u64>)> {
         let located = artifact.locate(name).ok()?;
-        Some((located.at + located.plane.offset, located.plane.len))
+        Some((
+            located.at + located.plane.offset,
+            located.plane.len,
+            located.plane.shape,
+        ))
     };
+    let refuse = |name: &str, why: String| {
+        Unwarmed::Refused(unshared(name, (target.tp_rank, target.tp_size), path, &why))
+    };
+    let named: BTreeMap<&str, &TensorContract> = contract
+        .tensors
+        .iter()
+        .map(|tensor| (tensor.name.as_str(), tensor))
+        .collect();
 
     let verbatim: BTreeMap<&str, &str> = contract
         .tensors
@@ -1185,7 +1445,18 @@ fn warm(
     let mut landed: Vec<TensorContract> = Vec::new();
     let mut store_bytes = 0u64;
     let mut residue_bytes = 0u64;
-    let mut from_file: Vec<Option<u64>> = vec![None; places.len()];
+    // Each plane read out of the file, where the artifact stores it whole:
+    // its offset and its stored bytes, which a probe compares with the ones
+    // the container publishes.
+    let mut from_file: Vec<Option<(u64, u64)>> = vec![None; places.len()];
+    // The planes a tensor-parallel rank holds a share of that does not lie
+    // in place: the store's offset each lands at and the file's runs it
+    // gathers, in order.
+    let mut gathered: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    // The weights the cache streams whose share is filled into its slots
+    // run by run ([`Shared::Filled`]): each one's share and the bytes of
+    // the stored plane it lies in.
+    let mut shares: BTreeMap<usize, (Share, u64)> = BTreeMap::new();
     let mut stored = 0u64;
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
@@ -1209,7 +1480,8 @@ fn warm(
                     "it carries no plane `{}` and this contract declares none — the \
                      artifact and the trace were not written from each other",
                     param.name,
-                )));
+                ))
+                .into());
             };
             landed.push(residue_of);
             seats.push(Seat::Store(store_bytes));
@@ -1218,24 +1490,77 @@ fn warm(
             residue_bytes += place.full;
             continue;
         };
-        let (object, (offset, length)) = object;
-        if length != place.full || place.bytes != place.full {
+        let (object, (offset, length, shape)) = object;
+        // A tensor-parallel rank holds a share of a plane the artifact
+        // stores whole: where the contract cuts it into byte runs of the
+        // stored plane, the share is read in place (one run on the
+        // alignment) or gathered into the store; anything else refuses the
+        // load by name, for the cold road would read the whole artifact.
+        let share = if length != place.full && target.tp_size > 1 && place.bytes == place.full {
+            let Some(entry) = named.get(param.name.as_str()) else {
+                return Err(refuse(
+                    &param.name,
+                    format!(
+                        "is stored {length} bytes whole, this rank's plan declares {}, \
+                         and this contract states no cut of it",
+                        place.full
+                    ),
+                ));
+            };
+            let partition = checkpoint::contract::Partition::new(target.tp_rank, target.tp_size);
+            let share = share_of(&entry.expr, object, &shape, length, partition)
+                .map_err(|why| refuse(&param.name, why))?;
+            if share.bytes() != place.full {
+                return Err(refuse(
+                    &param.name,
+                    format!(
+                        "is cut by its contract into a share of {} bytes, and this \
+                         rank's plan declares {}",
+                        share.bytes(),
+                        place.full
+                    ),
+                ));
+            }
+            Some((seat_share(&share, offset, apart.contains(&index)), share))
+        } else {
+            None
+        };
+        if share.is_none() && (length != place.full || place.bytes != place.full) {
             return Err(Some(format!(
                 "its plane `{}` (stored as `{object}`) is {length} bytes and this plan \
                  declares {}",
                 param.name, place.full,
-            )));
+            ))
+            .into());
         }
         if !offset.is_multiple_of(ALIGN) {
             return Err(Some(format!(
                 "its plane `{}` (stored as `{object}`) lies at {offset}, and a matrix \
                  operand on this device wants {ALIGN}-byte alignment",
                 param.name,
-            )));
+            ))
+            .into());
         }
-        from_file[index] = Some(offset);
+        from_file[index] = Some((offset, length));
         stored += place.full;
         objects.push(object);
+        let offset = match share {
+            None => offset,
+            Some((Shared::InPlace(at), _)) => at,
+            Some((Shared::Filled, share)) => {
+                // Read from the file into the cache's slots alone: the
+                // window it is kept out of spans the whole stored plane.
+                shares.insert(index, (share, length));
+                seats.push(Seat::Apart(offset));
+                continue;
+            }
+            Some((Shared::Gathered(runs), _)) => {
+                gathered.push((store_bytes, runs));
+                seats.push(Seat::Store(store_bytes));
+                store_bytes += place.reserved;
+                continue;
+            }
+        };
         if apart.contains(&index) {
             seats.push(Seat::Apart(offset));
             continue;
@@ -1252,15 +1577,15 @@ fn warm(
             landed.len(),
             places.len(),
             residue_bytes,
-        )));
+        ))
+        .into());
     }
 
     let map = Mapping::of(path).map_err(|why| Some(why.to_string()))?;
     for (index, param) in trace.params.iter().enumerate() {
-        let Some(offset) = from_file[index] else {
+        let Some((offset, length)) = from_file[index] else {
             continue;
         };
-        let length = places[index].full;
         let from = usize::try_from(offset).unwrap_or(usize::MAX);
         let upto = usize::try_from(offset.saturating_add(length)).unwrap_or(usize::MAX);
         let mine = map.get(from..upto).ok_or_else(|| {
@@ -1293,7 +1618,8 @@ fn warm(
                  the container publishes for it — two readings of one offset that do not \
                  agree, so nothing here binds either",
                 param.name,
-            )));
+            ))
+            .into());
         }
     }
 
@@ -1314,6 +1640,34 @@ fn warm(
     );
     let mut store =
         Store::zeroed(device, &spans, device.max_buffer()).map_err(|why| Some(why.to_string()))?;
+    // A rank's share that does not lie in place is read out of the file
+    // run by run into its seat: only the share's bytes, never the plane's.
+    if !gathered.is_empty() {
+        let jobs: Vec<(u64, u64, u64)> = gathered
+            .iter()
+            .flat_map(|(into, runs)| {
+                runs.iter().scan(*into, |at, &(from, len)| {
+                    let job = (*at, from, len);
+                    *at += len;
+                    Some(job)
+                })
+            })
+            .collect();
+        let file = std::fs::File::open(path).map_err(|why| Some(why.to_string()))?;
+        let threads = usize::try_from(crate::chip::perf_cores())
+            .unwrap_or(1)
+            .max(1);
+        store
+            .write_from_file(&file, &jobs, threads)
+            .map_err(|why| Some(format!("the ranks' shares do not gather ({why})")))?;
+        tracing::info!(
+            planes = gathered.len(),
+            runs = jobs.len(),
+            bytes = jobs.iter().map(|&(_, _, len)| len).sum::<u64>(),
+            "backend-metal: this tensor-parallel rank's shares that do not lie in place \
+             were gathered out of the serving file"
+        );
+    }
     if !landed.is_empty() {
         let into: BTreeMap<&str, (u64, u64)> = trace
             .params
@@ -1358,14 +1712,20 @@ fn warm(
                 "the residue landing published {} of {} plane(s)",
                 sink.landed,
                 only.tensors.len(),
-            )));
+            ))
+            .into());
         }
     }
     let kept_apart: Vec<(u64, u64)> = seats
         .iter()
         .enumerate()
         .filter_map(|(index, seat)| match seat {
-            Seat::Apart(offset) => Some((*offset, places[index].full)),
+            Seat::Apart(offset) => Some((
+                *offset,
+                shares
+                    .get(&index)
+                    .map_or(places[index].full, |&(_, stored)| stored),
+            )),
             _ => None,
         })
         .collect();
@@ -1505,6 +1865,10 @@ fn warm(
         decoded: Vec::new(),
         hosted,
         filed,
+        shares: shares
+            .into_iter()
+            .map(|(index, (share, _))| (index, share))
+            .collect(),
         pieces: BTreeMap::new(),
         window_ceiling: None,
         places: Vec::new(),
@@ -1772,5 +2136,298 @@ mod windows_in_place {
                 (8 * group, 2 * group + 5)
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod shares {
+    use std::path::Path;
+
+    use checkpoint::contract::{Expr, ModelContract, Partition, TensorContract};
+    use checkpoint::executor::Execution;
+    use checkpoint::file::zt;
+    use checkpoint::plan::{StorageTarget, compile};
+    use checkpoint::types::{BackendKind, DType, Encoding};
+
+    use super::{ALIGN, Share, Shared, seat_share, share_of, unshared};
+
+    fn rank(rank: u32) -> Partition {
+        Partition::new(rank, 2)
+    }
+
+    #[test]
+    fn a_contiguous_outer_axis_shard_is_read_in_place_at_the_ranks_byte_offset() {
+        // DeepSeek-V4.1-Flash's `layers.N.attn.q_up`: u4g64 codes stored
+        // [32768, 1280] (20971520 bytes), its bf16 scales [32768, 20], each
+        // cut on its rows; the plane lies at a 256-aligned offset.
+        let codes = Expr::src("q_up").shard(0);
+        let scales = Expr::src("q_up.scales").shard(0);
+        let offset = 4096 * ALIGN;
+        for (r, at) in [(0, 0), (1, 10_485_760)] {
+            let share = share_of(&codes, "q_up", &[32768, 1280], 20_971_520, rank(r))
+                .expect("a row cut of u4 codes is a byte range");
+            assert_eq!(share.bytes(), 10_485_760);
+            assert_eq!(share.contiguous(), Some(at));
+            assert_eq!(
+                seat_share(&share, offset, false),
+                Shared::InPlace(offset + at)
+            );
+            // A streamed weight's share of one run is read in place too.
+            assert_eq!(
+                seat_share(&share, offset, true),
+                Shared::InPlace(offset + at)
+            );
+        }
+        let share = share_of(&scales, "q_up.scales", &[32768, 20], 1_310_720, rank(1))
+            .expect("a row cut of bf16 scales is a byte range");
+        assert_eq!(
+            seat_share(&share, offset, false),
+            Shared::InPlace(offset + 655_360)
+        );
+        // A routed bank's MXFP4 codes cut on the experts' rows of one expert
+        // are as contiguous where the bank holds one expert.
+        let bank = Expr::src("bank").shard(1);
+        let share = share_of(&bank, "bank", &[1, 64, 64], 2048, rank(1)).expect("a byte range");
+        assert_eq!(share.contiguous(), Some(1024));
+        // One run off the alignment (an attention sink of 64 bf16 rows, rank
+        // 1's 64 bytes in) is gathered: a matrix operand wants 256. A streamed
+        // one is filled into the cache's slots.
+        let sink = Expr::src("sink").shard(0);
+        let share = share_of(&sink, "sink", &[64], 128, rank(1)).expect("a byte range");
+        assert_eq!(share.contiguous(), Some(64));
+        assert_eq!(
+            seat_share(&share, offset, false),
+            Shared::Gathered(vec![(offset + 64, 64)])
+        );
+        assert_eq!(seat_share(&share, offset, true), Shared::Filled);
+    }
+
+    /// A strided share is the rank's bytes exactly: the ones the cold road's
+    /// executor lands for the same contract, out of the same file.
+    #[test]
+    fn a_strided_shard_gathers_exactly_the_ranks_bytes() {
+        let dir = std::env::temp_dir().join(format!("pie_metal_shares_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("planes.zt");
+        // Two bf16 planes, [8, 8], each element its own index.
+        let whole: Vec<u8> = (0u16..64).flat_map(|v| v.to_le_bytes()).collect();
+        let mut writer = ztensor::Writer::create(&path).expect("a scratch file");
+        for name in ["down", "gate_up"] {
+            writer
+                .add(name, vec![8u64, 8], ztensor::Leaf::BF16, &whole)
+                .expect("a bf16 plane");
+        }
+        writer.finish().expect("the file closes");
+        // `down` cut on its inner axis (a row's columns), `gate_up` two
+        // legs of rows each cut apart, as the shared expert's are.
+        let down = Expr::src("down").shard(1);
+        let gate_up = Expr::concat(
+            0,
+            vec![
+                Expr::src("gate_up").slice(0, 0, 4).shard(0),
+                Expr::src("gate_up").slice(0, 4, 4).shard(0),
+            ],
+        );
+        let contract = ModelContract {
+            alignment: 256,
+            tensors: vec![
+                TensorContract::inferred("down", down.clone(), Encoding::Raw(DType::Bf16)),
+                TensorContract::inferred("gate_up", gate_up.clone(), Encoding::Raw(DType::Bf16)),
+            ],
+            groups: Vec::new(),
+        };
+        let metadata = zt::parse(&path).expect("the scratch file parses");
+        for r in 0..2 {
+            let target = StorageTarget::for_backend(BackendKind::Metal, r, 2);
+            let plan = compile(&metadata, &contract, target).expect("the cut compiles");
+            let landed = Execution::new(&plan, &dir)
+                .run()
+                .expect("the cold road lands");
+            for (name, expr) in [("down", &down), ("gate_up", &gate_up)] {
+                let share = share_of(expr, name, &[8, 8], 128, rank(r)).expect("runs of the plane");
+                assert_eq!(share.contiguous(), None, "`{name}` is strided");
+                let cold = landed
+                    .tensors
+                    .iter()
+                    .find(|(landed, _)| landed.as_str() == name)
+                    .map(|(_, bytes)| bytes.to_vec())
+                    .expect("the cold road lands it");
+                assert_eq!(share.gather(&whole), cold, "rank {r}'s `{name}`");
+                // Seated, the runs are the plane's, at its offset, in order.
+                let Shared::Gathered(runs) = seat_share(&share, 512, false) else {
+                    panic!("`{name}` is gathered");
+                };
+                let read: Vec<u8> = runs
+                    .iter()
+                    .flat_map(|&(at, len)| {
+                        whole[(at - 512) as usize..(at - 512 + len) as usize].to_vec()
+                    })
+                    .collect();
+                assert_eq!(read, cold);
+            }
+        }
+        // By hand: rank 1 of `down` reads the last 8 bytes of each 16-byte
+        // row; of `gate_up`, rows 2..4 of the first leg and 6..8 of the
+        // second.
+        let down = share_of(&down, "down", &[8, 8], 128, rank(1)).expect("runs");
+        assert_eq!(
+            down.spans().collect::<Vec<_>>(),
+            (0..8).map(|row| (row * 16 + 8, 8)).collect::<Vec<_>>()
+        );
+        let gate_up = share_of(&gate_up, "gate_up", &[8, 8], 128, rank(1)).expect("runs");
+        assert_eq!(
+            gate_up.spans().collect::<Vec<_>>(),
+            vec![(32, 32), (96, 32)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The weight cache's plane of a routed bank a rank holds a strided
+    /// share of: each entry (an expert, or a piece of its rows) is filled
+    /// from the runs of the stored bank its bytes of the share lie in, back
+    /// to back into its slot, and the slot then holds exactly the rank's
+    /// bytes of that entry. At one rank an entry is the one run it was.
+    #[test]
+    fn a_multi_run_entry_fills_a_slot_with_exactly_the_ranks_bytes() {
+        use crate::store::streamed::{FileRun, Plane};
+        // A bank of 4 experts of 8 rows of 64 one-byte codes, each byte its
+        // own (mod 251, so neighbours differ).
+        let (experts, rows, cols) = (4u64, 8u64, 64u64);
+        let whole: Vec<u8> = (0..experts * rows * cols)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let file_at = 4096u64;
+        let mut file = vec![0xAAu8; file_at as usize];
+        file.extend_from_slice(&whole);
+        file.extend_from_slice(&[0x55; 512]);
+        // DeepSeek-V4.1-Flash's two cuts of a routed bank: `down` on each
+        // row's columns, `gate_up` two legs of an expert's rows, each cut.
+        let down = Expr::src("bank").shard(2);
+        let gate_up = Expr::concat(
+            1,
+            vec![
+                Expr::src("bank").slice(1, 0, 4).shard(1),
+                Expr::src("bank").slice(1, 4, 4).shard(1),
+            ],
+        );
+        for (cut, expr) in [("down", &down), ("gate_up", &gate_up)] {
+            for r in 0..2 {
+                let share = share_of(
+                    expr,
+                    "bank",
+                    &[experts, rows, cols],
+                    whole.len() as u64,
+                    rank(r),
+                )
+                .expect("runs of the bank");
+                let local = share.gather(&whole);
+                let (local_rows, row) = match cut {
+                    "down" => (rows, cols / 2),
+                    _ => (rows / 2, cols),
+                };
+                for pieces in [1u32, 2] {
+                    let piece_rows = local_rows / u64::from(pieces);
+                    let plane = Plane {
+                        param: 0,
+                        atom: 0,
+                        entries: experts as u32 * pieces,
+                        stride: local_rows * row,
+                        pieces,
+                        piece: piece_rows * row,
+                        piece_rows: piece_rows as u32,
+                        at: 0,
+                        bytes: experts * local_rows * row,
+                        counts: true,
+                        share: Some(share.clone()),
+                    };
+                    for entry in 0..plane.entries {
+                        // The fill as the cache states it: file runs, a slot apart.
+                        let mut runs = Vec::new();
+                        for (from, into, len) in plane.file_runs(entry) {
+                            FileRun::push(&mut runs, file_at + from, into, len);
+                        }
+                        let mut slot = vec![0u8; plane.piece as usize];
+                        for run in &runs {
+                            for k in 0..run.count {
+                                let from = (run.from + k * run.len) as usize;
+                                let to = (run.to + k * run.stride) as usize;
+                                slot[to..to + run.len as usize]
+                                    .copy_from_slice(&file[from..from + run.len as usize]);
+                            }
+                        }
+                        let at = (u64::from(entry / pieces) * plane.stride
+                            + u64::from(entry % pieces) * plane.piece)
+                            as usize;
+                        assert_eq!(
+                            slot,
+                            local[at..at + plane.piece as usize],
+                            "`{cut}` rank {r}, {pieces} piece(s), entry {entry}"
+                        );
+                    }
+                }
+            }
+        }
+        // At one rank (no share) an entry is the one run it always was.
+        let plane = Plane {
+            param: 0,
+            atom: 0,
+            entries: 8,
+            stride: 1024,
+            pieces: 2,
+            piece: 512,
+            piece_rows: 4,
+            at: 0,
+            bytes: 4096,
+            counts: true,
+            share: None,
+        };
+        assert_eq!(plane.file_runs(0), vec![(0, 0, 512)]);
+        assert_eq!(plane.file_runs(3), vec![(1024 + 512, 0, 512)]);
+    }
+
+    #[test]
+    fn a_share_no_byte_range_names_is_refused_by_name() {
+        // A cast reads no byte range of the stored plane.
+        let cast = Expr::src("w").cast(Encoding::Raw(DType::F32)).shard(0);
+        let why = share_of(&cast, "w", &[4, 4], 32, Partition::new(0, 2)).expect_err("a cast");
+        assert!(why.contains("Cast"), "{why}");
+        // Nor does an expert-parallel rank's slots.
+        let slots = Expr::src("bank").experts(4, 2).shard(1);
+        let why =
+            share_of(&slots, "bank", &[4, 4, 4], 128, Partition::new(0, 2)).expect_err("experts");
+        assert!(why.contains("Experts"), "{why}");
+        // A cut tp_size does not divide.
+        let odd = Expr::src("w").shard(0);
+        assert!(share_of(&odd, "w", &[3, 4], 24, Partition::new(0, 2)).is_err());
+        // A cut inside a byte of u4 codes (one column of 4-bit codes).
+        let narrow = Expr::src("w").shard(1);
+        let why = share_of(&narrow, "w", &[4, 2], 4, Partition::new(1, 2)).expect_err("a nibble");
+        assert!(why.contains("inside a byte"), "{why}");
+        // A routed bank the cache streams, cut inside each expert, as
+        // DeepSeek-V4.1-Flash's `mlp.down` is at TP=2: filled into the
+        // cache's slots, an entry's runs at a time.
+        let down = Expr::src("down").shard(2);
+        let share = share_of(&down, "down", &[4, 8, 64], 1024, Partition::new(1, 2))
+            .expect("runs of the bank");
+        assert_eq!(
+            share,
+            Share {
+                outer: 32,
+                pitch: 32,
+                runs: vec![(16, 16)]
+            }
+        );
+        assert_eq!(seat_share(&share, 0, true), Shared::Filled);
+        // The load's refusal names the plane, the rank and the artifact.
+        let fault = unshared(
+            "layers.8.mlp.down",
+            (1, 2),
+            Path::new("/models/dsv41.zt"),
+            &why,
+        )
+        .to_string();
+        for named in ["`layers.8.mlp.down`", "rank 1 of 2", "/models/dsv41.zt"] {
+            assert!(fault.contains(named), "{fault}");
+        }
     }
 }

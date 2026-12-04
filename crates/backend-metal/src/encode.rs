@@ -247,11 +247,41 @@ impl Encode for Sink<'_> {
             })
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn watch_open(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+        self.frame.watch_open().map_err(|fault| Error::Backend {
+            op: "collective.watch_open",
+            detail: fault.to_string(),
+        })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn commit_ahead(&self) -> Result<(), Error> {
+        if self.dry {
+            return Err(Error::Unsupported {
+                op: "collective.commit_ahead in a dry frame",
+            });
+        }
+        self.frame.commit_ahead().map_err(|fault| Error::Backend {
+            op: "collective.commit_ahead",
+            detail: fault.to_string(),
+        })
+    }
+
     fn sync_for_host(&self) -> Result<(), Error> {
         self.frame.sync_for_host().map_err(|fault| Error::Backend {
             op: "collective.sync_for_host",
             detail: fault.to_string(),
         })
+    }
+
+    fn sync_for_host_until(&self, word: std::ptr::NonNull<u32>, value: u32) -> Result<(), Error> {
+        self.frame
+            .sync_for_host_until(word, value)
+            .map_err(|fault| Error::Backend {
+                op: "collective.sync_for_host",
+                detail: fault.to_string(),
+            })
     }
 }
 

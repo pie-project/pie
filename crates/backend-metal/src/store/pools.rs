@@ -4,7 +4,7 @@
 //! the copies, spills and evacuations that move slots.
 
 use crate::kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
-use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy};
+use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy, WeightShape};
 use engine::transfer::{DeviceReach, KvRun, MemoryDomain};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
@@ -558,7 +558,7 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
             .run(*id)
             .ok_or_else(|| disagree(format!("lays no run for rs row {id:?}")))?;
         for (at, plane) in row.planes.iter().enumerate() {
-            let Some(&mine) = layout.in_of.get(&plane.value.0) else {
+            let Some(mine) = layout.plane_of(plane.value.0, row.state) else {
                 return Err(disagree(format!(
                     "buffers value {} in rs row {id:?}, which this shell does not buffer",
                     plane.value.0
@@ -644,6 +644,9 @@ pub struct Pools {
     weights_stale: Option<String>,
     /// The runtime holds the weight set for the load's life.
     weights_held: bool,
+    /// The last weight residency taken whole ([`Pools::weight_residency`])
+    /// or as a change of the rings' loan alone ([`Pools::ring_relend`]).
+    last_residency: Option<engine::chunk::WeightResidency>,
     /// The last commit the engine numbered ([`Pools::next_commit_seq`]):
     /// a ring-filled cache's fence counts in it.
     commit_seq: std::sync::atomic::AtomicU64,
@@ -658,6 +661,18 @@ pub struct RoutedBank {
     pub pieces: u32,
     /// The engine seats its atoms itself ([`Pools::ring_seat`]) before a
     /// commit reads them.
+    pub ring: bool,
+}
+
+/// A table streamed by its rows, as a gather reads it: blocks of
+/// `block_rows` rows, the atom of row `r` being `r / block_rows`.
+#[derive(Debug, Clone, Copy)]
+pub struct RowBank {
+    /// The atom of the table's first row block in its shape.
+    pub first_atom: u32,
+    pub rows: u64,
+    pub block_rows: u32,
+    /// The engine seats its atoms itself ([`Pools::ring_seat`]).
     pub ring: bool,
 }
 
@@ -805,6 +820,7 @@ impl Pools {
             weight_caches: Vec::new(),
             weights_stale: None,
             weights_held: false,
+            last_residency: None,
             commit_seq: std::sync::atomic::AtomicU64::new(0),
             table_run: (
                 layout.chunk_bytes,
@@ -984,6 +1000,9 @@ impl Pools {
     /// A lane's rs-list pages as kernels address them, in token order from
     /// the verb's base: `refs` (rs-list slot refs) as page ids
     /// ([`super::pool::PageIds`]), or, seat-addressed, seat `seat`'s run.
+    /// Named, not checked backed: a fire that reads them checks each
+    /// ([`Pools::admit_rs_page`]), as it does its kv pages; the load's walk
+    /// names pages past what the load backs and reads none.
     pub fn rs_pages(&self, refs: &[u32], seat: Option<u32>) -> Result<Vec<u32>> {
         let rs = *self.shape(RS)?;
         refs.iter()
@@ -996,9 +1015,7 @@ impl Pools {
                     }
                     None => r,
                 };
-                let physical = self.physical(RS, slot)?;
-                self.pool.admit(physical / rs.per_chunk.max(1))?;
-                Ok(self.pool.slot_page(physical, rs.per_chunk))
+                Ok(self.pool.slot_page(self.physical(RS, slot)?, rs.per_chunk))
             })
             .collect()
     }
@@ -1030,14 +1047,30 @@ impl Pools {
             facts.record_bytes = ring.layers.iter().map(|layer| layer.bytes).sum();
         }
         // A ring-filled shape is the engine's own: the runtime names none of
-        // its atoms.
+        // its atoms, claims none of its floor (the ring's, in the tables
+        // run, stated as what one fire reads of it) and may lend it slots of
+        // chunks no state needs (`WeightShape::lendable`).
         facts.weights = self
             .weight_caches
             .iter()
-            .filter(|cache| !cache.ringed())
-            .map(super::streamed::Cache::facts)
+            .filter_map(|cache| {
+                if !cache.ringed() {
+                    return Some(cache.facts());
+                }
+                // A ring its floor holds whole takes no loan.
+                (cache.lendable() > 0).then(|| WeightShape {
+                    floor_slots: cache.ring_size().map_or(0, |(floor, _)| floor),
+                    lendable: cache.lendable(),
+                    ..cache.facts()
+                })
+            })
             .collect();
         facts.disk_chunks = self.disk_chunks();
+        // What the host can give the device's memory to lend them, its own
+        // share kept (`ChunkFacts::lend_bytes`).
+        if facts.weights.iter().any(|w| w.lendable > 0) {
+            facts.lend_bytes = crate::device::Context::host_lend_room();
+        }
         facts
     }
 
@@ -2289,6 +2322,14 @@ impl Pools {
             .admit(self.pool.page_slot(id, list.per_chunk) / list.per_chunk.max(1))
     }
 
+    /// Checks the chunk rs-list page id `id` ([`Pools::rs_pages`]) names
+    /// backed.
+    pub fn admit_rs_page(&self, id: u32) -> Result<()> {
+        let rs = *self.shape(RS)?;
+        self.pool
+            .admit(self.pool.page_slot(id, rs.per_chunk) / rs.per_chunk.max(1))
+    }
+
     /// Checks the chunk physical fixed slot `slot` lies in backed, where
     /// the pool holds state.
     pub fn admit_state_slot(&self, slot: u32) -> Result<()> {
@@ -2407,11 +2448,11 @@ impl Pools {
         device: &Context,
         handles: &Handles,
         mut caches: Vec<super::streamed::Cache>,
-        ringed: bool,
+        ring: &[bool],
     ) -> Result<()> {
-        for cache in &mut caches {
+        for (at, cache) in caches.iter_mut().enumerate() {
             cache.lay(handles, |bytes| self.run_table(device, bytes))?;
-            if ringed {
+            if ring.get(at).copied().unwrap_or(false) {
                 // The ring's slots and its zero slot, in the tables run.
                 let from = self.table_run.0;
                 let bytes = super::streamed::Cache::ring_bytes_for(&cache.shape);
@@ -2473,6 +2514,28 @@ impl Pools {
         })
     }
 
+    /// The table `param` (any of its planes) is, where a cache streams it by
+    /// its rows.
+    #[must_use]
+    pub fn row_bank(&self, param: usize) -> Option<RowBank> {
+        let cache = self.cache_of(param)?;
+        if cache.shape.kind != engine::chunk::WeightKind::Rows {
+            return None;
+        }
+        let plane = cache
+            .shape
+            .planes
+            .iter()
+            .find(|plane| plane.param == param)?;
+        let block_rows = plane.piece_rows.max(1);
+        Some(RowBank {
+            first_atom: plane.atom,
+            rows: u64::from(plane.entries) * u64::from(block_rows),
+            block_rows,
+            ring: cache.ringed(),
+        })
+    }
+
     /// Seats `atoms` of the shape `param` is streamed in for commit `seq`
     /// (commits through `landed` have landed), filled from the serving file
     /// on the host, their address entries rewritten: before the commit is
@@ -2483,18 +2546,55 @@ impl Pools {
                 what: format!("param {param}, which no weight cache streams, seated by a commit"),
             });
         };
-        match cache.ring_seat(atoms, seq, landed)? {
+        let (per_chunk, slot_bytes) = (cache.shape.per_chunk, cache.shape.slot_bytes);
+        let lent_at = |slot: u32| {
+            let at = self.weight_slot(per_chunk, slot_bytes, slot)?;
+            Ok((at, self.pool.address(at)))
+        };
+        let book = std::time::Instant::now();
+        let seated = cache.ring_seat(atoms, seq, landed, &lent_at)?;
+        crate::diag::clock::BOOK_NS.fetch_add(
+            book.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let copy = std::time::Instant::now();
+        let _copied = CopyClock(copy);
+        match seated {
             Ok(fills) => {
-                let left = self.fill_hosted(&fills)?;
-                if left.is_empty() {
-                    Ok(())
-                } else {
-                    Err(Fault::Residency(format!(
-                        "{}: {} of a ring's slot fills land in no hosted chunk",
-                        cache.shape.name,
-                        left.len()
-                    )))
+                let bytes: u64 = fills
+                    .iter()
+                    .flat_map(|f| &f.runs)
+                    .map(|r| r.len * r.count)
+                    .sum();
+                crate::diag::clock::COPY_BYTES
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                // A ring slot lies in the tables run, laid back to back, so
+                // one may cross a chunk's end: its bytes are written through
+                // the run's host spans, piece by piece, as the run's tables
+                // are (`Pools::run_table`).
+                for (to, bytes) in self.fill_hosted(&fills)? {
+                    let runs = self.pool.host_runs(to, bytes.len() as u64).map_err(|e| {
+                        Fault::Residency(format!(
+                            "{}: a ring slot's fill at pool byte {to} has no host span: {e}",
+                            cache.shape.name
+                        ))
+                    })?;
+                    for (done, len, host) in runs {
+                        let (done, len) = (done as usize, len as usize);
+                        // SAFETY: `len` bytes the pool maps on the host at
+                        // `host`, inside the ring slot, which no frame in
+                        // flight reads (the ring's fence).
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes[done..done + len].as_ptr(),
+                                host.as_ptr(),
+                                len,
+                            );
+                        }
+                    }
                 }
+                Ok(())
             }
             Err(short) => Err(Fault::RingShort {
                 shape: cache.shape.name.clone(),
@@ -2597,6 +2697,45 @@ impl Pools {
         let taken = (|| -> Result<()> {
             for cache in &mut caches {
                 let shape = cache.shape.clone();
+                if cache.ringed() {
+                    // A cache the engine fills itself: the runtime names
+                    // none of its atoms, and lends it slots of pool chunks
+                    // as its staging, the ring's past its floor.
+                    if residency
+                        .resident
+                        .iter()
+                        .any(|resident| resident.atom.shape == shape.id)
+                    {
+                        return Err(Fault::Unbound {
+                            what: format!(
+                                "a residency naming atoms of {}, which the engine fills \
+                                 itself: the runtime only lends it slots",
+                                shape.name
+                            ),
+                        });
+                    }
+                    let lent: Vec<u32> = residency
+                        .staging
+                        .iter()
+                        .filter(|(id, _)| *id == shape.id)
+                        .flat_map(|(_, slots)| slots.iter().copied())
+                        .collect();
+                    for &slot in &lent {
+                        self.weight_slot(shape.per_chunk, shape.slot_bytes, slot)?;
+                    }
+                    cache.ring_lend(&lent);
+                    if let Some((floor, lent)) = cache.ring_size() {
+                        tracing::info!(
+                            "{}: a ring of {} slots of {} bytes, its floor's {floor} and {lent} \
+                             lent of the pool's chunks: the least recently read atom is \
+                             evicted, a miss filled from the serving file",
+                            shape.name,
+                            floor + lent,
+                            shape.slot_bytes,
+                        );
+                    }
+                    continue;
+                }
                 let mut named: Vec<Option<u32>> = vec![None; shape.count as usize];
                 for resident in residency
                     .resident
@@ -2620,9 +2759,96 @@ impl Pools {
         })();
         self.weight_caches = caches;
         taken?;
+        self.last_residency = Some(residency.clone());
         // Slots filled from the serving file, on the host: no frame reads
         // them (the caller drained every frame).
         self.fill_from_files(&fills)
+    }
+
+    /// Whether `residency` changes, of the last one taken, only the slots
+    /// lent to ring-filled caches: [`Pools::ring_relend`] takes it then,
+    /// at the cost of the slots it changes.
+    #[must_use]
+    pub fn lends_only(&self, residency: &engine::chunk::WeightResidency) -> bool {
+        let Some(last) = &self.last_residency else {
+            return false;
+        };
+        let ringed = |id: &engine::chunk::ShapeId| {
+            self.weight_caches
+                .iter()
+                .any(|cache| cache.ringed() && cache.shape.id == *id)
+        };
+        let named = |r: &engine::chunk::WeightResidency| {
+            r.staging
+                .iter()
+                .filter(|(id, _)| !ringed(id))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        last.held == residency.held
+            && last.resident == residency.resident
+            && named(last) == named(residency)
+    }
+
+    /// The slots each ring-filled cache is lent in `residency`, by cache.
+    fn ring_loans(&self, residency: &engine::chunk::WeightResidency) -> Vec<Vec<u32>> {
+        self.weight_caches
+            .iter()
+            .map(|cache| {
+                residency
+                    .staging
+                    .iter()
+                    .filter(|(id, _)| *id == cache.shape.id)
+                    .flat_map(|(_, slots)| slots.iter().copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether a slot `residency` takes back from a ring-filled cache
+    /// holds an atom a commit in flight may read: the caller drains first.
+    #[must_use]
+    pub fn ring_returns_held(&self, residency: &engine::chunk::WeightResidency) -> bool {
+        self.weight_caches
+            .iter()
+            .zip(self.ring_loans(residency))
+            .any(|(cache, lent)| cache.ringed() && cache.ring_returns_held(&lent))
+    }
+
+    /// Takes a residency that changes only the rings' loan
+    /// ([`Pools::lends_only`]): each ring keeps the slots still lent and
+    /// their atoms, gives back the others (their atoms' table entries
+    /// rewritten to the zero slot) and takes the new ones empty. No table
+    /// is rewritten whole and nothing is filled: the next commit that
+    /// names an unseated atom fills it. No commit that read a slot given
+    /// back is in flight ([`Pools::ring_returns_held`]).
+    pub fn ring_relend(&mut self, residency: &engine::chunk::WeightResidency) -> Result<()> {
+        let loans = self.ring_loans(residency);
+        for (cache, lent) in self.weight_caches.iter().zip(&loans) {
+            if !cache.ringed() {
+                continue;
+            }
+            for slot in cache.ring_newly_lent(lent) {
+                self.weight_slot(cache.shape.per_chunk, cache.shape.slot_bytes, slot)?;
+            }
+        }
+        for (cache, lent) in self.weight_caches.iter_mut().zip(&loans) {
+            if !cache.ringed() {
+                continue;
+            }
+            let unseated = cache.ring_relend(lent)?;
+            if let Some((floor, lent)) = cache.ring_size() {
+                tracing::info!(
+                    "{}: a ring of {} slots, its floor's {floor} and {lent} lent; {} atoms \
+                     unseated with the slots given back",
+                    cache.shape.name,
+                    floor + lent,
+                    unseated.len(),
+                );
+            }
+        }
+        self.last_residency = Some(residency.clone());
+        Ok(())
     }
 
     /// Writes `fills` into the pool on the host. The file is read a window
@@ -2672,69 +2898,84 @@ impl Pools {
         let bases = &bases;
         // One group's entries; those with no host address come back as
         // `(to, bytes)` for the pool to write.
-        let fill =
-            |group: &super::streamed::FileFills, bytes: &mut Vec<u8>| -> Result<Vec<Unhosted>> {
-                let mut left = Vec::new();
-                let (mut window, mut held) = (0u64, 0u64);
-                for (at, run) in group.runs.iter().enumerate() {
-                    let len = usize::try_from(run.len).unwrap_or(usize::MAX);
-                    for entry in 0..run.count {
-                        let from = run.from + entry * run.len;
-                        let to = run.to + entry * run.stride;
-                        if from < window || from + run.len > window + held {
-                            // The window: from here through the runs that
-                            // follow on in the file, at most `RUN` (or this
-                            // run's rest, if longer).
-                            let mut end = run.from + run.bytes();
-                            for next in &group.runs[at + 1..] {
-                                if next.from != end || end + next.bytes() - from > RUN {
-                                    break;
-                                }
-                                end += next.bytes();
+        let fill = |(group, runs): (&super::streamed::FileFills, &[super::streamed::FileRun]),
+                    bytes: &mut Vec<u8>|
+         -> Result<Vec<Unhosted>> {
+            let mut left = Vec::new();
+            let (mut window, mut held) = (0u64, 0u64);
+            for (at, run) in runs.iter().enumerate() {
+                let len = usize::try_from(run.len).unwrap_or(usize::MAX);
+                for entry in 0..run.count {
+                    let from = run.from + entry * run.len;
+                    let to = run.to + entry * run.stride;
+                    if from < window || from + run.len > window + held {
+                        // The window: from here through the runs that
+                        // follow on in the file (past at most the
+                        // group's `gap` of bytes between two), at most
+                        // `RUN` (or this run's rest, if longer).
+                        let mut end = run.from + run.bytes();
+                        for next in &runs[at + 1..] {
+                            if next.from < end
+                                || next.from - end > group.gap
+                                || next.from + next.bytes() - from > RUN
+                            {
+                                break;
                             }
-                            group.read(from, end - from, bytes)?;
-                            (window, held) = (from, end - from);
+                            end = next.from + next.bytes();
                         }
-                        let start = usize::try_from(from - window).unwrap_or(usize::MAX);
-                        let piece = &bytes[start..start + len];
-                        let within = usize::try_from(to % chunk_bytes).unwrap_or(usize::MAX);
-                        let physical = usize::try_from(to / chunk_bytes).unwrap_or(usize::MAX);
-                        match bases.get(physical).copied().flatten().flatten() {
-                            Some(base) if within + len <= chunk_len => {
-                                // SAFETY: `within + len` bytes inside the chunk
-                                // the address names, committed (`chunk_host`
-                                // admitted it), which no frame in flight reads;
-                                // each entry's bytes are its own (no other
-                                // entry of any group writes them).
-                                #[allow(unsafe_code)]
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        piece.as_ptr(),
-                                        (base as *mut u8).add(within),
-                                        len,
-                                    );
-                                }
+                        group.read(from, end - from, bytes)?;
+                        (window, held) = (from, end - from);
+                    }
+                    let start = usize::try_from(from - window).unwrap_or(usize::MAX);
+                    let piece = &bytes[start..start + len];
+                    let within = usize::try_from(to % chunk_bytes).unwrap_or(usize::MAX);
+                    let physical = usize::try_from(to / chunk_bytes).unwrap_or(usize::MAX);
+                    match bases.get(physical).copied().flatten().flatten() {
+                        Some(base) if within + len <= chunk_len => {
+                            // SAFETY: `within + len` bytes inside the chunk
+                            // the address names, committed (`chunk_host`
+                            // admitted it), which no frame in flight reads;
+                            // each entry's bytes are its own (no other
+                            // entry of any group writes them).
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    piece.as_ptr(),
+                                    (base as *mut u8).add(within),
+                                    len,
+                                );
                             }
-                            _ => left.push((to, piece.to_vec())),
                         }
+                        _ => left.push((to, piece.to_vec())),
                     }
                 }
-                Ok(left)
-            };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .clamp(1, 8)
-            .min(fills.len());
-        let per = fills.len().div_ceil(threads);
+            }
+            Ok(left)
+        };
+        // The reads go out together, not a group at a time: a fill is bound
+        // by the SSD's latency (a row block's few hundred bytes, an expert's
+        // pieces scattered in the file), which only reads in flight at once
+        // hide. Each group's runs are cut into consecutive parts, one a
+        // worker; runs that follow on in the file stay in one part, read
+        // through as one window. Past `THREADS` parts, a worker takes
+        // several in turn.
+        const THREADS: usize = 16;
+        let runs: usize = fills.iter().map(|group| group.runs.len()).sum();
+        let per_part = runs.div_ceil(THREADS).max(1);
+        let parts: Vec<(&super::streamed::FileFills, &[super::streamed::FileRun])> = fills
+            .iter()
+            .flat_map(|group| group.runs.chunks(per_part).map(move |runs| (group, runs)))
+            .collect();
+        let per = parts.len().div_ceil(THREADS).max(1);
         let left: Vec<Result<Vec<Unhosted>>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = fills
+            let workers: Vec<_> = parts
                 .chunks(per)
                 .map(|part| {
                     scope.spawn(move || -> Result<Vec<Unhosted>> {
                         let mut left = Vec::new();
                         let mut bytes = Vec::new();
-                        for group in part {
-                            left.extend(fill(group, &mut bytes)?);
+                        for &piece in part {
+                            left.extend(fill(piece, &mut bytes)?);
                         }
                         Ok(left)
                     })
@@ -2791,7 +3032,8 @@ impl Pools {
     /// of its own; `None` past the pool.
     fn preseat_from(&self, mut first: u32) -> Option<engine::chunk::WeightResidency> {
         let mut resident = Vec::new();
-        for cache in &self.weight_caches {
+        // A ring-filled shape is the engine's own: none of its atoms is seated.
+        for cache in self.weight_caches.iter().filter(|cache| !cache.ringed()) {
             let per_chunk = cache.shape.per_chunk.max(1);
             resident.extend(
                 (0..cache.shape.count).map(|atom| engine::chunk::ResidentWeight {
@@ -2962,4 +3204,16 @@ pub struct GuestPiece {
     /// Its offset in the pool: what its host runs are asked by.
     pub global: u64,
     pub bytes: u64,
+}
+
+/// Adds a ring fill's copy time to the fire's clock when dropped.
+struct CopyClock(std::time::Instant);
+
+impl Drop for CopyClock {
+    fn drop(&mut self) {
+        crate::diag::clock::COPY_NS.fetch_add(
+            self.0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }

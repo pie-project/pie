@@ -13,7 +13,9 @@ pub mod runtime;
 pub mod sampling;
 pub mod ssm;
 
-#[cfg(test)]
+/// An encoder that records its fires and runs none: the tests' view of a
+/// kernel's dispatch, and the load's walk's of a route it covers
+/// (`linear::qmm::cover_rows`).
 pub(crate) mod probe;
 
 pub mod sources;

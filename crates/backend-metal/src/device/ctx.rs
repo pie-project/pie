@@ -121,6 +121,17 @@ pub struct Context {
     /// What [`Frame::barrier`] signals and waits on, and the value it last set.
     #[cfg(target_vendor = "apple")]
     barrier: (Retained<ProtocolObject<dyn MTLEvent>>, std::cell::Cell<u64>),
+    /// The word a host read's fence kernel publishes to, and the value it
+    /// last handed out ([`Context::host_fence`]).
+    host_fence: std::cell::OnceCell<super::alloc::Buffer>,
+    host_fence_value: std::cell::Cell<u32>,
+    /// The word the host stores a host-bridged collective's landing to, and
+    /// the value it last handed out ([`Context::host_landed`]).
+    host_landed: std::cell::OnceCell<super::alloc::Buffer>,
+    host_landed_value: std::cell::Cell<u32>,
+    /// The thread that runs host-bridged collectives' exchanges
+    /// ([`super::host_service`]), started on first use.
+    host_service: std::cell::OnceCell<super::host_service::HostService>,
     /// Buffers kernels reach through an address in another (the pool's
     /// buffers past the first): every compute pass declares them
     /// (`useResource`), so Metal orders their writes and reads as it does a
@@ -200,6 +211,11 @@ impl Context {
                 family,
                 sparse: std::cell::OnceCell::new(),
                 barrier: (barrier, std::cell::Cell::new(0)),
+                host_fence: std::cell::OnceCell::new(),
+                host_fence_value: std::cell::Cell::new(0),
+                host_landed: std::cell::OnceCell::new(),
+                host_landed_value: std::cell::Cell::new(0),
+                host_service: std::cell::OnceCell::new(),
                 indirect: RefCell::new(Vec::new()),
                 empty: std::cell::OnceCell::new(),
             };
@@ -301,6 +317,39 @@ impl Context {
         #[cfg(not(target_vendor = "apple"))]
         {
             Err("no Metal device off Apple platforms".to_string())
+        }
+    }
+
+    /// What the host keeps of its memory from the GPU's: 12 GiB and three
+    /// eighths of the rest of RAM, for the OS, the processes beside this one
+    /// and the page cache a ring-filled cache's misses read the serving
+    /// file through (a 64 GiB host gives the GPU at most 28 GiB, a 128 GiB
+    /// one 68 GiB). A host whose GPU memory took more paged and compressed
+    /// its own: misses stalled for seconds behind the decompressor.
+    #[must_use]
+    pub fn host_kept(physical: u64) -> u64 {
+        (12u64 << 30).saturating_add(physical / 8 * 3)
+    }
+
+    /// The bytes the host can still give the GPU's memory to lend the
+    /// engine's own weight caches: RAM less what it keeps
+    /// ([`Context::host_kept`]) and every process's GPU memory now. `None`
+    /// where the device does not say.
+    #[must_use]
+    pub fn host_lend_room() -> Option<u64> {
+        #[cfg(target_vendor = "apple")]
+        {
+            let physical = Self::physical_memory();
+            let held = super::iokit::gpu_system_allocated()?;
+            (physical > 0).then(|| {
+                physical
+                    .saturating_sub(Self::host_kept(physical))
+                    .saturating_sub(held)
+            })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            None
         }
     }
 
@@ -579,6 +628,7 @@ impl Context {
                 committed: RefCell::new(Vec::new()),
                 flushed: RefCell::new(Vec::new()),
                 gate: RefCell::new(None),
+                signalled: None,
             })
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -621,6 +671,14 @@ pub struct Frame {
     /// ([`crate::tp::Gate::seal`]) once the peers published, not directly.
     #[cfg(target_vendor = "apple")]
     gate: RefCell<Option<std::sync::Arc<crate::tp::Gate>>>,
+    /// The shared event and value [`Frame::signal_comm_event`] last had the
+    /// open buffer signal: the frame's landing, where nothing is encoded
+    /// after it ([`Pending`]).
+    #[cfg(target_vendor = "apple")]
+    signalled: Option<(
+        Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+        u64,
+    )>,
 }
 
 // SAFETY: a `Frame` is created, encoded into and committed on one thread —
@@ -892,6 +950,113 @@ impl Frame {
         Ok(())
     }
 
+    /// [`Frame::sync_for_host`] where a fence kernel encoded last publishes
+    /// `value` to the host word at `word`: waits for the word, not the
+    /// buffer's completion (or the buffer done, as an errored one runs
+    /// nothing past its fault).
+    pub(crate) fn sync_for_host_until(
+        &self,
+        word: std::ptr::NonNull<u32>,
+        value: u32,
+    ) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if !self.flush()? {
+                return Err(Fault::Device {
+                    call: "sync_for_host",
+                    why: "cannot flush frame while a blit pass is open".to_string(),
+                });
+            }
+            let Some(buffer) = self.flushed.borrow().last().cloned() else {
+                return Ok(());
+            };
+            let since = std::time::Instant::now();
+            let reached = || {
+                // SAFETY: `word` is the context's live fence word, written by
+                // the GPU only through a system-coherent store.
+                let seen = unsafe { std::ptr::read_volatile(word.as_ptr()) };
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                seen.wrapping_sub(value) as i32 >= 0
+            };
+            let mut spins = 0u32;
+            while !reached() {
+                if matches!(
+                    buffer.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                ) {
+                    break;
+                }
+                spins += 1;
+                if since.elapsed() < std::time::Duration::from_micros(200) {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(
+                        if spins.is_multiple_of(64) { 200 } else { 20 },
+                    ));
+                }
+            }
+            crate::diag::clock::add(
+                &crate::diag::clock::SYNC_NS,
+                &crate::diag::clock::SYNC_N,
+                since,
+            );
+            if let Some(error) = buffer.error() {
+                return Err(Fault::Device {
+                    call: "sync_for_host",
+                    why: error.localizedDescription().to_string(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (word, value);
+            Err(Fault::Deviceless)
+        }
+    }
+
+    /// Whether the buffer open now ends faulted, asked from any thread: a
+    /// host-bridged collective's job, whose fence was just encoded in it,
+    /// is let go if the buffer faults before running the fence.
+    pub(crate) fn watch_open(&self) -> Result<Box<dyn Fn() -> bool + Send>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            struct Watched(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
+            // SAFETY: a command buffer's status is documented safe to read
+            // from any thread.
+            unsafe impl Send for Watched {}
+            let watched = Watched(self.buffer.borrow().clone());
+            Ok(Box::new(move || {
+                let watched = &watched;
+                matches!(watched.0.status(), MTLCommandBufferStatus::Error)
+            }))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Err(Fault::Deviceless)
+        }
+    }
+
+    /// Commits what is encoded so far and goes on in a fresh buffer without
+    /// waiting for any of it: a host-bridged collective's landing is held in
+    /// the buffer itself ([`super::host_service`]).
+    pub(crate) fn commit_ahead(&self) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if !self.flush()? {
+                return Err(Fault::Device {
+                    call: "commit_ahead",
+                    why: "cannot commit a frame while a blit pass is open".to_string(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Err(Fault::Deviceless)
+        }
+    }
+
     /// Commits work encoded so far in this frame and waits for GPU completion,
     /// opening a fresh command buffer for subsequent ops. Used by mid-graph
     /// unified-memory collectives (`AllReduce`/`AllGather`/`ReduceScatter`).
@@ -905,7 +1070,13 @@ impl Frame {
                 });
             }
             if let Some(buffer) = self.flushed.borrow().last().cloned() {
+                let since = std::time::Instant::now();
                 buffer.waitUntilCompleted();
+                crate::diag::clock::add(
+                    &crate::diag::clock::SYNC_NS,
+                    &crate::diag::clock::SYNC_N,
+                    since,
+                );
             }
             Ok(())
         }
@@ -927,6 +1098,7 @@ impl Frame {
             self.buffer
                 .get_mut()
                 .encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.event), next);
+            self.signalled = Some((ev.event.clone(), next));
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -973,6 +1145,62 @@ pub(crate) struct CommSharedEvent {
 unsafe impl Send for CommSharedEvent {}
 
 impl Context {
+    /// The shared word a host read's fence kernel publishes to, its host
+    /// address, and the next value to publish: the frames of this context
+    /// run in queue order, so the word only rises (wrapping).
+    pub(crate) fn host_fence(
+        &self,
+    ) -> Result<(&super::alloc::Buffer, std::ptr::NonNull<u32>, u32)> {
+        if self.host_fence.get().is_none() {
+            let word = super::alloc::Buffer::zeroed(self, 64)?;
+            let _ = self.host_fence.set(word);
+        }
+        let word = self.host_fence.get().expect("seated above");
+        let at = word.host_span(0, 4)?.cast::<u32>();
+        let value = self.host_fence_value.get().wrapping_add(1);
+        self.host_fence_value.set(value);
+        Ok((word, at, value))
+    }
+
+    /// The shared word the host stores a host-bridged collective's landing
+    /// to, its host address, and the next value to store: the GPU's await
+    /// kernel spins until the word reaches the value. Jobs land in the
+    /// order they were encoded, so the word only rises (wrapping).
+    pub(crate) fn host_landed(
+        &self,
+    ) -> Result<(&super::alloc::Buffer, std::ptr::NonNull<u32>, u32)> {
+        if self.host_landed.get().is_none() {
+            let word = super::alloc::Buffer::zeroed(self, 64)?;
+            let _ = self.host_landed.set(word);
+        }
+        let word = self.host_landed.get().expect("seated above");
+        let at = word.host_span(0, 4)?.cast::<u32>();
+        let value = self.host_landed_value.get().wrapping_add(1);
+        self.host_landed_value.set(value);
+        Ok((word, at, value))
+    }
+
+    /// The service that runs host-bridged collectives' exchanges, started
+    /// on first use.
+    pub(crate) fn host_service(&self) -> Result<&super::host_service::HostService> {
+        if self.host_service.get().is_none() {
+            let service = super::host_service::HostService::start().map_err(|e| Fault::Device {
+                call: "host collective service",
+                why: e.to_string(),
+            })?;
+            let _ = self.host_service.set(service);
+        }
+        Ok(self.host_service.get().expect("started above"))
+    }
+
+    /// The first host-bridged exchange that failed on the service, if one
+    /// did: a fire harvested after it did not get its result.
+    pub(crate) fn host_service_fault(&self) -> Option<String> {
+        self.host_service
+            .get()
+            .and_then(super::host_service::HostService::fault)
+    }
+
     /// Allocates a monotonic `MTLSharedEvent` for collective staging sync on
     /// Apple Silicon (`None` off-Apple).
     pub(crate) fn new_comm_shared_event(&self) -> Option<CommSharedEvent> {
@@ -1192,6 +1420,12 @@ impl Frame {
         #[cfg(target_vendor = "apple")]
         {
             let flushed = std::mem::take(self.flushed.get_mut());
+            // The shared event signalled last, nothing encoded after it.
+            let landing = if self.encoder.get_mut().is_none() && self.blit.is_none() {
+                self.signalled.take()
+            } else {
+                None
+            };
             #[cfg(feature = "fault-injection")]
             let injected = FAIL_NEXT.with(|next| next.replace(false));
             if let Some(on_done) = on_done {
@@ -1231,6 +1465,7 @@ impl Frame {
             Ok(Pending {
                 buffer: self.commit_buffer(),
                 flushed,
+                landing,
                 #[cfg(feature = "fault-injection")]
                 injected,
             })
@@ -1280,6 +1515,16 @@ pub struct Pending {
     /// The heads a flushed frame committed ahead of `buffer`.
     #[cfg(target_vendor = "apple")]
     flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// A shared event `buffer` signals as its last command, and the value:
+    /// what a wait reads before the buffer's completion. A pipeline stage's
+    /// buffers were seen reported complete ~750 ms after the GPU ran their
+    /// last command, in a fifth of its fires, while the event that command
+    /// signalled was seen at once.
+    #[cfg(target_vendor = "apple")]
+    landing: Option<(
+        Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+        u64,
+    )>,
     /// Answers as failed whatever the device did ([`fail_next_frame`]).
     #[cfg(all(target_vendor = "apple", feature = "fault-injection"))]
     injected: bool,
@@ -1350,10 +1595,14 @@ impl Pending {
     pub fn landed(&self) -> bool {
         #[cfg(target_vendor = "apple")]
         {
-            matches!(
-                self.buffer.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            )
+            use objc2_metal::MTLSharedEvent as _;
+            self.landing
+                .as_ref()
+                .is_some_and(|(event, value)| event.signaledValue() >= *value)
+                || matches!(
+                    self.buffer.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                )
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -1380,10 +1629,46 @@ impl Pending {
         }
     }
 
+    /// Each command buffer of the frame, heads then tail: its GPU start and
+    /// end on the host clock in µs, and its label.
+    #[must_use]
+    pub fn buffer_spans_us(&self) -> Vec<(u64, u64, String)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            self.flushed
+                .iter()
+                .chain([&self.buffer])
+                .map(|b| {
+                    let label = b.label().map(|l| l.to_string()).unwrap_or_default();
+                    (
+                        (b.GPUStartTime() * 1e6) as u64,
+                        (b.GPUEndTime() * 1e6) as u64,
+                        label,
+                    )
+                })
+                .collect()
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Vec::new()
+        }
+    }
+
     pub fn wait(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
-            self.buffer.waitUntilCompleted();
+            // The landing event where the frame signals one (or the buffer
+            // done, as an errored one signals nothing past its fault); else
+            // the buffer's completion.
+            match &self.landing {
+                Some((event, value)) => {
+                    use objc2_metal::MTLSharedEvent as _;
+                    while !self.landed() {
+                        let _ = event.waitUntilSignaledValue_timeoutMS(*value, 10);
+                    }
+                }
+                None => self.buffer.waitUntilCompleted(),
+            }
             #[cfg(feature = "fault-injection")]
             if self.injected {
                 return Err(Fault::Device {
@@ -1483,6 +1768,20 @@ pub(crate) fn nsstring(text: &str) -> Retained<NSString> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    #[test]
+    fn a_64_gib_host_gives_the_gpu_28_gib_and_a_128_gib_host_68() {
+        let gpu = |gib: u64| (gib << 30) - super::Context::host_kept(gib << 30);
+        assert_eq!(gpu(64), 28 << 30);
+        assert_eq!(gpu(128), 68 << 30);
+    }
+
+    #[test]
+    fn a_hosts_lend_room_leaves_it_what_it_keeps() {
+        let physical = super::Context::physical_memory();
+        let room = super::Context::host_lend_room().expect("the registry says");
+        assert!(room <= physical - super::Context::host_kept(physical));
+    }
+
     #[test]
     fn the_core_count_is_the_registrys_not_a_guess() {
         let ctx = super::Context::bind().expect("a Metal 4 device");

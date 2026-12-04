@@ -83,6 +83,20 @@ pub fn embed_tabled(
     )
 }
 
+/// The first row of the vocabulary a tensor-parallel rank's band of a
+/// vocab-split table holds: `rank` bands of `rows` before it, where the
+/// table holds fewer rows than the `vocab` it is gathered over (the trace
+/// cut it on its rows, each rank a band of equal rows, and sums the ranks'
+/// gathers with an all-reduce); 0 for a whole table.
+#[must_use]
+pub fn band_start(rows: u32, vocab: u32, rank: u32) -> u32 {
+    if rows > 0 && rows < vocab {
+        rank.saturating_mul(rows)
+    } else {
+        0
+    }
+}
+
 /// A tensor-parallel rank's band of a vocab-split embedding table (`table`
 /// holds `local` rows of the vocabulary from rank `rank`'s offset): a token
 /// in the band lands its row, any other lands zeros, which the following
@@ -198,7 +212,12 @@ pub fn embed_concat(
 /// bound (a mapped checkpoint's pages), not copied; or, where `rows` names
 /// the weight cache's row tables of its codes and its exponents, through
 /// them (a block of rows in a pool slot, or in the table's own copy), the
-/// planes then unbound.
+/// planes then unbound. A tensor-parallel rank's band of a vocab-split table
+/// holds rows `offset..offset + vocab` of the vocabulary: an id in the band
+/// lands its row (`id - offset`), any other zeros, which the all-reduce the
+/// trace places after the gather sums over the ranks into the whole one
+/// (`offset` 0: the whole table, as [`embed_vocab_shard`] is for bf16).
+#[allow(clippy::too_many_arguments)]
 pub fn embed_concat_mxfp8(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -206,6 +225,7 @@ pub fn embed_concat_mxfp8(
     exps: Tensor,
     rows: Option<(RowTable, RowTable)>,
     vocab: u32,
+    offset: u32,
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed(mxfp8)";
@@ -274,6 +294,7 @@ pub fn embed_concat_mxfp8(
             block_rows,
             hits,
             counting,
+            stated(OP, offset)?.arg(),
         ],
     )
 }
@@ -361,6 +382,7 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     let entry = dtype_dispatch!(OP, y.dtype, {
         Bf16 => "place_cols_bfloat16",
         F32 => "place_cols_float32",
+        I32 => "place_cols_int32",
     });
     let total: u32 = xs.iter().map(|x| x.width).sum();
     if total != y.width || xs.iter().any(|x| x.dtype != y.dtype || x.rows < y.rows) {

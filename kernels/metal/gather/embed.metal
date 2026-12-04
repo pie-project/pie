@@ -92,6 +92,9 @@ inline float mx_e8m0(uchar s) {
   return as_type<float>(s == 0 ? uint(1) << 22 : uint(s) << 23);
 }
 
+// `offset`: a tensor-parallel rank's band of a vocab-split table holds rows
+// `[offset, offset + vocab)` of the vocabulary; an id outside its band lands
+// zeros, which the all-reduce after sums over the ranks (0: the whole table).
 template <typename T>
 [[kernel]] void embed_concat_mxfp8(
     const device int* ids           [[buffer(0)]],
@@ -105,13 +108,14 @@ template <typename T>
     const constant int& block_rows  [[buffer(8)]],
     device atomic_uint* hits        [[buffer(9)]],
     const constant int& counting    [[buffer(10)]],
+    const constant int& offset      [[buffer(11)]],
     uint2 tid [[thread_position_in_grid]]) {
   const int c = int(tid.x);
   if (c >= hidden) {
     return;
   }
   const size_t n = size_t(tid.y);
-  const int raw = ids[n];
+  const int raw = ids[n] - offset;
   const size_t at = n * size_t(hidden) + size_t(c);
   if (raw < 0 || raw >= vocab) {
     y[at] = T(0);
@@ -137,7 +141,7 @@ template <typename T>
 template [[host_name("embed_concat_mxfp8_bfloat16")]] [[kernel]] void embed_concat_mxfp8<bfloat>(
     const device int*, const device uchar*, const device uchar*, device bfloat*,
     const constant int&, const constant int&, const device RowAt*, const device RowAt*,
-    const constant int&, device atomic_uint*, const constant int&, uint2);
+    const constant int&, device atomic_uint*, const constant int&, const constant int&, uint2);
 
 // A tensor-parallel rank's band of a vocab-split table: this rank holds rows
 // `[offset, offset + local)` of the vocabulary. A token in the band lands its

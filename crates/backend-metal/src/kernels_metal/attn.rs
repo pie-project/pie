@@ -3541,3 +3541,103 @@ pub mod pool {
         )
     }
 }
+
+/// DeepSeek's window attention with its sinks (`attn.window_sink`): each row
+/// reads the `window` keys of its lane ending at `positions` (a DSpark
+/// block's rows each the window ending at its block's last key, whatever its
+/// own position), each head's sink in the denominator. The paged decode's
+/// read, its sink folded in, no mask.
+#[allow(clippy::too_many_arguments)]
+pub fn window_sink(
+    ctx: &Ctx<'_>,
+    q: Tensor,
+    positions: Tensor,
+    request_of_token: Tensor,
+    pool: &KvPool,
+    sink: Tensor,
+    window: u32,
+    head_dim: u32,
+    sm_scale: f32,
+    o: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.window_sink";
+    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    if pool.keys.dtype != Dtype::Bf16 || q8::enabled(pool, head_dim) {
+        return Err(refuse(OP, "a DSpark window reads a bf16 kv pool"));
+    }
+    if head_dim != 512 {
+        return Err(refuse(
+            OP,
+            format!("a DSpark window is read at head_dim 512, not {head_dim}"),
+        ));
+    }
+    let entry = match sink.dtype {
+        Dtype::F32 => "sdpa_paged_window_sink_bfloat16_f32_d_512",
+        Dtype::Bf16 => "sdpa_paged_window_sink_bfloat16_d_512",
+        other => {
+            return Err(Error::DtypeUnsupported {
+                op: OP,
+                dtype: other,
+            });
+        }
+    };
+    let shape = Paged::of(OP, q, pool, Some(window), true, head_dim)?;
+    if sink.rows.saturating_mul(sink.width) != shape.q_heads {
+        return Err(refuse(OP, "a window's sinks are one a query head"));
+    }
+    let mut args = vec![
+        q.arg(),
+        pool.keys.arg(),
+        pool.values.arg(),
+        o.arg_mut(),
+        stated(OP, shape.gqa)?.arg(),
+        positions.arg(),
+        request_of_token.arg(),
+        pool.page_indices.arg(),
+        pool.page_indptr.arg(),
+        pool.page_size.arg(),
+        stated(OP, shape.kv_heads)?.arg(),
+        sm_scale.arg(),
+        shape.window.arg(),
+        sink.arg(),
+    ];
+    args.extend(pool.page_args());
+    ctx.fire(
+        Fire::at(FILE, entry)
+            .page_strides(pool.page_stride)
+            .apply(Grid::of(
+                vector_grid(OP, shape.q_heads, shape.rows)?,
+                [SDPA_THREADS, 1, 1],
+            )),
+        &args,
+    )
+}
+
+/// Each row's lane's last key position in `pool` (`attn.kv_ends`): its kv
+/// extent less one, `last_page_lens` its lanes' last pages' depths; -1 for a
+/// row of no lane.
+pub fn kv_ends(
+    ctx: &Ctx<'_>,
+    request_of_token: Tensor,
+    pool: &KvPool,
+    last_page_lens: Tensor,
+    ends: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.kv_ends";
+    let rows = ends.rows.min(request_of_token.rows);
+    if rows == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at("attn/kv_write.metal", "attn_kv_ends")
+            .apply(Grid::of([rows.div_ceil(64) * 64, 1, 1], [64, 1, 1])),
+        &[
+            request_of_token.arg(),
+            pool.page_indptr.arg(),
+            last_page_lens.arg(),
+            pool.page_size.arg(),
+            ends.arg_mut(),
+            stated(OP, rows)?.arg(),
+        ],
+    )
+}

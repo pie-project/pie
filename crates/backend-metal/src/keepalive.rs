@@ -70,6 +70,7 @@ impl KeepAlive {
         // ruling: what the keepalive kernel writes nothing anyone reads into.
         let sink = crate::device::Buffer::zeroed(device, 256)?;
         let iters: u32 = crate::diag::on().keepalive_iters.unwrap_or(DEFAULT_ITERS);
+        let linger = LINGER_MS;
         let (last_t, stop_t, busy_t) = (Arc::clone(&last), Arc::clone(&stop), Arc::clone(&busy));
         let carry = Carry {
             queue,
@@ -86,7 +87,7 @@ impl KeepAlive {
                     }
                     let now = epoch.elapsed().as_millis() as u64;
                     let last = last_t.load(Ordering::Relaxed);
-                    if now.saturating_sub(last) > LINGER_MS {
+                    if now.saturating_sub(last) > linger {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         continue;
                     }

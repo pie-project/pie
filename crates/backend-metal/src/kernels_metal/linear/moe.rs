@@ -734,6 +734,28 @@ pub fn count_routes(ctx: &Ctx<'_>, routes: Tensor, hits: Tensor) -> Result<(), E
     )
 }
 
+/// Rebases `routes` in place into a tensor-parallel rank's band of an
+/// expert-cut bank, experts `[start, start + local)`: a route into the band
+/// names its expert as the rank holds it, any other is dropped (-1), which
+/// a select lands as a zero row.
+pub fn band_routes(ctx: &Ctx<'_>, routes: Tensor, start: u32, local: u32) -> Result<(), Error> {
+    const OP: &str = "linear.moe_routes_band";
+    let n = routes.rows.saturating_mul(routes.width);
+    if n == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at(ROUTE_FILE, "moe_routes_band")
+            .apply(Grid::of([n.div_ceil(256) * 256, 1, 1], [256, 1, 1])),
+        &[
+            routes.arg_mut(),
+            stated(OP, n)?.arg(),
+            stated(OP, start)?.arg(),
+            stated(OP, local)?.arg(),
+        ],
+    )
+}
+
 fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static str, Error> {
     match (bank.affine(), bank.group, bank.bits) {
         (true, 64, 8) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_8"),

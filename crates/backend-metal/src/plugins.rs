@@ -93,6 +93,9 @@ pub struct LoadedMetalPacks {
     specs: Vec<KernelSpec>,
     /// Index into `self.specs` for every non-`fused.*` primitive `PoemConfigure` spec.
     primitive_specs: HashMap<String, usize>,
+    /// Index into `self.specs` of each symbol's first spec: what a cover's
+    /// call names (see [`Self::spec_of`]).
+    by_symbol: HashMap<String, usize>,
     slots: HashMap<String, SlotNames>,
     /// Plans by [`plan_key`]: one per call site's shapes and attributes, never
     /// one per spec (two norms of one symbol run different plans).
@@ -129,7 +132,9 @@ impl LoadedMetalPacks {
             });
         }
         let mut primitive_specs = HashMap::new();
+        let mut by_symbol = HashMap::new();
         for (idx, spec) in specs.iter().enumerate() {
+            by_symbol.entry(spec.symbol.clone()).or_insert(idx);
             if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
                 let entry = slots.entry(spec.symbol.clone()).or_default();
                 if !spec.ins.is_empty() {
@@ -151,6 +156,7 @@ impl LoadedMetalPacks {
         Self {
             specs: specs.to_vec(),
             primitive_specs,
+            by_symbol,
             slots,
             plans: Mutex::new(HashMap::new()),
             dev,
@@ -218,10 +224,10 @@ impl LoadedMetalPacks {
         let Some(call) = cand.call.as_ref() else {
             return Ok(false);
         };
-        let spec_idx = bid.0 as usize;
-        let Some(spec) = self.specs.get(spec_idx) else {
+        let Some(spec_idx) = self.spec_of(bid, call) else {
             return Ok(false);
         };
+        let spec = &self.specs[spec_idx];
         let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
             return Ok(false);
         };
@@ -248,6 +254,24 @@ impl LoadedMetalPacks {
             rows,
             PrimitiveMeta::default(),
         )
+    }
+
+    /// The spec of this catalog a cover bound to `bid` runs: `bid` indexes
+    /// the catalog the trace was annotated against (`CompiledCatalog::specs`),
+    /// which a load filters (its chip's `fuse.*` flags) or overlays, so it
+    /// names a spec here only where the symbols agree; else the call's
+    /// symbol does. A foreign index read as this catalog's would launch
+    /// another kernel's configure over the call's operands.
+    fn spec_of(&self, bid: poem_ir::BindingId, call: &BoundCall) -> Option<usize> {
+        let at = bid.0 as usize;
+        if self
+            .specs
+            .get(at)
+            .is_some_and(|spec| spec.symbol == call.symbol)
+        {
+            return Some(at);
+        }
+        self.by_symbol.get(call.symbol.as_str()).copied()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1134,6 +1158,60 @@ mod tests {
                 "{symbol} is declared for a Rust arm none has"
             );
         }
+    }
+
+    /// A cover's binding indexes the catalog its trace was annotated against,
+    /// and a load annotates against a filtered one (its chip's `fuse.*`
+    /// flags) whose indices are not this pack's: the
+    /// cover runs its own symbol's kernel whatever the load dropped before
+    /// it, never the kernel this pack holds at that index.
+    #[test]
+    fn a_cover_bound_against_a_filtered_catalog_runs_its_own_kernel() {
+        use poem::ops::elemwise;
+        use poem::pattern::template;
+        let packs = LoadedMetalPacks::builtin();
+        let trace = template(|p| {
+            let streams = p.rows("streams", 4 * 64);
+            let mixes = p.value(
+                "mixes",
+                poem_ir::Ty::Tensor {
+                    shape: vec![poem_ir::Dim::Tokens, poem_ir::Dim::Const(24)],
+                    dtype: Dtype::F32,
+                },
+            );
+            let scale = poem::Weight::sym("scale", [3], Dtype::F32);
+            let base = poem::Weight::sym("base", [24], Dtype::F32);
+            elemwise::hc_gates(&mixes, &streams, &scale, &base, 4, 1e-6, 2.0, 20);
+        })
+        .trace;
+        // Every fused kernel but the one this trace takes dropped, as a
+        // chip's `fuse.*` flags may drop them.
+        let catalog = crate::catalog()
+            .filtered(|spec| !spec.symbol.starts_with("fused.") || spec.symbol == "fused.hc_gates");
+        let fused = poem_compiler::fuse::select::annotate_specs(
+            trace,
+            &catalog,
+            &std::collections::BTreeMap::new(),
+        );
+        let cand = fused
+            .covers
+            .iter()
+            .flat_map(|cover| cover.candidates.iter())
+            .find(|cand| {
+                cand.call
+                    .as_ref()
+                    .is_some_and(|call| call.symbol == "fused.hc_gates")
+            })
+            .expect("the gates are covered");
+        let (Binding::Pack(bid), Some(call)) = (cand.binding, cand.call.as_ref()) else {
+            panic!("a pack binding with its call");
+        };
+        assert_ne!(
+            packs.specs[bid.0 as usize].symbol, call.symbol,
+            "the filtered catalog renumbers the spec"
+        );
+        let at = packs.spec_of(bid, call).expect("the pack holds the symbol");
+        assert_eq!(packs.specs[at].symbol, "fused.hc_gates");
     }
 
     /// Every `.metal` file a built-in Metal manifest names (as `source = ...`

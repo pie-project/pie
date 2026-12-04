@@ -6,7 +6,14 @@ use crate::run::{Run, TiledFold};
 
 impl DispatchLinear for Run<'_> {
     fn dispatch(&mut self, op: &Linear) -> Result<(), KernelError> {
-        let ran = self.linear(op);
+        let mut ran = self.linear(op);
+        if ran.is_ok()
+            && let Linear::MoeRoute {
+                routes, experts, ..
+            } = op
+        {
+            ran = self.band_routes(*routes, *experts);
+        }
         self.settled(ran).map_err(crate::error::kernel)
     }
 }
@@ -816,6 +823,12 @@ impl Run<'_> {
     }
 
     fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_metal::Error> {
+        // A routed bank whose experts the pool does not all seat has the
+        // experts this fire routes to seated first: its select reads slots
+        // only, never a window over the serving file.
+        if let Linear::MoeSelect { bank, routes, .. } = op {
+            self.fill_routed(*bank, *routes)?;
+        }
         // The register expert tiles' grouping landed the riding shared
         // expert's gate.
         if let Linear::Matmul { y, .. } = op
@@ -1665,5 +1678,191 @@ impl Run<'_> {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }
+    }
+}
+
+impl Run<'_> {
+    /// The ids `value` holds, read back to the host for a ring fill, where
+    /// this walk has not read the same value at the same place already
+    /// (`Run::seat_once`); a dry walk only builds the readback's pipeline.
+    pub(crate) fn ring_ids(
+        &self,
+        op: &'static str,
+        value: poem_ir::ValueId,
+    ) -> Result<Option<Vec<i32>>, crate::kernels_metal::Error> {
+        let t = self.tensor(value)?;
+        let count = t.rows as usize * t.width as usize;
+        if count == 0 {
+            return Ok(None);
+        }
+        if self.is_dry() {
+            let staged = crate::kernels_metal::Tensor::new(
+                self.host_staged((count * 4) as u64)?,
+                t.rows,
+                t.width,
+                t.dtype,
+            );
+            crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], staged)?;
+            self.host_read_dry(staged)?;
+            return Ok(None);
+        }
+        if self.seat_once(value) {
+            return Ok(None);
+        }
+        let bytes = self.host_read(op, t, count * 4)?;
+        Ok(Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_le_bytes(*b))
+                .collect(),
+        ))
+    }
+
+    /// A tensor-parallel rank's routes over a bank the ranks cut by its
+    /// experts, rebased into the rank's band: the selects reading `routes`
+    /// read a bank of fewer experts than the `experts` the routes name, the
+    /// rank's even share of them, `[rank * local, (rank + 1) * local)` (as a
+    /// vocab-split table's band is read, `gather::band_start`). A route to
+    /// an expert another rank holds is dropped, its rows zero, so the ranks'
+    /// routed rows sum to the whole; the fill seats the band's experts alone.
+    fn band_routes(
+        &self,
+        routes: poem_ir::ValueId,
+        experts: u32,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "linear.moe_route";
+        let mut local = None;
+        for &at in self.readers_of(routes) {
+            let Some(poem_ir::Operation::Linear(Linear::MoeSelect { bank, .. })) =
+                self.nodes().get(at as usize).map(|n| &n.op)
+            else {
+                continue;
+            };
+            let held = self.const_dim(*bank, 0).unwrap_or(experts);
+            match local {
+                None => local = Some(held),
+                Some(seen) if seen == held => {}
+                Some(seen) => {
+                    return Err(crate::kernels_metal::Error::Backend {
+                        op: OP,
+                        detail: format!(
+                            "the selects over one set of routes read banks of {seen} and \
+                             {held} experts"
+                        ),
+                    });
+                }
+            }
+        }
+        let Some(local) = local.filter(|held| *held < experts) else {
+            return Ok(());
+        };
+        if local == 0 || !experts.is_multiple_of(local) || self.tp_rank() >= experts / local {
+            return Err(crate::kernels_metal::Error::Backend {
+                op: OP,
+                detail: format!(
+                    "rank {} holds {local} of {experts} experts, no even band of them",
+                    self.tp_rank()
+                ),
+            });
+        }
+        linear::moe::band_routes(
+            self.ctx(),
+            self.tensor(routes)?,
+            self.tp_rank() * local,
+            local,
+        )
+    }
+
+    fn weight_param(&self, id: poem_ir::ValueId) -> Option<usize> {
+        match self.values().get(id.0 as usize).map(|d| &d.def) {
+            Some(poem_ir::Def::Weight(param)) => Some(*param as usize),
+            _ => None,
+        }
+    }
+
+    /// Seats the experts this fire's `routes` name of routed bank `bank`,
+    /// where its select must have them seated first ([`crate::run::ExpertFill`]):
+    /// the routes are read back to the host, every earlier part of the fire
+    /// landed, so the fill reuses no slot a frame in flight reads. CUDA's
+    /// staged experts read their routes the same way
+    /// (`engine::chunk::routed_experts`).
+    fn fill_routed(
+        &self,
+        bank: poem_ir::ValueId,
+        routes: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "linear.moe_select";
+        let Some(fill) = self.expert_fill() else {
+            return Ok(());
+        };
+        let Some(param) = self.weight_param(bank) else {
+            return Ok(());
+        };
+        let Some(experts) = fill.experts(param) else {
+            return Ok(());
+        };
+        // The layer's other bank over the same routes finds its experts
+        // seated with the first (a slot holds every bank of its layer).
+        let Some(picked) = self.ring_ids(OP, routes)? else {
+            return Ok(());
+        };
+        let named = engine::chunk::routed_experts(&picked, experts);
+        if crate::diag::on().route_trace {
+            eprintln!("[route p={param} of={experts} e={named:?}]");
+        }
+        if named.is_empty() {
+            return Ok(());
+        }
+        crate::run::seat_routed(fill, param, &named)
+            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
+    }
+
+    /// Seats the rows this fire's `ids` name of ring-filled table `table`
+    /// (gathered over a vocabulary of `vocab` rows) before its gather reads
+    /// them: of a tensor-parallel rank's band of a vocab-split table, the
+    /// rows of its band, each id read past the band's start as the gather
+    /// reads it (`gather::band_start`).
+    pub(crate) fn fill_rows(
+        &self,
+        ids: poem_ir::ValueId,
+        table: poem_ir::ValueId,
+        vocab: u32,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "gather.embed";
+        let Some(fill) = self.expert_fill() else {
+            return Ok(());
+        };
+        let Some(param) = self.weight_param(table) else {
+            return Ok(());
+        };
+        let Some(rows) = fill.rows(param) else {
+            return Ok(());
+        };
+        let Some(picked) = self.ring_ids(OP, ids)? else {
+            return Ok(());
+        };
+        let start = crate::kernels_metal::gather::band_start(
+            u32::try_from(rows).unwrap_or(u32::MAX),
+            vocab,
+            self.tp_rank(),
+        );
+        let picked: Vec<i32> = match i32::try_from(start) {
+            Ok(0) => picked,
+            Ok(start) => picked.iter().map(|id| id.saturating_sub(start)).collect(),
+            // A band past what an i32 id names holds none of them.
+            Err(_) => Vec::new(),
+        };
+        let since = std::time::Instant::now();
+        let r = fill
+            .fill_rows(param, &picked)
+            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail });
+        crate::diag::clock::add(
+            &crate::diag::clock::ROWS_NS,
+            &crate::diag::clock::ROWS_N,
+            since,
+        );
+        r
     }
 }

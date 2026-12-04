@@ -213,6 +213,7 @@ impl Sparse {
             );
         }
         ticks.dirty = true;
+        crate::diag::clock::MAP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Signal the timeline past every remap issued so far and wait for it.
@@ -220,6 +221,7 @@ impl Sparse {
     /// Returns the value the timeline reached, which is what a buffer
     /// records as its fence. Idempotent when nothing was issued.
     pub(crate) fn flush(&self) -> Result<u64> {
+        let since = std::time::Instant::now();
         let value = {
             let mut ticks = self.ticks();
             if !ticks.dirty {
@@ -242,6 +244,11 @@ impl Sparse {
             });
         }
         self.ticks().landed = value;
+        crate::diag::clock::add(
+            &crate::diag::clock::MAPF_NS,
+            &crate::diag::clock::MAPF_N,
+            since,
+        );
         Ok(value)
     }
 

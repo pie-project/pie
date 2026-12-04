@@ -198,6 +198,96 @@ pub(crate) struct HostStaging<'c> {
     pub ran: &'c std::cell::Cell<u64>,
 }
 
+/// What seats a routed bank's experts by a fire's routes before its select
+/// reads them, where the pool does not seat every expert of the bank: no
+/// GPU read on Metal reaches a window over the serving file past memory, so
+/// a layer whose experts are not all seated is filled from the file first
+/// (CUDA's staged experts, on the weight cache's floor ring).
+pub(crate) trait ExpertFill {
+    /// The experts of routed bank `param`, where its select must have the
+    /// experts its routes name seated first; `None` where every expert is
+    /// seated, or no cache streams it.
+    fn experts(&self, param: usize) -> Option<u32>;
+    /// Seats `experts` (ascending, each once) of bank `param` and points its
+    /// table at them: every earlier part of this fire has landed.
+    fn fill(&self, param: usize, experts: &[i32]) -> std::result::Result<(), String>;
+    /// The first of `experts` (bank `param`'s, just filled) a piece of
+    /// which no slot holds: the host's record of the seats, so a select
+    /// never reads past every slot.
+    fn unseated(&self, param: usize, experts: &[i32]) -> Option<i32>;
+    /// The rows of table `param`, where a gather must have the rows its ids
+    /// name seated first (a ring-filled table); `None` otherwise.
+    fn rows(&self, param: usize) -> Option<u64>;
+    /// Seats the blocks of table `param` the rows `ids` name, refusing by
+    /// name where any is left without a slot.
+    fn fill_rows(&self, param: usize, ids: &[i32]) -> std::result::Result<(), String>;
+}
+
+/// Seats `experts` of routed bank `param` through `fill` and refuses, naming
+/// the expert, where any is left without a slot: a select reads a fire's
+/// routed experts from slots only, never a window over the serving file.
+pub(crate) fn seat_routed(
+    fill: &dyn ExpertFill,
+    param: usize,
+    experts: &[i32],
+) -> std::result::Result<(), String> {
+    let since = std::time::Instant::now();
+    fill.fill(param, experts)?;
+    crate::diag::clock::add(
+        &crate::diag::clock::FILL_NS,
+        &crate::diag::clock::FILL_N,
+        since,
+    );
+    match fill.unseated(param, experts) {
+        None => Ok(()),
+        Some(expert) => Err(format!(
+            "the select of routed bank param {param} reads expert {expert}, which no slot holds \
+             after its fill: a fire's routed experts are read from slots only, never a window \
+             over the serving file"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::{ExpertFill, seat_routed};
+
+    /// A fill that seats every expert but `drops`.
+    struct Fill {
+        drops: Option<i32>,
+    }
+
+    impl ExpertFill for Fill {
+        fn experts(&self, _: usize) -> Option<u32> {
+            Some(8)
+        }
+        fn fill(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn unseated(&self, _: usize, experts: &[i32]) -> Option<i32> {
+            experts.iter().copied().find(|e| Some(*e) == self.drops)
+        }
+        fn rows(&self, _: usize) -> Option<u64> {
+            None
+        }
+        fn fill_rows(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_routed_expert_left_without_a_slot_is_refused_by_name() {
+        assert!(seat_routed(&Fill { drops: None }, 7, &[1, 3, 6]).is_ok());
+        let refused = seat_routed(&Fill { drops: Some(3) }, 7, &[1, 3, 6]).unwrap_err();
+        assert!(
+            refused.contains("param 7") && refused.contains("expert 3"),
+            "{refused}"
+        );
+        // An expert the fire does not route to is not asked after.
+        assert!(seat_routed(&Fill { drops: Some(4) }, 7, &[1, 3, 6]).is_ok());
+    }
+}
+
 pub struct Run<'c> {
     ctx: &'c Ctx<'c>,
 
@@ -238,6 +328,13 @@ pub struct Run<'c> {
     /// blits a private operand through: the device that mints it and the
     /// buffer it keeps across fires.
     host_staging: Option<HostStaging<'c>>,
+    /// What seats a routed bank's experts by this fire's routes
+    /// ([`ExpertFill`]); `None` where the pool seats every expert.
+    expert_fill: Option<&'c dyn ExpertFill>,
+    /// The routes (value, region, run, tail) whose experts were seated last:
+    /// a slot holds every bank of its layer, so the layer's other selects
+    /// over the same routes need no second readback.
+    seated_routes: std::cell::Cell<Option<(u32, u32, u32, bool)>>,
     /// The tensor-parallel group this walk's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'c crate::tp::TpGroup>,
@@ -423,6 +520,8 @@ impl<'c> Run<'c> {
             dry: false,
             host_comm: None,
             host_staging: None,
+            expert_fill: None,
+            seated_routes: std::cell::Cell::new(None),
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -482,6 +581,30 @@ impl<'c> Run<'c> {
         self
     }
 
+    /// Attaches what seats a routed bank's experts by this fire's routes
+    /// before its select reads them ([`ExpertFill`]).
+    #[must_use]
+    pub(crate) fn with_expert_fill(mut self, fill: Option<&'c dyn ExpertFill>) -> Self {
+        self.expert_fill = fill;
+        self
+    }
+
+    pub(crate) fn expert_fill(&self) -> Option<&'c dyn ExpertFill> {
+        self.expert_fill
+    }
+
+    /// Marks `routes` seated at the walk's place, answering whether they
+    /// already were (see `seated_routes`).
+    pub(crate) fn seat_once(&self, routes: ValueId) -> bool {
+        let key = (
+            routes.0,
+            self.place.region.get(),
+            self.place.run.get(),
+            self.place.tail.get(),
+        );
+        self.seated_routes.replace(Some(key)) == Some(key)
+    }
+
     /// A shared (host-visible) buffer of at least `bytes`, bound: the handle
     /// a host-bridged collective stages a private operand through.
     pub(crate) fn host_staged(&self, bytes: u64) -> Ran<u32> {
@@ -492,6 +615,20 @@ impl<'c> Run<'c> {
                     .to_string(),
             )
         })?;
+        if staging
+            .slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|buf| buf.bytes() < bytes)
+        {
+            // A host collective's job may still read the staging it grows
+            // out of (`host_staged_regions`): the queue drains first.
+            self.ctx().sync_for_host().map_err(|e| {
+                run_fault(format!(
+                    "draining before host collective staging grows: {e}"
+                ))
+            })?;
+        }
         let mut slot = staging.slot.borrow_mut();
         if slot.as_ref().is_none_or(|buf| buf.bytes() < bytes) {
             *slot = Some(
@@ -506,6 +643,73 @@ impl<'c> Run<'c> {
             .map_err(|fault| run_fault(format!("host collective staging: {fault}")))
     }
 
+    /// Regions of the shell's shared staging of at least each of `sizes`
+    /// bytes, bound, with their host addresses: a host-bridged collective's
+    /// operand, result and the result's coherent copy. Every collective's
+    /// regions start at the same place: the GPU runs one's landing before
+    /// the next one's staging, and the service runs them in that order.
+    /// Staging that must grow is replaced only once the queue has drained
+    /// (no job or frame in flight reads the old one).
+    pub(crate) fn host_staged_regions(
+        &self,
+        sizes: &[u64],
+    ) -> Ran<Vec<(u32, crate::device::host_service::HostPtr)>> {
+        const ALIGN: u64 = 256;
+        let staging = self.host_staging.as_ref().ok_or_else(|| {
+            run_fault("a host-bridged collective has no shared staging".to_string())
+        })?;
+        let at: Vec<u64> = sizes
+            .iter()
+            .scan(0u64, |end, &len| {
+                let start = *end;
+                *end = start + len.div_ceil(ALIGN).max(1) * ALIGN;
+                Some(start)
+            })
+            .collect();
+        let total = at.last().copied().unwrap_or(0)
+            + sizes.last().copied().unwrap_or(0).div_ceil(ALIGN).max(1) * ALIGN;
+        if staging
+            .slot
+            .borrow()
+            .as_ref()
+            .is_none_or(|buf| buf.bytes() < total)
+        {
+            if staging.slot.borrow().is_some() {
+                self.ctx().sync_for_host().map_err(|e| {
+                    run_fault(format!(
+                        "draining before host collective staging grows: {e}"
+                    ))
+                })?;
+            }
+            *staging.slot.borrow_mut() = Some(
+                crate::device::Buffer::zeroed(staging.device, total.max(1 << 20))
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?,
+            );
+        }
+        let slot = staging.slot.borrow();
+        let buf = slot.as_ref().expect("staging seated above");
+        at.iter()
+            .zip(sizes)
+            .map(|(&start, &len)| {
+                let len = len.div_ceil(ALIGN).max(1) * ALIGN;
+                let handle = self
+                    .handles
+                    .bind(buf, start, len)
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?;
+                let host = buf
+                    .host_span(start, len)
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?;
+                Ok((handle, crate::device::host_service::HostPtr(host)))
+            })
+            .collect()
+    }
+
+    /// The device whose fence word a host read waits on, where this walk
+    /// stages host collectives.
+    pub(crate) fn host_staging_device(&self) -> Option<&'c crate::device::Context> {
+        self.host_staging.as_ref().map(|staging| staging.device)
+    }
+
     /// One more host-bridged collective run by this walk (a host round trip).
     pub(crate) fn note_host_bridged(&self) {
         if let Some(staging) = self.host_staging.as_ref() {
@@ -517,6 +721,13 @@ impl<'c> Run<'c> {
     #[must_use]
     pub(crate) fn host_comm_active(&self) -> bool {
         self.host_comm.is_some()
+    }
+
+    /// The attached host-bridged `comm` handle, shared, for an exchange run
+    /// off this thread.
+    #[must_use]
+    pub(crate) fn host_comm_shared(&self) -> Option<std::sync::Arc<comm::HostBridge>> {
+        self.host_comm.clone()
     }
 
     /// Returns the attached host-bridged `comm` handle, if any.
@@ -2238,6 +2449,40 @@ impl<'c> Run<'c> {
             last_page_len,
             ..built
         })
+    }
+
+    /// Each lane's keys on its last page of cache row `cache`, as the cache's
+    /// own page table states them (the window's lanes).
+    pub(crate) fn last_page_lens(&self, cache: ValueId) -> Ran<Tensor> {
+        let table = match self.values.get(cache.0 as usize).map(|v| &v.def) {
+            Some(Def::Cache(row)) => self
+                .caches
+                .tables
+                .get(*row as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(0),
+            _ => {
+                return Err(run_fault(format!(
+                    "value {} is not a cache row; its lanes' last pages are a cache's",
+                    cache.0
+                )));
+            }
+        };
+        match &self.window()?.gathered {
+            Some(gathered) => gathered
+                .page_tables
+                .get(table)
+                .map(|seat| seat.last_page_lens)
+                .ok_or_else(|| {
+                    run_fault(format!("the gathered window binds no page table {table}"))
+                }),
+            None => {
+                let lens = self.geometry_of(cache.0 as usize, GeomKind::LastPageLen, table)?;
+                let span = self.window()?.span;
+                self.slice(lens, span.lane_offset, span.lanes)
+            }
+        }
     }
 
     pub(crate) fn pool_state(&self, pages: ValueId) -> Ran<Option<PoolSlabs>> {

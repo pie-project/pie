@@ -741,9 +741,13 @@ constant constexpr uint kMaxExperts = 1024;
     uint2 gid                  [[thread_position_in_grid]]) {
     if (gid.x >= width || gid.y >= rows) return;
     const int at = inv[gid.y];
-
-    if (at < 0) return;
     const uint pitch = out_pitch != 0u ? out_pitch : width;
+    // A dropped route (no expert, or one another rank holds) lands a zero
+    // row, as an unsorted select lands it.
+    if (at < 0) {
+        out[uint(gid.y) * pitch + gid.x] = bfloat(0);
+        return;
+    }
     out[uint(gid.y) * pitch + gid.x] = sorted[uint(at) * width + gid.x];
 }
 
@@ -782,6 +786,8 @@ constant constexpr uint kMaxExperts = 1024;
   float acc = 0.0f;
   for (uint e = 0; e < k; ++e) {
     const size_t at = base + size_t(e);
+    // A dropped route's row is zero: no term.
+    if (inv[at] < 0) continue;
     acc += expert_weights[at] * float(y[size_t(inv[at]) * size_t(width) + size_t(c)]);
   }
   out[size_t(row) * size_t(width) + size_t(c)] = static_cast<bfloat>(acc);
@@ -842,4 +848,20 @@ constant constexpr uint kMaxExperts = 1024;
   if (e >= 0 && uint(e) < experts) {
     atomic_fetch_add_explicit(&hits[e], 1u, memory_order_relaxed);
   }
+}
+
+// A tensor-parallel rank's band of an expert-cut bank: it holds experts
+// `[start, start + local)`. Each route is rebased into the band, a route to
+// an expert another rank holds dropped (-1), which its selects land as a
+// zero row: the ranks' rows summed are the routed rows.
+[[kernel]] void moe_routes_band(device int *routes [[buffer(0)]],
+                                constant uint &n [[buffer(1)]],
+                                constant uint &start [[buffer(2)]],
+                                constant uint &local [[buffer(3)]],
+                                uint at [[thread_position_in_grid]]) {
+  if (at >= n)
+    return;
+  const int e = routes[at];
+  const uint off = uint(e) - start;
+  routes[at] = e >= 0 && off < local ? int(off) : -1;
 }

@@ -271,6 +271,166 @@ pub fn fold(
     )
 }
 
+/// The streams `fold_norm_project` and `gates_shifted_norm` serve (hc.metal's
+/// `HC_PRE_M`).
+const PRE_STREAMS: u32 = 4;
+
+/// The fold a Single-Pass pre-mix opens on: the sublayer output `x` folded
+/// into the streams by the previous gates, landed in `folded`.
+#[derive(Clone, Copy)]
+pub struct Fold {
+    pub x: Tensor,
+    pub post_mix: Tensor,
+    pub comb_mix: Tensor,
+    pub folded: Tensor,
+}
+
+/// `fused.hc_fold_pre_shifted`'s (with `fold`) or `fused.hc_pre_shifted`'s
+/// first launch: the streams' unscaled RMS norm projected through `plane`
+/// into `mixes`, a threadgroup a row's mix, in the reduction orders of
+/// [`fold`], [`rmsnorm_f32`] and [`project`].
+pub fn fold_norm_project(
+    ctx: &Ctx<'_>,
+    fold: Option<Fold>,
+    streams: Tensor,
+    plane: Tensor,
+    stream_count: u32,
+    eps: f32,
+    mixes: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "fused.hc_pre_shifted";
+    let entry = dtype_dispatch!(OP, streams.dtype, { Bf16 => if fold.is_some() {
+        "hc_fold_norm_project_bfloat16"
+    } else {
+        "hc_norm_project_bfloat16"
+    } });
+    let wide = nonzero(OP, "the stream row", streams.width)?;
+    if stream_count != PRE_STREAMS || !wide.is_multiple_of(stream_count) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {wide}-wide row of {stream_count} streams; the kernel folds \
+                 {PRE_STREAMS} whole streams"
+            ),
+        ));
+    }
+    let mix_hc = 2 * stream_count + stream_count * stream_count;
+    if plane.width != wide || plane.rows != mix_hc || mixes.width != mix_hc {
+        return Err(refuse(
+            OP,
+            format!(
+                "the plane is [{}, {}] and the mixes {} wide; a {stream_count}-stream \
+                 {wide}-wide row projects through [{mix_hc}, {wide}]",
+                plane.rows, plane.width, mixes.width
+            ),
+        ));
+    }
+    let rows = nonzero(OP, "rows", mixes.rows)?;
+    let lanes = rows
+        .checked_mul(mix_hc)
+        .and_then(|groups| groups.checked_mul(BLOCK))
+        .ok_or_else(|| refuse(OP, format!("the grid will not launch: {rows} rows")))?;
+    let (x, post_mix, comb_mix, folded) = match fold {
+        Some(f) => (f.x, f.post_mix, f.comb_mix, f.folded),
+        None => (streams, streams, streams, streams),
+    };
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of([lanes, 1, 1], [BLOCK, 1, 1])),
+        &[
+            x.arg(),
+            streams.arg(),
+            post_mix.arg(),
+            comb_mix.arg(),
+            plane.arg(),
+            if fold.is_some() {
+                folded.arg_mut()
+            } else {
+                folded.arg()
+            },
+            mixes.arg_mut(),
+            stated(OP, stream_count)?.arg(),
+            stated(OP, wide / stream_count)?.arg(),
+            stated(OP, mix_hc)?.arg(),
+            eps.arg(),
+        ],
+    )
+}
+
+/// The gates a Single-Pass pre-mix reads: the streams' own (`scale`, `base`)
+/// and the previous sublayer's (`prev_scale`, `prev_base`), with their eps.
+#[derive(Clone, Copy)]
+pub struct ShiftedGates {
+    pub scale: Tensor,
+    pub base: Tensor,
+    pub prev: Tensor,
+    pub prev_scale: Tensor,
+    pub prev_base: Tensor,
+    pub gate_eps: f32,
+    pub prev_eps: f32,
+    pub alpha: f32,
+    pub sinkhorn: u32,
+}
+
+/// The second launch: the own mixes' post and combine gates, the previous
+/// mixes' pre-mixed row and its RMS norm through `weight` into `y`, a
+/// threadgroup a row, in the orders of [`gates`] and `rms_single_row`.
+#[allow(clippy::too_many_arguments)]
+pub fn gates_shifted_norm(
+    ctx: &Ctx<'_>,
+    mixes: Tensor,
+    gates: ShiftedGates,
+    streams: Tensor,
+    weight: Tensor,
+    norm_eps: f32,
+    post_mix: Tensor,
+    comb_mix: Tensor,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "fused.hc_pre_shifted";
+    let entry = dtype_dispatch!(OP, streams.dtype, { Bf16 => "hc_gates_shifted_norm_bfloat16" });
+    let fan = stream_fan(OP, streams.width, y.width)?;
+    if mixes.width != 2 * fan + fan * fan || gates.prev.width < fan || weight.width != y.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "the mixes are {} wide, the previous {} and the weight {}, for {fan} \
+                 {}-wide streams",
+                mixes.width, gates.prev.width, weight.width, y.width
+            ),
+        ));
+    }
+    let rows = nonzero(OP, "rows", y.rows)?;
+    let block = if y.width <= 512 { 128 } else { BLOCK };
+    // Two threadgroups a row: the pre-mixed row and its norm; the gates.
+    let lanes = rows
+        .checked_mul(2 * block)
+        .ok_or_else(|| refuse(OP, format!("the grid will not launch: {rows} rows")))?;
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of([lanes, 1, 1], [block, 1, 1])),
+        &[
+            mixes.arg(),
+            gates.scale.arg(),
+            gates.base.arg(),
+            gates.prev.arg(),
+            gates.prev_scale.arg(),
+            gates.prev_base.arg(),
+            streams.arg(),
+            weight.arg(),
+            post_mix.arg_mut(),
+            comb_mix.arg_mut(),
+            y.arg_mut(),
+            stated(OP, fan)?.arg(),
+            stated(OP, y.width)?.arg(),
+            stated(OP, gates.prev.width)?.arg(),
+            gates.gate_eps.arg(),
+            gates.alpha.arg(),
+            stated(OP, gates.sinkhorn)?.arg(),
+            gates.prev_eps.arg(),
+            norm_eps.arg(),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn collapse(
     ctx: &Ctx<'_>,

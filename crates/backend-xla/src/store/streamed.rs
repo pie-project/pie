@@ -159,6 +159,7 @@ impl Shape {
             floor_slots: self.floor,
             name: self.name.clone(),
             seated: Some(self.first_chunk * self.per_chunk),
+            lendable: 0,
         }
     }
 

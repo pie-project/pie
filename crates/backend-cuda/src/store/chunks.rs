@@ -1134,6 +1134,7 @@ impl Chunks {
             disk_chunks: 0,
             disk_persistent: false,
             disk_kept: false,
+            lend_bytes: None,
             weights: layout
                 .rows
                 .iter()
@@ -1146,6 +1147,7 @@ impl Chunks {
                     floor_slots: rows.floor.min(rows.blocks),
                     name: rows.name.clone(),
                     seated: None,
+                    lendable: 0,
                 })
                 .chain(
                     layout
@@ -1167,6 +1169,7 @@ impl Chunks {
                                     .map_or(0, |p| p.param)
                             ),
                             seated: None,
+                            lendable: 0,
                         }),
                 )
                 .collect(),
