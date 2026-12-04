@@ -721,9 +721,11 @@ impl Pool {
                 .expect("a pool has one buffer at least");
             let need = part.store.top_mapped_from().saturating_sub(want);
             part.store.map_top(want).map_err(|fault| match fault {
-                ceiling @ Fault::Ceiling { .. } => Fault::Refused {
+                Fault::Ceiling { need: total, have: limit, .. } => Fault::Refused {
                     bytes: need,
-                    why: ceiling.to_string(),
+                    why: format!(
+                        "The arena needs {total} bytes. Its limit is {limit} bytes. Increase the device memory budget (budget_device)."
+                    ),
                 },
                 other => other,
             })?;

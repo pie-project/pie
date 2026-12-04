@@ -10,7 +10,7 @@ pub enum Fault {
     Deviceless,
 
     /// A heap for `bytes` more was not made; `why` says who declined it (Metal or
-    /// the arena's budget). Serving takes it as exhausted memory; a load, as a device error.
+    /// the arena's budget). Pool setup reports a device error; the serving mapper reports exhaustion.
     Refused {
         bytes: u64,
         why: String,
