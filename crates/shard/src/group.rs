@@ -651,6 +651,20 @@ impl ShardGroup {
             loaded.caps.limits.dispatch_depth =
                 loaded.caps.limits.dispatch_depth.max(self.spec.wave_depth);
         }
+        // A block drafter lies on the stage its head does (a pipeline's
+        // last): the group drafts as that stage states, whichever shard owns
+        // the plan.
+        if loaded.caps.draft_block == 0
+            && let Some(drafter) = self
+                .facts
+                .values()
+                .map(|f| &f.loaded.caps)
+                .find(|caps| caps.draft_block > 0)
+        {
+            loaded.caps.draft_block = drafter.draft_block;
+            loaded.caps.draft_mask_token = drafter.draft_mask_token;
+            loaded.caps.draft_proposals_from = drafter.draft_proposals_from;
+        }
         if self.facts.len() > 1 {
             let (orig_tok, orig_lanes) =
                 (loaded.caps.limits.max_tokens, loaded.caps.limits.max_lanes);
