@@ -101,6 +101,19 @@ pub struct LinkEntry {
     pub weight: u16,
 }
 
+/// How a stage's tensor-parallel ranks cut its routed experts
+/// (`[[stages]].experts`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageExperts {
+    /// As a product's weight is cut: each rank a share of every expert.
+    #[default]
+    Contract,
+    /// By the experts: each rank whole experts, an even block of them
+    /// (expert parallelism inside the stage).
+    Cut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageEntry {
     /// Ordered node names belonging to this pipeline stage (`len() == tp_s`).
@@ -119,6 +132,10 @@ pub struct StageEntry {
     /// Optional explicit `"start:end"` layer interval (`StageCut::Explicit`).
     #[serde(default)]
     pub cut: Option<String>,
+    /// How the stage's ranks cut its routed experts: `"contract"` (the
+    /// default) or `"cut"`.
+    #[serde(default)]
+    pub experts: StageExperts,
 }
 
 /// Complete physical + logical cluster topology parsed from `--topology <cluster.toml>`.
@@ -243,6 +260,7 @@ impl ClusterTopology {
                 transport: None,
                 weight: None,
                 cut: None,
+                experts: StageExperts::default(),
             });
         }
         Self {
@@ -250,6 +268,14 @@ impl ClusterTopology {
             links: Vec::new(),
             stages,
         }
+    }
+
+    /// Whether the topology is served through the stage projection
+    /// (`poem_compiler::project`): a pipeline, or a lone group whose stage
+    /// cuts its experts, which only the projection reads.
+    #[must_use]
+    pub fn staged(&self) -> bool {
+        self.stages.len() > 1 || self.stages.iter().any(|st| st.experts == StageExperts::Cut)
     }
 
     /// Formats `stages` into `--pp-shards` format (`'+'`-delimited intra-stage TP groups).
@@ -282,6 +308,12 @@ impl ClusterTopology {
             return Ok(PpStageCut::Weighted(weights));
         }
         Ok(PpStageCut::Balanced)
+    }
+
+    /// Each stage's cut of its routed experts, in stage order.
+    #[must_use]
+    pub fn stage_experts(&self) -> Vec<StageExperts> {
+        self.stages.iter().map(|s| s.experts).collect()
     }
 
     /// Resolves the effective TP topology for `stage` (`Auto` defaults to `FullMesh`
@@ -800,5 +832,38 @@ members = ["b"]
 weight = 128
 "#;
         assert!(ClusterTopology::from_toml(bad).is_err());
+    }
+
+    #[test]
+    fn a_stage_states_how_its_ranks_cut_the_experts() {
+        let toml = r#"
+[nodes.a]
+shard = "local"
+[nodes.b]
+shard = "10.0.0.2:9001"
+[nodes.c]
+shard = "10.0.0.3:9001"
+[[stages]]
+members = ["a", "b"]
+experts = "cut"
+[[stages]]
+members = ["c"]
+"#;
+        let topo = ClusterTopology::from_toml(toml).expect("parse per-stage experts");
+        assert_eq!(
+            topo.stage_experts(),
+            vec![StageExperts::Cut, StageExperts::Contract]
+        );
+        let explicit = toml.replace(
+            "members = [\"c\"]",
+            "members = [\"c\"]\nexperts = \"contract\"",
+        );
+        let topo = ClusterTopology::from_toml(&explicit).expect("parse explicit contract");
+        assert_eq!(
+            topo.stage_experts(),
+            vec![StageExperts::Cut, StageExperts::Contract]
+        );
+        let bad = toml.replace("experts = \"cut\"", "experts = \"slice\"");
+        assert!(ClusterTopology::from_toml(&bad).is_err());
     }
 }
