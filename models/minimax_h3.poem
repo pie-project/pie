@@ -1,6 +1,6 @@
-# MiniMax H3 FL2VA: a joint video-and-audio diffusion transformer with the
-# Qwen3-VL text encoder it reads captions through; and its miniature, which
-# carries no text encoder.
+# MiniMax H3: FL2VA (joint video-and-audio diffusion transformer) and Image
+# (audio-disabled 6-step image diffusion transformer), each paired with the
+# Qwen3-VL text encoder, plus their miniatures without the text encoder.
 
 load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
@@ -39,6 +39,47 @@ SPECS = [
         audio_shift = 3.0,
         train_steps = 1,
         steps = 50,
+        pinned_sigmas = None,
+        has_audio = True,
+        has_te = True,
+        te_hidden = 5120,
+        te_vocab = 151936,
+        te_q_heads = 64,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 25600,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 50,
+    ),
+    spec(
+        "minimax-h3-image",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "minimax_h3",
+        layers = 50,
+        vocab = 151936,
+        dim = 5376,
+        heads = 56,
+        head_dim = 128,
+        inter = 14336,
+        blocks = 50,
+        refiners = 2,
+        text_dim = 5120,
+        t_freq = 256,
+        t_hidden = 5376,
+        t_dim = 2688,
+        rope_freqs = 16,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 1,
+        video_shift = 12.0,
+        train_steps = 1,
+        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
+        has_audio = False,
         has_te = True,
         te_hidden = 5120,
         te_vocab = 151936,
@@ -80,6 +121,39 @@ SPECS = [
         audio_shift = 3.0,
         train_steps = 1,
         steps = 50,
+        pinned_sigmas = None,
+        has_audio = True,
+        has_te = False,
+    ),
+    spec(
+        "minimax-h3-image-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "minimax_h3",
+        layers = 3,
+        vocab = 0,
+        dim = 128,
+        heads = 2,
+        head_dim = 64,
+        inter = 256,
+        blocks = 2,
+        refiners = 1,
+        text_dim = 64,
+        t_freq = 32,
+        t_hidden = 128,
+        t_dim = 64,
+        rope_freqs = 8,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 1,
+        video_shift = 12.0,
+        train_steps = 1,
+        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
+        has_audio = False,
         has_te = False,
     ),
 ]
@@ -216,7 +290,7 @@ def denoiser_block(c, banks):
         norm2 = rmsnorm(c.dim, eps = c.eps),
         attn = dit_attention(c, banks),
         mlp = dit_mlp(c, banks),
-        adaln = [linear(c.t_dim, 6 * c.dim, banks, bias = True) for _ in range(3)],
+        adaln = [linear(c.t_dim, 6 * c.dim, banks, bias = True) for _ in range(3 if c.has_audio else 2)],
     )
 
     def forward(s, x, sides, lanes, joint, positions):
@@ -272,7 +346,7 @@ def rope_positions(c):
             groups,
             lanes,
         )
-        v_frames, v_nh, v_nw = [column(peer, a, rope_axes) for a in range(rope_axes)]
+        v_frames = column(peer, 0, rope_axes)
         text_rows = ops.gather.group_rows(text.group_indptr(), groups, lanes)
         root = lambda a, b: ops.elemwise.sqrt(ops.elemwise.mul(a, b))
 
@@ -284,21 +358,30 @@ def rope_positions(c):
         last = add_bias(s.minus_span, frames_time(v_frames))
         reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
 
-        ticks = ops.elemwise.mul_scalar(0.5, ops.gather.group_rows(audio.group_indptr(), groups, lanes))
-        tick = ops.elemwise.mod(k, ticks)
-        channel = ops.elemwise.div(ops.elemwise.add(k, ops.elemwise.mul_scalar(-1.0, copy(tick))), ticks)
-        edge = ops.elemwise.add(ops.elemwise.mul(channel, v_nw), ops.elemwise.mul_scalar(-1.0, copy(channel)))
-        a_w = grid_axis(edge, v_nw, root(v_nh, v_nw))
-        zero = ops.elemwise.mul_scalar(0.0, copy(k))
-        audio_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, tick), zero, a_w])
-
-        t, v, a = [switch_is("stream", name) for name in ["context", "latents", "audio"]]
-        computed = merge([
-            cells.on(t),
-            video_rows.on(~t).on(v),
-            audio_rows.on(~t).on(~v).on(a),
-            reference_rows.on(~t).on(~v).on(~a),
-        ])
+        t, v = [switch_is("stream", name) for name in ["context", "latents"]]
+        if audio != None:
+            v_nh = column(peer, 1, rope_axes)
+            v_nw = column(peer, 2, rope_axes)
+            ticks = ops.elemwise.mul_scalar(0.5, ops.gather.group_rows(audio.group_indptr(), groups, lanes))
+            tick = ops.elemwise.mod(k, ticks)
+            channel = ops.elemwise.div(ops.elemwise.add(k, ops.elemwise.mul_scalar(-1.0, copy(tick))), ticks)
+            edge = ops.elemwise.add(ops.elemwise.mul(channel, v_nw), ops.elemwise.mul_scalar(-1.0, copy(channel)))
+            a_w = grid_axis(edge, v_nw, root(v_nh, v_nw))
+            zero = ops.elemwise.mul_scalar(0.0, copy(k))
+            audio_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, tick), zero, a_w])
+            a = switch_is("stream", "audio")
+            computed = merge([
+                cells.on(t),
+                video_rows.on(~t).on(v),
+                audio_rows.on(~t).on(~v).on(a),
+                reference_rows.on(~t).on(~v).on(~a),
+            ])
+        else:
+            computed = merge([
+                cells.on(t),
+                video_rows.on(~t).on(v),
+                reference_rows.on(~t).on(~v),
+            ])
         given = switch_is("positions", "given")
         return merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
@@ -310,7 +393,7 @@ def denoiser(c, banks):
     timestep_slots = 4
     s = struct(
         video_patch = linear(video_features, c.dim, banks, bias = True),
-        audio_patch = linear(c.audio_channels, c.dim, banks, bias = True),
+        audio_patch = linear(c.audio_channels, c.dim, banks, bias = True) if c.has_audio else None,
         condition = linear(c.text_dim, c.dim, banks, bias = True),
         t_in = linear(c.t_freq, c.t_hidden, banks, bias = True),
         t_out = linear(c.t_hidden, c.t_dim, banks, bias = True),
@@ -320,7 +403,7 @@ def denoiser(c, banks):
         final_norm = rmsnorm(c.dim, eps = c.eps),
         final_adaln = linear(c.t_dim, 2 * c.dim, banks, bias = True),
         video_out = linear(c.dim, video_features, banks, bias = True),
-        audio_out = linear(c.dim, c.audio_channels, banks, bias = True),
+        audio_out = linear(c.dim, c.audio_channels, banks, bias = True) if c.has_audio else None,
         rope = rope_positions(c),
     )
 
@@ -334,7 +417,10 @@ def denoiser(c, banks):
 
         text, rest = arm.on(switch_is("stream", "context")), arm.on(~switch_is("stream", "context"))
         video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
-        audio, reference = rest.on(switch_is("stream", "audio")), rest.on(~switch_is("stream", "audio"))
+        if s.audio_patch != None:
+            audio, reference = rest.on(switch_is("stream", "audio")), rest.on(~switch_is("stream", "audio"))
+        else:
+            audio, reference = None, rest
 
         lanes = arm.request_of_token()
         positions = s.rope(arm, (text, video, audio, reference))
@@ -346,12 +432,10 @@ def denoiser(c, banks):
             e = s.t_out(ops.elemwise.silu(s.t_in(e)))
             return struct(stream = stream, stemb = ops.elemwise.silu(e))
 
-        sides = [
-            side(text, "context"),
-            side(video, "latents"),
-            side(audio, "audio"),
-            side(reference, "reference"),
-        ]
+        sides = [side(text, "context"), side(video, "latents")]
+        if audio != None:
+            sides.append(side(audio, "audio"))
+        sides.append(side(reference, "reference"))
 
         ctx = s.condition(text.input("context", dtype.bf16, "row", c.text_dim))
         geom = struct(perm = text.row_permutation(), csr = text.lane_indptr(), mask = unmasked())
@@ -362,9 +446,12 @@ def denoiser(c, banks):
 
         video_grid, video_tgrid = video.grid(), video.token_grid(c.patch)
         video_rows = s.video_patch(patched(video, "latents", video_grid, video_tgrid))
-        audio_rows = s.audio_patch(audio.input("audio", dtype.bf16, "row", c.audio_channels))
         reference_rows = s.video_patch(patched(reference, "reference", reference.grid(), reference.token_grid(c.patch)))
-        x = merge([text_rows, video_rows, audio_rows, reference_rows])
+        if s.audio_patch != None:
+            audio_rows = s.audio_patch(audio.input("audio", dtype.bf16, "row", c.audio_channels))
+            x = merge([text_rows, video_rows, audio_rows, reference_rows])
+        else:
+            x = merge([text_rows, video_rows, reference_rows])
 
         for b in s.blocks:
             x = b(x, sides, lanes, joint, positions)
@@ -372,10 +459,13 @@ def denoiser(c, banks):
         final_mod = merge([s.final_adaln(side_i.stemb) for side_i in sides])
         h = modulate(s.final_norm(x), final_mod, lanes, "scale_shift")
         rest = h.on(~switch_is("stream", "context"))
-        h_video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
-        h_audio = rest.on(switch_is("stream", "audio"))
-        audio_velocity = s.audio_out(h_audio)
-        output("audio.velocity", audio_velocity)
+        if s.audio_out != None:
+            h_video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
+            h_audio = rest.on(switch_is("stream", "audio"))
+            audio_velocity = s.audio_out(h_audio)
+            output("audio.velocity", audio_velocity)
+        else:
+            h_video = rest.on(switch_is("stream", "latents"))
         # The video head last: the forward ends on the voxel axis.
         video_tokens = s.video_out(h_video)
         velocity = ops.conv.unpatchify(video_tokens, video_tgrid, c.patch, video_grid)
@@ -398,7 +488,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("reading", (["text"] if s.te != None else []) + ["denoise"])
-        switch("stream", ["context", "latents", "audio", "reference"])
+        switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(switch_is("reading", name))
         if s.te != None:
@@ -407,15 +497,23 @@ def model(c, deploy):
 
     return module(s, forward)
 
-# Domain metadata: video-audio latent space and shifted flow schedule.
+# Domain metadata: video-audio (or image-only) latent space and shifted flow schedule.
 
 def generative(m):
     c = m.spec
-    n = max(c.steps, 2)
-    pinned = []
-    for i in range(n - 1):
-        base = 1.0 - float(i) / float(n - 1)
-        pinned.append(c.video_shift * base / (1.0 + (c.video_shift - 1.0) * base))
+    if c.pinned_sigmas != None:
+        pinned = c.pinned_sigmas
+    else:
+        n = max(c.steps, 2)
+        pinned = []
+        for i in range(n - 1):
+            base = 1.0 - float(i) / float(n - 1)
+            pinned.append(c.video_shift * base / (1.0 + (c.video_shift - 1.0) * base))
+    shifts = (
+        [("latents", c.video_shift), ("audio", c.audio_shift), ("reference", 1.0)]
+        if c.has_audio
+        else [("latents", c.video_shift), ("reference", 1.0)]
+    )
     return generation(
         latent = latent_space(
             channels = c.latent_channels,
@@ -428,7 +526,7 @@ def generative(m):
             shift = c.video_shift,
             train_steps = c.train_steps,
             pinned_sigmas = pinned,
-            stream_shifts = [("latents", c.video_shift), ("audio", c.audio_shift), ("reference", 1.0)],
+            stream_shifts = shifts,
         ),
     )
 
@@ -506,7 +604,8 @@ def checkpoints(m):
         at = lambda tail: prefix + tail
 
         read_biased(reads, dit.video_patch, at("video_patch_proj"))
-        read_biased(reads, dit.audio_patch, at("audio_patch_proj"))
+        if dit.audio_patch != None:
+            read_biased(reads, dit.audio_patch, at("audio_patch_proj"))
         read_biased(reads, dit.condition, at("condition_proj"))
         read_biased(reads, dit.t_in, at("time_embedder.proj_in"))
         read_biased(reads, dit.t_out, at("time_embedder.proj_out"))
@@ -526,20 +625,23 @@ def checkpoints(m):
         reads.read(dit.final_norm.w, at("final_layer.norm.weight"))
         modulation(reads, dit.final_adaln, at("final_layer.adaln_proj.linear"), adaln_order(2), c.dim)
         read_biased(reads, dit.video_out, at("final_layer.video_out"))
-        read_biased(reads, dit.audio_out, at("final_layer.audio_out"))
+        if dit.audio_out != None:
+            read_biased(reads, dit.audio_out, at("final_layer.audio_out"))
 
         if m.te != None:
             read_te(reads, m.te, "te.model.language_model.")
 
+    has_audio = m.dit.audio_patch != None
+    matches_audio = lambda p: has(p + "audio_patch_proj.weight") if has_audio else (has(p + "video_patch_proj.weight") and not has(p + "audio_patch_proj.weight"))
     out = [checkpoint(
         "hf",
-        recognizes = lambda checkpoint: has_prefix("dit."),
+        recognizes = lambda checkpoint: has_prefix("dit.") and matches_audio("dit."),
         extra = lambda reads, m: read(reads, m, "dit."),
     )]
     if m.te == None:
         out.append(checkpoint(
             "hf",
-            recognizes = lambda checkpoint: not has_prefix("dit."),
+            recognizes = lambda checkpoint: not has_prefix("dit.") and matches_audio(""),
             extra = lambda reads, m: read(reads, m, ""),
         ))
     return out

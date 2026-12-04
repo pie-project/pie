@@ -1,0 +1,533 @@
+# Kokoro-82M (`hexgrad/Kokoro-82M`): StyleTTS2-based 24kHz TTS with shared
+# 12-layer PLBERT/ALBERT phoneme encoder, 3-layer Conv1d + BiLSTM text encoder,
+# style-conditioned BiLSTM duration/prosody predictor (AdaIN F0 & energy stacks),
+# and iSTFTNet vocoder (AdaIN ResBlocks + dilated Snake-ResBlocks -> STFT bins).
+
+load("//lib/elemwise.poem", "modulate", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/norm.poem", "layernorm_no_scale")
+
+TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "kokoro-82m",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "kokoro",
+        layers = 12,
+        vocab = 178,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        plbert_emb = 128,
+        plbert_dim = 768,
+        plbert_heads = 12,
+        plbert_ffn = 2048,
+        plbert_layers = 12,
+        max_pos = 512,
+        hidden = 512,
+        style_dim = 128,
+        text_conv_layers = 3,
+        text_kernel = 5,
+        max_dur = 50,
+        pred_layers = 3,
+        asr_res_ch = 64,
+        istft_ch = 512,
+        up_rates = [10, 6],
+        res_kernels = [3, 7, 11],
+        res_dilations = [1, 3, 5],
+        n_fft_bins = 22,
+        eps = 1e-5,
+    ),
+    spec(
+        "kokoro-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "kokoro",
+        layers = 2,
+        vocab = 178,
+        plbert_emb = 64,
+        plbert_dim = 128,
+        plbert_heads = 2,
+        plbert_ffn = 256,
+        plbert_layers = 2,
+        max_pos = 512,
+        hidden = 128,
+        style_dim = 64,
+        text_conv_layers = 2,
+        text_kernel = 5,
+        max_dur = 50,
+        pred_layers = 2,
+        asr_res_ch = 32,
+        istft_ch = 128,
+        up_rates = [4, 2],
+        res_kernels = [3, 7],
+        res_dilations = [1, 3],
+        n_fft_bins = 22,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: Conv1d text encoder, AdaIN1d ResBlock1d prosody & decoder blocks,
+# iSTFTNet vocoder, shared-layer ALBERT PLBERT encoder, and BiLSTM duration
+# predictor.
+
+def leaky_relu(x, slope = 0.2):
+    xf = x.cast(dtype.f32)
+    return xf.max(xf * slope).cast(x.dtype())
+
+def snake1d(ch):
+    s = struct(alpha = weight([ch], dtype.f32))
+
+    def forward(s, x):
+        xf = x.cast(dtype.f32)
+        a = x.weight(s.alpha)
+        sn = (xf * a).sin()
+        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype())
+
+    return module(s, forward)
+
+def adain_resblk(in_ch, out_ch, style_dim, eps, upsample):
+    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    k_pool = conv([3, 1, 1], [1, 1, 1], [1, 0, 0], depthwise = True)
+    s = struct(
+        norm1 = linear(style_dim, 2 * in_ch, dtype.bf16, bias = True),
+        conv1 = conv3d(in_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
+        norm2 = linear(style_dim, 2 * out_ch, dtype.bf16, bias = True),
+        conv2 = conv3d(out_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
+        conv1x1 = conv3d(in_ch, out_ch, 1, dtype.bf16) if in_ch != out_ch else None,
+        pool = conv3d(1, in_ch, 3, dtype.bf16, bias = dtype.f32) if upsample else None,
+    )
+
+    def forward(s, x, style, grid):
+        h = leaky_relu(modulate(layernorm_no_scale(x, eps), s.norm1(style), None, "scale_shift"))
+        res = x
+        cur_grid = grid
+        if s.pool != None:
+            h, cur_grid = ops.conv.upsample_nearest(h, grid, [2, 1, 1], False)
+            h = s.pool(h, cur_grid, k_pool)[0]
+            res, _ = ops.conv.upsample_nearest(res, grid, [2, 1, 1], False)
+            style, _ = ops.conv.upsample_nearest(style, grid, [2, 1, 1], False)
+        h = s.conv1(h, cur_grid, k3)[0]
+        h = leaky_relu(modulate(layernorm_no_scale(h, eps), s.norm2(style), None, "scale_shift"))
+        h = s.conv2(h, cur_grid, k3)[0]
+        if s.conv1x1 != None:
+            res = s.conv1x1(res, cur_grid, k1)[0]
+        y = ops.elemwise.mul_scalar(f32(1.0 / sqrt(2.0)), residual_add(h, res))
+        return (y, style, cur_grid)
+
+    return module(s, forward)
+
+def text_cnn(c):
+    k_shape = conv([c.text_kernel, 1, 1], [1, 1, 1], [c.text_kernel // 2, 0, 0])
+    s = struct(
+        embedding = embed(c.vocab, c.hidden, dtype.bf16),
+        convs = [conv3d(c.hidden, c.hidden, c.text_kernel, dtype.bf16, bias = dtype.f32) for _ in range(c.text_conv_layers)],
+        norms = [layernorm(c.hidden, dtype.bf16, eps = c.eps) for _ in range(c.text_conv_layers)],
+    )
+
+    def forward(s, arm):
+        grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
+        x = ops.conv.unpatchify(s.embedding(arm.tokens()), tgrid, [1, 1, 1], grid)
+        for cv, ln in zip(s.convs, s.norms):
+            x = leaky_relu(ln(cv(x, grid, k_shape)[0]))
+        output("text_conv", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def prosody_conv(c):
+    h = c.hidden
+    half = h // 2
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    s = struct(
+        f0 = [
+            adain_resblk(h, h, c.style_dim, c.eps, False),
+            adain_resblk(h, half, c.style_dim, c.eps, True),
+            adain_resblk(half, half, c.style_dim, c.eps, False),
+        ],
+        n = [
+            adain_resblk(h, h, c.style_dim, c.eps, False),
+            adain_resblk(h, half, c.style_dim, c.eps, True),
+            adain_resblk(half, half, c.style_dim, c.eps, False),
+        ],
+        f0_proj = conv3d(half, 1, 1, dtype.bf16, bias = dtype.f32),
+        n_proj = conv3d(half, 1, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x, style = ops.gather.split_rows(arm.input("prosody", dtype.bf16, "voxel", h + c.style_dim), h)
+        fx, fs, fgrid = x, style, grid
+        for blk in s.f0:
+            fx, fs, fgrid = blk(fx, fs, fgrid)
+        nx, ns, ngrid = x, style, grid
+        for blk in s.n:
+            nx, ns, ngrid = blk(nx, ns, ngrid)
+        output("f0", s.f0_proj(fx, fgrid, k1)[0], grid = fgrid)
+        output("energy", s.n_proj(nx, ngrid, k1)[0], grid = ngrid)
+
+    return module(s, forward)
+
+def istft_resblock(ch, kernel, dilations, style_dim, eps):
+    s = struct(
+        convs1 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        convs2 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        adain1 = [linear(style_dim, 2 * ch, dtype.bf16, bias = True) for _ in dilations],
+        adain2 = [linear(style_dim, 2 * ch, dtype.bf16, bias = True) for _ in dilations],
+        alpha1 = [snake1d(ch) for _ in dilations],
+        alpha2 = [snake1d(ch) for _ in dilations],
+    )
+
+    def forward(s, x, style, grid):
+        for i, d in enumerate(dilations):
+            pad1 = (kernel * d - d) // 2
+            pad2 = (kernel - 1) // 2
+            h = s.alpha1[i](modulate(layernorm_no_scale(x, eps), s.adain1[i](style), None, "scale_shift"))
+            h = s.convs1[i](h, grid, conv([kernel, 1, 1], [1, 1, 1], [pad1, 0, 0], dilation = d))[0]
+            h = s.alpha2[i](modulate(layernorm_no_scale(h, eps), s.adain2[i](style), None, "scale_shift"))
+            h = s.convs2[i](h, grid, conv([kernel, 1, 1], [1, 1, 1], [pad2, 0, 0]))[0]
+            x = residual_add(h, x)
+        return x
+
+    return module(s, forward)
+
+def istft_vocoder(c):
+    h = c.hidden
+    dec_ch = 2 * h
+    dec_in = dec_ch + c.asr_res_ch + 2
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    k7 = conv([7, 1, 1], [1, 1, 1], [3, 0, 0])
+    k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+
+    ups = []
+    resblocks = []
+    ch = c.istft_ch
+    for r in c.up_rates:
+        c_out = ch // 2
+        ups.append(conv3d(ch, r * c_out, 2, dtype.bf16, bias = dtype.f32))
+        stage_res = [istft_resblock(c_out, k, c.res_dilations, c.style_dim, c.eps) for k in c.res_kernels]
+        resblocks.append(stage_res)
+        ch = c_out
+
+    s = struct(
+        f0_conv = conv3d(1, 1, 3, dtype.bf16, bias = dtype.f32),
+        n_conv = conv3d(1, 1, 3, dtype.bf16, bias = dtype.f32),
+        asr_res = conv3d(h, c.asr_res_ch, 1, dtype.bf16, bias = dtype.f32),
+        encode = adain_resblk(h + 2, dec_ch, c.style_dim, c.eps, False),
+        decode = [
+            adain_resblk(dec_in, dec_ch, c.style_dim, c.eps, False),
+            adain_resblk(dec_in, dec_ch, c.style_dim, c.eps, False),
+            adain_resblk(dec_in, dec_ch, c.style_dim, c.eps, False),
+            adain_resblk(dec_in, c.istft_ch, c.style_dim, c.eps, True),
+        ],
+        ups = ups,
+        resblocks = resblocks,
+        conv_post = conv3d(ch, c.n_fft_bins, 7, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        packed = arm.input("features", dtype.bf16, "voxel", h + 2 + c.style_dim)
+        asr, rest = ops.gather.split_rows(packed, h)
+        f0, rest = ops.gather.split_rows(rest, 1)
+        en, style = ops.gather.split_rows(rest, 1)
+
+        f0_d = s.f0_conv(f0, grid, k3)[0]
+        en_d = s.n_conv(en, grid, k3)[0]
+        res_asr = s.asr_res(asr, grid, k1)[0]
+        x = ops.gather.concat_cols([asr, f0_d, en_d])
+        x, style, grid = s.encode(x, style, grid)
+
+        for blk in s.decode:
+            x = ops.gather.concat_cols([x, res_asr, f0_d, en_d])
+            x, style, grid = blk(x, style, grid)
+
+        for i, r in enumerate(c.up_rates):
+            x = leaky_relu(x, 0.1)
+            prev_grid = grid
+            x = s.ups[i](x, prev_grid, k2_up)[0]
+            x, grid = ops.conv.pixel_shuffle(x, prev_grid, [r, 1, 1])
+            style, _ = ops.conv.upsample_nearest(style, prev_grid, [r, 1, 1], False)
+            acc = None
+            for rb in s.resblocks[i]:
+                part = rb(x, style, grid)
+                acc = part if acc == None else residual_add(part, acc)
+            x = ops.elemwise.mul_scalar(f32(1.0 / len(s.resblocks[i])), acc)
+
+        x = leaky_relu(x, 0.1)
+        output("stft", s.conv_post(x, grid, k7)[0], grid = grid)
+
+    return module(s, forward)
+
+def albert_layer(c, dt):
+    dim = c.plbert_dim
+    hd = dim // c.plbert_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(dim, dim, dt, bias = True),
+        k = linear(dim, dim, dt, bias = True),
+        v = linear(dim, dim, dt, bias = True),
+        o = linear(dim, dim, dt, bias = True),
+        attn_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        ff1 = linear(dim, c.plbert_ffn, dt, bias = True),
+        ff2 = linear(c.plbert_ffn, dim, dt, bias = True),
+        ff_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, y, g):
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.q(y), g.perm),
+            ops.gather.pack_rows(s.k(y), g.perm),
+            ops.gather.pack_rows(s.v(y), g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = s.attn_norm(residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y))
+        return s.ff_norm(residual_add(s.ff2(ops.elemwise.gelu(s.ff1(y), False)), y))
+
+    return module(s, forward)
+
+def plbert_encoder(c, dt):
+    s = struct(
+        word_embed = embed(c.vocab, c.plbert_emb, dtype.bf16),
+        pos_embed = weight([c.max_pos, c.plbert_emb], dtype.bf16),
+        emb_norm = layernorm(c.plbert_emb, dtype.bf16, eps = c.eps),
+        emb_proj = linear(c.plbert_emb, c.plbert_dim, dtype.bf16, bias = True),
+        layer = albert_layer(c, dt),
+        bert_proj = linear(c.plbert_dim, c.hidden, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        y = residual_add(
+            s.word_embed(arm.tokens()),
+            ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
+        )
+        y = s.emb_proj(s.emb_norm(y))
+        for _ in range(c.plbert_layers):
+            y = s.layer(y, g)
+        output("bert_hidden", s.bert_proj(y))
+
+    return module(s, forward)
+
+def bilstm_cell(in_dim, hidden_dim):
+    s = struct(
+        fwd_ih = linear(in_dim, 4 * hidden_dim, dtype.bf16, bias = True),
+        fwd_hh = linear(hidden_dim, 4 * hidden_dim, dtype.bf16, bias = True),
+        bwd_ih = linear(in_dim, 4 * hidden_dim, dtype.bf16, bias = True),
+        bwd_hh = linear(hidden_dim, 4 * hidden_dim, dtype.bf16, bias = True),
+    )
+
+    def step(ih, hh, x, hp, cp):
+        gates = residual_add(ih(x), hh(hp))
+        i_r, rem = ops.gather.split_rows(gates, hidden_dim)
+        f_r, rem = ops.gather.split_rows(rem, hidden_dim)
+        g_r, o_r = ops.gather.split_rows(rem, hidden_dim)
+        cn = f_r.cast(dtype.f32).sigmoid() * cp.cast(dtype.f32) + i_r.cast(dtype.f32).sigmoid() * g_r.cast(dtype.f32).tanh()
+        hn = (o_r.cast(dtype.f32).sigmoid() * cn.tanh()).cast(x.dtype())
+        return (hn, cn.cast(x.dtype()))
+
+    def forward(s, x, fh, fc, bh, bc):
+        fn, fcn = step(s.fwd_ih, s.fwd_hh, x, fh, fc)
+        bn, bcn = step(s.bwd_ih, s.bwd_hh, x, bh, bc)
+        return (ops.gather.concat_cols([fn, bn]), fn, fcn, bn, bcn)
+
+    return module(s, forward)
+
+def duration_predictor(c):
+    h = c.hidden
+    half = h // 2
+    hs = h + c.style_dim
+    s = struct(
+        text_lstm = bilstm_cell(h, half),
+        pred_lstms = [bilstm_cell(hs, half) for _ in range(c.pred_layers)],
+        pred_norms = [linear(c.style_dim, 2 * h, dtype.bf16, bias = True) for _ in range(c.pred_layers)],
+        dur_lstm = bilstm_cell(hs, half),
+        duration_proj = linear(h, c.max_dur, dtype.bf16, bias = True),
+        shared_lstm = bilstm_cell(hs, half),
+    )
+
+    def run_bi(arm, cell, x, tag):
+        fh = arm.input(tag + "_fh", dtype.bf16, "row", half)
+        fc = arm.input(tag + "_fc", dtype.bf16, "row", half)
+        bh = arm.input(tag + "_bh", dtype.bf16, "row", half)
+        bc = arm.input(tag + "_bc", dtype.bf16, "row", half)
+        y, fn, fcn, bn, bcn = cell(x, fh, fc, bh, bc)
+        output(tag + "_fh", fn)
+        output(tag + "_fc", fcn)
+        output(tag + "_bh", bn)
+        output(tag + "_bc", bcn)
+        return y
+
+    def forward(s, arm):
+        tc = arm.input("text_conv", dtype.bf16, "row", h)
+        bert_h = arm.input("bert_hidden", dtype.bf16, "row", h)
+        style = arm.input("style", dtype.bf16, "row", c.style_dim)
+
+        text_out = run_bi(arm, s.text_lstm, tc, "txt")
+        output("text_hidden", text_out)
+
+        d = bert_h
+        for i, (cell, norm) in enumerate(zip(s.pred_lstms, s.pred_norms)):
+            d = run_bi(arm, cell, ops.gather.concat_cols([d, style]), "p{}".format(i))
+            d = modulate(layernorm_no_scale(d, c.eps), norm(style), None, "scale_shift")
+
+        dur_h = run_bi(arm, s.dur_lstm, ops.gather.concat_cols([d, style]), "dur")
+        output("durations", s.duration_proj(dur_h))
+        pros_h = run_bi(arm, s.shared_lstm, ops.gather.concat_cols([d, style]), "shr")
+        output("prosody_hidden", pros_h)
+
+    return module(s, forward)
+
+# Root model: Kokoro-82M.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        text_cnn = text_cnn(c),
+        prosody = prosody_conv(c),
+        vocoder = istft_vocoder(c),
+        plbert = plbert_encoder(c, dt),
+        duration = duration_predictor(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text_conv", "prosody_conv", "vocoder", "plbert", "duration"])
+        reading = lambda name: inputs.on(switch_is("reading", name))
+        s.plbert(reading("plbert"))
+        s.duration(reading("duration"))
+        s.text_cnn(reading("text_conv"))
+        s.prosody(reading("prosody_conv"))
+        s.vocoder(reading("vocoder"))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem, biased = True):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        if biased:
+            reads.read(cv.bias, stem + ".bias")
+
+    def read_adain_blk(reads, blk, stem):
+        read_b(reads, blk.norm1, stem + ".norm1.fc")
+        read_conv(reads, blk.conv1, stem + ".conv1")
+        read_b(reads, blk.norm2, stem + ".norm2.fc")
+        read_conv(reads, blk.conv2, stem + ".conv2")
+        if blk.conv1x1 != None:
+            read_conv(reads, blk.conv1x1, stem + ".conv1x1", biased = False)
+        if blk.pool != None:
+            read_conv(reads, blk.pool, stem + ".pool")
+
+    def read_bilstm(reads, cell, stem):
+        reads.read(cell.fwd_ih.w, stem + ".weight_ih_l0")
+        reads.read(cell.fwd_ih.bias, stem + ".bias_ih_l0")
+        reads.read(cell.fwd_hh.w, stem + ".weight_hh_l0")
+        reads.read(cell.fwd_hh.bias, stem + ".bias_hh_l0")
+        reads.read(cell.bwd_ih.w, stem + ".weight_ih_l0_reverse")
+        reads.read(cell.bwd_ih.bias, stem + ".bias_ih_l0_reverse")
+        reads.read(cell.bwd_hh.w, stem + ".weight_hh_l0_reverse")
+        reads.read(cell.bwd_hh.bias, stem + ".bias_hh_l0_reverse")
+
+    def read(reads, m):
+        reads.read(m.plbert.word_embed, "bert.embeddings.word_embeddings.weight")
+        reads.read(m.plbert.pos_embed, "bert.embeddings.position_embeddings.weight")
+        read_ln(reads, m.plbert.emb_norm, "bert.embeddings.LayerNorm")
+        read_b(reads, m.plbert.emb_proj, "bert.encoder.embedding_hidden_mapping_in")
+        ap = "bert.encoder.albert_layer_groups.0.albert_layers.0."
+        read_b(reads, m.plbert.layer.q, ap + "attention.query")
+        read_b(reads, m.plbert.layer.k, ap + "attention.key")
+        read_b(reads, m.plbert.layer.v, ap + "attention.value")
+        read_b(reads, m.plbert.layer.o, ap + "attention.dense")
+        read_ln(reads, m.plbert.layer.attn_norm, ap + "attention.LayerNorm")
+        read_b(reads, m.plbert.layer.ff1, ap + "ffn")
+        read_b(reads, m.plbert.layer.ff2, ap + "ffn_output")
+        read_ln(reads, m.plbert.layer.ff_norm, ap + "full_layer_layer_norm")
+        read_b(reads, m.plbert.bert_proj, "bert_encoder")
+
+        reads.read(m.text_cnn.embedding, "text_encoder.embedding.weight")
+        for i, (cv, ln) in enumerate(zip(m.text_cnn.convs, m.text_cnn.norms)):
+            read_conv(reads, cv, "text_encoder.cnn.{}.0".format(i))
+            reads.read(ln.w, "text_encoder.cnn.{}.1.gamma".format(i))
+            reads.read(ln.bias, "text_encoder.cnn.{}.1.beta".format(i))
+        read_bilstm(reads, m.duration.text_lstm, "text_encoder.lstm")
+
+        for i, (cell, norm) in enumerate(zip(m.duration.pred_lstms, m.duration.pred_norms)):
+            read_bilstm(reads, cell, "predictor.text_encoder.lstms.{}".format(2 * i))
+            read_b(reads, norm, "predictor.text_encoder.lstms.{}.fc".format(2 * i + 1))
+        read_bilstm(reads, m.duration.dur_lstm, "predictor.lstm")
+        read_b(reads, m.duration.duration_proj, "predictor.duration_proj.linear_layer")
+        read_bilstm(reads, m.duration.shared_lstm, "predictor.shared")
+
+        for i, blk in enumerate(m.prosody.f0):
+            read_adain_blk(reads, blk, "predictor.F0.{}".format(i))
+        for i, blk in enumerate(m.prosody.n):
+            read_adain_blk(reads, blk, "predictor.N.{}".format(i))
+        read_conv(reads, m.prosody.f0_proj, "predictor.F0_proj")
+        read_conv(reads, m.prosody.n_proj, "predictor.N_proj")
+
+        v = m.vocoder
+        read_conv(reads, v.f0_conv, "decoder.F0_conv")
+        read_conv(reads, v.n_conv, "decoder.N_conv")
+        read_conv(reads, v.asr_res, "decoder.asr_res.0")
+        read_adain_blk(reads, v.encode, "decoder.encode")
+        for i, blk in enumerate(v.decode):
+            read_adain_blk(reads, blk, "decoder.decode.{}".format(i))
+        ch = c.istft_ch
+        rb_idx = 0
+        for i, r in enumerate(c.up_rates):
+            c_out = ch // 2
+            up_stem = "decoder.generator.ups.{}".format(i)
+            up_w = up_stem + ".weight"
+            reads.read_expr(
+                v.ups[i].w,
+                src(up_w).permute([ch, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * ch], stored(up_w)),
+            )
+            reads.read_expr(v.ups[i].bias, src(up_stem + ".bias").gather(0, [o // r for o in range(r * c_out)]))
+            for rb in v.resblocks[i]:
+                rp = "decoder.generator.resblocks.{}.".format(rb_idx)
+                for j in range(len(c.res_dilations)):
+                    read_conv(reads, rb.convs1[j], rp + "convs1.{}".format(j))
+                    read_conv(reads, rb.convs2[j], rp + "convs2.{}".format(j))
+                    read_b(reads, rb.adain1[j], rp + "adain1.{}.fc".format(j))
+                    read_b(reads, rb.adain2[j], rp + "adain2.{}.fc".format(j))
+                    a1 = rp + "alpha1.{}".format(j)
+                    a2 = rp + "alpha2.{}".format(j)
+                    reads.read_expr(rb.alpha1[j].alpha, src(a1).transmute([c_out], stored(a1)))
+                    reads.read_expr(rb.alpha2[j].alpha, src(a2).transmute([c_out], stored(a2)))
+                rb_idx += 1
+            ch = c_out
+        read_conv(reads, v.conv_post, "decoder.generator.conv_post")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("bert.embeddings.word_embeddings.weight") and has("decoder.generator.conv_post.weight"),
+            states = {
+                "hidden_dim": c.hidden,
+                "style_dim": c.style_dim,
+                "n_token": c.vocab,
+            },
+            extra = read,
+        ),
+    ]

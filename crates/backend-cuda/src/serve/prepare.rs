@@ -2525,6 +2525,22 @@ impl Shell {
                 (reads, rung)
             })
             .collect();
+        let plane_cap = self
+            .exports
+            .outputs
+            .iter()
+            .filter(|out| out.decl.readout)
+            .filter_map(|out| {
+                out.values
+                    .first()
+                    .and_then(|&v| self.compiled.arena.readout_ceiling_of(v))
+            })
+            .min()
+            .map_or(composition.bucket(), |cap| {
+                u32::try_from(cap)
+                    .unwrap_or(u32::MAX)
+                    .min(composition.bucket())
+            });
         let BodyReadouts {
             last: last_rows,
             verified,
@@ -2536,7 +2552,7 @@ impl Shell {
             max_lanes,
             per_lane,
             u32::try_from(poem_compiler::arena::readouts_ceiling(&self.budget)).unwrap_or(u32::MAX),
-            composition.bucket(),
+            plane_cap,
         );
         let readouts_fit = readout_rows.len() <= readout_ceiling as usize;
         let lanes_fit = composition.lane_count() <= crate::window::lane_capacity(max_lanes);

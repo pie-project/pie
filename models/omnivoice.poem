@@ -1,0 +1,317 @@
+# OmniVoice (`k2-fsa/OmniVoice`): non-autoregressive masked discrete diffusion
+# TTS on a 28-layer bidirectional Qwen3-0.6B backbone (`llm.*`) with 8 parallel
+# audio codebooks (`audio_embeddings` / `audio_heads`, 8 x 1025 = 8200) and an
+# optional HiggsAudioV2 DAC 24kHz audio tokenizer (`parts = ["audio"]`).
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+
+TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "omnivoice",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "omnivoice",
+        layers = 28,
+        vocab = 151676,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        parts = ["audio"],
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        theta = 1000000.0,
+        eps = 1e-6,
+        codebooks = 8,
+        audio_vocab = 1025,
+        codec_book = 1024,
+        codec_dim = 64,
+        codec_proj = 1024,
+        codec_latent = 256,
+        codec_width = 1024,
+        codec_rates = [8, 5, 4, 2, 3],
+    ),
+    spec(
+        "omnivoice-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "omnivoice",
+        layers = 2,
+        vocab = 4096,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
+        ],
+        parts = ["audio"],
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 512,
+        theta = 1000000.0,
+        eps = 1e-6,
+        codebooks = 8,
+        audio_vocab = 1025,
+        codec_book = 1024,
+        codec_dim = 64,
+        codec_proj = 256,
+        codec_latent = 128,
+        codec_width = 256,
+        codec_rates = [4, 2],
+    ),
+]
+
+# Submodules: HiggsAudioV2 DAC audio decoder (Voxel) & RVQ quantizer (Token),
+# and bidirectional Qwen3 masked-diffusion backbone (Token).
+
+def snake1d(ch):
+    s = struct(alpha = weight([ch], dtype.f32))
+
+    def forward(s, x):
+        xf = x.cast(dtype.f32)
+        a = x.weight(s.alpha)
+        sn = (xf * a).sin()
+        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype())
+
+    return module(s, forward)
+
+def dac_res_unit(ch, dilation):
+    pad1 = (7 * dilation - dilation) // 2
+    s1 = conv([7, 1, 1], [1, 1, 1], [pad1, 0, 0], dilation = dilation)
+    s2 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    s = struct(
+        snake1 = snake1d(ch),
+        conv1 = conv3d(ch, ch, 7, dtype.bf16, bias = dtype.f32),
+        snake2 = snake1d(ch),
+        conv2 = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(s.snake1(x), grid, s1)[0]
+        h = s.conv2(s.snake2(h), grid, s2)[0]
+        return residual_add(h, x)
+
+    return module(s, forward)
+
+def dac_block(c_in, c_out, rate):
+    k_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s = struct(
+        snake = snake1d(c_in),
+        up = conv3d(c_in, rate * c_out, 2, dtype.bf16, bias = dtype.f32),
+        units = [dac_res_unit(c_out, d) for d in [1, 3, 9]],
+    )
+
+    def forward(s, x, grid):
+        x = s.up(s.snake(x), grid, k_up)[0]
+        x, grid = ops.conv.pixel_shuffle(x, grid, [rate, 1, 1])
+        for u in s.units:
+            x = u(x, grid)
+        return (x, grid)
+
+    return module(s, forward)
+
+def codec_decoder(c):
+    k7 = conv([7, 1, 1], [1, 1, 1], [3, 0, 0])
+    blocks = []
+    ch = c.codec_width
+    for r in c.codec_rates:
+        c_out = ch // 2
+        blocks.append(dac_block(ch, c_out, r))
+        ch = c_out
+    s = struct(
+        conv1 = conv3d(c.codec_latent, c.codec_width, 7, dtype.bf16, bias = dtype.f32),
+        blocks = blocks,
+        snake = snake1d(ch),
+        conv2 = conv3d(ch, 1, 7, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = s.conv1(arm.input("latents", dtype.bf16, "voxel", c.codec_latent), grid, k7)[0]
+        for blk in s.blocks:
+            x, grid = blk(x, grid)
+        output("waveform", s.conv2(s.snake(x), grid, k7)[0], grid = grid)
+
+    return module(s, forward)
+
+def codec_quantizer(c):
+    s = struct(
+        books = [embed(c.codec_book, c.codec_dim, dtype.bf16) for _ in range(c.codebooks)],
+        proj_out = [linear(c.codec_dim, c.codec_proj, dtype.bf16, bias = True) for _ in range(c.codebooks)],
+        fc2 = linear(c.codec_proj, c.codec_latent, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        acc = None
+        for i in range(c.codebooks):
+            e = s.proj_out[i](s.books[i](arm.input("cb{}".format(i), dtype.i32, "row", 1)))
+            acc = e if acc == None else residual_add(e, acc)
+        output("latents", s.fc2(acc))
+
+    return module(s, forward)
+
+def qwen3_bidir_layer(c, dt):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        q = linear(c.hidden, c.q_heads * hd, dt),
+        k = linear(c.hidden, c.kv_heads * hd, dt),
+        v = linear(c.hidden, c.kv_heads * hd, dt),
+        o = linear(c.q_heads * hd, c.hidden, dt),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, dt),
+    )
+
+    def forward(s, y, positions, g):
+        x = s.attn_norm(y)
+        q = s.q_norm(s.q(x))
+        k = s.k_norm(s.k(x))
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# Root model: OmniVoice.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    has_audio = "audio" in deploy.parts
+    audio_total = c.codebooks * c.audio_vocab
+    s = struct(
+        codec_dec = codec_decoder(c) if has_audio else None,
+        codec_q = codec_quantizer(c) if has_audio else None,
+        text_embed = embed(c.vocab, c.hidden, dtype.bf16),
+        audio_embed = embed(audio_total, c.hidden, dtype.bf16),
+        layers = [qwen3_bidir_layer(c, dt) for _ in range(c.layers)],
+        norm = rmsnorm(c.hidden, eps = c.eps),
+        audio_heads = linear(c.hidden, audio_total, dtype.bf16),
+    )
+
+    def forward(s, inputs):
+        switch("stream", ["text", "audio"])
+        if s.codec_dec != None:
+            switch("reading", ["codec.decode", "codec.quantize", "lm"])
+            reading = lambda name: inputs.on(switch_is("reading", name))
+            s.codec_dec(reading("codec.decode"))
+            s.codec_q(reading("codec.quantize"))
+            lm_arm = reading("lm")
+        else:
+            lm_arm = inputs
+
+        is_audio = switch_is("stream", "audio")
+        aud_arm, txt_arm = lm_arm.on(is_audio), lm_arm.on(~is_audio)
+        txt_y = s.text_embed(txt_arm.tokens())
+        codes = aud_arm.input("codes", dtype.i32, "row", c.codebooks)
+        weights = aud_arm.input("code_weights", dtype.f32, "row", c.codebooks)
+        aud_y = ops.gather.embed_weighted(codes, weights, s.audio_embed, audio_total)
+        y = merge([txt_y, aud_y])
+
+        positions = lm_arm.positions()
+        g = struct(perm = lm_arm.row_permutation(), csr = lm_arm.group_indptr())
+        for layer in s.layers:
+            y = layer(y, positions, g)
+        x = ops.gather.gather_rows(s.norm(y), lm_arm.readout_rows())
+        output("audio_logits", ops.linear.lm_head(x, s.audio_heads))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_snake(reads, sn, name):
+        reads.read_expr(sn.alpha, src(name).transmute(sn.alpha.shape, stored(name)))
+
+    def read(reads, m):
+        reads.read(m.text_embed, "llm.embed_tokens.weight")
+        reads.read(m.audio_embed, "audio_embeddings.weight")
+        for l, layer in enumerate(m.layers):
+            p = lambda leaf: "llm.layers.{}.{}".format(l, leaf)
+            reads.read(layer.attn_norm.w, p("input_layernorm.weight"))
+            reads.read(layer.q, p("self_attn.q_proj.weight"))
+            reads.read(layer.k, p("self_attn.k_proj.weight"))
+            reads.read(layer.v, p("self_attn.v_proj.weight"))
+            reads.read(layer.o, p("self_attn.o_proj.weight"))
+            reads.read(layer.q_norm.w, p("self_attn.q_norm.weight"))
+            reads.read(layer.k_norm.w, p("self_attn.k_norm.weight"))
+            reads.read(layer.mlp_norm.w, p("post_attention_layernorm.weight"))
+            reads.read(layer.mlp.gate, p("mlp.gate_proj.weight"))
+            reads.read(layer.mlp.up, p("mlp.up_proj.weight"))
+            reads.read(layer.mlp.down, p("mlp.down_proj.weight"))
+        reads.read(m.norm.w, "llm.norm.weight")
+        reads.read(m.audio_heads, "audio_heads.weight")
+
+        if m.codec_q != None:
+            for i in range(c.codebooks):
+                qp = "quantizer.quantizers.{}.".format(i)
+                reads.read(m.codec_q.books[i], qp + "codebook.embed")
+                read_b(reads, m.codec_q.proj_out[i], qp + "project_out")
+            read_b(reads, m.codec_q.fc2, "fc2")
+
+        if m.codec_dec != None:
+            d = m.codec_dec
+            read_conv(reads, d.conv1, "acoustic_decoder.conv1")
+            ch = c.codec_width
+            for i, (blk, r) in enumerate(zip(d.blocks, c.codec_rates)):
+                bp = "acoustic_decoder.block.{}.".format(i)
+                c_out = ch // 2
+                read_snake(reads, blk.snake, bp + "snake1.alpha")
+                up_w = bp + "conv_t1.weight"
+                reads.read_expr(
+                    blk.up.w,
+                    src(up_w).permute([ch, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * ch], stored(up_w)),
+                )
+                reads.read_expr(blk.up.bias, src(bp + "conv_t1.bias").gather(0, [o // r for o in range(r * c_out)]))
+                for j, u in enumerate(blk.units):
+                    up = bp + "res_unit{}.".format(j + 1)
+                    read_snake(reads, u.snake1, up + "snake1.alpha")
+                    read_conv(reads, u.conv1, up + "conv1")
+                    read_snake(reads, u.snake2, up + "snake2.alpha")
+                    read_conv(reads, u.conv2, up + "conv2")
+                ch = c_out
+            read_snake(reads, d.snake, "acoustic_decoder.snake1.alpha")
+            read_conv(reads, d.conv2, "acoustic_decoder.conv2")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("audio_embeddings.weight") and has("audio_heads.weight") and has("llm.embed_tokens.weight"),
+            states = {
+                "audio_vocab_size": c.audio_vocab,
+                "num_audio_codebook": c.codebooks,
+            },
+            extra = read,
+        ),
+    ]
