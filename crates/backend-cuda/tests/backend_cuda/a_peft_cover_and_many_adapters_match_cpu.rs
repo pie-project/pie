@@ -4,8 +4,8 @@
 //!    fallback vs `backend-cpu` reference oracle across:
 //!    - standard LoRA (`alpha = None`)
 //!    - scaled LoRA (`alpha != rank`)
-//!    - DoRA-style post-scale (`scale_vec = True`)
-//!    - pure IA3 (`with_ia3`)
+//!    - DoRA post-scale (`dora` with `alpha != rank`)
+//!    - pure IA3 (`ia3`)
 //!    - lower-rank adapter (`r = 6 < bank_rank = 16`, zero-padded in slot)
 //! 2. 16 concurrent distinct adapters + 1 plain lane in a single batched GPU
 //!    fire (proving removal of the fixed 8-adapter compile-time cap).
@@ -32,7 +32,7 @@ const PROMPT: [u32; 6] = [5, 19, 31, 47, 11, 23];
 fn peft_trace() -> Trace {
     let src = format!(
         r#"
-load("//lib/lora.poem", "with_lora", "with_ia3")
+load("//lib/peft.poem", "lora", "dora", "ia3")
 
 SPECS = [spec(
     "{MODEL}",
@@ -50,9 +50,9 @@ def model(c, deploy):
         embed = embed(c.vocab, c.hidden, dtype.bf16),
         layers = [
             struct(
-                p_std = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = {BANK_RANK}),
-                p_scaled = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = {BANK_RANK}, alpha = 24, scale_vec = True),
-                p_ia3 = with_ia3(linear(c.hidden, c.inter, dtype.bf16)),
+                p_std = lora(linear(c.hidden, c.hidden, dtype.bf16), rank = {BANK_RANK}),
+                p_scaled = dora(linear(c.hidden, c.hidden, dtype.bf16), rank = {BANK_RANK}, alpha = 24),
+                p_ia3 = ia3(linear(c.hidden, c.inter, dtype.bf16)),
                 p_down = linear(c.inter, c.hidden, dtype.bf16),
             )
         ],
@@ -79,8 +79,8 @@ def checkpoints(m):
             include_str!("../../../../models/lib/elemwise.poem"),
         ),
         (
-            "//lib/lora.poem",
-            include_str!("../../../../models/lib/lora.poem"),
+            "//lib/peft.poem",
+            include_str!("../../../../models/lib/peft.poem"),
         ),
         ("peft_gpu.poem", src.as_str()),
     ];

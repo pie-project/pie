@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "with_lora")
+load("//lib/peft.poem", _lora = "lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
@@ -214,7 +214,7 @@ def attention(c, proj, latent_dt, kv, ix = None, lora = False):
         kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, proj),
         kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
         kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), latent_dt),
-        o_proj = with_lora(o_proj) if lora else o_proj,
+        o_proj = _lora(o_proj) if lora else o_proj,
         kv = kv,
         indexer = ix,
     )

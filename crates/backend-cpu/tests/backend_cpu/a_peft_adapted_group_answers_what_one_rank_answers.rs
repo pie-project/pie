@@ -1,7 +1,7 @@
-//! Multi-site PEFT (`with_lora` with `alpha != rank`, `scale_vec = True`, and
-//! `with_ia3`) across both Column-Parallel (`q`, `up`) and Row-Parallel (`o`,
-//! `down`) projections: verifies TP=1 vs TP=2 parity in FP32, bit-exact plain
-//! lane invariance, and zero extra `AllReduce` collectives introduced by PEFT.
+//! Multi-site PEFT (`lora` with `alpha != rank`, `dora`, and `ia3`) across
+//! both Column-Parallel (`q`, `up`) and Row-Parallel (`o`, `down`) projections:
+//! verifies TP=1 vs TP=2 parity in FP32, bit-exact plain lane invariance, and
+//! zero extra `AllReduce` collectives introduced by PEFT.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,14 +19,14 @@ const RANK: usize = 4;
 fn package(with_peft: bool) -> Package {
     let body = if with_peft {
         r#"
-load("//lib/lora.poem", "with_lora", "with_ia3")
+load("//lib/peft.poem", "lora", "dora", "ia3")
 
 def make_layer(c):
     return struct(
-        q = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 8, scale_vec = True),
-        o = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 6),
-        up = with_ia3(linear(c.hidden, c.inter, dtype.bf16)),
-        down = with_lora(linear(c.inter, c.hidden, dtype.bf16), rank = 4, scale_vec = True),
+        q = dora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 8),
+        o = lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 6),
+        up = ia3(linear(c.hidden, c.inter, dtype.bf16)),
+        down = dora(linear(c.inter, c.hidden, dtype.bf16), rank = 4),
     )
 "#
     } else {
@@ -83,8 +83,8 @@ def checkpoints(m):
             include_str!("../../../../models/lib/elemwise.poem"),
         ),
         (
-            "//lib/lora.poem",
-            include_str!("../../../../models/lib/lora.poem"),
+            "//lib/peft.poem",
+            include_str!("../../../../models/lib/peft.poem"),
         ),
         ("peft_tp.poem", src.as_str()),
     ];
@@ -223,7 +223,7 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-fn multi_site_with_lora_and_ia3_match_across_tp_with_zero_extra_allreduce() {
+fn multi_site_lora_dora_and_ia3_match_across_tp_with_zero_extra_allreduce() {
     let plain_pkg = package(false);
     let peft_pkg = package(true);
 

@@ -3,7 +3,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "with_lora")
+load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
@@ -185,7 +185,7 @@ def attention(c, windowed, weights, kv):
         q = linear(c.hidden, q_w, weights, bias = True),
         k = linear(c.hidden, kv_w, weights, bias = True),
         v = linear(c.hidden, kv_w, weights, bias = True),
-        o_proj = with_lora(linear(q_w, c.hidden, weights, bias = True)),
+        o_proj = lora(linear(q_w, c.hidden, weights, bias = True)),
         sinks = weight([c.q_heads]),
         kv = kv,
     )

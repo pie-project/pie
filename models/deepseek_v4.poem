@@ -14,7 +14,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/lora.poem", "lora_residual")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")

@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "lora_residual")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")

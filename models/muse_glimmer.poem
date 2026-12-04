@@ -3,7 +3,7 @@
 
 load("//lib/attn.poem", "attend", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "with_lora")
+load("//lib/peft.poem", "lora")
 load("//lib/nn.poem", "rmsnorm", "swiglu")
 load("//lib/norm.poem", "rmsnorm_no_scale")
 
@@ -99,7 +99,7 @@ def layer(l, c, proj, kv):
         k = linear(c.hidden, kv_w, proj),
         v = linear(c.hidden, kv_w, proj),
         gate = linear(c.hidden, q_w, proj),
-        o_proj = with_lora(linear(q_w, c.hidden, proj)),
+        o_proj = lora(linear(q_w, c.hidden, proj)),
         kv = kv,
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_attn_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),

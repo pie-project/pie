@@ -10,7 +10,7 @@ load(
 )
 load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/hyper.poem", "hc_expand", "hc_fold", "hc_gates", "hc_project", "hc_rmsnorm_f32")
-load("//lib/lora.poem", "lora_residual")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "gelu_tanh", "glu")
 load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_gated_by")

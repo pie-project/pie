@@ -1,14 +1,11 @@
-# Composable single-request PEFT wrappers over `adapter_weight` (`Def::Bank`, CleanBacked).
+# Composable single-request PEFT modules over `adapter_weight` (`Def::Bank`, CleanBacked).
 # Zero slot counts, page tables, or routing indices in model code.
 
 load("//lib/elemwise.poem", "residual_add")
 
 DEFAULT_LORA_RANK = 16
 
-def with_lora(proj, rank = DEFAULT_LORA_RANK, alpha = None, scale_vec = False, dtype = None):
-    """Wrap any `linear(in_dim, out_dim, ...)` leaf with single-request LoRA, plus optional
-    per-channel magnitude scaling (`scale_vec = True`, enabling DoRA post-scale / IA3).
-    """
+def _lora_wrap(proj, rank, alpha, scale_vec, dtype):
     in_dim, out_dim = proj.in_dim, proj.out_dim
     s = struct(
         base = proj,
@@ -32,7 +29,17 @@ def with_lora(proj, rank = DEFAULT_LORA_RANK, alpha = None, scale_vec = False, d
 
     return module(s, forward, primary = "base")
 
-def with_ia3(proj, dtype = None):
+def lora(proj, rank = DEFAULT_LORA_RANK, alpha = None, dtype = None):
+    """Wrap any `linear(in_dim, out_dim, ...)` leaf with single-request LoRA."""
+    return _lora_wrap(proj, rank, alpha, False, dtype)
+
+def dora(proj, rank = DEFAULT_LORA_RANK, alpha = None, dtype = None):
+    """Wrap any `linear(in_dim, out_dim, ...)` leaf with single-request DoRA
+    (low-rank update plus per-channel magnitude post-scale `lora_scale`).
+    """
+    return _lora_wrap(proj, rank, alpha, True, dtype)
+
+def ia3(proj, dtype = None):
     """Wrap any `linear(in_dim, out_dim, ...)` leaf with per-request IA3 channel scaling."""
     s = struct(
         base = proj,

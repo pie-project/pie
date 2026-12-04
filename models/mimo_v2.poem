@@ -3,7 +3,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "with_lora")
+load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "swiglu")
 
@@ -226,7 +226,7 @@ def attention(c, is_full, weights, unpadded, kv_dt):
     kv_kv = kv_heads * (c.qk_head_dim + c.v_head_dim)
     s = struct(
         qkv = linear(c.hidden, q_qk + kv_kv if unpadded else q_w + 2 * kv_w, weights),
-        o_proj = with_lora(linear(c.q_heads * c.v_head_dim, c.hidden)),
+        o_proj = lora(linear(c.q_heads * c.v_head_dim, c.hidden)),
         sinks = None if is_full else weight([c.q_heads]),
         # Keys and values, each head laid 256 wide; the split cutting them
         # out says the widths before the zeros.

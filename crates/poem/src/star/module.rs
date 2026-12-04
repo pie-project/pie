@@ -1162,8 +1162,8 @@ def checkpoints(m):
                 include_str!("../../../../models/lib/elemwise.poem"),
             ),
             (
-                "//lib/lora.poem",
-                include_str!("../../../../models/lib/lora.poem"),
+                "//lib/peft.poem",
+                include_str!("../../../../models/lib/peft.poem"),
             ),
             (
                 "//lib/mlp.poem",
@@ -1327,9 +1327,9 @@ def checkpoints(m):
     }
 
     #[test]
-    fn with_lora_and_with_ia3_preserve_base_checkpoint_paths_and_declare_clean_backed_banks() {
+    fn lora_dora_and_ia3_preserve_base_checkpoint_paths_and_declare_clean_backed_banks() {
         let src = r#"
-load("//lib/lora.poem", "with_lora", "with_ia3")
+load("//lib/peft.poem", "lora", "dora", "ia3")
 
 SPECS = [spec(
     "peft-path-test",
@@ -1346,9 +1346,9 @@ def model(c, deploy):
         embed = embed(c.vocab, c.hidden, dtype.bf16),
         layers = [
             struct(
-                q = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 8, scale_vec = True),
-                o = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4),
-                up = with_ia3(linear(c.hidden, c.hidden * 2, dtype.bf16)),
+                q = dora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 8),
+                o = lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4),
+                up = ia3(linear(c.hidden, c.hidden * 2, dtype.bf16)),
                 down = linear(c.hidden * 2, c.hidden, dtype.bf16),
             )
         ],
@@ -1387,8 +1387,8 @@ def checkpoints(m):
                 include_str!("../../../../models/lib/elemwise.poem"),
             ),
             (
-                "//lib/lora.poem",
-                include_str!("../../../../models/lib/lora.poem"),
+                "//lib/peft.poem",
+                include_str!("../../../../models/lib/peft.poem"),
             ),
             ("peft.poem", src),
         ];
@@ -1449,7 +1449,7 @@ def checkpoints(m):
             )),
             "expected alpha/rank = 2.0 scalar Fill"
         );
-        // Both `scale_vec = True` and `with_ia3` lower through `Gather::Rows` on 1D banks.
+        // Both `dora` and `ia3` lower through `Gather::Rows` on 1D banks.
         let scale_gathers = trace
             .nodes
             .iter()

@@ -12,7 +12,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/lora.poem", "with_lora")
+load("//lib/peft.poem", _lora = "lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "kept", "stacked_bank", read_weight = "weight")
@@ -222,7 +222,7 @@ def attention(c, proj, kv, ix = None, kept_dt = None, lora = False):
         kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), kept_dt),
         gate = linear(c.hidden, v_width, kept_dt),
         sink = weight([c.heads], dtype.f32),
-        o_proj = with_lora(o_proj) if lora else o_proj,
+        o_proj = _lora(o_proj) if lora else o_proj,
         kv = kv,
         indexer = ix,
     )
