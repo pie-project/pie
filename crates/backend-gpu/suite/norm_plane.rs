@@ -4,10 +4,13 @@
 //! checkpoint's (`final_norm.weight`): a test that knew only the first
 //! seeded every renamed norm near zero, which leaves a model's logits a
 //! fraction of their spread.
+//!
+//! One file for every backend's tests: each test binary that seeds a fixture
+//! includes it by `#[path]`, as the shared GPU suite is included.
 
 /// Whether `name` is a norm's scale plane.
 #[must_use]
-#[allow(dead_code)] // every test binary that seeds a fixture includes this file
+#[allow(dead_code)] // a binary that includes this file may seed no fixture under some features
 pub fn is_norm_plane(name: &str) -> bool {
     let module = name
         .strip_suffix(".w")
@@ -19,7 +22,7 @@ pub fn is_norm_plane(name: &str) -> bool {
 /// Whether `name` is a head's q or k norm (`q_norm`, `k_norm`, under any of
 /// [`is_norm_plane`]'s leaves).
 #[must_use]
-#[allow(dead_code)] // only the joined projection scales its heads' norms
+#[allow(dead_code)] // only backend-cuda's joined projection scales its heads' norms
 pub fn is_qk_norm_plane(name: &str) -> bool {
     let module = name
         .strip_suffix(".w")

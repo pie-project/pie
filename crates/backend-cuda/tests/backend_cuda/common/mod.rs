@@ -3,6 +3,7 @@
 //! roundings their fixtures are seeded by.
 
 mod boot;
+#[path = "../../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 pub use boot::{POOL, boot};
 pub use norm_plane::{is_norm_plane, is_qk_norm_plane};

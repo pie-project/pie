@@ -91,6 +91,8 @@ mod gpu;
 mod linear;
 #[path = "../../../backend-gpu/suite/model_logits.rs"]
 mod model_logits;
+#[path = "../../../backend-gpu/suite/norm_plane.rs"]
+mod norm_plane;
 #[path = "../../../backend-gpu/suite/runtime/mod.rs"]
 mod runtime;
 #[path = "../../../backend-gpu/suite/sampling/mod.rs"]

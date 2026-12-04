@@ -9,7 +9,7 @@
 mod common;
 
 #[cfg(feature = "device")]
-#[path = "../backend_cuda/common/norm_plane.rs"]
+#[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 
 mod golden_logits;

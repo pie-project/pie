@@ -59,6 +59,8 @@ mod every_streamed_bank_is_read_through_a_cache;
 mod every_unit_compiles;
 mod mma_attention_matches_fp64;
 mod mpp_attention_over_a_bf16_pool_matches_fp64;
+#[path = "../../../backend-gpu/suite/norm_plane.rs"]
+mod norm_plane;
 mod the_block_dyn_conv_matches_its_reference;
 mod the_conditioning_ops_answer_their_host_reference;
 mod the_folded_qmv_answers_the_reference;

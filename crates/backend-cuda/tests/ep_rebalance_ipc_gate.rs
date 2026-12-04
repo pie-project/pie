@@ -16,7 +16,7 @@
 
 #![cfg(all(any(feature = "cuda", feature = "rocm"), unix))]
 
-#[path = "backend_cuda/common/norm_plane.rs"]
+#[path = "../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 
 use std::collections::BTreeMap;
