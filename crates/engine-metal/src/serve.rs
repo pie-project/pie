@@ -1040,7 +1040,7 @@ impl PoolRoom<'_> {
     /// rows inside it), in what the room holds of whole chunks, and the
     /// activation span above them: its paging, the state's bytes and its
     /// layout.
-    fn lay(&self) -> Result<(Paging, u64, Layout)> {
+    fn lay(&self, fit_short: impl Fn(String, bool) -> Fault) -> Result<(Paging, u64, Layout)> {
         let (span, tables_chunks) = (self.span, self.tables_chunks);
         let seated = self.paging(1)?;
         let bytes = [self.rows.list_bytes, self.rows.fixed_bytes];
@@ -1074,7 +1074,7 @@ impl PoolRoom<'_> {
         let least = Layout::least_chunks(chunk, bytes, self.rows.pieces, seated.pages_per_slot)
             + window_chunks;
         let total = engine::chunk::fit(self.room, chunk, 0, least)
-            .map_err(Fault::FitShort)?
+            .map_err(|short| fit_short(short.to_string(), true))?
             .saturating_add(span)
             .saturating_add(tables_chunks);
         // The range spans as many buffers as it takes, each as many
@@ -1097,12 +1097,14 @@ impl PoolRoom<'_> {
         total =
             total.saturating_sub(u32::try_from(slack.div_ceil(chunk.max(1))).unwrap_or(u32::MAX));
         if total < least.saturating_add(span).saturating_add(tables_chunks) {
-            return Err(Fault::Residency(format!(
-                "one working set takes {least} chunks of {chunk} bytes beside the \
-                 activation's {span} and the tables' {tables_chunks}, and the room holds \
-                 {total} once the buffers' whole tiles ({slack} bytes past the range) are \
-                 counted"
-            )));
+            return Err(fit_short(
+                format!(
+                    "one working set takes {least} chunks of {chunk} bytes beside the \
+                     activation's {span} and the tables' {tables_chunks}, and the room holds \
+                     {total} once the buffers' whole tiles ({slack} bytes past the range) are counted"
+                ),
+                false,
+            ));
         }
         // The last buffer holds the span: a leftover too small for it
         // goes, at most one span and segment of state.
@@ -1721,6 +1723,18 @@ impl PreparedLoad<'_> {
             }
         }
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
+        let fit_short = |reason, retry_narrower| {
+            let capacity = accounting(0).capacity;
+            let floor = crate::store::accounting::DRIVER_FLOOR;
+            Fault::FitShort {
+                reason: format!(
+                    "{reason}\nMetal memory in bytes: working set {working_set}, other GPU allocations \
+                     {others}, Pie before load {outside}, driver reserve {floor}, load allowance \
+                     {capacity}, model {model_bytes}, largest fire {fire_bytes}"
+                ),
+                retry_narrower,
+            }
+        };
         let (paging, pool_bytes, layout) = PoolRoom {
             rows: &rows,
             act: &act,
@@ -1736,11 +1750,12 @@ impl PreparedLoad<'_> {
             addressing,
             adapter_plane: weights.widest_bank_plane(),
         }
-        .lay()?;
+        .lay(fit_short)?;
 
         {
             let acct = accounting(pool_bytes);
-            acct.admit()?;
+            acct.admit()
+                .map_err(|err| fit_short(err.to_string(), false))?;
             tracing::info!(
                 working_set = acct.working_set,
                 this_process = outside,
