@@ -38,8 +38,9 @@ __global__ void __launch_bounds__(256) mamba2_step(
     const int r = blockIdx.x;
     if (win != nullptr && r >= static_cast<int>(win[0])) return;
     const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
     const int h = blockIdx.y;
-    const i32* rid = rows.row(r);
+    const i32* rid = rows.row(rl);
     if (rid[0] < 0) return;
     const int inner = H * M2_P;
     const int g = h / (H / G);
@@ -70,7 +71,7 @@ __global__ void __launch_bounds__(256) mamba2_step(
         s[q].w = s[q].w * decay + dx * b23.y;
         acc[q] = s[q].x * c01.x + s[q].y * c01.y + s[q].z * c23.x + s[q].w * c23.y;
     }
-    if (folds(write_state, write_state_mask, r)) {
+    if (folds(write_state, write_state_mask, rl)) {
         #pragma unroll
         for (int q = 0; q < ROWS; ++q) __stcs(st + q * 256, s[q]);
     }

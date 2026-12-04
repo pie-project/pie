@@ -769,7 +769,7 @@ impl Run<'_> {
                 let dt_id = *dt;
                 let (dt_t, z_t) = (self.tensor(*dt), self.tensor(*z));
                 if !chunked {
-                    let pool = one_token(self.recurrent(*state));
+                    let pool = one_token(self.recurrent_absolute(*state));
                     if Self::plain_state(&pool)
                         && pool.slab.dtype == dtype::Dtype::F32
                         && self.try_ssm_primitive(
