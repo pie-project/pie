@@ -1086,6 +1086,14 @@ impl VmPool {
             .saturating_sub(self.guest_chunks_used().max(self.guest_reserve_chunks()))
     }
 
+    /// Whether this pool places pages of `kind`: a stage holding no layer
+    /// that reads a kind (DeepSeek V4's first two layers read only their
+    /// window, no paged kv) has no shape for it, and the runtime's verbs
+    /// over that kind's pages, which every stage is sent, place nothing.
+    fn places(&self, kind: PageKind) -> bool {
+        self.shape_for_kind(kind).is_ok()
+    }
+
     fn shape_for_kind(&self, kind: PageKind) -> Result<ShapeMeta> {
         match kind {
             PageKind::Kv => self.kv_shape,
@@ -1527,7 +1535,7 @@ impl VmPool {
         pages: &[u32],
         events: &mut Vec<ShardEvent>,
     ) -> Result<()> {
-        if !self.initialized || pages.is_empty() {
+        if !self.initialized || pages.is_empty() || !self.places(kind) {
             return Ok(());
         }
         let shape = self.shape_for_kind(kind)?;
@@ -1576,7 +1584,7 @@ impl VmPool {
         mode: UnpinMode,
         events: &mut Vec<ShardEvent>,
     ) -> Result<()> {
-        if !self.initialized || pages.is_empty() {
+        if !self.initialized || pages.is_empty() || !self.places(kind) {
             return Ok(());
         }
         let tick = self.next_tick();
@@ -1620,7 +1628,7 @@ impl VmPool {
         pages: &[u32],
         events: &mut Vec<ShardEvent>,
     ) -> Result<()> {
-        if !self.initialized || pages.is_empty() {
+        if !self.initialized || pages.is_empty() || !self.places(kind) {
             return Ok(());
         }
         let shape = self.shape_for_kind(kind)?;
@@ -1726,7 +1734,7 @@ impl VmPool {
     }
 
     pub fn free_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
-        if !self.initialized || pages.is_empty() {
+        if !self.initialized || pages.is_empty() || !self.places(kind) {
             return Ok(());
         }
         let shape = self.shape_for_kind(kind)?;
@@ -1756,7 +1764,7 @@ impl VmPool {
         pairs: &[(u32, u32)],
         events: &mut Vec<ShardEvent>,
     ) -> Result<()> {
-        if !self.initialized || pairs.is_empty() {
+        if !self.initialized || pairs.is_empty() || !self.places(kind) {
             return Ok(());
         }
         let shape = self.shape_for_kind(kind)?;
