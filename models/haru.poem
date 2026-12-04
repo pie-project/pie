@@ -1,0 +1,222 @@
+# Haru-4B: Higurashi-AI's full-duplex audio-text model (`higurashi-ai/Haru-4B`).
+# 32-layer 3:1 Gated DeltaNet + gated GQA Qwen3.5-4B trunk (`lm.*`) with tied
+# embeddings, plus 24kHz/7.5Hz 64-dim continuous audio latent projections.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "rmsnorm_gated")
+load("//lib/ssm.poem", "gdn_gates")
+
+TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "haru-4b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "haru",
+        layers = 32,
+        vocab = 248320,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        hidden = 2560,
+        inter = 9216,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        theta = 10000000.0,
+        eps = 1e-6,
+    ),
+    spec(
+        "haru-4b-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "haru",
+        layers = 4,
+        vocab = 32768,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        hidden = 2560,
+        inter = 4096,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        theta = 10000000.0,
+        eps = 1e-6,
+    ),
+]
+
+# Submodules: Qwen3.5-style gated GQA attention, GDN recurrence, and hybrid
+# 3:1 decoder layer.
+
+def gated_attn(c, proj_dt, kv_dt):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, proj_dt),
+        k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
+        q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
+        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+    )
+
+    def forward(s, x, inputs, positions):
+        pages = inputs.kv(s.kv)
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def gdn(c, proj_dt, dense_dt):
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
+    qkv = 2 * k_w + v_w
+    s = struct(
+        in_qkv = linear(c.hidden, qkv, proj_dt),
+        in_z = linear(c.hidden, v_w, proj_dt),
+        in_b = linear(c.hidden, c.v_heads, dense_dt),
+        in_a = linear(c.hidden, c.v_heads, dense_dt),
+        conv = causal_conv(qkv, c.conv_kernel, dense_dt),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden, proj_dt),
+        conv_state = state([c.conv_kernel, qkv], dtype.bf16),
+        delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+    )
+
+    def forward(s, x, inputs):
+        qkv_v = s.conv(s.in_qkv(x), inputs.state(s.conv_state))
+        z = s.in_z(x)
+        ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        return s.out_proj(rmsnorm_gated(core, z, s.norm, c.v_dim, c.eps, "silu"))
+
+    return module(s, forward)
+
+def decoder_layer(l, c, proj_dt, dense_dt, kv_dt):
+    is_attn = (l + 1) % c.attn_every == 0
+    lora_a, lora_b = lora_banks(c.hidden)
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        mixer = gated_attn(c, proj_dt, kv_dt) if is_attn else gdn(c, proj_dt, dense_dt),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        mlp = swiglu(c.hidden, c.inter, proj_dt),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, positions, routes):
+        x = s.attn_norm(y)
+        o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
+        o = apply_lora(x, o, s, routes)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# Root model: Haru-4B.
+
+def model(c, deploy):
+    if deploy.drafter != None or deploy.parts:
+        fail("{} ships no drafter and no parts".format(c.id))
+    r = roles(deploy, "proj")
+    proj_dt = r.proj
+    dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt
+    n_layers = deploy.layers or c.layers
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense_dt),
+        layers = [decoder_layer(l, c, proj_dt, dense_dt, deploy.kv) for l in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        positions = inputs.positions()
+        routes = inputs.adapter_routes()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, routes)
+        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.embed))
+
+    return module(s, forward)
+
+# How a Haru-4B checkpoint is laid out (Hugging Face `lm.*`).
+
+def checkpoints(m):
+    c = m.spec
+    states = {
+        "hidden_size": c.hidden,
+        "num_hidden_layers": len(m.layers),
+        "num_attention_heads": c.q_heads,
+        "num_key_value_heads": c.kv_heads,
+    }
+
+    def read(reads, m):
+        reads.read(m.embed, "lm.embed_tokens.weight")
+        reads.read(m.final_norm.w, "lm.norm.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "lm.layers.{}.{}".format(l, leaf)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            mx = w.mixer
+            if hasattr(mx, "qg_proj"):
+                reads.read(mx.qg_proj, n("self_attn.q_proj.weight"))
+                reads.read(mx.k_proj, n("self_attn.k_proj.weight"))
+                reads.read(mx.v_proj, n("self_attn.v_proj.weight"))
+                reads.read(mx.o_proj, n("self_attn.o_proj.weight"))
+                reads.read(mx.q_norm.w, n("self_attn.q_norm.weight"))
+                reads.read(mx.k_norm.w, n("self_attn.k_norm.weight"))
+            else:
+                reads.read(mx.in_qkv, n("linear_attn.in_proj_qkv.weight"))
+                reads.read(mx.in_z, n("linear_attn.in_proj_z.weight"))
+                reads.read(mx.in_b, n("linear_attn.in_proj_b.weight"))
+                reads.read(mx.in_a, n("linear_attn.in_proj_a.weight"))
+                reads.read_expr(mx.conv.w, src(n("linear_attn.conv1d.weight")).transmute(mx.conv.w.shape, stored(n("linear_attn.conv1d.weight"))))
+                reads.read(mx.dt_bias, n("linear_attn.dt_bias"))
+                reads.read_expr(mx.a_log, src(n("linear_attn.A_log")).cast(dtype.f32))
+                reads.read_expr(mx.norm, src(n("linear_attn.norm.weight")).cast(dtype.f32))
+                reads.read(mx.out_proj, n("linear_attn.out_proj.weight"))
+            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("lm.embed_tokens.weight") and has("head.latent_proj.weight"),
+            states = states,
+            extra = read,
+        ),
+    ]
