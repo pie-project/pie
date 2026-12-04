@@ -531,9 +531,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let models = home.path().join("models");
         seed(&models).unwrap();
-        // An earlier build seeded `glm4/` and `mimo_v2/` as directories;
+        // An earlier build seeded `glm4/` and `mimo2/` as directories;
         // nobody touched the first, the second was edited.
-        for name in ["glm4", "mimo_v2"] {
+        for name in ["glm4", "mimo2"] {
             std::fs::remove_file(models.join(format!("{name}.poem"))).unwrap();
             std::fs::remove_file(models.join(format!(".{name}.seeded"))).unwrap();
             let dir = models.join(name);
@@ -541,7 +541,7 @@ mod tests {
             std::fs::write(dir.join("model.poem"), "# an older build's\n").unwrap();
             std::fs::write(dir.join(SEEDED), digest(&on_disk(&dir).unwrap())).unwrap();
         }
-        std::fs::write(models.join("mimo_v2").join("model.poem"), "# mine\n").unwrap();
+        std::fs::write(models.join("mimo2").join("model.poem"), "# mine\n").unwrap();
         let outcome = seed(&models).unwrap();
         assert!(
             !models.join("glm4").exists(),
@@ -551,14 +551,14 @@ mod tests {
         assert!(
             outcome
                 .iter()
-                .any(|(n, s)| n == "mimo_v2" && *s == Seeded::Edited { behind: true }),
+                .any(|(n, s)| n == "mimo2" && *s == Seeded::Edited { behind: true }),
             "{outcome:?}"
         );
-        assert!(models.join("mimo_v2").is_dir() && !models.join("mimo_v2.poem").exists());
+        assert!(models.join("mimo2").is_dir() && !models.join("mimo2.poem").exists());
         // Under the single-file .poem constitution, a retained directory package is refused
-        // until removed; once removed, re-seeding restores `mimo_v2.poem` and the tree reads.
+        // until removed; once removed, re-seeding restores `mimo2.poem` and the tree reads.
         assert!(Tree::read(&models).is_err());
-        std::fs::remove_dir_all(models.join("mimo_v2")).unwrap();
+        std::fs::remove_dir_all(models.join("mimo2")).unwrap();
         seed(&models).unwrap();
         Tree::read(&models).expect("the seeded tree reads");
     }
