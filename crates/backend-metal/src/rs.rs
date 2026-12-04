@@ -62,6 +62,10 @@ pub struct Layout {
     /// Each scratch slot's bytes a row: the widest that lies in it.
     pub slots: Vec<u64>,
     pub in_of: HashMap<u32, usize>,
+    /// The plane each state buffers a value in, by `(value, state cache)`:
+    /// a value two states buffer (each Engram layer's n-gram window over the
+    /// one token stream) lies in each state's own rs row.
+    pub in_state: HashMap<(u32, u32), usize>,
     pub out_of: HashMap<u32, usize>,
     pub token_bytes: u64,
     pub work_elems: u64,
@@ -211,6 +215,15 @@ fn cache_of(trace: &Trace, state: ValueId) -> Result<u32> {
 }
 
 impl Layout {
+    /// The plane `value` is buffered in for the state cache `state` reads
+    /// it into, where the reader names one; else the plane that buffers it.
+    #[must_use]
+    pub fn plane_of(&self, value: u32, state: Option<u32>) -> Option<usize> {
+        state
+            .and_then(|state| self.in_state.get(&(value, state)).copied())
+            .or_else(|| self.in_of.get(&value).copied())
+    }
+
     pub fn read(trace: &Trace) -> Result<Option<Layout>> {
         let mut layout = Layout::default();
         let mut plane_keys: HashMap<(u32, Role), usize> = HashMap::new();
@@ -254,6 +267,7 @@ impl Layout {
                 }
             };
             layout.in_of.insert(value.0, at);
+            layout.in_state.insert((value.0, cache), at);
             Ok(())
         };
         let mut region =

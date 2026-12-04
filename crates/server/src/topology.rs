@@ -270,6 +270,14 @@ impl ClusterTopology {
         }
     }
 
+    /// Whether the topology is served through the stage projection
+    /// (`poem_compiler::project`): a pipeline, or a lone group whose stage
+    /// cuts its experts, which only the projection reads.
+    #[must_use]
+    pub fn staged(&self) -> bool {
+        self.stages.len() > 1 || self.stages.iter().any(|st| st.experts == StageExperts::Cut)
+    }
+
     /// Formats `stages` into `--pp-shards` format (`'+'`-delimited intra-stage TP groups).
     #[must_use]
     pub fn pp_shards(&self) -> Vec<String> {

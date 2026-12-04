@@ -2057,13 +2057,15 @@ pub(crate) fn create_gpu_pp_shard_group(
     validate_snapshot_dir(snapshot_dir)?;
     let stage_endpoints = crate::config::parse_pp_stage_shards(pp_shards)?;
     let pp = u32::try_from(stage_endpoints.len()).context("pp_shards fits u32")?;
-    if pp < 2 {
-        anyhow::bail!("--pp-shards requires at least 2 stages, got {pp}");
-    }
     let tp_per_stage: Vec<u32> = stage_endpoints
         .iter()
         .map(|s| u32::try_from(s.len()).context("stage TP fits u32"))
         .collect::<Result<_>>()?;
+    // One stage is a pipeline only as a group of ranks the projection
+    // lowers (a topology's lone stage cutting its experts).
+    if pp < 2 && tp_per_stage.iter().all(|&tp| tp < 2) {
+        anyhow::bail!("--pp-shards requires at least 2 stages, or a stage of 2 ranks, got {pp}");
+    }
     let max_tp = tp_per_stage.iter().copied().max().unwrap_or(1);
     let flat_endpoints: Vec<String> = stage_endpoints
         .iter()

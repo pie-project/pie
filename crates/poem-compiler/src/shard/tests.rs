@@ -729,3 +729,38 @@ fn without_the_policy_the_banks_are_cut_as_products() {
     ));
     assert_eq!(collected(&split), ["linear.moe_combine"]);
 }
+
+/// A count of heads the ranks cannot split leaves its attention whole on
+/// every rank, its plan the model's own, while the ranks split what they
+/// can: DeepSeek V4.1's 64 heads over three ranks, each attention copied and
+/// each rank a third of the routed experts.
+#[test]
+fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
+    use super::infer::Experts;
+    use crate::project::{MeshPlan, project_all_stages};
+    use poem_ir::{Split, Trace};
+    let deployment = crate::catalog::deployments()
+        .find(|d| d.name == "dsv41-flash-dspark-u4g64-mxfp4-kv-bf16")
+        .expect("the dsv41 dspark deployment");
+    let mut whole = deployment.trace(poem_ir::Platform::Metal);
+    for param in &mut whole.params {
+        param.shard = Split::Inferred;
+    }
+    let shape = |trace: &Trace, name: &str| {
+        trace
+            .params
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("no param {name}"))
+            .shape
+            .clone()
+    };
+    for (world, heads_rows, experts) in [(2, 16384, 192), (3, 32768, 128)] {
+        let plan = MeshPlan::new(1, world, 1).with_experts_per_stage(vec![Experts::Cut]);
+        let ranks = project_all_stages(&whole, &plan)
+            .unwrap_or_else(|why| panic!("{world} ranks: {why}"));
+        let rank = &ranks[0].trace;
+        assert_eq!(shape(rank, "layers.10.attn.q_up")[0], heads_rows, "{world} ranks' q_up");
+        assert_eq!(shape(rank, "layers.10.mlp.down")[0], experts, "{world} ranks' experts");
+    }
+}

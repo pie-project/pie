@@ -873,6 +873,11 @@ pub fn project_all_stages(
             .map_err(|e| format!("P=1 lowered covers failed verify_laminar: {e:?}"))?;
         poem_ir::check(&lowered)
             .map_err(|faults| format!("P=1 lowered trace failed check: {faults:?}"))?;
+        // Named as any stage is, its place and its ranks: the name is what a
+        // load reads its ranks' cut by (`Catalog::contract_for`).
+        if stage_tps[0] > 1 {
+            lowered.name = format!("{}-pp0of1-tp{}", lowered.name, stage_tps[0]);
+        }
         return Ok(vec![RankProjection {
             trace: lowered,
             global,

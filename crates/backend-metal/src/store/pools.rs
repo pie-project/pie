@@ -558,7 +558,7 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
             .run(*id)
             .ok_or_else(|| disagree(format!("lays no run for rs row {id:?}")))?;
         for (at, plane) in row.planes.iter().enumerate() {
-            let Some(&mine) = layout.in_of.get(&plane.value.0) else {
+            let Some(mine) = layout.plane_of(plane.value.0, row.state) else {
                 return Err(disagree(format!(
                     "buffers value {} in rs row {id:?}, which this shell does not buffer",
                     plane.value.0

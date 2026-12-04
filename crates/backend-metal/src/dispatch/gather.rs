@@ -65,7 +65,12 @@ impl Run<'_> {
                 let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
                     return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
                 };
-                let ext_ids = self.rs_extend(OP, &seat, *ids)?;
+                // Each n-gram window buffers the ids in its own state's row.
+                let window = match self.values().get(state.0 as usize).map(|d| &d.def) {
+                    Some(poem_ir::Def::Cache(row)) => Some(*row),
+                    _ => None,
+                };
+                let ext_ids = self.rs_extend_into(OP, &seat, *ids, window)?;
                 gather::ngram::ngram_ids_committed(
                     self.ctx(),
                     ext_ids,

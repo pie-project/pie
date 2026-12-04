@@ -119,7 +119,19 @@ impl Run<'_> {
         seat: &Seat,
         value: ValueId,
     ) -> Result<Tensor, Error> {
-        let plane = *seat.layout.in_of.get(&value.0).ok_or_else(|| Error::Backend {
+        self.rs_extend_into(op, seat, value, None)
+    }
+
+    /// [`Self::rs_extend`] of the plane `value` is buffered in for state
+    /// cache `state`, where several states buffer it.
+    pub(crate) fn rs_extend_into(
+        &self,
+        op: &'static str,
+        seat: &Seat,
+        value: ValueId,
+        state: Option<u32>,
+    ) -> Result<Tensor, Error> {
+        let plane = seat.layout.plane_of(value.0, state).ok_or_else(|| Error::Backend {
             op,
             detail: format!(
                 "value {} is no recurrence input this load buffers (the layout read {} plane(s))",

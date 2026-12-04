@@ -258,6 +258,18 @@ impl Pass {
             }
             self.nodes[at] = Some(Node { op, ..node });
         }
+        // A plan's head counts follow the attention that reads it, held only
+        // now.
+        for at in 0..self.nodes.len() {
+            let Some(node) = &self.nodes[at] else {
+                continue;
+            };
+            if let Some(op) = rules::scale_plan(self, &node.op)? {
+                if let Some(node) = &mut self.nodes[at] {
+                    node.op = op;
+                }
+            }
+        }
         // Every rank holds every output whole.
         for o in 0..self.trace.outputs.len() {
             let ids: Vec<ValueId> = self.trace.outputs[o].values().collect();
@@ -362,6 +374,20 @@ impl Pass {
             ins.clear();
             node.op.inputs(&mut ins);
             ins.contains(&plan) && ins.iter().any(|v| self.cache_split(*v) == Some(true))
+        })
+    }
+
+    /// Whether an op reading `plan` reads a share the ranks split: an
+    /// attention holding a rank's share of its heads.
+    fn planned_heads_split(&self, plan: ValueId) -> bool {
+        let mut ins = Vec::new();
+        self.trace.nodes.iter().any(|node| {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            ins.contains(&plan)
+                && ins
+                    .iter()
+                    .any(|v| matches!(self.dists[v.0 as usize], Some(Dist::Split(_))))
         })
     }
 

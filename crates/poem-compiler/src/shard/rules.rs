@@ -429,6 +429,37 @@ pub(super) fn rule(op: &Operation) -> Rule {
     }
 }
 
+/// An attention plan `op` as one rank runs it, once every op is held: its
+/// head counts a rank's share where the attention reading it holds a share
+/// of the heads, as they are where the ranks split them; the model's own
+/// where every rank holds the heads whole (a count of heads the ranks
+/// cannot split, its attention copied to each). `None` for any other op, or
+/// a plan left as it is.
+pub(super) fn scale_plan(pass: &Pass, op: &Operation) -> Result<Option<Operation>, String> {
+    let Rule::Plan { scale } = rule_of(op, &pass.trace) else {
+        return Ok(None);
+    };
+    let mut outs = Vec::new();
+    op.outputs(&mut outs);
+    let split_kv = outs.iter().any(|plan| pass.planned_kv_split(*plan));
+    if !outs.iter().any(|plan| pass.planned_heads_split(*plan)) {
+        if split_kv {
+            return Err(format!(
+                "`{}` plans an attention whose cache the ranks split and whose heads they hold whole",
+                op.name()
+            ));
+        }
+        return Ok(None);
+    }
+    let mut at = At {
+        tree: tree::of(op),
+        name: op.name(),
+        ins: Vec::new(),
+    };
+    at.scale(pass, scale, split_kv)?;
+    Ok(Some(tree::op(at.tree)))
+}
+
 /// `op` as one rank runs it, and how the ranks hold each of its outputs.
 pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<Dist>), String> {
     let mut ins = Vec::new();
@@ -450,11 +481,11 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
             at.check_state(pass, false, Cache::Whole)?;
             vec![Dist::Whole; outs.len()]
         }
-        Rule::Plan { scale } => {
+        // Its head counts are its attention's, scaled once the attention
+        // reading it is held ([`scale_plan`]).
+        Rule::Plan { .. } => {
             at.whole_except(pass, &[])?;
             at.check_state(pass, false, Cache::Whole)?;
-            let split_kv = outs.iter().any(|plan| pass.planned_kv_split(*plan));
-            at.scale(pass, scale, split_kv)?;
             vec![Dist::Whole; outs.len()]
         }
         Rule::Lookup { table } => {
