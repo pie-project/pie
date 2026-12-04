@@ -668,8 +668,8 @@ def checkpoints(m):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda checkpoint: has("talker.code_predictor.lm_head.0.weight"),
+            recognizes = lambda checkpoint: has("talker.code_predictor.lm_head.0.weight") and has("talker.code_predictor.small_to_mtp_projection.weight") == (m.pred_proj != None),
             extra = read,
-            states = {"tts_model_size": c.model_size},
+            states = {"talker_config.hidden_size": c.hidden},
         ),
     ]

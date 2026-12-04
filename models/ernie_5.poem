@@ -19,6 +19,7 @@ load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_no_scale")
+load("//pie/codec.poem", read_weight = "weight")
 
 TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
@@ -33,6 +34,7 @@ SPECS = [
         vocab = 201216,
         schema = [
             schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.e4m3tile128a8, dtype.mxfp4], kv = dtype.bf16),
             schema(weights = [dtype.fp8b128a8, dtype.mxfp4a8], kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.bf16),
         ],
@@ -412,15 +414,15 @@ def checkpoints(m):
         "hidden_size": c.hidden,
         "num_hidden_layers": len(m.layers),
         "n_routed_experts": n_experts,
-        "experimental_attention_variant": "dsv4_hybrid",
     }
 
     def read_hc(reads, hc, prefix):
         reads.read(hc.base, prefix + ".bias")
-        reads.read(hc.dynamic, prefix + ".mapping_proj.weight")
+        mp = prefix + ".mapping_proj.weight"
+        reads.read_expr(hc.dynamic, src(mp).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(mp)))
         reads.read_expr(
             hc.scale,
-            concat(0, [src(prefix + ".alpha_pre"), src(prefix + ".alpha_post"), src(prefix + ".alpha_res")]).transmute([3], raw(dtype.f32)),
+            concat(0, [src(prefix + ".alpha_pre"), src(prefix + ".alpha_post"), src(prefix + ".alpha_res")]),
         )
 
     def read(reads, m):
@@ -435,30 +437,39 @@ def checkpoints(m):
             reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
             a = w.attn
             if hasattr(a, "q_a_proj"):
-                reads.read(a.q_a_proj, n("self_attn.q_a_proj.weight"))
+                read_weight(reads, a.q_a_proj, n("self_attn.q_a_proj.weight"), quantized = "widen")
                 reads.read(a.q_a_norm.w, n("self_attn.q_a_layernorm.weight"))
-                reads.read(a.q_b_proj, n("self_attn.q_b_proj.weight"))
-                reads.read(a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight"))
+                read_weight(reads, a.q_b_proj, n("self_attn.q_b_proj.weight"), quantized = "widen")
+                read_weight(reads, a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight"), quantized = "widen")
                 reads.read(a.kv_a_norm.w, n("self_attn.kv_a_layernorm.weight"))
-                reads.read(a.kv_b_proj, n("self_attn.kv_b_proj.weight"))
-                reads.read(a.gate, n("self_attn.gate_proj.weight"))
-                reads.read(a.o_proj, n("self_attn.o_proj.weight"))
+                read_weight(reads, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen")
+                read_weight(reads, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
+                read_weight(reads, a.o_proj, n("self_attn.o_proj.weight"), quantized = "widen")
                 reads.read(a.sink, n("self_attn.core_attention.softmax_offset"))
                 ix = a.indexer
-                reads.read(ix.q_proj, n("self_attn.core_attention.indexer.wq_b.weight"))
-                reads.read(ix.k_proj, n("self_attn.core_attention.indexer.wk.weight"))
-                reads.read(ix.weights_proj, n("self_attn.core_attention.indexer.weights_proj.weight"))
+                read_weight(reads, ix.q_proj, n("self_attn.core_attention.indexer.wq_b.weight"), quantized = "widen")
+                read_weight(reads, ix.k_proj, n("self_attn.core_attention.indexer.wk.weight"), quantized = "widen")
+                read_weight(reads, ix.weights_proj, n("self_attn.core_attention.indexer.weights_proj.weight"), quantized = "widen")
                 reads.read(ix.k_norm.w, n("self_attn.core_attention.indexer.k_norm.weight"))
                 reads.read(ix.k_norm.bias, n("self_attn.core_attention.indexer.k_norm.bias"))
             else:
-                reads.read(a.q_down, n("self_attn.linear_q_down_proj.weight"))
+                read_weight(reads, a.q_down, n("self_attn.linear_q_down_proj.weight"), quantized = "widen")
                 reads.read(a.q_norm.w, n("self_attn.q_layernorm.weight"))
-                reads.read(a.q_up, n("self_attn.linear_q_up_proj.weight"))
-                reads.read(a.kv_down, n("self_attn.linear_kv_proj.weight"))
+                read_weight(reads, a.q_up, n("self_attn.linear_q_up_proj.weight"), quantized = "widen")
+                read_weight(reads, a.kv_down, n("self_attn.linear_kv_proj.weight"), quantized = "widen")
                 reads.read(a.kv_norm.w, n("self_attn.kv_layernorm.weight"))
-                reads.read(a.gate, n("self_attn.gate_proj.weight"))
-                reads.read(a.o_down, n("self_attn.linear_o_group_proj"))
-                reads.read(a.o_up, n("self_attn.o_proj.weight"))
+                read_weight(reads, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
+                od_name = n("self_attn.linear_o_group_proj")
+                od_scale = od_name + "_scale_inv"
+                if a.o_down.dtype in [dtype.e4m3tile128, dtype.e4m3tile128a8] and has(od_scale):
+                    counted = [(a.o_down.shape[0] + 127) // 128, (a.o_down.shape[1] + 127) // 128]
+                    reads.extend([
+                        tensor(a.o_down.name, src(od_name), encoding(dtype.e4m3)),
+                        tensor(scales_name(a.o_down.name), src(od_scale), encoding(dtype.f32), shape = counted),
+                    ])
+                else:
+                    reads.read(a.o_down, od_name)
+                read_weight(reads, a.o_up, n("self_attn.o_proj.weight"), quantized = "widen")
                 reads.read(a.sink, n("self_attn.core_attention.attn_sink"))
                 reads.read(a.compressor.wkv, n("self_attn.core_attention.compressor.linear_wkv.weight"))
                 reads.read(a.compressor.wgate, n("self_attn.core_attention.compressor.linear_wgate.weight"))
@@ -466,27 +477,34 @@ def checkpoints(m):
                 reads.read(a.compressor.norm.w, n("self_attn.core_attention.compressor.norm.weight"))
             f = w.mlp
             if not hasattr(f, "router"):
-                reads.read(f.gate, n("mlp.gate_proj.weight"))
-                reads.read(f.up, n("mlp.up_proj.weight"))
-                reads.read(f.down, n("mlp.down_proj.weight"))
+                read_weight(reads, f.gate, n("mlp.gate_proj.weight"), quantized = "widen")
+                read_weight(reads, f.up, n("mlp.up_proj.weight"), quantized = "widen")
+                read_weight(reads, f.down, n("mlp.down_proj.weight"), quantized = "widen")
             else:
                 reads.read(f.router, n("block_sparse_moe.gate.weight"))
                 reads.read(f.bias, n("block_sparse_moe.e_score_correction_bias"))
-                reads.read(f.fc1_latent, n("block_sparse_moe.fc1_latent_proj.weight"))
+                read_weight(reads, f.fc1_latent, n("block_sparse_moe.fc1_latent_proj.weight"), quantized = "widen")
                 reads.read(f.latent_norm.w, n("block_sparse_moe.latent_norm.weight"))
-                reads.read(f.fc2_latent, n("block_sparse_moe.fc2_latent_proj.weight"))
+                read_weight(reads, f.fc2_latent, n("block_sparse_moe.fc2_latent_proj.weight"), quantized = "widen")
                 def stack_e(bank, leaf):
                     names = [n("block_sparse_moe.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
-                    dims = list(bank.shape)
-                    if bank.cut_axis != None:
-                        dims[bank.cut_axis] = -1
-                    reads.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
+                    sc_names = [n("block_sparse_moe.experts.{}.{}.weight_scale_inv".format(e, leaf)) for e in range(n_experts)]
+                    if bank.dtype in [dtype.mxfp4, dtype.mxfp4a8] and has(sc_names[0]):
+                        reads.extend([
+                            tensor(bank.name, concat(0, [src(k).transmute([1] + bank.shape[1:], encoding(dtype.mxfp4)) for k in names]), encoding(dtype.mxfp4), shape = bank.shape),
+                            tensor(scales_name(bank.name), concat(0, [src(k).transmute([1] + scales_shape(bank)[1:], encoding(dtype.e8m0)) for k in sc_names]), encoding(dtype.e8m0), shape = scales_shape(bank), scaling = bank),
+                        ])
+                    else:
+                        dims = list(bank.shape)
+                        if bank.cut_axis != None:
+                            dims[bank.cut_axis] = -1
+                        reads.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
                 stack_e(f.gate, "w1")
                 stack_e(f.up, "w3")
                 stack_e(f.down, "w2")
-                reads.read(f.shared.gate, n("block_sparse_moe.shared_experts.w1.weight"))
-                reads.read(f.shared.up, n("block_sparse_moe.shared_experts.w3.weight"))
-                reads.read(f.shared.down, n("block_sparse_moe.shared_experts.w2.weight"))
+                read_weight(reads, f.shared.gate, n("block_sparse_moe.shared_experts.w1.weight"), quantized = "widen")
+                read_weight(reads, f.shared.up, n("block_sparse_moe.shared_experts.w3.weight"), quantized = "widen")
+                read_weight(reads, f.shared.down, n("block_sparse_moe.shared_experts.w2.weight"), quantized = "widen")
 
     return [
         checkpoint(

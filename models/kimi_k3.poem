@@ -665,7 +665,8 @@ def checkpoints(m):
     def lifted(w):
         """`w`'s shape, its cut axis left for the stack to fill."""
         dims = list(w.shape)
-        dims[w.cut_axis] = -1
+        if w.cut_axis != None:
+            dims[w.cut_axis] = -1
         return dims
 
     def configured(at):
@@ -741,7 +742,7 @@ def checkpoints(m):
             reads.read(w, n("self_attn.{}_proj.weight".format(p)))
         reads.read_expr(
             k.conv.w,
-            concat(k.conv.w.cut_axis, [squeezed(n("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]]),
+            concat(k.conv.w.cut_axis if k.conv.w.cut_axis != None else 0, [squeezed(n("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]]),
         )
         reads.read(k.f_a, n("self_attn.f_a_proj.weight"))
         reads.read(k.f_b, n("self_attn.f_b_proj.weight"))

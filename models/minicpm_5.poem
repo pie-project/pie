@@ -175,7 +175,6 @@ def checkpoints(m):
         "hidden_size": c.hidden,
         "num_hidden_layers": len(m.layers),
         "n_routed_experts": n_experts,
-        "use_gated_attention": True,
     }
 
     def read_bank(reads, w, names):

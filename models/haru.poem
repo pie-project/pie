@@ -23,6 +23,7 @@ SPECS = [
         vocab = 248320,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
         parts = ["audio"],
@@ -152,7 +153,8 @@ def decoder_layer(l, c, proj_dt, dense_dt, kv_dt):
     def forward(s, y, inputs, positions, routes):
         x = s.attn_norm(y)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        if routes != None:
+            o = apply_lora(x, o, s, routes)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -329,7 +331,7 @@ def model(c, deploy):
             lm_in = inputs
         y = s.embed(lm_in.tokens())
         positions = lm_in.positions()
-        routes = lm_in.adapter_routes()
+        routes = lm_in.adapter_routes() if s.head == None else None
         for layer in s.layers:
             y = layer(y, lm_in, positions, routes)
         x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
@@ -388,8 +390,8 @@ def checkpoints(m):
                 reads.read(mx.in_a, n("linear_attn.in_proj_a.weight"))
                 reads.read_expr(mx.conv.w, src(n("linear_attn.conv1d.weight")).transmute(mx.conv.w.shape, stored(n("linear_attn.conv1d.weight"))))
                 reads.read(mx.dt_bias, n("linear_attn.dt_bias"))
-                reads.read_expr(mx.a_log, src(n("linear_attn.A_log")).cast(dtype.f32))
-                reads.read_expr(mx.norm, src(n("linear_attn.norm.weight")).cast(dtype.f32))
+                reads.read(mx.a_log, n("linear_attn.A_log"))
+                reads.read(mx.norm, n("linear_attn.norm.weight"))
                 reads.read(mx.out_proj, n("linear_attn.out_proj.weight"))
             reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))

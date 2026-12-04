@@ -273,12 +273,12 @@ def checkpoints(m):
                 reads.read(f.up, n("mlp.up_proj.weight"))
                 reads.read(f.down, n("mlp.down_proj.weight"))
             else:
-                reads.read(f.router, n("mlp.gate.weight"))
-                reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
-                if has(n("mlp.experts.gate_proj.weight")):
-                    reads.read(f.gate, n("mlp.experts.gate_proj.weight"))
-                    reads.read(f.up, n("mlp.experts.up_proj.weight"))
-                    reads.read(f.down, n("mlp.experts.down_proj.weight"))
+                reads.read(f.router, n("moe.gate.weight"))
+                reads.read(f.bias, n("moe.router_bias"))
+                if has(n("moe.gate_proj.weight")):
+                    reads.read(f.gate, n("moe.gate_proj.weight"))
+                    reads.read(f.up, n("moe.up_proj.weight"))
+                    reads.read(f.down, n("moe.down_proj.weight"))
                 else:
                     def stack_e(bank, leaf):
                         names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
@@ -289,9 +289,9 @@ def checkpoints(m):
                     stack_e(f.gate, "gate_proj")
                     stack_e(f.up, "up_proj")
                     stack_e(f.down, "down_proj")
-                reads.read(f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
-                reads.read(f.shared.up, n("mlp.shared_experts.up_proj.weight"))
-                reads.read(f.shared.down, n("mlp.shared_experts.down_proj.weight"))
+                reads.read(f.shared.gate, n("share_expert.gate_proj.weight"))
+                reads.read(f.shared.up, n("share_expert.up_proj.weight"))
+                reads.read(f.shared.down, n("share_expert.down_proj.weight"))
 
     return [
         checkpoint(

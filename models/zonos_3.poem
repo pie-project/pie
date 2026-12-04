@@ -23,6 +23,7 @@ SPECS = [
         vocab = 8197,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
         parts = ["audio"],
@@ -237,7 +238,8 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
         h_in = attn_res(history, s.attn_q, c.eps)
         x = s.attn_norm(h_in)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "q_proj") else s.mixer(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        if routes != None:
+            o = apply_lora(x, o, s, routes)
         history = history + [o]
         m_in = attn_res(history, s.mlp_q, c.eps)
         m = s.mlp(s.mlp_norm(m_in))
@@ -277,7 +279,7 @@ def model(c, deploy):
             lm_in = inputs
         history = [s.embed(lm_in.tokens())]
         positions = lm_in.positions()
-        routes = lm_in.adapter_routes()
+        routes = lm_in.adapter_routes() if s.audio_in == None else None
         for layer in s.layers:
             history = layer(history, lm_in, positions, routes)
         y = attn_res(history, s.final_q, c.eps)

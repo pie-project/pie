@@ -22,6 +22,7 @@ SPECS = [
         vocab = 129280,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
         parts = ["vision"],

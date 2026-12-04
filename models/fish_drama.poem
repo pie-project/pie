@@ -10,6 +10,7 @@ load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/ssm.poem", "gdn_gates")
+load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
 
 TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -24,8 +25,10 @@ SPECS = [
         vocab = 252288,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
             schema(weights = [dtype.bf16, dtype.e4m3tile128a8], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.e4m3tile128a8], kv = dtype.bf16, parts = ["audio"]),
         ],
         parts = ["audio"],
         hidden = 2048,
@@ -182,7 +185,8 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
     def forward(s, y, inputs, positions, routes):
         x = s.attn_norm(y)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        if routes != None:
+            o = apply_lora(x, o, s, routes)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -278,7 +282,7 @@ def model(c, deploy):
             lm_in = inputs
         y = s.embed(lm_in.tokens())
         positions = lm_in.positions()
-        routes = lm_in.adapter_routes()
+        routes = lm_in.adapter_routes() if s.audio_dec == None else None
         for layer in s.layers:
             y = layer(y, lm_in, positions, routes)
         x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
@@ -336,20 +340,17 @@ def checkpoints(m):
                 reads.read(mx.in_a, n("linear_attn.in_proj_a.weight"))
                 reads.read_expr(mx.conv.w, src(n("linear_attn.conv1d.weight")).transmute(mx.conv.w.shape, stored(n("linear_attn.conv1d.weight"))))
                 reads.read(mx.dt_bias, n("linear_attn.dt_bias"))
-                reads.read_expr(mx.a_log, src(n("linear_attn.A_log")).cast(dtype.f32))
-                reads.read_expr(mx.norm, src(n("linear_attn.norm.weight")).cast(dtype.f32))
+                reads.read(mx.a_log, n("linear_attn.A_log"))
+                reads.read(mx.norm, n("linear_attn.norm.weight"))
                 reads.read(mx.out_proj, n("linear_attn.out_proj.weight"))
             f = w.mlp
             reads.read(f.router, n("mlp.gate.weight"))
-            def stack_e(bank, leaf):
+            for b, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
                 names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
-                dims = list(bank.shape)
-                if bank.cut_axis != None:
-                    dims[bank.cut_axis] = -1
-                reads.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
-            stack_e(f.gate, "gate_proj")
-            stack_e(f.up, "up_proj")
-            stack_e(f.down, "down_proj")
+                if kept(b):
+                    bank(reads, b, [[k] for k in names])
+                else:
+                    land(reads, b, concat(0, [dequantized(reads, k).transmute([1] + b.shape[1:], raw(dtype.bf16)) for k in names]))
             reads.read(f.shared.gate, n("mlp.shared_expert.gate_proj.weight"))
             reads.read(f.shared.up, n("mlp.shared_expert.up_proj.weight"))
             reads.read(f.shared.down, n("mlp.shared_expert.down_proj.weight"))
