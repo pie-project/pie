@@ -805,6 +805,21 @@ mod tests {
                         c.cols.insert(name.into(), cols);
                     };
                 match spec.symbol.as_str() {
+                    // The fused router is the tcgen05 gate alone: every other
+                    // call declines to the unfused GEMM + pick pair, as on main.
+                    "fused.matmul_moe_route" => {
+                        for slot in ["bias", "scale", "hint"] {
+                            call.dtypes.remove(slot);
+                            call.cols.remove(slot);
+                            call.rows.remove(slot);
+                            call.attrs.remove(slot);
+                        }
+                        set_slot(&mut call, "w", Dtype::Bf16, 8, 128);
+                        set_slot(&mut call, "routes", Dtype::I32, 16, 2);
+                        set_slot(&mut call, "weights", Dtype::F32, 16, 2);
+                        call.tuning
+                            .insert("gate_tc5_until".into(), BoundAttr::U32(16));
+                    }
                     "sampling.argmax" => {
                         set_slot(&mut call, "y", Dtype::I32, 16, 4);
                         call.attrs.insert("column".into(), BoundAttr::U32(0));
