@@ -8,6 +8,7 @@
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/mlp.poem", "gelu_tanh")
 load("//lib/nn.poem", "layernorm")
+load("//lib/norm.poem", "l2_normalize")
 load("//lib/reads.poem", "flattened")
 
 TEMPLATE = template("raw", stop = ["</s>"])
@@ -122,22 +123,12 @@ SPECS = [
         max_pos = 64,
         proj_dim = 256,
         eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
-# Submodules: L2 row normalization, SigLIP pre-LN encoder layer (arbitrary
-# head_dim via `ops.attn.dense`, including SO400M head_dim=72), Multihead
-# Attention Pooling (MAP) head, vision encoder, and text encoder.
-
-def l2_normalize(x):
-    """Row-wise L2 normalization in F32 with epsilon guard."""
-    xf = x.cast(dtype.f32)
-    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype)
+# Submodules: SigLIP pre-LN encoder layer (arbitrary head_dim via
+# `ops.attn.dense`, including SO400M head_dim=72), Multihead Attention Pooling
+# (MAP) head, vision encoder, and text encoder.
 
 def siglip_layer(dim, inter, hd, eps, proj, dense_dt):
     sm_scale = f32(1.0 / f32(sqrt(hd)))

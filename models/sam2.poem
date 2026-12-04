@@ -5,7 +5,7 @@
 # object-score/pointer heads (`mask.decode`), video memory cross-attention
 # (`memory.attend`), and ConvNeXt memory encoder (`memory.encode`).
 
-load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/reads.poem", "flattened")
 
@@ -164,19 +164,12 @@ SPECS = [
         fuser_layers = 1,
         fuser_inter = 256,
         eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
-# Submodules: ReLU, 3-layer MLP head, pixel-shuffle ConvTranspose2d,
+# Submodules: 3-layer MLP head, pixel-shuffle ConvTranspose2d,
 # Two-Way Transformer mask decoder, video memory attention, Hiera vision
 # backbone + FPN neck, mask upscaler, and ConvNeXt memory encoder.
-
-def relu(x):
-    return x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(x.dtype)
 
 def mlp3(in_dim, hidden_dim, out_dim, dt):
     s = struct(

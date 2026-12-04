@@ -392,10 +392,9 @@ def clip_layer(hidden, heads, head_dim, inter, eps, quick_gelu, banks, kv):
     )
 
     def forward(s, y, arm, plan):
-        pages = arm.kv(s.kv)
         x = s.norm1(y)
-        ops.attn.kv_append(s.k(x), s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(s.q(x), plan, pages, None, head_dim, heads, sm_scale)
+        ops.attn.kv_append(s.k(x), s.v(x), s.kv)
+        o = ops.attn.paged(s.q(x), plan, arm.kv(s.kv), None, head_dim, heads, sm_scale)
         y = residual_add(s.o(o), y)
         h = s.fc1(s.norm2(y))
         if quick_gelu:

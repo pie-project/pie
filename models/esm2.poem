@@ -101,10 +101,6 @@ SPECS = [
         max_pos = 1026,
         theta = 10000.0,
         eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 

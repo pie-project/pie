@@ -7,6 +7,7 @@
 
 load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/nn.poem", "layernorm")
+load("//lib/norm.poem", "l2_normalize")
 
 TEMPLATE = template("raw", stop = ["[SEP]"])
 TOKENIZER = tokenizer(
@@ -85,20 +86,13 @@ SPECS = [
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["mlm"]),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
         ],
     ),
 ]
 
-# Submodules: L2 row normalization, packed GeGLU MLP (`Wi` -> `[input | gate]`,
-# exact GELU on `input` * `gate` -> `Wo`), bidirectional RoPE attention with
-# alternating global / local sliding window, pre-LN encoder layer, and MLM head.
-
-def l2_normalize(x):
-    """Row-wise L2 normalization in F32 with epsilon guard."""
-    xf = x.cast(dtype.f32)
-    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype)
+# Submodules: packed GeGLU MLP (`Wi` -> `[input | gate]`, exact GELU on `input`
+# * `gate` -> `Wo`), bidirectional RoPE attention with alternating global /
+# local sliding window, pre-LN encoder layer, and MLM head.
 
 def modernbert_mlp(hidden, inter, proj):
     """ModernBERT GeGLU MLP (`Wi` projects to `[input | gate]`, exact GELU)."""
@@ -130,9 +124,8 @@ def modernbert_attention(c, is_global, proj, kv):
         plan = ops.attn.plan(inputs, c.heads, c.heads, hd, window)
         q, k, v = ops.gather.split_qkv(s.wqkv(x), c.hidden, c.hidden)
         q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
-        pages = inputs.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        a = ops.attn.paged(q, plan, pages, window, hd, c.heads, sm_scale, causal = False)
+        ops.attn.kv_append(k, v, s.kv)
+        a = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, c.heads, sm_scale, causal = False)
         return s.wo(a)
 
     return module(s, forward)

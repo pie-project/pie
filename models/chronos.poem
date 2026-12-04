@@ -6,7 +6,7 @@
 # attention to encoder memory, and ReLU residual direct multi-quantile head
 # (`9 quantiles * 64 prediction_length = 576`).
 
-load("//lib/elemwise.poem", "residual_add")
+load("//lib/elemwise.poem", "relu", "residual_add")
 load("//lib/nn.poem", "rmsnorm")
 
 TEMPLATE = template("raw", stop = ["</s>"])
@@ -139,20 +139,12 @@ SPECS = [
         max_enc = 256,
         max_dec = 64,
         eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
-# Submodules: ReLU, patch residual block, pre-RMSNorm T5 encoder with
-# bidirectional relative bucket bias, and pre-RMSNorm T5 decoder with
-# unidirectional relative bucket bias and cross-attention.
-
-def relu(x):
-    """Elementwise ReLU `max(x, 0)` in F32."""
-    return x.cast(dtype.f32).max(0.0).cast(x.dtype)
+# Submodules: patch residual block, pre-RMSNorm T5 encoder with bidirectional
+# relative bucket bias, and pre-RMSNorm T5 decoder with unidirectional relative
+# bucket bias and cross-attention.
 
 def patch_residual_block(in_dim, hidden_dim, out_dim, dt):
     """Chronos-Bolt ReLU residual block `output(relu(hidden(x))) + residual(x)`."""

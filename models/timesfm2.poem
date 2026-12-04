@@ -7,7 +7,7 @@
 # pre/post (1 + scale) RMSNorm + point & 1024-step quantile forecast heads).
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
+load("//lib/elemwise.poem", "pad_heads", "relu", "residual_add")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 
 TEMPLATE = template("raw", stop = ["</s>"])
@@ -103,19 +103,11 @@ SPECS = [
         rotary = True,
         theta = 10000.0,
         eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
-# Submodules: ReLU, per-dimension softplus query scaling, SiLU residual block,
+# Submodules: per-dimension softplus query scaling, SiLU residual block,
 # TimesFM causal self-attention, and v2.0 / v2.5 decoder layer.
-
-def relu(x):
-    """Elementwise ReLU `max(x, 0)` in F32."""
-    return x.cast(dtype.f32).max(0.0).cast(x.dtype)
 
 def per_dim_scale(q, scaling, head_dim):
     """Per-head-dimension query scaling `softplus(s) / (ln(2) * sqrt(head_dim))`."""
@@ -137,16 +129,6 @@ def residual_block(in_dim, hidden_dim, out_dim, dt, bias = True):
         return residual_add(h, s.residual_layer(x))
 
     return module(s, forward)
-
-def pad_heads(x, heads, hd, phd):
-    """Zero-pads each head of `x` from `hd` to `phd` (`[R, heads*hd] -> [R, heads*phd]`)."""
-    cols = iota_like(x, heads * phd)
-    h_idx = cols // phd
-    in_h = cols % phd
-    valid = in_h.lt(hd)
-    src_col = h_idx * hd + valid.select(in_h, 0.0)
-    gathered = x.gather_cols(src_col)
-    return valid.select(gathered.cast(dtype.f32), 0.0).cast(x.dtype)
 
 def padded_head_dim(hd):
     for target in (64, 128, 256):
@@ -187,8 +169,7 @@ def timesfm_attention(c, proj, kv):
             q = pad_heads(q, c.heads, hd, phd)
             k = pad_heads(k, c.heads, hd, phd)
             v = pad_heads(v, c.heads, hd, phd)
-        pages = inputs.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        ops.attn.kv_append(k, v, s.kv)
         a = attend(q, inputs, s.kv, c.heads, c.heads, phd, 1.0, mask = True)
         if phd != hd:
             a, _ = ops.gather.split_heads(a, c.heads, hd, phd - hd)

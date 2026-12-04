@@ -7,6 +7,7 @@
 
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/norm.poem", "l2_normalize")
 
 TEMPLATE = template("raw", stop = ["<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|startoftext|>", "<|endoftext|>"]])
@@ -120,21 +121,11 @@ SPECS = [
         max_pos = 77,
         proj_dim = 256,
         eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
-# Submodules: L2 normalization, QuickGELU, causal text encoder, biasless
-# Conv2d vision patch stem, and bidirectional ViT vision encoder.
-
-def l2_normalize(x):
-    """Row-wise L2 normalization in F32 with epsilon guard."""
-    xf = x.cast(dtype.f32)
-    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype)
+# Submodules: QuickGELU, causal text encoder, biasless Conv2d vision patch
+# stem, and bidirectional ViT vision encoder.
 
 def quick_gelu(x):
     """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
@@ -158,10 +149,9 @@ def clip_text_layer(c, proj, dense_dt, kv_dt):
     )
 
     def forward(s, y, arm, plan):
-        pages = arm.kv(s.kv)
         x = s.ln1(y)
-        ops.attn.kv_append(s.k(x), s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(s.q(x), plan, pages, None, hd, c.t_heads, sm_scale)
+        ops.attn.kv_append(s.k(x), s.v(x), s.kv)
+        o = ops.attn.paged(s.q(x), plan, arm.kv(s.kv), None, hd, c.t_heads, sm_scale)
         y = residual_add(s.o(o), y)
         return residual_add(s.fc2(quick_gelu(s.fc1(s.ln2(y)))), y)
 

@@ -6,8 +6,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add", "sinusoid")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "layernorm", "rmsnorm")
+load("//lib/nn.poem", "geglu", "layernorm", "rmsnorm")
 load("//lib/reads.poem", "flattened")
 
 TEMPLATE = template("raw", stop = ["<eos>"])
@@ -92,26 +91,12 @@ SPECS = [
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
     ),
 ]
 
-# Submodules: GeGLU-tanh MLP, SigLIP vision tower + PaliGemma linear projector,
-# and Mixture-of-Experts joint-attention layer (PaliGemma 2B + Gemma 300M expert).
-
-def geglu(hidden, inter, proj_dt):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
-    s = struct(
-        gate = linear(hidden, inter, proj_dt),
-        up = linear(hidden, inter, proj_dt),
-        down = linear(inter, hidden, proj_dt),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
-
-    return module(s, forward)
+# Submodules: SigLIP vision tower + PaliGemma linear projector, and
+# Mixture-of-Experts joint-attention layer (PaliGemma 2B + Gemma 300M expert).
 
 def vision_block(t, dense_dt):
     """One SigLIP encoder block: pre-LN dense attention + pre-LN GELU-tanh MLP."""

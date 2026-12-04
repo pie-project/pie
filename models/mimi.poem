@@ -5,7 +5,7 @@
 # 31 acoustic codebooks of 2048 x 256).
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
+load("//lib/elemwise.poem", "elu", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
 TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
@@ -79,10 +79,6 @@ SPECS = [
 # (Voxel), 2x causal downsampler & depthwise upsampler (Voxel), causal
 # sliding-window RoPE + LayerScale transformer (Token), and split RVQ
 # quantizer (Token).
-
-def elu(x):
-    xf = x.cast(dtype.f32)
-    return xf.gt(0.0).select(xf, xf.exp() - 1.0).cast(x.dtype)
 
 def seanet_resblock(ch, compress, kernel):
     mid = ch // compress
@@ -234,7 +230,7 @@ def mimi_tf_layer(c, dt, kv_dt):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        ops.attn.kv_append(k, v, s.kv)
         o = attend(q, arm, s.kv, c.heads, c.kv_heads, hd, sm_scale, window = c.window)
         ao = (s.o(o).cast(dtype.f32) * s.attn_scale).cast(y.dtype)
         y = residual_add(ao, y)

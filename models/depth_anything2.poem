@@ -5,7 +5,7 @@
 # scratch convs, 4-stage Pre-ReLU ResConvUnit Feature Fusion) and 3-conv depth
 # estimation head emitting non-negative `"depth"`.
 
-load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/reads.poem", "flattened")
 
@@ -105,19 +105,12 @@ SPECS = [
         fusion_hidden = 64,
         head_hidden = 32,
         eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
-# Submodules: ReLU helper, exact ConvTranspose2d via pixel_shuffle, DPT
-# Pre-ReLU ResConvUnit & FeatureFusionLayer, DPT neck + depth head, Conv2d
-# patch stem, and 4-tap DINOv2 ViT backbone.
-
-def relu(x):
-    return x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(x.dtype)
+# Submodules: exact ConvTranspose2d via pixel_shuffle, DPT Pre-ReLU ResConvUnit
+# & FeatureFusionLayer, DPT neck + depth head, Conv2d patch stem, and 4-tap
+# DINOv2 ViT backbone.
 
 def conv_transpose_2d(in_ch, out_ch, factor):
     """Exact non-overlapping ConvTranspose2d (`k == stride == factor`) via linear + pixel_shuffle."""

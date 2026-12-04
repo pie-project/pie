@@ -4,7 +4,7 @@
 # QK LayerNorm, 4-block iterative AdaLN camera pose head, DPT depth and 3D point
 # heads, and a DPT + CoTracker UpdateFormer point tracking head.
 
-load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/reads.poem", "flattened")
 
@@ -82,20 +82,12 @@ SPECS = [
         track_virtual = 16,
         rope_theta = 100.0,
         eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
 # Submodules: per-head LayerNorm, LayerScale ViT block (DINOv2 / alternating
 # frame-global / camera trunk), aggregator, camera pose head, DPT pyramid head,
 # and CoTracker UpdateFormer point tracker.
-
-def relu(x):
-    """Elementwise ReLU `max(x, 0)` in F32."""
-    return x.cast(dtype.f32).max(0.0).cast(x.dtype)
 
 def layernorm_head(head_dim, dt = None, eps = 1e-6):
     """Per-head affine LayerNorm (`s.w`, `s.bias` of `[head_dim]`)."""

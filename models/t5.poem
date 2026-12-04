@@ -126,10 +126,6 @@ SPECS = [
         max_len = 64,
         per_layer_bias = False,
         eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 

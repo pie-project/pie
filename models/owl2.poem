@@ -17,7 +17,7 @@ SPECS = [
         "owlv2-base-patch16-ensemble",
         template = TEMPLATE,
         tokenizer = TOKENIZER,
-        arch = "owlv2",
+        arch = "owl2",
         layers = 12,
         vocab = 49408,
         proj_dim = 512,
@@ -45,7 +45,7 @@ SPECS = [
         "owlv2-large-patch14-ensemble",
         template = TEMPLATE,
         tokenizer = TOKENIZER,
-        arch = "owlv2",
+        arch = "owl2",
         layers = 24,
         vocab = 49408,
         proj_dim = 768,
@@ -70,11 +70,11 @@ SPECS = [
         ],
     ),
     spec(
-        "owlv2-mini",
+        "owl2-mini",
         mini = True,
         template = TEMPLATE,
         tokenizer = TOKENIZER,
-        arch = "owlv2",
+        arch = "owl2",
         layers = 2,
         vocab = 4096,
         proj_dim = 256,
@@ -93,10 +93,6 @@ SPECS = [
         image_size = 128,
         grid_side = 8,
         eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
@@ -132,8 +128,7 @@ def text_layer(c, proj_dt, dense_dt, kv_dt):
 
     def forward(s, y, arm):
         n = s.norm1(y)
-        pages = arm.kv(s.kv)
-        ops.attn.kv_append(s.k(n), s.v(n), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
+        ops.attn.kv_append(s.k(n), s.v(n), s.kv)
         o = attend(s.q(n), arm, s.kv, c.t_heads, c.t_heads, hd, sm_scale, mask = True)
         y = residual_add(s.out(o), y)
         return residual_add(s.fc2(quick_gelu(s.fc1(s.norm2(y)))), y)

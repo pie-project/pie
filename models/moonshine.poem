@@ -5,7 +5,7 @@
 # RoPE self-attention, encoder cross-attention, SwiGLU FFN, and tied LM head.
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
+load("//lib/elemwise.poem", "pad_heads", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
@@ -76,19 +76,9 @@ SPECS = [
     ),
 ]
 
-# Submodules: per-head zero-padding helper (`52/36 -> 64`), 3-layer raw-audio
-# Conv1d stem (Voxel), partial-RoPE bidirectional Transformer encoder (Token),
-# and partial-RoPE causal + cross-attention SwiGLU Transformer decoder (Token).
-
-def pad_heads(x, heads, hd, phd):
-    """Zero-pads each head of `x` from `hd` to `phd` (`[R, heads*hd] -> [R, heads*phd]`)."""
-    cols = iota_like(x, heads * phd)
-    h_idx = cols // phd
-    in_h = cols % phd
-    valid = in_h.lt(hd)
-    src_col = h_idx * hd + valid.select(in_h, 0.0)
-    gathered = x.gather_cols(src_col)
-    return valid.select(gathered.cast(dtype.f32), 0.0).cast(x.dtype)
+# Submodules: 3-layer raw-audio Conv1d stem (Voxel), partial-RoPE bidirectional
+# Transformer encoder (Token), and partial-RoPE causal + cross-attention SwiGLU
+# Transformer decoder (Token).
 
 def audio_stem(c):
     s_conv1 = conv([127, 1, 1], [64, 1, 1], [0, 0, 0])
@@ -201,8 +191,7 @@ def decoder_layer(c, dt, kv_dt):
         k = pad_heads(s.self_k(n1), c.heads, hd, phd)
         v = pad_heads(s.self_v(n1), c.heads, hd, phd)
         q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        pages = dec_arm.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
+        ops.attn.kv_append(k, v, s.kv)
         so_pad = attend(q, dec_arm, s.kv, c.heads, c.heads, phd, sm_scale, mask = True)
         so, _ = ops.gather.split_heads(so_pad, c.heads, hd, phd - hd)
         y = residual_add(s.self_o(so), y)

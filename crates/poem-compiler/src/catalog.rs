@@ -1156,15 +1156,15 @@ mod lb1_tests {
             ("clip", "clip-mini-bf16-kv-bf16"),
             ("csm", "csm-mini-bf16-kv-bf16"),
             ("depth_anything2", "depth-anything2-mini-bf16-kv-bf16"),
-            ("dinov2", "dinov2-mini-bf16-kv-bf16"),
-            ("dinov3", "dinov3-mini-bf16-kv-bf16"),
+            ("dino2", "dino2-mini-bf16-kv-bf16"),
+            ("dino3", "dino3-mini-bf16-kv-bf16"),
             ("esm2", "esm2-mini-bf16-kv-bf16"),
-            ("esmc", "esmc-mini-bf16-kv-bf16"),
+            ("esm_c", "esm-c-mini-bf16-kv-bf16"),
             ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
             ("mimi", "mimi-mini-bf16-kv-bf16"),
             ("modernbert", "modernbert-mini-bf16-kv-bf16"),
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
-            ("owlv2", "owlv2-mini-bf16-kv-bf16"),
+            ("owl2", "owl2-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
             ("sam2", "sam2-mini-bf16-kv-bf16"),
             ("sd35", "sd35-mini-bf16-kv-bf16"),
@@ -1272,9 +1272,9 @@ mod lb1_tests {
             // letter+digit sub-series (`kimi_k3`, `minimax_m3`, `f5_tts`), and
             // trailing disambiguating qualifiers (`qwen3_vl`, `glm5_next`, `gemma4_diffusion`).
             let tokens: Vec<&str> = stem.split('_').collect();
-            let is_v_gen = |tok: &str| {
-                tok.strip_prefix('v')
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            let has_v_gen = |tok: &str| {
+                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+                prefix.len() < tok.len() && prefix.ends_with('v')
             };
             let canonical_tokens = !stem.is_empty()
                 && !stem.contains('.')
@@ -1284,12 +1284,12 @@ mod lb1_tests {
                             .bytes()
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                         && !tok.bytes().all(|b| b.is_ascii_digit())
-                        && !is_v_gen(tok)
+                        && !has_v_gen(tok)
                         && !matches!(*tok, "dense" | "base" | "llm")
                 });
             if !canonical_tokens {
                 violations.push(format!(
-                    "{name}: invalid package filename (use `{{family}}{{gen}}[_qualifier].poem`, e.g. `deepseek4.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; no `_vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
+                    "{name}: invalid package filename (use `{{family}}{{gen}}[_qualifier].poem`, e.g. `deepseek4.poem`, `dino2.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; no `_vN`/`vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
                 ));
             }
             let text = std::fs::read_to_string(path).expect("read model file");

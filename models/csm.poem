@@ -4,8 +4,8 @@
 # head bank) + bundled 12.5 Hz Mimi neural audio codec (`codec_model.*`).
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
+load("//lib/elemwise.poem", "elu", "residual_add")
+load("//lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "swiglu")
 
 TEMPLATE = template("chatml", stop = ["<|end_of_text|>", "<|eot_id|>"])
 TOKENIZER = tokenizer(markers = [["<|begin_of_text|>", "<|end_of_text|>"]])
@@ -135,25 +135,16 @@ SPECS = [
 # sliding-window transformers, and split RVQ quantizer).
 
 def llama_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, dt, kv_dt):
-    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    kv = state([tokens, 2, kv_heads, head_dim], kv_dt)
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_heads * head_dim, dt),
-        k = linear(hidden, kv_heads * head_dim, dt),
-        v = linear(hidden, kv_heads * head_dim, dt),
-        o = linear(q_heads * head_dim, hidden, dt),
+        attn = attention(hidden, q_heads, kv_heads, head_dim, dt, kv, theta, eps = eps, scores = False),
         mlp_norm = rmsnorm(hidden, eps = eps),
         mlp = swiglu(hidden, inter, dt),
-        kv = state([tokens, 2, kv_heads, head_dim], kv_dt),
     )
 
     def forward(s, y, arm, positions, scaling):
-        x = s.attn_norm(y)
-        q, k, v = s.q(x), s.k(x), s.v(x)
-        q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True)
-        y = residual_add(s.o(o), y)
+        y = residual_add(s.attn(s.attn_norm(y), arm, positions, scaling = scaling), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
@@ -172,10 +163,6 @@ def llama_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps
         return s.norm(y)
 
     return module(s, forward)
-
-def elu(x):
-    xf = x.cast(dtype.f32)
-    return xf.gt(0.0).select(xf, xf.exp() - 1.0).cast(x.dtype)
 
 def seanet_resblock(ch, compress, kernel):
     mid = ch // compress
@@ -317,7 +304,7 @@ def mimi_tf_layer(c):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.codec_theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        ops.attn.kv_append(k, v, s.kv)
         o = attend(q, arm, s.kv, c.codec_heads, c.codec_kv_heads, hd, sm_scale, window = c.codec_window)
         y = residual_add((s.o(o).cast(dtype.f32) * s.attn_scale).cast(y.dtype), y)
         m = s.fc2(ops.elemwise.gelu(s.fc1(s.mlp_norm(y)), False))
@@ -496,10 +483,10 @@ def checkpoints(m):
         for l, layer in enumerate(stack.layers):
             lp = "{}layers.{}.".format(pfx, l)
             reads.read(layer.attn_norm.w, lp + "input_layernorm.weight")
-            reads.read(layer.q, lp + "self_attn.q_proj.weight")
-            reads.read(layer.k, lp + "self_attn.k_proj.weight")
-            reads.read(layer.v, lp + "self_attn.v_proj.weight")
-            reads.read(layer.o, lp + "self_attn.o_proj.weight")
+            reads.read(layer.attn.q, lp + "self_attn.q_proj.weight")
+            reads.read(layer.attn.k, lp + "self_attn.k_proj.weight")
+            reads.read(layer.attn.v, lp + "self_attn.v_proj.weight")
+            reads.read(layer.attn.o, lp + "self_attn.o_proj.weight")
             reads.read(layer.mlp_norm.w, lp + "post_attention_layernorm.weight")
             reads.read(layer.mlp.gate, lp + "mlp.gate_proj.weight")
             reads.read(layer.mlp.up, lp + "mlp.up_proj.weight")
@@ -510,10 +497,10 @@ def checkpoints(m):
         for l, layer in enumerate(tf.layers):
             lp = "{}layers.{}.".format(pfx, l)
             read_ln(reads, layer.attn_norm, lp + "input_layernorm")
-            reads.read(layer.q, lp + "self_attn.q_proj.weight")
-            reads.read(layer.k, lp + "self_attn.k_proj.weight")
-            reads.read(layer.v, lp + "self_attn.v_proj.weight")
-            reads.read(layer.o, lp + "self_attn.o_proj.weight")
+            reads.read(layer.attn.q, lp + "self_attn.q_proj.weight")
+            reads.read(layer.attn.k, lp + "self_attn.k_proj.weight")
+            reads.read(layer.attn.v, lp + "self_attn.v_proj.weight")
+            reads.read(layer.attn.o, lp + "self_attn.o_proj.weight")
             reads.read(layer.attn_scale, lp + "self_attn_layer_scale.scale")
             read_ln(reads, layer.mlp_norm, lp + "post_attention_layernorm")
             reads.read(layer.fc1, lp + "mlp.fc1.weight")

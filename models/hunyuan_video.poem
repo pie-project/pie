@@ -5,7 +5,7 @@
 # 16-channel causal 3D AutoencoderKLHunyuanVideo VAE (temporal 4x, spatial 8x).
 
 load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale")
 
 TEMPLATE = template("chatml", stop = ["<|eot_id|>", "<|end_of_text|>"])
@@ -337,28 +337,16 @@ def denoiser(c, banks):
 def llama_layer(c, banks, kv):
     """Llama-3 GQA decoder layer for HunyuanVideo's primary text encoder."""
     hidden = c.te_hidden
-    hd = c.te_head_dim
-    q_w = c.te_q_heads * hd
-    kv_w = c.te_kv_heads * hd
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    kv_state = state([tokens, 2, c.te_kv_heads, c.te_head_dim], kv)
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        q = linear(hidden, q_w, banks),
-        k = linear(hidden, kv_w, banks),
-        v = linear(hidden, kv_w, banks),
-        o = linear(q_w, hidden, banks),
-        kv = state([tokens, 2, c.te_kv_heads, hd], kv),
+        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, banks, kv_state, c.te_theta, eps = c.te_eps, scores = False),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
         mlp = swiglu(hidden, c.te_inter, banks),
     )
 
-    def forward(s, y, arm, plan, positions):
-        n = s.attn_norm(y)
-        q, k = ops.elemwise.rope(s.q(n), positions, hd, c.te_theta, rotary.full(), k = s.k(n))
-        pages = arm.kv(s.kv)
-        ops.attn.kv_append(k, s.v(n), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
-        y = residual_add(s.o(o), y)
+    def forward(s, y, arm, positions):
+        y = residual_add(s.attn(s.attn_norm(y), arm, positions), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
@@ -372,11 +360,10 @@ def llama_encoder(c, banks, kv):
     )
 
     def forward(s, arm):
-        plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
         positions = arm.positions()
         y = s.embed(arm.tokens())
         for layer in s.layers:
-            y = layer(y, arm, plan, positions)
+            y = layer(y, arm, positions)
         out = s.final_norm(y)
         output("hidden", out)
         return out
@@ -399,10 +386,9 @@ def clip_layer(hidden, heads, head_dim, inter, eps, banks, kv):
     )
 
     def forward(s, y, arm, plan):
-        pages = arm.kv(s.kv)
         x = s.norm1(y)
-        ops.attn.kv_append(s.k(x), s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(s.q(x), plan, pages, None, head_dim, heads, sm_scale)
+        ops.attn.kv_append(s.k(x), s.v(x), s.kv)
+        o = ops.attn.paged(s.q(x), plan, arm.kv(s.kv), None, head_dim, heads, sm_scale)
         y = residual_add(s.o(o), y)
         h = s.fc1(s.norm2(y)).cast(dtype.f32)
         h = (h * (h * 1.702).sigmoid()).cast(y.dtype)
@@ -712,10 +698,10 @@ def checkpoints(m):
         for l, w in enumerate(te.layers):
             lp = "{}layers.{}.".format(mp, l)
             reads.read(w.attn_norm.w, lp + "input_layernorm.weight")
-            reads.read(w.q, lp + "self_attn.q_proj.weight")
-            reads.read(w.k, lp + "self_attn.k_proj.weight")
-            reads.read(w.v, lp + "self_attn.v_proj.weight")
-            reads.read(w.o, lp + "self_attn.o_proj.weight")
+            reads.read(w.attn.q, lp + "self_attn.q_proj.weight")
+            reads.read(w.attn.k, lp + "self_attn.k_proj.weight")
+            reads.read(w.attn.v, lp + "self_attn.v_proj.weight")
+            reads.read(w.attn.o, lp + "self_attn.o_proj.weight")
             reads.read(w.mlp_norm.w, lp + "post_attention_layernorm.weight")
             reads.read(w.mlp.gate, lp + "mlp.gate_proj.weight")
             reads.read(w.mlp.up, lp + "mlp.up_proj.weight")

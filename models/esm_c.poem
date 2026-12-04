@@ -16,7 +16,7 @@ SPECS = [
         "esmc-600m",
         template = TEMPLATE,
         tokenizer = TOKENIZER,
-        arch = "esmc",
+        arch = "esm_c",
         layers = 36,
         vocab = 64,
         hidden = 1152,
@@ -34,7 +34,7 @@ SPECS = [
         "esmc-300m",
         template = TEMPLATE,
         tokenizer = TOKENIZER,
-        arch = "esmc",
+        arch = "esm_c",
         layers = 30,
         vocab = 64,
         hidden = 960,
@@ -49,11 +49,11 @@ SPECS = [
         ],
     ),
     spec(
-        "esmc-mini",
+        "esm-c-mini",
         mini = True,
         template = TEMPLATE,
         tokenizer = TOKENIZER,
-        arch = "esmc",
+        arch = "esm_c",
         layers = 2,
         vocab = 64,
         hidden = 256,
@@ -62,10 +62,6 @@ SPECS = [
         inter = 512,
         theta = 10000.0,
         eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
     ),
 ]
 
@@ -89,9 +85,8 @@ def bidirectional_attention(c, proj, kv):
         q, k, v = ops.gather.split_qkv(s.qkv(s.norm(x)), c.hidden, c.hidden)
         q, k = s.q_ln(q), s.k_ln(k)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        pages = inputs.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        a = ops.attn.paged(q, plan, pages, None, hd, c.heads, sm_scale, causal = False)
+        ops.attn.kv_append(k, v, s.kv)
+        a = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, c.heads, sm_scale, causal = False)
         return s.o(a)
 
     return module(s, forward)

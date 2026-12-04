@@ -4,9 +4,8 @@
 # with a 0.75x-width (720-dim) flow-matching action expert that alternates
 # self-attention (even layers) and cross-attention to VLM KV states (odd layers).
 
-load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add", "sinusoid")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("//lib/nn.poem", "attention", "layernorm", "rmsnorm", "swiglu")
 load("//lib/reads.poem", "flattened")
 
 TEMPLATE = template("raw", stop = ["<end_of_utterance>", "<|im_end|>"])
@@ -94,7 +93,6 @@ SPECS = [
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
     ),
 ]
@@ -156,29 +154,16 @@ def vision_tower(c, t, dense_dt):
 
 def vlm_layer(c, proj_dt, kv_dt):
     """SmolLM2 GQA transformer layer with RoPE, paged KV cache, and SwiGLU MLP."""
-    hd = c.head_dim
-    q_w = c.q_heads * hd
-    kv_w = c.kv_heads * hd
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    kv = state([tokens, 2, c.kv_heads, c.head_dim], kv_dt)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        q = linear(c.hidden, q_w, proj_dt),
-        k = linear(c.hidden, kv_w, proj_dt),
-        v = linear(c.hidden, kv_w, proj_dt),
-        o = linear(q_w, c.hidden, proj_dt),
-        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj_dt, kv, c.theta, eps = c.eps, scores = False),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = swiglu(c.hidden, c.inter, proj_dt),
     )
 
     def forward(s, y, arm, positions):
-        n = s.attn_norm(y)
-        q, k = ops.elemwise.rope(s.q(n), positions, hd, c.theta, rotary.full(), k = s.k(n))
-        v = s.v(n)
-        pages = arm.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
-        y = residual_add(s.o(o), y)
+        y = residual_add(s.attn(s.attn_norm(y), arm, positions), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
@@ -371,10 +356,10 @@ def checkpoints(m):
         for l, layer in enumerate(v.layers):
             n = lambda leaf: "{}layers.{}.{}".format(v_pfx, l, leaf)
             reads.read(layer.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(layer.q, n("self_attn.q_proj.weight"))
-            reads.read(layer.k, n("self_attn.k_proj.weight"))
-            reads.read(layer.v, n("self_attn.v_proj.weight"))
-            reads.read(layer.o, n("self_attn.o_proj.weight"))
+            reads.read(layer.attn.q, n("self_attn.q_proj.weight"))
+            reads.read(layer.attn.k, n("self_attn.k_proj.weight"))
+            reads.read(layer.attn.v, n("self_attn.v_proj.weight"))
+            reads.read(layer.attn.o, n("self_attn.o_proj.weight"))
             reads.read(layer.mlp_norm.w, n("post_attention_layernorm.weight"))
             reads.read(layer.mlp.gate, n("mlp.gate_proj.weight"))
             reads.read(layer.mlp.up, n("mlp.up_proj.weight"))
