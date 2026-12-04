@@ -311,7 +311,7 @@ def model(c, deploy):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

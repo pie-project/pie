@@ -90,7 +90,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         x = s.embed(inputs.tokens())
-        y = ops.elemwise.add(x.on(fact.drafts()), x.on(~fact.drafts()))
+        y = ops.elemwise.add(x.on(fact.drafts), x.on(~fact.drafts))
         return ops.linear.lm_head(y, s.head)
 
     return module(s, forward)

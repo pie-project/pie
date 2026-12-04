@@ -239,7 +239,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("mode", ["encode", "denoise"])
-        denoise = switch_is("mode", "denoise")
+        denoise = fact.switch("mode", "denoise")
         causal = ~denoise
         positions = inputs.positions()
 
@@ -248,7 +248,7 @@ def model(c, deploy):
 
         for layer in s.layers:
             y = layer(y, inputs, positions, causal)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         output("logits", logits)
 

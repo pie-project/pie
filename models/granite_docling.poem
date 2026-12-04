@@ -203,9 +203,9 @@ def decoder_layer(c, proj_dt, kv_dt):
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.lora(x, s.attn(x, inputs, positions))
-        y = residual_add(ops.elemwise.mul_scalar(c.residual_scale, o), y)
+        y = residual_add(ops.elemwise.scale(c.residual_scale, o), y)
         m = s.mlp(s.mlp_norm(y))
-        return residual_add(ops.elemwise.mul_scalar(c.residual_scale, m), y)
+        return residual_add(ops.elemwise.scale(c.residual_scale, m), y)
 
     return module(s, forward)
 
@@ -224,9 +224,9 @@ def mtp_layer(c, proj_dt, kv_dt):
     def forward(s, prev_h, emb, inputs, positions):
         h = s.eh_proj(ops.gather.concat_cols([s.enorm(emb), s.hnorm(prev_h)]))
         o = s.attn(s.attn_norm(h), inputs, positions)
-        h = residual_add(ops.elemwise.mul_scalar(c.residual_scale, o), h)
+        h = residual_add(ops.elemwise.scale(c.residual_scale, o), h)
         m = s.mlp(s.mlp_norm(h))
-        h = residual_add(ops.elemwise.mul_scalar(c.residual_scale, m), h)
+        h = residual_add(ops.elemwise.scale(c.residual_scale, m), h)
         return s.post_norm(h)
 
     return module(s, forward)
@@ -251,24 +251,24 @@ def model(c, deploy):
 
     def forward(s, inputs):
         towered = s.tower(inputs) if s.tower != None else None
-        emb = ops.elemwise.mul_scalar(c.embed_scale, s.embed(inputs.tokens()))
+        emb = ops.elemwise.scale(c.embed_scale, s.embed(inputs.tokens()))
         y = emb
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         positions = inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions)
         normed = s.final_norm(y)
-        x = ops.gather.gather_rows(normed, inputs.readout_rows())
+        x = ops.gather.rows(normed, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed)
-        output("logits", ops.elemwise.mul_scalar(1.0 / c.logits_scaling, logits))
+        output("logits", ops.elemwise.scale(1.0 / c.logits_scaling, logits))
         if s.mtp != None:
             mh = normed
             for ml in s.mtp:
                 mh = ml(mh, emb, inputs, positions)
-            mx = ops.gather.gather_rows(mh, inputs.readout_rows())
-            output("draft_logits", ops.elemwise.mul_scalar(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
+            mx = ops.gather.rows(mh, inputs.readout_rows())
+            output("draft_logits", ops.elemwise.scale(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
 
     return module(s, forward)
 

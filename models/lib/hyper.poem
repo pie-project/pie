@@ -10,8 +10,8 @@ def hc_rmsnorm_f32(streams, eps):
     """Row-wise unscaled RMSNorm returning F32 (for hyper-connection gate input)."""
     xf = streams.cast(dtype.f32)
     ss = (xf * xf).sum_row()
-    inv_w = ss.fill_any() if streams.is_pattern() else ss.fill(1.0 / streams.width())
-    return xf * (ss * inv_w + ss.fill(eps)).rsqrt()
+    inv_w = pattern.fill_any(ss) if pattern.is_pattern(streams) else fill_like(ss, 1.0 / streams.width)
+    return xf * (ss * inv_w + fill_like(ss, eps)).rsqrt()
 
 def hc_project(normed, dynamic, stream_count):
     """Dynamic F32 projection from `stream_count` normed streams to mix logits."""
@@ -25,30 +25,30 @@ def hc_project(normed, dynamic, stream_count):
 
 def _hc_gates_inner(normed, streams, scale, base, stream_count, gate_eps, alpha, sinkhorn, comb):
     m = stream_count
-    h = streams.width() // m
-    scale_row = normed.fill(0.0) + normed.weight(scale)
-    base_row = normed.fill(0.0) + normed.weight(base)
-    s0, s1 = scale_row.peer(normed.fill(0.0)), scale_row.peer(normed.fill(1.0))
-    pre_idx = normed.iota(m)
-    m_f = normed.fill(m)
+    h = streams.width // m
+    scale_row = fill_like(normed, 0.0) + scale
+    base_row = fill_like(normed, 0.0) + base
+    s0, s1 = scale_row.gather_cols(fill_like(normed, 0.0)), scale_row.gather_cols(fill_like(normed, 1.0))
+    pre_idx = iota_like(normed, m)
+    m_f = fill_like(normed, m)
     post_idx = pre_idx + m_f
-    eps_v = normed.fill(gate_eps)
-    pre = (normed.peer(pre_idx) * s0 + base_row.peer(pre_idx)).sigmoid() + eps_v
-    post_scaled = (normed.peer(post_idx) * s1 + base_row.peer(post_idx)).sigmoid() * normed.fill(alpha)
-    mm_idx = normed.iota(m * m)
+    eps_v = fill_like(normed, gate_eps)
+    pre = (normed.gather_cols(pre_idx) * s0 + base_row.gather_cols(pre_idx)).sigmoid() + eps_v
+    post_scaled = (normed.gather_cols(post_idx) * s1 + base_row.gather_cols(post_idx)).sigmoid() * fill_like(normed, alpha)
+    mm_idx = iota_like(normed, m * m)
     col_j = mm_idx % m_f
     if not comb:
         post_mix = post_scaled + eps_v
         comb_mix = (mm_idx // m_f).eq(col_j)
     else:
-        s2 = scale_row.peer(normed.fill(2.0))
-        comb_idx = mm_idx + normed.fill(2 * m)
-        comb_logits = normed.peer(comb_idx) * s2 + base_row.peer(comb_idx)
+        s2 = scale_row.gather_cols(fill_like(normed, 2.0))
+        comb_idx = mm_idx + fill_like(normed, 2 * m)
+        comb_logits = normed.gather_cols(comb_idx) * s2 + base_row.gather_cols(comb_idx)
         ce = (comb_logits - comb_logits.max_head(m)).exp()
         c = ce / ce.sum_head(m) + eps_v
 
         def col_norm(cur):
-            return cur / (cur.sum_stride(m) + eps_v).peer(col_j)
+            return cur / (cur.sum_stride(m) + eps_v).gather_cols(col_j)
 
         def row_norm(cur):
             return cur / (cur.sum_head(m) + eps_v)
@@ -59,7 +59,7 @@ def _hc_gates_inner(normed, streams, scale, base, stream_count, gate_eps, alpha,
             c = col_norm(row_norm(c))
         post_mix = post_scaled
         comb_mix = c
-    x = (streams.cast(dtype.f32) * pre).sum_stride(h).cast(streams.dtype())
+    x = (streams.cast(dtype.f32) * pre).sum_stride(h).cast(streams.dtype)
     return (x, post_mix, comb_mix)
 
 def hc_gates(normed, streams, scale, base, stream_count, gate_eps, alpha, sinkhorn):
@@ -72,34 +72,34 @@ def hc_gates_independent(mixes, streams, scale, base, stream_count, gate_eps, al
 
 def hc_collapse(mixes, streams, scale, base, stream_count, hc_eps):
     """Collapses `stream_count` streams back into one hidden row."""
-    h = streams.width() // stream_count
-    logits = mixes * mixes.weight(scale) + mixes.weight(base)
-    g = logits.sigmoid() + logits.fill(hc_eps)
-    return (streams.cast(dtype.f32) * g).sum_stride(h).cast(streams.dtype())
+    h = streams.width // stream_count
+    logits = mixes * scale + base
+    g = logits.sigmoid() + fill_like(logits, hc_eps)
+    return (streams.cast(dtype.f32) * g).sum_stride(h).cast(streams.dtype)
 
 def hc_fold(x, streams, post_mix, comb_mix):
     """Folds sublayer output `x` back into `streams` via `post_mix` and `comb_mix`."""
-    h = x.width()
-    total = streams.width()
+    h = x.width
+    total = streams.width
     m = total // h
     xf, sf = x.cast(dtype.f32), streams.cast(dtype.f32)
-    cols = streams.iota(total)
-    h_v = streams.fill(h)
+    cols = iota_like(streams, total)
+    h_v = fill_like(streams, h)
     j, k = cols // h_v, cols % h_v
-    acc = post_mix.peer(j) * xf.peer(k)
+    acc = post_mix.gather_cols(j) * xf.gather_cols(k)
     for i in range(m):
-        acc = acc + comb_mix.peer(streams.fill(i * m) + j) * sf.peer(streams.fill(i * h) + k)
-    return acc.cast(streams.dtype())
+        acc = acc + comb_mix.gather_cols(fill_like(streams, i * m) + j) * sf.gather_cols(fill_like(streams, i * h) + k)
+    return acc.cast(streams.dtype)
 
 def hc_mix(gates, normed, streams):
     """Weighted average of `streams` normed streams gated by `sigmoid(gates)`."""
-    h = normed.width() // streams
+    h = normed.width // streams
     s = (normed.cast(dtype.f32) * gates.cast(dtype.f32).sigmoid()).sum_stride(h)
-    return (s * (1.0 / streams)).cast(normed.dtype())
+    return (s * (1.0 / streams)).cast(normed.dtype)
 
 def hc_inject(o, gates, streams, hyper):
     """Injects sublayer output `o` into `streams`-wide `hyper` residual via `gates`."""
-    h = o.width()
-    o_rep = o.peer(hyper.iota(h * streams) % h)
+    h = o.width
+    o_rep = o.gather_cols(iota_like(hyper, h * streams) % h)
     g = (gates.cast(dtype.f32) * (1.0 / streams)).sigmoid() * 2.0
-    return (hyper.cast(dtype.f32) + o_rep.cast(dtype.f32) * g).cast(hyper.dtype())
+    return (hyper.cast(dtype.f32) + o_rep.cast(dtype.f32) * g).cast(hyper.dtype)

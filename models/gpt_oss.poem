@@ -361,7 +361,7 @@ def model(c, deploy):
         dr = s.dflash
         if dr != None:
             switch("block_draft", ["off", "on"])
-            block_draft = switch_is("block_draft", "on")
+            block_draft = fact.switch("block_draft", "on")
             trunk_inputs = inputs.on(~block_draft)
         else:
             block_draft = None
@@ -384,7 +384,7 @@ def model(c, deploy):
         if dr != None:
             hb = dr(inputs, tapped, h_block, block_draft)
             x = merge([hb, x])
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.head)
         if dr != None:
             block_drafter(

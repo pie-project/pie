@@ -23,7 +23,7 @@ use starlark::values::{Heap, NoSerialize, StarlarkValue, UnpackValue, Value as S
 use starlark_derive::{starlark_module, starlark_value};
 
 use crate::ops::elemwise as ew;
-use crate::star::values::{DtypeValue, PredicateValue, predicate, weight};
+use crate::star::values::{DtypeValue, PredicateValue, WeightValue, predicate};
 
 /// The DSL values a forward handles, by place.
 #[derive(Default)]
@@ -79,12 +79,94 @@ pub(crate) fn held(handle: ValueHandle) -> Value {
     with(|t| t.values[handle.0 as usize].clone())
 }
 
+pub(crate) fn active_recorder() -> anyhow::Result<crate::Recorder> {
+    with(|t| {
+        t.inputs
+            .first()
+            .map(|i| i.recorder().clone())
+            .or_else(|| t.values.first().map(|v| v.rec().clone()))
+    })
+    .ok_or_else(|| anyhow::anyhow!("weight value operations require an active forward trace"))
+}
+
+pub(crate) fn lift_weight(w: &crate::Weight) -> anyhow::Result<Value> {
+    let rec = active_recorder()?;
+    dsl("weight", || rec.weight_value(w))
+}
+
+pub(crate) fn weight_cast(w: &crate::Weight, to: crate::Dtype) -> anyhow::Result<ValueHandle> {
+    let wv = lift_weight(w)?;
+    dsl("cast", || ew::cast(&wv, to)).map(hold)
+}
+
+pub(crate) fn weight_neg<'v>(w: &crate::Weight, heap: Heap<'v>) -> starlark::Result<Star<'v>> {
+    lift_weight(w)
+        .and_then(|wv| dsl("neg", move || ew::neg(&wv)))
+        .map(|y| heap.alloc(hold(y)))
+        .map_err(starlark::Error::new_other)
+}
+
+pub(crate) fn weight_bin_op<'v>(
+    lhs: &crate::Weight,
+    rhs: Star<'v>,
+    op_name: &'static str,
+    f: fn(&Value, &Value) -> Value,
+    heap: Heap<'v>,
+) -> Option<starlark::Result<Star<'v>>> {
+    let rhs = unpack_operand(rhs)?;
+    let lhs_w = lhs.clone();
+    Some(
+        (move || {
+            let x = match &rhs {
+                Operand::Val(y) => dsl(op_name, || y.rec().weight_value(&lhs_w))?,
+                _ => lift_weight(&lhs_w)?,
+            };
+            dsl(op_name, move || match rhs {
+                Operand::Val(y) => f(&x, &y),
+                Operand::Weight(rw) => {
+                    let y = x.rec().weight_value(&rw);
+                    f(&x, &y)
+                }
+                Operand::Scalar(s) => {
+                    let c = ew::fill(&x, s);
+                    f(&x, &c)
+                }
+            })
+        })()
+        .map(|y| heap.alloc(hold(y)))
+        .map_err(starlark::Error::new_other),
+    )
+}
+
+pub(crate) fn weight_rbin_op<'v>(
+    lhs: Star<'v>,
+    rhs: &crate::Weight,
+    op_name: &'static str,
+    f: fn(&Value, &Value) -> Value,
+    heap: Heap<'v>,
+) -> Option<starlark::Result<Star<'v>>> {
+    let s = unpack_scalar(lhs)?;
+    let rhs_w = rhs.clone();
+    Some(
+        lift_weight(&rhs_w)
+            .and_then(|x| {
+                dsl(op_name, move || {
+                    let c = ew::fill(&x, s);
+                    f(&c, &x)
+                })
+            })
+            .map(|y| heap.alloc(hold(y)))
+            .map_err(starlark::Error::new_other),
+    )
+}
+
 fn unpack_scalar(v: Star<'_>) -> Option<f32> {
     UnpackFloat::unpack_value_opt(v).map(|f| f.0 as f32)
 }
 
 enum Operand {
     Val(Value),
+    Weight(crate::Weight),
     Scalar(f32),
 }
 
@@ -92,14 +174,21 @@ fn unpack_operand(v: Star<'_>) -> Option<Operand> {
     if let Some(h) = v.downcast_ref::<ValueHandle>() {
         return Some(Operand::Val(held(*h)));
     }
+    if let Some(w) = v.downcast_ref::<WeightValue>() {
+        return Some(Operand::Weight(w.0.clone()));
+    }
     unpack_scalar(v).map(Operand::Scalar)
 }
 
 fn operand_value(like: &Value, v: Star<'_>, op: &str) -> anyhow::Result<Value> {
     match unpack_operand(v) {
         Some(Operand::Val(y)) => Ok(y),
+        Some(Operand::Weight(w)) => dsl(op, || like.rec().weight_value(&w)),
         Some(Operand::Scalar(s)) => dsl(op, || ew::fill(like, s)),
-        None => anyhow::bail!("{op}: expected a value or number, got {}", v.get_type()),
+        None => anyhow::bail!(
+            "{op}: expected a value, weight, or number, got {}",
+            v.get_type()
+        ),
     }
 }
 
@@ -115,6 +204,10 @@ fn bin_op<'v>(
     Some(
         dsl(op_name, move || match rhs {
             Operand::Val(y) => f(&x, &y),
+            Operand::Weight(w) => {
+                let y = x.rec().weight_value(&w);
+                f(&x, &y)
+            }
             Operand::Scalar(s) => {
                 let c = ew::fill(&x, s);
                 f(&x, &c)
@@ -199,6 +292,10 @@ impl<'v> StarlarkValue<'v> for ValueHandle {
         Some(
             dsl("mul", move || match rhs {
                 Operand::Val(y) => ew::mul(&x, &y),
+                Operand::Weight(w) => {
+                    let y = x.rec().weight_value(&w);
+                    ew::mul(&x, &y)
+                }
                 Operand::Scalar(s) if x.dtype() == crate::Dtype::F32 => {
                     let c = ew::fill(&x, s);
                     ew::mul(&x, &c)
@@ -240,6 +337,10 @@ impl<'v> StarlarkValue<'v> for ValueHandle {
         dsl("floor_div", move || {
             let q = match rhs_op {
                 Operand::Val(y) => ew::div(&x, &y),
+                Operand::Weight(w) => {
+                    let y = x.rec().weight_value(&w);
+                    ew::div(&x, &y)
+                }
                 Operand::Scalar(s) => {
                     let c = ew::fill(&x, s);
                     ew::div(&x, &c)
@@ -267,21 +368,17 @@ fn value_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The width of this value's rows.
+    #[starlark(attribute)]
     fn width(this: &ValueHandle) -> anyhow::Result<u64> {
         let x = held(*this);
         dsl("width", || x.width())
     }
 
     /// The element dtype of this value.
+    #[starlark(attribute)]
     fn dtype(this: &ValueHandle) -> anyhow::Result<DtypeValue> {
         let x = held(*this);
         dsl("dtype", || DtypeValue(x.dtype()))
-    }
-
-    /// Whether this value is being traced inside an algebraic fusion pattern.
-    fn is_pattern(this: &ValueHandle) -> anyhow::Result<bool> {
-        let x = held(*this);
-        dsl("is_pattern", || x.rec().is_pattern())
     }
 
     /// Whether any row of this value can satisfy `fact` (or its own guard when
@@ -342,45 +439,12 @@ fn value_methods(builder: &mut MethodsBuilder) {
         dsl("cast", || ew::cast(&x, dt)).map(hold)
     }
 
-    /// Constant f32 scalar broadcast over this value's rows (`[rows, 1]`).
-    fn fill(
-        this: &ValueHandle,
-        #[starlark(require = pos)] value: UnpackFloat,
-    ) -> anyhow::Result<ValueHandle> {
-        let x = held(*this);
-        dsl("fill", || ew::fill(&x, value.0 as f32)).map(hold)
-    }
-
-    /// Wildcard f32 scalar for fusion pattern tracing over this value's rows.
-    fn fill_any(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
-        unary_method(this, "fill_any", ew::fill_any)
-    }
-
-    /// Column indices `0..width` as f32 over this value's rows.
-    fn iota(
-        this: &ValueHandle,
-        #[starlark(require = pos)] width: u32,
-    ) -> anyhow::Result<ValueHandle> {
-        let x = held(*this);
-        dsl("iota", || ew::iota(&x, width)).map(hold)
-    }
-
-    /// Lift a layout weight into a trace value on this value's recorder.
-    fn weight(
-        this: &ValueHandle,
-        #[starlark(require = pos)] w: Star<'_>,
-    ) -> anyhow::Result<ValueHandle> {
-        let x = held(*this);
-        let w = weight(w)?;
-        dsl("weight", || x.rec().weight_value(&w)).map(hold)
-    }
-
     /// In-row gather `y[r, c] = x[r, u32(at[r, c])]`.
-    fn peer(
+    fn gather_cols(
         this: &ValueHandle,
         #[starlark(require = pos)] at: Star<'_>,
     ) -> anyhow::Result<ValueHandle> {
-        bin_method(this, at, "peer", ew::peer)
+        bin_method(this, at, "gather_cols", ew::peer)
     }
 
     /// Elementwise ternary `this != 0 ? when_true : when_false`.
@@ -798,11 +862,22 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
         Ok(NoneType)
     }
 
-    fn switch_is(
-        #[starlark(require = pos)] name: &str,
-        #[starlark(require = pos)] value: &str,
-    ) -> anyhow::Result<PredicateValue> {
-        Ok(PredicateValue(fact::switch_is(name, value)))
+    /// Constant f32 scalar broadcast over `like`'s rows (`[rows, 1]`).
+    fn fill_like(
+        #[starlark(require = pos)] like: &ValueHandle,
+        #[starlark(require = pos)] value: UnpackFloat,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*like);
+        dsl("fill_like", || ew::fill(&x, value.0 as f32)).map(hold)
+    }
+
+    /// Column indices `0..width` as f32 over `like`'s rows (`[rows, width]`).
+    fn iota_like(
+        #[starlark(require = pos)] like: &ValueHandle,
+        #[starlark(require = pos)] width: u32,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*like);
+        dsl("iota_like", || ew::iota(&x, width)).map(hold)
     }
 
     /// States the block drafter whose proposals `logits` reads out: blocks of
@@ -912,7 +987,18 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
         }
         extern_op_fn(ops);
     });
-    builder.namespace("fact", facts);
+    builder.namespace("fact", |ns| {
+        ns.set("adapter", PredicateValue(fact::has(fact::Adapter)));
+        ns.set("mask", PredicateValue(fact::has(fact::Mask)));
+        ns.set("media", PredicateValue(fact::has(fact::Media)));
+        ns.set("drafts", PredicateValue(fact::drafts()));
+        ns.set("scores", PredicateValue(fact::scores()));
+        ns.set("single_token", PredicateValue(fact::single_token()));
+        ns.set("encode", PredicateValue(fact::encode()));
+        ns.set("fresh", PredicateValue(fact::fresh()));
+        facts(ns);
+    });
+    builder.namespace("pattern", pattern_helpers);
     crate::star::bind::wholes(builder);
     builder.namespace("rotary", crate::star::bind::rotary);
     builder.namespace("routing", crate::star::bind::routing);
@@ -920,40 +1006,30 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
 
 #[starlark_module]
 fn facts(builder: &mut GlobalsBuilder) {
-    const Mask: &str = "mask";
-    const Adapter: &str = "adapter";
-    const Media: &str = "media";
+    /// The rows whose switch `name` is set to `value`.
+    fn switch(
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] value: &str,
+    ) -> anyhow::Result<PredicateValue> {
+        Ok(PredicateValue(fact::switch_is(name, value)))
+    }
+}
 
-    /// The rows whose lane carries `what` (`fact.Mask`, `fact.Adapter`,
-    /// `fact.Media`).
-    fn has(#[starlark(require = pos)] what: &str) -> anyhow::Result<PredicateValue> {
-        let carried = match what {
-            "mask" => fact::Mask,
-            "adapter" => fact::Adapter,
-            "media" => fact::Media,
-            other => anyhow::bail!("a lane carries a mask, adapter routes or media, not `{other}`"),
-        };
-        Ok(PredicateValue(fact::has(carried)))
+#[starlark_module]
+fn pattern_helpers(builder: &mut GlobalsBuilder) {
+    /// Whether `x` is being traced inside an algebraic fusion pattern.
+    fn is_pattern(#[starlark(require = pos)] x: &ValueHandle) -> anyhow::Result<bool> {
+        let v = held(*x);
+        dsl("pattern.is_pattern", || v.rec().is_pattern())
     }
 
-    fn single_token() -> anyhow::Result<PredicateValue> {
-        Ok(PredicateValue(fact::single_token()))
-    }
-
-    fn drafts() -> anyhow::Result<PredicateValue> {
-        Ok(PredicateValue(fact::drafts()))
-    }
-
-    fn scores() -> anyhow::Result<PredicateValue> {
-        Ok(PredicateValue(fact::scores()))
-    }
-
-    fn encode() -> anyhow::Result<PredicateValue> {
-        Ok(PredicateValue(fact::encode()))
-    }
-
-    fn fresh() -> anyhow::Result<PredicateValue> {
-        Ok(PredicateValue(fact::fresh()))
+    /// Wildcard f32 scalar for fusion pattern tracing over `like`'s rows.
+    fn fill_any(#[starlark(require = pos)] like: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        let v = held(*like);
+        if !v.rec().is_pattern() {
+            anyhow::bail!("`pattern.fill_any` is only valid inside fusion patterns");
+        }
+        dsl("pattern.fill_any", || ew::fill_any(&v)).map(hold)
     }
 }
 

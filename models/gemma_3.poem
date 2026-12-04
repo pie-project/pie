@@ -365,11 +365,11 @@ def model(c, deploy):
         root = f32(sqrt(c.hidden))
         y = s.embed(inputs.tokens()) * root
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         for layer in s.layers:
             y = layer(y, inputs, positions, global_scaling)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
     return module(s, forward)

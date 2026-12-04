@@ -638,16 +638,17 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<Value<'v>> {
         let primary = match primary.into_option() {
             Some(p) => {
-                let s = starlark::values::structs::StructRef::from_value(state).ok_or_else(
-                    || {
+                let s =
+                    starlark::values::structs::StructRef::from_value(state).ok_or_else(|| {
                         anyhow::anyhow!(
                             "`module(..., primary = {p:?})` requires a struct state, not {}",
                             state.get_type()
                         )
-                    },
-                )?;
+                    })?;
                 if !s.iter().any(|(k, _)| k.as_str() == p) {
-                    anyhow::bail!("`module(..., primary = {p:?})`: struct state has no field `{p}`");
+                    anyhow::bail!(
+                        "`module(..., primary = {p:?})`: struct state has no field `{p}`"
+                    );
                 }
                 heap.alloc(p)
             }
@@ -1119,7 +1120,7 @@ def model(c, deploy):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs, pos)
-        x = ops.gather.gather_rows(s.norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.norm(y), inputs.readout_rows())
         output("logits", s.head(x))
     return module(s, forward)
 
@@ -1277,7 +1278,7 @@ def model(c, deploy):
     def forward(s, inputs):
         x = s.embed(inputs.tokens())
 {body}
-        output("logits", s.head(ops.gather.gather_rows(y, inputs.readout_rows())))
+        output("logits", s.head(ops.gather.rows(y, inputs.readout_rows())))
     return module(s, forward)
 def checkpoints(m):
     return []
@@ -1287,13 +1288,13 @@ def checkpoints(m):
         let sugar = make(
             r#"        a = (2.0 * x).cast(dtype.f32)
         b = (1.0 + a - 0.5) / 2.0
-        cols = a.iota(16)
+        cols = iota_like(a, 16)
         idx = (cols // 2.0) + (cols % 2.0)
         z = (-b).abs().lt(3.0).select(b.exp() + b.sigmoid(), b.tanh())
         y = (z * (idx * 0.25 + 1.0)).cast(dtype.bf16)"#,
         );
         let raw = make(
-            r#"        a = ops.elemwise.cast(ops.elemwise.mul_scalar(2.0, x), dtype.f32)
+            r#"        a = ops.elemwise.cast(ops.elemwise.scale(2.0, x), dtype.f32)
         b0 = ops.elemwise.add(ops.elemwise.fill(a, 1.0), a)
         b1 = ops.elemwise.sub(b0, ops.elemwise.fill(b0, 0.5))
         b = ops.elemwise.div(b1, ops.elemwise.fill(b1, 2.0))

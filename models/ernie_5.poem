@@ -283,7 +283,7 @@ def mla_attention(c, q_dt, w_dt, kv_dt):
         wo = inputs.write_offset(s.kv)
         q_a = s.q_a_norm(s.q_a_proj(x))
         selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
-        kv_c_raw, k_pe_raw = ops.gather.split_rows(s.kv_a_proj(x), c.mla_kv_lora)
+        kv_c_raw, k_pe_raw = ops.gather.split_cols(s.kv_a_proj(x), c.mla_kv_lora)
         kv_c = s.kv_a_norm(kv_c_raw)
         k_pe = ops.elemwise.rope(k_pe_raw, positions, c.mla_qk_rope, c.theta, rotary.last(c.mla_qk_rope, interleaved = True))
         ops.attn.mla_kv_append(kv_c, k_pe, pages, wp, wo)
@@ -395,7 +395,7 @@ def model(c, deploy):
         for layer in s.layers:
             streams = layer(streams, inputs, positions, plan)
         y = s.hc_out(streams)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

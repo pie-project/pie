@@ -235,7 +235,7 @@ def model(c, deploy):
             last = l + 1 == len(s.layers)
             next_norm = s.final_norm.w if last else s.layers[l + 1].attn_norm.w
             y, x = layer((y, x), inputs, positions, windows, next_norm, not last)
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
     return module(s, forward)

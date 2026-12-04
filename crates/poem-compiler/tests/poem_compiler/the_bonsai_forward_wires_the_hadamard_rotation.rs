@@ -266,9 +266,11 @@ fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform() {
         );
     }
 
-    // No listed deployment is the Bonsai model, so the whole catalog stays
-    // Hadamard-free.
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    // Every non-Bonsai listed deployment stays Hadamard-free.
+    for row in poem_compiler::catalog::deployments()
+        .chain(poem_compiler::catalog::splits())
+        .filter(|row| !row.name.contains("bonsai"))
+    {
         let trace = row.trace(Platform::Metal);
         let (total, ..) = tally(&trace);
         assert_eq!(

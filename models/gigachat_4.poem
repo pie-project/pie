@@ -154,7 +154,7 @@ def gated_norm(dim, w_dt, eps, gate_weight):
     def forward(s, x):
         h = s.norm(x)
         g = s.gate_down(ops.elemwise.silu(s.gate_up(h)))
-        return (h.cast(dtype.f32) * (g.cast(dtype.f32).sigmoid() * gate_weight)).cast(x.dtype())
+        return (h.cast(dtype.f32) * (g.cast(dtype.f32).sigmoid() * gate_weight)).cast(x.dtype)
 
     return module(s, forward)
 
@@ -184,7 +184,7 @@ def gdn_mixer(c, proj_dt, dense_dt):
         core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
         # GigaChat-4 uses `rmsnorm(core) * (2.0 * sigmoid(z))`
         normed = rmsnorm_per_head(core, s.norm, c.v_dim, c.eps)
-        o = (normed.cast(dtype.f32) * (z.cast(dtype.f32).sigmoid() * c.gate_weight)).cast(x.dtype())
+        o = (normed.cast(dtype.f32) * (z.cast(dtype.f32).sigmoid() * c.gate_weight)).cast(x.dtype)
         return s.out_proj(o)
 
     return module(s, forward)
@@ -238,7 +238,7 @@ def mla_mixer(c, proj_dt, dense_dt, kv, ix):
         q_a = s.q_a_norm(s.q_a_proj(x))
         selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
         kv_a = s.kv_a_proj(x)
-        kv_c_raw, k_pe_raw = ops.gather.split_rows(kv_a, c.kv_lora_rank)
+        kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
         k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
@@ -349,7 +349,7 @@ def model(c, deploy):
         positions = inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
     return module(s, forward)

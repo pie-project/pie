@@ -580,7 +580,7 @@ fn unguarded_read(plan: &Trace) -> Option<String> {
             // any rows read them.)
             let (builtin, what) = match &plan.values[id.0 as usize].def {
                 Def::Input(RuntimeInput::AdapterRoutes) => {
-                    (poem_ir::Builtin::Adapted, "fact.has(fact.Adapter)")
+                    (poem_ir::Builtin::Adapted, "fact.adapter")
                 }
                 _ => continue,
             };

@@ -80,10 +80,10 @@ def residual_gate(hidden, scale_w, residual):
     """Ergo's learned residual mix `s * hidden + sqrt(1 - s^2) * residual`,
     where `s = sigmoid(scale_w)` in F32."""
     rf = residual.cast(dtype.f32)
-    w = rf.fill(0.0) + residual.weight(scale_w)
+    w = fill_like(rf, 0.0) + scale_w
     b = w.sigmoid()
     r = ((b * -1.0 + 1.0) * (b + 1.0)).max(0.0).sqrt()
-    return (b * hidden.cast(dtype.f32) + r * rf).cast(residual.dtype())
+    return (b * hidden.cast(dtype.f32) + r * rf).cast(residual.dtype)
 
 def ergo_attention(c, is_global, proj, kv):
     hd = c.head_dim
@@ -155,7 +155,7 @@ def ergo_moe(c, n_experts, top_k, weights_dt, experts_dt):
         proj_out = ops.linear.indexed_matmul(h, s.down, routes, top_k)
         normed = rmsnorm_no_scale(proj_out, c.hidden, c.eps)
         ex_scale = s.expert_norm(routes)
-        scaled = (normed.cast(dtype.f32) * ex_scale.cast(dtype.f32)).cast(normed.dtype())
+        scaled = (normed.cast(dtype.f32) * ex_scale.cast(dtype.f32)).cast(normed.dtype)
         routed = ops.linear.weighted_sum(scaled, scores)
         shared = s.shared_norm(s.shared_down(relu2(s.shared_up(x))))
         return residual_add(routed, shared)
@@ -208,7 +208,7 @@ def model(c, deploy):
         positions = inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

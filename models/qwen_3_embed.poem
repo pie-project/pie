@@ -181,7 +181,7 @@ def l2_normalize(x):
     """Row-wise L2 normalization in F32 with epsilon guard."""
     xf = x.cast(dtype.f32)
     inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype())
+    return (xf * inv).cast(x.dtype)
 
 def decoder_layer(c, proj, kv):
     s = struct(
@@ -235,7 +235,7 @@ def model(c, deploy):
 
         for layer in s.layers:
             y = layer(y, inputs, positions, scaling)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         if c.reranker:
             logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
             output("logits", logits)

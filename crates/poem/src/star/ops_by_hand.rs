@@ -7,13 +7,13 @@
 //! a state's write positions itself). Each is named in
 //! the generator's `BY_HAND`, so it is generated nowhere else.
 
+use crate::AdapterWeight;
 use crate::ops;
 use crate::star::bind::spelled::*;
 use crate::star::bind::{Arg, Op, Row, result};
 use crate::star::forward::{ValueHandle, dsl, held, root_input};
 use crate::star::values::{AdapterWeightValue, weight};
-use crate::AdapterWeight;
-use starlark::values::{Value as Star, ValueLike};
+use starlark::values::{UnpackValue, Value as Star, ValueLike};
 
 enum MatmulWeight {
     Weight(Weight),
@@ -32,6 +32,43 @@ impl<'v> Arg<'v> for MatmulWeight {
     }
 }
 
+enum SplitWidths {
+    Two(u32),
+    Many(Vec<u32>),
+}
+
+impl<'v> Arg<'v> for SplitWidths {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(n) = v.unpack_i32() {
+            return u32::try_from(n)
+                .map(Self::Two)
+                .map_err(|_| anyhow::anyhow!("split width {n} must be non-negative"));
+        }
+        let widths: Vec<u32> = Arg::arg(Some(v))?;
+        Ok(Self::Many(widths))
+    }
+}
+
+enum ScaleFactor {
+    Scalar(f32),
+    Weight(Weight),
+}
+
+impl<'v> Arg<'v> for ScaleFactor {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(f) = starlark::values::float::UnpackFloat::unpack_value_opt(v) {
+            return Ok(Self::Scalar(f.0 as f32));
+        }
+        weight(v).map(Self::Weight)
+    }
+}
+
 enum MulOperand {
     Value(Value),
     Adapter(AdapterWeight),
@@ -45,11 +82,14 @@ impl<'v> Arg<'v> for MulOperand {
         if let Some(h) = v.downcast_ref::<ValueHandle>() {
             return Ok(Self::Value(held(*h)));
         }
+        if let Some(w) = v.downcast_ref::<crate::star::values::WeightValue>() {
+            return crate::star::forward::lift_weight(&w.0).map(Self::Value);
+        }
         if let Some(a) = v.downcast_ref::<AdapterWeightValue>() {
             return Ok(Self::Adapter(a.0.clone()));
         }
         anyhow::bail!(
-            "a value or adapter_weight was wanted, not {}",
+            "a value, weight, or adapter_weight was wanted, not {}",
             v.get_type()
         )
     }
@@ -160,7 +200,30 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
-        name: "gather_rows",
+        name: "split_cols",
+        params: &["x", "widths"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let widths: SplitWidths = a.next()?;
+            match widths {
+                SplitWidths::Two(width) => result(
+                    heap,
+                    dsl("gather.split_cols", || ops::gather::split_rows(&x, width))?,
+                ),
+                SplitWidths::Many(widths) => {
+                    let outs = dsl("gather.split_cols", || ops::gather::split_cols(&x, &widths))?;
+                    let handles: Vec<Star<'_>> = outs
+                        .into_iter()
+                        .map(|v| heap.alloc(crate::star::forward::hold(v)))
+                        .collect();
+                    Ok(heap.alloc(handles))
+                }
+            }
+        },
+    },
+    Op {
+        module: "gather",
+        name: "rows",
         params: &["x", "rows"],
         call: |a, heap| {
             let x: Value = a.next()?;
@@ -229,6 +292,22 @@ pub(crate) static OPS: &[Op] = &[
                 dsl("linear.matmul", || match &w {
                     MatmulWeight::Weight(w) => ops::linear::matmul(&act, w),
                     MatmulWeight::Adapter(bank) => ops::linear::adapter_matmul(&act, bank),
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "scale",
+        params: &["s", "x"],
+        call: |a, heap| {
+            let s: ScaleFactor = a.next()?;
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.scale", || match &s {
+                    ScaleFactor::Scalar(c) => ops::elemwise::mul_scalar(*c, &x),
+                    ScaleFactor::Weight(w) => ops::elemwise::scale(w, &x),
                 })?,
             )
         },

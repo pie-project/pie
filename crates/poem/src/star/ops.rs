@@ -6,13 +6,17 @@
 //! `collective::send`
 //! `collective::recv`
 //! `conv::grid`
+//! `elemwise::mul_scalar`
 //! `elemwise::adapter_scale`
 //! `elemwise::unary`
+//! `elemwise::fill_any`
 //! `elemwise::reduce`
 //! `elemwise::reduce_sum`
 //! `elemwise::reduce_max`
 //! `elemwise::reduce_min`
 //! `gather::split_cols`
+//! `gather::split_rows`
+//! `gather::gather_rows`
 //! `linear::adapter_matmul`
 //! `linear::try_einsum`
 
@@ -986,19 +990,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "mul_scalar",
-        params: &["s", "x"],
-        call: |a, heap| {
-            let s: f32 = a.next()?;
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.mul_scalar", || ops::elemwise::mul_scalar(s, &x))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "silu_scaled",
         params: &["s", "x"],
         call: |a, heap| {
@@ -1007,19 +998,6 @@ pub(crate) static OPS: &[Op] = &[
             result(
                 heap,
                 dsl("elemwise.silu_scaled", || ops::elemwise::silu_scaled(s, &x))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "scale",
-        params: &["s", "x"],
-        call: |a, heap| {
-            let s: Weight = a.next()?;
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.scale", || ops::elemwise::scale(&s, &x))?,
             )
         },
     },
@@ -1421,18 +1399,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "fill_any",
-        params: &["like"],
-        call: |a, heap| {
-            let like: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.fill_any", || ops::elemwise::fill_any(&like))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "select",
         params: &["cond", "when_true", "when_false"],
         call: |a, heap| {
@@ -1737,19 +1703,6 @@ pub(crate) static OPS: &[Op] = &[
                 dsl("gather.split_q_gate", || {
                     ops::gather::split_q_gate(&packed, head_dim)
                 })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
-        name: "split_rows",
-        params: &["x", "width"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let width: u32 = a.next()?;
-            result(
-                heap,
-                dsl("gather.split_rows", || ops::gather::split_rows(&x, width))?,
             )
         },
     },

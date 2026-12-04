@@ -253,7 +253,7 @@ def audio_decoder(c, kv_dt):
             h = layer(h, tok, arm, positions)
         for i, layer in enumerate(s.mtp):
             h = layer(h, tok, arm, positions)
-            output("cb{}_logits".format(i + 1), ops.linear.lm_head(h, layer.cb_embed))
+            output("cb{}_logits".format(i + 1), ops.linear.lm_head(ops.gather.rows(h, arm.readout_rows()), layer.cb_embed))
 
     return module(s, forward)
 
@@ -281,7 +281,7 @@ def model(c, deploy):
     def forward(s, inputs):
         if s.audio_dec != None:
             switch("reading", ["lm", "audio.decode"])
-            reading = lambda name: inputs.on(switch_is("reading", name))
+            reading = lambda name: inputs.on(fact.switch("reading", name))
             lm_in = reading("lm")
             s.audio_dec(reading("audio.decode"))
         else:
@@ -290,7 +290,7 @@ def model(c, deploy):
         positions = lm_in.positions()
         for layer in s.layers:
             y = layer(y, lm_in, positions)
-        x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

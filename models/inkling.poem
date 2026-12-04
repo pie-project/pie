@@ -315,7 +315,7 @@ def model(c, deploy):
         for layer in s.layers:
             y = layer(y, inputs, geometry, plans)
         x = s.final_norm(y) * head_scale
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.unembed))
 
     return module(s, forward)

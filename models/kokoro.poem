@@ -78,16 +78,16 @@ SPECS = [
 
 def leaky_relu(x, slope = 0.2):
     xf = x.cast(dtype.f32)
-    return xf.max(xf * slope).cast(x.dtype())
+    return xf.max(xf * slope).cast(x.dtype)
 
 def snake1d(ch):
     s = struct(alpha = weight([ch], dtype.f32))
 
     def forward(s, x):
         xf = x.cast(dtype.f32)
-        a = x.weight(s.alpha)
+        a = s.alpha
         sn = (xf * a).sin()
-        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype())
+        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype)
 
     return module(s, forward)
 
@@ -118,7 +118,7 @@ def adain_resblk(in_ch, out_ch, style_dim, eps, upsample):
         h = s.conv2(h, cur_grid, k3)[0]
         if s.conv1x1 != None:
             res = s.conv1x1(res, cur_grid, k1)[0]
-        y = ops.elemwise.mul_scalar(f32(1.0 / sqrt(2.0)), residual_add(h, res))
+        y = ops.elemwise.scale(f32(1.0 / sqrt(2.0)), residual_add(h, res))
         return (y, style, cur_grid)
 
     return module(s, forward)
@@ -162,7 +162,7 @@ def prosody_conv(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x, style = ops.gather.split_rows(arm.input("prosody", dtype.bf16, "voxel", h + c.style_dim), h)
+        x, style = ops.gather.split_cols(arm.input("prosody", dtype.bf16, "voxel", h + c.style_dim), h)
         fx, fs, fgrid = x, style, grid
         for blk in s.f0:
             fx, fs, fgrid = blk(fx, fs, fgrid)
@@ -235,9 +235,9 @@ def istft_vocoder(c):
     def forward(s, arm):
         grid = arm.grid()
         packed = arm.input("features", dtype.bf16, "voxel", h + 2 + c.style_dim)
-        asr, rest = ops.gather.split_rows(packed, h)
-        f0, rest = ops.gather.split_rows(rest, 1)
-        en, style = ops.gather.split_rows(rest, 1)
+        asr, rest = ops.gather.split_cols(packed, h)
+        f0, rest = ops.gather.split_cols(rest, 1)
+        en, style = ops.gather.split_cols(rest, 1)
 
         f0_d = s.f0_conv(f0, grid, k3)[0]
         en_d = s.n_conv(en, grid, k3)[0]
@@ -259,7 +259,7 @@ def istft_vocoder(c):
             for rb in s.resblocks[i]:
                 part = rb(x, style, grid)
                 acc = part if acc == None else residual_add(part, acc)
-            x = ops.elemwise.mul_scalar(f32(1.0 / len(s.resblocks[i])), acc)
+            x = ops.elemwise.scale(f32(1.0 / len(s.resblocks[i])), acc)
 
         x = leaky_relu(x, 0.1)
         output("stft", s.conv_post(x, grid, k7)[0], grid = grid)
@@ -330,12 +330,12 @@ def bilstm_cell(in_dim, hidden_dim):
 
     def step(ih, hh, x, hp, cp):
         gates = residual_add(ih(x), hh(hp))
-        i_r, rem = ops.gather.split_rows(gates, hidden_dim)
-        f_r, rem = ops.gather.split_rows(rem, hidden_dim)
-        g_r, o_r = ops.gather.split_rows(rem, hidden_dim)
+        i_r, rem = ops.gather.split_cols(gates, hidden_dim)
+        f_r, rem = ops.gather.split_cols(rem, hidden_dim)
+        g_r, o_r = ops.gather.split_cols(rem, hidden_dim)
         cn = f_r.cast(dtype.f32).sigmoid() * cp.cast(dtype.f32) + i_r.cast(dtype.f32).sigmoid() * g_r.cast(dtype.f32).tanh()
-        hn = (o_r.cast(dtype.f32).sigmoid() * cn.tanh()).cast(x.dtype())
-        return (hn, cn.cast(x.dtype()))
+        hn = (o_r.cast(dtype.f32).sigmoid() * cn.tanh()).cast(x.dtype)
+        return (hn, cn.cast(x.dtype))
 
     def forward(s, x, fh, fc, bh, bc):
         fn, fcn = step(s.fwd_ih, s.fwd_hh, x, fh, fc)
@@ -403,7 +403,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("reading", ["text_conv", "prosody_conv", "vocoder", "plbert", "duration"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.plbert(reading("plbert"))
         s.duration(reading("duration"))
         s.text_cnn(reading("text_conv"))

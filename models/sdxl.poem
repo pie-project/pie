@@ -2,7 +2,7 @@
 # 2.6B UNet2DConditionModel with multi-scale ResNet + CrossAttn SpatialTransformers,
 # dual CLIP-L + OpenCLIP-ViT-bigG text encoders, and 4-ch AutoencoderKL VAE.
 
-load("//lib/elemwise.poem", "residual_add", "sinusoid")
+load("//lib/elemwise.poem", "copy", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
@@ -192,7 +192,7 @@ def transformer_block(ch, head_dim, context_dim, eps, banks):
         )
         x = residual_add(s.attn2_out(o2), x)
 
-        val, gate = ops.gather.split_rows(s.ff_in(s.norm3(x)), inter)
+        val, gate = ops.gather.split_cols(s.ff_in(s.norm3(x)), inter)
         return residual_add(s.ff_out(glu(gate, gating.geglu_tanh(), up = val)), x)
 
     return module(s, forward)
@@ -285,8 +285,8 @@ def unet(c, banks):
     )
 
     def forward(s, arm):
-        ctx_in = arm.on(switch_is("stream", "context"))
-        img_in = arm.on(~switch_is("stream", "context"))
+        ctx_in = arm.on(fact.switch("stream", "context"))
+        img_in = arm.on(~fact.switch("stream", "context"))
 
         vg_csr = img_in.group_indptr()
         cg_perm = ctx_in.row_permutation()
@@ -297,10 +297,11 @@ def unet(c, banks):
         def project_kvs(st):
             if st == None:
                 return None
-            return [
-                (ops.gather.pack_rows(b.attn2_k(ctx), cg_perm), ops.gather.pack_rows(b.attn2_v(ctx), cg_perm))
-                for b in st.blocks
-            ]
+            out = []
+            for b in st.blocks:
+                cb = copy(ctx)
+                out.append((ops.gather.pack_rows(b.attn2_k(cb), cg_perm), ops.gather.pack_rows(b.attn2_v(cb), cg_perm)))
+            return out
 
         down_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.down_attn]
         mid_kvs = project_kvs(s.mid_attn)
@@ -308,8 +309,8 @@ def unet(c, banks):
 
         grid = img_in.grid()
         packed = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch + c.add_embed_in + 1)
-        lat, rest = ops.gather.split_rows(packed, c.latent_ch)
-        add_cond, t_bf16 = ops.gather.split_rows(rest, c.add_embed_in)
+        lat, rest = ops.gather.split_cols(packed, c.latent_ch)
+        add_cond, t_bf16 = ops.gather.split_cols(rest, c.add_embed_in)
         temb = s.time_embed(sinusoid(t_bf16.cast(dtype.f32), chs[0], 10000.0, True, 1.0).cast(dtype.bf16))
         emb = ops.elemwise.silu(ops.elemwise.add(temb, s.add_embed(add_cond)))
 
@@ -374,7 +375,7 @@ def clip_layer(hidden, heads, head_dim, inter, eps, quick_gelu, banks, kv):
         h = s.fc1(s.norm2(y))
         if quick_gelu:
             hf = h.cast(dtype.f32)
-            h = (hf * (hf * 1.702).sigmoid()).cast(y.dtype())
+            h = (hf * (hf * 1.702).sigmoid()).cast(y.dtype)
         else:
             h = ops.elemwise.gelu(h, False)
         return residual_add(s.fc2(h), y)
@@ -497,7 +498,7 @@ def vae(c):
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
         z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
-        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale)).cast(z.dtype())
+        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale)).cast(z.dtype)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -516,7 +517,7 @@ def vae(c):
                 eh, egrid = dnc(eh, egrid, shape_down)
         eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
         mean = s.quant_conv(eh, egrid, shape1)[0]
-        ez = (mean.cast(dtype.f32) * c.vae_scale).cast(mean.dtype())
+        ez = (mean.cast(dtype.f32) * c.vae_scale).cast(mean.dtype)
         output("pixels", ez, grid = egrid)
 
     return module(s, forward)
@@ -566,7 +567,7 @@ def model(c, deploy):
     def forward(s, inputs):
         switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te1(reading("text"))
         s.te2(reading("text_2"))
         s.unet(reading("denoise"))

@@ -241,9 +241,9 @@ def block(c, banks):
 
     def forward(s, x, ctx, proj, vg, cg):
         e = add_bias(s.table, copy(proj))
-        attn_ss, rem = ops.gather.split_rows(e, 2 * dim)
-        attn_gate, rem = ops.gather.split_rows(rem, dim)
-        ffn_ss, ffn_gate = ops.gather.split_rows(rem, 2 * dim)
+        attn_ss, rem = ops.gather.split_cols(e, 2 * dim)
+        attn_gate, rem = ops.gather.split_cols(rem, dim)
+        ffn_ss, ffn_gate = ops.gather.split_cols(rem, 2 * dim)
 
         h = modulate(layernorm_no_scale(x, eps), attn_ss, vg.lanes, "scale_shift")
         x = gated_residual_add(x, attn_gate, s.self_attn(h, vg), vg.lanes)
@@ -274,16 +274,16 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        ctx_arm = arm.on(switch_is("stream", "context"))
-        vid_arm = arm.on(~switch_is("stream", "context"))
+        ctx_arm = arm.on(fact.switch("stream", "context"))
+        vid_arm = arm.on(~fact.switch("stream", "context"))
 
-        given = switch_is("positions", "given")
-        computed, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch_dims), arm.positions(), 0), 3)
+        given = fact.switch("positions", "given")
+        computed, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch_dims), arm.positions(), 0), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), computed.on(~given)])
 
         vg = struct(
             lanes = vid_arm.request_of_token(),
-            positions = positions.on(~switch_is("stream", "context")),
+            positions = positions.on(~fact.switch("stream", "context")),
             perm = vid_arm.row_permutation(),
             csr = vid_arm.group_indptr(),
         )
@@ -633,7 +633,7 @@ def vae(c, banks):
     )
 
     def forward(s, decode_arm, encode_arm):
-        head = fact.fresh()
+        head = fact.fresh
         s.dec(decode_arm.on(head), True)
         s.dec(decode_arm.on(~head), False)
         s.enc(encode_arm.on(head), True)
@@ -659,7 +659,7 @@ def model(c, deploy):
         switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings)
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))

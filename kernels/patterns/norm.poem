@@ -53,7 +53,7 @@ def _pat_rmsnorm_bare_row(p):
     x = p.rows("x", W)
     xf = x.cast(dtype.f32)
     ss = (xf * xf).sum_row()
-    y = (xf * (ss * ss.fill(p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
+    y = (xf * (ss * fill_like(ss, p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
     p.export("y", y)
 
 pattern_def(

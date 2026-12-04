@@ -295,9 +295,9 @@ def denoiser_block(c, banks):
 
     def forward(s, x, sides, lanes, joint, positions):
         mods = merge([s.adaln[modality[side.stream]](side.stemb) for side in sides])
-        attn_ss, rest = ops.gather.split_rows(mods, 2 * c.dim)
-        attn_gate, rest = ops.gather.split_rows(rest, c.dim)
-        mlp_ss, mlp_gate = ops.gather.split_rows(rest, 2 * c.dim)
+        attn_ss, rest = ops.gather.split_cols(mods, 2 * c.dim)
+        attn_gate, rest = ops.gather.split_cols(rest, c.dim)
+        mlp_ss, mlp_gate = ops.gather.split_cols(rest, 2 * c.dim)
         h = modulate(s.norm1(x), attn_ss, lanes, "scale_shift")
         x = gated_residual_add(x, attn_gate, s.attn(h, joint, positions), lanes)
         h = modulate(s.norm2(x), mlp_ss, lanes, "scale_shift")
@@ -321,25 +321,25 @@ def rope_positions(c):
 
     def forward(s, arm, streams):
         def column(v, slot, total):
-            tail = v if slot == 0 else ops.gather.split_rows(v, slot)[1]
-            return tail if slot + 1 == total else ops.gather.split_rows(tail, 1)[0]
+            tail = v if slot == 0 else ops.gather.split_cols(v, slot)[1]
+            return tail if slot + 1 == total else ops.gather.split_cols(tail, 1)[0]
 
         def frames_time(k):
-            five = add_bias(s.five, ops.elemwise.mul_scalar(0.0, copy(k)))
+            five = add_bias(s.five, ops.elemwise.scale(0.0, copy(k)))
             tail = ops.elemwise.mod(add_bias(s.four, copy(k)), five)
-            return ops.elemwise.add(ops.elemwise.mul_scalar(frame_ticks, copy(k)), add_bias(s.minus_four, tail))
+            return ops.elemwise.add(ops.elemwise.scale(frame_ticks, copy(k)), add_bias(s.minus_four, tail))
 
         def grid_axis(cell, n, area):
-            span = ops.elemwise.add(ops.elemwise.mul_scalar(2.0, copy(cell)), ops.elemwise.mul_scalar(-1.0, copy(n)))
-            return add_bias(s.centre, ops.elemwise.mul_scalar(grid_centre, ops.elemwise.div(span, area)))
+            span = ops.elemwise.add(ops.elemwise.scale(2.0, copy(cell)), ops.elemwise.scale(-1.0, copy(n)))
+            return add_bias(s.centre, ops.elemwise.scale(grid_centre, ops.elemwise.div(span, area)))
 
         text, video, audio, reference = streams
         lanes = arm.request_of_token()
         groups = arm.group_of_lane()
-        cells, size = ops.gather.split_rows(ops.conv.cells(arm.token_grid(c.patch), arm.positions(), 0), rope_axes)
+        cells, size = ops.gather.split_cols(ops.conv.cells(arm.token_grid(c.patch), arm.positions(), 0), rope_axes)
         k, i, j = [column(cells, a, rope_axes) for a in range(rope_axes)]
         _, nh, nw = [column(size, a, rope_axes) for a in range(rope_axes)]
-        _, video_size = ops.gather.split_rows(ops.conv.cells(video.token_grid(c.patch), video.positions(), 0), rope_axes)
+        _, video_size = ops.gather.split_cols(ops.conv.cells(video.token_grid(c.patch), video.positions(), 0), rope_axes)
         peer = ops.gather.group_first(
             ops.gather.pack_rows(video_size, video.row_permutation()),
             video.group_indptr(),
@@ -358,18 +358,18 @@ def rope_positions(c):
         last = add_bias(s.minus_span, frames_time(v_frames))
         reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
 
-        t, v = [switch_is("stream", name) for name in ["context", "latents"]]
+        t, v = [fact.switch("stream", name) for name in ["context", "latents"]]
         if audio != None:
             v_nh = column(peer, 1, rope_axes)
             v_nw = column(peer, 2, rope_axes)
-            ticks = ops.elemwise.mul_scalar(0.5, ops.gather.group_rows(audio.group_indptr(), groups, lanes))
+            ticks = ops.elemwise.scale(0.5, ops.gather.group_rows(audio.group_indptr(), groups, lanes))
             tick = ops.elemwise.mod(k, ticks)
-            channel = ops.elemwise.div(ops.elemwise.add(k, ops.elemwise.mul_scalar(-1.0, copy(tick))), ticks)
-            edge = ops.elemwise.add(ops.elemwise.mul(channel, v_nw), ops.elemwise.mul_scalar(-1.0, copy(channel)))
+            channel = ops.elemwise.div(ops.elemwise.add(k, ops.elemwise.scale(-1.0, copy(tick))), ticks)
+            edge = ops.elemwise.add(ops.elemwise.mul(channel, v_nw), ops.elemwise.scale(-1.0, copy(channel)))
             a_w = grid_axis(edge, v_nw, root(v_nh, v_nw))
-            zero = ops.elemwise.mul_scalar(0.0, copy(k))
+            zero = ops.elemwise.scale(0.0, copy(k))
             audio_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, tick), zero, a_w])
-            a = switch_is("stream", "audio")
+            a = fact.switch("stream", "audio")
             computed = merge([
                 cells.on(t),
                 video_rows.on(~t).on(v),
@@ -382,7 +382,7 @@ def rope_positions(c):
                 video_rows.on(~t).on(v),
                 reference_rows.on(~t).on(~v),
             ])
-        given = switch_is("positions", "given")
+        given = fact.switch("positions", "given")
         return merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
     return module(s, forward)
@@ -409,16 +409,16 @@ def denoiser(c, banks):
 
     def forward(s, arm):
         def column(v, idx, total):
-            tail = v if idx == 0 else ops.gather.split_rows(v, idx)[1]
-            return tail if idx + 1 == total else ops.gather.split_rows(tail, 1)[0]
+            tail = v if idx == 0 else ops.gather.split_cols(v, idx)[1]
+            return tail if idx + 1 == total else ops.gather.split_cols(tail, 1)[0]
 
         def patched(rows, name, grid, tgrid):
             return ops.conv.patchify(rows.input(name, dtype.bf16, "voxel", c.latent_channels), grid, c.patch, tgrid)
 
-        text, rest = arm.on(switch_is("stream", "context")), arm.on(~switch_is("stream", "context"))
-        video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
+        text, rest = arm.on(fact.switch("stream", "context")), arm.on(~fact.switch("stream", "context"))
+        video, rest = rest.on(fact.switch("stream", "latents")), rest.on(~fact.switch("stream", "latents"))
         if s.audio_patch != None:
-            audio, reference = rest.on(switch_is("stream", "audio")), rest.on(~switch_is("stream", "audio"))
+            audio, reference = rest.on(fact.switch("stream", "audio")), rest.on(~fact.switch("stream", "audio"))
         else:
             audio, reference = None, rest
 
@@ -458,14 +458,14 @@ def denoiser(c, banks):
 
         final_mod = merge([s.final_adaln(side_i.stemb) for side_i in sides])
         h = modulate(s.final_norm(x), final_mod, lanes, "scale_shift")
-        rest = h.on(~switch_is("stream", "context"))
+        rest = h.on(~fact.switch("stream", "context"))
         if s.audio_out != None:
-            h_video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
-            h_audio = rest.on(switch_is("stream", "audio"))
+            h_video, rest = rest.on(fact.switch("stream", "latents")), rest.on(~fact.switch("stream", "latents"))
+            h_audio = rest.on(fact.switch("stream", "audio"))
             audio_velocity = s.audio_out(h_audio)
             output("audio.velocity", audio_velocity)
         else:
-            h_video = rest.on(switch_is("stream", "latents"))
+            h_video = rest.on(fact.switch("stream", "latents"))
         # The video head last: the forward ends on the voxel axis.
         video_tokens = s.video_out(h_video)
         velocity = ops.conv.unpatchify(video_tokens, video_tgrid, c.patch, video_grid)
@@ -490,7 +490,7 @@ def model(c, deploy):
         switch("reading", (["text"] if s.te != None else []) + ["denoise"])
         switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))

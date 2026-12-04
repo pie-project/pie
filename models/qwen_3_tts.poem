@@ -332,7 +332,7 @@ def codec_quantizer(c, dense):
 
     def forward(s, arm):
         y = s.project(s.codes(arm.tokens()))
-        y = ops.gather.gather_rows(y, arm.readout_rows())
+        y = ops.gather.rows(y, arm.readout_rows())
         output("hidden", y)
         return y
 
@@ -356,7 +356,7 @@ def codec_prenet(c, dense):
         for layer in s.layers:
             y = layer(y, arm, positions)
         y = s.output(s.norm(y))
-        y = ops.gather.gather_rows(y, arm.readout_rows())
+        y = ops.gather.rows(y, arm.readout_rows())
         output("hidden", y)
         return y
 
@@ -445,7 +445,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("reading", ["talker", "predictor", "codec.quantize", "codec.prenet", "codec.decode"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
 
         s.codec.decoder(reading("codec.decode"))
 
@@ -461,7 +461,7 @@ def model(c, deploy):
         py = s.predictor(pred_arm, py)
         head, _ = ops.linear.moe_route(r, c.pred_heads, 1, routing.softmax())
         logits = ops.linear.indexed_matmul(py, s.books_head, head, 1)
-        logits = ops.gather.gather_rows(logits, pred_arm.readout_rows())
+        logits = ops.gather.rows(logits, pred_arm.readout_rows())
         output("logits", logits)
 
         s.codec.quantizer(reading("codec.quantize"))
@@ -477,7 +477,7 @@ def model(c, deploy):
         weights = talk_arm.input("code_weights", dtype.f32, "row", c.codec_books)
         ty = ops.elemwise.add(text, ops.gather.embed_weighted(codes, weights, s.codec_embed, n_codes))
         ty = s.talker(talk_arm, ty)
-        ty = ops.gather.gather_rows(ty, talk_arm.readout_rows())
+        ty = ops.gather.rows(ty, talk_arm.readout_rows())
         said = ops.gather.concat_cols([s.talker_head(ty), ty])
         output("hidden", said)
         return said

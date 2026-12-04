@@ -643,7 +643,7 @@ def model(c, deploy):
         if s.output_res != None and blocks:
             y = s.output_res(y, blocks)
         x = s.final_norm(y)
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

@@ -237,7 +237,7 @@ def attention(c, proj, latent_dt, kv, ix = None, lora = False):
         if s.indexer != None:
             selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
 
-        kv_c_raw, k_pe_raw = ops.gather.split_rows(kv_a, c.kv_lora_rank)
+        kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
         if c.interleaved:
             k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
@@ -338,10 +338,10 @@ def mtp_drafter(c, experts, top_k, w, proj, draft_dt, kv, keys):
     )
 
     def forward(s, inputs, hidden, positions, logits, embed, head):
-        drafted = inputs.on(fact.drafts())
-        hidden = hidden.on(fact.drafts())
-        positions = positions.on(fact.drafts())
-        token = ops.sampling.argmax([logits.on(fact.drafts())])
+        drafted = inputs.on(fact.drafts)
+        hidden = hidden.on(fact.drafts)
+        positions = positions.on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
 
         e = s.enorm(embed(token))
         h = s.hnorm(hidden)
@@ -418,7 +418,7 @@ def model(c, deploy):
         for layer in s.layers:
             carried = layer(carried, inputs, positions)
         y, _ = carried
-        y = ops.gather.gather_rows(y, inputs.readout_rows())
+        y = ops.gather.rows(y, inputs.readout_rows())
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
         if s.mtp != None:

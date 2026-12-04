@@ -4,41 +4,41 @@
 def residual_add(x, y):
     """Residual sum `y + x` accumulated in F32 and rounded to `y`'s dtype."""
     xf, yf = x.cast(dtype.f32), y.cast(dtype.f32)
-    return (yf + xf).cast(y.dtype())
+    return (yf + xf).cast(y.dtype)
 
 def copy(x):
     """Materialized copy of `x` preserving its dtype."""
-    return x.cast(x.dtype())
+    return x.cast(x.dtype)
 
 def add_bias(bias, out):
     """Adds a 1D `bias` weight to `out` in F32 and rounds back to `out`'s dtype."""
     xf = out.cast(dtype.f32)
-    return (xf + xf.weight(bias)).cast(out.dtype())
+    return (xf + bias).cast(out.dtype)
 
 def clamp(x, lo, hi):
     """Clamps `x` elementwise into `[lo, hi]` in F32."""
-    return x.cast(dtype.f32).max(lo).min(hi).cast(x.dtype())
+    return x.cast(dtype.f32).max(lo).min(hi).cast(x.dtype)
 
 def clamp_learned(x, lo, hi):
     """Clamps `x` elementwise between per-channel learned weights `[lo, hi]`."""
-    return x.cast(dtype.f32).max(x.weight(lo)).min(x.weight(hi)).cast(x.dtype())
+    return x.cast(dtype.f32).max(lo).min(hi).cast(x.dtype)
 
 def snake(x, alpha, beta):
     """Snake activation `x + sin^2(x * exp(alpha)) / (exp(beta) + 1e-9)`."""
     xf = x.cast(dtype.f32)
-    a = (x.fill(0.0) + x.weight(alpha)).exp()
-    b = (x.fill(0.0) + x.weight(beta)).exp()
+    a = (fill_like(x, 0.0) + alpha).exp()
+    b = (fill_like(x, 0.0) + beta).exp()
     s = (xf * a).sin()
-    return (xf + (s * s) / (b + 1e-9)).cast(x.dtype())
+    return (xf + (s * s) / (b + 1e-9)).cast(x.dtype)
 
 def res_blend(prefix, blocks, norm, eps, proj):
     """Attention-style softmax residual blend across `blocks` + `prefix`."""
-    wf, pf = prefix.weight(norm), prefix.weight(proj)
-    wf = wf if wf.dtype() == dtype.f32 else wf.cast(dtype.f32)
-    pf = pf if pf.dtype() == dtype.f32 else pf.cast(dtype.f32)
+    wf, pf = norm, proj
+    wf = wf if wf.dtype == dtype.f32 else wf.cast(dtype.f32)
+    pf = pf if pf.dtype == dtype.f32 else pf.cast(dtype.f32)
     candidates = [b.cast(dtype.f32) for b in blocks] + [prefix.cast(dtype.f32)]
-    inv_w = candidates[0].fill(1.0 / prefix.width())
-    eps_v = candidates[0].fill(eps)
+    inv_w = fill_like(candidates[0], 1.0 / prefix.width)
+    eps_v = fill_like(candidates[0], eps)
     logits = []
     for xf in candidates:
         r = ((xf * xf).sum_row() * inv_w + eps_v).rsqrt()
@@ -54,58 +54,58 @@ def res_blend(prefix, blocks, norm, eps, proj):
     for xf, e in zip(candidates, exps):
         term = (e / s) * xf
         blend = term if blend == None else blend + term
-    return blend.cast(prefix.dtype())
+    return blend.cast(prefix.dtype)
 
 def message_mix(h, m, forget, gain):
     """Inkling 2's loop message gate `(1 - tanh(forget)) · h + tanh(gain) ·
     m`, in F32 and rounded to `h`'s dtype."""
     hf, mf = h.cast(dtype.f32), m.cast(dtype.f32)
     keep = forget.cast(dtype.f32).tanh() * -1.0 + 1.0
-    return (keep * hf + gain.cast(dtype.f32).tanh() * mf).cast(h.dtype())
+    return (keep * hf + gain.cast(dtype.f32).tanh() * mf).cast(h.dtype)
 
 def gate_sigmoid_mul(x, gate):
     """Elementwise sigmoid gate `x * sigmoid(gate)` in F32."""
-    return (x.cast(dtype.f32) * gate.cast(dtype.f32).sigmoid()).cast(x.dtype())
+    return (x.cast(dtype.f32) * gate.cast(dtype.f32).sigmoid()).cast(x.dtype)
 
 def gate_sigmoid_mul_heads(x, gate, head_dim, scale):
     """Per-head sigmoid gate `x * (scale * sigmoid(gate))`."""
-    if head_dim <= 0 or x.width() % head_dim != 0:
-        fail("gate_sigmoid_mul_heads: width {} not divisible by head_dim {}".format(x.width(), head_dim))
-    if gate.width() != x.width() // head_dim:
-        fail("gate_sigmoid_mul_heads: expected {} head gates, got {}".format(x.width() // head_dim, gate.width()))
+    if head_dim <= 0 or x.width % head_dim != 0:
+        fail("gate_sigmoid_mul_heads: width {} not divisible by head_dim {}".format(x.width, head_dim))
+    if gate.width != x.width // head_dim:
+        fail("gate_sigmoid_mul_heads: expected {} head gates, got {}".format(x.width // head_dim, gate.width))
     xf, gf = x.cast(dtype.f32), gate.cast(dtype.f32)
-    return (xf * (gf.sigmoid() * scale)).cast(x.dtype())
+    return (xf * (gf.sigmoid() * scale)).cast(x.dtype)
 
 def ple_gate(key, query, value, streams):
     """Per-layer-embedding stream gate over `streams` copies of `value`."""
-    h = value.width()
+    h = value.width
     dot = (key.cast(dtype.f32) * query.cast(dtype.f32)).sum_head(h)
     d = dot * (1.0 / sqrt(h))
     g = (d.sign() * d.abs().max(1e-6).sqrt()).sigmoid()
-    v_rep = value.peer(key.iota(h * streams) % h)
-    return (v_rep.cast(dtype.f32) * g).cast(value.dtype())
+    v_rep = value.gather_cols(iota_like(key, h * streams) % h)
+    return (v_rep.cast(dtype.f32) * g).cast(value.dtype)
 
 def modulate(x, m, lane_of_row, form):
     """AdaLN modulation (`"scale_shift"`, `"scale"`, or `"tanh_gate"`)."""
-    m_rows = ops.gather.gather_rows(m, lane_of_row) if lane_of_row != None else m
+    m_rows = ops.gather.rows(m, lane_of_row) if lane_of_row != None else m
     xf = x.cast(dtype.f32)
     if form == "scale_shift":
-        sc, sh = ops.gather.split_rows(m_rows, x.width())
+        sc, sh = ops.gather.split_cols(m_rows, x.width)
         scf, shf = sc.cast(dtype.f32), sh.cast(dtype.f32)
-        out = xf * (scf + xf.fill(1.0)) + shf
+        out = xf * (scf + fill_like(xf, 1.0)) + shf
     elif form == "scale":
-        out = xf * (m_rows.cast(dtype.f32) + xf.fill(1.0))
+        out = xf * (m_rows.cast(dtype.f32) + fill_like(xf, 1.0))
     elif form == "tanh_gate":
         out = xf * m_rows.cast(dtype.f32).tanh()
     else:
         fail("modulate: unknown form `{}`".format(form))
-    return out.cast(x.dtype())
+    return out.cast(x.dtype)
 
 def gated_residual_add(r_in, g, y, lane_of_row):
     """Gated residual sum `r_in + g * y` (with optional per-lane broadcast of `g`)."""
-    g_rows = ops.gather.gather_rows(g, lane_of_row) if lane_of_row != None else g
+    g_rows = ops.gather.rows(g, lane_of_row) if lane_of_row != None else g
     rf, gf, yf = r_in.cast(dtype.f32), g_rows.cast(dtype.f32), y.cast(dtype.f32)
-    return (rf + gf * yf).cast(r_in.dtype())
+    return (rf + gf * yf).cast(r_in.dtype)
 
 _HADAMARD_STAGES = {64: 6, 128: 7, 256: 8, 512: 9, 1024: 10}
 
@@ -113,19 +113,19 @@ def hadamard(x, block, signs = None):
     """Normalized blockwise Sylvester Hadamard transform `H · (S · x)` via butterfly `peer`."""
     if block not in _HADAMARD_STAGES:
         fail("hadamard: block {} must be a power of two in [64, 1024]".format(block))
-    w = x.width()
+    w = x.width
     if w % block != 0:
         fail("hadamard: row width {} not divisible by block {}".format(w, block))
     cur = x.cast(dtype.f32)
     if signs != None:
         cur = cur * signs
-    cols = x.iota(w)
+    cols = iota_like(x, w)
     for stage in range(_HADAMARD_STAGES[block]):
         half = 1 << stage
         upper = (cols % (half << 1)).ge(half)
-        pv = cur.peer(upper.select(cols - half, cols + half))
+        pv = cur.gather_cols(upper.select(cols - half, cols + half))
         cur = upper.select(pv - cur, cur + pv)
-    return (cur * (1.0 / sqrt(block))).cast(x.dtype())
+    return (cur * (1.0 / sqrt(block))).cast(x.dtype)
 
 def hadamard_plain(x, block):
     """Pure blockwise Hadamard transform without a sign diagonal."""
@@ -133,21 +133,21 @@ def hadamard_plain(x, block):
 
 def hadamard_signed(x, block, signs):
     """Randomized Hadamard `H · (S · x)` with ±1 sign diagonal weight `signs`."""
-    return hadamard(x, block, x.weight(signs))
+    return hadamard(x, block, signs)
 
 def sinusoid(t, dim, max_period, flip_sin_cos, scale = 1.0):
     """Sinusoidal timestep embedding `[rows, dim]` f32 (`cos`/`sin` halves)."""
-    if t.width() != 1:
-        fail("sinusoid: expected scalar timestep per row, got width {}".format(t.width()))
-    if t.dtype() != dtype.f32:
-        fail("sinusoid: expected f32 timestep, got {}".format(t.dtype()))
+    if t.width != 1:
+        fail("sinusoid: expected scalar timestep per row, got width {}".format(t.width))
+    if t.dtype != dtype.f32:
+        fail("sinusoid: expected f32 timestep, got {}".format(t.dtype))
     if dim <= 0 or dim % 2 != 0:
         fail("sinusoid: dim {} must be positive and even".format(dim))
     half = dim // 2
-    cols = t.iota(dim)
+    cols = iota_like(t, dim)
     idx = cols % half
     upper = cols.ge(half)
-    neg_log_period = t.fill(max_period).log() * (-1.0 / half)
+    neg_log_period = fill_like(t, max_period).log() * (-1.0 / half)
     freq = (idx * neg_log_period).exp()
     angle = (freq * t) * scale
     s = angle.sin()

@@ -172,7 +172,7 @@ def attention(c, a, weights, kv_dt, window = None, ix = None):
 
         selection = s.indexer(x, q_a, inputs) if s.indexer != None else None
 
-        kv_c_raw, k_pe = ops.gather.split_rows(kv_a, a.kv_lora_rank)
+        kv_c_raw, k_pe = ops.gather.split_cols(kv_a, a.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
         k_pe = ops.elemwise.rope(s.k_pe_norm(k_pe), positions, rope_dim, a.theta, rotary.last(rope_dim, interleaved = True))
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
@@ -260,7 +260,7 @@ def model(c, deploy):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

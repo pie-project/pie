@@ -247,7 +247,7 @@ def whisper_decoder(c, dt, kv_dt):
     )
 
     def forward(s, arm):
-        is_mem = switch_is("stream", "memory")
+        is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         mem = mem_arm.input("memory", dtype.bf16, "row", dim)
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
@@ -258,7 +258,7 @@ def whisper_decoder(c, dt, kv_dt):
         y = residual_add(y, pos)
         for layer in s.layers:
             y = layer(y, dec_arm, mem, dec_g, mem_g)
-        x = ops.gather.gather_rows(s.final_norm(y), dec_arm.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
         output("logits", ops.linear.lm_head(x, s.tok_embed))
 
     return module(s, forward)
@@ -276,7 +276,7 @@ def model(c, deploy):
     def forward(s, inputs):
         switch("reading", ["audio.conv", "audio.encode", "decode"])
         switch("stream", ["tokens", "memory"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.conv(reading("audio.conv"))
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))

@@ -148,7 +148,7 @@ def l2_normalize(x):
     """Row-wise L2 normalization in F32 with epsilon guard."""
     xf = x.cast(dtype.f32)
     inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype())
+    return (xf * inv).cast(x.dtype)
 
 def bidirectional_attention(c, proj, kv):
     hd = c.head_dim
@@ -238,7 +238,7 @@ def model(c, deploy):
         )
         for layer in s.layers:
             y = layer(y, inputs, rows, rel_table)
-        x = ops.gather.gather_rows(y, inputs.readout_rows())
+        x = ops.gather.rows(y, inputs.readout_rows())
         output("embeddings", l2_normalize(x))
 
     return module(s, forward)

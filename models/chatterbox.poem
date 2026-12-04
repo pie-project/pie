@@ -114,9 +114,9 @@ def snake1d(ch):
 
     def forward(s, x):
         xf = x.cast(dtype.f32)
-        a = x.weight(s.alpha)
+        a = s.alpha
         sn = (xf * a).sin()
-        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype())
+        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype)
 
     return module(s, forward)
 
@@ -137,7 +137,7 @@ def flow_enc_layer(dim, n_heads, ffn, eps):
     def split_heads(x):
         out = []
         for _ in range(n_heads - 1):
-            head, x = ops.gather.split_rows(x, hd)
+            head, x = ops.gather.split_cols(x, hd)
             out.append(head)
         out.append(x)
         return out
@@ -174,8 +174,8 @@ def s3gen_encoder(c):
     def forward(s, arm):
         grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
         x = ops.conv.unpatchify(s.embed_norm(s.embed_lin(s.input_embed(arm.tokens()))), tgrid, [1, 1, 1], grid)
-        h = ops.elemwise.mul_scalar(1.0, s.pre_conv1(x, grid, k4)[0])
-        h = h.cast(dtype.f32).max(h.fill(0.0)).cast(dtype.bf16)
+        h = ops.elemwise.scale(1.0, s.pre_conv1(x, grid, k4)[0])
+        h = h.cast(dtype.f32).max(fill_like(h, 0.0)).cast(dtype.bf16)
         x = residual_add(s.pre_conv2(h, grid, k3)[0], x)
         for layer in s.encoders:
             x = layer(x, grid)
@@ -227,7 +227,7 @@ def cfm_tf_block(dim, n_heads, hd, ffn, eps):
     def split_heads(x):
         out = []
         for _ in range(n_heads - 1):
-            head, x = ops.gather.split_rows(x, hd)
+            head, x = ops.gather.split_cols(x, hd)
             out.append(head)
         out.append(x)
         return out
@@ -274,8 +274,8 @@ def s3gen_cfm(c):
     def forward(s, arm):
         grid = arm.grid()
         packed = arm.input("features", dtype.bf16, "voxel", 3 * c.mel_bins + c.flow_spk_dim + 1)
-        mels, rest = ops.gather.split_rows(packed, 3 * c.mel_bins)
-        spk_in, t_bf16 = ops.gather.split_rows(rest, c.flow_spk_dim)
+        mels, rest = ops.gather.split_cols(packed, 3 * c.mel_bins)
+        spk_in, t_bf16 = ops.gather.split_cols(rest, c.flow_spk_dim)
         spk = s.spk_affine(spk_in)
         temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(sinusoid(t_bf16.cast(dtype.f32), c.cfm_time_in, 10000.0, False, 1000.0).cast(dtype.bf16))))
 
@@ -342,7 +342,7 @@ def hifigan_vocoder(c):
             for rb in s.resblocks[i]:
                 part = rb(x, grid)
                 acc = part if acc == None else residual_add(part, acc)
-            x = ops.elemwise.mul_scalar(f32(1.0 / len(s.resblocks[i])), acc)
+            x = ops.elemwise.scale(f32(1.0 / len(s.resblocks[i])), acc)
         xf = x.cast(dtype.f32)
         x = xf.max(xf * 0.1).cast(dtype.bf16)
         output("stft", s.conv_post(x, grid, k7)[0], grid = grid)
@@ -365,7 +365,7 @@ def t3_cond_enc(c):
     )
 
     def forward(s, arm):
-        is_ctx = switch_is("stream", "context")
+        is_ctx = fact.switch("stream", "context")
         ctx_arm, q_arm = arm.on(is_ctx), arm.on(~is_ctx)
         ctx = s.norm(ctx_arm.input("prompt_speech", dtype.bf16, "row", dim))
         q_in = ops.gather.embed(q_arm.positions(), s.pre_query, c.perceiver_queries)
@@ -426,7 +426,7 @@ def t3_backbone(c, dt, kv_dt):
     )
 
     def forward(s, arm):
-        is_text = switch_is("stream", "text")
+        is_text = fact.switch("stream", "text")
         positions = arm.positions()
         txt_arm, sp_arm = arm.on(is_text), arm.on(~is_text)
         t_y = residual_add(
@@ -440,7 +440,7 @@ def t3_backbone(c, dt, kv_dt):
         y = merge([t_y, s_y])
         for layer in s.layers:
             y = layer(y, arm, positions)
-        x = ops.gather.gather_rows(s.norm(y), arm.readout_rows())
+        x = ops.gather.rows(s.norm(y), arm.readout_rows())
         output("logits", ops.linear.lm_head(x, s.speech_head))
         output("text_logits", ops.linear.lm_head(x, s.text_head))
 
@@ -461,7 +461,7 @@ def model(c, deploy):
     def forward(s, inputs):
         switch("reading", ["s3gen.encode", "s3gen.cfm", "s3gen.vocoder", "t3.cond", "t3"])
         switch("stream", ["speech", "text", "context"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.cond_enc(reading("t3.cond"))
         s.t3(reading("t3"))
         s.s3_enc(reading("s3gen.encode"))

@@ -435,10 +435,10 @@ def mtp_head(c, num_experts, top_k, weights, side, draft_dt, latent_fn, index_ke
     )
 
     def forward(s, embed_mod, head_mod, inputs, hidden, positions, logits, act):
-        drafted = inputs.on(fact.drafts())
-        hidden = hidden.on(fact.drafts())
-        positions = positions.on(fact.drafts())
-        token = ops.sampling.argmax([logits.on(fact.drafts())])
+        drafted = inputs.on(fact.drafts)
+        hidden = hidden.on(fact.drafts)
+        positions = positions.on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
 
         e = s.enorm(embed_mod(token))
         h = s.hnorm(hidden)
@@ -605,7 +605,7 @@ def model(c, deploy):
         towered = s.tower(inputs) if s.tower != None else None
         narrow = s.embed(inputs.tokens())
         if towered != None:
-            imaged = narrow.on(fact.has(fact.Media))
+            imaged = narrow.on(fact.media)
             narrow = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         streams = hc_expand(narrow, c.streams)
 
@@ -621,13 +621,13 @@ def model(c, deploy):
         # The mean of the `c.streams` streams, each `c.hidden` wide: the unweighted
         # collapse the head reads (a sum would read the final norm's epsilon a
         # `streams` squared smaller).
-        y, rest = ops.gather.split_rows(streams, c.hidden)
+        y, rest = ops.gather.split_cols(streams, c.hidden)
         for _ in range(1, c.streams - 1):
-            stream, rest = ops.gather.split_rows(rest, c.hidden)
+            stream, rest = ops.gather.split_cols(rest, c.hidden)
             y = residual_add(stream, y)
         y = residual_add(rest, y) * f32(1.0 / c.streams)
 
-        y = ops.gather.gather_rows(y, inputs.readout_rows())
+        y = ops.gather.rows(y, inputs.readout_rows())
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
 

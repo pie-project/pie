@@ -244,12 +244,12 @@ def model(c, deploy):
         towered = s.tower(inputs) if s.tower != None else None
         y = s.embed(inputs.tokens())
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         positions = inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

@@ -137,7 +137,7 @@ def tower_layer(c, dense):
     def split_heads(x):
         out = []
         for _ in range(n_heads - 1):
-            head, x = ops.gather.split_rows(x, hd)
+            head, x = ops.gather.split_cols(x, hd)
             out.append(head)
         out.append(x)
         return out
@@ -260,13 +260,13 @@ def thinker(c, banks):
 
     def forward(s, arm):
         positions = arm.positions()
-        audio = switch_is("stream", "audio")
+        audio = fact.switch("stream", "audio")
         y = s.embed(arm.tokens())
         y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out), y.on(~audio)])
         for layer in s.layers:
             y = layer(y, arm, positions)
         x = s.norm(y)
-        x = ops.gather.gather_rows(x, arm.readout_rows())
+        x = ops.gather.rows(x, arm.readout_rows())
         logits = ops.linear.lm_head(x, s.head)
         output("logits", logits)
         return logits
@@ -285,7 +285,7 @@ def model(c, deploy):
     def forward(s, inputs):
         switch("reading", ["text", "audio.conv", "audio.encode"])
         switch("stream", ["text", "audio"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.audio.conv(reading("audio.conv"))
         s.audio.encoder(reading("audio.encode"))
         return s.text(reading("text"))

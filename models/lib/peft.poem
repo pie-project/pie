@@ -17,11 +17,11 @@ def _lora_wrap(proj, rank, alpha, scale_vec, dtype):
 
     def forward(s, x):
         y = s.base(x)
-        adp = fact.has(fact.Adapter)
+        adp = fact.adapter
         h = ops.linear.matmul(x.on(adp), s.lora_a)
         delta = ops.linear.matmul(h, s.lora_b)
         if scaling != None:
-            delta = ops.elemwise.mul_scalar(scaling, delta)
+            delta = ops.elemwise.scale(scaling, delta)
         y_adp = residual_add(delta, y.on(adp))
         if s.lora_scale != None:
             y_adp = ops.elemwise.mul(y_adp, s.lora_scale)
@@ -48,7 +48,7 @@ def ia3(proj, dtype = None):
 
     def forward(s, x):
         y = s.base(x)
-        adp = fact.has(fact.Adapter)
+        adp = fact.adapter
         return merge([ops.elemwise.mul(y.on(adp), s.lora_scale), y.on(~adp)])
 
     return module(s, forward, primary = "base")
@@ -65,11 +65,11 @@ def lora_residual(hidden, rank = DEFAULT_LORA_RANK, alpha = None, scale_vec = Fa
     scaling = f32(alpha) / f32(rank) if alpha != None else None
 
     def forward(s, x, o):
-        adp = fact.has(fact.Adapter)
+        adp = fact.adapter
         h = ops.linear.matmul(x.on(adp), s.lora_a)
         delta = ops.linear.matmul(h, s.lora_b)
         if scaling != None:
-            delta = ops.elemwise.mul_scalar(scaling, delta)
+            delta = ops.elemwise.scale(scaling, delta)
         y_adp = residual_add(delta, o.on(adp))
         if s.lora_scale != None:
             y_adp = ops.elemwise.mul(y_adp, s.lora_scale)

@@ -116,11 +116,11 @@ pattern_def(
 def _pat_matmul_softcap(p):
     y = ops.linear.lm_head(p.rows("act", W), p.weight("w", [W, W]))
     p.name("y", y)
-    scaled = ops.elemwise.mul_scalar(p.f32("inv_cap"), y)
+    scaled = ops.elemwise.scale(p.f32("inv_cap"), y)
     p.name("scaled", scaled)
     t = ops.elemwise.tanh(scaled)
     p.name("tanh", t)
-    y_out = ops.elemwise.mul_scalar(p.f32("cap"), t)
+    y_out = ops.elemwise.scale(p.f32("cap"), t)
     p.export("y_out", y_out)
 
 pattern_def(
@@ -187,7 +187,7 @@ pattern_def(
 def _pat_matmul_split_rows(p):
     y = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
     p.name("y", y)
-    left, right = ops.gather.split_rows(y, W // 2)
+    left, right = ops.gather.split_cols(y, W // 2)
     p.free("widths")
     p.export("left", left)
     p.export("right", right)
@@ -216,7 +216,7 @@ def _pat_lora_shrink_expand(scaled, residual, flip_add):
         delta = ops.linear.matmul(h, bank_b)
         p.name("delta", delta)
         if scaled:
-            delta = ops.elemwise.mul_scalar(p.f32("scaling"), delta)
+            delta = ops.elemwise.scale(p.f32("scaling"), delta)
             p.name("scaled", delta)
         if residual:
             y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)

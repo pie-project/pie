@@ -228,7 +228,7 @@ def bart_encoder(c, n_layers, proj_dt, dense_dt):
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         y = shared(arm.tokens())
         if towered != None:
-            enc_media = is_enc & fact.has(fact.Media)
+            enc_media = is_enc & fact.media
             y = ops.gather.scatter_live_rows(
                 towered.on(enc_media),
                 arm.patch_routes().on(enc_media),
@@ -293,7 +293,7 @@ def bart_decoder(c, n_layers, proj_dt, dense_dt, kv_dt):
     )
 
     def forward(s, arm, shared):
-        is_mem = switch_is("stream", "memory")
+        is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         mem = mem_arm.input("memory", dense_dt, "row", c.d_model)
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
@@ -304,7 +304,7 @@ def bart_decoder(c, n_layers, proj_dt, dense_dt, kv_dt):
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:
             y = layer(y, dec_arm, mem, dec_g, mem_g)
-        x = ops.gather.gather_rows(y, dec_arm.readout_rows())
+        x = ops.gather.rows(y, dec_arm.readout_rows())
         output("logits", add_bias(s.final_logits_bias, ops.linear.lm_head(x, shared)))
 
     return module(s, forward)
@@ -330,11 +330,11 @@ def model(c, deploy):
     def forward(s, inputs):
         switch("reading", ["encode", "decode"])
         switch("stream", ["tokens", "memory"])
-        is_enc = switch_is("reading", "encode")
+        is_enc = fact.switch("reading", "encode")
         enc_arm = inputs.on(is_enc)
         towered = s.tower(enc_arm) if s.tower != None else None
         s.encoder(enc_arm, is_enc, towered, s.shared)
-        s.decoder(inputs.on(switch_is("reading", "decode")), s.shared)
+        s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
 
     return module(s, forward)
 

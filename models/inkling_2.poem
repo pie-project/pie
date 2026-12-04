@@ -146,7 +146,7 @@ SPECS = [
 # O(eps)). A block is normed once, as it closes.
 
 def normed(c, x):
-    return rmsnorm_no_scale(x, x.width(), c.norm_eps)
+    return rmsnorm_no_scale(x, x.width, c.norm_eps)
 
 def blend(c, prefix, blocks, query, ones):
     return res_blend(prefix, blocks, ones, c.norm_eps, query)
@@ -383,8 +383,8 @@ def model(c, deploy):
             carried = step(run, carried)
         h, blocks, _, _ = carried
         rows = inputs.readout_rows()
-        h = ops.gather.gather_rows(h, rows)
-        blocks = [ops.gather.gather_rows(b, rows) for b in blocks]
+        h = ops.gather.rows(h, rows)
+        blocks = [ops.gather.rows(b, rows) for b in blocks]
         x = s.final_norm(blend(c, normed(c, h), blocks, s.out_q, s.ones))
         output("logits", logit_softcap(ops.linear.lm_head(x, s.unembed), c.logit_cap))
 

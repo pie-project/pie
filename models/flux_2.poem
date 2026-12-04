@@ -286,7 +286,7 @@ def single_block(c, banks):
 
     def forward(s, x, mod_single, lanes, positions, attention):
         h = modulate(layernorm_no_scale(x, eps), mod_single.scale_shift, lanes, "scale_shift")
-        qkv, mlp = ops.gather.split_rows(s.in_proj(h), 3 * dim)
+        qkv, mlp = ops.gather.split_cols(s.in_proj(h), 3 * dim)
         q, k, v = ops.gather.split_qkv(qkv, dim, dim)
         q = ops.elemwise.rope_axes(s.q_norm(q), positions, rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(k), positions, rope_dims, thetas, "interleaved", hd, hd)
@@ -326,22 +326,22 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        text, image = switch_is("stream", "context"), switch_is("stream", "latents")
+        text, image = fact.switch("stream", "context"), fact.switch("stream", "latents")
         txt_in, img_in = arm.on(text), arm.on(~text)
 
         lanes = arm.request_of_token()
-        given = switch_is("positions", "given")
-        reference = switch_is("stream", "reference")
-        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
+        given = fact.switch("positions", "given")
+        reference = fact.switch("stream", "reference")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
         ref = arm.on(reference)
         k_ref = ref.input("reference", dtype.f32, "lane", 1)
         # 10 · (k + 1): `k + k` makes the value the scale owns.
         shift = add_bias(
             s.reference_shift,
-            ops.elemwise.mul_scalar(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
+            ops.elemwise.scale(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
         )
-        t_ref, rest_ref = ops.gather.split_rows(cells.on(reference), 1)
-        t_ref = ops.elemwise.add(t_ref, ops.gather.gather_rows(shift, ref.request_of_token()))
+        t_ref, rest_ref = ops.gather.split_cols(cells.on(reference), 1)
+        t_ref = ops.elemwise.add(t_ref, ops.gather.rows(shift, ref.request_of_token()))
         computed = merge([cells.on(~reference), ops.gather.concat_cols([t_ref, rest_ref])])
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
@@ -361,9 +361,9 @@ def denoiser(c, banks):
             return ops.gather.unpack_rows(o, joint.perm)
 
         def adaln_double(mods):
-            a_ss, rem = ops.gather.split_rows(mods, 2 * dim)
-            a_gate, rem = ops.gather.split_rows(rem, dim)
-            m_ss, m_gate = ops.gather.split_rows(rem, 2 * dim)
+            a_ss, rem = ops.gather.split_cols(mods, 2 * dim)
+            a_gate, rem = ops.gather.split_cols(rem, dim)
+            m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
             return struct(attn_ss = a_ss, attn_gate = a_gate, mlp_ss = m_ss, mlp_gate = m_gate)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
@@ -375,7 +375,7 @@ def denoiser(c, banks):
         stemb = ops.elemwise.silu(temb)
         mod_txt = adaln_double(s.mod_txt(stemb).on(text))
         mod_img = adaln_double(s.mod_img(stemb).on(~text))
-        s_ss, s_gate = ops.gather.split_rows(s.mod_single(stemb), 2 * dim)
+        s_ss, s_gate = ops.gather.split_cols(s.mod_single(stemb), 2 * dim)
         mod_single = struct(scale_shift = s_ss, gate = s_gate)
         mod_out = s.norm_out(stemb)
         lanes_txt, lanes_img = lanes.on(text), lanes.on(~text)
@@ -719,7 +719,7 @@ def model(c, deploy):
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))

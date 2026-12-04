@@ -81,9 +81,9 @@ def convnext_v2_block(dim, ffn, kernel, eps):
         h = s.dwconv(x, grid, shape_dw)[0]
         h = ops.elemwise.gelu(s.pwconv1(s.norm(h)), True)
         hf = h.cast(dtype.f32)
-        rms = ((hf * hf).sum_row() * hf.fill(1.0 / ffn) + eps).rsqrt()
+        rms = ((hf * hf).sum_row() * fill_like(hf, 1.0 / ffn) + eps).rsqrt()
         nx = hf.abs() * rms
-        h = (hf + (hf * nx) * h.weight(s.grn_gamma) + h.weight(s.grn_beta)).cast(h.dtype())
+        h = (hf + (hf * nx) * s.grn_gamma + s.grn_beta).cast(h.dtype)
         return residual_add(s.pwconv2(h), x)
 
     return module(s, forward)
@@ -115,7 +115,7 @@ def grouped_conv1d(dim, groups, kernel):
         parts = []
         rem = x
         for i in range(groups - 1):
-            sl, rem = ops.gather.split_rows(rem, g_ch)
+            sl, rem = ops.gather.split_cols(rem, g_ch)
             parts.append(s.convs[i](sl, grid, shape_c)[0])
         parts.append(s.convs[groups - 1](rem, grid, shape_c)[0])
         return ops.gather.concat_cols(parts)
@@ -155,11 +155,11 @@ def dit_block(c, dt):
 
     def forward(s, x, temb, lanes, positions, g):
         m = s.ada(ops.elemwise.silu(temb))
-        sh_a, rem = ops.gather.split_rows(m, dim)
-        sc_a, rem = ops.gather.split_rows(rem, dim)
-        g_a, rem = ops.gather.split_rows(rem, dim)
-        sh_f, rem = ops.gather.split_rows(rem, dim)
-        sc_f, g_f = ops.gather.split_rows(rem, dim)
+        sh_a, rem = ops.gather.split_cols(m, dim)
+        sc_a, rem = ops.gather.split_cols(rem, dim)
+        g_a, rem = ops.gather.split_cols(rem, dim)
+        sh_f, rem = ops.gather.split_cols(rem, dim)
+        sc_f, g_f = ops.gather.split_cols(rem, dim)
 
         h = modulate(layernorm_no_scale(x, c.eps), ops.gather.concat_cols([sc_a, sh_a]), lanes, "scale_shift")
         q, k, v = s.q(h), s.k(h), s.v(h)
@@ -201,7 +201,7 @@ def dit_backbone(c, dt):
         for blk in s.blocks:
             x = blk(x, temb, lanes, positions, g)
         out_mod = s.norm_out(ops.elemwise.silu(temb))
-        sc, sh = ops.gather.split_rows(out_mod, dim)
+        sc, sh = ops.gather.split_cols(out_mod, dim)
         h = modulate(layernorm_no_scale(x, c.eps), ops.gather.concat_cols([sc, sh]), lanes, "scale_shift")
         output("velocity", s.proj_out(h))
 
@@ -219,7 +219,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("reading", ["text_embed", "conv_pos", "dit"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.dit(reading("dit"))
         s.text(reading("text_embed"))
         s.in_emb(reading("conv_pos"))

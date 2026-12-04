@@ -217,9 +217,9 @@ def denoiser_block(c, banks):
 
     def forward(s, x, stemb_txt, stemb_img, lanes, joint, positions):
         mods = merge([s.adaln_txt(stemb_txt), s.adaln_img(stemb_img)])
-        attn_ss, rest = ops.gather.split_rows(mods, 2 * h_dim)
-        attn_gate, rest = ops.gather.split_rows(rest, h_dim)
-        mlp_ss, mlp_gate = ops.gather.split_rows(rest, 2 * h_dim)
+        attn_ss, rest = ops.gather.split_cols(mods, 2 * h_dim)
+        attn_gate, rest = ops.gather.split_cols(rest, h_dim)
+        mlp_ss, mlp_gate = ops.gather.split_cols(rest, 2 * h_dim)
         h = modulate(s.norm1(x), attn_ss, lanes, "scale_shift")
         x = gated_residual_add(x, attn_gate, s.attn(h, joint, positions), lanes)
         h = modulate(s.norm2(x), mlp_ss, lanes, "scale_shift")
@@ -245,15 +245,15 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        text = switch_is("stream", "context")
-        image = switch_is("stream", "latents")
+        text = fact.switch("stream", "context")
+        image = fact.switch("stream", "latents")
         txt_in = arm.on(text)
         vis_in = arm.on(~text)
         img_in, ref_in = vis_in.on(image), vis_in.on(~image)
 
         lanes = arm.request_of_token()
-        given = switch_is("positions", "given")
-        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 3)
+        given = fact.switch("positions", "given")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
@@ -345,7 +345,7 @@ def text_encoder(c, banks, kv):
                 rows.append(y)
         cat = rows[0] if len(rows) == 1 else ops.gather.concat_cols(rows)
         proj = s.tc_proj(standardize(cat, s.tc_in_mean, s.tc_in_rstd))
-        out = add_bias(s.tc_out_mean, (proj.cast(dtype.f32) * proj.weight(s.tc_out_std)).cast(proj.dtype()))
+        out = add_bias(s.tc_out_mean, (proj.cast(dtype.f32) * s.tc_out_std).cast(proj.dtype))
         output("hidden", out)
         return out
 
@@ -396,9 +396,9 @@ def vae_vit_block(c):
             unmasked(),
         )
         ao = s.out(ops.gather.unpack_rows(o, g.perm))
-        x = residual_add((ao.cast(dtype.f32) * ao.weight(s.scale1)).cast(ao.dtype()), x)
+        x = residual_add((ao.cast(dtype.f32) * s.scale1).cast(ao.dtype), x)
         ff = s.ff_out(glu(s.ff_in(s.norm2(x)), gating.swiglu(), inter))
-        return residual_add((ff.cast(dtype.f32) * ff.weight(s.scale2)).cast(ff.dtype()), x)
+        return residual_add((ff.cast(dtype.f32) * s.scale2).cast(ff.dtype), x)
 
     return module(s, forward)
 
@@ -463,8 +463,8 @@ def vae(c):
             z = decode_arm.input("latents", dtype.bf16, "row", c.latent_ch)
             z = add_bias(s.z_mean, standardize(z, s.z_zero, s.z_std))
             z = s.post_quant_conv(z)
-            pos3, _ = ops.gather.split_rows(ops.conv.cells(tgrid, decode_arm.positions(), 0), 3)
-            _, hw = ops.gather.split_rows(pos3, 1)
+            pos3, _ = ops.gather.split_cols(ops.conv.cells(tgrid, decode_arm.positions(), 0), 3)
+            _, hw = ops.gather.split_cols(pos3, 1)
             g = struct(perm = decode_arm.row_permutation(), csr = decode_arm.lane_indptr())
             h = s.dec_proj_in(z)
             for b in s.dec_blocks:
@@ -511,7 +511,7 @@ def model(c, deploy):
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         dec_arm = reading("vae.decode")
         s.te(reading("text"))
         dec_tokens = s.vae(dec_arm)

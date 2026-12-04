@@ -153,12 +153,12 @@ def text_fusion(c, banks):
         acc = None
         for i in range(n_taps):
             if i + 1 < n_taps:
-                part, rem = ops.gather.split_rows(rem, c.tf_dim)
+                part, rem = ops.gather.split_cols(rem, c.tf_dim)
             else:
                 part = rem
-            weighted = part.cast(dtype.f32) * part.weight(s.proj_w[i])
+            weighted = part.cast(dtype.f32) * s.proj_w[i]
             acc = weighted if acc == None else acc + weighted
-        h = acc.cast(ctx_raw.dtype())
+        h = acc.cast(ctx_raw.dtype)
         for b in s.layerwise:
             h = b(h, cg)
         for b in s.refiners:
@@ -189,9 +189,9 @@ def dit_block(c, banks):
 
     def forward(s, x, tproj, lanes, positions, attention):
         e = add_bias(s.mod_lin, copy(tproj))
-        a_ss, rem = ops.gather.split_rows(e, 2 * dim)
-        a_gate, rem = ops.gather.split_rows(rem, dim)
-        m_ss, m_gate = ops.gather.split_rows(rem, 2 * dim)
+        a_ss, rem = ops.gather.split_cols(e, 2 * dim)
+        a_gate, rem = ops.gather.split_cols(rem, dim)
+        m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
 
         h = modulate(s.prenorm(x), a_ss, lanes, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.wq(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
@@ -224,11 +224,11 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        text = switch_is("stream", "context")
+        text = fact.switch("stream", "context")
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
-        given = switch_is("positions", "given")
-        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        given = fact.switch("positions", "given")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -263,7 +263,7 @@ def denoiser(c, banks):
             x = b(x, tproj, lanes, positions, attention)
 
         target = x.on(~text)
-        t_head, _ = ops.gather.split_rows(tproj, 2 * dim)
+        t_head, _ = ops.gather.split_cols(tproj, 2 * dim)
         mod_out = add_bias(s.last_mod, copy(t_head)).on(~text)
         h = modulate(s.last_norm(target), mod_out, lanes.on(~text), "scale_shift")
         velocity = ops.conv.unpatchify(s.last_linear(h), tgrid, patch, grid)
@@ -457,7 +457,7 @@ def model(c, deploy):
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))

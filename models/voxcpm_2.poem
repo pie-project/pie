@@ -154,7 +154,7 @@ def base_lm(c, dt, kv_dt):
     )
 
     def forward(s, arm):
-        is_aud = switch_is("stream", "audio")
+        is_aud = fact.switch("stream", "audio")
         aud_arm, txt_arm = arm.on(is_aud), arm.on(~is_aud)
         txt_y = s.embed(txt_arm.tokens())
         aud_y = s.enc_to_lm(aud_arm.input("audio_feat", dtype.bf16, "row", c.dit_dim))
@@ -163,8 +163,8 @@ def base_lm(c, dt, kv_dt):
         for layer in s.layers:
             y = layer(y, arm, positions)
         h = s.norm(y)
-        r = ops.gather.gather_rows(h, arm.readout_rows())
-        q_lat = s.fsq_out(s.fsq_in(r).cast(dtype.f32).tanh().cast(r.dtype()))
+        r = ops.gather.rows(h, arm.readout_rows())
+        q_lat = s.fsq_out(s.fsq_in(r).cast(dtype.f32).tanh().cast(r.dtype))
         stop_logits = s.stop_head(ops.elemwise.silu(s.stop_proj(q_lat)))
         output("lm_hidden", q_lat)
         output("lm_dit_cond", s.lm_to_dit(q_lat))
@@ -187,7 +187,7 @@ def residual_lm(c, dt, kv_dt):
         positions = arm.positions()
         for layer in s.layers:
             y = layer(y, arm, positions)
-        r = ops.gather.gather_rows(s.norm(y), arm.readout_rows())
+        r = ops.gather.rows(s.norm(y), arm.readout_rows())
         output("res_dit_cond", s.res_to_dit(r))
 
     return module(s, forward)
@@ -201,7 +201,7 @@ def feat_encoder(c, dt):
     )
 
     def forward(s, arm):
-        is_cls = switch_is("stream", "cls")
+        is_cls = fact.switch("stream", "cls")
         cls_arm, feat_arm = arm.on(is_cls), arm.on(~is_cls)
         cls_y = ops.gather.embed(cls_arm.tokens(), s.special_token, 1)
         feat_y = s.in_proj(feat_arm.input("patch_feat", dtype.bf16, "row", c.feat_dim))
@@ -210,7 +210,7 @@ def feat_encoder(c, dt):
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         for layer in s.layers:
             y = layer(y, positions, g)
-        x = ops.gather.gather_rows(s.norm(y), arm.readout_rows())
+        x = ops.gather.rows(s.norm(y), arm.readout_rows())
         output("enc_feat", x)
 
     return module(s, forward)
@@ -235,7 +235,7 @@ def feat_decoder(c, dt):
             s.time_mlp(arm.input("t", dtype.f32, "lane", 1)),
             s.delta_time_mlp(arm.input("dt", dtype.f32, "lane", 1)),
         )
-        y = residual_add(residual_add(x, cond), residual_add(mu, ops.gather.gather_rows(t_emb, lanes)))
+        y = residual_add(residual_add(x, cond), residual_add(mu, ops.gather.rows(t_emb, lanes)))
         positions = arm.positions()
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         for layer in s.layers:
@@ -258,7 +258,7 @@ def model(c, deploy):
     def forward(s, inputs):
         switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode"])
         switch("stream", ["text", "audio", "cls"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))

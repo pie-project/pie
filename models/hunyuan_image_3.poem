@@ -210,7 +210,7 @@ def canvas_embed(c, banks):
         doubled = s.timestep_emb(freqs)
 
         spread = s.ones(flag)
-        pos, neg = ops.gather.split_rows(spread, c.hidden)
+        pos, neg = ops.gather.split_cols(spread, c.hidden)
         zero = ops.elemwise.add(pos, neg)
         special = modulate(zero, doubled, lanes, "scale_shift")
 
@@ -231,7 +231,7 @@ def trunk(c, banks, experts, kv_dtype):
     def forward(s, all):
         # The canvas rows: the denoise reading's, with the mask the canvas attends
         # through. A denoise lane sent without one reads as text.
-        on_canvas = switch_is("reading", "denoise") & fact.has(fact.Mask)
+        on_canvas = fact.switch("reading", "denoise") & fact.mask
         den = all.on(on_canvas)
         classes = [on_canvas]
         ([canvas_in], ar_in) = all.partition(classes)
@@ -252,7 +252,7 @@ def trunk(c, banks, experts, kv_dtype):
         output("hidden", canvas)
         text_in = all.on(~on_canvas)
         x = s.final_norm(text)
-        x = ops.gather.gather_rows(x, text_in.readout_rows())
+        x = ops.gather.rows(x, text_in.readout_rows())
         logits = ops.linear.lm_head(x, s.head)
         output("logits", logits)
         return canvas
@@ -270,7 +270,7 @@ def image_in(c, banks):
     def forward(s, arm):
         g = arm.grid()
         clip = arm.input("latents", dtype.bf16, "voxel", c.latent_channels + c.t_freq_dim)
-        z, freqs = ops.gather.split_rows(clip, c.latent_channels)
+        z, freqs = ops.gather.split_cols(clip, c.latent_channels)
         temb = s.time_embed(freqs)
         h, g1 = s.conv_in(z, g, conv3)
         x = s.res(h, g1, temb)
@@ -291,7 +291,7 @@ def image_out(c, banks):
     def forward(s, arm):
         g = arm.grid()
         clip = arm.input("rows", dtype.bf16, "voxel", c.hidden + c.t_freq_dim)
-        rows, freqs = ops.gather.split_rows(clip, c.hidden)
+        rows, freqs = ops.gather.split_cols(clip, c.hidden)
         temb = s.time_embed(freqs)
         x = s.res(rows, g, temb)
         h = s.norm_out(x, g, True)
@@ -323,9 +323,9 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("reading", ["text", "denoise", "image.in", "image.out"])
-        s.image_in(inputs.on(switch_is("reading", "image.in")))
-        s.image_out(inputs.on(switch_is("reading", "image.out")))
-        trunk_rows = inputs.on(~switch_is("reading", "image.in") & ~switch_is("reading", "image.out"))
+        s.image_in(inputs.on(fact.switch("reading", "image.in")))
+        s.image_out(inputs.on(fact.switch("reading", "image.out")))
+        trunk_rows = inputs.on(~fact.switch("reading", "image.in") & ~fact.switch("reading", "image.out"))
         s.trunk(trunk_rows)
 
     return module(s, forward)

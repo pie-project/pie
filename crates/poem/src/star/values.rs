@@ -13,7 +13,7 @@ use starlark::values::ValueLike;
 use starlark::values::list::UnpackList;
 use starlark::values::none::NoneOr;
 use starlark::values::structs::StructRef;
-use starlark::values::{Heap, NoSerialize, StarlarkValue, Value};
+use starlark::values::{Heap, NoSerialize, StarlarkValue, Value, ValueError};
 use starlark_derive::{starlark_module, starlark_value};
 
 /// A dtype, spelled as the catalog's names spell it (`bf16`, `u4g64`).
@@ -123,6 +123,36 @@ impl<'v> StarlarkValue<'v> for WeightValue {
             starlark::Error::new_other(anyhow::anyhow!("weight dim {n} overflows i32"))
         })
     }
+
+    fn minus(&self, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        crate::star::forward::weight_neg(&self.0, heap)
+    }
+
+    fn add(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "add", crate::ops::elemwise::add, heap)
+    }
+
+    fn radd(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_rbin_op(lhs, &self.0, "add", crate::ops::elemwise::add, heap)
+    }
+
+    fn sub(&self, rhs: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "sub", crate::ops::elemwise::sub, heap)
+            .unwrap_or_else(|| ValueError::unsupported_with(self, "-", rhs))
+    }
+
+    fn mul(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "mul", crate::ops::elemwise::mul, heap)
+    }
+
+    fn rmul(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_rbin_op(lhs, &self.0, "mul", crate::ops::elemwise::mul, heap)
+    }
+
+    fn div(&self, rhs: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "div", crate::ops::elemwise::div, heap)
+            .unwrap_or_else(|| ValueError::unsupported_with(self, "/", rhs))
+    }
 }
 
 #[starlark_module]
@@ -229,6 +259,14 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             },
         ))
     }
+    /// Cast this weight into a trace value of `dtype` during forward tracing.
+    fn cast(
+        this: &WeightValue,
+        #[starlark(require = pos)] to: &DtypeValue,
+    ) -> anyhow::Result<crate::star::forward::ValueHandle> {
+        crate::star::forward::weight_cast(&this.0, to.0)
+    }
+
     /// Reuse this weight as a callable linear projection (`matmul`) sharing
     /// the exact same underlying object and canonical path.
     fn as_linear<'v>(this: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {

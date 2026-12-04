@@ -200,11 +200,11 @@ pattern_def(
 def _pat_softcap(is_f32):
     def trace(p):
         x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
-        scaled = ops.elemwise.mul_scalar(p.f32("inv_cap"), x)
+        scaled = ops.elemwise.scale(p.f32("inv_cap"), x)
         p.name("scaled", scaled)
         t = ops.elemwise.tanh(scaled)
         p.name("tanh", t)
-        y_out = ops.elemwise.mul_scalar(p.f32("cap"), t)
+        y_out = ops.elemwise.scale(p.f32("cap"), t)
         p.export("y_out", y_out)
     return trace
 
@@ -227,7 +227,7 @@ pattern_def(
 def _pat_mul_scalar(is_f32):
     def trace(p):
         x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
-        p.export("y", ops.elemwise.mul_scalar(p.f32("s"), x))
+        p.export("y", ops.elemwise.scale(p.f32("s"), x))
     return trace
 
 pattern_def(

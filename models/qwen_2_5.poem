@@ -245,7 +245,7 @@ def model(c, deploy):
 
         for layer in s.layers:
             y = layer(y, inputs, positions, scaling)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
         output("logits", logits)
 

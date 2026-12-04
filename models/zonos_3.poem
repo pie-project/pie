@@ -102,11 +102,11 @@ SPECS = [
 def attn_res(history, query, eps):
     """Full AttnRes softmax blend over all previous sublayer outputs."""
     last = history[-1]
-    qf = last.weight(query)
-    qf = qf if qf.dtype() == dtype.f32 else qf.cast(dtype.f32)
+    qf = query
+    qf = qf if qf.dtype == dtype.f32 else qf.cast(dtype.f32)
     cands = [h.cast(dtype.f32) for h in history]
-    inv_w = cands[0].fill(1.0 / last.width())
-    eps_v = cands[0].fill(eps)
+    inv_w = fill_like(cands[0], 1.0 / last.width)
+    eps_v = fill_like(cands[0], eps)
     logits = [(xf * qf).sum_row() * ((xf * xf).sum_row() * inv_w + eps_v).rsqrt() for xf in cands]
     most = logits[0]
     for l in logits[1:]:
@@ -119,7 +119,7 @@ def attn_res(history, query, eps):
     for xf, e in zip(cands, exps):
         term = (e / denom) * xf
         blend = term if blend == None else blend + term
-    return blend.cast(last.dtype())
+    return blend.cast(last.dtype)
 
 def audio_frontend(c):
     a = c.audio
@@ -157,8 +157,8 @@ def gdn_mixer(c, proj_dt, dense_dt):
 
     def forward(s, x, inputs):
         raw = s.gdn_in(x)
-        qkv_raw, rem = ops.gather.split_rows(raw, qkv)
-        z, ba = ops.gather.split_rows(rem, h_w)
+        qkv_raw, rem = ops.gather.split_cols(raw, qkv)
+        z, ba = ops.gather.split_cols(rem, h_w)
         qkv_v = s.conv(qkv_raw, inputs.state(s.conv_state))
         gates = gdn_gates(ba, s.dt_bias, s.a_log)
         core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.gdn_heads, c.gdn_heads, c.gdn_dim, c.gdn_dim)
@@ -182,7 +182,7 @@ def gated_gqa(c, proj_dt, dense_dt, kv_dt):
 
     def forward(s, x, inputs, positions):
         q_raw = s.q_proj(x)
-        q_scaled = (q_raw.cast(dtype.f32) * q_raw.weight(s.temp)).cast(q_raw.dtype())
+        q_scaled = (q_raw.cast(dtype.f32) * s.temp).cast(q_raw.dtype)
         qkv = ops.gather.concat_cols([q_scaled, s.k_proj(x), s.v_proj(x)])
         q, k, v = ops.gather.split_qkv_padded(qkv, c.q_heads, c.kv_heads, hd, hd, phd)
         q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(hd), k = k)
@@ -277,7 +277,7 @@ def model(c, deploy):
     def forward(s, inputs):
         if s.audio_in != None:
             switch("reading", ["lm", "audio.embed"])
-            reading = lambda name: inputs.on(switch_is("reading", name))
+            reading = lambda name: inputs.on(fact.switch("reading", name))
             lm_in = reading("lm")
             s.audio_in(reading("audio.embed"))
         else:
@@ -287,7 +287,7 @@ def model(c, deploy):
         for layer in s.layers:
             history = layer(history, lm_in, positions)
         y = attn_res(history, s.final_q, c.eps)
-        x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
     return module(s, forward)

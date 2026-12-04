@@ -200,7 +200,7 @@ def flow_head_layer(dim, inter, eps):
     )
 
     def forward(s, x, cond, lanes):
-        ss, gate = ops.gather.split_rows(s.ada(ops.elemwise.silu(cond)), 2 * dim)
+        ss, gate = ops.gather.split_cols(s.ada(ops.elemwise.silu(cond)), 2 * dim)
         h = modulate(s.norm(x), ss, lanes, "scale_shift")
         return gated_residual_add(x, gate, s.ffn(h), lanes)
 
@@ -235,7 +235,7 @@ def flow_head(c):
         dt = s.dt_embed(head_arm.input("dt", dtype.f32, "lane", 1))
         hv = s.h_embed(head_arm.input("h", dtype.f32, "lane", 1))
         om = s.omega_embed(head_arm.input("omega", dtype.f32, "lane", 1))
-        c_all = residual_add(cond, ops.gather.gather_rows(residual_add(residual_add(t, dt), residual_add(hv, om)), lanes))
+        c_all = residual_add(cond, ops.gather.rows(residual_add(residual_add(t, dt), residual_add(hv, om)), lanes))
         for layer in s.layers:
             x = layer(x, c_all, lanes)
         f_ss = s.final_ada(ops.elemwise.silu(c_all))
@@ -257,9 +257,9 @@ def convnext_block(dim, eps):
 
     def forward(s, x, grid):
         h = s.conv(s.norm(x), grid, shape_dw)[0]
-        x = residual_add((h.cast(dtype.f32) * h.weight(s.gamma).cast(dtype.f32)).cast(x.dtype()), x)
+        x = residual_add((h.cast(dtype.f32) * s.gamma.cast(dtype.f32)).cast(x.dtype), x)
         f = s.fc2(ops.elemwise.gelu(s.fc1(s.ffn_norm(x)), True))
-        return residual_add((f.cast(dtype.f32) * f.weight(s.ffn_gamma).cast(dtype.f32)).cast(x.dtype()), x)
+        return residual_add((f.cast(dtype.f32) * s.ffn_gamma.cast(dtype.f32)).cast(x.dtype), x)
 
     return module(s, forward)
 
@@ -332,7 +332,7 @@ def model(c, deploy):
     def forward(s, inputs):
         if s.head != None:
             switch("reading", ["lm", "audio.project", "audio.head", "audio.decode", "audio.encode"])
-            reading = lambda name: inputs.on(switch_is("reading", name))
+            reading = lambda name: inputs.on(fact.switch("reading", name))
             lm_in = reading("lm")
             s.codec(reading("audio.decode"), reading("audio.encode"))
             s.head(reading("audio.project"), reading("audio.head"))
@@ -342,7 +342,7 @@ def model(c, deploy):
         positions = lm_in.positions()
         for layer in s.layers:
             y = layer(y, lm_in, positions)
-        x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
     return module(s, forward)

@@ -1198,10 +1198,10 @@ def mtp_drafter(c, w, kv, is_mtp, scaling):
     )
 
     def forward(s, inputs, x, logits, embed, head):
-        input_draft = inputs.on(fact.drafts())
+        input_draft = inputs.on(fact.drafts)
         plan = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, None)
-        hidden = x.on(fact.drafts())
-        chosen = ops.sampling.argmax([logits.on(fact.drafts())])
+        hidden = x.on(fact.drafts)
+        chosen = ops.sampling.argmax([logits.on(fact.drafts)])
         e = embed(chosen)
         if s.pre_fc != None:
             e = s.pre_fc.embedding(e)
@@ -1310,7 +1310,7 @@ def dflash_selector(hidden, vocab, readout, w):
         unary, cand = ops.sampling.top_k(dlogits, readout.top_k)
         hb = read.on(block_draft)
         hp = s.hidden_projection(hb) if s.hidden_projection != None else None
-        toks = ops.gather.gather_rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
+        toks = ops.gather.rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
         return ops.sampling.selector_walk(cand, unary, hp, toks, s.pred, s.succ, proposals_from)
 
     return module(s, forward)
@@ -1412,14 +1412,14 @@ def model(c, deploy):
         block_draft = None
         if dr != None:
             switch("block_draft", ["off", "on"])
-            block_draft = switch_is("block_draft", "on")
+            block_draft = fact.switch("block_draft", "on")
         trunk_inputs = inputs.on(~block_draft) if dr != None else inputs
 
         towered = s.tower(inputs) if s.tower != None else None
 
         y = s.embed(inputs.tokens())
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
 
         h_block = None
@@ -1439,7 +1439,7 @@ def model(c, deploy):
         if dr != None:
             hb = dr(inputs, fused, h_block, block_draft)
             x = merge([hb, x])
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, head)
         if dr != None:
             block_drafter(
@@ -1455,7 +1455,7 @@ def model(c, deploy):
         if s.mtp != None:
             s.mtp(inputs, x, logits, s.embed, head)
         elif dr == None and s.layers[-1].attn != None and not c.routed:
-            proposal = logits.on(fact.drafts())
+            proposal = logits.on(fact.drafts)
             output("mtp.logits", proposal)
             output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
             draft_depth(1)

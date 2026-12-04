@@ -192,10 +192,10 @@ def drafter(c, table, kv):
     )
 
     def forward(s, inputs, fused, logits):
-        input_mtp = inputs.on(fact.drafts())
+        input_mtp = inputs.on(fact.drafts)
         plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, c.head_dim, None)
-        dpos = inputs.positions().on(fact.drafts())
-        token = ops.sampling.argmax([logits.on(fact.drafts())])
+        dpos = inputs.positions().on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
         e = s.input_norm(s.embed(token))
         h = s.hidden_norm(fused)
         q = residual_add(s.q_embed(e), s.q_hidden(h))
@@ -207,7 +207,7 @@ def drafter(c, table, kv):
         r1 = residual_add(s.o(o), fused)
         r2 = residual_add(s.mlp(s.mlp_norm(r1)), r1)
         normed = s.norm(r2)
-        proposal = ops.linear.lm_head(ops.gather.gather_rows(normed, input_mtp.readout_rows()), s.head)
+        proposal = ops.linear.lm_head(ops.gather.rows(normed, input_mtp.readout_rows()), s.head)
         output("mtp.logits", proposal)
         output("mtp.drafts", ops.sampling.argmax([proposal] * depth))
         draft_depth(1)
@@ -248,14 +248,14 @@ def model(c, deploy):
         for l, blk in enumerate(s.layers):
             y = blk(y, inputs, positions, scaling)
             if s.mtp != None and l in taps:
-                part = s.mtp.fc[taps.index(l)](y.on(fact.drafts()))
+                part = s.mtp.fc[taps.index(l)](y.on(fact.drafts))
                 fused = part if fused == None else residual_add(part, fused)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
         if s.mtp != None:
             s.mtp(inputs, fused, logits)
         else:
-            proposal = logits.on(fact.drafts())
+            proposal = logits.on(fact.drafts)
             output("mtp.logits", proposal)
             output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
             draft_depth(1)

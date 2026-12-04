@@ -194,9 +194,9 @@ def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps, banks):
 
     def forward(s, x, stemb, lanes, positions):
         mods = s.mod(stemb)
-        a_ss, rem = ops.gather.split_rows(mods, 2 * dim)
-        a_gate, rem = ops.gather.split_rows(rem, dim)
-        m_ss, m_gate = ops.gather.split_rows(rem, 2 * dim)
+        a_ss, rem = ops.gather.split_cols(mods, 2 * dim)
+        a_gate, rem = ops.gather.split_cols(rem, dim)
+        m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
         h = modulate(layernorm_no_scale(x, eps), a_ss, lanes, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
@@ -249,7 +249,7 @@ def single_block(c, banks):
     )
 
     def forward(s, x, stemb, lanes, positions, attention):
-        ss, gate = ops.gather.split_rows(s.mod(stemb), 2 * dim)
+        ss, gate = ops.gather.split_cols(s.mod(stemb), 2 * dim)
         h = modulate(layernorm_no_scale(x, eps), ss, lanes, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
@@ -280,11 +280,11 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        text = switch_is("stream", "context")
+        text = fact.switch("stream", "context")
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
-        given = switch_is("positions", "given")
-        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        given = fact.switch("positions", "given")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -357,7 +357,7 @@ def clip_layer(hidden, heads, head_dim, inter, eps, banks, kv):
         o = ops.attn.paged(s.q(x), plan, pages, None, head_dim, heads, sm_scale)
         y = residual_add(s.o(o), y)
         h = s.fc1(s.norm2(y)).cast(dtype.f32)
-        h = (h * (h * 1.702).sigmoid()).cast(y.dtype())
+        h = (h * (h * 1.702).sigmoid()).cast(y.dtype)
         return residual_add(s.fc2(h), y)
 
     return module(s, forward)
@@ -532,7 +532,7 @@ def vae(c):
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
         z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
-        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale) + c.vae_shift).cast(z.dtype())
+        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale) + c.vae_shift).cast(z.dtype)
         h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -550,8 +550,8 @@ def vae(c):
             if dnc != None:
                 eh, egrid = dnc(eh, egrid, shape_down)
         eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
-        mean, _ = ops.gather.split_rows(eh, c.latent_ch)
-        ez = ((mean.cast(dtype.f32) - c.vae_shift) * c.vae_scale).cast(mean.dtype())
+        mean, _ = ops.gather.split_cols(eh, c.latent_ch)
+        ez = ((mean.cast(dtype.f32) - c.vae_shift) * c.vae_scale).cast(mean.dtype)
         output("pixels", ez, grid = egrid)
 
     return module(s, forward)
@@ -573,7 +573,7 @@ def model(c, deploy):
         switch("reading", ["text", "clip", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te(reading("text"))
         s.clip(reading("clip"))
         s.dit(reading("denoise"))

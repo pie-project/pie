@@ -78,9 +78,9 @@ def snake1d(ch):
 
     def forward(s, x):
         xf = x.cast(dtype.f32)
-        a = x.weight(s.alpha)
+        a = s.alpha
         sn = (xf * a).sin()
-        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype())
+        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype)
 
     return module(s, forward)
 
@@ -215,14 +215,14 @@ def model(c, deploy):
         switch("stream", ["text", "audio"])
         if s.codec_dec != None:
             switch("reading", ["codec.decode", "codec.quantize", "lm"])
-            reading = lambda name: inputs.on(switch_is("reading", name))
+            reading = lambda name: inputs.on(fact.switch("reading", name))
             s.codec_dec(reading("codec.decode"))
             s.codec_q(reading("codec.quantize"))
             lm_arm = reading("lm")
         else:
             lm_arm = inputs
 
-        is_audio = switch_is("stream", "audio")
+        is_audio = fact.switch("stream", "audio")
         aud_arm, txt_arm = lm_arm.on(is_audio), lm_arm.on(~is_audio)
         txt_y = s.text_embed(txt_arm.tokens())
         codes = aud_arm.input("codes", dtype.i32, "row", c.codebooks)
@@ -234,7 +234,7 @@ def model(c, deploy):
         g = struct(perm = lm_arm.row_permutation(), csr = lm_arm.group_indptr())
         for layer in s.layers:
             y = layer(y, positions, g)
-        x = ops.gather.gather_rows(s.norm(y), lm_arm.readout_rows())
+        x = ops.gather.rows(s.norm(y), lm_arm.readout_rows())
         output("audio_logits", ops.linear.lm_head(x, s.audio_heads))
 
     return module(s, forward)

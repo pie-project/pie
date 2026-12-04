@@ -147,7 +147,7 @@ def model(c, deploy):
         y = rmsnorm_no_scale(s.embed(inputs.tokens()), c.hidden, c.norm_eps)
         for blk in s.layers:
             y = blk(y, inputs, positions, windows)
-        x = ops.gather.gather_rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
     return module(s, forward)

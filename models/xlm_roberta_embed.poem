@@ -104,7 +104,7 @@ def l2_normalize(x):
     """Row-wise L2 normalization in F32 with epsilon guard."""
     xf = x.cast(dtype.f32)
     inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype())
+    return (xf * inv).cast(x.dtype)
 
 def bidirectional_attention(c, proj, kv):
     hd = c.head_dim
@@ -150,7 +150,7 @@ def classification_head(hidden, dt):
     )
 
     def forward(s, x):
-        h = s.dense(x).cast(dtype.f32).tanh().cast(x.dtype())
+        h = s.dense(x).cast(dtype.f32).tanh().cast(x.dtype)
         return s.out_proj(h)
 
     return module(s, forward)
@@ -190,7 +190,7 @@ def model(c, deploy):
         y = s.emb_norm(add_bias(s.tok_type_bias, y))
         for layer in s.layers:
             y = layer(y, inputs)
-        x = ops.gather.gather_rows(y, inputs.readout_rows())
+        x = ops.gather.rows(y, inputs.readout_rows())
         if s.classifier != None:
             output("logits", s.classifier(x))
         else:
@@ -198,7 +198,7 @@ def model(c, deploy):
                 output("colbert", l2_normalize(s.colbert(y)))
             if s.sparse != None:
                 sp = s.sparse(y)
-                output("lexical_weights", sp.cast(dtype.f32).max(sp.fill(0.0)).cast(sp.dtype()))
+                output("lexical_weights", sp.cast(dtype.f32).max(fill_like(sp, 0.0)).cast(sp.dtype))
             output("embeddings", l2_normalize(x))
 
     return module(s, forward)

@@ -226,7 +226,7 @@ def vae_decoder(c, shift):
         grid = arm.grid()
         z = arm.input("latents", dtype.bf16, "voxel", c.channels)
         # z / s + shift, `z + z` owned and its halving folded into 1 / s.
-        z = add_bias(s.shift, ops.elemwise.mul_scalar(inv_half_scale, ops.elemwise.add(z, z)))
+        z = add_bias(s.shift, ops.elemwise.scale(inv_half_scale, ops.elemwise.add(z, z)))
         h = s.conv_in(z, grid, shape3)[0]
         h = s.mid(h, grid)
         for block in s.up:
@@ -460,9 +460,9 @@ def denoiser(c, banks, tap):
 
     def forward(s, arm):
         def adaln(mods):
-            scale_msa, rest = ops.gather.split_rows(mods, dim)
-            gate_msa, rest = ops.gather.split_rows(rest, dim)
-            scale_mlp, gate_mlp = ops.gather.split_rows(rest, dim)
+            scale_msa, rest = ops.gather.split_cols(mods, dim)
+            gate_msa, rest = ops.gather.split_cols(rest, dim)
+            scale_mlp, gate_mlp = ops.gather.split_cols(rest, dim)
             return struct(
                 scale_msa = scale_msa,
                 gate_msa = ops.elemwise.tanh(gate_msa),
@@ -471,15 +471,15 @@ def denoiser(c, banks, tap):
             )
 
         def tapped_velocity(image, context):
-            width = image.width()
-            if width < context.width():
-                context = ops.gather.split_rows(context, width)[0]
+            width = image.width
+            if width < context.width:
+                context = ops.gather.split_cols(context, width)[0]
             both = merge([image, context])
             output("velocity", both)
             return both
 
         def cells(sub):
-            cell, size = ops.gather.split_rows(ops.conv.cells(sub.token_grid(patch_box), sub.positions(), 0), c.rope_axes)
+            cell, size = ops.gather.split_cols(ops.conv.cells(sub.token_grid(patch_box), sub.positions(), 0), c.rope_axes)
             return add_bias(s.origin, cell), size
 
         # A caption row sits at `(1 + i, 0, 0)`, its padding rows past the
@@ -487,27 +487,27 @@ def denoiser(c, banks, tap):
         # `(0, 0, 0)` ids fall past the padded length it keeps).
         def padded_caption(sub):
             cell = cells(sub)[0]
-            t, _ = ops.gather.split_rows(cell, 1)
-            length = ops.gather.gather_rows(sub.input("length", dtype.f32, "lane", 1), sub.request_of_token())
-            pad = clamp(ops.elemwise.add(t, ops.elemwise.mul_scalar(-1.0, length)), 0.0, 1.0)
+            t, _ = ops.gather.split_cols(cell, 1)
+            length = ops.gather.rows(sub.input("length", dtype.f32, "lane", 1), sub.request_of_token())
+            pad = clamp(ops.elemwise.add(t, ops.elemwise.scale(-1.0, length)), 0.0, 1.0)
             return cell, pad
 
-        image = switch_is("stream", "latents")
+        image = fact.switch("stream", "latents")
         img, ctx = arm.on(image), arm.on(~image)
         lanes = arm.request_of_token()
 
         # An image row sits at `(1 + T, h, w)` after its group's T padded caption rows.
         cell, size = cells(img)
-        frames, _ = ops.gather.split_rows(size, 1)
-        x_pad = clamp(add_bias(s.one, ops.elemwise.mul_scalar(-1.0, frames)), 0.0, 1.0)
+        frames, _ = ops.gather.split_cols(size, 1)
+        x_pad = clamp(add_bias(s.one, ops.elemwise.scale(-1.0, frames)), 0.0, 1.0)
         follow = ops.gather.group_rows(ctx.group_indptr(), arm.group_of_lane(), lanes)
-        t_col, hw = ops.gather.split_rows(cell, 1)
+        t_col, hw = ops.gather.split_cols(cell, 1)
         t_col = ops.elemwise.add(t_col, follow.on(image))
-        t_col = ops.elemwise.add(t_col, ops.elemwise.mul_scalar(-1.0, ops.elemwise.mul(t_col, x_pad)))
+        t_col = ops.elemwise.add(t_col, ops.elemwise.scale(-1.0, ops.elemwise.mul(t_col, x_pad)))
         image_cells = ops.gather.concat_cols([t_col, hw])
         caption, pad = padded_caption(ctx)
         computed = merge([image_cells, caption])
-        given = switch_is("positions", "given")
+        given = fact.switch("positions", "given")
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", c.rope_axes), computed.on(~given)])
         joint = struct(
             positions = positions,
@@ -519,7 +519,7 @@ def denoiser(c, banks, tap):
         # 1000 - t. An in-place op cannot write a runtime input, so `t + t`
         # makes the value the scale owns, the scale halving it back.
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        u = add_bias(s.t_flip, ops.elemwise.mul_scalar(-0.5, ops.elemwise.add(t, t)))
+        u = add_bias(s.t_flip, ops.elemwise.scale(-0.5, ops.elemwise.add(t, t)))
         temb = sinusoid(u, c.t_freq_dim, 10000.0, True, 1.0)
         temb = s.t_mlp1(ops.elemwise.silu(s.t_mlp0(temb)))
 
@@ -586,7 +586,7 @@ def denoiser(c, banks, tap):
             return tapped_velocity(v, context)
         if tap:
             fail("the tap {} names no intermediate of z-image".format(tap))
-        velocity = ops.conv.unpatchify(ops.elemwise.mul_scalar(-1.0, v), tgrid, patch_box, grid)
+        velocity = ops.conv.unpatchify(ops.elemwise.scale(-1.0, v), tgrid, patch_box, grid)
         output("velocity", velocity)
         return velocity
 
@@ -611,7 +611,7 @@ def model(c, deploy):
         switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings)
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))

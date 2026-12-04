@@ -126,7 +126,7 @@ def l2_normalize(x):
     """Row-wise L2 normalization in F32 with epsilon guard."""
     xf = x.cast(dtype.f32)
     inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype())
+    return (xf * inv).cast(x.dtype)
 
 def geglu_packed_mlp(hidden, inter, proj, down_bias):
     """GTE packed `[up | gate]` GeGLU MLP with exact erf GELU."""
@@ -136,8 +136,8 @@ def geglu_packed_mlp(hidden, inter, proj, down_bias):
     )
 
     def forward(s, x):
-        up, gate = ops.gather.split_rows(s.up_gate(x), inter)
-        gated = (ops.elemwise.gelu(gate, False).cast(dtype.f32) * up.cast(dtype.f32)).cast(up.dtype())
+        up, gate = ops.gather.split_cols(s.up_gate(x), inter)
+        gated = (ops.elemwise.gelu(gate, False).cast(dtype.f32) * up.cast(dtype.f32)).cast(up.dtype)
         return s.down(gated)
 
     return module(s, forward)
@@ -239,7 +239,7 @@ def model(c, deploy):
         y = s.emb_norm(add_bias(s.tok_type_bias, y))
         for layer in s.layers:
             y = layer(y, inputs, positions, scaling)
-        x = ops.gather.gather_rows(y, inputs.readout_rows())
+        x = ops.gather.rows(y, inputs.readout_rows())
         output("embeddings", l2_normalize(x))
 
     return module(s, forward)

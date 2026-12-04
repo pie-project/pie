@@ -4,7 +4,7 @@
 # bidirectional k=9 GLU depthwise conv with BatchNorm) + 2-layer LSTM TDT
 # prediction network + additive ReLU joint head (vocab + 5 duration classes).
 
-load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
 TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
@@ -77,13 +77,13 @@ def subsampler(c):
         grid = arm.grid()
         x = arm.input("mel", dtype.bf16, "voxel", 1)
         x, grid = s.conv0(x, grid, s_strided)
-        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
         x, grid = s.dw0(x, grid, s_dw)
         x, grid = s.pw0(x, grid, s_pw)
-        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
         x, grid = s.dw1(x, grid, s_dw)
         x, grid = s.pw1(x, grid, s_pw)
-        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
         x, grid = ops.conv.pixel_unshuffle(x, grid, [1, c.sub_bands, 1])
         y = s.out(x)
         output("features", y, grid = grid)
@@ -117,11 +117,11 @@ def conformer_conv(dim, kernel, dt, eps):
     )
 
     def forward(s, x, grid):
-        a, b = ops.gather.split_rows(s.pw1(s.norm(x)), dim)
-        g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype())
+        a, b = ops.gather.split_cols(s.pw1(s.norm(x)), dim)
+        g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype)
         h = s.dw(g, grid, shape_dw)[0]
-        hf = (h.cast(dtype.f32) - h.weight(s.bn_mean)) * h.weight(s.bn_rstd) * h.weight(s.bn_weight) + h.weight(s.bn_bias)
-        return s.pw2(ops.elemwise.silu(hf.cast(h.dtype())))
+        hf = (h.cast(dtype.f32) - s.bn_mean) * s.bn_rstd * s.bn_weight + s.bn_bias
+        return s.pw2(ops.elemwise.silu(hf.cast(h.dtype)))
 
     return module(s, forward)
 
@@ -145,19 +145,19 @@ def conformer_layer(c, dt):
     def split_heads(x):
         out = []
         for _ in range(n_heads - 1):
-            head, x = ops.gather.split_rows(x, hd)
+            head, x = ops.gather.split_cols(x, hd)
             out.append(head)
         out.append(x)
         return out
 
     def forward(s, y, grid):
-        y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff1(y)), y)
+        y = residual_add(ops.elemwise.scale(0.5, s.ff1(y)), y)
         n = s.norm_attn(y)
         q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
         outs = [ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale) for h in range(n_heads)]
         y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
         y = residual_add(s.conv(y, grid), y)
-        y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff2(y)), y)
+        y = residual_add(ops.elemwise.scale(0.5, s.ff2(y)), y)
         return s.norm_out(y)
 
     return module(s, forward)
@@ -187,12 +187,12 @@ def lstm_cell(dim):
 
     def forward(s, x, h_prev, c_prev):
         gates = residual_add(s.ih(x), s.hh(h_prev))
-        i_raw, rem = ops.gather.split_rows(gates, dim)
-        f_raw, rem = ops.gather.split_rows(rem, dim)
-        g_raw, o_raw = ops.gather.split_rows(rem, dim)
+        i_raw, rem = ops.gather.split_cols(gates, dim)
+        f_raw, rem = ops.gather.split_cols(rem, dim)
+        g_raw, o_raw = ops.gather.split_cols(rem, dim)
         c_new = f_raw.cast(dtype.f32).sigmoid() * c_prev.cast(dtype.f32) + i_raw.cast(dtype.f32).sigmoid() * g_raw.cast(dtype.f32).tanh()
-        h_new = (o_raw.cast(dtype.f32).sigmoid() * c_new.tanh()).cast(x.dtype())
-        return (h_new, c_new.cast(x.dtype()))
+        h_new = (o_raw.cast(dtype.f32).sigmoid() * c_new.tanh()).cast(x.dtype)
+        return (h_new, c_new.cast(x.dtype))
 
     return module(s, forward)
 
@@ -216,8 +216,9 @@ def tdt_decoder(c):
             output("h{}".format(i), x)
             output("c{}".format(i), cn)
         joint = residual_add(enc, s.dec_proj(x))
-        joint = joint.cast(dtype.f32).max(joint.fill(0.0)).cast(joint.dtype())
-        output("logits", add_bias(s.joint_head.bias, ops.linear.lm_head(joint, s.joint_head.w)))
+        joint = joint.cast(dtype.f32).max(fill_like(joint, 0.0)).cast(joint.dtype)
+        joint = ops.gather.rows(joint, arm.readout_rows())
+        output("logits", s.joint_head(joint))
 
     return module(s, forward)
 
@@ -233,7 +234,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("reading", ["audio.conv", "audio.encode", "decode"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.conv(reading("audio.conv"))
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))

@@ -134,7 +134,7 @@ def qsa_indexer(c, proj, keys):
         write_offset = inputs.write_offset(s.keys)
         pos = inputs.positions()
 
-        q, k = ops.gather.split_rows(s.qk_proj(x), q_width)
+        q, k = ops.gather.split_cols(s.qk_proj(x), q_width)
 
         ops.attn.index_kv_append(k, kv_keys, write_page, write_offset)
         bpos, breq, brope = ops.attn.pool_boundary(pos, inputs.row_valid(), c.index_ratio)
@@ -435,7 +435,7 @@ def model(c, deploy):
             y = layer(y, inputs)
 
         x = s.mixer(y)
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

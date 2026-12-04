@@ -84,10 +84,13 @@ fn wanted<T>(what: &str, v: Star<'_>) -> anyhow::Result<T> {
 impl<'v> Arg<'v> for Value {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         let v = given(v)?;
-        match v.downcast_ref::<ValueHandle>() {
-            Some(h) => Ok(held(*h)),
-            None => wanted("a value", v),
+        if let Some(h) = v.downcast_ref::<ValueHandle>() {
+            return Ok(held(*h));
         }
+        if let Some(w) = v.downcast_ref::<crate::star::values::WeightValue>() {
+            return crate::star::forward::lift_weight(&w.0);
+        }
+        wanted("a value", v)
     }
 }
 

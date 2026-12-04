@@ -837,10 +837,10 @@ def eagle_drafter(c, weights, kv):
     )
 
     def forward(s, trunk_embed, final_norm, inputs, x, logits):
-        input_draft = inputs.on(fact.drafts())
+        input_draft = inputs.on(fact.drafts)
         plan_draft = ops.attn.plan(input_draft, c.q_heads, c.global_kv_heads, c.global_head_dim, None)
-        dx = x.on(fact.drafts())
-        dlogits = logits.on(fact.drafts())
+        dx = x.on(fact.drafts)
+        dlogits = logits.on(fact.drafts)
         chosen = ops.sampling.argmax([dlogits])
         e = trunk_embed(chosen) * root
         dy = residual_add(s.fc_embed(e), s.fc_hidden(dx))
@@ -895,12 +895,12 @@ def assistant_drafter(c, a, weights, sliding_kv, global_kv):
     )
 
     def forward(s, trunk_embed, inputs, positions, x, logits):
-        input_draft = inputs.on(fact.drafts())
-        dpos = positions.on(fact.drafts())
+        input_draft = inputs.on(fact.drafts)
+        dpos = positions.on(fact.drafts)
         plan_sliding = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, c.window)
         plan_global = ops.attn.plan(input_draft, c.q_heads, c.global_kv_heads, c.global_head_dim, None)
-        dx = x.on(fact.drafts())
-        dlogits = logits.on(fact.drafts())
+        dx = x.on(fact.drafts)
+        dlogits = logits.on(fact.drafts)
         token = ops.sampling.argmax([dlogits])
         e = trunk_embed(token) * root
         y = s.pre(ops.gather.concat_cols([e, dx]))
@@ -1087,7 +1087,7 @@ def model(c, deploy):
         dr = s.dflash
         if dr != None:
             switch("block_draft", ["off", "on"])
-            block_draft = switch_is("block_draft", "on")
+            block_draft = fact.switch("block_draft", "on")
             trunk_inputs = inputs.on(~block_draft)
         else:
             block_draft = None
@@ -1100,7 +1100,7 @@ def model(c, deploy):
         y = s.embed(ids) * root
 
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
 
         h_block = None
@@ -1119,14 +1119,14 @@ def model(c, deploy):
             if tail_start < layers:
                 tail = tail_start
         if tail != None:
-            read = ~fact.has(fact.Mask) & ~fact.scores()
+            read = ~fact.mask & ~fact.scores
             input_r = trunk_inputs.on(read)
             rows_r = input_r.readout_rows()
             plan_r = [
                 ops.attn.plan(input_r, c.q_heads, c.kv_heads, c.head_dim, c.window),
                 ops.attn.plan(input_r, c.q_heads, c.global_kv_heads, c.global_head_dim, None),
             ]
-            gathered = lambda v: ops.gather.gather_rows(v.on(read), rows_r)
+            gathered = lambda v: ops.gather.rows(v.on(read), rows_r)
             ro = struct(
                 positions = gathered(positions),
                 ids = gathered(ids),
@@ -1186,13 +1186,13 @@ def model(c, deploy):
         # never split its rows: it reads them out as one without a tail does.
         split = tail != None and hasattr(y, "all_rows")
         if split:
-            y = merge([ops.gather.gather_rows(y.all_rows, trunk_inputs.on(~read).readout_rows()), y.readouts])
+            y = merge([ops.gather.rows(y.all_rows, trunk_inputs.on(~read).readout_rows()), y.readouts])
         x = s.final_norm(y)
         if dr != None:
             hb = dr(inputs, tapped, h_block, block_draft)
             x = merge([hb, x])
         if not split:
-            x = ops.gather.gather_rows(x, inputs.readout_rows())
+            x = ops.gather.rows(x, inputs.readout_rows())
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         if dr != None:
             block_drafter(
