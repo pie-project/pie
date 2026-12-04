@@ -740,14 +740,12 @@ impl Engine for Metal {
             };
             let scratch = prepared.arena_bytes();
 
-            accounting(weights, scratch)
-                .admit()
-                .map_err(|err| {
-                    Error::ModelFit(format!(
-                        "{err}\nMetal memory in bytes: Pie before load {outside}, other GPU \
-                         allocations {others} (charged at final admission)"
-                    ))
-                })?;
+            accounting(weights, scratch).admit().map_err(|err| {
+                Error::ModelFit(format!(
+                    "{err}\nMetal memory in bytes: Pie before load {outside}, other GPU allocations \
+                     {others} (charged at final admission), estimated arena scratch {scratch}"
+                ))
+            })?;
 
             prepared
                 .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
