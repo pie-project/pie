@@ -510,7 +510,12 @@ fn writes_cache(op: &Operation) -> bool {
             _ => false,
         },
         Operation::Gather(Gather::NgramIds { .. }) => true,
-        Operation::Collective(crate::Collective::Send { .. }) => true,
+        // A pipeline edge is a wire message both ends take in step: the
+        // receiver consumes it whether or not its own nodes read the value,
+        // so a recv is a root in every class its guard holds, as the send is.
+        Operation::Collective(crate::Collective::Send { .. } | crate::Collective::Recv { .. }) => {
+            true
+        }
         Operation::Linear(_)
         | Operation::Elemwise(_)
         | Operation::Gather(_)
@@ -687,6 +692,21 @@ mod tests {
             self.trace.nodes.len() - 1
         }
 
+        fn recv(&mut self, tag: u32, guard: Guard) -> usize {
+            let node = self.trace.nodes.len() as u32;
+            let y = self.value(Def::Op(node));
+            self.trace.nodes.push(Node {
+                op: crate::Operation::Collective(crate::Collective::Recv {
+                    comm: crate::CommId(1),
+                    src_stage: 0,
+                    tag,
+                    y,
+                }),
+                guard,
+            });
+            self.trace.nodes.len() - 1
+        }
+
         fn merge(&mut self, arms: &[(ValueId, Guard)]) -> ValueId {
             self.value(Def::Merge(arms.to_vec()))
         }
@@ -712,6 +732,7 @@ mod tests {
         a_gap_in_the_arms_is_uncovered_and_names_the_word();
         two_arms_holding_at_once_are_ambiguous();
         a_cache_write_is_its_own_root_and_an_unread_op_is_dead();
+        a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds();
         a_bound_every_arm_implies_holds_though_one_arm_drops_it();
     }
 
@@ -787,6 +808,41 @@ mod tests {
                 arms: (0, 1),
             }],
         );
+    }
+
+    /// A pipeline stage's recv consumes its wire message in step with the
+    /// sender's send, so a recv whose value this stage never reads (a value
+    /// read only under another class, or none) still runs wherever its guard
+    /// holds: dropping it would leave the next recv to take this message.
+    fn a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds() {
+        let mut b = Build::new();
+        b.trace
+            .facts
+            .declare("mode", &["a", "b"])
+            .expect("valid switch");
+        let ga = b.trace.facts.switch("mode", "a");
+        let gb = b.trace.facts.switch("mode", "b");
+        let q = b.input();
+        let unread = b.recv(2, Guard::Always);
+        let read = b.recv(3, Guard::Always);
+        let ya = b.op(ValueId(b.trace.values.len() as u32 - 1), ga.clone());
+        let yb = b.op(q, gb.clone());
+        let m = b.merge(&[(ya, ga), (yb, gb)]);
+        b.out(m);
+
+        let classes = b.resolve().expect("one arm per class");
+        assert_eq!(classes.classes.len(), 2);
+        for class in 0..classes.classes.len() {
+            assert!(
+                classes.node_mask[unread].contains(class),
+                "the unread recv takes its message in class {class}"
+            );
+            assert!(
+                classes.node_mask[read].contains(class),
+                "and so does the recv only class a reads, in class {class}"
+            );
+        }
+        assert!(!classes.dead.contains(&(unread as u32)));
     }
 
     fn a_cache_write_is_its_own_root_and_an_unread_op_is_dead() {

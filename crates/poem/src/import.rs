@@ -223,6 +223,23 @@ impl<'a> Builder<'a> {
         if recorded(|| format!("read_own {w:?}")) {
             return Ok(());
         }
+        if matches!(w.dtype, Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8) {
+            // Block-fp8's codes and exponents are raw planes of their own,
+            // each claimed whole as the artifact holds it (as the release's
+            // own reading states them: a rank's band is cut at load).
+            for plane in w.planes() {
+                let claim = Claim {
+                    name: format!("{}{}", w.name, plane.suffix),
+                    shape: plane.shape.iter().map(|&d| d as i64).collect(),
+                    bands: None,
+                    encoding: encoding(plane.dtype),
+                    scales: None,
+                };
+                let read = resolve(self.src, claim)?;
+                self.tensors.extend(read);
+            }
+            return Ok(());
+        }
         let read = resolve(self.src, claim(w, self.tp))?;
         self.tensors.extend(read);
         Ok(())
@@ -2976,6 +2993,61 @@ mod tests {
         deepseek_fp8_legs_land_their_codes_and_block_exponents_as_stored();
         a_gather_over_k_quants_computes_over_their_decoded_values();
         an_expert_rank_loads_its_slots_of_a_bank();
+        a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
+    }
+
+    /// A bank of four experts cut along its experts over two tensor ranks:
+    /// each rank's plane is its even block of whole experts, rank 0 experts
+    /// 0 and 1, rank 1 experts 2 and 3, bytes as stored.
+    fn a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts() {
+        use checkpoint::executor::Execution;
+        use checkpoint::executor::sink::MemorySink;
+        use checkpoint::plan::{StorageTarget, compile};
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let mut writer =
+            ztensor::Writer::create(dir.path().join("model.zt")).expect("the container opens");
+        // Expert `e`'s four bf16 values are each `e + 1` in their low byte.
+        let bytes: Vec<u8> = (0..4u8).flat_map(|e| [e + 1, 0].repeat(4)).collect();
+        writer
+            .add("bank", vec![4, 2, 2], ztensor::Leaf::BF16, &bytes)
+            .expect("the bank lands");
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(dir.path().join("model.zt")).expect("it reads back");
+        // A rank's param, as the shard pass leaves it: its share of the
+        // experts, cut along axis 0.
+        let param = crate::Param {
+            name: "bank".into(),
+            shape: vec![2, 2, 2],
+            shard: crate::Split::Cut {
+                axis: 0,
+                segments: vec![2],
+                heads: Vec::new(),
+            },
+            dtype: Dtype::Bf16,
+            source: crate::ParamSource::Checkpoint,
+            layout: poem_ir::ParamLayout::Natural,
+            placement: poem_ir::ParamPlacement::Device,
+            experts: None,
+        };
+        let contract =
+            own_contract(&src, &[param], 2, Platform::Metal).expect("the bank's contract");
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
+        for (rank, held) in [(0u32, [1u8, 2]), (1, [3, 4])] {
+            let target = StorageTarget {
+                tp_rank: rank,
+                tp_size: 2,
+                ..StorageTarget::default()
+            };
+            let plan = compile(&metadata, &contract, target).expect("it compiles");
+            let mut sink = MemorySink::default();
+            Execution::new(&plan, dir.path())
+                .sink(&mut sink)
+                .run()
+                .expect("the plan executes");
+            let want: Vec<u8> = held.iter().flat_map(|e| [*e, 0].repeat(4)).collect();
+            assert_eq!(sink.tensors["bank"], want, "rank {rank}");
+        }
     }
 
     /// A bank of four experts over two ranks of three slots: rank 1 holds
