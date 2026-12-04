@@ -63,7 +63,6 @@ SPECS = [
         codec_up = [2, 2],
         codec_width = 1536,
         codec_rates = [8, 5, 4, 3],
-        model_size = "0b6",
     ),
     spec(
         "qwen3-tts-1.7b",
@@ -113,7 +112,6 @@ SPECS = [
         codec_up = [2, 2],
         codec_width = 1536,
         codec_rates = [8, 5, 4, 3],
-        model_size = "1b7",
     ),
     spec(
         "qwen3-tts-1.7b-mini",
@@ -162,7 +160,6 @@ SPECS = [
         codec_up = [2, 2],
         codec_width = 1536,
         codec_rates = [8, 5, 4, 3],
-        model_size = "1b7-mini",
     ),
 ]
 

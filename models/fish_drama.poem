@@ -10,7 +10,7 @@ load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/ssm.poem", "gdn_gates")
-load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
+load("//pie/codec.poem", "bank", "dequantized", "kept", "land")
 
 TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])

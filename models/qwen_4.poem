@@ -739,7 +739,7 @@ def model(c, deploy):
     mtp = deploy.drafter == "mtp"
     mixed = deploy.weights == [dtype.u4g64, dtype.u2g128]
     refused = "{} does not ship {}".format(c.id, deploy)
-    # The native 262144 tokens a deployment's YaRN stretches.
+    # The native context a deployment's YaRN stretches.
     rope_cfg = yarn(deploy, c.yarn_native)
 
     def mix_of(w):
@@ -792,7 +792,7 @@ def model(c, deploy):
             table = dtype.e4m3tensor,
         )
 
-    if c.id in ["qwen38-flash-next-mini", "qwen4-35b-a3b-mini"]:
+    if c.mini:
         num_layers = deploy.layers or c.layers
         num_experts = deploy.experts or c.experts
         top_k = min(c.top_k, num_experts) if (deploy.layers or deploy.experts) else c.top_k
@@ -811,8 +811,6 @@ def model(c, deploy):
         num_experts = c.experts
         top_k = c.top_k
         if len(deploy.weights) == 1 and (mtp or deploy.drafter == None):
-            if c.id == "qwen38-flash-next" and (vision or mtp):
-                fail(refused)
             mix = mix_of(deploy.weights[0])
             draft = mtp
             has_vision = vision

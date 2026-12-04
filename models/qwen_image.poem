@@ -340,6 +340,8 @@ def vae(c):
 # Root model: Qwen-Image 2.1.
 
 def model(c, deploy):
+    if c.heads * c.head_dim != c.dim:
+        fail("plain MHA: heads * head_dim must equal dim")
     banks = roles(deploy, "banks", exact = True).banks
     s = struct(
         dit = denoiser(c, banks),
