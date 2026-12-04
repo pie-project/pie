@@ -108,11 +108,16 @@ extern "C" __global__ void pie_hc_mix_bf16(
 
     for (uint32_t c = threadIdx.x; c < hidden; c += blockDim.x) {
         float acc = 0.0f;
-        for (uint32_t s = 0u; s < streams; ++s) {
-            const size_t idx = static_cast<size_t>(s) * hidden + c;
-            const float gv = pie::bf16_to_f32(gr[idx]);
+        // Avoid CUDA 13.0 sm_120 ptxas 4x-unroll miscompile that hoists
+        // `normed + 2 * hidden` via 32-bit `ULEA` without populating the high
+        // half of the 64-bit uniform register pair before `IADD.64`.
+        const pie::bf16* gp = gr + c;
+        const pie::bf16* np = nr + c;
+#pragma unroll 1
+        for (uint32_t s = 0u; s < streams; ++s, gp += hidden, np += hidden) {
+            const float gv = pie::bf16_to_f32(*gp);
             const float sig = 1.0f / (1.0f + expf(-gv));
-            acc = fmaf(pie::bf16_to_f32(nr[idx]), sig, acc);
+            acc = fmaf(pie::bf16_to_f32(*np), sig, acc);
         }
         orow[c] = pie::f32_to_bf16(acc * inv_s);
     }
