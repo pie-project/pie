@@ -3118,9 +3118,18 @@ impl Pools {
             && self.weight_caches.iter().all(super::streamed::Cache::whole)
     }
 
-    /// Gives back every table's own copy (see [`super::streamed::Cache::release`]).
+    /// Whether the runtime's weight residency is a held set: the load's for
+    /// life, so a cache whole under it stays whole.
+    #[must_use]
+    pub fn weights_held(&self) -> bool {
+        self.weights_held
+    }
+
+    /// Gives back the own copy of every cache a held set seats whole (see
+    /// [`super::streamed::Cache::release`]), each on its own: a ring-filled
+    /// cache beside it, never whole, keeps no other cache's copy alive.
     pub fn release_weight_hosts(&mut self) -> Vec<(usize, u32, crate::device::alloc::Slab)> {
-        if !self.weights_whole() {
+        if !self.weights_held {
             return Vec::new();
         }
         self.weight_caches

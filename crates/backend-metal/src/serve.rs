@@ -2634,7 +2634,8 @@ impl Shell {
 
     /// Puts the weights' own copies in the queue's residency set wherever a
     /// fire may read one in place: a cache whose atoms are not all in slots
-    /// under a held set, and the load did not seat them all.
+    /// under a held set, and the load did not seat them all. A cache a held
+    /// set seats whole reads none in place, whatever the caches beside it.
     fn hold_weight_hosts(
         device: &Context,
         handles: &Handles,
@@ -2649,10 +2650,16 @@ impl Shell {
         if whole {
             return Ok(());
         }
+        let held = pools.weights_held();
         let mut opened = false;
         for cache in pools.weight_caches_mut() {
-            // A ring-filled cache reads no weight in place: no window.
-            if !cache.hosts_resident() && !cache.released() && !cache.ringed() {
+            // A ring-filled cache reads no weight in place: no window; nor
+            // does one a held set seats whole (its copy is given back).
+            if !cache.hosts_resident()
+                && !cache.released()
+                && !cache.ringed()
+                && !(held && cache.whole())
+            {
                 // A weight the load reads out of the serving file gets a
                 // window of its own now that a miss reads it in place.
                 cache.open_files(|param, handle, grain| {

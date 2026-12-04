@@ -741,6 +741,63 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable
     same("a ring at its floor", &decode(&fixture, &mut ringed), &want);
 }
 
+/// A held set naming the atoms a load seated whole takes no memory beside
+/// the pool's chunks though a ring-filled cache beside them is never whole:
+/// each cache's own copy goes on its own, none opened for a table read only
+/// from its slots.
+#[test]
+fn a_ring_beside_a_table_held_whole_keeps_no_copy_of_the_table() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let (fixture, want, mut ringed) = ring_filled();
+    let facts = ringed.pool_chunk_facts();
+    let seated: Vec<ResidentWeight> = facts
+        .weights
+        .iter()
+        .filter_map(|shape| shape.seated.map(|at| (shape, at)))
+        .flat_map(|(shape, at)| {
+            (0..shape.count).map(move |atom| ResidentWeight {
+                atom: WeightAtom {
+                    shape: shape.id,
+                    atom,
+                },
+                slot: at + atom,
+            })
+        })
+        .collect();
+    assert!(
+        !seated.is_empty() && facts.weights.iter().any(|w| w.lendable > 0),
+        "the load seats a table whole beside a ring"
+    );
+    let allocated = || {
+        backend_metal::Context::bind()
+            .expect("a device")
+            .allocated()
+    };
+    let before = allocated();
+    ringed
+        .weight_residency(&WeightResidency {
+            staging: Vec::new(),
+            resident: seated,
+            held: true,
+        })
+        .expect("the held set lands");
+    let after = allocated();
+    assert!(
+        after <= before,
+        "a held set naming the atoms the load seated takes no memory beside the pool's \
+         chunks: {before} bytes allocated before it, {after} after"
+    );
+    same(
+        "the table read from its slots alone",
+        &decode(&fixture, &mut ringed),
+        &want,
+    );
+}
+
 /// A ring lent slots of the pool's chunks grows into them and seats the
 /// atoms its commits read there, landing the seated load's logits; once the
 /// chunks are taken back, an atom that lay in one is filled again on its
