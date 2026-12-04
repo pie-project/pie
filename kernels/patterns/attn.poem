@@ -480,7 +480,7 @@ pattern_def(
         _pat_pool_attention(True, False, True),
         _pat_pool_attention(False, False, True),
     ],
-    ins = ["q", "plan", "cache", "positions", "requests", "entries", "selection", "sink", "floor"],
+    ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],
     outs = ["o_rot", "o_out"],
     priority = 250,
 )

@@ -92,7 +92,7 @@ _MOE_MEGA_FORMS = [
 pattern_def(
     symbol = "fused.moe_mega",
     patterns = [_pat_moe_mega(a, b, c, d) for (a, b, c, d) in _MOE_MEGA_FORMS],
-    ins = ["x", "bank", "down", "routes", "weights", "shared", "gate"],
+    ins = ["x", "routes", "weights", "bank", "down", "bank_in_s", "down_in_s", "shared", "gate"],
     outs = ["y"],
     priority = 580,
 )

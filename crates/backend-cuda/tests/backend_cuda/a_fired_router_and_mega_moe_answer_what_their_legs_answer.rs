@@ -86,7 +86,7 @@ impl Drop for Scratch {
 
 /// A plane's bf16 values, by its name.
 fn values(name: &str, count: usize) -> Vec<u16> {
-    let norm = name.ends_with("norm");
+    let norm = crate::common::is_norm_plane(name);
     let mut seed = fnv(name);
     (0..count)
         .map(|_| {

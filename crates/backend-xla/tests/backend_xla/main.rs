@@ -18,6 +18,8 @@ mod an_output_less_run_fences_the_slot_it_read;
 mod common;
 mod common_dit;
 mod common_llm;
+#[path = "../../../backend-gpu/suite/norm_plane.rs"]
+mod norm_plane;
 
 mod a_channel_fed_voxel_input_lands_the_committed_cell;
 mod a_channel_slot_parks_and_returns_whole;

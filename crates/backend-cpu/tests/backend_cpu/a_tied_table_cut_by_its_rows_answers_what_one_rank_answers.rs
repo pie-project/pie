@@ -99,7 +99,7 @@ fn fnv(name: &str) -> u64 {
 
 /// A whole plane's values by its name: norms near one, the rest small.
 fn plane(name: &str, count: usize) -> Vec<f32> {
-    let norm = name.ends_with("norm");
+    let norm = crate::norm_plane::is_norm_plane(name);
     let mut seed = fnv(name);
     (0..count)
         .map(|_| {

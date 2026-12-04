@@ -70,18 +70,19 @@ pub fn headers_digest() -> [u8; 32] {
 
 /// Computes the canonical `--gpu-architecture` flag for a device `(major, minor)`.
 ///
-/// When `arch_accelerated` is `true` on SM 9.0+ (`sm_90a`, `sm_100a`, ...),
-/// appends the `a` suffix required by architecture-accelerated instructions
-/// (`wgmma`, `tcgen05`); callers must pair this with exact `sm_major` guards
-/// per v6 §2.4.
+/// When `arch_accelerated` is `true`, delegates to `kernels_cuda::jit::specific_of`
+/// so only chips with an actual arch-specific NVRTC target (`sm_90a`, `sm_100a`,
+/// `sm_101a`, `sm_103a`, `sm_110a`, `sm_120a`, `sm_121a`) receive the `a` suffix.
 #[must_use]
 pub fn gpu_arch_flag(sm_major: u32, sm_minor: u32, arch_accelerated: bool) -> String {
-    let suffix = if arch_accelerated && sm_major >= 9 {
-        "a"
-    } else {
-        ""
-    };
-    format!("sm_{sm_major}{sm_minor}{suffix}")
+    let base = format!("sm_{sm_major}{sm_minor}");
+    #[cfg(not(feature = "rocm"))]
+    if arch_accelerated && let Some(twin) = crate::kernels_cuda::jit::specific_of(&base) {
+        return twin;
+    }
+    #[cfg(feature = "rocm")]
+    let _ = arch_accelerated;
+    base
 }
 
 /// Content-addressed JIT cache key: `blake3(impl_hash, headers_digest, target_arch, compiler_version, flags)`.
@@ -93,7 +94,8 @@ pub fn jit_cache_key(
     flags: &[&str],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"pie-cuda-jit-v1\0");
+    h.update(b"pie-cuda-jit-v2\0");
+    h.update(b"fmad=false,prec-div=true,prec-sqrt=true\0");
     h.update(impl_hash);
     h.update(&headers_digest());
     h.update(target_arch.as_bytes());
@@ -189,31 +191,36 @@ pub fn compile_nvrtc(
         return Ok((**hit).clone());
     }
 
-    // Check disk cache (`cubin` + `.names` sidecar).
+    // Check disk cache (`cubin` with trailing 32B BLAKE3 checksum + `.names` sidecar).
     if let Some(cubin_path) = cubin_cache_path(&cache_key) {
         let names_path = cubin_path.with_extension("names");
-        if let (Ok(cubin), Ok(names_text)) = (
+        if let (Ok(raw_cubin), Ok(names_text)) = (
             std::fs::read(&cubin_path),
             std::fs::read_to_string(&names_path),
-        ) {
-            let mut lowered_names = HashMap::new();
-            for line in names_text.lines() {
-                if let Some((k, v)) = line.split_once('\t') {
-                    lowered_names.insert(k.to_owned(), v.to_owned());
+        ) && raw_cubin.len() > 32
+        {
+            let split = raw_cubin.len() - 32;
+            let (body, checksum) = raw_cubin.split_at(split);
+            if blake3::hash(body).as_bytes() == checksum {
+                let mut lowered_names = HashMap::new();
+                for line in names_text.lines() {
+                    if let Some((k, v)) = line.split_once('\t') {
+                        lowered_names.insert(k.to_owned(), v.to_owned());
+                    }
                 }
-            }
-            if wanted_entries
-                .iter()
-                .all(|e| lowered_names.contains_key(*e))
-            {
-                let unit = CompiledUnit {
-                    cubin,
-                    lowered_names,
-                };
-                if let Ok(mut guard) = mem_cache.lock() {
-                    guard.insert(cache_key, Arc::new(unit.clone()));
+                if wanted_entries
+                    .iter()
+                    .all(|e| lowered_names.contains_key(*e))
+                {
+                    let unit = CompiledUnit {
+                        cubin: body.to_vec(),
+                        lowered_names,
+                    };
+                    if let Ok(mut guard) = mem_cache.lock() {
+                        guard.insert(cache_key, Arc::new(unit.clone()));
+                    }
+                    return Ok(unit);
                 }
-                return Ok(unit);
             }
         }
     }
@@ -294,6 +301,9 @@ pub fn compile_nvrtc(
         CString::new(arch_opt).map_err(|e| e.to_string())?,
         CString::new("--std=c++17").map_err(|e| e.to_string())?,
         CString::new("-default-device").map_err(|e| e.to_string())?,
+        CString::new("--fmad=false").map_err(|e| e.to_string())?,
+        CString::new("--prec-div=true").map_err(|e| e.to_string())?,
+        CString::new("--prec-sqrt=true").map_err(|e| e.to_string())?,
     ];
     for &f in extra_flags {
         opt_strings.push(CString::new(f).map_err(|e| e.to_string())?);
@@ -355,15 +365,26 @@ pub fn compile_nvrtc(
         lowered_names.insert((*orig).to_owned(), mangled);
     }
 
-    // Best-effort atomic disk cache write.
+    // Best-effort atomic disk cache write (unique PID+seq temp files; `.names`
+    // published before `.cubin` so any reader observing `.cubin` sees both;
+    // `.cubin` carries a trailing 32B BLAKE3 checksum verified on read).
     if let Some(cubin_path) = cubin_cache_path(&cache_key)
         && let Some(parent) = cubin_path.parent()
     {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let write_atomic = |dest: &std::path::Path, bytes: &[u8]| {
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let tmp = dest.with_extension(format!("tmp.{pid}.{seq}"));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                if std::fs::rename(&tmp, dest).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        };
         let _ = std::fs::create_dir_all(parent);
-        let tmp_cubin = cubin_path.with_extension("cubin.tmp");
-        if std::fs::write(&tmp_cubin, &cubin).is_ok() {
-            let _ = std::fs::rename(&tmp_cubin, &cubin_path);
-        }
         let mut names_out = String::new();
         for (k, v) in &lowered_names {
             names_out.push_str(k);
@@ -372,10 +393,11 @@ pub fn compile_nvrtc(
             names_out.push('\n');
         }
         let names_path = cubin_path.with_extension("names");
-        let tmp_names = cubin_path.with_extension("names.tmp");
-        if std::fs::write(&tmp_names, names_out).is_ok() {
-            let _ = std::fs::rename(&tmp_names, &names_path);
-        }
+        write_atomic(&names_path, names_out.as_bytes());
+        let mut checked = Vec::with_capacity(cubin.len() + 32);
+        checked.extend_from_slice(&cubin);
+        checked.extend_from_slice(blake3::hash(&cubin).as_bytes());
+        write_atomic(&cubin_path, &checked);
     }
 
     let unit = CompiledUnit {
@@ -411,8 +433,15 @@ mod tests {
         assert_eq!(gpu_arch_flag(8, 9, false), "sm_89");
         assert_eq!(gpu_arch_flag(8, 9, true), "sm_89");
         assert_eq!(gpu_arch_flag(9, 0, false), "sm_90");
-        assert_eq!(gpu_arch_flag(9, 0, true), "sm_90a");
-        assert_eq!(gpu_arch_flag(10, 0, true), "sm_100a");
+        #[cfg(not(feature = "rocm"))]
+        {
+            assert_eq!(gpu_arch_flag(9, 0, true), "sm_90a");
+            assert_eq!(gpu_arch_flag(9, 1, true), "sm_91");
+            assert_eq!(gpu_arch_flag(10, 0, true), "sm_100a");
+            assert_eq!(gpu_arch_flag(10, 3, true), "sm_103a");
+            assert_eq!(gpu_arch_flag(12, 0, true), "sm_120a");
+            assert_eq!(gpu_arch_flag(12, 1, true), "sm_121a");
+        }
     }
 
     #[test]

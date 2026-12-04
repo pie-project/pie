@@ -337,6 +337,8 @@ pub struct CallSnapshot {
     pub cols: HashMap<String, u32>,
     #[serde(default)]
     pub rows: HashMap<String, u32>,
+    #[serde(default)]
+    pub backing_rows: HashMap<String, u32>,
     pub strides: HashMap<String, u32>,
     pub dtypes: HashMap<String, Dtype>,
     pub attrs: HashMap<String, BoundAttr>,
@@ -353,6 +355,7 @@ impl Default for CallSnapshot {
             fan: 1,
             cols: HashMap::new(),
             rows: HashMap::new(),
+            backing_rows: HashMap::new(),
             strides: HashMap::new(),
             dtypes: HashMap::new(),
             attrs: HashMap::new(),
@@ -381,6 +384,12 @@ pub struct DevSnapshot {
     /// The device profile's `kernel.elemwise.rows_vec`: row-vectorized norm
     /// kernels (and their reduction order) where the profile asks for them.
     pub rows_vec: bool,
+    /// Datacenter Blackwell / Thor `tcgen05.*` + TMEM capability (verified with NVRTC >= 12.9).
+    pub tcgen05: bool,
+    /// Consumer Blackwell (`sm_120a`/`sm_121a`) warp-level block-scaled MMA capability (verified with NVRTC >= 12.9).
+    pub warp_block_scale: bool,
+    /// Maximum supported 1D CTA cluster size on this device (`1` on pre-SM90, `8` on consumer SM120, up to `16` on SM90/SM100).
+    pub max_cluster: u32,
 }
 
 impl Default for DevSnapshot {
@@ -397,6 +406,9 @@ impl Default for DevSnapshot {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            tcgen05: false,
+            warp_block_scale: false,
+            max_cluster: 1,
         }
     }
 }
@@ -448,6 +460,18 @@ fn call_info_methods(builder: &mut MethodsBuilder) {
             .copied()
             .map(|v| v as i32)
             .ok_or_else(|| anyhow::anyhow!("call.rows: unknown slot `{slot}`"))
+    }
+    fn backing_rows(
+        this: &CallInfoValue,
+        #[starlark(require = pos)] slot: &str,
+    ) -> anyhow::Result<i32> {
+        Ok(this
+            .0
+            .backing_rows
+            .get(slot)
+            .or_else(|| this.0.rows.get(slot))
+            .copied()
+            .unwrap_or(this.0.bucket_rows) as i32)
     }
     fn stride(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<i32> {
         let s = this
@@ -564,6 +588,9 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 None => Star::new_none(),
             }),
             "rows_vec" => Some(Star::new_bool(self.0.rows_vec)),
+            "tcgen05" => Some(Star::new_bool(self.0.tcgen05)),
+            "warp_block_scale" => Some(Star::new_bool(self.0.warp_block_scale)),
+            "max_cluster" => Some(heap.alloc(self.0.max_cluster.max(1) as i32)),
             _ => None,
         }
     }
@@ -582,6 +609,9 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 | "launch_ns"
                 | "cached_gbps"
                 | "rows_vec"
+                | "tcgen05"
+                | "warp_block_scale"
+                | "max_cluster"
         )
     }
 }
@@ -2593,6 +2623,7 @@ mod tests {
             launch_ns: Some(1536),
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
         let mut compared = 0;
         for spec in &before {
@@ -2703,6 +2734,7 @@ kernel(
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
         let call = CallSnapshot {
             symbol: "fused.big".to_owned(),

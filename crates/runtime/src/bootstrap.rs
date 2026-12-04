@@ -389,43 +389,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
-    let wasm_engine = init_wasmtime(&config.runtime)?;
-
-    program::spawn(
-        &wasm_engine,
-        config.cache_dir.clone(),
-        config.runtime.languages_dir.clone(),
-        &config.builtin_programs,
-    )?;
-
-    let fs_policy = FsPolicy {
-        allow: config.runtime.allow_fs,
-        base_dir: config.runtime.fs_scratch_dir.clone(),
-    };
-    let network_policy = NetworkPolicy::parse(
-        config.runtime.allow_network,
-        &config.runtime.network_allowed_hosts,
-    )?;
-
-    linker::spawn(
-        &wasm_engine,
-        fs_policy,
-        network_policy,
-        config
-            .runtime
-            .wasm_max_memory_mb
-            .saturating_mul(1024 * 1024),
-    );
-    // The built-ins compiled and linked beside the model's load: a request
-    // that launches one compiles and links nothing.
-    let builtins_ready = {
-        let names: Vec<&'static str> = config.builtin_programs.iter().map(|b| b.name).collect();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        crate::rt::spawn(async move {
-            let _ = tx.send(prepare_builtins(names).await);
-        });
-        rx
-    };
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
@@ -687,6 +650,47 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 anyhow::anyhow!("engine {at}: the standard samplers' guest code: {error}")
             })?;
     }
+
+    // The inferlet sandbox, laid after the engines load and the standard
+    // samplers' guest code is built: the pool takes the commit left
+    // (`sandbox_pool`), so what those hold is already out of it.
+    let wasm_engine = init_wasmtime(&config.runtime)?;
+
+    program::spawn(
+        &wasm_engine,
+        config.cache_dir.clone(),
+        config.runtime.languages_dir.clone(),
+        &config.builtin_programs,
+    )?;
+
+    let fs_policy = FsPolicy {
+        allow: config.runtime.allow_fs,
+        base_dir: config.runtime.fs_scratch_dir.clone(),
+    };
+    let network_policy = NetworkPolicy::parse(
+        config.runtime.allow_network,
+        &config.runtime.network_allowed_hosts,
+    )?;
+
+    linker::spawn(
+        &wasm_engine,
+        fs_policy,
+        network_policy,
+        config
+            .runtime
+            .wasm_max_memory_mb
+            .saturating_mul(1024 * 1024),
+    );
+    // The built-ins compiled and linked beside the model's load: a request
+    // that launches one compiles and links nothing.
+    let builtins_ready = {
+        let names: Vec<&'static str> = config.builtin_programs.iter().map(|b| b.name).collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::rt::spawn(async move {
+            let _ = tx.send(prepare_builtins(names).await);
+        });
+        rx
+    };
 
     let scales: Vec<crate::policy::pressure::Scale> = engine_configs
         .iter()
@@ -1491,6 +1495,38 @@ fn verify_config(config: &Config) -> Result<()> {
 )))]
 const CORE_RESOURCES_PER_COMPONENT: u32 = 16;
 
+/// The tables one component's core instances may define, in the pool. Every
+/// component measured defines 2: the 41 inferlets of `inferlets/`, the
+/// built-ins (`compat-*`, `prefill`), the policies and the 0.6.0 Python and
+/// JavaScript language runtimes. Twice that. A pooled instance commits its
+/// tables whole on Windows, so this and [`TABLE_ELEMENTS`] are what an
+/// instance commits.
+pub(crate) const TABLES_PER_COMPONENT: u32 = 4;
+
+/// The elements one pooled table holds: wasmtime's default, the limit every
+/// table had before it was stated (160 KiB a table). A declared minimum must
+/// fit (the largest measured is the 0.6.0 JavaScript runtime's 7847; a Rust
+/// inferlet's at most 245, a policy's 21), but a table with no declared
+/// maximum (the Python runtime's, minimum 6014) grows at run time to this
+/// limit, and a growth past it fails where no load-time check sees it; so
+/// the limit is kept where it was, and the commit is cut by the table count.
+pub(crate) const TABLE_ELEMENTS: usize = 20_000;
+
+/// A component the sandbox refused, with the pool limit it passed where the
+/// refusal was the pooling allocator's: wasmtime names the numbers, not the
+/// limits that set them.
+pub(crate) fn sandbox_refusal(error: &impl std::fmt::Display) -> String {
+    let said = format!("{error:#}");
+    if said.contains("pooling allocator") {
+        format!(
+            "{said} (the inferlet sandbox holds a component to {TABLES_PER_COMPONENT} tables, \
+             TABLES_PER_COMPONENT, of {TABLE_ELEMENTS} elements each, TABLE_ELEMENTS)"
+        )
+    } else {
+        said
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn init_wasmtime(_runtime: &RuntimeConfig) -> Result<wasmtime::Engine> {
     Ok(browser_wasm_engine())
@@ -1556,7 +1592,8 @@ fn configure_execution(wasm_config: &mut wasmtime::Config, runtime: &RuntimeConf
 
     let mut pooling_config = wasmtime::PoolingAllocationConfig::default();
     pooling_config.max_core_instances_per_component(CORE_RESOURCES_PER_COMPONENT);
-    pooling_config.max_tables_per_component(CORE_RESOURCES_PER_COMPONENT);
+    pooling_config.max_tables_per_component(TABLES_PER_COMPONENT);
+    pooling_config.table_elements(TABLE_ELEMENTS);
     pooling_config.max_memory_size(runtime.wasm_max_memory_mb.saturating_mul(1024 * 1024));
     pooling_config
         .linear_memory_keep_resident(runtime.wasm_warm_memory_mb.saturating_mul(1024 * 1024));
@@ -1574,7 +1611,7 @@ fn configure_execution(wasm_config: &mut wasmtime::Config, runtime: &RuntimeConf
         memory_guard: probe.get_memory_guard_size(),
         guard_before: probe.get_guard_before_linear_memory(),
         stack_bytes: probe.get_async_stack_size() as u64,
-        tables_per_instance: u64::from(CORE_RESOURCES_PER_COMPONENT),
+        tables_per_instance: u64::from(TABLES_PER_COMPONENT),
         table_elements: pooling_config.get_table_elements() as u64,
         table_element_bytes: std::mem::size_of::<usize>() as u64,
         // wasmtime lays its table pool accessible whole, which Windows
@@ -1613,7 +1650,7 @@ fn configure_execution(wasm_config: &mut wasmtime::Config, runtime: &RuntimeConf
     pooling_config.total_memories(instances);
     pooling_config.total_stacks(instances);
     pooling_config.total_core_instances(instances.saturating_mul(CORE_RESOURCES_PER_COMPONENT));
-    pooling_config.total_tables(instances.saturating_mul(CORE_RESOURCES_PER_COMPONENT));
+    pooling_config.total_tables(instances.saturating_mul(TABLES_PER_COMPONENT));
 
     wasm_config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(
         pooling_config,
@@ -1867,5 +1904,31 @@ mod tests {
         let (hybrid, caps) = read(&facts);
         assert!(hybrid && caps.has_state());
         assert_eq!(caps.state_size, 3000, "a record's bytes, not the slot's");
+    }
+}
+
+#[cfg(test)]
+mod sandbox_refusal_tests {
+    /// A refusal of the pooling allocator keeps wasmtime's whole chain (the
+    /// numbers) and names the limits that set them; any other error is its
+    /// chain alone.
+    #[test]
+    fn a_pool_refusal_names_the_limit_it_passed() {
+        let refused = anyhow::anyhow!(
+            "table index 0 has a minimum element size of 40000 which exceeds the limit of 20000"
+        )
+        .context("module table does not fit in pooling allocator requirements");
+        assert_eq!(
+            super::sandbox_refusal(&refused),
+            "module table does not fit in pooling allocator requirements: table index 0 has a \
+             minimum element size of 40000 which exceeds the limit of 20000 (the inferlet sandbox \
+             holds a component to 4 tables, TABLES_PER_COMPONENT, of 20000 elements each, \
+             TABLE_ELEMENTS)"
+        );
+        let other = anyhow::anyhow!("magic header not detected").context("failed to parse");
+        assert_eq!(
+            super::sandbox_refusal(&other),
+            "failed to parse: magic header not detected"
+        );
     }
 }

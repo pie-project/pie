@@ -189,7 +189,7 @@ fn seeded_planes(trace: &Trace) -> Vec<Seeded> {
         // plane's codes are stored narrower than the values they hold.
         let shape = poem::Weight::of_plane(param).shape;
         let count: usize = shape.iter().product::<u64>() as usize;
-        let norm = param.name.ends_with("norm");
+        let norm = crate::norm_plane::is_norm_plane(&param.name);
         // An NVFP4 bank's input scales: each expert's activation amax over
         // the largest NVFP4 value, positive.
         let calibration = param.name.ends_with(&poem::input_scales_name(""));

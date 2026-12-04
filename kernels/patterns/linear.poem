@@ -177,7 +177,7 @@ pattern_def(
     ],
     ins = ["act", "w", "bias", "scale", "hint"],
     outs = ["routes", "weights"],
-    attrs = ["experts", "top_k", "score_kind", "renormalize", "scaling"],
+    attrs = ["experts", "top_k", "score_kind", "renormalize", "scaling", "logits_bf16"],
     priority = 410,
 )
 

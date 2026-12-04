@@ -141,6 +141,7 @@ mod tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
 
         for spec in packs.specs() {

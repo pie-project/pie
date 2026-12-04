@@ -84,6 +84,7 @@ pub fn metal_dev_snapshot() -> DevSnapshot {
         launch_ns: None,
         cached_gbps: None,
         rows_vec: false,
+        ..Default::default()
     }
 }
 

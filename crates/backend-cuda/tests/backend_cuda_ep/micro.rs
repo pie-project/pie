@@ -105,7 +105,7 @@ fn fnv(name: &str) -> u64 {
 /// A plane's values, by its name: the same for one rank's whole bank and
 /// a rank's slots cut from it.
 pub fn values(name: &str, count: usize) -> Vec<u16> {
-    let norm = name.ends_with("norm");
+    let norm = crate::norm_plane::is_norm_plane(name);
     let mut seed = fnv(name);
     (0..count)
         .map(|_| {

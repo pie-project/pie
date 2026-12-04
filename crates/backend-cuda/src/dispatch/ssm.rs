@@ -470,15 +470,16 @@ impl Run<'_> {
                         if Self::plain_state(&pool) && pool.slab.dtype == dtype::Dtype::Bf16 {
                             let qkv_t = self.tensor(*qkv);
                             let yt = self.tensor(*y);
-                            let fla_aligned = pool
-                                .rows(
-                                    "ssm.gated_delta",
-                                    pool.slab,
-                                    pool.slot_stride_elems,
-                                    *v_heads,
-                                )
-                                .ok()
-                                .is_some_and(|r| r.keeps(8))
+                            let fla_aligned = pool.slot_stride_elems > 0
+                                && pool
+                                    .rows(
+                                        "ssm.gated_delta",
+                                        pool.slab,
+                                        pool.slot_stride_elems,
+                                        *v_heads,
+                                    )
+                                    .ok()
+                                    .is_some_and(|r| r.keeps(8))
                                 && [qkv_t.ptr, yt.ptr, pool.slab.ptr]
                                     .iter()
                                     .all(|p| p % 16 == 0);

@@ -705,8 +705,9 @@ mod tests {
         MapCount { used, max, reserve }
     }
 
-    /// wasmtime's 64-bit defaults: a 4 GiB reservation, a 32 MiB guard
-    /// before and after, a 2 MiB stack, 16 tables of 20 000 elements.
+    /// wasmtime's 64-bit defaults (a 4 GiB reservation, a 32 MiB guard
+    /// before and after, a 2 MiB stack) and the sandbox's tables
+    /// (`TABLES_PER_COMPONENT` of `TABLE_ELEMENTS`).
     fn default_layout() -> PoolLayout {
         PoolLayout {
             page_bytes: 4096,
@@ -715,8 +716,8 @@ mod tests {
             memory_guard: 32 * MIB,
             guard_before: true,
             stack_bytes: 2 * MIB,
-            tables_per_instance: 16,
-            table_elements: 20_000,
+            tables_per_instance: u64::from(crate::bootstrap::TABLES_PER_COMPONENT),
+            table_elements: crate::bootstrap::TABLE_ELEMENTS as u64,
             table_element_bytes: 8,
             tables_committed: false,
         }
@@ -778,7 +779,9 @@ mod tests {
             ..default_layout()
         }
         .cost();
-        assert_eq!(committed.instance_commit, 16 * 160 * 1024);
+        // The sandbox's tables: 4 of 20 000 eight-byte elements, each
+        // page-rounded to 160 KiB: 640 KiB.
+        assert_eq!(committed.instance_commit, 4 * 160 * 1024);
         let commit = |available| Commit {
             available,
             used: 2 * GIB,

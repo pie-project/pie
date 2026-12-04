@@ -696,6 +696,7 @@ mod tests {
                 launch_ns: None,
                 cached_gbps: None,
                 rows_vec: false,
+                ..Default::default()
             };
             for spec in specs {
                 let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
@@ -2133,6 +2134,9 @@ mod tests {
                     sm_count: 148,
                     max_smem: 232_448,
                     max_smem_optin: 232_448,
+                    tcgen05: target == "cuda",
+                    warp_block_scale: false,
+                    max_cluster: if target == "cuda" { 16 } else { 1 },
                     ..dev.clone()
                 };
                 let mut call_b1 = call.clone();
@@ -3431,6 +3435,9 @@ kernel(
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,
+                    tcgen05: false,
+                    warp_block_scale: true,
+                    max_cluster: 8,
                 },
             ),
             (
@@ -3448,6 +3455,7 @@ kernel(
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -3465,6 +3473,7 @@ kernel(
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -3482,6 +3491,7 @@ kernel(
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -3499,6 +3509,7 @@ kernel(
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -3516,6 +3527,7 @@ kernel(
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,
+                    ..Default::default()
                 },
             ),
         ];
@@ -4793,6 +4805,7 @@ kernel(
             sm_count: 132,
             max_smem: 232448,
             max_smem_optin: 232448,
+            max_cluster: 16,
             ..dev.clone()
         };
         let dev_sm100 = DevSnapshot {
@@ -4801,6 +4814,8 @@ kernel(
             sm_count: 148,
             max_smem: 232448,
             max_smem_optin: 232448,
+            tcgen05: true,
+            max_cluster: 16,
             ..dev.clone()
         };
         let assert_plan_abi =
@@ -5329,6 +5344,8 @@ kernel(
             max_smem_optin: 101376,
             ipc_p2p: true,
             max_storage_buffers: 16,
+            warp_block_scale: true,
+            max_cluster: 8,
             ..DevSnapshot::default()
         };
         let mut msg = CallSnapshot {
@@ -5452,6 +5469,7 @@ kernel(
             sm_minor: 0,
             sm_count: 132,
             max_smem_optin: 232448,
+            max_cluster: 16,
             ..dev.clone()
         };
         let get_cfg = |sym: &str| {
