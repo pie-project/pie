@@ -53,6 +53,8 @@ extern "C" __global__ void pie_moe_combine_bf16(
 
 // fused.matmul_moe_route: fused router GEMM + scoring (0=softmax, 1=sigmoid,
 // 2=sqrt_softplus) + top-k selection (with optional bias/scale) + renormalize*scaling.
+// With round_logits each sum rounds to bf16 before it is scored, as the bf16
+// logits plane the unfused product writes and its pick reads.
 extern "C" __global__ void pie_matmul_moe_route_bf16(
     const pie::bf16* __restrict__ act,
     const void* __restrict__ w,
@@ -70,7 +72,8 @@ extern "C" __global__ void pie_matmul_moe_route_bf16(
     float scaling,
     uint32_t w_is_f32,
     uint32_t bias_is_f32,
-    uint32_t scale_is_f32
+    uint32_t scale_is_f32,
+    uint32_t round_logits
 ) {
     const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
     const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
@@ -100,7 +103,7 @@ extern "C" __global__ void pie_matmul_moe_route_bf16(
                 acc = fmaf(pie::bf16_to_f32(x_row[d]), pie::bf16_to_f32(wb[d]), acc);
             }
         }
-        logits[e] = acc;
+        logits[e] = round_logits ? pie::bf16_to_f32(pie::f32_to_bf16(acc)) : acc;
     }
     __syncthreads();
 

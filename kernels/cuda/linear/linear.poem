@@ -270,6 +270,7 @@ def _matmul_moe_route_bf16(call, dev):
             w_f32,
             bias_f32,
             scale_f32,
+            1 if logits_bf16 else 0,
         ],
     )
 
