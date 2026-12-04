@@ -945,9 +945,8 @@ pub struct MemoryConfig {
     /// and with it lowers how far yield can press. Once pressure goes, the
     /// pool grows back only on demand, up to the target: nothing is
     /// allocated for nobody. At `1` the pool trims under moderate pressure
-    /// too, by design; `0` never trims. Omitted, it is `1` where the engine
-    /// states unified memory (Metal, phones, DGX Spark: the pool and the
-    /// host share one RAM) and `0` on separate device memory.
+    /// too, by design; `0` never trims. Omitted, it is `0`: the pool holds
+    /// the budget the deployment states, on unified memory too.
     ///
     /// What a lower target gives back is the pool's free segments, and
     /// segments whose chunks move into the room left in the rest. Short of
