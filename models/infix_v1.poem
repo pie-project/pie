@@ -1,0 +1,303 @@
+# InfiX-V1 (`InfiX-ai/InfiX-V1-base`): hybrid full GQA (64H/4KV/d=128) and
+# asymmetric sliding-window GQA (80H/8KV, q/k=192, v=128 padded to 256,
+# window=512) with per-head QK RMSNorm, partial RoPE (64 dims), learnable
+# per-head attention sinks, a leading dense SwiGLU layer, and 288-expert
+# sigmoid-routed SwiGLU MoE (top-13) with per-layer activation limits.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+
+TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
+
+SPECS = [
+    spec(
+        "infix-v1",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "infix_v1",
+        layers = 42,
+        vocab = 129280,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        hidden = 4096,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 128,
+        swa_q_heads = 80,
+        swa_kv_heads = 8,
+        swa_qk_dim = 192,
+        swa_v_dim = 128,
+        swa_padded = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        swa_theta = 50000.0,
+        window = 512,
+        full_layers = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 41],
+        dense_layers = 1,
+        dense_inter = 15488,
+        experts = 288,
+        top_k = 13,
+        moe_inter = 1408,
+        shared_inter = 1408,
+        scaling = 2.0,
+        limit_from_layer = 39,
+        swiglu_limit = 16.0,
+        eps = 1e-5,
+    ),
+    spec(
+        "infix-v1-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "infix_v1",
+        layers = 4,
+        vocab = 32768,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 128,
+        swa_q_heads = 16,
+        swa_kv_heads = 4,
+        swa_qk_dim = 192,
+        swa_v_dim = 128,
+        swa_padded = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        swa_theta = 50000.0,
+        window = 512,
+        full_layers = [0],
+        dense_layers = 1,
+        dense_inter = 4096,
+        experts = 16,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        scaling = 2.0,
+        limit_from_layer = 3,
+        swiglu_limit = 16.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: full GQA with sinks, asymmetric padded SWA with sinks, routed
+# SwiGLU MoE with optional clamp, and pre-norm decoder layer.
+
+def full_attention(c, proj, kv):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(c.hidden, c.q_heads * hd, proj),
+        k = linear(c.hidden, c.kv_heads * hd, proj),
+        v = linear(c.hidden, c.kv_heads * hd, proj),
+        o = linear(c.q_heads * hd, c.hidden, proj),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        sinks = weight([c.q_heads]),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        q = s.q_norm(s.q(x))
+        k = s.k_norm(s.k(x))
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, sinks = s.sinks, mask = True, scores = False)
+        return s.o(o)
+
+    return module(s, forward)
+
+def swa_attention(c, proj, kv):
+    """Asymmetric SWA: q/k (192-wide, per-head RMS-normed) and v (128-wide)
+    padded to 256-wide attention heads, then sliced back to 128 before o_proj."""
+    qk = c.swa_qk_dim
+    vd = c.swa_v_dim
+    padded = c.swa_padded
+    sm_scale = f32(1.0 / f32(sqrt(qk)))
+    s = struct(
+        q = linear(c.hidden, c.swa_q_heads * qk, proj),
+        k = linear(c.hidden, c.swa_kv_heads * qk, proj),
+        v = linear(c.hidden, c.swa_kv_heads * vd, proj),
+        o = linear(c.swa_q_heads * vd, c.hidden, proj),
+        q_norm = rmsnorm_head(qk, eps = c.eps),
+        k_norm = rmsnorm_head(qk, eps = c.eps),
+        sinks = weight([c.swa_q_heads]),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        q_raw = s.q_norm(s.q(x))
+        k_raw = s.k_norm(s.k(x))
+        v_raw = s.v(x)
+        packed = ops.gather.concat_cols([q_raw, k_raw, v_raw])
+        q, k, v = ops.gather.split_qkv_padded(packed, c.swa_q_heads, c.swa_kv_heads, qk, vd, padded)
+        q, k = ops.elemwise.rope(q, positions, padded, c.swa_theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(
+            q, inputs, s.kv, c.swa_q_heads, c.swa_kv_heads, padded, sm_scale,
+            window = c.window, sinks = s.sinks, mask = True, scores = False,
+        )
+        o, _ = ops.gather.split_q_gate(o, vd)
+        return s.o(o)
+
+    return module(s, forward)
+
+def moe_mlp(c, n_experts, top_k, limit, router_dt, proj_dt, experts_dt):
+    s = struct(
+        router = linear(c.hidden, n_experts, router_dt),
+        bias = weight([n_experts], dtype.f32),
+        gate = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
+        up = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
+        down = expert_bank(n_experts, c.hidden, c.moe_inter, experts_dt),
+        shared = swiglu(c.hidden, c.shared_inter, proj_dt),
+    )
+
+    def forward(s, x):
+        routes, scores = ops.linear.moe_route(
+            ops.linear.matmul_f32(x, s.router),
+            n_experts,
+            top_k,
+            routing.sigmoid(renormalize = True, scaling = c.scaling),
+            bias = s.bias,
+        )
+        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
+        up = ops.linear.moe_matmul_select(x, s.up, routes, top_k)
+        act = glu(gate, gating.swiglu(), up = up, limit = limit)
+        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        return residual_add(routed, s.shared(x))
+
+    return module(s, forward)
+
+def decoder_layer(l, c, n_experts, top_k, router_dt, proj_dt, experts_dt, kv_dt):
+    is_full = l in c.full_layers
+    limit = c.swiglu_limit if l >= c.limit_from_layer else None
+    lora_a, lora_b = lora_banks(c.hidden)
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = (
+            full_attention(c, proj_dt, state([tokens, 2, c.kv_heads, c.head_dim], kv_dt))
+            if is_full
+            else swa_attention(c, proj_dt, state([tokens, 2, c.swa_kv_heads, c.swa_padded], kv_dt))
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, proj_dt)
+            if l < c.dense_layers
+            else moe_mlp(c, n_experts, top_k, limit, router_dt, proj_dt, experts_dt)
+        ),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, positions, routes):
+        x = s.attn_norm(y)
+        o = apply_lora(x, s.attn(x, inputs, positions), s, routes)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# Root model: InfiX-V1.
+
+def model(c, deploy):
+    if deploy.drafter != None or deploy.parts:
+        fail("{} ships no drafter and no parts".format(c.id))
+    r = roles(deploy, "proj", "experts")
+    proj, experts_dt = r.proj, r.experts
+    router_dt = dtype.bf16 if proj == dtype.u4g64 else proj
+    n_layers = deploy.layers or c.layers
+    n_experts = deploy.experts or c.experts
+    top_k = min(c.top_k, n_experts)
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, proj),
+        head = linear(c.hidden, c.vocab, proj),
+        layers = [decoder_layer(l, c, n_experts, top_k, router_dt, proj, experts_dt, deploy.kv) for l in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        positions = inputs.positions()
+        routes = inputs.adapter_routes()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, routes)
+        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# How an InfiX-V1 checkpoint is laid out (Hugging Face `model.layers.`).
+
+def checkpoints(m):
+    c = m.spec
+    moe_layers = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
+    n_experts = len(moe_layers[0].bias) if moe_layers else c.experts
+
+    states = {
+        "hidden_size": c.hidden,
+        "num_hidden_layers": len(m.layers),
+        "n_routed_experts": n_experts,
+        "swa_head_dim": c.swa_qk_dim,
+    }
+
+    def read(reads, m):
+        reads.read(m.embed, "model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.norm.weight")
+        reads.read(m.head, "lm_head.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            a = w.attn
+            reads.read(a.q, n("self_attn.q_proj.weight"))
+            reads.read(a.k, n("self_attn.k_proj.weight"))
+            reads.read(a.v, n("self_attn.v_proj.weight"))
+            reads.read(a.o, n("self_attn.o_proj.weight"))
+            reads.read(a.q_norm.w, n("self_attn.q_norm.weight"))
+            reads.read(a.k_norm.w, n("self_attn.k_norm.weight"))
+            reads.read(a.sinks, n("self_attn.softmax_offset"))
+            f = w.mlp
+            if not hasattr(f, "router"):
+                reads.read(f.gate, n("mlp.gate_proj.weight"))
+                reads.read(f.up, n("mlp.up_proj.weight"))
+                reads.read(f.down, n("mlp.down_proj.weight"))
+            else:
+                reads.read(f.router, n("mlp.gate.weight"))
+                reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
+                if has(n("mlp.experts.gate_proj.weight")):
+                    reads.read(f.gate, n("mlp.experts.gate_proj.weight"))
+                    reads.read(f.up, n("mlp.experts.up_proj.weight"))
+                    reads.read(f.down, n("mlp.experts.down_proj.weight"))
+                else:
+                    def stack_e(bank, leaf):
+                        names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
+                        dims = list(bank.shape)
+                        if bank.cut_axis != None:
+                            dims[bank.cut_axis] = -1
+                        reads.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
+                    stack_e(f.gate, "gate_proj")
+                    stack_e(f.up, "up_proj")
+                    stack_e(f.down, "down_proj")
+                reads.read(f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
+                reads.read(f.shared.up, n("mlp.shared_experts.up_proj.weight"))
+                reads.read(f.shared.down, n("mlp.shared_experts.down_proj.weight"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.softmax_offset"),
+            states = states,
+            extra = read,
+        ),
+    ]
