@@ -25,6 +25,9 @@ pub enum Error {
     #[error("impossible submission: {0}")]
     Impossible(String),
 
+    #[error("model does not fit in device memory: {0}")]
+    ModelFit(String),
+
     /// An impossible submission for where state lies: `chunks` (logical
     /// chunk ids) hold state where the engine will not read or write it
     /// (inside the activation's carve). Refused before anything was read

@@ -9,10 +9,11 @@ pub enum Fault {
 
     Deviceless,
 
-    /// The system would not back `bytes` more: memory it is short of, not a
-    /// load's arithmetic.
+    /// A heap for `bytes` more was not made; `why` says who declined it (Metal or
+    /// the arena's budget). Pool setup reports a device error; the serving mapper reports exhaustion.
     Refused {
         bytes: u64,
+        why: String,
     },
 
     Device {
@@ -170,9 +171,12 @@ pub enum Fault {
         entrypoint: &'static str,
         stamp: &'static str,
     },
-    /// The state pool does not seat one working set beside the widest
-    /// fire's activation under the device's allowance: the load's fit.
-    FitShort(engine::chunk::FitShort),
+    /// The load does not fit the allowance: the state pool beside the widest fire, the
+    /// buffers' tile padding, or final admission. `retry_narrower` asks for a narrower fire.
+    FitShort {
+        reason: String,
+        retry_narrower: bool,
+    },
 
     Backing {
         step: &'static str,
@@ -249,9 +253,7 @@ impl Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused { bytes } => {
-                write!(f, "the system would not back {bytes} bytes more")
-            }
+            Self::Refused { why, .. } => write!(f, "{why}"),
             Self::Deviceless => write!(
                 f,
                 "this build has no Metal in it: the target is not an Apple one, so the \
@@ -462,7 +464,7 @@ impl fmt::Display for Fault {
                  this key is one the load's walk does not reach, and the fire is refused rather \
                  than compiled while serving"
             ),
-            Self::FitShort(short) => write!(f, "{short}"),
+            Self::FitShort { reason, .. } => write!(f, "{reason}"),
         }
     }
 }

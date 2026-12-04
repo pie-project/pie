@@ -217,7 +217,7 @@ fn fault(fault: Fault) -> Error {
     match fault {
         Fault::Deviceless | Fault::Device { .. } => Error::Device(fault.to_string()),
         Fault::TierFull(_) => Error::TierFull(fault.to_string()),
-        Fault::Refused { bytes } => Error::Exhausted {
+        Fault::Refused { bytes, .. } => Error::Exhausted {
             resource: "device memory",
             wanted: bytes,
             available: 0,
@@ -263,7 +263,8 @@ fn fault(fault: Fault) -> Error {
             chunks: vec![logical],
             reason: fault.to_string(),
         },
-        Fault::Residency(_) | Fault::FitShort(_) => Error::Impossible(fault.to_string()),
+        Fault::FitShort { reason, .. } => Error::ModelFit(reason),
+        Fault::Residency(_) => Error::Impossible(fault.to_string()),
     }
 }
 
@@ -619,11 +620,12 @@ impl Engine for Metal {
         };
         let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
 
-        let (working_set, outside, caches) = {
+        let (working_set, outside, others, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.working_set(),
                 device.allocated(),
+                device.others_allocated(),
                 // The weight cache runs where the queue keeps a residency set.
                 device
                     .hold_resident(std::iter::empty(), true)
@@ -670,7 +672,7 @@ impl Engine for Metal {
         // refuses, and the widest fire halves until it fits, once at load
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
-        let mut cut: Option<engine::chunk::FitShort> = None;
+        let mut cut = None;
         let mut shell = loop {
             let mut prepared = loop {
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool) / 2;
@@ -738,22 +740,33 @@ impl Engine for Metal {
             };
             let scratch = prepared.arena_bytes();
 
-            accounting(weights, scratch).admit().map_err(fault)?;
+            accounting(weights, scratch).admit().map_err(|err| {
+                Error::ModelFit(format!(
+                    "{err}\nMetal memory in bytes: Pie before load {outside}, other GPU allocations \
+                     {others} (charged at final admission), estimated arena scratch {scratch}"
+                ))
+            })?;
 
             prepared
                 .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
             prepared.set_ane_cache(self.boot.cache.clone());
             match prepared.load_for_runtime() {
                 Ok(shell) => break shell,
-                Err(Fault::FitShort(short)) => {
+                Err(
+                    short @ Fault::FitShort {
+                        retry_narrower: true,
+                        ..
+                    },
+                ) => {
                     let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                     if narrower >= budgets.max_tokens {
-                        return Err(fault(Fault::FitShort(short)));
+                        return Err(fault(short));
                     }
                     cut = Some(short);
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }
+                Err(Fault::Refused { why, .. }) => return Err(Error::Device(why)),
                 Err(other) => return Err(fault(other)),
             }
         };

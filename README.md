@@ -96,6 +96,8 @@ pie run main.py -- --prompt "The capital of France is"
 pie-client submit --path main.py -- --prompt "The capital of France is"
 ```
 
+`pie serve` exits with status 3 when a model does not fit within the startup memory allowance.
+
 `pie serve` also speaks the
 [OpenAI](crates/builtins/inferlets/compat-openai),
 [Anthropic](crates/builtins/inferlets/compat-anthropic), and

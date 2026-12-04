@@ -202,3 +202,7 @@ pub fn derive_standalone(
     let gateway = gateway::Config::parse("").context("gateway defaults")?;
     Ok((controller, gateway, worker))
 }
+
+pub fn is_model_fit_error(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(engine::Error::ModelFit(_)))
+}
