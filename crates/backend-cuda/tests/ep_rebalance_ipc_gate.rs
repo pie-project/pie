@@ -16,6 +16,9 @@
 
 #![cfg(all(any(feature = "cuda", feature = "rocm"), unix))]
 
+#[path = "backend_cuda/common/norm_plane.rs"]
+mod norm_plane;
+
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -73,7 +76,7 @@ fn fnv(name: &str) -> u64 {
 }
 
 fn synth_values(name: &str, count: usize) -> Vec<u16> {
-    let norm = name.ends_with("norm");
+    let norm = norm_plane::is_norm_plane(name);
     let mut seed = fnv(name);
     (0..count)
         .map(|_| {

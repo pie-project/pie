@@ -69,7 +69,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
             other => panic!("`{}` is {other:?}, neither bf16 nor f32", param.name),
         };
         let count: usize = param.shape.iter().product::<u64>() as usize;
-        let norm = param.name.ends_with("norm");
+        let norm = crate::common::is_norm_plane(&param.name);
         let mut seed = fnv(&param.name);
         let mut bytes = Vec::with_capacity(count * if wide { 4 } else { 2 });
         for _ in 0..count {
