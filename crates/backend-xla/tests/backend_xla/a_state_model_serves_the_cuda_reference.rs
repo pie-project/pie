@@ -112,7 +112,7 @@ fn write_seeded(path: &std::path::Path, trace: &Trace) {
     for param in planes {
         let shape = poem::Weight::of_plane(param).shape;
         let count: usize = shape.iter().product::<u64>() as usize;
-        let norm = param.name.ends_with("norm");
+        let norm = crate::norm_plane::is_norm_plane(&param.name);
         let bits = seeded_bits(&param.name, count, trace);
         let mut at = 0usize;
         let mut next = || {

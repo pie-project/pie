@@ -104,7 +104,7 @@ pub fn write_checkpoint(path: &std::path::Path, trace: &poem_ir::Trace, seed: u6
     for param in planes {
         let shape = poem::Weight::of_plane(param).shape;
         let count = shape.iter().product::<u64>() as usize;
-        let norm = param.name.ends_with("norm");
+        let norm = crate::norm_plane::is_norm_plane(&param.name);
         let mut state = fnv(&param.name) ^ seed;
         let mut next = || {
             state = state

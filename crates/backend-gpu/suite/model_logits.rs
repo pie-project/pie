@@ -45,7 +45,7 @@ fn packed(dtype: Dtype) -> bool {
 /// The values of the bf16 plane `name` of `count` elements the fixture
 /// writes ([`write_checkpoint`]), as f32: what a host oracle reads for it.
 pub fn seeded_bf16(name: &str, count: usize) -> Vec<f32> {
-    let norm = name.ends_with("norm");
+    let norm = crate::norm_plane::is_norm_plane(name);
     let mut seed = fnv(name);
     (0..count)
         .map(|_| {
@@ -85,7 +85,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     for param in planes {
         let shape = poem::Weight::of_plane(param).shape;
         let count = shape.iter().product::<u64>() as usize;
-        let norm = param.name.ends_with("norm");
+        let norm = crate::norm_plane::is_norm_plane(&param.name);
         let mut seed = fnv(&param.name);
         let mut next = || {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);

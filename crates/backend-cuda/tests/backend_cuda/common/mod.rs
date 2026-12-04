@@ -3,7 +3,10 @@
 //! roundings their fixtures are seeded by.
 
 mod boot;
+#[path = "../../../../backend-gpu/suite/norm_plane.rs"]
+mod norm_plane;
 pub use boot::{POOL, boot};
+pub use norm_plane::{is_norm_plane, is_qk_norm_plane};
 
 /// FNV-1a of a plane's name: the seed its fixture's values are drawn by.
 pub fn fnv(name: &str) -> u64 {

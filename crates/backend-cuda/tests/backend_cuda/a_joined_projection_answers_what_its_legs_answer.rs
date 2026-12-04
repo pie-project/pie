@@ -69,8 +69,8 @@ fn scratch_root() -> &'static Path {
 /// flips: its joined trace answered 6 apart over a spread of 10 with its
 /// qkv write fused and with it unfused.
 fn values(name: &str, count: usize) -> Vec<u16> {
-    let norm = name.ends_with("norm");
-    let scale = if name.ends_with("q_norm") || name.ends_with("k_norm") {
+    let norm = crate::common::is_norm_plane(name);
+    let scale = if crate::common::is_qk_norm_plane(name) {
         0.25
     } else {
         1.0

@@ -8,5 +8,9 @@
 #[path = "../backend_cuda/common/boot.rs"]
 mod common;
 
+#[cfg(feature = "device")]
+#[path = "../../../backend-gpu/suite/norm_plane.rs"]
+mod norm_plane;
+
 mod golden_logits;
 mod two_models_exported_boot_a_clean_home_measuring_nothing;

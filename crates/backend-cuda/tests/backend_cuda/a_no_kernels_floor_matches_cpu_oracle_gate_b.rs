@@ -44,7 +44,7 @@ fn generate_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {
             other => panic!("unexpected param dtype {other:?} for {}", param.name),
         };
         let count: usize = param.shape.iter().product::<u64>() as usize;
-        let norm = param.name.ends_with("norm") || param.name.ends_with("norm.weight");
+        let norm = crate::common::is_norm_plane(&param.name);
         let mut seed = fnv(&param.name);
         let mut bytes = Vec::with_capacity(count * if wide { 4 } else { 2 });
         let mut f32_vals = Vec::with_capacity(count);
