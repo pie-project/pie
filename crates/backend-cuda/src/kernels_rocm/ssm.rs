@@ -11,7 +11,7 @@ pub use dyn_conv::dyn_conv;
 pub enum FoldKernel {
     Conv1d,
     GatedDelta,
-    Mamba2,
+    Mamba2 { head_dim: u32 },
     Kda { head_dim: u32 },
 }
 
