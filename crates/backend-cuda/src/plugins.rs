@@ -4870,7 +4870,6 @@ fn populate_tuning_snapshot(
             ("gemm_narrow_n", t.gemm_narrow_n),
             ("gemm_bf16_split_from", t.gemm_bf16_split_from),
             ("gemm_tc5_raster", t.gemm_tc5_raster),
-            ("gemm_tc5_split_tickets", t.gemm_tc5_split_tickets),
             ("gemm_fp8_gemv_until", t.gemm_fp8_gemv_until),
             ("gemm_fp8_wide_from", t.gemm_fp8_wide_from),
             ("gemm_fp8_mma_gemv_until", t.gemm_fp8_mma_gemv_until),
@@ -5975,7 +5974,7 @@ pub(crate) const fn rs_takes_for_test(step_window: bool, extended: bool, buffere
     rs_takes(step_window, extended, buffered)
 }
 
-/// `TICKETS(count)`: the context's stream-scoped zeroed device tickets scratch.
+/// `TICKETS(count)`: the context's device tickets scratch.
 #[cfg(feature = "device")]
 fn tickets(run: &Run<'_>, count: u32) -> std::result::Result<u64, KernelError> {
     #[cfg(feature = "rocm")]
@@ -5986,10 +5985,11 @@ fn tickets(run: &Run<'_>, count: u32) -> std::result::Result<u64, KernelError> {
     }
     #[cfg(not(feature = "rocm"))]
     {
-        run.ctx()
-            .scratch_stream_zeroed("poem.tickets", "poem.tickets", count as usize * 4)
-            .map(|ptr| ptr as u64)
-            .map_err(crate::error::kernel)
+        let _ = (run, count);
+        Err(KernelError::Backend {
+            op: "poem.tickets",
+            detail: "TICKETS is not served on CUDA".to_owned(),
+        })
     }
 }
 
@@ -9258,23 +9258,15 @@ mod sm_tma_safeguards {
             });
         }
 
-        // 9. linear.matmul SM100 tcgen05 (BF16 dense + TMA_NULL, MXFP4 16U4_ALIGN16B, FP8)
+        // 9. linear.matmul SM100 tcgen05 (MXFP4 16U4_ALIGN16B, FP8)
         for (label, w_dt, qmode, act_gran, w_gran, min_tma) in [
-            (
-                "linear.matmul SM100 BF16 tc5",
-                Dtype::Bf16,
-                "",
-                0u32,
-                0u32,
-                2usize,
-            ),
             (
                 "linear.matmul SM100 MXFP4 tc5 16U4_ALIGN16B",
                 Dtype::Mxfp4,
                 "mxfp4_e4m3",
-                32,
-                32,
-                4,
+                32u32,
+                32u32,
+                4usize,
             ),
             (
                 "linear.matmul SM100 FP8 tc5",
@@ -9297,9 +9289,6 @@ mod sm_tma_safeguards {
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
             c.attrs
                 .insert("quant_mode".into(), BoundAttr::Str(qmode.into()));
-            if qmode.is_empty() {
-                c.attrs.insert("tc5_bf16".into(), BoundAttr::Bool(true));
-            }
             c.attrs.insert("act_gran".into(), BoundAttr::U32(act_gran));
             c.attrs.insert("w_gran".into(), BoundAttr::U32(w_gran));
             cases.push(TmaCase {
@@ -9823,7 +9812,7 @@ mod sm_tma_safeguards {
             }
         }
 
-        // 3. Dense BF16 `linear.matmul` on SM100 without `tc5_bf16` preserves `blas_gemm`.
+        // 3. Dense BF16 `linear.matmul` on SM100 stays on `blas_gemm`.
         let mut mm = CallSnapshot {
             symbol: "linear.matmul".into(),
             bucket_rows: 128,
@@ -9837,7 +9826,7 @@ mod sm_tma_safeguards {
             .expect("dense BF16 matmul configures on SM100");
         assert!(
             matches!(p_mm.passes.as_slice(), [PassOp::BlasGemm(_)]),
-            "dense BF16 matmul without tc5_bf16 must stay on blas_gemm, got {:?}",
+            "dense BF16 matmul must stay on blas_gemm, got {:?}",
             p_mm.passes
         );
 

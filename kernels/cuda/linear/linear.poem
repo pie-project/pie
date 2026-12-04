@@ -155,7 +155,7 @@ def _matmul_moe_route_bf16(call, dev):
 
     # SM100 tcgen05 2-TMA cluster gate (`route_sm100.cu::pie_moe_gate_tc5`).
     gate_until = call.tuning("gate_tc5_until", 0)
-    logits_bf16 = call.attr("logits_bf16", call.attr("5", True))
+    logits_bf16 = call.attr("logits_bf16", True)
     if (
         dev.tcgen05
         and gate_until > 0
@@ -616,22 +616,19 @@ def _next_pow2(n):
             p = p * 2
     return p
 
-def _tc5_atoms_k(kind_code, gran):
-    if kind_code == 0 or kind_code == 1:
-        return 0
-    stage_k = 256 if kind_code == 3 else 128
-    a = (stage_k // gran) // 4
+def _tc5_atoms_k(gran):
+    a = (128 // gran) // 4
     return a if a > 0 else 1
 
-def _tc5_smem_bytes(kind_code, gran_p, gran_q, swap, pair, bn, stages):
+def _tc5_smem_bytes(gran_p, gran_q, swap, pair, bn, stages):
     ctas = 2 if pair else 1
-    boxes = 2 if (kind_code >= 2 and swap) else 1
+    boxes = 2 if swap else 1
     p_tile = 128 * 128 * boxes
     stage = (
         p_tile
         + (bn // ctas) * 128 * boxes
-        + _tc5_atoms_k(kind_code, gran_p) * boxes * 512
-        + _tc5_atoms_k(kind_code, gran_q) * boxes * ((bn + 127) // 128) * 512
+        + _tc5_atoms_k(gran_p) * boxes * 512
+        + _tc5_atoms_k(gran_q) * boxes * ((bn + 127) // 128) * 512
     )
     out = ((stages * stage + 127) // 128) * 128
     out = ((out + 1023) // 1024) * 1024
@@ -668,24 +665,13 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
         return None
     if n % 8 != 0 or k <= 0:
         return None
-    if quant_mode == "":
-        if k % 8 != 0:
-            return None
-        kind_code = 0
-        act_fmt = 1
-        w_fmt = 1
-        act_gran = 128
-        w_gran = 128
-        stage_k_base = 64
-    elif quant_mode == "mxfp4_e4m3":
+    if quant_mode == "mxfp4_e4m3":
         act_gran = call.attr("act_gran", 128)
         w_gran = call.attr("w_gran", 32)
         if (act_gran != 32 and act_gran != 128) or w_gran != 32 or k % 128 != 0:
             return None
-        kind_code = 2
         act_fmt = 0
         w_fmt = 5
-        stage_k_base = 128
     elif quant_mode == "fp8_e4m3":
         act_gran = call.attr("act_gran", 128)
         w_gran = call.attr("w_gran", act_gran)
@@ -693,10 +679,8 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
             return None
         if k % act_gran != 0 or k % 16 != 0:
             return None
-        kind_code = 2
         act_fmt = 0
         w_fmt = 0
-        stage_k_base = 128
     else:
         return None
 
@@ -728,13 +712,13 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
 
     stages = 2
     for s in [8, 7, 6, 5, 4, 3, 2]:
-        if _tc5_smem_bytes(kind_code, gran_p, gran_q, swap, pair, bn, s) <= 232448:
+        if _tc5_smem_bytes(gran_p, gran_q, swap, pair, bn, s) <= 232448:
             stages = s
             break
-    smem = _tc5_smem_bytes(kind_code, gran_p, gran_q, swap, pair, bn, stages)
+    smem = _tc5_smem_bytes(gran_p, gran_q, swap, pair, bn, stages)
 
-    boxes = 2 if (kind_code >= 2 and swap) else 1
-    steps_k = (k + stage_k_base * boxes - 1) // (stage_k_base * boxes)
+    boxes = 2 if swap else 1
+    steps_k = (k + 128 * boxes - 1) // (128 * boxes)
     slots = sms // ctas
     if slots < 1:
         slots = 1
@@ -749,80 +733,66 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
         raster = 8
 
     passes = []
-    if quant_mode == "":
-        xq_off = 0
-        part_off = 0
-        use_tickets = splits > 1 and m <= call.tuning("gemm_tc5_split_tickets", 0)
-        scratch_bytes = slab * 4 * splits if splits > 1 else 0
-        zeroed_bytes = 0
-        act_box_rows = (bn // ctas) if swap else 128
-        w_box_rows = 128 if swap else (bn // ctas)
-        map_act = TMA_MAP("act", 0, [k, m, 0], [64, act_box_rows, 1], [k * 2, 0], dtype.bf16, swizzle = 128)
-        map_w = TMA_MAP("w", 0, [k, n, 0], [64, w_box_rows, 1], [k * 2, 0], dtype.bf16, swizzle = 128)
-        map_sfp = TMA_NULL
-        map_sfq = TMA_NULL
+    xq_off = 0
+    part_off = _align256(m * k)
+    scratch_bytes = part_off + (slab * 4 * splits if splits > 1 else 0)
+    zeroed_bytes = _atom_bytes(m, k, act_gran)
+    lanes = m * (k // act_gran) * (act_gran // 8)
+    threads_q = ((lanes + 31) // 32) * 32
+    passes.append(
+        launch(
+            source = "cuda/linear/act_quant.cu",
+            entry = "::pie::linear::act_quant_e4m3_v8<0, {}, false>".format(act_gran),
+            grid = [(threads_q + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            programmatic = pdl,
+            args = [
+                IN("act", offset = False),
+                NULL_PTR,
+                i32_val(0),
+                SCRATCH_AT(xq_off),
+                ZEROED_SCRATCH,
+                NULL_PTR,
+                i32_val(m),
+                i32_val(k),
+                i32_val(1),
+            ],
+        )
+    )
+    act_box_rows = (bn // ctas) if swap else 128
+    w_box_rows = 128 if swap else (bn // ctas)
+    map_act = TMA_MAP(
+        "SCRATCH", 0, [k, m, 0], [128, act_box_rows, 1], [k, 0], dtype.u8,
+        swizzle = 128, byte_offset = xq_off,
+    )
+    if quant_mode == "mxfp4_e4m3":
+        map_w = TMA_MAP(
+            "w", 0, [k, n, 0], [128, w_box_rows, 1], [k // 2, 0], dtype.u8,
+            swizzle = 128, tma_fmt = "16u4_align16b",
+        )
     else:
-        xq_off = 0
-        part_off = _align256(m * k)
-        use_tickets = False
-        scratch_bytes = part_off + (slab * 4 * splits if splits > 1 else 0)
-        zeroed_bytes = _atom_bytes(m, k, act_gran)
-        lanes = m * (k // act_gran) * (act_gran // 8)
-        threads_q = ((lanes + 31) // 32) * 32
-        passes.append(
-            launch(
-                source = "cuda/linear/act_quant.cu",
-                entry = "::pie::linear::act_quant_e4m3_v8<0, {}, false>".format(act_gran),
-                grid = [(threads_q + 255) // 256, 1, 1],
-                block = [256, 1, 1],
-                programmatic = pdl,
-                args = [
-                    IN("act", offset = False),
-                    NULL_PTR,
-                    i32_val(0),
-                    SCRATCH_AT(xq_off),
-                    ZEROED_SCRATCH,
-                    NULL_PTR,
-                    i32_val(m),
-                    i32_val(k),
-                    i32_val(1),
-                ],
-            )
+        map_w = TMA_MAP(
+            "w", 0, [k, n, 0], [128, w_box_rows, 1], [k, 0], dtype.u8,
+            swizzle = 128,
         )
-        act_box_rows = (bn // ctas) if swap else 128
-        w_box_rows = 128 if swap else (bn // ctas)
-        map_act = TMA_MAP(
-            "SCRATCH", 0, [k, m, 0], [128, act_box_rows, 1], [k, 0], dtype.u8,
-            swizzle = 128, byte_offset = xq_off,
-        )
-        if quant_mode == "mxfp4_e4m3":
-            map_w = TMA_MAP(
-                "w", 0, [k, n, 0], [128, w_box_rows, 1], [k // 2, 0], dtype.u8,
-                swizzle = 128, tma_fmt = "16u4_align16b",
-            )
-        else:
-            map_w = TMA_MAP(
-                "w", 0, [k, n, 0], [128, w_box_rows, 1], [k, 0], dtype.u8,
-                swizzle = 128,
-            )
-        a_along = (((k + act_gran - 1) // act_gran) + 3) // 4
-        a_atoms_k = _tc5_atoms_k(kind_code, act_gran)
-        a_row_blocks = ((bn + 127) // 128) if swap else 1
-        map_sf_act = TMA_MAP(
-            "ZEROED_SCRATCH", 0, [128, a_along, (m + 127) // 128],
-            [128, a_atoms_k * boxes, a_row_blocks], [512, a_along * 512], dtype.u32, swizzle = 0,
-        )
-        w_along = (((k + w_gran - 1) // w_gran) + 3) // 4
-        w_atoms_k = _tc5_atoms_k(kind_code, w_gran)
-        w_row_blocks = 1 if swap else ((bn + 127) // 128)
-        sf_w_slot = "scales" if call.has("scales") else "w"
-        sf_w_plane = 0 if call.has("scales") else 1
-        map_sf_w = TMA_MAP(
-            sf_w_slot, sf_w_plane, [128, w_along, (n + 127) // 128],
-            [128, w_atoms_k * boxes, w_row_blocks], [512, w_along * 512], dtype.u32, swizzle = 0,
-        )
-        map_sfp = map_sf_w if swap else map_sf_act
-        map_sfq = map_sf_act if swap else map_sf_w
+    a_along = (((k + act_gran - 1) // act_gran) + 3) // 4
+    a_atoms_k = _tc5_atoms_k(act_gran)
+    a_row_blocks = ((bn + 127) // 128) if swap else 1
+    map_sf_act = TMA_MAP(
+        "ZEROED_SCRATCH", 0, [128, a_along, (m + 127) // 128],
+        [128, a_atoms_k * boxes, a_row_blocks], [512, a_along * 512], dtype.u32, swizzle = 0,
+    )
+    w_along = (((k + w_gran - 1) // w_gran) + 3) // 4
+    w_atoms_k = _tc5_atoms_k(w_gran)
+    w_row_blocks = 1 if swap else ((bn + 127) // 128)
+    sf_w_slot = "scales" if call.has("scales") else "w"
+    sf_w_plane = 0 if call.has("scales") else 1
+    map_sf_w = TMA_MAP(
+        sf_w_slot, sf_w_plane, [128, w_along, (n + 127) // 128],
+        [128, w_atoms_k * boxes, w_row_blocks], [512, w_along * 512], dtype.u32, swizzle = 0,
+    )
+    map_sfp = map_sf_w if swap else map_sf_act
+    map_sfq = map_sf_act if swap else map_sf_w
 
     map_p = map_w if swap else map_act
     map_q = map_act if swap else map_w
@@ -837,8 +807,8 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
     passes.append(
         launch(
             source = "cuda/linear/gemm_sm100.cu",
-            entry = "::pie::linear::pie_tc5_gemm<{}, {}, {}, {}, {}, {}, {}, {}, {}, 0, 0, 0, 0>".format(
-                kind_code, fmt_p, fmt_q, gran_p, gran_q, bn, stages, swap_i, ctas,
+            entry = "::pie::linear::pie_tc5_gemm<2, {}, {}, {}, {}, {}, {}, {}, {}, 0, 0, 0, 0>".format(
+                fmt_p, fmt_q, gran_p, gran_q, bn, stages, swap_i, ctas,
             ),
             grid = [grid, 1, 1],
             block = [224, 1, 1],
@@ -882,7 +852,7 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
                 NULL_PTR,
                 i32_val(raster),
                 u64_val(slab),
-                TICKETS(ctas * tiles) if use_tickets else NULL_PTR,
+                NULL_PTR,
                 i32_val(0),
                 i32_val(0),
                 i32_val(1028),
@@ -898,7 +868,7 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
             ],
         )
     )
-    if splits > 1 and (not use_tickets):
+    if splits > 1:
         quads = (m * n) // 4
         passes.append(
             launch(
@@ -919,7 +889,7 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
         )
     return plan(passes = passes, scratch_bytes = scratch_bytes, zeroed_bytes = zeroed_bytes)
 
-# 1. linear.matmul (SM100 tcgen05 dense BF16 & MXFP4/FP8; dense BF16 / F32-out / LmHead via blas_gemm; F32 via lane_gemm)
+# 1. linear.matmul (SM100 tcgen05 MXFP4/FP8; dense BF16 / F32-out / LmHead via blas_gemm; F32 via lane_gemm)
 def _linear_matmul_bf16(call, dev):
     if not call.has("act") or not call.has("w") or not call.has("y"):
         return None
@@ -946,10 +916,6 @@ def _linear_matmul_bf16(call, dev):
     if y_dt == dtype.f32:
         return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "f32_out")])
     if y_dt == dtype.bf16:
-        if call.attr("tc5_bf16", False):
-            tc5 = _tc5_gemm_plan(call, dev, m, n, k, "")
-            if tc5 != None:
-                return tc5
         return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "bf16")])
     return None
 
