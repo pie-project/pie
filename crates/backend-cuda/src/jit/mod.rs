@@ -77,9 +77,7 @@ pub fn headers_digest() -> [u8; 32] {
 pub fn gpu_arch_flag(sm_major: u32, sm_minor: u32, arch_accelerated: bool) -> String {
     let base = format!("sm_{sm_major}{sm_minor}");
     #[cfg(not(feature = "rocm"))]
-    if arch_accelerated
-        && let Some(twin) = crate::kernels_cuda::jit::specific_of(&base)
-    {
+    if arch_accelerated && let Some(twin) = crate::kernels_cuda::jit::specific_of(&base) {
         return twin;
     }
     #[cfg(feature = "rocm")]

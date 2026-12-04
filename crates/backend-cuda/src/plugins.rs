@@ -2272,10 +2272,7 @@ impl LoadedPacks {
             };
             #[cfg(feature = "rocm")]
             let configured_smem = 0u32;
-            funcs.insert(
-                entry.clone(),
-                LoadedFunc::new(func, configured_smem, false),
-            );
+            funcs.insert(entry.clone(), LoadedFunc::new(func, configured_smem, false));
         }
 
         self.modules.insert(mod_key, LoadedModule { module, funcs });
@@ -5101,8 +5098,7 @@ fn build_call_snapshot_from_run(
                         BoundAttr::Str(format!("{:?}", pool.keys.dtype).to_lowercase()),
                     ),
                 ];
-                let values_dt =
-                    BoundAttr::Str(format!("{:?}", pool.values.dtype).to_lowercase());
+                let values_dt = BoundAttr::Str(format!("{:?}", pool.values.dtype).to_lowercase());
                 for (k, v) in kv_pairs {
                     // Always record per-slot `{slot}_kv_*` so dual-KV ops
                     // (`fused.pool_attention`) never overwrite `cache` with `entries`.
@@ -5621,7 +5617,8 @@ fn hash_primitive_call(
                 1u8.hash(&mut h);
                 if run.resolvable(*vid) {
                     let t = run.tensor(*vid);
-                    let (rows, cols, backing) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
+                    let (rows, cols, backing) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1
+                    {
                         (1, t.rows, 1)
                     } else {
                         (t.rows, t.width, run.backing_rows(*vid))
@@ -5832,16 +5829,7 @@ fn resolve_tma_map_target(
         }
         tbl.window.0
     } else {
-        resolve_tma_base_ptr(
-            run,
-            call,
-            slots,
-            slot,
-            plane,
-            scratch_ptr,
-            zeroed_ptr,
-            meta,
-        )
+        resolve_tma_base_ptr(run, call, slots, slot, plane, scratch_ptr, zeroed_ptr, meta)
     };
     if base == 0 {
         return None;
@@ -9056,26 +9044,40 @@ mod sm_tma_safeguards {
             c.attrs.insert("top_k".into(), BoundAttr::U32(0));
             c.attrs.insert("rotated".into(), BoundAttr::Bool(false));
             // Distinct `cache` and `entries` pool attributes (including compact entries).
-            c.attrs.insert("cache_kv_page_size".into(), BoundAttr::U32(16));
-            c.attrs.insert("cache_kv_seq_stride".into(), BoundAttr::U32(512));
+            c.attrs
+                .insert("cache_kv_page_size".into(), BoundAttr::U32(16));
+            c.attrs
+                .insert("cache_kv_seq_stride".into(), BoundAttr::U32(512));
             c.attrs
                 .insert("cache_kv_layout_hnd".into(), BoundAttr::Bool(false));
-            c.attrs.insert("cache_kv_packed".into(), BoundAttr::Bool(true));
+            c.attrs
+                .insert("cache_kv_packed".into(), BoundAttr::Bool(true));
             c.attrs
                 .insert("cache_kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-            c.attrs.insert("cache_kv_cells".into(), BoundAttr::U32(8192));
             c.attrs
-                .insert("cache_kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
-            c.attrs.insert("entries_kv_page_size".into(), BoundAttr::U32(16));
-            c.attrs.insert("entries_kv_seq_stride".into(), BoundAttr::U32(128));
+                .insert("cache_kv_cells".into(), BoundAttr::U32(8192));
+            c.attrs.insert(
+                "cache_kv_page_stride_k_elems".into(),
+                BoundAttr::U32(16 * 512),
+            );
+            c.attrs
+                .insert("entries_kv_page_size".into(), BoundAttr::U32(16));
+            c.attrs
+                .insert("entries_kv_seq_stride".into(), BoundAttr::U32(128));
             c.attrs
                 .insert("entries_kv_layout_hnd".into(), BoundAttr::Bool(false));
-            c.attrs.insert("entries_kv_packed".into(), BoundAttr::Bool(true));
             c.attrs
-                .insert("entries_kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-            c.attrs.insert("entries_kv_cells".into(), BoundAttr::U32(4096));
+                .insert("entries_kv_packed".into(), BoundAttr::Bool(true));
+            c.attrs.insert(
+                "entries_kv_keys_dtype".into(),
+                BoundAttr::Str("bf16".into()),
+            );
             c.attrs
-                .insert("entries_kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+                .insert("entries_kv_cells".into(), BoundAttr::U32(4096));
+            c.attrs.insert(
+                "entries_kv_page_stride_k_elems".into(),
+                BoundAttr::U32(16 * 128),
+            );
             c.tuning
                 .insert("compressed_decode_until".into(), BoundAttr::U32(64));
             cases.push(TmaCase {
@@ -9331,8 +9333,7 @@ mod sm_tma_safeguards {
                 .insert("kv_seq_stride".into(), BoundAttr::U32(8 * 128));
             c.attrs.insert("max_lanes".into(), BoundAttr::U32(128));
             c.attrs.insert("fire_lanes".into(), BoundAttr::U32(1));
-            c.tuning
-                .insert("prefill_tc5".into(), BoundAttr::Bool(true));
+            c.tuning.insert("prefill_tc5".into(), BoundAttr::Bool(true));
             cases.push(TmaCase {
                 label: "attn.paged SM100 tcgen05 prefill (captured lanes:None)",
                 symbol: "attn.paged",
@@ -9382,7 +9383,9 @@ mod sm_tma_safeguards {
             .iter()
             .map(|arg| match arg {
                 LaunchArg::TmaMap { .. } | LaunchArg::TmaNull => 128,
-                LaunchArg::StateRows { .. } => core::mem::size_of::<crate::kernels_cuda::StateRows>(),
+                LaunchArg::StateRows { .. } => {
+                    core::mem::size_of::<crate::kernels_cuda::StateRows>()
+                }
                 LaunchArg::ConstU32(_)
                 | LaunchArg::ConstI32(_)
                 | LaunchArg::ConstF32(_)
@@ -9724,8 +9727,7 @@ mod sm_tma_safeguards {
                     })
                     .collect::<Vec<_>>()
             );
-            let (tma_count, has_memset) =
-                verify_tma_and_param_pack(case.label, &case.dev, &plan);
+            let (tma_count, has_memset) = verify_tma_and_param_pack(case.label, &case.dev, &plan);
             assert!(
                 tma_count >= case.expect_tma_maps,
                 "[{}] expected >= {} TmaMap args, got {tma_count}",
@@ -9884,12 +9886,8 @@ mod sm_tma_safeguards {
                 continue;
             };
             let tr = dep.trace(poem_ir::Platform::Cuda);
-            let tr = poem_compiler::fuse::select::annotate_specs_where(
-                tr,
-                &catalog,
-                |_| true,
-                &empty,
-            );
+            let tr =
+                poem_compiler::fuse::select::annotate_specs_where(tr, &catalog, |_| true, &empty);
             for cover in &tr.covers {
                 for cand in &cover.candidates {
                     let Some(call) = cand.call.as_ref() else {
@@ -10021,7 +10019,9 @@ mod sm_tma_safeguards {
             );
             for (entry, expected_sizes) in entries {
                 let mangled = unit.lowered_names.get(entry).unwrap_or_else(|| {
-                    panic!("NVRTC did not resolve lowered symbol `{entry}` in `{stripped}` ({arch})")
+                    panic!(
+                        "NVRTC did not resolve lowered symbol `{entry}` in `{stripped}` ({arch})"
+                    )
                 });
                 let kparams = elf_kparam_sizes(&unit.cubin, mangled).unwrap_or_else(|| {
                     panic!(
