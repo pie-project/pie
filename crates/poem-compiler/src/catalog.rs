@@ -995,7 +995,9 @@ mod lb1_tests {
     use super::*;
 
     #[test]
-    fn route_hints_are_disabled_on_all_platforms_for_deepseek_and_glm5() {
+    fn route_hints_are_emitted_only_where_a_backend_reads_them() {
+        // Metal streams a layer's predicted experts ahead (LB-1): its traces
+        // carry hints; no other platform reads one, so none emits any.
         let mut checked = 0usize;
         for platform in [
             Platform::Metal,
@@ -1020,11 +1022,15 @@ mod lb1_tests {
                         )
                     })
                     .count();
-                assert_eq!(
-                    hinted, 0,
-                    "{} on {platform:?} must not emit MoeRoute hints (LB-1)",
-                    dep.name
-                );
+                if platform == Platform::Metal {
+                    assert!(hinted > 0, "{} on Metal emits no MoeRoute hint", dep.name);
+                } else {
+                    assert_eq!(
+                        hinted, 0,
+                        "{} on {platform:?} must not emit MoeRoute hints (LB-1)",
+                        dep.name
+                    );
+                }
                 checked += 1;
             }
         }

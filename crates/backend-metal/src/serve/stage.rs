@@ -2755,7 +2755,7 @@ impl Shell {
             // experts seated before its select reads them: the routes come
             // back through the shared staging, as a host-bridged
             // collective's operand does.
-            let fill = super::expert_fill::PoolFill { pools: &self.pools };
+            let fill = super::expert_fill::PoolFill::new(&self.pools);
             let fills = self.pools.rings();
             let run = Run::new(
                 &sink,

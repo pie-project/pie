@@ -605,6 +605,129 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
 /// File fills with no host address: `(to, bytes)` for the pool to write.
 type Unhosted = (u64, Vec<u8>);
 
+/// A copy of fills from the serving file into pool chunks through their host
+/// addresses ([`Pools::hosted_copy`]), owning all it reads: it runs on the
+/// caller's thread or apart, and answers the entries no host address takes.
+pub(crate) struct HostedCopy {
+    fills: Vec<super::streamed::FileFills>,
+    bases: Vec<Option<Option<usize>>>,
+    chunk_bytes: u64,
+}
+
+impl HostedCopy {
+    fn run(self) -> Result<Vec<Unhosted>> {
+        const RUN: u64 = 64 << 20;
+        if self.fills.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (fills, bases, chunk_bytes) = (&self.fills[..], &self.bases, self.chunk_bytes);
+        let chunk_len = usize::try_from(chunk_bytes).unwrap_or(0);
+        // One group's entries; those with no host address come back as
+        // `(to, bytes)` for the pool to write.
+        let fill = |(group, runs): (&super::streamed::FileFills, &[super::streamed::FileRun]),
+                    bytes: &mut Vec<u8>|
+         -> Result<Vec<Unhosted>> {
+                let mut left = Vec::new();
+                let (mut window, mut held) = (0u64, 0u64);
+                for (at, run) in runs.iter().enumerate() {
+                    let len = usize::try_from(run.len).unwrap_or(usize::MAX);
+                    for entry in 0..run.count {
+                        let from = run.from + entry * run.len;
+                        let to = run.to + entry * run.stride;
+                        if from < window || from + run.len > window + held {
+                            // The window: from here through the runs that
+                            // follow on in the file (past at most the
+                            // group's `gap` of bytes between two), at most
+                            // `RUN` (or this run's rest, if longer).
+                            let mut end = run.from + run.bytes();
+                            for next in &runs[at + 1..] {
+                                if next.from < end
+                                    || next.from - end > group.gap
+                                    || next.from + next.bytes() - from > RUN
+                                {
+                                    break;
+                                }
+                                end = next.from + next.bytes();
+                            }
+                            group.read(from, end - from, bytes)?;
+                            (window, held) = (from, end - from);
+                        }
+                        let start = usize::try_from(from - window).unwrap_or(usize::MAX);
+                        let piece = &bytes[start..start + len];
+                        let within = usize::try_from(to % chunk_bytes).unwrap_or(usize::MAX);
+                        let physical = usize::try_from(to / chunk_bytes).unwrap_or(usize::MAX);
+                        match bases.get(physical).copied().flatten().flatten() {
+                            Some(base) if within + len <= chunk_len => {
+                                // SAFETY: `within + len` bytes inside the chunk
+                                // the address names, committed (`chunk_host`
+                                // admitted it), which no frame in flight reads;
+                                // each entry's bytes are its own (no other
+                                // entry of any group writes them).
+                                #[allow(unsafe_code)]
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        piece.as_ptr(),
+                                        (base as *mut u8).add(within),
+                                        len,
+                                    );
+                                }
+                            }
+                            _ => left.push((to, piece.to_vec())),
+                        }
+                    }
+                }
+                Ok(left)
+            };
+        // The reads go out together, not a group at a time: a fill is bound
+        // by the SSD's latency (a row block's few hundred bytes, an expert's
+        // pieces scattered in the file), which only reads in flight at once
+        // hide. Each group's runs are cut into consecutive parts, one a
+        // worker; runs that follow on in the file stay in one part, read
+        // through as one window. Past `THREADS` parts, a worker takes
+        // several in turn.
+        const THREADS: usize = 16;
+        let runs: usize = fills.iter().map(|group| group.runs.len()).sum();
+        let per_part = runs.div_ceil(THREADS).max(1);
+        let parts: Vec<(&super::streamed::FileFills, &[super::streamed::FileRun])> = fills
+            .iter()
+            .flat_map(|group| group.runs.chunks(per_part).map(move |runs| (group, runs)))
+            .collect();
+        let per = parts.len().div_ceil(THREADS).max(1);
+        let left: Vec<Result<Vec<Unhosted>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = parts
+                .chunks(per)
+                .map(|part| {
+                    scope.spawn(move || -> Result<Vec<Unhosted>> {
+                        let mut left = Vec::new();
+                        let mut bytes = Vec::new();
+                        for &piece in part {
+                            left.extend(fill(piece, &mut bytes)?);
+                        }
+                        Ok(left)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("a fill thread does not panic"))
+                .collect()
+        });
+        let mut unhosted = Vec::new();
+        for part in left {
+            unhosted.extend(part?);
+        }
+        Ok(unhosted)
+    }
+}
+
+/// Seated atoms whose bytes are still being copied in from the serving file
+/// ([`Pools::ring_prefetch`]): nothing reads their slots, nor seats the
+/// ring again, until [`Pools::land_prefetch`] takes it.
+pub(crate) struct Prefetch {
+    param: usize,
+    copy: std::thread::JoinHandle<Result<Vec<Unhosted>>>,
+}
+
 #[derive(Debug)]
 pub struct Pools {
     paging: Paging,
@@ -2543,6 +2666,65 @@ impl Pools {
     /// on the host, their address entries rewritten: before the commit is
     /// encoded. A shape the runtime names takes nothing here.
     pub fn ring_seat(&self, param: usize, atoms: &[u32], seq: u64, landed: u64) -> Result<()> {
+        let fills = self.ring_place(param, atoms, seq, landed)?;
+        let copy = std::time::Instant::now();
+        let _copied = CopyClock(copy);
+        let unhosted = self.hosted_copy(fills).run()?;
+        self.write_ring_unhosted(param, unhosted)
+    }
+
+    /// [`Pools::ring_seat`] with its copy left running apart: `atoms` are
+    /// seated now (their table entries name their slots) and their bytes
+    /// copied in from the serving file on a thread of their own, which
+    /// [`Pools::land_prefetch`] joins. Until then no slot it writes may be
+    /// read, nor the ring seated again. `None` where every atom was seated
+    /// already, or the ring holds no room past what commits in flight read:
+    /// a prefetch is a guess, and a guess that cannot seat seats nothing.
+    pub(crate) fn ring_prefetch(
+        &self,
+        param: usize,
+        atoms: &[u32],
+        seq: u64,
+        landed: u64,
+    ) -> Result<Option<Prefetch>> {
+        let fills = match self.ring_place(param, atoms, seq, landed) {
+            Ok(fills) => fills,
+            Err(Fault::RingShort { .. }) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        if fills.iter().all(|f| f.runs.is_empty()) {
+            return Ok(None);
+        }
+        let job = self.hosted_copy(fills);
+        let copy = std::thread::Builder::new()
+            .name("pie-prefetch".into())
+            .spawn(move || job.run())
+            .map_err(|e| Fault::Residency(format!("a prefetch's copy thread: {e}")))?;
+        Ok(Some(Prefetch { param, copy }))
+    }
+
+    /// Joins `prefetch`'s copy and writes the entries no host address took:
+    /// its slots then hold their atoms' bytes.
+    pub(crate) fn land_prefetch(&self, prefetch: Prefetch) -> Result<()> {
+        let copy = std::time::Instant::now();
+        let _copied = CopyClock(copy);
+        let unhosted = prefetch
+            .copy
+            .join()
+            .map_err(|_| Fault::Residency("a prefetch's copy thread panicked".into()))??;
+        self.write_ring_unhosted(prefetch.param, unhosted)
+    }
+
+    /// Seats `atoms` of ring-filled shape `param` for commit `seq`, every
+    /// commit through `landed` landed: the ring's bookkeeping and tables,
+    /// answering the fills from the serving file the newly seated atoms need.
+    fn ring_place(
+        &self,
+        param: usize,
+        atoms: &[u32],
+        seq: u64,
+        landed: u64,
+    ) -> Result<Vec<super::streamed::FileFills>> {
         let Some(cache) = self.cache_of(param) else {
             return Err(Fault::Unbound {
                 what: format!("param {param}, which no weight cache streams, seated by a commit"),
@@ -2556,45 +2738,46 @@ impl Pools {
         let book = std::time::Instant::now();
         let seated = cache.ring_seat(atoms, seq, landed, &lent_at)?;
         crate::diag::clock::BOOK_NS.fetch_add(book.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        let copy = std::time::Instant::now();
-        let _copied = CopyClock(copy);
         match seated {
             Ok(fills) => {
                 let bytes: u64 = fills.iter().flat_map(|f| &f.runs).map(|r| r.len * r.count).sum();
                 crate::diag::clock::COPY_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-                // A ring slot lies in the tables run, laid back to back, so
-                // one may cross a chunk's end: its bytes are written through
-                // the run's host spans, piece by piece, as the run's tables
-                // are (`Pools::run_table`).
-                for (to, bytes) in self.fill_hosted(&fills)? {
-                    let runs = self.pool.host_runs(to, bytes.len() as u64).map_err(|e| {
-                        Fault::Residency(format!(
-                            "{}: a ring slot's fill at pool byte {to} has no host span: {e}",
-                            cache.shape.name
-                        ))
-                    })?;
-                    for (done, len, host) in runs {
-                        let (done, len) = (done as usize, len as usize);
-                        // SAFETY: `len` bytes the pool maps on the host at
-                        // `host`, inside the ring slot, which no frame in
-                        // flight reads (the ring's fence).
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                bytes[done..done + len].as_ptr(),
-                                host.as_ptr(),
-                                len,
-                            );
-                        }
-                    }
-                }
-                Ok(())
+                Ok(fills)
             }
             Err(short) => Err(Fault::RingShort {
                 shape: cache.shape.name.clone(),
                 short,
             }),
         }
+    }
+
+    /// Writes a ring fill's entries no chunk host address took. A ring slot
+    /// lies in the tables run, laid back to back, so one may cross a chunk's
+    /// end: its bytes are written through the run's host spans, piece by
+    /// piece, as the run's tables are (`Pools::run_table`).
+    fn write_ring_unhosted(&self, param: usize, unhosted: Vec<Unhosted>) -> Result<()> {
+        for (to, bytes) in unhosted {
+            let runs = self.pool.host_runs(to, bytes.len() as u64).map_err(|e| {
+                Fault::Residency(format!(
+                    "param {param}: a ring slot's fill at pool byte {to} has no host span: {e}"
+                ))
+            })?;
+            for (done, len, host) in runs {
+                let (done, len) = (done as usize, len as usize);
+                // SAFETY: `len` bytes the pool maps on the host at `host`,
+                // inside the ring slot, which no frame in flight reads (the
+                // ring's fence).
+                #[allow(unsafe_code)]
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes[done..done + len].as_ptr(),
+                        host.as_ptr(),
+                        len,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The first of `atoms` the ring-filled shape `param` is streamed in
@@ -2862,17 +3045,20 @@ impl Pools {
     /// As [`Pools::fill_from_files`], through each chunk's host address
     /// alone: answers the entries no chunk host address takes.
     fn fill_hosted(&self, fills: &[super::streamed::FileFills]) -> Result<Vec<Unhosted>> {
-        const RUN: u64 = 64 << 20;
-        if fills.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.hosted_copy(fills.to_vec()).run()
+    }
+
+    /// The copy of `fills` through each chunk's host address, every address
+    /// resolved now: a job that holds nothing of the pools, so it may run
+    /// apart from them ([`Pools::ring_prefetch`]) while no slot it writes is
+    /// read or seated again.
+    fn hosted_copy(&self, fills: Vec<super::streamed::FileFills>) -> HostedCopy {
         let chunk_bytes = self.layout.chunk_bytes;
-        let chunk_len = usize::try_from(chunk_bytes).unwrap_or(0);
         // Every touched chunk's host address (as an integer, to cross
         // threads), or none where the chunk spans two of the sparse pool's
         // heaps.
         let mut bases: Vec<Option<Option<usize>>> = vec![None; self.layout.total_chunks as usize];
-        for group in fills {
+        for group in &fills {
             for run in &group.runs {
                 for to in [run.to, run.to + (run.count - 1) * run.stride] {
                     let physical = usize::try_from(to / chunk_bytes).unwrap_or(usize::MAX);
@@ -2889,102 +3075,11 @@ impl Pools {
                 }
             }
         }
-        let bases = &bases;
-        // One group's entries; those with no host address come back as
-        // `(to, bytes)` for the pool to write.
-        let fill = |(group, runs): (&super::streamed::FileFills, &[super::streamed::FileRun]),
-                    bytes: &mut Vec<u8>|
-         -> Result<Vec<Unhosted>> {
-                let mut left = Vec::new();
-                let (mut window, mut held) = (0u64, 0u64);
-                for (at, run) in runs.iter().enumerate() {
-                    let len = usize::try_from(run.len).unwrap_or(usize::MAX);
-                    for entry in 0..run.count {
-                        let from = run.from + entry * run.len;
-                        let to = run.to + entry * run.stride;
-                        if from < window || from + run.len > window + held {
-                            // The window: from here through the runs that
-                            // follow on in the file (past at most the
-                            // group's `gap` of bytes between two), at most
-                            // `RUN` (or this run's rest, if longer).
-                            let mut end = run.from + run.bytes();
-                            for next in &runs[at + 1..] {
-                                if next.from < end
-                                    || next.from - end > group.gap
-                                    || next.from + next.bytes() - from > RUN
-                                {
-                                    break;
-                                }
-                                end = next.from + next.bytes();
-                            }
-                            group.read(from, end - from, bytes)?;
-                            (window, held) = (from, end - from);
-                        }
-                        let start = usize::try_from(from - window).unwrap_or(usize::MAX);
-                        let piece = &bytes[start..start + len];
-                        let within = usize::try_from(to % chunk_bytes).unwrap_or(usize::MAX);
-                        let physical = usize::try_from(to / chunk_bytes).unwrap_or(usize::MAX);
-                        match bases.get(physical).copied().flatten().flatten() {
-                            Some(base) if within + len <= chunk_len => {
-                                // SAFETY: `within + len` bytes inside the chunk
-                                // the address names, committed (`chunk_host`
-                                // admitted it), which no frame in flight reads;
-                                // each entry's bytes are its own (no other
-                                // entry of any group writes them).
-                                #[allow(unsafe_code)]
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        piece.as_ptr(),
-                                        (base as *mut u8).add(within),
-                                        len,
-                                    );
-                                }
-                            }
-                            _ => left.push((to, piece.to_vec())),
-                        }
-                    }
-                }
-                Ok(left)
-            };
-        // The reads go out together, not a group at a time: a fill is bound
-        // by the SSD's latency (a row block's few hundred bytes, an expert's
-        // pieces scattered in the file), which only reads in flight at once
-        // hide. Each group's runs are cut into consecutive parts, one a
-        // worker; runs that follow on in the file stay in one part, read
-        // through as one window. Past `THREADS` parts, a worker takes
-        // several in turn.
-        const THREADS: usize = 16;
-        let runs: usize = fills.iter().map(|group| group.runs.len()).sum();
-        let per_part = runs.div_ceil(THREADS).max(1);
-        let parts: Vec<(&super::streamed::FileFills, &[super::streamed::FileRun])> = fills
-            .iter()
-            .flat_map(|group| group.runs.chunks(per_part).map(move |runs| (group, runs)))
-            .collect();
-        let per = parts.len().div_ceil(THREADS).max(1);
-        let left: Vec<Result<Vec<Unhosted>>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = parts
-                .chunks(per)
-                .map(|part| {
-                    scope.spawn(move || -> Result<Vec<Unhosted>> {
-                        let mut left = Vec::new();
-                        let mut bytes = Vec::new();
-                        for &piece in part {
-                            left.extend(fill(piece, &mut bytes)?);
-                        }
-                        Ok(left)
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("a fill thread does not panic"))
-                .collect()
-        });
-        let mut unhosted = Vec::new();
-        for part in left {
-            unhosted.extend(part?);
+        HostedCopy {
+            fills,
+            bases,
+            chunk_bytes,
         }
-        Ok(unhosted)
     }
 
     /// The residency the load seats its weights by before the runtime names

@@ -366,12 +366,12 @@ impl Input {
     }
 
     /// Whether the backend reads a router's hint of the experts the next
-    /// layer will take (to stream their weights ahead). No backend consumes
-    /// `MoeRoute.hint` today (`backend-cpu` rejects `hint: Some(_)`), so this
-    /// stays `false` until Tier-2 `Def::Bank` prefetch synthesis lands (N5).
+    /// layer will take, to stream their weights ahead: Metal seats a
+    /// layer's predicted experts while the device runs the layer before
+    /// (`backend-cpu` rejects `hint: Some(_)`; no other backend reads it).
     #[must_use]
     pub fn route_hints(&self) -> bool {
-        false
+        matches!(self.rec.platform(), Platform::Metal)
     }
 
     /// Whether a decode attention takes readout rows for its queries, each

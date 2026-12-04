@@ -1117,14 +1117,19 @@ def moe_flash(c, experts, top_k, is_hash, gate_dt, up_dt, down_dt, shared_dt, si
     def forward(s, x, ids, streams, following):
         if s.bias != None:
             hint = None
-            if (not single_pass and following != None and hasattr(following.mlp, "shared")
+            # The next layer's router over this layer's streams, mixed as
+            # the next layer would mix them were its attention to add
+            # nothing: a guess at its routes, as many experts as it takes
+            # (a single-pass mix reuses the previous gates, which a guess
+            # need not).
+            if (following != None and hasattr(following.mlp, "shared")
                     and following.mlp.bias != None):
                 hx, _, _, _ = following.mlp_mix(streams)
                 hx = following.mlp_norm(hx)
                 hint = ops.linear.moe_route(
                     following.mlp.router(hx),
                     following.mlp.bias.shape[0],
-                    16,
+                    top_k,
                     routing.predict(),
                     bias = following.mlp.bias,
                 )[0]

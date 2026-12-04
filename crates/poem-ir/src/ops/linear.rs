@@ -109,7 +109,8 @@ pub enum Linear {
     },
     /// A token's `top_k` of `experts`: each expert's score of `logits`
     /// (`bias` added before the pick where given, `scale` the per-expert gain
-    /// or post-scale, `hint` an earlier pick to keep), the picked experts in
+    /// or post-scale, `hint` the next routed layer's predicted experts, which
+    /// a backend may stream ahead and nothing computes with), the picked experts in
     /// `routes` and their weights; a hashed route reads its experts from
     /// `table` at the token's id instead.
     MoeRoute {

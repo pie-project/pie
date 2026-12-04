@@ -221,6 +221,54 @@ pub(crate) trait ExpertFill {
     /// Seats the blocks of table `param` the rows `ids` name, refusing by
     /// name where any is left without a slot.
     fn fill_rows(&self, param: usize, ids: &[i32]) -> std::result::Result<(), String>;
+    /// Starts seating `experts` (ascending, each once) of routed bank
+    /// `param` ahead of its select: a layer's predicted routes, seated
+    /// while the device runs what comes before. Nothing reads them until a
+    /// later fill, which lands it first. A fill that cannot prefetch does
+    /// nothing.
+    fn prefetch(&self, _param: usize, _experts: &[i32]) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Each hinted route's routes, mapped to its hint (the next routed layer's
+/// predicted experts), the bank that layer's first select reads and its
+/// experts: the next route of as many experts in the walk's order that a
+/// select reads, a layer's routes ahead of its selects.
+pub(crate) fn route_hints(nodes: &[Node]) -> std::collections::HashMap<u32, (ValueId, ValueId, u32)> {
+    use poem_ir::{Linear, Operation};
+    let mut routes: Vec<(ValueId, Option<ValueId>, u32)> = Vec::new();
+    let mut banks: std::collections::HashMap<u32, ValueId> = std::collections::HashMap::new();
+    for node in nodes {
+        match &node.op {
+            Operation::Linear(Linear::MoeRoute {
+                routes: r,
+                hint,
+                experts,
+                ..
+            }) => routes.push((*r, *hint, *experts)),
+            Operation::Linear(Linear::MoeSelect {
+                bank, routes: r, ..
+            }) => {
+                banks.entry(r.0).or_insert(*bank);
+            }
+            _ => {}
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for (at, &(r, hint, experts)) in routes.iter().enumerate() {
+        let Some(hint) = hint else { continue };
+        // A hint is itself a route's pick, feeding no select: the next
+        // layer's is the next route a select reads.
+        if let Some(bank) = routes[at + 1..]
+            .iter()
+            .filter(|(_, _, e)| *e == experts)
+            .find_map(|(next, _, _)| banks.get(&next.0))
+        {
+            out.insert(r.0, (hint, *bank, experts));
+        }
+    }
+    out
 }
 
 /// Seats `experts` of routed bank `param` through `fill` and refuses, naming
@@ -331,6 +379,9 @@ pub struct Run<'c> {
     /// a slot holds every bank of its layer, so the layer's other selects
     /// over the same routes need no second readback.
     seated_routes: std::cell::Cell<Option<(u32, u32, u32, bool)>>,
+    /// Each hinted route's prediction and the bank its next layer's select
+    /// reads ([`route_hints`]), built at the first fill that asks.
+    route_hints: std::cell::OnceCell<std::collections::HashMap<u32, (ValueId, ValueId, u32)>>,
     /// The tensor-parallel group this walk's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'c crate::tp::TpGroup>,
@@ -518,6 +569,7 @@ impl<'c> Run<'c> {
             host_staging: None,
             expert_fill: None,
             seated_routes: std::cell::Cell::new(None),
+            route_hints: std::cell::OnceCell::new(),
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -591,6 +643,16 @@ impl<'c> Run<'c> {
 
     /// Marks `routes` seated at the walk's place, answering whether they
     /// already were (see `seated_routes`).
+    /// The prediction a route of `routes` carries of the next routed
+    /// layer's experts, that layer's bank, and the experts its route picks
+    /// among, where it carries one.
+    pub(crate) fn route_hint(&self, routes: ValueId) -> Option<(ValueId, ValueId, u32)> {
+        self.route_hints
+            .get_or_init(|| route_hints(self.nodes))
+            .get(&routes.0)
+            .copied()
+    }
+
     pub(crate) fn seat_once(&self, routes: ValueId) -> bool {
         let key = (
             routes.0,
@@ -2946,5 +3008,44 @@ mod readout_tests {
         assert_eq!(select(1, 1), &[520, 515]);
         assert_eq!(select(0, 2), &rows);
         assert!(select(2, 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod route_hint_tests {
+    use poem_ir::{Linear, Operation, Platform};
+
+    /// Each hinted route of DeepSeek V4.1 (whose hints are themselves
+    /// routes, feeding no select) maps to the bank the next routed layer's
+    /// select reads, never its own layer's.
+    #[test]
+    fn a_hinted_route_names_the_next_layers_bank() {
+        let deployment = poem_compiler::catalog::deployments()
+            .find(|d| d.name == "dsv41-flash-dspark-u4g64-mxfp4-kv-bf16")
+            .expect("the dsv41 dspark deployment");
+        let trace = deployment.trace(Platform::Metal);
+        let mut hinted = Vec::new();
+        let mut own = std::collections::HashMap::new();
+        for node in &trace.nodes {
+            match &node.op {
+                Operation::Linear(Linear::MoeRoute {
+                    routes,
+                    hint: Some(_),
+                    ..
+                }) => hinted.push(routes.0),
+                Operation::Linear(Linear::MoeSelect { bank, routes, .. }) => {
+                    own.entry(routes.0).or_insert(*bank);
+                }
+                _ => {}
+            }
+        }
+        assert!(hinted.len() > 1, "{} on Metal carries no hints", deployment.name);
+        let map = super::route_hints(&trace.nodes);
+        for routes in &hinted {
+            let (_, bank, _) = map
+                .get(routes)
+                .unwrap_or_else(|| panic!("hinted routes {routes} map to no next bank"));
+            assert_ne!(Some(bank), own.get(routes), "a hint names its own layer's bank");
+        }
     }
 }

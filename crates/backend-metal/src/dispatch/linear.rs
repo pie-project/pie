@@ -1690,32 +1690,69 @@ impl Run<'_> {
         op: &'static str,
         value: poem_ir::ValueId,
     ) -> Result<Option<Vec<i32>>, crate::kernels_metal::Error> {
+        Ok(self.ring_ids_with(op, value, None)?.map(|(ids, _)| ids))
+    }
+
+    /// [`Run::ring_ids`] of `value`, and with them the ids of `also` (as
+    /// many rows), in one readback: a route's ids beside its hint's.
+    pub(crate) fn ring_ids_with(
+        &self,
+        op: &'static str,
+        value: poem_ir::ValueId,
+        also: Option<poem_ir::ValueId>,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>)>, crate::kernels_metal::Error> {
         let t = self.tensor(value)?;
-        let count = t.rows as usize * t.width as usize;
-        if count == 0 {
+        let also = also
+            .map(|v| self.tensor(v))
+            .transpose()?
+            .filter(|a| a.rows == t.rows);
+        let width = t.width + also.map_or(0, |a| a.width);
+        let count = t.rows as usize * width as usize;
+        if t.rows as usize * t.width as usize == 0 {
             return Ok(None);
         }
+        let parts: Vec<crate::kernels_metal::Tensor> = std::iter::once(t).chain(also).collect();
         if self.is_dry() {
             let staged = crate::kernels_metal::Tensor::new(
                 self.host_staged((count * 4) as u64)?,
                 t.rows,
-                t.width,
+                width,
                 t.dtype,
             );
-            crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], staged)?;
+            crate::kernels_metal::gather::concat_cols(self.ctx(), &parts, staged)?;
             self.host_read_dry(staged)?;
             return Ok(None);
         }
         if self.seat_once(value) {
             return Ok(None);
         }
-        let bytes = self.host_read(op, t, count * 4)?;
-        Ok(Some(
-            bytes
-                .chunks_exact(4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect(),
-        ))
+        let bytes = if also.is_some() {
+            let staged = crate::kernels_metal::Tensor::new(
+                self.host_staged((count * 4) as u64)?,
+                t.rows,
+                width,
+                t.dtype,
+            );
+            crate::kernels_metal::gather::concat_cols(self.ctx(), &parts, staged)?;
+            self.host_read(op, staged, count * 4)?
+        } else {
+            self.host_read(op, t, count * 4)?
+        };
+        let words: Vec<i32> = bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        if also.is_none() {
+            return Ok(Some((words, Vec::new())));
+        }
+        // Row by row: the value's columns, then `also`'s.
+        let (w, all) = (t.width as usize, width as usize);
+        let (mut ids, mut more) = (Vec::new(), Vec::new());
+        for row in words.chunks_exact(all) {
+            ids.extend_from_slice(&row[..w]);
+            more.extend_from_slice(&row[w..]);
+        }
+        Ok(Some((ids, more)))
     }
 
     /// A tensor-parallel rank's routes over a bank the ranks cut by its
@@ -1798,18 +1835,57 @@ impl Run<'_> {
         };
         // The layer's other bank over the same routes finds its experts
         // seated with the first (a slot holds every bank of its layer).
-        let Some(picked) = self.ring_ids(OP, routes)? else {
+        let hint = self.route_hint(routes);
+        let Some((picked, predicted)) = self.ring_ids_with(OP, routes, hint.map(|(h, _, _)| h))?
+        else {
             return Ok(());
         };
+        if crate::diag::on().route_trace {
+            eprintln!(
+                "[hint routes={} hinted={} predicted={}]",
+                routes.0,
+                hint.is_some(),
+                predicted.len()
+            );
+        }
         let named = engine::chunk::routed_experts(&picked, experts);
         if crate::diag::on().route_trace {
             eprintln!("[route p={param} of={experts} e={named:?}]");
         }
-        if named.is_empty() {
-            return Ok(());
+        if !named.is_empty() {
+            crate::run::seat_routed(fill, param, &named)
+                .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })?;
         }
-        crate::run::seat_routed(fill, param, &named)
-            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
+        // The next routed layer's predicted experts, seated while the device
+        // runs this layer's select and what follows up to that layer's own.
+        if let Some((_, next, whole)) = hint
+            && let Some(next) = self.weight_param(next)
+            && let Some(local) = fill.experts(next)
+        {
+            // A bank the ranks cut by its experts holds this rank's even
+            // share of them (`band_routes`); the hint names them all.
+            let band = if local < whole {
+                (self.tp_rank() * local) as i32
+            } else {
+                0
+            };
+            let ids: Vec<i32> = predicted
+                .iter()
+                .filter_map(|&e| {
+                    let e = e.checked_sub(band)?;
+                    (e >= 0 && (e as u32) < local).then_some(e)
+                })
+                .collect();
+            let named = engine::chunk::routed_experts(&ids, local);
+            if crate::diag::on().route_trace {
+                eprintln!("[prefetch p={next} of={local} e={named:?}]");
+            }
+            if !named.is_empty() {
+                fill.prefetch(next, &named)
+                    .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })?;
+            }
+        }
+        Ok(())
     }
 
     /// Seats the rows this fire's `ids` name of ring-filled table `table`

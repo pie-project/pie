@@ -4,12 +4,54 @@
 //! reads them, through [`Pools::ring_seat`]. Each fill is a part of the fire
 //! of its own on the pools' commit sequence: the routes were read back after
 //! `sync_for_host` drained the queue, so every earlier part has landed.
+//!
+//! A layer's predicted routes are seated ahead of it ([`PoolFill::prefetch`]):
+//! at the drain before a layer's select, the next layer's predicted experts
+//! are seated and their bytes copied in apart while the device runs on. At
+//! most one prefetch is in flight; every fill lands it first, and so does
+//! the fire's end, so no slot it writes is read or reseated before its
+//! bytes are in.
 
 use crate::store::Pools;
+use crate::store::Prefetch;
 
 /// [`crate::run::ExpertFill`] over a load's pools.
 pub(crate) struct PoolFill<'a> {
-    pub pools: &'a Pools,
+    pools: &'a Pools,
+    /// The prefetch whose copy is running, if any.
+    inflight: std::cell::RefCell<Option<Prefetch>>,
+    /// The commit every commit up to which had landed at the last fill: a
+    /// prefetch beside it must keep what that fill seated.
+    landed: std::cell::Cell<u64>,
+}
+
+impl<'a> PoolFill<'a> {
+    pub(crate) fn new(pools: &'a Pools) -> Self {
+        Self {
+            pools,
+            inflight: std::cell::RefCell::new(None),
+            landed: std::cell::Cell::new(pools.commit_seq()),
+        }
+    }
+
+    /// Lands the prefetch in flight, if any.
+    fn land(&self) -> Result<(), String> {
+        match self.inflight.borrow_mut().take() {
+            Some(prefetch) => self
+                .pools
+                .land_prefetch(prefetch)
+                .map_err(|e| format!("landing a prefetch: {e}")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PoolFill<'_> {
+    fn drop(&mut self) {
+        if let Err(why) = self.land() {
+            tracing::warn!(backend = "metal", %why, "a prefetch left at the fire's end failed");
+        }
+    }
 }
 
 impl crate::run::ExpertFill for PoolFill<'_> {
@@ -25,8 +67,10 @@ impl crate::run::ExpertFill for PoolFill<'_> {
             .pools
             .routed_bank(param)
             .ok_or_else(|| format!("param {param} is no routed bank a cache streams"))?;
+        self.land()?;
         let atoms = atoms_of(bank.first_atom, bank.pieces, experts);
         let landed = self.pools.commit_seq();
+        self.landed.set(landed);
         let seq = self.pools.next_commit_seq();
         self.pools
             .ring_seat(param, &atoms, seq, landed)
@@ -36,6 +80,23 @@ impl crate::run::ExpertFill for PoolFill<'_> {
                     experts.len()
                 )
             })
+    }
+
+    fn prefetch(&self, param: usize, experts: &[i32]) -> Result<(), String> {
+        let Some(bank) = self.pools.routed_bank(param).filter(|bank| bank.ring) else {
+            return Ok(());
+        };
+        self.land()?;
+        let atoms = atoms_of(bank.first_atom, bank.pieces, experts);
+        // Its own commit, behind the fill before it: what that fill seated
+        // has not landed (its select runs after), so the prefetch keeps it.
+        let seq = self.pools.next_commit_seq();
+        let started = self
+            .pools
+            .ring_prefetch(param, &atoms, seq, self.landed.get())
+            .map_err(|e| format!("prefetching {} experts of param {param}: {e}", experts.len()))?;
+        *self.inflight.borrow_mut() = started;
+        Ok(())
     }
 
     fn rows(&self, param: usize) -> Option<u64> {
@@ -54,7 +115,9 @@ impl crate::run::ExpertFill for PoolFill<'_> {
         if atoms.is_empty() {
             return Ok(());
         }
+        self.land()?;
         let landed = self.pools.commit_seq();
+        self.landed.set(landed);
         let seq = self.pools.next_commit_seq();
         self.pools
             .ring_seat(param, &atoms, seq, landed)
