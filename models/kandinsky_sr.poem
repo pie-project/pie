@@ -290,6 +290,55 @@ def checkpoints(m):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
 
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_gn(reads, n, stem):
+        reads.read(n.w, stem + ".weight")
+        reads.read(n.bias, stem + ".bias")
+
+    def read_resnet(reads, r, stem):
+        read_gn(reads, r.norm1, stem + ".norm1")
+        read_conv(reads, r.conv1, stem + ".conv1")
+        read_gn(reads, r.norm2, stem + ".norm2")
+        read_conv(reads, r.conv2, stem + ".conv2")
+        if r.shortcut != None:
+            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
+
+    def read_mid(reads, mid, stem):
+        read_resnet(reads, mid.res0, stem + ".resnets.0")
+        n = lambda s: stem + ".attentions.0." + s
+        read_gn(reads, mid.norm, n("group_norm"))
+        read_b(reads, mid.q, n("to_q"))
+        read_b(reads, mid.k, n("to_k"))
+        read_b(reads, mid.v, n("to_v"))
+        read_b(reads, mid.out, n("to_out.0"))
+        read_resnet(reads, mid.res1, stem + ".resnets.1")
+
+    def read_vae(reads, v):
+        at = lambda tail: "vae." + tail
+        read_conv(reads, v.dec_in, at("decoder.conv_in"))
+        read_mid(reads, v.dec_mid, at("decoder.mid_block"))
+        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
+            for r, block in enumerate(stage):
+                read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
+            if upc != None:
+                read_conv(reads, upc, at("decoder.up_blocks.{}.upsamplers.0.conv".format(i)))
+        read_gn(reads, v.dec_norm, at("decoder.conv_norm_out"))
+        read_conv(reads, v.dec_out, at("decoder.conv_out"))
+
+        read_conv(reads, v.enc_in, at("encoder.conv_in"))
+        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
+            for r, block in enumerate(stage):
+                read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
+            if dnc != None:
+                read_conv(reads, dnc, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
+        read_mid(reads, v.enc_mid, at("encoder.mid_block"))
+        read_gn(reads, v.enc_norm, at("encoder.conv_norm_out"))
+        read_conv(reads, v.enc_out, at("encoder.conv_out"))
+
     def read_dit(reads, d, p):
         reads.read(d.time_table, p + "time_embed_table")
         read_b(reads, d.vis_in, p + "visual_embeddings.in_layer")
@@ -308,10 +357,15 @@ def checkpoints(m):
         read_b(reads, d.out_mod, p + "out_layer.modulation.out_layer")
         read_b(reads, d.out_proj, p + "out_layer.out_layer")
 
+    def read(reads, m, p):
+        read_dit(reads, m.dit, p)
+        if has_prefix("vae."):
+            read_vae(reads, m.vae)
+
     return [
         checkpoint(
             "hf",
             recognizes = lambda chk: has("dit.time_embed_table") or has("time_embed_table"),
-            extra = lambda reads, m: read_dit(reads, m.dit, "dit." if has("dit.time_embed_table") else ""),
+            extra = lambda reads, m: read(reads, m, "dit." if has("dit.time_embed_table") else ""),
         ),
     ]

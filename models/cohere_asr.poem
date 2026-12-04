@@ -113,8 +113,10 @@ def conformer_conv(dim, kernel, dt, eps):
         norm = layernorm(dim, dtype.bf16, eps = eps),
         pw1 = linear(dim, 2 * dim, dt, bias = True),
         dw = conv3d(1, dim, kernel, dtype.bf16, bias = dtype.f32),
-        bn_scale = weight([dim], dtype.f32),
+        bn_weight = weight([dim], dtype.f32),
         bn_bias = weight([dim], dtype.f32),
+        bn_mean = weight([dim], dtype.f32),
+        bn_rstd = weight([dim], dtype.f32),
         pw2 = linear(dim, dim, dt, bias = True),
     )
 
@@ -122,7 +124,7 @@ def conformer_conv(dim, kernel, dt, eps):
         a, b = ops.gather.split_rows(s.pw1(s.norm(x)), dim)
         g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype())
         h = s.dw(g, grid, shape_dw)[0]
-        hf = h.cast(dtype.f32) * h.weight(s.bn_scale) + h.weight(s.bn_bias)
+        hf = (h.cast(dtype.f32) - h.weight(s.bn_mean)) * h.weight(s.bn_rstd) * h.weight(s.bn_weight) + h.weight(s.bn_bias)
         return s.pw2(ops.elemwise.silu(hf.cast(h.dtype())))
 
     return module(s, forward)
@@ -279,17 +281,84 @@ def model(c, deploy):
     return module(s, forward)
 
 def checkpoints(m):
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_pw(reads, proj, stem):
+        name = stem + ".weight"
+        reads.read_expr(proj.w, src(name).transmute(proj.w.shape, stored(name)))
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_bn_rstd(reads, w, var_name):
+        held = stored(var_name)
+        shape = w.shape
+        ve = w.name + ".ve"
+        rs = w.name + ".rs"
+        reads.push(tensor(ve, src(var_name).bias(1e-5), held, shape = shape, internal = True))
+        reads.push(tensor(rs, out(ve).unary("rsqrt"), held, shape = shape, internal = True))
+        want = encoding(w.dtype)
+        reads.push(tensor(w.name, out(rs) if want == held else out(rs).cast(want), want, shape = shape))
+
     def read(reads, m):
-        reads.read(m.encoder.proj.w, "encoder_decoder_proj.weight")
-        reads.read(m.encoder.proj.bias, "encoder_decoder_proj.bias")
+        read_conv(reads, m.conv.conv0, "encoder.pre_encode.conv.0")
+        read_conv(reads, m.conv.conv2, "encoder.pre_encode.conv.2")
+        read_conv(reads, m.conv.conv3, "encoder.pre_encode.conv.3")
+        read_conv(reads, m.conv.conv5, "encoder.pre_encode.conv.5")
+        read_conv(reads, m.conv.conv6, "encoder.pre_encode.conv.6")
+        read_b(reads, m.conv.out, "encoder.pre_encode.out")
+        for l, layer in enumerate(m.encoder.layers):
+            p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
+            read_ln(reads, layer.ff1.norm, p("norm_feed_forward1"))
+            read_b(reads, layer.ff1.linear1, p("feed_forward1.linear1"))
+            read_b(reads, layer.ff1.linear2, p("feed_forward1.linear2"))
+            read_ln(reads, layer.norm_attn, p("norm_self_att"))
+            read_b(reads, layer.q, p("self_attn.linear_q"))
+            read_b(reads, layer.k, p("self_attn.linear_k"))
+            read_b(reads, layer.v, p("self_attn.linear_v"))
+            read_b(reads, layer.out, p("self_attn.linear_out"))
+            read_ln(reads, layer.conv.norm, p("norm_conv"))
+            read_pw(reads, layer.conv.pw1, p("conv.pointwise_conv1"))
+            read_conv(reads, layer.conv.dw, p("conv.depthwise_conv"))
+            reads.read(layer.conv.bn_weight, p("conv.batch_norm.weight"))
+            reads.read(layer.conv.bn_bias, p("conv.batch_norm.bias"))
+            reads.read(layer.conv.bn_mean, p("conv.batch_norm.running_mean"))
+            read_bn_rstd(reads, layer.conv.bn_rstd, p("conv.batch_norm.running_var"))
+            read_pw(reads, layer.conv.pw2, p("conv.pointwise_conv2"))
+            read_ln(reads, layer.ff2.norm, p("norm_feed_forward2"))
+            read_b(reads, layer.ff2.linear1, p("feed_forward2.linear1"))
+            read_b(reads, layer.ff2.linear2, p("feed_forward2.linear2"))
+            read_ln(reads, layer.norm_out, p("norm_out"))
+        read_b(reads, m.encoder.proj, "encoder_decoder_proj")
         reads.read(m.decoder.tok_embed, "transf_decoder._embedding.token_embedding.weight")
         reads.read(m.decoder.pos_embed, "transf_decoder._embedding.position_embedding.pos_enc")
-        reads.read(m.decoder.emb_norm.w, "transf_decoder._embedding.layer_norm.weight")
-        reads.read(m.decoder.emb_norm.bias, "transf_decoder._embedding.layer_norm.bias")
-        reads.read(m.decoder.final_norm.w, "transf_decoder._decoder.final_layer_norm.weight")
-        reads.read(m.decoder.final_norm.bias, "transf_decoder._decoder.final_layer_norm.bias")
-        reads.read(m.decoder.head.w, "log_softmax.mlp.layer0.weight")
-        reads.read(m.decoder.head.bias, "log_softmax.mlp.layer0.bias")
+        read_ln(reads, m.decoder.emb_norm, "transf_decoder._embedding.layer_norm")
+        for l, layer in enumerate(m.decoder.layers):
+            p = lambda leaf: "transf_decoder._decoder.layers.{}.{}".format(l, leaf)
+            read_ln(reads, layer.ln1, p("layer_norm_1"))
+            read_b(reads, layer.self_q, p("first_sub_layer.query_net"))
+            read_b(reads, layer.self_k, p("first_sub_layer.key_net"))
+            read_b(reads, layer.self_v, p("first_sub_layer.value_net"))
+            read_b(reads, layer.self_o, p("first_sub_layer.out_projection"))
+            read_ln(reads, layer.ln2, p("layer_norm_2"))
+            read_b(reads, layer.cross_q, p("second_sub_layer.query_net"))
+            read_b(reads, layer.cross_k, p("second_sub_layer.key_net"))
+            read_b(reads, layer.cross_v, p("second_sub_layer.value_net"))
+            read_b(reads, layer.cross_o, p("second_sub_layer.out_projection"))
+            read_ln(reads, layer.ln3, p("layer_norm_3"))
+            read_b(reads, layer.ff1, p("third_sub_layer.dense_in"))
+            read_b(reads, layer.ff2, p("third_sub_layer.dense_out"))
+        read_ln(reads, m.decoder.final_norm, "transf_decoder._decoder.final_layer_norm")
+        read_b(reads, m.decoder.head, "log_softmax.mlp.layer0")
 
     return [
         checkpoint(

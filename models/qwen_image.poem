@@ -1,10 +1,10 @@
 # Qwen-Image 2.1: Alibaba's single-stream 32-layer flow-matching image DiT
 # (`Qwen/Qwen-Image-2.1`) with 3-axis RoPE `[16, 56, 56]`, shared 4x AdaNorm
-# modulation, SwiGLU MLP, and Qwen3-VL 8B text encoder.
+# modulation, SwiGLU MLP, Qwen3-VL 8B text encoder, and AutoencoderKLQwenImage21 VAE.
 
 load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale")
 
 TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
@@ -41,6 +41,11 @@ SPECS = [
         te_theta = 5000000.0,
         te_eps = 1e-6,
         te_layers = 36,
+        vae_dec_blocks = [1152, 1152, 576, 288, 144],
+        vae_enc_blocks = [96, 192, 384, 768, 768],
+        vae_dec_resnets = 3,
+        vae_enc_resnets = 2,
+        vae_img_ch = 4,
     ),
     spec(
         "qwen-image-2.1-mini",
@@ -69,11 +74,16 @@ SPECS = [
         te_theta = 5000000.0,
         te_eps = 1e-6,
         te_layers = 2,
+        vae_dec_blocks = [32, 32],
+        vae_enc_blocks = [32, 32],
+        vae_dec_resnets = 1,
+        vae_enc_resnets = 1,
+        vae_img_ch = 4,
     ),
 ]
 
 # Submodules: Qwen-Image 2.1 single-stream DiT block, text connector, denoiser,
-# and Qwen3-VL text encoder.
+# Qwen3-VL text encoder, and AutoencoderKLQwenImage21 RMSNorm VAE.
 
 def embedder(dim, banks):
     s = struct(
@@ -227,6 +237,106 @@ def text_encoder(c, banks, kv):
 
     return module(s, forward)
 
+def vae_resnet(c_in, c_out, eps):
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    s = struct(
+        norm1 = rmsnorm(c_in, dtype.f32, eps = eps),
+        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
+        norm2 = rmsnorm(c_out, dtype.f32, eps = eps),
+        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
+        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(ops.elemwise.silu(s.norm1(x)), grid, shape3)[0]
+        h = s.conv2(ops.elemwise.silu(s.norm2(h)), grid, shape3)[0]
+        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
+        return ops.elemwise.add(skip, h)
+
+    return module(s, forward)
+
+def vae_mid(ch, eps):
+    sm_scale = f32(1.0 / f32(sqrt(ch)))
+    s = struct(
+        res0 = vae_resnet(ch, ch, eps),
+        norm = rmsnorm(ch, dtype.f32, eps = eps),
+        to_qkv = linear(ch, 3 * ch, dtype.bf16, bias = True),
+        proj = linear(ch, ch, dtype.bf16, bias = True),
+        res1 = vae_resnet(ch, ch, eps),
+    )
+
+    def forward(s, x, grid):
+        h = s.res0(x, grid)
+        q, k, v = ops.gather.split_qkv(s.to_qkv(s.norm(h)), ch, ch)
+        h = ops.elemwise.add(h, s.proj(ops.attn.voxel(q, k, v, grid, sm_scale)))
+        return s.res1(h, grid)
+
+    return module(s, forward)
+
+def vae(c):
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    dec_top = c.vae_dec_blocks[0]
+    enc_top = c.vae_enc_blocks[-1]
+    up_res, up_conv = [], []
+    c_prev = dec_top
+    for i, ch in enumerate(c.vae_dec_blocks):
+        stage = []
+        for _ in range(c.vae_dec_resnets):
+            stage.append(vae_resnet(c_prev, ch, c.eps))
+            c_prev = ch
+        up_res.append(stage)
+        up_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_dec_blocks) else None)
+    dn_res, dn_conv = [], []
+    c_prev = c.vae_enc_blocks[0]
+    for i, ch in enumerate(c.vae_enc_blocks):
+        stage = []
+        for _ in range(c.vae_enc_resnets):
+            stage.append(vae_resnet(c_prev, ch, c.eps))
+            c_prev = ch
+        dn_res.append(stage)
+        dn_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_enc_blocks) else None)
+    s = struct(
+        dec_in = conv3d(c.in_ch, dec_top, 9, dtype.bf16, bias = dtype.f32),
+        dec_mid = vae_mid(dec_top, c.eps),
+        dec_up_res = up_res,
+        dec_up_conv = up_conv,
+        dec_norm = rmsnorm(c.vae_dec_blocks[-1], dtype.f32, eps = c.eps),
+        dec_out = conv3d(c.vae_dec_blocks[-1], c.vae_img_ch, 9, dtype.bf16, bias = dtype.f32),
+        enc_in = conv3d(c.vae_img_ch, c.vae_enc_blocks[0], 9, dtype.bf16, bias = dtype.f32),
+        enc_dn_res = dn_res,
+        enc_dn_conv = dn_conv,
+        enc_mid = vae_mid(enc_top, c.eps),
+        enc_norm = rmsnorm(enc_top, dtype.f32, eps = c.eps),
+        enc_out = conv3d(enc_top, 2 * c.in_ch, 9, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, decode_arm, encode_arm):
+        dgrid = decode_arm.grid()
+        z = decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch)
+        h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
+        for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
+            for res in stage:
+                h = res(h, dgrid)
+            if upc != None:
+                h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
+                h = upc(h, dgrid, shape3)[0]
+        output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
+
+        egrid = encode_arm.grid()
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch), egrid, shape3)[0]
+        for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
+            for res in stage:
+                eh = res(eh, egrid)
+            if dnc != None:
+                eh, egrid = dnc(eh, egrid, shape_down)
+        eh = s.enc_out(ops.elemwise.silu(s.enc_norm(s.enc_mid(eh, egrid))), egrid, shape3)[0]
+        mean, _ = ops.gather.split_rows(eh, c.in_ch)
+        output("pixels", mean, grid = egrid)
+
+    return module(s, forward)
+
 # Root model: Qwen-Image 2.1.
 
 def model(c, deploy):
@@ -234,15 +344,17 @@ def model(c, deploy):
     s = struct(
         dit = denoiser(c, banks),
         te = text_encoder(c, banks, dtype.bf16),
+        vae = vae(c),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(switch_is("reading", name))
         s.te(reading("text"))
         s.dit(reading("denoise"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
 
     return module(s, forward)
 
@@ -253,6 +365,72 @@ def generative(m):
     )
 
 def checkpoints(m):
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_gamma(reads, w, name):
+        reads.read_expr(w, src(name).transmute(w.shape, stored(name)))
+
+    def read_resnet(reads, r, stem):
+        read_gamma(reads, r.norm1.w, stem + ".norm1.gamma")
+        read_conv(reads, r.conv1, stem + ".conv1")
+        read_gamma(reads, r.norm2.w, stem + ".norm2.gamma")
+        read_conv(reads, r.conv2, stem + ".conv2")
+        if r.shortcut != None:
+            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
+
+    def read_mid(reads, mid, stem):
+        read_resnet(reads, mid.res0, stem + ".resnets.0")
+        n = lambda s: stem + ".attentions.0." + s
+        read_gamma(reads, mid.norm.w, n("norm.gamma"))
+        for leg, nm in [(mid.to_qkv, "to_qkv"), (mid.proj, "proj")]:
+            wname = n(nm) + ".weight"
+            reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)))
+            reads.read(leg.bias, n(nm) + ".bias")
+        read_resnet(reads, mid.res1, stem + ".resnets.1")
+
+    def read_vae(reads, v):
+        at = lambda tail: "vae." + tail
+        read_conv(reads, v.dec_in, at("decoder.conv_in"))
+        read_mid(reads, v.dec_mid, at("decoder.mid_block"))
+        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
+            for r, block in enumerate(stage):
+                read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
+            if upc != None:
+                read_conv(reads, upc, at("decoder.up_blocks.{}.upsampler.resample.1".format(i)))
+        read_gamma(reads, v.dec_norm.w, at("decoder.norm_out.gamma"))
+        read_conv(reads, v.dec_out, at("decoder.conv_out"))
+
+        read_conv(reads, v.enc_in, at("encoder.conv_in"))
+        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
+            for r, block in enumerate(stage):
+                read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
+            if dnc != None:
+                read_conv(reads, dnc, at("encoder.down_blocks.{}.downsampler.resample.1".format(i)))
+        read_mid(reads, v.enc_mid, at("encoder.mid_block"))
+        read_gamma(reads, v.enc_norm.w, at("encoder.norm_out.gamma"))
+        read_conv(reads, v.enc_out, at("encoder.conv_out"))
+
+    def read_te(reads, te):
+        prefix = "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model."
+        reads.read(te.embed, prefix + "embed_tokens.weight")
+        for l, w in enumerate(te.layers):
+            n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.q, n("self_attn.q_proj.weight"))
+            reads.read(w.k, n("self_attn.k_proj.weight"))
+            reads.read(w.v, n("self_attn.v_proj.weight"))
+            reads.read(w.o, n("self_attn.o_proj.weight"))
+            reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
+            reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+        reads.read(te.norm.w, prefix + "norm.weight")
+
     def read_dit(reads, d, p):
         reads.read(d.img_in, p + "img_in.weight")
         reads.read(d.txt_norm.w, p + "txt_in.text_norm.weight")
@@ -275,10 +453,17 @@ def checkpoints(m):
         reads.read(d.norm_out, p + "norm_out.linear.weight")
         reads.read(d.proj_out, p + "proj_out.weight")
 
+    def read(reads, m, p):
+        read_dit(reads, m.dit, p)
+        if has_prefix("te."):
+            read_te(reads, m.te)
+        if has_prefix("vae."):
+            read_vae(reads, m.vae)
+
     return [
         checkpoint(
             "hf",
             recognizes = lambda chk: has("dit.txt_in.text_norm.weight") or has("txt_in.text_norm.weight"),
-            extra = lambda reads, m: read_dit(reads, m.dit, "dit." if has("dit.txt_in.text_norm.weight") else ""),
+            extra = lambda reads, m: read(reads, m, "dit." if has("dit.txt_in.text_norm.weight") else ""),
         ),
     ]

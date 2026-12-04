@@ -129,7 +129,7 @@ def conformer_layer(c, dt):
         q = linear(dim, dim, dt),
         k = linear(dim, dim, dt),
         v = linear(dim, dim, dt),
-        out = [linear(hd, dim, dt) for _ in range(n_heads)],
+        out = linear(dim, dim, dt),
         conv = conformer_conv(dim, c.conv_kernel, dt, c.eps),
         ff2 = conformer_ffn(dim, c.enc_ffn, dt, c.eps),
         norm_out = layernorm(dim, dtype.bf16, eps = c.eps),
@@ -147,12 +147,8 @@ def conformer_layer(c, dt):
         y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff1(y)), y)
         n = s.norm_attn(y)
         q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
-        o = None
-        for h in range(n_heads):
-            each = ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale)
-            part = s.out[h](each)
-            o = part if o == None else residual_add(part, o)
-        y = residual_add(o, y)
+        outs = [ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale) for h in range(n_heads)]
+        y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
         y = residual_add(s.conv(y, grid), y)
         y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff2(y)), y)
         return s.norm_out(y)
@@ -237,19 +233,59 @@ def model(c, deploy):
     return module(s, forward)
 
 def checkpoints(m):
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem, biased = True):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        if biased:
+            reads.read(cv.bias, stem + ".bias")
+
+    def read_pw(reads, w, stem):
+        name = stem + ".weight"
+        reads.read_expr(w, src(name).transmute(w.shape, stored(name)))
+
     def read(reads, m):
-        reads.read(m.encoder.proj.w, "encoder_projector.weight")
-        reads.read(m.encoder.proj.bias, "encoder_projector.bias")
+        read_conv(reads, m.conv.conv_in, "encoder.subsampling.conv_in")
+        read_conv(reads, m.conv.dw0, "encoder.subsampling.layers.0.depthwise_conv")
+        read_conv(reads, m.conv.pw0, "encoder.subsampling.layers.0.pointwise_conv")
+        read_conv(reads, m.conv.dw1, "encoder.subsampling.layers.1.depthwise_conv")
+        read_conv(reads, m.conv.pw1, "encoder.subsampling.layers.1.pointwise_conv")
+        read_b(reads, m.conv.out, "encoder.subsampling.linear")
+        for l, layer in enumerate(m.encoder.layers):
+            p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
+            read_ln(reads, layer.ff1.norm, p("norm_feed_forward1"))
+            reads.read(layer.ff1.linear1, p("feed_forward1.linear1.weight"))
+            reads.read(layer.ff1.linear2, p("feed_forward1.linear2.weight"))
+            read_ln(reads, layer.norm_attn, p("norm_self_att"))
+            reads.read(layer.q, p("self_attn.q_proj.weight"))
+            reads.read(layer.k, p("self_attn.k_proj.weight"))
+            reads.read(layer.v, p("self_attn.v_proj.weight"))
+            reads.read(layer.out, p("self_attn.o_proj.weight"))
+            read_ln(reads, layer.conv.norm, p("norm_conv"))
+            read_pw(reads, layer.conv.pw1, p("conv.pointwise_conv1"))
+            read_conv(reads, layer.conv.dw, p("conv.depthwise_conv"), biased = False)
+            read_ln(reads, layer.conv.conv_norm, p("conv.norm"))
+            read_pw(reads, layer.conv.pw2, p("conv.pointwise_conv2"))
+            read_ln(reads, layer.ff2.norm, p("norm_feed_forward2"))
+            reads.read(layer.ff2.linear1, p("feed_forward2.linear1.weight"))
+            reads.read(layer.ff2.linear2, p("feed_forward2.linear2.weight"))
+            read_ln(reads, layer.norm_out, p("norm_out"))
+        read_b(reads, m.encoder.proj, "encoder_projector")
         reads.read(m.decoder.embed, "decoder.embedding.weight")
         for i, cell in enumerate(m.decoder.cells):
             reads.read(cell.ih.w, "decoder.lstm.weight_ih_l{}".format(i))
             reads.read(cell.ih.bias, "decoder.lstm.bias_ih_l{}".format(i))
             reads.read(cell.hh.w, "decoder.lstm.weight_hh_l{}".format(i))
             reads.read(cell.hh.bias, "decoder.lstm.bias_hh_l{}".format(i))
-        reads.read(m.decoder.dec_proj.w, "decoder.decoder_projector.weight")
-        reads.read(m.decoder.dec_proj.bias, "decoder.decoder_projector.bias")
-        reads.read(m.decoder.joint_head.w, "joint.head.weight")
-        reads.read(m.decoder.joint_head.bias, "joint.head.bias")
+        read_b(reads, m.decoder.dec_proj, "decoder.decoder_projector")
+        read_b(reads, m.decoder.joint_head, "joint.head")
 
     return [
         checkpoint(
