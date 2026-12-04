@@ -1064,7 +1064,7 @@ mod lb1_tests {
         }
         assert!(
             checked >= 8,
-            "expected both deepseek_v4 and glm_5_next mini deployments across 4 platforms, got {checked}"
+            "expected both deepseek_v4 and glm5_next mini deployments across 4 platforms, got {checked}"
         );
     }
 
@@ -1080,18 +1080,18 @@ mod lb1_tests {
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
             ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
-            ("flux_2", "flux2-mini-bf16-kv-bf16"),
-            ("gemma_4", "gemma4-sim-bf16-kv-bf16"),
-            ("glm_4", "glm47-mini-bf16-kv-bf16"),
-            ("glm_5", "glm53-mini-bf16-kv-bf16"),
-            ("glm_5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
+            ("flux2", "flux2-mini-bf16-kv-bf16"),
+            ("gemma4", "gemma4-sim-bf16-kv-bf16"),
+            ("glm4", "glm47-mini-bf16-kv-bf16"),
+            ("glm5", "glm53-mini-bf16-kv-bf16"),
+            ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
             ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
-            ("hunyuan_image_3", "hunyuanimage3-mini-bf16-kv-bf16"),
+            ("hunyuan_image3", "hunyuanimage3-mini-bf16-kv-bf16"),
             ("hy4", "hy4-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
-            ("llama_3", "llama33-70b-mini-l4-bf16-kv-bf16"),
-            ("ltx_2", "ltx25-mini-bf16-kv-bf16"),
+            ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
+            ("ltx2", "ltx25-mini-bf16-kv-bf16"),
             ("mimo_v2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
             ("minimax_m2", "minimax-m25-e4m3tile128a8-kv-e4m3"),
@@ -1108,18 +1108,18 @@ mod lb1_tests {
             ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
             ("qwen35", "qwen35-122b-a10b-mini-bf16-kv-bf16"),
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
-            ("wan_2", "wan22-mini-d128-bf16-kv-bf16"),
+            ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("ergo", "ergo-mini-bf16-kv-bf16"),
             ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
             ("infix_v1", "infix-v1-mini-bf16-kv-bf16"),
             ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
-            ("ernie_5", "ernie55-flash-mini-bf16-kv-bf16"),
+            ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
             ("haru", "haru-4b-mini-bf16-kv-bf16"),
-            ("fish_drama_3", "fish-drama3-mini-bf16-kv-bf16"),
-            ("flux_3", "flux3-klein-mini-bf16-kv-bf16"),
+            ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
+            ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
             ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
             ("kandinsky_sr", "kandinsky-imagesr-2.0-mini-bf16-kv-bf16"),
             ("cohere_asr", "cohere-transcribe-mini-bf16-kv-bf16"),
@@ -1129,20 +1129,20 @@ mod lb1_tests {
             ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
             ("deepseek_v3", "deepseek-v3-mini-bf16-kv-bf16"),
             ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
-            ("florence_2", "florence2-mini-bf16-kv-bf16"),
-            ("flux_1", "flux1-mini-bf16-kv-bf16"),
-            ("gemma_3", "gemma3-mini-bf16-kv-bf16"),
+            ("florence2", "florence2-mini-bf16-kv-bf16"),
+            ("flux1", "flux1-mini-bf16-kv-bf16"),
+            ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
-            ("krea_2", "krea2-mini-bf16-kv-bf16"),
-            ("llama_4", "llama4-mini-bf16-kv-bf16"),
-            ("mistral_3", "mistral3-mini-bf16-kv-bf16"),
+            ("krea2", "krea2-mini-bf16-kv-bf16"),
+            ("llama4", "llama4-mini-bf16-kv-bf16"),
+            ("mistral3", "mistral3-mini-bf16-kv-bf16"),
             ("moondream2", "moondream2-mini-bf16-kv-bf16"),
             ("nomic_embed", "nomic-embed-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
             ("p_image", "p-image-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
             ("parakeet", "parakeet-mini-bf16-kv-bf16"),
-            ("phi_4", "phi4-mini-sim-bf16-kv-bf16"),
+            ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
             ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
             ("qwen3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
             ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
@@ -1239,12 +1239,12 @@ mod lb1_tests {
         for path in &files {
             let name = path.file_name().unwrap().to_str().unwrap();
             let stem = name.strip_suffix(".poem").unwrap();
-            // Article 1.1b: model package filenames follow the official model name:
-            // lowercase ASCII, drop dots between digits (e.g. `Qwen3.5` -> `qwen35`,
-            // `Qwen2.5-VL` -> `qwen25_vl`), replace hyphens/spaces/other dots with `_`
-            // (e.g. `FLUX.1` -> `flux_1`, `Gemma 3` -> `gemma_3`, `VoxCPM2` -> `voxcpm2`).
-            // Enforced syntax: lowercase letters, digits, and `_` only (no dots, no empty
-            // segments); attached digits matching official names are allowed.
+            // Article 1.1b: unified `<family><gen>[_<variant>].poem` grammar:
+            // lowercase ASCII, digits, and `_` only (no dots, no empty segments);
+            // generation numbers attach directly to their preceding word (no pure-digit
+            // `_` segments like `gemma_3` or `flux_1`; drop dots between digits such as
+            // `3.5` -> `35`), while `_` separates words, variants (`qwen3_vl`, `glm5_next`),
+            // and letter-prefixed version codes (`deepseek_v4`, `kimi_k3`, `minimax_m3`).
             let canonical_tokens = !stem.is_empty()
                 && !stem.contains('.')
                 && stem.split('_').all(|tok| {
@@ -1252,10 +1252,11 @@ mod lb1_tests {
                         && tok
                             .bytes()
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        && !tok.bytes().all(|b| b.is_ascii_digit())
                 });
             if !canonical_tokens {
                 violations.push(format!(
-                    "{name}: invalid package filename (lowercase ASCII, digits, and `_` only; no dots)"
+                    "{name}: invalid package filename (attach bare generation digits to the preceding word, e.g. `gemma3.poem`, `flux1.poem`; lowercase ASCII, digits, and `_` only; no dots)"
                 ));
             }
             let text = std::fs::read_to_string(path).expect("read model file");
