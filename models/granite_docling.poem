@@ -9,17 +9,6 @@ load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 TEMPLATE = template("chatml", stop = ["<|end_of_text|>", "<|im_end|>"])
 TOKENIZER = tokenizer(markers = [["<|end_of_text|>", "<|im_end|>"]])
 
-_VISION_2B = struct(
-    hidden = 1152,
-    inter = 4304,
-    heads = 16,
-    depth = 27,
-    patch = 16,
-    grid_side = 32,
-    merge = 2,
-    eps = 1e-6,
-)
-
 SPECS = [
     spec(
         "granite-docling-v2-2b",
@@ -45,7 +34,16 @@ SPECS = [
         attn_scale = 0.0078125,
         logits_scaling = 8.0,
         tied = True,
-        vision = _VISION_2B,
+        vision = struct(
+            hidden = 1152,
+            inter = 4304,
+            heads = 16,
+            depth = 27,
+            patch = 16,
+            grid_side = 32,
+            merge = 2,
+            eps = 1e-6,
+        ),
     ),
     spec(
         "granite-docling-v2-2b-mini",

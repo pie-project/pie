@@ -1110,6 +1110,21 @@ mod lb1_tests {
             ("qwen_4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan_2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
+            ("ergo", "ergo-mini-bf16-kv-bf16"),
+            ("minicpm_5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
+            ("infix_v1", "infix-v1-mini-bf16-kv-bf16"),
+            ("gigachat_4", "gigachat4-mini-bf16-kv-bf16"),
+            ("ernie_5", "ernie55-flash-mini-bf16-kv-bf16"),
+            ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
+            ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
+            ("haru", "haru-4b-mini-bf16-kv-bf16"),
+            ("fish_drama", "fish-drama3-mini-bf16-kv-bf16"),
+            ("flux_3", "flux3-klein-mini-bf16-kv-bf16"),
+            ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
+            ("kandinsky_sr", "kandinsky-imagesr-2.0-mini-bf16-kv-bf16"),
+            ("cohere_asr", "cohere-transcribe-mini-bf16-kv-bf16"),
+            ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
+            ("zonos_3", "zonos3-sim-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
         let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
@@ -1189,8 +1204,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            32,
-            "expected 32 single-file model packages in models/"
+            47,
+            "expected 47 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

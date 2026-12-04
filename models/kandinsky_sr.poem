@@ -84,11 +84,11 @@ def sr_block(c, banks):
     )
 
     def forward(s, x, step_id, lanes, positions, attention):
-        mods = ops.gather.embed(step_id, s.mod_table)
+        mods = ops.gather.embed(step_id, s.mod_table, c.n_baked)
         a_ss, rem = ops.gather.split_rows(mods, 2 * dim)
         a_gate, rem = ops.gather.split_rows(rem, dim)
         m_ss, m_gate = ops.gather.split_rows(rem, 2 * dim)
-        xb = ops.gather.embed(step_id, s.xattn_bias).cast(x.dtype())
+        xb = ops.gather.embed(step_id, s.xattn_bias, c.n_baked).cast(x.dtype())
 
         h = modulate(layernorm_no_scale(x, c.eps), a_ss, lanes, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
@@ -142,7 +142,7 @@ def denoiser(c, banks):
         x = s.vis_in(ops.conv.patchify(latents, grid, patch, tgrid))
         for b in s.blocks:
             x = b(x, step_id, lanes, positions, attention)
-        temb = ops.gather.embed(step_id, s.time_table)
+        temb = ops.gather.embed(step_id, s.time_table, c.n_baked)
         mod_out = s.out_mod(ops.elemwise.silu(temb)).cast(x.dtype())
         h = modulate(layernorm_no_scale(x, c.eps), mod_out, lanes, "scale_shift")
         velocity = ops.conv.unpatchify(s.out_proj(h), tgrid, patch, grid)
@@ -238,7 +238,7 @@ def vae(c):
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
         z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
-        z = ops.elemwise.add_scalar(f32(c.vae_shift), ops.elemwise.mul_scalar(f32(1.0 / c.vae_scale), z))
+        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale) + c.vae_shift).cast(z.dtype())
         h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -257,7 +257,7 @@ def vae(c):
                 eh, egrid = dnc(eh, egrid, shape_down)
         eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
         mean, _ = ops.gather.split_rows(eh, c.latent_ch)
-        ez = ops.elemwise.mul_scalar(f32(c.vae_scale), ops.elemwise.add_scalar(f32(-c.vae_shift), mean))
+        ez = ((mean.cast(dtype.f32) - c.vae_shift) * c.vae_scale).cast(mean.dtype())
         output("pixels", ez, grid = egrid)
 
     return module(s, forward)
