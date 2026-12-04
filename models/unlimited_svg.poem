@@ -10,7 +10,10 @@ load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 
 TEMPLATE = template("chatml", stop = ["<|end_of_sentence|>", "<|im_end|>"])
-TOKENIZER = tokenizer(markers = [["<|end_of_sentence|>", "<|im_end|>"]])
+TOKENIZER = tokenizer(
+    markers = [["<|end_of_sentence|>", "<|im_end|>"]],
+    parts = {"vision": [["<image>"]]},
+)
 
 SPECS = [
     spec(
@@ -253,6 +256,41 @@ def model(c, deploy):
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)
+
+# Domain metadata: vision framing and resize bounds.
+
+def media(c, deploy):
+    """How a still is spoken: framed to multiples of `clip_patch`, cut into
+    14x14 patches (1x1 block), spelled as `<image>` placeholder runs."""
+    if "vision" not in deploy.parts or c.vision == None:
+        return None
+    patch = c.vision.clip_patch
+
+    def smart_resize(h, w, factor, min_pixels, max_pixels):
+        long, short = max(h, w), min(h, w)
+        if short <= 0 or long > 200 * short:
+            fail("a {} x {} image has an aspect ratio past 200".format(h, w))
+        round_f = lambda x: int(x / factor + 0.5) * factor
+        floor_f = lambda x: int(x / factor) * factor
+        ceil_f = lambda x: (int(x / factor) + (1 if x > int(x / factor) * factor else 0)) * factor
+        h_bar, w_bar = round_f(h), round_f(w)
+        if h_bar * w_bar > max_pixels:
+            beta = sqrt(h * w / max_pixels)
+            h_bar, w_bar = max(floor_f(h / beta), factor), max(floor_f(w / beta), factor)
+        elif h_bar * w_bar < min_pixels:
+            beta = sqrt(min_pixels / (h * w))
+            h_bar, w_bar = ceil_f(h * beta), ceil_f(w * beta)
+        return (h_bar, w_bar)
+
+    return struct(image = struct(
+        patch = patch,
+        block = 1,
+        mrope = False,
+        prefix = "",
+        placeholder = "<image>",
+        suffix = "",
+        frame = lambda h, w, budget: smart_resize(h, w, patch, 50176, 1048576),
+    ))
 
 # How an Unlimited-SVG checkpoint is laid out (Hugging Face).
 

@@ -1125,6 +1125,33 @@ mod lb1_tests {
             ("cohere_asr", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos_3", "zonos3-sim-bf16-kv-bf16"),
+            ("bert_embed", "bert-embed-mini-bf16-kv-bf16"),
+            ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
+            ("deepseek_v3", "deepseek-v3-mini-bf16-kv-bf16"),
+            ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
+            ("florence_2", "florence2-mini-bf16-kv-bf16"),
+            ("flux_1", "flux1-mini-bf16-kv-bf16"),
+            ("gemma_3", "gemma3-mini-bf16-kv-bf16"),
+            ("kokoro", "kokoro-mini-bf16-kv-bf16"),
+            ("krea_2", "krea2-mini-bf16-kv-bf16"),
+            ("llama_4", "llama4-mini-bf16-kv-bf16"),
+            ("mistral_3", "mistral3-mini-bf16-kv-bf16"),
+            ("moondream_2", "moondream2-mini-bf16-kv-bf16"),
+            ("nomic_embed", "nomic-embed-mini-bf16-kv-bf16"),
+            ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
+            ("p_image", "p-image-mini-bf16-kv-bf16"),
+            ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
+            ("parakeet", "parakeet-mini-bf16-kv-bf16"),
+            ("phi_4", "phi4-mini-sim-bf16-kv-bf16"),
+            ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
+            ("qwen3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
+            ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
+            ("qwen_25", "qwen25-mini-bf16-kv-bf16"),
+            ("sdxl", "sdxl-mini-bf16-kv-bf16"),
+            ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
+            ("voxcpm_2", "voxcpm2-mini-bf16-kv-bf16"),
+            ("whisper", "whisper-mini-bf16-kv-bf16"),
+            ("xlm_roberta_embed", "xlm-roberta-embed-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
         let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
@@ -1204,8 +1231,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            47,
-            "expected 47 single-file model packages in models/"
+            74,
+            "expected 74 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

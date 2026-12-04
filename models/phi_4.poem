@@ -1,0 +1,251 @@
+# Phi-4 (`microsoft/phi-4`, `microsoft/Phi-4-mini-instruct`): pre-norm GQA and
+# SwiGLU MLP stored with fused `self_attn.qkv_proj` and `mlp.gate_up_proj`
+# projections, full RoPE with untied LM head on Phi-4 14B, partial RoPE (0.75,
+# 96/128 dims) with LongRoPE scaling and tied embeddings on Phi-4-mini 3.8B,
+# plus a miniature simulation slice.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
+load("//pie/codec.poem", read_fused = "fused")
+
+TEMPLATE_PHI4 = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER_PHI4 = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+
+TEMPLATE_PHI4_MINI = template("lines", bos = "<|endoftext|>", eos = "<|end|>", stop = ["<|end|>", "<|endoftext|>"])
+TOKENIZER_PHI4_MINI = tokenizer(markers = [["<|end|>", "<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "phi4-14b",
+        template = TEMPLATE_PHI4,
+        tokenizer = TOKENIZER_PHI4,
+        arch = "phi3",
+        layers = 40,
+        vocab = 100352,
+        hidden = 5120,
+        q_heads = 40,
+        kv_heads = 10,
+        head_dim = 128,
+        inter = 17920,
+        rotary_dim = 128,
+        theta = 250000.0,
+        norm_eps = 1e-5,
+        tied = False,
+        max_position = 16384,
+        rope_scaling = None,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "phi4-mini-3.8b",
+        template = TEMPLATE_PHI4_MINI,
+        tokenizer = TOKENIZER_PHI4_MINI,
+        arch = "phi3",
+        layers = 32,
+        vocab = 200064,
+        hidden = 3072,
+        q_heads = 24,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 8192,
+        rotary_dim = 96,
+        theta = 10000.0,
+        norm_eps = 1e-5,
+        tied = True,
+        max_position = 131072,
+        rope_scaling = {
+            "rope_type": "longrope",
+            "original_max_position_embeddings": 4096,
+            "short_factor": [1.0] * 48,
+            "long_factor": [
+                1.0,
+                1.118320672,
+                1.250641126,
+                1.398617824,
+                1.564103225,
+                1.74916897,
+                1.956131817,
+                2.187582649,
+                2.446418898,
+                2.735880826,
+                3.059592084,
+                3.421605075,
+                3.826451687,
+                4.279200023,
+                4.785517845,
+                5.351743533,
+                5.984965424,
+                6.693110555,
+                7.485043894,
+                8.370679318,
+                9.36110372,
+                10.4687158,
+                11.70738129,
+                13.09260651,
+                14.64173252,
+                16.37415215,
+                18.31155283,
+                20.47818807,
+                22.90118105,
+                25.61086418,
+                28.64115884,
+                32.03,
+                32.1,
+                32.13,
+                32.23,
+                32.6,
+                32.61,
+                32.64,
+                32.66,
+                32.7,
+                32.71,
+                32.93,
+                32.97,
+                33.28,
+                33.49,
+                33.5,
+                44.16,
+                47.77,
+            ],
+        },
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "phi4-mini-sim",
+        mini = True,
+        template = TEMPLATE_PHI4_MINI,
+        tokenizer = TOKENIZER_PHI4_MINI,
+        arch = "phi3",
+        layers = 4,
+        vocab = 32768,
+        hidden = 1024,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 2048,
+        rotary_dim = 96,
+        theta = 10000.0,
+        norm_eps = 1e-5,
+        tied = True,
+        max_position = 4096,
+        rope_scaling = None,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+]
+
+# Submodules: Phi-4 pre-norm decoder layer with full or partial RoPE GQA,
+# LoRA banks, and SwiGLU MLP.
+
+def decoder_layer(c, proj, kv):
+    lora_a, lora_b = lora_banks(c.hidden)
+    rot_dim = None if c.rotary_dim == c.head_dim else c.rotary_dim
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            proj,
+            kv,
+            c.theta,
+            eps = c.norm_eps,
+            rotary_dim = rot_dim,
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = swiglu(c.hidden, c.inter, proj),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, positions, scaling, routes):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions, scaling = scaling)
+        y = residual_add(apply_lora(x, o, s, routes), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# Root model: Phi-4 / Phi-4-mini dense language model.
+
+def model(c, deploy):
+    if deploy.parts or deploy.drafter != None:
+        fail("{} ships no drafter and no parts".format(c.id))
+    proj = roles(deploy, "proj", exact = True).proj
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
+    n_layers = deploy.layers or c.layers
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = None if c.tied else linear(c.hidden, c.vocab),
+        layers = [decoder_layer(c, proj, kv()) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        scaling = rope_scaling(c.rope_scaling, max_position = c.max_position)
+        y = s.embed(inputs.tokens())
+        routes = inputs.adapter_routes()
+
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling, routes)
+        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
+        output("logits", logits)
+
+    return module(s, forward)
+
+# How a Phi-4 / Phi-4-mini checkpoint is laid out: Hugging Face safetensors
+# under `model.` with fused `self_attn.qkv_proj.weight` and
+# `mlp.gate_up_proj.weight`.
+
+def checkpoints(m):
+    c = m.spec
+
+    def read(reads, m):
+        reads.read(m.embed, "model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.norm.weight")
+        if m.head != None:
+            reads.read(m.head, "lm_head.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            read_fused(reads, [w.attn.q, w.attn.k, w.attn.v], n("self_attn.qkv_proj.weight"))
+            reads.read(w.attn.o, n("self_attn.o_proj.weight"))
+            read_fused(reads, [w.mlp.gate, w.mlp.up], n("mlp.gate_up_proj.weight"))
+            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("model.embed_tokens.weight")
+                and has("model.layers.0.self_attn.qkv_proj.weight")
+                and has("model.layers.0.mlp.gate_up_proj.weight")
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.q_heads,
+                "num_key_value_heads": c.kv_heads,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "rms_norm_eps": c.norm_eps,
+                "rope_theta": c.theta,
+            },
+            extra = read,
+        ),
+    ]

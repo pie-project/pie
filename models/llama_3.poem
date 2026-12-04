@@ -1,8 +1,8 @@
-# Llama 3.1 and 3.3 (meta-llama/Llama-3.1-8B-Instruct, Llama-3.3-70B-Instruct):
-# full grouped-query attention in every layer over llama3-scaled rope, and a
-# SwiGLU MLP; as released (bf16), as NVIDIA's modelopt exports them (FP8 a
-# tensor, run as 128-square blocks against e4m3 activations; NVFP4), and the
-# 70B's four-layer miniature.
+# Llama 3.1, 3.2 and 3.3 (meta-llama/Llama-3.2-1B-Instruct, -3B-Instruct,
+# Llama-3.1-8B-Instruct, Llama-3.3-70B-Instruct): full grouped-query attention
+# in every layer over llama3-scaled rope, and a SwiGLU MLP; as released (bf16),
+# as NVIDIA's modelopt exports them (FP8 a tensor, run as 128-square blocks
+# against e4m3 activations; NVFP4), and the 70B's four-layer miniature.
 
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
@@ -12,6 +12,62 @@ TEMPLATE = template("llama")
 TOKENIZER = tokenizer(markers = [["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"], ["<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>"]])
 
 SPECS = [
+    spec(
+        "llama32-1b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "llama",
+        layers = 16,
+        vocab = 128256,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 8,
+        inter = 8192,
+        head_dim = 64,
+        tied = True,
+        theta = 500000.0,
+        rope_factor = 32.0,
+        rope_low_freq_factor = 1.0,
+        rope_high_freq_factor = 4.0,
+        rope_original_max_position = 8192,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "llama32-3b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "llama",
+        layers = 28,
+        vocab = 128256,
+        hidden = 3072,
+        q_heads = 24,
+        kv_heads = 8,
+        inter = 8192,
+        head_dim = 128,
+        tied = True,
+        theta = 500000.0,
+        rope_factor = 32.0,
+        rope_low_freq_factor = 1.0,
+        rope_high_freq_factor = 4.0,
+        rope_original_max_position = 8192,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
     spec(
         "llama31-8b",
         template = TEMPLATE,
@@ -25,6 +81,7 @@ SPECS = [
         kv_heads = 8,
         inter = 14336,
         head_dim = 128,
+        tied = False,
         theta = 500000.0,
         rope_factor = 8.0,
         rope_low_freq_factor = 1.0,
@@ -53,6 +110,7 @@ SPECS = [
         kv_heads = 8,
         inter = 28672,
         head_dim = 128,
+        tied = False,
         theta = 500000.0,
         rope_factor = 8.0,
         rope_low_freq_factor = 1.0,
@@ -79,6 +137,7 @@ SPECS = [
         kv_heads = 8,
         inter = 28672,
         head_dim = 128,
+        tied = False,
         theta = 500000.0,
         rope_factor = 8.0,
         rope_low_freq_factor = 1.0,
@@ -171,7 +230,7 @@ def model(c, deploy):
     n_layers = deploy.layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, table),
-        head = linear(c.hidden, c.vocab, table),
+        head = None if c.tied else linear(c.hidden, c.vocab, table),
         layers = [layer(c, proj, kv()) for _ in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         mtp = mtp,
@@ -197,7 +256,7 @@ def model(c, deploy):
                 part = s.mtp.fc[taps.index(l)](y.on(fact.drafts()))
                 fused = part if fused == None else residual_add(part, fused)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
-        logits = ops.linear.lm_head(x, s.head)
+        logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
         if s.mtp != None:
             s.mtp(inputs, fused, logits)
         else:
