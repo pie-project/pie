@@ -2433,6 +2433,32 @@ impl<'c> Run<'c> {
         })
     }
 
+    /// Each lane's keys on its last page of cache row `cache`, as the cache's
+    /// own page table states them (the window's lanes).
+    pub(crate) fn last_page_lens(&self, cache: ValueId) -> Ran<Tensor> {
+        let table = match self.values.get(cache.0 as usize).map(|v| &v.def) {
+            Some(Def::Cache(row)) => self.caches.tables.get(*row as usize).copied().flatten().unwrap_or(0),
+            _ => {
+                return Err(run_fault(format!(
+                    "value {} is not a cache row; its lanes' last pages are a cache's",
+                    cache.0
+                )));
+            }
+        };
+        match &self.window()?.gathered {
+            Some(gathered) => gathered
+                .page_tables
+                .get(table)
+                .map(|seat| seat.last_page_lens)
+                .ok_or_else(|| run_fault(format!("the gathered window binds no page table {table}"))),
+            None => {
+                let lens = self.geometry_of(cache.0 as usize, GeomKind::LastPageLen, table)?;
+                let span = self.window()?.span;
+                self.slice(lens, span.lane_offset, span.lanes)
+            }
+        }
+    }
+
     pub(crate) fn pool_state(&self, pages: ValueId) -> Ran<Option<PoolSlabs>> {
         let at = pages.0 as usize;
         let Some(Def::Cache(row)) = self.values.get(at).map(|v| &v.def) else {

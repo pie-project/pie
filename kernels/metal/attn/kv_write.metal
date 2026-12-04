@@ -166,3 +166,24 @@ template <typename T, uint N>
 
 instantiate_kv_append_paged_pack(bfloat16, bfloat, 128)
 instantiate_kv_append_paged_pack(bfloat16, bfloat, 256)
+
+// Each row's lane's last key position (`attn.kv_ends`): its kv extent (the
+// lane's pages, the last `last_page_lens` deep) less one; -1 for a row of no
+// lane.
+kernel void attn_kv_ends(
+    const device int* request_of_token [[buffer(0)]],
+    const device uint* page_indptr     [[buffer(1)]],
+    const device uint* last_page_lens  [[buffer(2)]],
+    const constant int& page_size      [[buffer(3)]],
+    device int* ends                   [[buffer(4)]],
+    const constant uint& rows          [[buffer(5)]],
+    uint t [[thread_position_in_grid]]) {
+  if (t >= rows) return;
+  const int req = request_of_token[t];
+  if (req < 0) {
+    ends[t] = -1;
+    return;
+  }
+  const int pages = int(page_indptr[req + 1]) - int(page_indptr[req]);
+  ends[t] = pages > 0 ? (pages - 1) * page_size + int(last_page_lens[req]) - 1 : -1;
+}

@@ -28,6 +28,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
 }
 
 mod a_buffered_fold_is_the_fold_it_replaces;
+mod a_dspark_window_reads_its_blocks_last_keys;
 mod a_column_cut_of_a_bank_multiplies_as_its_copy;
 mod a_copied_window_is_one_encode_over_the_same_rows;
 mod a_fenced_frame_lands_both_sides;
@@ -84,6 +85,7 @@ mod the_register_routed_mlp_answers_the_per_route_path;
 mod the_register_rows_match_affine_dots;
 mod the_relative_attention_answers_its_host_reference;
 mod the_rotated_packed_kv_serves;
+mod the_markov_walk_picks_the_reference_walk;
 mod the_selector_reads_out_the_reference_walk;
 mod the_served_logits_answer_the_cpu_oracle;
 mod the_short_conv_answers_a_running_reference;

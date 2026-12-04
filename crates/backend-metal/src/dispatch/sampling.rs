@@ -1,6 +1,6 @@
 use crate::kernels_metal::sampling;
 use poem_exec::{DispatchSampling, KernelError};
-use poem_ir::{Operands, Sampling};
+use poem_ir::Sampling;
 
 use crate::run::Run;
 
@@ -120,9 +120,28 @@ impl Run<'_> {
                     self.tensor(*picks)?,
                 )
             }
-            Sampling::MarkovWalk { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
-            }
+            Sampling::MarkovWalk {
+                logits,
+                tokens,
+                positions,
+                ends,
+                embed,
+                head,
+                block,
+                biased,
+                picks,
+            } => sampling::markov_walk(
+                self.ctx(),
+                self.tensor(*logits)?,
+                self.tensor(*tokens)?,
+                self.tensor(*positions)?,
+                self.tensor(*ends)?,
+                self.tensor(*embed)?,
+                self.tensor(*head)?,
+                *block,
+                self.tensor(*biased)?,
+                self.tensor(*picks)?,
+            ),
         }
     }
 }
