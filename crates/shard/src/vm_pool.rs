@@ -225,10 +225,6 @@ pub struct VmPool {
     lent: BTreeMap<u32, ShapeId>,
     /// The shapes the engine fills itself, lent chunks.
     rings: Vec<WeightShape>,
-    /// The chunks a loan leaves free for state, and the fewest a give-back
-    /// takes from the weight caches ([`VmPool::lend_to_rings`]): kv grows a
-    /// step of this before the next give-back, not a chunk.
-    lend_step: u32,
     /// The weight residency last told the engine, resent with the lent
     /// chunks it leaves out when some are taken back.
     weight_residency: Option<WeightResidency>,
@@ -297,7 +293,6 @@ impl VmPool {
             table: ChunkTable::default(),
             reserved_chunks: BTreeSet::new(),
             lent: BTreeMap::new(),
-            lend_step: 0,
             rings: Vec::new(),
             weight_residency: None,
             committed_segments: 0,
@@ -609,7 +604,6 @@ impl VmPool {
         self.open_chunks.clear();
         self.lent.clear();
         self.rings.clear();
-        self.lend_step = 0;
         self.weight_residency = None;
         self.free_logical = (0..facts.total_chunks)
             .filter(|l| !self.reserved_chunks.contains(l))
@@ -750,33 +744,23 @@ impl VmPool {
     }
 
     /// Lends the engine's own weight caches the chunks no state needs now:
-    /// every chunk the pool can back below the activation, less a step of
-    /// state's room ([`Self::lend_step`]: a sixteenth of what state may
-    /// take, at least a segment and the guests' reserve), at most `cap`
-    /// chunks where given and what the host can give the device's memory
-    /// (`ChunkFacts::lend_bytes`), split across the caches in proportion to
-    /// what one fire reads of each (its floor's bytes: a routed bank's
-    /// experts take the loan, a token-id table a fire reads a few rows of a
-    /// sliver), none past what it states (`WeightShape::lendable`).
-    /// Segments are backed only as far as the loan and the step need. Lent
-    /// chunks stay kv's room: a kv page with no free chunk takes a step of
-    /// them back ([`Self::give_back_lent`]).
+    /// every chunk the pool can back below the activation, at most `cap`
+    /// chunks where given: the budget bounds the loan as it bounds state,
+    /// nothing beside it, and none is held back. Split across the caches in
+    /// proportion to what one fire reads of each (its floor's bytes: a
+    /// routed bank's experts take the loan, a token-id table a fire reads a
+    /// few rows of a sliver), none past what it states
+    /// (`WeightShape::lendable`). Segments are backed only as far as the
+    /// loan needs. State comes first: lent chunks stay its room, a request
+    /// that finds no free chunk takes back what it lacks
+    /// ([`Self::give_back_lent`]).
     fn lend_to_rings(&mut self, engine: &mut dyn DeviceDriver, cap: Option<u32>) -> Result<()> {
-        let chunk_bytes = self.facts.chunk_bytes.max(1);
-        let keep = (self.segment_chunks.max(1) + self.guest_reserve_chunks() + 1)
-            .max(self.state_chunks_capacity() / 16);
-        self.lend_step = keep;
-        let host = self
-            .facts
-            .lend_bytes
-            .map(|bytes| u32::try_from(bytes / chunk_bytes).unwrap_or(u32::MAX));
         let room = self
             .rings
             .iter()
             .map(|w| w.lendable.div_ceil(w.slots_per_chunk.max(1)))
             .fold(0u32, u32::saturating_add)
-            .min(cap.unwrap_or(u32::MAX))
-            .min(host.unwrap_or(u32::MAX));
+            .min(cap.unwrap_or(u32::MAX));
         let free_below = |this: &Self| {
             let limit = this.committed_phys_limit();
             this.free_logical
@@ -784,13 +768,12 @@ impl VmPool {
                 .filter(|&&l| this.table.physical(l).is_some_and(|p| p < limit))
                 .count()
         };
-        while u32::try_from(free_below(self)).unwrap_or(u32::MAX) < keep.saturating_add(room)
+        while u32::try_from(free_below(self)).unwrap_or(u32::MAX) < room
             && self.try_commit_more_segments(engine)?
         {}
         let limit = self.committed_phys_limit();
         let spare = u32::try_from(free_below(self))
             .unwrap_or(u32::MAX)
-            .saturating_sub(keep)
             .min(room);
         let wants: Vec<(u32, u128)> = self
             .rings
@@ -813,12 +796,9 @@ impl VmPool {
         }
         tracing::info!(
             lent = self.lent.len(),
-            kept = keep,
             chunk_bytes = self.facts.chunk_bytes,
-            host_room_chunks = ?host,
             "shard pool: lends the engine's own weight caches the chunks no state needs now, \
-             within what the host can give the device's memory; kv takes a step of `kept` back \
-             at a time"
+             within the budget; state takes back what it lacks"
         );
         Ok(())
     }
@@ -841,12 +821,10 @@ impl VmPool {
             .collect()
     }
 
-    /// Takes back from the engine's weight caches at least `wanted` lent
-    /// chunks (those at or past physical chunk `above` first, then the
-    /// highest), at least a segment's worth or a sixteenth of what is lent
-    /// so each give-back serves several kv pages, and tells the engine the
-    /// residency without them: the atoms they held are filled again on
-    /// their next read. Whether any came back.
+    /// Takes back from the engine's weight caches `wanted` lent chunks and
+    /// every one at or past physical chunk `above` (those first, then the
+    /// highest), and tells the engine the residency without them: the atoms
+    /// they held are filled again on their next read. Whether any came back.
     fn give_back_lent(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -869,10 +847,7 @@ impl VmPool {
                 .map(|&(_, l)| l)
                 .collect()
         });
-        let batch = wanted
-            .max(self.segment_chunks.max(1))
-            .max(self.lend_step)
-            .max(u32::try_from(past.len()).unwrap_or(u32::MAX));
+        let batch = wanted.max(u32::try_from(past.len()).unwrap_or(u32::MAX));
         let taken: Vec<u32> = past
             .iter()
             .copied()
@@ -1006,7 +981,6 @@ impl VmPool {
             record_bytes: self.facts.record_bytes,
             windowed: self.facts.windowed.clone(),
             weights: Vec::new(),
-            lend_bytes: None,
         }
     }
 
@@ -1328,6 +1302,30 @@ impl VmPool {
         Ok(satisfied(self))
     }
 
+    /// The slots of `shape` state can take without a give-back: free ones
+    /// in its open chunks, every free chunk backed below the limit, and the
+    /// chunks still to back up to it.
+    fn slots_free_for(&self, shape: ShapeMeta) -> u32 {
+        let limit = self.committed_phys_limit();
+        let below = |l: u32| self.table.physical(l).is_some_and(|p| p < limit);
+        let open: usize = self
+            .open_chunks
+            .iter()
+            .filter(|(l, c)| c.shape == shape.id && c.pinned_run.is_none() && below(**l))
+            .map(|(_, c)| c.free_indices.len())
+            .sum();
+        let free = self.free_logical.iter().filter(|&&l| below(l)).count();
+        let to_back = if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
+            self.state_phys_limit().saturating_sub(limit)
+        } else {
+            0
+        };
+        let chunks = u32::try_from(free).unwrap_or(u32::MAX).saturating_add(to_back);
+        u32::try_from(open)
+            .unwrap_or(u32::MAX)
+            .saturating_add(chunks.saturating_mul(shape.slots_per_chunk.max(1)))
+    }
+
     fn has_slot_or_chunk_below(&self, shape: ShapeId, limit: u32) -> bool {
         self.open_chunks.iter().any(|(&l, c)| {
             c.shape == shape
@@ -1543,6 +1541,20 @@ impl VmPool {
             return Ok(());
         }
         let shape = self.shape_for_kind(kind)?;
+        // State comes before the weight caches' loan: what the request
+        // lacks of free room is taken back in one give-back, not a chunk
+        // per page.
+        let fresh = pages
+            .iter()
+            .filter(|&&lid| self.page_get(kind, lid).is_none())
+            .count();
+        let lacking = u32::try_from(fresh)
+            .unwrap_or(u32::MAX)
+            .saturating_sub(self.slots_free_for(shape));
+        if lacking > 0 && !self.lent.is_empty() {
+            let chunks = lacking.div_ceil(shape.slots_per_chunk.max(1));
+            self.give_back_lent(engine, chunks, None)?;
+        }
         let mut newly = Vec::with_capacity(pages.len());
         let rollback = |this: &mut Self, newly: Vec<(u32, u32)>| {
             for (lid, slot) in newly {
@@ -2373,13 +2385,13 @@ impl VmPool {
         self.tick_pressure_now(engine, events)
     }
 
-    /// The least a pressure tick moves the budget by: a step of state's room
-    /// as the loan keeps it ([`Self::lend_to_rings`]), a segment at least.
-    /// A reading that wavers by less leaves the budget where it is: every
-    /// move evicts or regrows state, may change the rung, and backs or
-    /// gives back segments, which a wavering reading did on every tick.
+    /// The least a pressure tick moves the budget by: a segment, the least
+    /// the pool backs or gives back. A reading that wavers by less leaves
+    /// the budget where it is: every move evicts or regrows state, may
+    /// change the rung, and backs or gives back segments, which a wavering
+    /// reading did on every tick.
     fn budget_step(&self) -> u32 {
-        self.lend_step.max(self.segment_chunks.max(1))
+        self.segment_chunks.max(1)
     }
 
     /// Unthrottled OS-pressure evaluation (for tests and explicit budget ticks).
@@ -3685,16 +3697,11 @@ mod tests {
     }
 
     fn lending_pool_of(weights: Vec<WeightShape>) -> (VmPool, MockPoolEngine) {
-        lending_pool_with(20, None, weights)
+        lending_pool_with(20, weights)
     }
 
-    /// A pool of `total` chunks of 1 KiB, every segment backed, the host
-    /// giving the device `lend_bytes` to lend.
-    fn lending_pool_with(
-        total: u32,
-        lend_bytes: Option<u64>,
-        weights: Vec<WeightShape>,
-    ) -> (VmPool, MockPoolEngine) {
+    /// A pool of `total` chunks of 1 KiB, every segment backed.
+    fn lending_pool_with(total: u32, weights: Vec<WeightShape>) -> (VmPool, MockPoolEngine) {
         let facts = ChunkFacts {
             chunk_bytes: 1024,
             total_chunks: total,
@@ -3724,7 +3731,6 @@ mod tests {
                 role: SlotRole::State,
             }],
             weights,
-            lend_bytes,
             ..ChunkFacts::default()
         };
         let eng = MockPoolEngine::new(total);
@@ -3741,8 +3747,7 @@ mod tests {
         assert_eq!(eng.residencies.len(), 1);
         let res = &eng.residencies[0];
         assert!(res.held && res.resident.is_empty());
-        // 19 free chunks less a segment and one of headroom: 16 lendable,
-        // the shape takes 15 (its 30 slots).
+        // 19 free chunks, all lendable: the shape takes 15 (its 30 slots).
         let (shape, slots) = &res.staging[0];
         assert_eq!(*shape, ShapeId(10));
         assert_eq!(slots.len(), 30);
@@ -3757,7 +3762,7 @@ mod tests {
         pool.boot_weights(&mut eng).unwrap();
         let lent: BTreeSet<u32> = pool.lent.keys().copied().collect();
         // Four chunks free (19 less 15 lent): eight pages fill them; the
-        // ninth takes chunks back from the cache.
+        // ninth takes back the one chunk it lacks.
         let mut ev = Vec::new();
         let pages: Vec<u32> = (1..=9).collect();
         pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut ev)
@@ -3769,23 +3774,27 @@ mod tests {
             "the engine is told the loan shrank"
         );
         let taken = eng.residencies[0].staging[0].1.len() - eng.residencies[1].staging[0].1.len();
+        assert_eq!(taken, 2, "the one chunk the ninth page lacks came back");
+        let returned: Vec<u32> = lent
+            .iter()
+            .copied()
+            .filter(|l| !pool.lent.contains_key(l))
+            .collect();
+        assert_eq!(returned.len(), 1);
+        let chunks: BTreeSet<u32> = (1..=9)
+            .map(|p| pool.resolve_pinned_page(PageKind::Kv, p).unwrap() / 2)
+            .collect();
         assert!(
-            taken >= 2,
-            "at least a segment's chunks came back: {taken} slots"
+            chunks.contains(&returned[0]),
+            "a page lies in the returned chunk"
         );
-        let ninth = pool.resolve_pinned_page(PageKind::Kv, 9).unwrap() / 2;
-        assert!(
-            lent.contains(&ninth),
-            "the ninth page lies in a returned chunk"
-        );
-        assert!(!pool.lent.contains_key(&ninth));
         let still: BTreeSet<u32> = eng.residencies[1].staging[0]
             .1
             .iter()
             .map(|slot| slot / 2)
             .collect();
         assert!(
-            !still.contains(&ninth),
+            !still.contains(&returned[0]),
             "a returned chunk is no longer lent"
         );
     }
@@ -3822,8 +3831,8 @@ mod tests {
         let kv_before = pool.target_kv_capacity_pages();
         pool.boot_weights(&mut eng).unwrap();
         let lent_to = |id| pool.lent.values().filter(|&&s| s == ShapeId(id)).count();
-        assert_eq!(pool.lent.len(), 16);
-        assert_eq!(lent_to(10), 16, "the experts take the loan");
+        assert_eq!(pool.lent.len(), 19, "every free chunk is lent");
+        assert_eq!(lent_to(10), 19, "the experts take the loan");
         assert_eq!(lent_to(11), 0, "the table's floor is a sliver of it");
         // The engine holds each floor itself: the pool claims none of it.
         assert_eq!(pool.target_kv_capacity_pages(), kv_before);
@@ -3844,22 +3853,12 @@ mod tests {
     }
 
     #[test]
-    fn a_loan_stays_within_what_the_host_can_give_the_devices_memory() {
-        let (mut pool, mut eng) = lending_pool_with(20, Some(5 * 1024 + 100), vec![routed(30)]);
+    fn a_loan_takes_every_free_chunk_and_kv_takes_back_what_it_lacks() {
+        let (mut pool, mut eng) = lending_pool_with(160, vec![routed(400)]);
         pool.boot_weights(&mut eng).unwrap();
-        assert_eq!(pool.lent.len(), 5);
-        assert_eq!(eng.residencies[0].staging[0].1.len(), 10);
-    }
-
-    #[test]
-    fn a_loan_keeps_a_sixteenth_of_states_room_and_kv_takes_a_step_back_at_a_time() {
-        let (mut pool, mut eng) = lending_pool_with(160, None, vec![routed(400)]);
-        pool.boot_weights(&mut eng).unwrap();
-        // 159 chunks state may take: 9 kept (a sixteenth), 150 lent.
-        assert_eq!(pool.lend_step, 9);
-        assert_eq!(pool.lent.len(), 150);
-        // Two kv pages a chunk: the 18 kept pages fill the step, the 19th
-        // takes a step back, and the next 17 fit in it.
+        // 159 chunks state may take (the null chunk aside): none held back.
+        assert_eq!(pool.lent.len(), 159);
+        // Two kv pages a chunk: 36 pages lack 18 chunks, taken back at once.
         let mut ev = Vec::new();
         let pages: Vec<u32> = (1..=36).collect();
         pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut ev)
@@ -3867,13 +3866,16 @@ mod tests {
         assert!(ev.is_empty(), "no kv page was evicted: {ev:?}");
         assert_eq!(eng.residencies.len(), 2, "one give-back for 36 pages");
         assert_eq!(pool.lent.len(), 141);
+        // The 37th lacks one chunk and takes back that one; the 38th fits
+        // in it.
         pool.alloc_pages(&mut eng, PageKind::Kv, &[37], &mut ev)
             .unwrap();
-        assert_eq!(
-            eng.residencies.len(),
-            3,
-            "the next step's first page takes the next"
-        );
+        assert_eq!(eng.residencies.len(), 3);
+        assert_eq!(pool.lent.len(), 140);
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[38], &mut ev)
+            .unwrap();
+        assert_eq!(eng.residencies.len(), 3, "the 38th takes nothing back");
+        assert!(ev.is_empty());
     }
 
     #[test]

@@ -128,14 +128,6 @@ pub struct ChunkFacts {
     /// or not (Metal). `false`: the whole span is backed from the load.
     #[serde(default)]
     pub span_backed_on_demand: bool,
-    /// The most bytes the runtime may lend the engine's own weight caches
-    /// (`WeightShape::lendable`) and back to lend them: what the host can
-    /// give the device's memory beside what every process's GPU memory
-    /// holds at load, the host's own share (its OS, and the page cache a
-    /// cache's misses read the serving file through) kept. `None`, the
-    /// default: no bound but the pool's.
-    #[serde(default)]
-    pub lend_bytes: Option<u64>,
     /// The chunks from the range's end a rung's activation may take as the
     /// engine stands, the guest term of its fires included
     /// ([`crate::GuestTerm`]). `None`: nothing of the engine's own bounds

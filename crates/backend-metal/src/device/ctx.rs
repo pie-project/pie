@@ -320,39 +320,6 @@ impl Context {
         }
     }
 
-    /// What the host keeps of its memory from the GPU's: 12 GiB and three
-    /// eighths of the rest of RAM, for the OS, the processes beside this one
-    /// and the page cache a ring-filled cache's misses read the serving
-    /// file through (a 64 GiB host gives the GPU at most 28 GiB, a 128 GiB
-    /// one 68 GiB). A host whose GPU memory took more paged and compressed
-    /// its own: misses stalled for seconds behind the decompressor.
-    #[must_use]
-    pub fn host_kept(physical: u64) -> u64 {
-        (12u64 << 30).saturating_add(physical / 8 * 3)
-    }
-
-    /// The bytes the host can still give the GPU's memory to lend the
-    /// engine's own weight caches: RAM less what it keeps
-    /// ([`Context::host_kept`]) and every process's GPU memory now. `None`
-    /// where the device does not say.
-    #[must_use]
-    pub fn host_lend_room() -> Option<u64> {
-        #[cfg(target_vendor = "apple")]
-        {
-            let physical = Self::physical_memory();
-            let held = super::iokit::gpu_system_allocated()?;
-            (physical > 0).then(|| {
-                physical
-                    .saturating_sub(Self::host_kept(physical))
-                    .saturating_sub(held)
-            })
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            None
-        }
-    }
-
     #[must_use]
     pub fn physical_memory() -> u64 {
         #[cfg(target_vendor = "apple")]
@@ -1768,20 +1735,6 @@ pub(crate) fn nsstring(text: &str) -> Retained<NSString> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    #[test]
-    fn a_64_gib_host_gives_the_gpu_28_gib_and_a_128_gib_host_68() {
-        let gpu = |gib: u64| (gib << 30) - super::Context::host_kept(gib << 30);
-        assert_eq!(gpu(64), 28 << 30);
-        assert_eq!(gpu(128), 68 << 30);
-    }
-
-    #[test]
-    fn a_hosts_lend_room_leaves_it_what_it_keeps() {
-        let physical = super::Context::physical_memory();
-        let room = super::Context::host_lend_room().expect("the registry says");
-        assert!(room <= physical - super::Context::host_kept(physical));
-    }
-
     #[test]
     fn the_core_count_is_the_registrys_not_a_guess() {
         let ctx = super::Context::bind().expect("a Metal 4 device");

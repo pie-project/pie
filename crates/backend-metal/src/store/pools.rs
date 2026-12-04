@@ -1066,11 +1066,6 @@ impl Pools {
             })
             .collect();
         facts.disk_chunks = self.disk_chunks();
-        // What the host can give the device's memory to lend them, its own
-        // share kept (`ChunkFacts::lend_bytes`).
-        if facts.weights.iter().any(|w| w.lendable > 0) {
-            facts.lend_bytes = crate::device::Context::host_lend_room();
-        }
         facts
     }
 

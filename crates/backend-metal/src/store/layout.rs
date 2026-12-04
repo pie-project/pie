@@ -620,7 +620,6 @@ impl Layout {
             weights: Vec::new(),
             record_bytes: 0,
             windowed: Vec::new(),
-            lend_bytes: None,
         }
     }
 }
