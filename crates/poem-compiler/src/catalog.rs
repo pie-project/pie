@@ -1176,6 +1176,19 @@ mod lb1_tests {
             ("vggt", "vggt-mini-bf16-kv-bf16"),
             ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
             ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
+            ("bart", "bart-mini-bf16-kv-bf16"),
+            ("convnext", "convnext-mini-bf16-kv-bf16"),
+            ("falcon1", "falcon1-mini-bf16-kv-bf16"),
+            ("gemma2", "gemma2-mini-bf16-kv-bf16"),
+            ("gpt2", "gpt2-mini-bf16-kv-bf16"),
+            ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
+            ("llama1", "llama1-mini-bf16-kv-bf16"),
+            ("llama2", "llama2-mini-bf16-kv-bf16"),
+            ("mistral1", "mistral1-mini-bf16-kv-bf16"),
+            ("mixtral", "mixtral-mini-bf16-kv-bf16"),
+            ("phi2", "phi2-mini-bf16-kv-bf16"),
+            ("sd15", "sd15-mini-bf16-kv-bf16"),
+            ("vit", "vit-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
         let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
@@ -1255,8 +1268,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            98,
-            "expected 98 single-file model packages in models/"
+            111,
+            "expected 111 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

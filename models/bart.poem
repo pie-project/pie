@@ -1,0 +1,287 @@
+# BART (`facebook/bart-base`, `facebook/bart-large`): classic post-LayerNorm
+# Transformer encoder-decoder with offset-2 learned positional embeddings,
+# embedding LayerNorm, exact-GELU FFN, bidirectional ragged encoder, KV-cached
+# causal + cross-attention decoder, and tied shared token embeddings.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "layernorm")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["<s>", "</s>"]])
+
+SPECS = [
+    spec(
+        "bart-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "bart",
+        layers = 6,
+        vocab = 50265,
+        d_model = 768,
+        heads = 12,
+        ffn = 3072,
+        enc_layers = 6,
+        dec_layers = 6,
+        max_pos = 1024,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "bart-large",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "bart",
+        layers = 12,
+        vocab = 50265,
+        d_model = 1024,
+        heads = 16,
+        ffn = 4096,
+        enc_layers = 12,
+        dec_layers = 12,
+        max_pos = 1024,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "bart-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "bart",
+        layers = 2,
+        vocab = 4096,
+        d_model = 256,
+        heads = 4,
+        ffn = 512,
+        enc_layers = 2,
+        dec_layers = 2,
+        max_pos = 128,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: post-LN bidirectional BART encoder and post-LN KV-cached causal +
+# cross-attention BART decoder.
+
+def bart_encoder_layer(c, proj_dt, dense_dt):
+    dim = c.d_model
+    hd = dim // c.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(dim, dim, proj_dt, bias = True),
+        k = linear(dim, dim, proj_dt, bias = True),
+        v = linear(dim, dim, proj_dt, bias = True),
+        o = linear(dim, dim, proj_dt, bias = True),
+        self_attn_ln = layernorm(dim, dense_dt, eps = c.eps),
+        fc1 = linear(dim, c.ffn, proj_dt, bias = True),
+        fc2 = linear(c.ffn, dim, proj_dt, bias = True),
+        final_ln = layernorm(dim, dense_dt, eps = c.eps),
+    )
+
+    def forward(s, y, g):
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.q(y), g.perm),
+            ops.gather.pack_rows(s.k(y), g.perm),
+            ops.gather.pack_rows(s.v(y), g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            unmasked(),
+        )
+        y = s.self_attn_ln(residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y))
+        return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
+
+    return module(s, forward)
+
+def bart_encoder(c, n_layers, proj_dt, dense_dt):
+    pos_slots = c.max_pos + 2
+    s = struct(
+        pos_embed = weight([pos_slots, c.d_model], dense_dt),
+        emb_norm = layernorm(c.d_model, dense_dt, eps = c.eps),
+        layers = [bart_encoder_layer(c, proj_dt, dense_dt) for _ in range(n_layers)],
+    )
+
+    def forward(s, arm, shared):
+        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        pos_idx = (arm.positions().cast(dtype.f32) + 2.0).cast(dtype.i32)
+        pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
+        y = s.emb_norm(residual_add(shared(arm.tokens()), pos))
+        for layer in s.layers:
+            y = layer(y, g)
+        output("hidden", y)
+        return y
+
+    return module(s, forward)
+
+def bart_decoder_layer(c, proj_dt, dense_dt, kv_dt):
+    dim = c.d_model
+    hd = dim // c.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        self_q = linear(dim, dim, proj_dt, bias = True),
+        self_k = linear(dim, dim, proj_dt, bias = True),
+        self_v = linear(dim, dim, proj_dt, bias = True),
+        self_o = linear(dim, dim, proj_dt, bias = True),
+        kv = state([tokens, 2, c.heads, hd], kv_dt),
+        self_attn_ln = layernorm(dim, dense_dt, eps = c.eps),
+        cross_q = linear(dim, dim, proj_dt, bias = True),
+        cross_k = linear(dim, dim, proj_dt, bias = True),
+        cross_v = linear(dim, dim, proj_dt, bias = True),
+        cross_o = linear(dim, dim, proj_dt, bias = True),
+        cross_attn_ln = layernorm(dim, dense_dt, eps = c.eps),
+        fc1 = linear(dim, c.ffn, proj_dt, bias = True),
+        fc2 = linear(c.ffn, dim, proj_dt, bias = True),
+        final_ln = layernorm(dim, dense_dt, eps = c.eps),
+    )
+
+    def forward(s, y, dec_arm, mem, dec_g, mem_g):
+        ops.attn.kv_append(s.self_k(y), s.self_v(y), s.kv)
+        so = attend(s.self_q(y), dec_arm, s.kv, c.heads, c.heads, hd, sm_scale, mask = True)
+        y = s.self_attn_ln(residual_add(s.self_o(so), y))
+
+        co = ops.attn.ragged(
+            ops.gather.pack_rows(s.cross_q(y), dec_g.perm),
+            ops.gather.pack_rows(s.cross_k(mem), mem_g.perm),
+            ops.gather.pack_rows(s.cross_v(mem), mem_g.perm),
+            dec_g.csr,
+            mem_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = s.cross_attn_ln(residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y))
+        return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
+
+    return module(s, forward)
+
+def bart_decoder(c, n_layers, proj_dt, dense_dt, kv_dt):
+    pos_slots = c.max_pos + 2
+    s = struct(
+        pos_embed = weight([pos_slots, c.d_model], dense_dt),
+        emb_norm = layernorm(c.d_model, dense_dt, eps = c.eps),
+        layers = [bart_decoder_layer(c, proj_dt, dense_dt, kv_dt) for _ in range(n_layers)],
+    )
+
+    def forward(s, arm, shared):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dense_dt, "row", c.d_model)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+
+        pos_idx = (dec_arm.positions().cast(dtype.f32) + 2.0).cast(dtype.i32)
+        pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
+        y = s.emb_norm(residual_add(shared(dec_arm.tokens()), pos))
+        for layer in s.layers:
+            y = layer(y, dec_arm, mem, dec_g, mem_g)
+        x = ops.gather.rows(y, dec_arm.readout_rows())
+        output("logits", ops.linear.lm_head(x, shared))
+
+    return module(s, forward)
+
+# Root model: BART post-LN encoder-decoder.
+
+def model(c, deploy):
+    proj_dt = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj_dt)
+    enc_layers = deploy.layers or c.enc_layers
+    dec_layers = deploy.layers or c.dec_layers
+    s = struct(
+        shared = embed(c.vocab, c.d_model, dense_dt),
+        encoder = bart_encoder(c, enc_layers, proj_dt, dense_dt),
+        decoder = bart_decoder(c, dec_layers, proj_dt, dense_dt, deploy.kv),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["encode", "decode"])
+        switch("stream", ["tokens", "memory"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.encoder(reading("encode"), s.shared)
+        s.decoder(reading("decode"), s.shared)
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face `BartModel` (bare `shared.weight`, `encoder.*`,
+# `decoder.*`) and `BartForConditionalGeneration` (`model.` prefix).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read(reads, m):
+        p = "model." if has("model.shared.weight") else ""
+        reads.read(m.shared, p + "shared.weight")
+
+        reads.read(m.encoder.pos_embed, p + "encoder.embed_positions.weight")
+        read_ln(reads, m.encoder.emb_norm, p + "encoder.layernorm_embedding")
+        for l, layer in enumerate(m.encoder.layers):
+            ep = lambda leaf: "{}encoder.layers.{}.{}".format(p, l, leaf)
+            read_b(reads, layer.q, ep("self_attn.q_proj"))
+            read_b(reads, layer.k, ep("self_attn.k_proj"))
+            read_b(reads, layer.v, ep("self_attn.v_proj"))
+            read_b(reads, layer.o, ep("self_attn.out_proj"))
+            read_ln(reads, layer.self_attn_ln, ep("self_attn_layer_norm"))
+            read_b(reads, layer.fc1, ep("fc1"))
+            read_b(reads, layer.fc2, ep("fc2"))
+            read_ln(reads, layer.final_ln, ep("final_layer_norm"))
+
+        reads.read(m.decoder.pos_embed, p + "decoder.embed_positions.weight")
+        read_ln(reads, m.decoder.emb_norm, p + "decoder.layernorm_embedding")
+        for l, layer in enumerate(m.decoder.layers):
+            dp = lambda leaf: "{}decoder.layers.{}.{}".format(p, l, leaf)
+            read_b(reads, layer.self_q, dp("self_attn.q_proj"))
+            read_b(reads, layer.self_k, dp("self_attn.k_proj"))
+            read_b(reads, layer.self_v, dp("self_attn.v_proj"))
+            read_b(reads, layer.self_o, dp("self_attn.out_proj"))
+            read_ln(reads, layer.self_attn_ln, dp("self_attn_layer_norm"))
+            read_b(reads, layer.cross_q, dp("encoder_attn.q_proj"))
+            read_b(reads, layer.cross_k, dp("encoder_attn.k_proj"))
+            read_b(reads, layer.cross_v, dp("encoder_attn.v_proj"))
+            read_b(reads, layer.cross_o, dp("encoder_attn.out_proj"))
+            read_ln(reads, layer.cross_attn_ln, dp("encoder_attn_layer_norm"))
+            read_b(reads, layer.fc1, dp("fc1"))
+            read_b(reads, layer.fc2, dp("fc2"))
+            read_ln(reads, layer.final_ln, dp("final_layer_norm"))
+
+    def matches(chk):
+        p = "model." if has("model.shared.weight") else ""
+        return (
+            has(p + "shared.weight")
+            and has(p + "encoder.embed_positions.weight")
+            and has(p + "encoder.layernorm_embedding.weight")
+            and has(p + "decoder.layers.0.encoder_attn.q_proj.weight")
+        )
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = matches,
+            states = {
+                "d_model": c.d_model,
+                "vocab_size": c.vocab,
+                "encoder_layers": len(m.encoder.layers),
+                "decoder_layers": len(m.decoder.layers),
+                "encoder_attention_heads": c.heads,
+                "decoder_attention_heads": c.heads,
+                "encoder_ffn_dim": c.ffn,
+                "decoder_ffn_dim": c.ffn,
+                "max_position_embeddings": c.max_pos,
+            },
+            extra = read,
+        ),
+    ]
