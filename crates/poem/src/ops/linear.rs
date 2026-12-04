@@ -202,7 +202,7 @@ pub fn rel_bias(x: &Value, w: &Weight, heads: u32, d_rel: u32, extent: u32) -> V
 
 pub fn group_routes(x: &Value, groups: u32) -> Value {
     let r = x.rec();
-    let routes = r.fresh(tensor(Dim::Tokens, groups, Dtype::I32));
+    let routes = r.fresh(tensor(x.rows(), groups, Dtype::I32));
     r.push(
         Linear::GroupRoutes {
             groups,
@@ -233,7 +233,7 @@ pub fn matmul_grouped(x: &Value, w: &Weight, routes: &Value, groups: u32) -> Val
         w.dim(1),
         x.width() / u64::from(groups),
     );
-    let y = r.fresh(tensor(Dim::Tokens, w.dim(0), x.dtype()));
+    let y = r.fresh(tensor(x.rows(), w.dim(0), x.dtype()));
     r.push(
         Linear::MatmulGrouped {
             x: x.id(),

@@ -1688,6 +1688,7 @@ impl Shell {
                 table.host_bytes() >> 10
             );
         }
+        let readout_rowed = crate::run::readout_rowed(&boot.trace, &compiled.arena);
         let mut shell = Shell {
             ring_runs,
             ring_seen: crate::serve::RingSeen::default(),
@@ -1751,6 +1752,7 @@ impl Shell {
             adapters: crate::blob::Adapters::new(adapter_seats),
             held: vec![0; boot.slots as usize],
             readout_rows,
+            readout_rowed,
             capture,
             // Lent at the stand-in span until laid, as the readout rows
             // are: the size-only walk stages into it and copies nothing.

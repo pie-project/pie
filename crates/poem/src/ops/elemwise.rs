@@ -618,8 +618,13 @@ pub fn iota(like: &Value, width: u32) -> Value {
 /// In-row gather: `y[r, c] = x[r, u32(at[r, c])]`.
 pub fn peer(x: &Value, at: &Value) -> Value {
     let r = x.rec();
-    assert_eq!(x.rows(), at.rows(), "peer rows match");
-    let y = r.fresh(tensor(x.rows(), at.width(), x.dtype()));
+    assert!(
+        x.rows() == at.rows() || matches!((x.rows(), at.rows()), (Dim::Tokens, Dim::Readouts)),
+        "peer rows match: {:?} vs {:?}",
+        x.rows(),
+        at.rows(),
+    );
+    let y = r.fresh(tensor(at.rows(), at.width(), x.dtype()));
     r.push(
         Elemwise::Peer {
             x: x.id(),

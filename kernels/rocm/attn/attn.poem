@@ -754,7 +754,7 @@ def _rocm_voxel_attn(call, dev):
     width = call.cols("q")
     if width == 256:
         qpw = 4
-    elif width == 512:
+    elif width == 384 or width == 512:
         qpw = 2
     elif width == 640 or width == 1024:
         qpw = 1

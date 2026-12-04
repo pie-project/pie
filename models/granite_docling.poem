@@ -61,8 +61,11 @@ SPECS = [
         vocab = 32768,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
+        parts = ["vision"],
+        drafters = ["mtp"],
         hidden = 2048,
         inter = 4096,
         q_heads = 16,
@@ -75,8 +78,18 @@ SPECS = [
         attn_scale = 0.0078125,
         logits_scaling = 8.0,
         tied = True,
-        mtp_layers = 0,
-        vision = None,
+        mtp_layers = 1,
+        vision = struct(
+            hidden = 1152,
+            inter = 4304,
+            heads = 16,
+            depth = 4,
+            patch = 16,
+            grid_side = 16,
+            merge = 2,
+            deepstack = [1, 2, 3],
+            eps = 1e-6,
+        ),
     ),
 ]
 

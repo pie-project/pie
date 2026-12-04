@@ -66,8 +66,10 @@ SPECS = [
         vocab = 32768,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
+        parts = ["audio"],
         hidden = 2048,
         attn_every = 4,
         q_heads = 16,
@@ -85,7 +87,13 @@ SPECS = [
         shared_inter = 512,
         theta = 10000000.0,
         eps = 1e-6,
-        audio = None,
+        audio = struct(
+            codebooks = 10,
+            cb_vocab = 4096,
+            shared_layers = 1,
+            mtp_layers = 2,
+            inter = 2048,
+        ),
     ),
 ]
 

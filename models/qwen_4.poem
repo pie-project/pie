@@ -625,7 +625,7 @@ def mtp_head(c, num_experts, top_k, proj, inject_dt, dense, kv, rope_cfg, vision
     def forward(s, embed_mod, head_mod, inputs, y, logits):
         input_mtp = inputs.on(fact.drafts())
         plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, c.head_dim, None)
-        dy = y.on(fact.drafts())
+        dy = ops.gather.gather_rows(y, inputs.readout_rows()).on(fact.drafts())
         pos = inputs.mrope_positions() if vision else inputs.positions()
         dpos = pos.on(fact.drafts())
         dlogits = logits.on(fact.drafts())
@@ -644,7 +644,7 @@ def mtp_head(c, num_experts, top_k, proj, inject_dt, dense, kv, rope_cfg, vision
             r = s.block(r, input_mtp, plan = plan_mtp, pos = dpos, append = step == 0)
 
             x = s.mixer(r)
-            draft = ops.linear.lm_head(ops.gather.gather_rows(x, input_mtp.readout_rows()), head_mod)
+            draft = ops.linear.lm_head(x, head_mod)
             if step == 0:
                 output("mtp.logits", draft)
             token = ops.sampling.argmax([draft])

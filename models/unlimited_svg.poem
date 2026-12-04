@@ -63,8 +63,10 @@ SPECS = [
         vocab = 32768,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
+        parts = ["vision"],
         hidden = 1280,
         q_heads = 10,
         kv_heads = 10,
@@ -77,7 +79,20 @@ SPECS = [
         shared_inter = 1792,
         theta = 10000.0,
         eps = 1e-6,
-        vision = None,
+        vision = struct(
+            clip_hidden = 1024,
+            clip_inter = 2048,
+            clip_heads = 16,
+            clip_depth = 2,
+            clip_patch = 14,
+            clip_grid = 16,
+            sam_hidden = 768,
+            sam_inter = 1536,
+            sam_heads = 12,
+            sam_depth = 2,
+            proj_in = 2048,
+            eps = 1e-5,
+        ),
     ),
 ]
 
