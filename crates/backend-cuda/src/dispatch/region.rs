@@ -66,6 +66,9 @@ impl Run<'_> {
                     let in_fan = self.plane_fan(v).max(1);
                     Plane::cols(&t, read.from).with_fan(in_fan)
                 }
+                _ if fan > 1 && t.width == fan && t.rows.saturating_mul(t.width) >= rows => {
+                    Plane::cols(&t, read.from)
+                }
                 _ => {
                     return Err(broken(format!(
                         "parameter value {} holds {} rows and the region lands {rows}",
