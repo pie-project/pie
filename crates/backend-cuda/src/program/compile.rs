@@ -279,11 +279,10 @@ fn compile_into(
     };
     if status != nvrtc::nvrtcResult::NVRTC_SUCCESS {
         let reason = format!("NVRTC refused the emitted region: {}", log(program));
-        return Err(if status == nvrtc::nvrtcResult::NVRTC_ERROR_COMPILATION {
-            Failure::Deterministic { reason }
-        } else {
-            Failure::Retryable { reason }
-        });
+        return Err(refusal(
+            status == nvrtc::nvrtcResult::NVRTC_ERROR_COMPILATION,
+            reason,
+        ));
     }
 
     let mut size = 0usize;
@@ -309,6 +308,34 @@ fn compile_into(
         )));
     }
     Ok(cubin)
+}
+
+/// A refused compile's class. A compilation error is the region's own and
+/// is remembered, unless the compiler's log says it ran out of memory (ptxas'
+/// `Memory allocation failure`, NVRTC's `out of memory`): that is the
+/// process's room at the time, so the build is tried again rather than
+/// refused for good.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn refusal(compilation: bool, reason: String) -> Failure {
+    if compilation && !starved(&reason) {
+        Failure::Deterministic { reason }
+    } else {
+        Failure::Retryable { reason }
+    }
+}
+
+/// Whether a compiler log says a compile ran out of memory: a fatal ptxas
+/// line or an NVRTC error line naming an allocation failure.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn starved(log: &str) -> bool {
+    log.lines().any(|line| {
+        let line = line.trim();
+        let compiler = line.starts_with("ptxas fatal")
+            || line.contains("error: ")
+            || line.starts_with("nvrtc");
+        let lower = line.to_ascii_lowercase();
+        compiler && (lower.contains("memory allocation failure") || lower.contains("out of memory"))
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -1464,6 +1491,7 @@ mod tests {
         the_region_key_is_its_text_and_what_compiles_it();
         a_corrupt_entry_is_a_miss_and_is_deleted();
         a_disabled_cache_is_a_miss_and_not_a_failure();
+        a_compiler_out_of_memory_is_retried_not_remembered();
         #[cfg(feature = "rocm")]
         {
             regions_the_same_but_for_their_names_are_built_once();
@@ -1610,6 +1638,45 @@ mod tests {
         fs::write(&path, &wrong_magic).expect("write");
         assert_eq!(disk.load("key-a", "entry"), None, "a format bump misses");
         assert!(!path.exists());
+    }
+
+    fn a_compiler_out_of_memory_is_retried_not_remembered() {
+        // The Spark's log when commit ran out under the samplers' prewarm.
+        let starved = "NVRTC refused the emitted region: ptir_fused_region.cu(5849): warning #177-D:                        variable \"lane_active\" was declared but never referenced
+                       ptxas fatal   : Memory allocation failure
+                       ptxas fatal   : Ptx assembly aborted due to errors
+";
+        assert!(matches!(
+            refusal(true, starved.into()),
+            Failure::Retryable { .. }
+        ));
+        let nvrtc = "NVRTC refused the emitted region: catastrophic error: out of memory
+";
+        assert!(matches!(
+            refusal(true, nvrtc.into()),
+            Failure::Retryable { .. }
+        ));
+        // A region's own error stays deterministic, even one whose source
+        // names memory.
+        let own = "NVRTC refused the emitted region: ptir_fused_region.cu(12): error:                    identifier \"lane\" is undefined
+                   ptxas fatal   : Ptx assembly aborted due to errors
+";
+        assert!(matches!(
+            refusal(true, own.into()),
+            Failure::Deterministic { .. }
+        ));
+        let named = "NVRTC refused the emitted region: ptir_fused_region.cu(40): warning:                      shared memory allocation failure is unreachable
+                     ptir_fused_region.cu(41): error: expected a \";\"
+";
+        assert!(matches!(
+            refusal(true, named.into()),
+            Failure::Deterministic { .. }
+        ));
+        // A status other than a compilation error is retried as before.
+        assert!(matches!(
+            refusal(false, "NVRTC_ERROR_INTERNAL_ERROR".into()),
+            Failure::Retryable { .. }
+        ));
     }
 
     fn a_disabled_cache_is_a_miss_and_not_a_failure() {
