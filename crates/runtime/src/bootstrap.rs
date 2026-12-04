@@ -389,43 +389,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
-    let wasm_engine = init_wasmtime(&config.runtime)?;
-
-    program::spawn(
-        &wasm_engine,
-        config.cache_dir.clone(),
-        config.runtime.languages_dir.clone(),
-        &config.builtin_programs,
-    )?;
-
-    let fs_policy = FsPolicy {
-        allow: config.runtime.allow_fs,
-        base_dir: config.runtime.fs_scratch_dir.clone(),
-    };
-    let network_policy = NetworkPolicy::parse(
-        config.runtime.allow_network,
-        &config.runtime.network_allowed_hosts,
-    )?;
-
-    linker::spawn(
-        &wasm_engine,
-        fs_policy,
-        network_policy,
-        config
-            .runtime
-            .wasm_max_memory_mb
-            .saturating_mul(1024 * 1024),
-    );
-    // The built-ins compiled and linked beside the model's load: a request
-    // that launches one compiles and links nothing.
-    let builtins_ready = {
-        let names: Vec<&'static str> = config.builtin_programs.iter().map(|b| b.name).collect();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        crate::rt::spawn(async move {
-            let _ = tx.send(prepare_builtins(names).await);
-        });
-        rx
-    };
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
@@ -687,6 +650,47 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 anyhow::anyhow!("engine {at}: the standard samplers' guest code: {error}")
             })?;
     }
+
+    // The inferlet sandbox, laid after the engines load and the standard
+    // samplers' guest code is built: the pool takes the commit left
+    // (`sandbox_pool`), so what those hold is already out of it.
+    let wasm_engine = init_wasmtime(&config.runtime)?;
+
+    program::spawn(
+        &wasm_engine,
+        config.cache_dir.clone(),
+        config.runtime.languages_dir.clone(),
+        &config.builtin_programs,
+    )?;
+
+    let fs_policy = FsPolicy {
+        allow: config.runtime.allow_fs,
+        base_dir: config.runtime.fs_scratch_dir.clone(),
+    };
+    let network_policy = NetworkPolicy::parse(
+        config.runtime.allow_network,
+        &config.runtime.network_allowed_hosts,
+    )?;
+
+    linker::spawn(
+        &wasm_engine,
+        fs_policy,
+        network_policy,
+        config
+            .runtime
+            .wasm_max_memory_mb
+            .saturating_mul(1024 * 1024),
+    );
+    // The built-ins compiled and linked beside the model's load: a request
+    // that launches one compiles and links nothing.
+    let builtins_ready = {
+        let names: Vec<&'static str> = config.builtin_programs.iter().map(|b| b.name).collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::rt::spawn(async move {
+            let _ = tx.send(prepare_builtins(names).await);
+        });
+        rx
+    };
 
     let scales: Vec<crate::policy::pressure::Scale> = engine_configs
         .iter()
