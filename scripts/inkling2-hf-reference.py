@@ -1,4 +1,4 @@
-"""Gate A reference for Inkling-2-Mini (`models/inkling_2.poem`): transformers'
+"""Gate A reference for Inkling-2-Mini (`models/inkling2.poem`): transformers'
 `Inkling2LoopForCausalLM` logits, read straight from the release's
 safetensors with transformers' conversions applied by hand (its NVFP4/MXFP8
 experts dequantized by `Inkling2LoopDequantizeExperts`), for the whole model

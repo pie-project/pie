@@ -518,11 +518,11 @@ mod tests {
             "{foreign:?}"
         );
 
-        std::fs::remove_file(models.join("gemma_4.poem")).unwrap();
+        std::fs::remove_file(models.join("gemma4.poem")).unwrap();
         let back = seed(&models).unwrap();
         assert!(
             back.iter()
-                .any(|(n, s)| n == "gemma_4" && *s == Seeded::Written)
+                .any(|(n, s)| n == "gemma4" && *s == Seeded::Written)
         );
     }
 
@@ -531,9 +531,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let models = home.path().join("models");
         seed(&models).unwrap();
-        // An earlier build seeded `glm_4/` and `mimo_v2/` as directories;
+        // An earlier build seeded `glm4/` and `mimo_v2/` as directories;
         // nobody touched the first, the second was edited.
-        for name in ["glm_4", "mimo_v2"] {
+        for name in ["glm4", "mimo_v2"] {
             std::fs::remove_file(models.join(format!("{name}.poem"))).unwrap();
             std::fs::remove_file(models.join(format!(".{name}.seeded"))).unwrap();
             let dir = models.join(name);
@@ -544,10 +544,10 @@ mod tests {
         std::fs::write(models.join("mimo_v2").join("model.poem"), "# mine\n").unwrap();
         let outcome = seed(&models).unwrap();
         assert!(
-            !models.join("glm_4").exists(),
+            !models.join("glm4").exists(),
             "the untouched directory is gone"
         );
-        assert!(models.join("glm_4.poem").is_file());
+        assert!(models.join("glm4.poem").is_file());
         assert!(
             outcome
                 .iter()
