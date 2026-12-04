@@ -417,13 +417,13 @@ mod tests {
         let tree = embedded
             .clone()
             .overlay([
-                ("qwen_3_5.poem".to_string(), "# edited\n".to_string()),
+                ("qwen35.poem".to_string(), "# edited\n".to_string()),
                 ("yours/model.poem".to_string(), "# mine\n".to_string()),
                 ("lib/mine.poem".to_string(), "# shared\n".to_string()),
             ])
             .unwrap();
         let files = |name: &str| &tree.packages.iter().find(|(n, _)| n == name).unwrap().1;
-        assert_eq!(files("qwen_3_5")[0].1, "# edited\n");
+        assert_eq!(files("qwen35")[0].1, "# edited\n");
         assert_eq!(files("yours")[0].0, "model.poem");
         assert!(tree.library.iter().any(|(f, _)| f == "//lib/mine.poem"));
         assert_eq!(tree.packages.len(), embedded.packages.len() + 1);
@@ -436,11 +436,11 @@ mod tests {
         let (_, files) = embedded
             .packages
             .iter()
-            .find(|(n, _)| n == "qwen_3_5")
+            .find(|(n, _)| n == "qwen35")
             .unwrap();
         let edited = format!("# edited\n{}", files[0].1);
-        let catalog = overlaid([("qwen_3_5.poem".to_string(), edited)]).unwrap();
-        assert!(catalog.package("qwen_3_5").is_some());
+        let catalog = overlaid([("qwen35.poem".to_string(), edited)]).unwrap();
+        assert!(catalog.package("qwen35").is_some());
     }
 
     #[test]
@@ -453,8 +453,8 @@ mod tests {
 
     #[test]
     fn an_overlay_refuses_a_package_that_does_not_load() {
-        let broken = overlaid([("qwen_3_5.poem".to_string(), "def (\n".to_string())]);
-        assert!(broken.err().unwrap().0.contains("qwen_3_5"));
+        let broken = overlaid([("qwen35.poem".to_string(), "def (\n".to_string())]);
+        assert!(broken.err().unwrap().0.contains("qwen35"));
     }
 
     #[test]
@@ -464,7 +464,7 @@ mod tests {
 
         let first = seed(&models).unwrap();
         assert!(first.iter().all(|(_, s)| *s == Seeded::Written));
-        assert!(models.join("qwen_3_5.poem").is_file());
+        assert!(models.join("qwen35.poem").is_file());
         assert!(models.join(LIB).join(SEEDED).is_file());
 
         let again = seed(&models).unwrap();
@@ -473,16 +473,16 @@ mod tests {
             "{again:?}"
         );
 
-        let qwen = models.join("qwen_3_5.poem");
-        let marker = models.join(".qwen_3_5.seeded");
-        let digest_of = |text: &str| digest(&[("qwen_3_5.poem".to_string(), text.to_string())]);
+        let qwen = models.join("qwen35.poem");
+        let marker = models.join(".qwen35.seeded");
+        let digest_of = |text: &str| digest(&[("qwen35.poem".to_string(), text.to_string())]);
         std::fs::write(&qwen, "# an older build's\n").unwrap();
         std::fs::write(&marker, digest_of("# an older build's\n")).unwrap();
         let updated = seed(&models).unwrap();
         assert!(
             updated
                 .iter()
-                .any(|(n, s)| n == "qwen_3_5" && *s == Seeded::Updated),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Updated),
             "{updated:?}"
         );
         assert_ne!(
@@ -495,7 +495,7 @@ mod tests {
         assert!(
             edited
                 .iter()
-                .any(|(n, s)| n == "qwen_3_5" && *s == Seeded::Edited { behind: false }),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Edited { behind: false }),
             "{edited:?}"
         );
         assert_eq!(std::fs::read_to_string(&qwen).unwrap(), "# mine\n");
@@ -505,7 +505,7 @@ mod tests {
         assert!(
             behind
                 .iter()
-                .any(|(n, s)| n == "qwen_3_5" && *s == Seeded::Edited { behind: true }),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Edited { behind: true }),
             "{behind:?}"
         );
 
@@ -514,7 +514,7 @@ mod tests {
         assert!(
             foreign
                 .iter()
-                .any(|(n, s)| n == "qwen_3_5" && *s == Seeded::Foreign),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Foreign),
             "{foreign:?}"
         );
 
@@ -572,8 +572,8 @@ mod tests {
         let shared = tmp.path().join("shared-models");
         std::fs::create_dir_all(&shared).unwrap();
         let sentinel = "# owned by another build\n";
-        std::fs::write(shared.join("qwen_3_5.poem"), sentinel).unwrap();
-        let digest_of = |text: &str| digest(&[("qwen_3_5.poem".to_string(), text.to_string())]);
+        std::fs::write(shared.join("qwen35.poem"), sentinel).unwrap();
+        let digest_of = |text: &str| digest(&[("qwen35.poem".to_string(), text.to_string())]);
         std::fs::write(shared.join(".qwen_3.seeded"), digest_of(sentinel)).unwrap();
 
         // 1. Symlinked `<home>/models` directory must not be mutated.
@@ -586,7 +586,7 @@ mod tests {
             "symlinked models dir must be skipped: {outcome:?}"
         );
         assert_eq!(
-            std::fs::read_to_string(shared.join("qwen_3_5.poem")).unwrap(),
+            std::fs::read_to_string(shared.join("qwen35.poem")).unwrap(),
             sentinel,
             "symlinked models dir target must remain untouched"
         );
@@ -594,28 +594,24 @@ mod tests {
         // 2. Individual symlinked package file inside a real `models` dir must not be clobbered.
         let real_models = tmp.path().join("home-b").join("models");
         std::fs::create_dir_all(&real_models).unwrap();
-        symlink(
-            shared.join("qwen_3_5.poem"),
-            real_models.join("qwen_3_5.poem"),
-        )
-        .unwrap();
-        std::fs::write(real_models.join(".qwen_3.seeded"), digest_of(sentinel)).unwrap();
+        symlink(shared.join("qwen35.poem"), real_models.join("qwen35.poem")).unwrap();
+        std::fs::write(real_models.join(".qwen35.seeded"), digest_of(sentinel)).unwrap();
         let outcome2 = seed(&real_models).unwrap();
         assert!(
             outcome2
                 .iter()
-                .any(|(n, s)| n == "qwen_3_5" && *s == Seeded::Foreign),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Foreign),
             "symlinked package must be kept as Foreign: {outcome2:?}"
         );
         assert!(
-            std::fs::symlink_metadata(real_models.join("qwen_3_5.poem"))
+            std::fs::symlink_metadata(real_models.join("qwen35.poem"))
                 .unwrap()
                 .file_type()
                 .is_symlink(),
             "package symlink must not be replaced by rename"
         );
         assert_eq!(
-            std::fs::read_to_string(shared.join("qwen_3_5.poem")).unwrap(),
+            std::fs::read_to_string(shared.join("qwen35.poem")).unwrap(),
             sentinel,
             "symlinked package target must remain untouched"
         );

@@ -18,7 +18,7 @@ fn a_draft_head_states_its_chain_every_case() {
 }
 
 /// Qwen3.5's head is one MTP layer, not chained: its `mtp.drafts` holds four
-/// copies of the one proposal (`models/qwen_3_5.poem`), and the depth a guest
+/// copies of the one proposal (`models/qwen35.poem`), and the depth a guest
 /// reads is 1.
 fn one_unchained_layer_drafts_one() {
     for platform in [Platform::Cuda, Platform::Metal] {

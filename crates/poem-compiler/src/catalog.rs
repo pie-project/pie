@@ -781,7 +781,7 @@ impl Tree {
     }
 
     /// This tree with `files` written over it, each named by its path under a
-    /// models directory: `qwen_3_5.poem`, `mimo_v2/model.poem` or `lib/nn.poem`.
+    /// models directory: `qwen35.poem`, `mimo_v2/model.poem` or `lib/nn.poem`.
     pub fn overlay(
         mut self,
         files: impl IntoIterator<Item = (String, String)>,
@@ -1079,7 +1079,7 @@ mod lb1_tests {
                 "diffusion_gemma",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
-            ("dots_3_note", "dots3-note-mini-bf16-kv-bf16"),
+            ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
             ("flux_2", "flux2-mini-bf16-kv-bf16"),
             ("gemma_4", "gemma4-sim-bf16-kv-bf16"),
             ("glm_4", "glm47-mini-bf16-kv-bf16"),
@@ -1087,7 +1087,7 @@ mod lb1_tests {
             ("glm_5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
             ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
             ("hunyuan_image_3", "hunyuanimage3-mini-bf16-kv-bf16"),
-            ("hy_4", "hy4-mini-bf16-kv-bf16"),
+            ("hy4", "hy4-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
             ("llama_3", "llama33-70b-mini-l4-bf16-kv-bf16"),
@@ -1102,18 +1102,18 @@ mod lb1_tests {
                 "nemotron_h",
                 "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
             ),
-            ("qwen_3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
-            ("qwen_3_dense", "qwen3-sim-bf16-kv-bf16"),
-            ("qwen_3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
-            ("qwen_3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
-            ("qwen_3_5", "qwen35-122b-a10b-mini-bf16-kv-bf16"),
-            ("qwen_4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
+            ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
+            ("qwen3_dense", "qwen3-sim-bf16-kv-bf16"),
+            ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
+            ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
+            ("qwen35", "qwen35-122b-a10b-mini-bf16-kv-bf16"),
+            ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan_2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("ergo", "ergo-mini-bf16-kv-bf16"),
-            ("minicpm_5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
+            ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
             ("infix_v1", "infix-v1-mini-bf16-kv-bf16"),
-            ("gigachat_4", "gigachat4-mini-bf16-kv-bf16"),
+            ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
             ("ernie_5", "ernie55-flash-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
@@ -1124,7 +1124,7 @@ mod lb1_tests {
             ("kandinsky_sr", "kandinsky-imagesr-2.0-mini-bf16-kv-bf16"),
             ("cohere_asr", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
-            ("zonos_3", "zonos3-sim-bf16-kv-bf16"),
+            ("zonos3", "zonos3-sim-bf16-kv-bf16"),
             ("bert_embed", "bert-embed-mini-bf16-kv-bf16"),
             ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
             ("deepseek_v3", "deepseek-v3-mini-bf16-kv-bf16"),
@@ -1136,20 +1136,20 @@ mod lb1_tests {
             ("krea_2", "krea2-mini-bf16-kv-bf16"),
             ("llama_4", "llama4-mini-bf16-kv-bf16"),
             ("mistral_3", "mistral3-mini-bf16-kv-bf16"),
-            ("moondream_2", "moondream2-mini-bf16-kv-bf16"),
+            ("moondream2", "moondream2-mini-bf16-kv-bf16"),
             ("nomic_embed", "nomic-embed-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
             ("p_image", "p-image-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
             ("parakeet", "parakeet-mini-bf16-kv-bf16"),
             ("phi_4", "phi4-mini-sim-bf16-kv-bf16"),
-            ("qwen_2_5_vl", "qwen25-vl-mini-bf16-kv-bf16"),
-            ("qwen_3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
-            ("qwen_3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
-            ("qwen_2_5", "qwen25-mini-bf16-kv-bf16"),
+            ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
+            ("qwen3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
+            ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
+            ("qwen25", "qwen25-mini-bf16-kv-bf16"),
             ("sdxl", "sdxl-mini-bf16-kv-bf16"),
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
-            ("voxcpm_2", "voxcpm2-mini-bf16-kv-bf16"),
+            ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
             ("xlm_roberta_embed", "xlm-roberta-embed-mini-bf16-kv-bf16"),
         ];
@@ -1182,17 +1182,17 @@ mod lb1_tests {
                 );
             }
         }
-        // Also verify `qwen_3_6_bonsai` (schema = []).
+        // Also verify `qwen36_bonsai` (schema = []).
         let mut bonsai_trace = trace_of(
             "qwen36-27b-bonsai",
             Dtype::Bf16,
             Dtype::Bf16,
             Platform::Cuda,
         );
-        poem_ir::check(&bonsai_trace).expect("raw trace check qwen_3_6_bonsai");
+        poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
         crate::regime::desugar_with_defaults(&mut bonsai_trace, &[])
-            .expect("desugar qwen_3_6_bonsai");
-        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen_3_6_bonsai");
+            .expect("desugar qwen36_bonsai");
+        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
         if let Err(poem::import::Error::Illegible { detail, .. }) = import_of(
             "qwen36-27b-bonsai",
             Dtype::Bf16,
@@ -1204,7 +1204,7 @@ mod lb1_tests {
                 !detail.contains("Traceback")
                     && !detail.contains("has no attribute")
                     && !detail.contains("not found"),
-                "checkpoints(m) Starlark error in `qwen_3_6_bonsai`: {detail}"
+                "checkpoints(m) Starlark error in `qwen36_bonsai`: {detail}"
             );
         }
         let _ = std::fs::remove_file(&tmp_zt);
@@ -1239,21 +1239,23 @@ mod lb1_tests {
         for path in &files {
             let name = path.file_name().unwrap().to_str().unwrap();
             let stem = name.strip_suffix(".poem").unwrap();
-            // Article 1.1b: canonical lowercase snake_case `<family>[_<version>][_<variant>].poem`;
-            // version digits must be underscore-separated from multi-letter words (no `qwen3`, `dots3`).
+            // Article 1.1b: model package filenames follow the official model name:
+            // lowercase ASCII, drop dots between digits (e.g. `Qwen3.5` -> `qwen35`,
+            // `Qwen2.5-VL` -> `qwen25_vl`), replace hyphens/spaces/other dots with `_`
+            // (e.g. `FLUX.1` -> `flux_1`, `Gemma 3` -> `gemma_3`, `VoxCPM2` -> `voxcpm2`).
+            // Enforced syntax: lowercase letters, digits, and `_` only (no dots, no empty
+            // segments); attached digits matching official names are allowed.
             let canonical_tokens = !stem.is_empty()
+                && !stem.contains('.')
                 && stem.split('_').all(|tok| {
                     !tok.is_empty()
                         && tok
                             .bytes()
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                        && !(tok.len() > 2
-                            && tok.bytes().take_while(u8::is_ascii_lowercase).count() >= 2
-                            && tok.bytes().last().is_some_and(|b| b.is_ascii_digit()))
                 });
             if !canonical_tokens {
                 violations.push(format!(
-                    "{name}: non-canonical package filename (use underscore-separated snake_case, e.g. `qwen_3_dense.poem`)"
+                    "{name}: invalid package filename (lowercase ASCII, digits, and `_` only; no dots)"
                 ));
             }
             let text = std::fs::read_to_string(path).expect("read model file");
