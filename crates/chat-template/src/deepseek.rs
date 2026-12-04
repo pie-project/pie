@@ -6,7 +6,8 @@ use tokenizer::{Tokenizer, TokenizerDecoder};
 use crate::chatml::{JSON_GRAMMAR, tool_names};
 use crate::decode::{GenericChatDecoder, ThinkingDecoder};
 use crate::{
-    ChatDecoder, Instruct, ReasoningDecoder, ToolDecoder, ToolEvent, ToolGrammar, special, specials,
+    ChatDecoder, Effort, Instruct, ReasoningDecoder, ToolDecoder, ToolEvent, ToolGrammar, special,
+    specials,
 };
 
 const END_OF_SENTENCE: &str = "<｜end▁of▁sentence｜>";
@@ -22,6 +23,8 @@ const JSON_CLOSE: &str = "\n```";
 
 pub struct DeepSeek {
     tokenizer: Arc<Tokenizer>,
+    /// The token every sequence the model reads opens on.
+    bos: u32,
     user_prefix: u32,
     assistant_prefix: u32,
     end_of_sentence: u32,
@@ -42,6 +45,7 @@ impl DeepSeek {
         think_open.extend(tokenizer.encode("\n"));
 
         Ok(Self {
+            bos: special(&tokenizer, "<｜begin▁of▁sentence｜>")?,
             user_prefix: special(&tokenizer, "<｜User｜>")?,
             assistant_prefix: special(&tokenizer, "<｜Assistant｜>")?,
             end_of_sentence,
@@ -86,8 +90,33 @@ impl DeepSeek {
 }
 
 impl Instruct for DeepSeek {
+    fn prefix(&self) -> Vec<u32> {
+        vec![self.bos]
+    }
+
     fn system(&self, msg: &str) -> Vec<u32> {
         self.tokenizer.encode(msg)
+    }
+
+    /// The conversation opens on BOS, then the system prompt and the tools,
+    /// as the reference template writes them; with neither, nothing opens it
+    /// here and [`Instruct::first_user`] does.
+    fn open(&self, system: Option<&str>, tools: &[String], _effort: Option<Effort>) -> Vec<u32> {
+        if system.is_none() && tools.is_empty() {
+            return Vec::new();
+        }
+        let mut tokens = self.prefix();
+        tokens.extend(system.map(|msg| self.system(msg)).unwrap_or_default());
+        if !tools.is_empty() {
+            tokens.extend(self.equip(tools));
+        }
+        tokens
+    }
+
+    fn first_user(&self, msg: &str) -> Vec<u32> {
+        let mut tokens = self.prefix();
+        tokens.extend(self.user(msg));
+        tokens
     }
 
     fn user(&self, msg: &str) -> Vec<u32> {
