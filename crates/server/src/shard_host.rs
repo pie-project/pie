@@ -33,6 +33,9 @@ pub struct ShardHostConfig {
     /// The engine diagnostics word list (`pie --diag …`), stated into the
     /// engine's boot as `pie serve` states it; `None` states none.
     pub diagnostics: Option<String>,
+    /// This machine's device memory budget (`pie shard --budget-device`):
+    /// every load takes the lesser of it and the coordinator's.
+    pub budget_device: Option<u64>,
 }
 
 /// Starts a [`ShardServer`] serving the requested backend over authenticated TLS 1.3.
@@ -45,6 +48,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     let home = cfg.home.clone();
     let diagnostics = cfg.diagnostics.clone();
     let device = cfg.device.clone();
+    let budget_device = cfg.budget_device;
 
     // Validate backend availability eagerly before opening the TLS listener.
     match engine_kind.as_str() {
@@ -61,7 +65,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     }
 
     let factory: BackendFactory = Arc::new(move || -> engine::error::Result<Box<dyn Backend>> {
-        let _ = (&home, &device, &checkpoint_override, &diagnostics);
+        let _ = (&home, &device, &checkpoint_override, &diagnostics, budget_device);
         #[cfg(any(
             feature = "backend-cuda",
             feature = "vulkan",
@@ -74,6 +78,9 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 .with_blob_cache_dir(home.join("cache").join("blobs"));
             if let Some(ckpt) = &checkpoint_override {
                 core = core.with_checkpoint_override(ckpt.clone());
+            }
+            if let Some(bytes) = budget_device {
+                core = core.with_device_budget(bytes);
             }
             Box::new(core)
         };

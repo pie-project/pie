@@ -101,6 +101,7 @@ fn rocm_tp2_shard_host_child() {
         home,
         data_port: None,
         comm_advertise: Vec::new(),
+        budget_device: None,
     })
     .expect("start shard host");
     let tmp_addr = dir.join("addr.tmp");
