@@ -1,0 +1,284 @@
+# Qwen-Image 2.1: Alibaba's single-stream 32-layer flow-matching image DiT
+# (`Qwen/Qwen-Image-2.1`) with 3-axis RoPE `[16, 56, 56]`, shared 4x AdaNorm
+# modulation, SwiGLU MLP, and Qwen3-VL 8B text encoder.
+
+load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "layernorm_no_scale")
+
+TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "qwen-image-2.1",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen_image_21",
+        layers = 36,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 4096,
+        heads = 32,
+        head_dim = 128,
+        inter = 12288,
+        in_ch = 64,
+        context_in = 4096,
+        dit_layers = 32,
+        rope_dims = [16, 56, 56, 0],
+        rope_theta = 10000.0,
+        eps = 1e-6,
+        te_hidden = 4096,
+        te_vocab = 151936,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 12288,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 36,
+    ),
+    spec(
+        "qwen-image-2.1-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen_image_21",
+        layers = 4,
+        vocab = 0,
+        dim = 256,
+        heads = 2,
+        head_dim = 128,
+        inter = 768,
+        in_ch = 64,
+        context_in = 256,
+        dit_layers = 2,
+        rope_dims = [16, 56, 56, 0],
+        rope_theta = 10000.0,
+        eps = 1e-6,
+        te_hidden = 256,
+        te_vocab = 151936,
+        te_q_heads = 2,
+        te_kv_heads = 2,
+        te_head_dim = 128,
+        te_inter = 512,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 2,
+    ),
+]
+
+# Submodules: Qwen-Image 2.1 single-stream DiT block, text connector, denoiser,
+# and Qwen3-VL text encoder.
+
+def embedder(dim, banks):
+    s = struct(
+        linear_1 = linear(256, dim, banks),
+        linear_2 = linear(dim, dim, banks),
+    )
+
+    def forward(s, x):
+        return s.linear_2(ops.elemwise.silu(s.linear_1(x)))
+
+    return module(s, forward)
+
+def dit_block(c, banks):
+    dim = c.dim
+    hd = c.head_dim
+    thetas = [c.rope_theta] * 4
+    s = struct(
+        q = linear(dim, dim, banks),
+        k = linear(dim, dim, banks),
+        v = linear(dim, dim, banks),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        out = linear(dim, dim, banks),
+        mlp_gate = linear(dim, c.inter, banks),
+        mlp_up = linear(dim, c.inter, banks),
+        mlp_out = linear(c.inter, dim, banks),
+    )
+
+    def forward(s, x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention):
+        h = modulate(layernorm_no_scale(x, c.eps), a_scale, lanes, "scale")
+        q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
+        k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
+        o = attention(q, k, s.v(h))
+        x = gated_residual_add(x, a_gate, s.out(o), lanes)
+        mh = modulate(layernorm_no_scale(x, c.eps), m_scale, lanes, "scale")
+        ff = s.mlp_out(glu(s.mlp_gate(mh), gating.swiglu(), up = s.mlp_up(mh)))
+        return gated_residual_add(x, m_gate, ff, lanes)
+
+    return module(s, forward)
+
+def denoiser(c, banks):
+    dim = c.dim
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    patch = [1, 1, 1]
+    s = struct(
+        img_in = linear(c.in_ch, dim, banks),
+        txt_norm = rmsnorm(c.context_in, eps = c.eps),
+        txt_in_1 = linear(c.context_in, dim, banks),
+        txt_in_2 = linear(dim, dim, banks),
+        t_embed = embedder(dim, banks),
+        modulation = linear(dim, 4 * dim, banks),
+        blocks = [dit_block(c, banks) for _ in range(c.dit_layers)],
+        norm_out = linear(dim, dim, banks),
+        proj_out = linear(dim, c.in_ch, banks),
+    )
+
+    def forward(s, arm):
+        text = switch_is("stream", "context")
+        txt_in, img_in = arm.on(text), arm.on(~text)
+        lanes = arm.request_of_token()
+        given = switch_is("positions", "given")
+        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
+
+        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+
+        def attention(q, k, v):
+            o = ops.attn.ragged(
+                ops.gather.pack_rows(q, joint.perm),
+                ops.gather.pack_rows(k, joint.perm),
+                ops.gather.pack_rows(v, joint.perm),
+                joint.csr,
+                joint.csr,
+                hd,
+                sm_scale,
+                group_block_diagonal(),
+            )
+            return ops.gather.unpack_rows(o, joint.perm)
+
+        t = arm.input("timestep", dtype.f32, "lane", 1)
+        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0)))
+        mods = s.modulation(stemb)
+        a_scale, rem = ops.gather.split_rows(mods, dim)
+        a_gate, rem = ops.gather.split_rows(rem, dim)
+        m_scale, m_gate = ops.gather.split_rows(rem, dim)
+        out_scale = s.norm_out(stemb).on(~text)
+
+        txt = s.txt_in_2(ops.elemwise.silu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in)))))
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch)
+        img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
+
+        x = merge([txt, img])
+        for b in s.blocks:
+            x = b(x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention)
+
+        target = x.on(~text)
+        h = modulate(layernorm_no_scale(target, c.eps), out_scale, lanes.on(~text), "scale")
+        velocity = ops.conv.unpatchify(s.proj_out(h), img_in.token_grid(patch), patch, img_in.grid())
+        output("velocity", velocity)
+        return velocity
+
+    return module(s, forward)
+
+def te_layer(c, banks, kv):
+    hidden = c.te_hidden
+    hd = c.te_head_dim
+    q_w = c.te_q_heads * hd
+    kv_w = c.te_kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = c.te_eps),
+        q = linear(hidden, q_w, banks),
+        k = linear(hidden, kv_w, banks),
+        v = linear(hidden, kv_w, banks),
+        o = linear(q_w, hidden, banks),
+        q_norm = rmsnorm_head(hd, eps = c.te_eps),
+        k_norm = rmsnorm_head(hd, eps = c.te_eps),
+        mlp_norm = rmsnorm(hidden, eps = c.te_eps),
+        mlp = swiglu(hidden, c.te_inter, banks),
+        kv = state([tokens, 2, c.te_kv_heads, hd], kv),
+    )
+
+    def forward(s, y, arm, plan, positions):
+        pages = arm.kv(s.kv)
+        x = s.attn_norm(y)
+        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, rotary.full(), k = s.k_norm(s.k(x)))
+        ops.attn.kv_append(k, s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def text_encoder(c, banks, kv):
+    s = struct(
+        embed = embed(c.te_vocab, c.te_hidden, banks),
+        layers = [te_layer(c, banks, kv) for _ in range(c.te_layers)],
+        norm = rmsnorm(c.te_hidden, eps = c.te_eps),
+    )
+
+    def forward(s, arm):
+        plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
+        positions = arm.positions()
+        y = s.embed(arm.tokens())
+        for layer in s.layers:
+            y = layer(y, arm, plan, positions)
+        h = s.norm(y)
+        output("hidden", h)
+        return h
+
+    return module(s, forward)
+
+# Root model: Qwen-Image 2.1.
+
+def model(c, deploy):
+    banks = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        dit = denoiser(c, banks),
+        te = text_encoder(c, banks, dtype.bf16),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise"])
+        switch("stream", ["context", "latents"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(switch_is("reading", name))
+        s.te(reading("text"))
+        s.dit(reading("denoise"))
+
+    return module(s, forward)
+
+def generative(m):
+    return generation(
+        latent = latent_space(channels = 64, spatial_compression = 16, temporal_compression = 1, first_frames = 1),
+        schedule = schedule("flow", shift = f32(3.0), train_steps = 1000),
+    )
+
+def checkpoints(m):
+    def read_dit(reads, d, p):
+        reads.read(d.img_in, p + "img_in.weight")
+        reads.read(d.txt_norm.w, p + "txt_in.text_norm.weight")
+        reads.read(d.txt_in_1, p + "txt_in.in_layer.weight")
+        reads.read(d.txt_in_2, p + "txt_in.out_layer.weight")
+        reads.read(d.t_embed.linear_1, p + "time_text_embed.timestep_embedder.linear_1.weight")
+        reads.read(d.t_embed.linear_2, p + "time_text_embed.timestep_embedder.linear_2.weight")
+        reads.read(d.modulation, p + "modulation.1.weight")
+        for i, b in enumerate(d.blocks):
+            bp = p + "transformer_blocks.{}.".format(i)
+            reads.read(b.q, bp + "attn.to_q.weight")
+            reads.read(b.k, bp + "attn.to_k.weight")
+            reads.read(b.v, bp + "attn.to_v.weight")
+            reads.read(b.q_norm.w, bp + "attn.norm_q.weight")
+            reads.read(b.k_norm.w, bp + "attn.norm_k.weight")
+            reads.read(b.out, bp + "attn.to_out.0.weight")
+            reads.read(b.mlp_gate, bp + "img_mlp.gate_layer.weight")
+            reads.read(b.mlp_up, bp + "img_mlp.proj.weight")
+            reads.read(b.mlp_out, bp + "img_mlp.out.weight")
+        reads.read(d.norm_out, p + "norm_out.linear.weight")
+        reads.read(d.proj_out, p + "proj_out.weight")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("dit.txt_in.text_norm.weight") or has("txt_in.text_norm.weight"),
+            extra = lambda reads, m: read_dit(reads, m.dit, "dit." if has("dit.txt_in.text_norm.weight") else ""),
+        ),
+    ]
