@@ -1503,11 +1503,14 @@ const CORE_RESOURCES_PER_COMPONENT: u32 = 16;
 /// instance commits.
 pub(crate) const TABLES_PER_COMPONENT: u32 = 4;
 
-/// The elements one pooled table holds (its declared minimum must fit). The
-/// largest measured is the 0.6.0 JavaScript runtime's 7847 (Python's 6014;
-/// a Rust inferlet's at most 245, a policy's 21). Twice that, to a power of
-/// two.
-pub(crate) const TABLE_ELEMENTS: usize = 16_384;
+/// The elements one pooled table holds: wasmtime's default, the limit every
+/// table had before it was stated (160 KiB a table). A declared minimum must
+/// fit (the largest measured is the 0.6.0 JavaScript runtime's 7847; a Rust
+/// inferlet's at most 245, a policy's 21), but a table with no declared
+/// maximum (the Python runtime's, minimum 6014) grows at run time to this
+/// limit, and a growth past it fails where no load-time check sees it; so
+/// the limit is kept where it was, and the commit is cut by the table count.
+pub(crate) const TABLE_ELEMENTS: usize = 20_000;
 
 /// A component the sandbox refused, with the pool limit it passed where the
 /// refusal was the pooling allocator's: wasmtime names the numbers, not the
@@ -1912,14 +1915,14 @@ mod sandbox_refusal_tests {
     #[test]
     fn a_pool_refusal_names_the_limit_it_passed() {
         let refused = anyhow::anyhow!(
-            "table index 0 has a minimum element size of 40000 which exceeds the limit of 16384"
+            "table index 0 has a minimum element size of 40000 which exceeds the limit of 20000"
         )
         .context("module table does not fit in pooling allocator requirements");
         assert_eq!(
             super::sandbox_refusal(&refused),
             "module table does not fit in pooling allocator requirements: table index 0 has a \
-             minimum element size of 40000 which exceeds the limit of 16384 (the inferlet sandbox \
-             holds a component to 4 tables, TABLES_PER_COMPONENT, of 16384 elements each, \
+             minimum element size of 40000 which exceeds the limit of 20000 (the inferlet sandbox \
+             holds a component to 4 tables, TABLES_PER_COMPONENT, of 20000 elements each, \
              TABLE_ELEMENTS)"
         );
         let other = anyhow::anyhow!("magic header not detected").context("failed to parse");

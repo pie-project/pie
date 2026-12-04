@@ -779,8 +779,9 @@ mod tests {
             ..default_layout()
         }
         .cost();
-        // The sandbox's tables: 4 of 16 384 eight-byte elements, 512 KiB.
-        assert_eq!(committed.instance_commit, 4 * 128 * 1024);
+        // The sandbox's tables: 4 of 20 000 eight-byte elements, each
+        // page-rounded to 160 KiB: 640 KiB.
+        assert_eq!(committed.instance_commit, 4 * 160 * 1024);
         let commit = |available| Commit {
             available,
             used: 2 * GIB,
