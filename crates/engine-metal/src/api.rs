@@ -766,8 +766,10 @@ impl Engine for Metal {
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }
-                Err(refused @ Fault::Refused { .. }) => {
-                    return Err(Error::ModelFit(refused.to_string()));
+                Err(Fault::Refused { bytes }) => {
+                    return Err(Error::Device(format!(
+                        "Metal `newHeapWithDescriptor:` returned nil for {bytes} bytes. The cause is unknown."
+                    )));
                 }
                 Err(other) => return Err(fault(other)),
             }
