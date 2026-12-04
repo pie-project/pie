@@ -4,7 +4,7 @@
 # QK LayerNorm, 4-block iterative AdaLN camera pose head, DPT depth and 3D point
 # heads, and a DPT + CoTracker UpdateFormer point tracking head.
 
-load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "pad_heads", "relu", "residual_add", "unpad_heads")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/reads.poem", "flattened")
 
@@ -343,6 +343,7 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, has_out_conv2, ep
 def tracker_self_block(dim, heads, eps, dense_dt):
     """CoTracker UpdateFormer self-attention block (time or virtual-track attention)."""
     hd = dim // heads
+    attn_hd = 64 if hd < 64 else hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, dense_dt, eps = eps),
@@ -355,17 +356,24 @@ def tracker_self_block(dim, heads, eps, dense_dt):
 
     def forward(s, y, g):
         q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
+        if attn_hd != hd:
+            q = pad_heads(q, heads, hd, attn_hd)
+            k = pad_heads(k, heads, hd, attn_hd)
+            v = pad_heads(v, heads, hd, attn_hd)
         o = ops.attn.ragged(
             ops.gather.pack_rows(q, g.perm),
             ops.gather.pack_rows(k, g.perm),
             ops.gather.pack_rows(v, g.perm),
             g.csr,
             g.csr,
-            hd,
+            attn_hd,
             sm_scale,
             group_block_diagonal(),
         )
-        y = residual_add(s.out(ops.gather.unpack_rows(o, g.perm)), y)
+        o = ops.gather.unpack_rows(o, g.perm)
+        if attn_hd != hd:
+            o = unpad_heads(o, heads, attn_hd, hd)
+        y = residual_add(s.out(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
     return module(s, forward)
@@ -373,6 +381,7 @@ def tracker_self_block(dim, heads, eps, dense_dt):
 def tracker_cross_block(dim, heads, eps, dense_dt):
     """CoTracker UpdateFormer cross-attention block (point <-> virtual track exchange)."""
     hd = dim // heads
+    attn_hd = 64 if hd < 64 else hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, dense_dt, eps = eps),
@@ -388,17 +397,24 @@ def tracker_cross_block(dim, heads, eps, dense_dt):
     def forward(s, y, ctx, q_g, kv_g):
         q = s.q(s.norm1(y))
         k, v = ops.gather.split_cols(s.kv(s.norm_ctx(ctx)), dim)
+        if attn_hd != hd:
+            q = pad_heads(q, heads, hd, attn_hd)
+            k = pad_heads(k, heads, hd, attn_hd)
+            v = pad_heads(v, heads, hd, attn_hd)
         o = ops.attn.ragged(
             ops.gather.pack_rows(q, q_g.perm),
             ops.gather.pack_rows(k, kv_g.perm),
             ops.gather.pack_rows(v, kv_g.perm),
             q_g.csr,
             kv_g.csr,
-            hd,
+            attn_hd,
             sm_scale,
             group_block_diagonal(),
         )
-        y = residual_add(s.out(ops.gather.unpack_rows(o, q_g.perm)), y)
+        o = ops.gather.unpack_rows(o, q_g.perm)
+        if attn_hd != hd:
+            o = unpad_heads(o, heads, attn_hd, hd)
+        y = residual_add(s.out(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
     return module(s, forward)

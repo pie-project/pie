@@ -8,7 +8,7 @@ load("//lib/attn.poem", "attend", "logit_softcap")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "geglu", "rmsnorm")
 
-TEMPLATE = template("gemma")
+TEMPLATE = template("lines", bos = "<bos>", eos = "<end_of_turn>", stop = ["<end_of_turn>", "<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>", "<end_of_turn>"], ["<bos>", "<start_of_turn>"]])
 
 SPECS = [

@@ -142,7 +142,7 @@ fn build_model(
     let group0_caps = engines.groups[0].caps.clone();
     let snapshot_dir = engines.groups[0].snapshot_dir.clone();
     let engines_facts = engines.groups[0].facts.trace_name.clone();
-    let tokenizer_path = if metadata.tokenizer.is_some() {
+    let tokenizer_path = if metadata.tokenizer.is_some() || snapshot_dir.is_file() {
         snapshot_dir.clone()
     } else {
         let tokenizer_json = snapshot_dir.join("tokenizer.json");

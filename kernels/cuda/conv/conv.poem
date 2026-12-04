@@ -293,7 +293,7 @@ def _group_norm(call, dev):
     groups = call.attr("groups", 32)
     eps = call.attr("eps", 1e-5)
     silu = 1 if call.attr("silu", False) else 0
-    if c <= 0 or c > 1024 or rows <= 0 or lanes <= 0 or groups <= 0 or c % groups != 0:
+    if c <= 0 or rows <= 0 or lanes <= 0 or groups <= 0 or groups > 1024 or c % groups != 0:
         return None
     if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
         return None

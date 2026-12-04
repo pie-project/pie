@@ -158,12 +158,21 @@ fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("(none)")
     );
+    let prepend_always = pre
+        .get("prepend_scheme")
+        .and_then(serde_json::Value::as_str)
+        == Some("always")
+        || (pre.get("prepend_scheme").is_none()
+            && pre
+                .get("add_prefix_space")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true));
     ensure!(
-        pre.get("prepend_scheme")
-            .and_then(serde_json::Value::as_str)
-            == Some("always"),
-        "only `prepend_scheme = \"always\"` is served; this states {:?}",
-        pre.get("prepend_scheme")
+        prepend_always,
+        "only `prepend_scheme = \"always\"` (or legacy `add_prefix_space = true`) is served; \
+         this states prepend_scheme={:?} add_prefix_space={:?}",
+        pre.get("prepend_scheme"),
+        pre.get("add_prefix_space")
     );
     Ok(pre
         .get("replacement")
@@ -275,8 +284,15 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
             "unsupported added-token single_word flag for {:?}",
             token.content
         );
+        let invariant_under_normalizer = match &profile.pipeline {
+            Pipeline::ByteLevelRegex { nfc: true, .. } => token.content.is_ascii(),
+            Pipeline::ByteFallbackReplace {
+                normalizer_from, ..
+            } => !token.content.contains(normalizer_from.as_str()),
+            _ => false,
+        };
         ensure!(
-            !token.normalized || !profile.normalizes_text,
+            !token.normalized || !profile.normalizes_text || invariant_under_normalizer,
             "normalized added token {:?} is unsupported with an active normalizer",
             token.content
         );

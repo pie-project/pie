@@ -9,7 +9,7 @@ load("//lib/elemwise.poem", "pad_heads", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
-TEMPLATE = template("chatml", stop = ["</s>"])
+TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(markers = [["<s>", "</s>"]])
 
 SPECS = [
