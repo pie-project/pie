@@ -100,22 +100,28 @@ const GROUPED: [(&str, &str, &str); 1] = [("ssm.mamba2", "norm", "groups")];
 /// states.
 #[must_use]
 pub fn infer(trace: &Trace) -> Vec<Split> {
-    inferred(trace, 1).0
+    let mut shards = inferred(trace, 1).0;
+    shards.truncate(trace.params.len());
+    shards
 }
 
-/// `trace` with each weight whose cut the model left to the compiler cut as
-/// its dataflow says; and the cut of each such weight over its logical
-/// shape, by name, for an import to read it by. A trace that leaves none to the compiler is as it was. A weight
-/// whose cut `world` ranks cannot split (a vocabulary of an odd count of
-/// rows, a block of scales fewer than the ranks) is whole.
+/// `trace` with each weight and adapter bank whose cut the model left to the
+/// compiler cut as its dataflow says; and the cut of each such weight over its
+/// logical shape, by name, for an import to read it by. A trace that leaves
+/// none to the compiler is as it was. A weight whose cut `world` ranks cannot
+/// split (a vocabulary of an odd count of rows, a block of scales fewer than
+/// the ranks) is whole.
 pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Split)> {
-    if !trace.params.iter().any(|p| p.shard == Split::Inferred) {
+    let any_param = trace.params.iter().any(|p| p.shard == Split::Inferred);
+    let any_bank = trace.banks.iter().any(|b| b.shard == Split::Inferred);
+    if !any_param && !any_bank {
         return Vec::new();
     }
     let owner = Reading::of(trace).owner;
     let (shards, lead) = inferred(trace, world);
     let mut cuts = Vec::new();
-    for (p, cut) in shards.into_iter().enumerate() {
+    let p_len = trace.params.len();
+    for (p, cut) in shards.iter().take(p_len).enumerate() {
         let param = &mut trace.params[p];
         if param.shard != Split::Inferred {
             continue;
@@ -123,7 +129,13 @@ pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Split)> {
         if owner[p].is_none() {
             cuts.push((param.name.clone(), lead[p].clone()));
         }
-        param.shard = cut;
+        param.shard = cut.clone();
+    }
+    for (b, bank) in trace.banks.iter_mut().enumerate() {
+        if bank.shard != Split::Inferred {
+            continue;
+        }
+        bank.shard = shards[p_len + b].clone();
     }
     cuts
 }
@@ -168,16 +180,23 @@ fn splits(cut: &Split, world: u32) -> bool {
 }
 
 /// What a walk reads of the trace that does not change between walks.
+///
+/// Unified weight index space: `0..params.len()` are `trace.params`, and
+/// `params.len()..(params.len() + banks.len())` are `trace.banks`.
 struct Reading<'t> {
     trace: &'t Trace,
-    /// The param each param is a plane of, if any.
+    /// The param each param is a plane of, if any (always `None` for banks).
     owner: Vec<Option<usize>>,
-    /// Each leading param's logical shape: the shape of the value it is.
+    /// Each leading param's or bank's logical shape: the shape of the value it is.
     logical: Vec<Option<Vec<u64>>>,
     /// Params a lookup reads that a product also contracts: a tied table.
     tied: BTreeSet<usize>,
     /// Products whose output is the logits.
     logits: BTreeSet<usize>,
+    /// 2D adapter banks whose `IndexedMatmul` output feeds another `Def::Bank`
+    /// `IndexedMatmul` (LoRA shrink `lora_a`): never initiates a column split on
+    /// its narrow bottleneck `rank` axis.
+    bottleneck_banks: BTreeSet<usize>,
     /// Pre-parsed op trees, inputs, outputs, and rules (constant across walks).
     trees: Vec<Tree>,
     ins: Vec<Vec<ValueId>>,
@@ -187,13 +206,15 @@ struct Reading<'t> {
 
 impl<'t> Reading<'t> {
     fn of(trace: &'t Trace) -> Reading<'t> {
+        let p_len = trace.params.len();
+        let total = p_len + trace.banks.len();
         let by_name: BTreeMap<&str, usize> = trace
             .params
             .iter()
             .enumerate()
             .map(|(i, p)| (p.name.as_str(), i))
             .collect();
-        let owner = trace
+        let mut owner: Vec<Option<usize>> = trace
             .params
             .iter()
             .map(|p| {
@@ -204,9 +225,15 @@ impl<'t> Reading<'t> {
                 })
             })
             .collect();
-        let mut logical = vec![None; trace.params.len()];
+        owner.resize(total, None);
+        let mut logical = vec![None; total];
         for decl in &trace.values {
-            if let (Def::Weight(p), Ty::Tensor { shape, .. }) = (&decl.def, &decl.ty) {
+            let idx = match &decl.def {
+                Def::Weight(p) => Some(*p as usize),
+                Def::Bank(b) => Some(p_len + *b as usize),
+                _ => None,
+            };
+            if let (Some(idx), Ty::Tensor { shape, .. }) = (idx, &decl.ty) {
                 let dims = shape
                     .iter()
                     .map(|d| match d {
@@ -214,7 +241,27 @@ impl<'t> Reading<'t> {
                         _ => None,
                     })
                     .collect();
-                logical[*p as usize] = dims;
+                logical[idx] = dims;
+            }
+        }
+        // Any 2D Def::Bank whose IndexedMatmul output is directly consumed by
+        // another 2D Def::Bank IndexedMatmul is a LoRA shrink bottleneck (`lora_a`).
+        let mut bank_select_inputs = BTreeSet::new();
+        for node in &trace.nodes {
+            if let Operation::Linear(poem_ir::Linear::IndexedMatmul { x, bank, .. }) = &node.op
+                && rules::is_2d_bank(trace, *bank)
+            {
+                bank_select_inputs.insert(*x);
+            }
+        }
+        let mut bottleneck_banks = BTreeSet::new();
+        for node in &trace.nodes {
+            if let Operation::Linear(poem_ir::Linear::IndexedMatmul { bank, y, .. }) = &node.op
+                && rules::is_2d_bank(trace, *bank)
+                && bank_select_inputs.contains(y)
+                && let Def::Bank(b) = trace.values[bank.0 as usize].def
+            {
+                bottleneck_banks.insert(p_len + b as usize);
             }
         }
         let mut looked = BTreeSet::new();
@@ -253,6 +300,7 @@ impl<'t> Reading<'t> {
             logical,
             tied: looked.intersection(&contracted_params).copied().collect(),
             logits,
+            bottleneck_banks,
             trees,
             ins: ins_all,
             outs: outs_all,
@@ -265,6 +313,7 @@ fn param_of(trace: &Trace, t: &Tree, field: &str) -> Option<usize> {
     let v = tree::field(t, field).map(tree::ids)?.into_iter().next()?;
     match trace.values[v.0 as usize].def {
         Def::Weight(p) => Some(p as usize),
+        Def::Bank(b) => Some(trace.params.len() + b as usize),
         _ => None,
     }
 }
@@ -344,11 +393,12 @@ struct Walk<'r, 't> {
 impl<'r, 't> Walk<'r, 't> {
     fn new(reading: &'r Reading<'t>, whole: &'r BTreeSet<usize>) -> Walk<'r, 't> {
         let trace = reading.trace;
+        let total = trace.params.len() + trace.banks.len();
         Walk {
             reading,
             whole,
             held: vec![None; trace.values.len()],
-            cuts: vec![None; trace.params.len()],
+            cuts: vec![None; total],
             bounds: BTreeMap::new(),
             heads: BTreeMap::new(),
             rejected: BTreeSet::new(),
@@ -391,10 +441,11 @@ impl<'r, 't> Walk<'r, 't> {
         }
     }
 
-    /// The leading param a weight value reads, if `v` is one.
+    /// The leading param or bank a weight/bank value reads, if `v` is one.
     fn param(&self, v: ValueId) -> Option<usize> {
         match self.trace().values[v.0 as usize].def {
             Def::Weight(p) => Some(self.reading.owner[p as usize].unwrap_or(p as usize)),
+            Def::Bank(b) => Some(self.trace().params.len() + b as usize),
             _ => None,
         }
     }
@@ -536,9 +587,21 @@ impl<'r, 't> Walk<'r, 't> {
             poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { into, .. }) => *into,
             _ => None,
         };
-        if !matches!(rule, Rule::Linear { .. } | Rule::Fill) {
+        let keep_partial_bank_select = match op {
+            Operation::Linear(poem_ir::Linear::IndexedMatmul {
+                x,
+                bank,
+                bias: None,
+                ..
+            }) if rules::is_2d_bank(self.trace(), *bank) => Some(*x),
+            _ => None,
+        };
+        if !matches!(
+            rule,
+            Rule::Linear { .. } | Rule::Fill | Rule::AdapterScale { .. }
+        ) {
             for &v in ins {
-                if Some(v) != into {
+                if Some(v) != into && Some(v) != keep_partial_bank_select {
                     self.reduce(v);
                 }
             }
@@ -546,6 +609,41 @@ impl<'r, 't> Walk<'r, 't> {
         let held = match rule {
             Rule::Fill => vec![Held::Whole; outs.len()],
             Rule::CaptureRecv => vec![Held::Partial(BTreeSet::new()); outs.len()],
+            Rule::BankGather { bank } => {
+                for v in read(&[bank]) {
+                    self.read_whole(v);
+                }
+                vec![Held::Whole; outs.len()]
+            }
+            Rule::AdapterScale { act, scale } => {
+                for v in read(&[act, scale]) {
+                    self.read_whole(v);
+                }
+                let a = field(act)[0];
+                let s = field(scale)[0];
+                let bank_p = rules::gathered_1d_bank(self.trace(), s).and_then(|b| self.param(b));
+                match self.held(a) {
+                    Held::Split(origins) => {
+                        if let Some(p) = bank_p {
+                            self.beside(p, Some(a), &Held::Split(origins.clone()), true);
+                        }
+                        vec![Held::Split(origins); outs.len()]
+                    }
+                    Held::Partial(origins) => {
+                        if let Some(p) = bank_p {
+                            self.decide(p, Cut::Whole);
+                        }
+                        vec![Held::Partial(origins); outs.len()]
+                    }
+                    Held::Whole => {
+                        if let Some(p) = bank_p {
+                            self.decide(p, Cut::Whole);
+                        }
+                        vec![Held::Whole; outs.len()]
+                    }
+                    Held::Unknown => vec![Held::Unknown; outs.len()],
+                }
+            }
             Rule::Groups => {
                 // Group indices read no value; they follow whatever the
                 // grouped product groups.
@@ -596,6 +694,11 @@ impl<'r, 't> Walk<'r, 't> {
                         self.reduce(v);
                     }
                 }
+                if let Held::Split(origins) = &held
+                    && origins.len() > 1
+                {
+                    self.met.push(origins.iter().map(|o| o.param).collect());
+                }
                 vec![held; outs.len()]
             }
             Rule::Contract { act, w, out, input } => {
@@ -611,6 +714,10 @@ impl<'r, 't> Walk<'r, 't> {
                 }
                 let share = self.held(a);
                 let one = match share.clone() {
+                    Held::Partial(origins) if keep_partial_bank_select == Some(a) => {
+                        self.decide(p, Cut::Whole);
+                        Held::Partial(origins)
+                    }
                     Held::Split(origins) if self.after_reduce[a.0 as usize] => {
                         self.reject(&origins)
                     }
@@ -621,6 +728,10 @@ impl<'r, 't> Walk<'r, 't> {
                         } else {
                             self.reject(&origins)
                         }
+                    }
+                    _ if self.reading.bottleneck_banks.contains(&p) => {
+                        self.decide(p, Cut::Whole);
+                        Held::Whole
                     }
                     _ => {
                         let extent = self.reading.logical[p]
@@ -1128,26 +1239,31 @@ impl<'r, 't> Walk<'r, 't> {
             .collect()
     }
 
-    /// Each param's cut and each leading param's logical one: a weight one
-    /// of whose planes cannot be stored cut so is whole.
+    /// Each param's and bank's cut and each leading param's/bank's logical
+    /// one: a weight one of whose planes cannot be stored cut so is whole.
     fn shards(&self) -> (Vec<Split>, Vec<Split>) {
         let trace = self.trace();
-        let mut lead: Vec<Split> = (0..trace.params.len())
+        let p_len = trace.params.len();
+        let total = p_len + trace.banks.len();
+        let mut lead: Vec<Split> = (0..total)
             .map(|p| self.logical_shard(p).unwrap_or_default())
             .collect();
         let restated = |lead: &[Split], p: usize| -> Result<Split, String> {
+            if p >= p_len {
+                return Ok(lead[p].clone());
+            }
             let at = self.reading.owner[p].unwrap_or(p);
             match &self.reading.logical[at] {
                 Some(logical) => poem::restate(&lead[at], logical, &trace.params[p].shape),
                 None => Ok(Split::Replicated),
             }
         };
-        for p in 0..trace.params.len() {
+        for p in 0..p_len {
             if restated(&lead, p).is_err() {
                 lead[self.reading.owner[p].unwrap_or(p)] = Split::Replicated;
             }
         }
-        let shards = (0..trace.params.len())
+        let shards = (0..total)
             .map(|p| restated(&lead, p).unwrap_or_default())
             .collect();
         (shards, lead)
@@ -1222,6 +1338,15 @@ impl<'r, 't> Walk<'r, 't> {
                             Vec::new()
                         },
                     )
+                } else if !origins.is_empty() && origins.iter().all(|o| o.hi - o.lo == extent) {
+                    origins
+                        .iter()
+                        .map(|o| self.segments(o.param, o.lo, o.hi))
+                        .find(|(s, h)| h.len() == s.len() && !h.is_empty())
+                        .unwrap_or_else(|| {
+                            let first = origins.iter().next().expect("non-empty origins");
+                            self.segments(first.param, first.lo, first.hi)
+                        })
                 } else {
                     (vec![extent], Vec::new())
                 };

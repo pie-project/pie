@@ -15,7 +15,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_no_scale")
@@ -331,10 +331,10 @@ def latent_moe(c, n_experts, top_k, q_dt, w_dt, experts_dt):
             bias = s.bias,
         )
         z = s.fc1_latent(x)
-        g = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
-        u = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+        g = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(z, s.up, routes, top_k)
         act = glu(g, gating.situ(c.situ_beta, up_cap = c.situ_cap), up = u)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         routed = s.fc2_latent(s.latent_norm(routed))
         return residual_add(routed, s.shared(x))
 
@@ -342,7 +342,6 @@ def latent_moe(c, n_experts, top_k, q_dt, w_dt, experts_dt):
 
 def decoder_layer(l, c, n_experts, top_k, q_dt, w_dt, experts_dt, kv_dt):
     is_mla = l in c.mla_layers
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_hc = hc_gate(c),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
@@ -354,15 +353,14 @@ def decoder_layer(l, c, n_experts, top_k, q_dt, w_dt, experts_dt, kv_dt):
             if l < c.dense_layers
             else latent_moe(c, n_experts, top_k, q_dt, w_dt, experts_dt)
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, streams, inputs, positions, plan, routes):
+    def forward(s, streams, inputs, positions, plan):
         x, post_mix, comb_mix = s.attn_hc(streams)
         hx = s.attn_norm(x)
         o = s.attn(hx, inputs, positions) if hasattr(s.attn, "q_a_proj") else s.attn(hx, inputs, positions, plan)
-        o = apply_lora(hx, o, s, routes)
+        o = s.lora(hx, o)
         streams = hc_fold(o, streams, post_mix, comb_mix)
         x, post_mix, comb_mix = s.mlp_hc(streams)
         m = s.mlp(s.mlp_norm(x))
@@ -392,11 +390,10 @@ def model(c, deploy):
 
     def forward(s, inputs):
         positions = inputs.positions()
-        routes = inputs.adapter_routes()
         plan = ops.attn.plan(inputs, c.heads, 1, c.head_dim, window = c.window)
         streams = hc_expand(s.embed(inputs.tokens()), c.streams)
         for layer in s.layers:
-            streams = layer(streams, inputs, positions, plan, routes)
+            streams = layer(streams, inputs, positions, plan)
         y = s.hc_out(streams)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))

@@ -12,7 +12,7 @@ pub fn matmul_select(
     y: &mut Tensor,
     experts: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
 
     let fan = selected(OP, x, routes, y)?;
     // Past 64 routes an expert at a decode batch, a bf16 bank on the matrix

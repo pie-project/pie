@@ -509,8 +509,6 @@ impl Reader<'_> {
                     .expect("sink prefix matched");
                 up(sm.o, 0)
             }
-            // (an adapter's correction: its product, no adapter on the wafer)
-            Operation::Linear(Linear::LoraCorrect { y, .. }) => up(*y, 0),
             _ => Cols {
                 base: v,
                 from: 0,
@@ -558,7 +556,7 @@ fn alias(op: &Operation) -> bool {
                 | Gather::UnpackRows { .. }
                 | Gather::Rows { .. }
                 | Gather::Slice { .. }
-        ) | Operation::Linear(Linear::LoraCorrect { .. })
+        )
     )
 }
 

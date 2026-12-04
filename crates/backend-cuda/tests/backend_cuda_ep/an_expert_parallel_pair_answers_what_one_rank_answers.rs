@@ -342,7 +342,7 @@ fn routes_return(
     let mut selects = Vec::new();
     let mut glu = None;
     for i in at..lowered.nodes.len() {
-        if let Operation::Linear(Linear::MoeSelect {
+        if let Operation::Linear(Linear::IndexedMatmul {
             x, bank, routes, y, ..
         }) = lowered.nodes[i].op
             && routes == local

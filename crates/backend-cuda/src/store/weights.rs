@@ -668,7 +668,7 @@ impl Pools {
                 crate::device::copy_any(stream, in_e, exps, eb)?;
                 crate::kernels_cuda::linear::moe::mxfp4_lanes(
                     &ctx,
-                    "linear.moe_select",
+                    "linear.indexed_matmul",
                     in_c,
                     out_c,
                     in_e,

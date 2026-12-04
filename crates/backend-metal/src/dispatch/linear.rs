@@ -1162,13 +1162,13 @@ impl Run<'_> {
                 logits: false,
                 ..
             }
-            | Linear::MoeSelect {
+            | Linear::IndexedMatmul {
                 bias: None,
                 quantized: true,
                 quant: Some(_),
                 ..
             }
-            | Linear::MoeCombine {
+            | Linear::WeightedSum {
                 weights: None,
                 shared: Some(_),
                 ..
@@ -1462,7 +1462,7 @@ impl Run<'_> {
                 *groups,
                 self.tensor(*y)?,
             ),
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -1471,15 +1471,26 @@ impl Run<'_> {
                 quantized: false,
                 quant: None,
                 ..
-            } => linear::moe::matmul_select_tabled(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*bank)?,
-                self.expert_table(*bank),
-                self.tensor(*routes)?,
-                self.tensor(*y)?,
-            ),
-            Linear::MoeSelect {
+            } => {
+                if self.is_adapter_bank(*bank) {
+                    return linear::lora::bank_select(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*bank)?,
+                        self.tensor(*routes)?,
+                        self.tensor(*y)?,
+                    );
+                }
+                linear::moe::matmul_select_tabled(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*bank)?,
+                    self.expert_table(*bank),
+                    self.tensor(*routes)?,
+                    self.tensor(*y)?,
+                )
+            }
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: Some(bias),
@@ -1489,7 +1500,7 @@ impl Run<'_> {
                 quant: None,
                 ..
             } => {
-                const OP: &str = "linear.moe_select";
+                const OP: &str = "linear.indexed_matmul";
                 let table = self.bank_table(*bank);
                 self.count_bank(table, self.tensor(*routes)?)?;
                 if let Some(scratch) = self.routed_rooms()? {
@@ -1529,7 +1540,7 @@ impl Run<'_> {
                     self.tensor(*y)?,
                 )
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -1539,7 +1550,7 @@ impl Run<'_> {
                 quant: None,
                 ..
             } => {
-                const OP: &str = "linear.moe_select";
+                const OP: &str = "linear.indexed_matmul";
                 // A routed MLP of a verify's few tokens on the register expert tiles.
                 if self.tiles_down(*x, *bank, *routes, *y)?
                     || self.tiles_start(*x, *bank, *routes, *y)?
@@ -1585,45 +1596,10 @@ impl Run<'_> {
                 )
             }
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => {
+            Linear::IndexedMatmul { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
-            Linear::LoraCorrect {
-                x,
-                bank_a,
-                bank_b,
-                routes,
-                y: _,
-                y_out,
-            } => {
-                // A bank is `[ids, rank, in]`: its tensor here is the bank's
-                // address table, one an id, so the rank comes off the
-                // declaration.
-                let rank = self.const_dim(*bank_a, 1).unwrap_or(0);
-                if self.try_linear_primitive(
-                    "linear.lora_correct",
-                    vec![Some(*x), Some(*bank_a), Some(*bank_b), Some(*routes)],
-                    vec![Some(*y_out)],
-                    vec![
-                        poem_ir::BoundAttr::U32(rank),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
-                    return Ok(());
-                }
-                linear::lora::correct(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*bank_a)?,
-                    self.tensor(*bank_b)?,
-                    self.tensor(*routes)?,
-                    self.tensor(*y_out)?,
-                    rank,
-                )
-            }
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 weights: Some(weights),
                 y,
@@ -1645,7 +1621,7 @@ impl Run<'_> {
                 ),
                 None => {
                     if self.try_linear_primitive(
-                        "linear.moe_combine",
+                        "linear.weighted_sum",
                         vec![Some(*routed), Some(*weights), None],
                         vec![Some(*y)],
                         vec![poem_ir::BoundAttr::Bool(true)],
@@ -1661,7 +1637,7 @@ impl Run<'_> {
                 }
             },
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => {
+            Linear::WeightedSum { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }

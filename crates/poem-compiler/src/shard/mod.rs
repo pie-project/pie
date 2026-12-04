@@ -221,6 +221,11 @@ impl Pass {
             ) {
                 return Err("the trace already states a tensor-parallel collective".into());
             }
+            let mut op_ins = Vec::new();
+            node.op.inputs(&mut op_ins);
+            for v in op_ins {
+                self.reconcile_merge(v)?;
+            }
             let (op, outs) = rules::apply(self, &node.op)?;
             let mut ids = Vec::new();
             op.outputs(&mut ids);
@@ -240,6 +245,7 @@ impl Pass {
             let ids: Vec<ValueId> = self.trace.outputs[o].values().collect();
             let mut whole = Vec::with_capacity(ids.len());
             for id in ids {
+                self.reconcile_merge(id)?;
                 whole.push(if self.dist(id)? == Dist::Whole {
                     id
                 } else {
@@ -252,9 +258,46 @@ impl Pass {
         }
         for v in 0..self.trace.values.len() {
             if matches!(self.trace.values[v].def, Def::Merge(_)) {
+                self.reconcile_merge(ValueId(v as u32))?;
                 self.dists[v] = Some(self.dist(ValueId(v as u32))?);
             }
         }
+        Ok(())
+    }
+
+    /// If `v` is a `Def::Merge` whose arms do not share one distribution,
+    /// reduce/gather every non-`Whole` arm via [`Self::whole`] so all arms
+    /// are `Dist::Whole` (reusing any collective already emitted for an arm).
+    fn reconcile_merge(&mut self, v: ValueId) -> Result<(), String> {
+        let arms = match &self.trace.values[v.0 as usize].def {
+            Def::Merge(arms) => arms.clone(),
+            _ => return Ok(()),
+        };
+        for &(arm, _) in &arms {
+            self.reconcile_merge(arm)?;
+        }
+        let mut first: Option<Dist> = None;
+        let mut mixed = false;
+        for &(arm, _) in &arms {
+            let d = self.dist(arm)?;
+            match &first {
+                Some(f) if *f != d => {
+                    mixed = true;
+                    break;
+                }
+                _ => first = Some(d),
+            }
+        }
+        if !mixed {
+            return Ok(());
+        }
+        let mut updated = Vec::with_capacity(arms.len());
+        for (arm, guard) in arms {
+            let whole = self.whole(arm)?;
+            updated.push((whole, guard));
+        }
+        self.trace.values[v.0 as usize].def = Def::Merge(updated);
+        self.dists[v.0 as usize] = Some(Dist::Whole);
         Ok(())
     }
 
@@ -280,13 +323,20 @@ impl Pass {
         }
     }
 
-    /// How the ranks split weight `v`: the axis and its blocks.
+    /// How the ranks split weight or bank `v`: the axis and its blocks.
     fn weight_cut(&self, v: ValueId) -> Result<Option<(u32, Vec<Block>)>, String> {
-        let Def::Weight(p) = self.trace.values[v.0 as usize].def else {
-            return Ok(None);
+        let (name, shard) = match self.trace.values[v.0 as usize].def {
+            Def::Weight(p) => {
+                let param = &self.trace.params[p as usize];
+                (&param.name, &param.shard)
+            }
+            Def::Bank(b) => {
+                let bank = &self.trace.banks[b as usize];
+                (&bank.name, &bank.shard)
+            }
+            _ => return Ok(None),
         };
-        let param = &self.trace.params[p as usize];
-        match &param.shard {
+        match shard {
             Split::Cut {
                 axis,
                 segments,
@@ -299,7 +349,7 @@ impl Pass {
                         Ok(Block {
                             width: *width,
                             parts: Split::parts(heads.get(i).copied(), u64::from(self.world))
-                                .map_err(|why| format!("`{}`: {why}", param.name))?,
+                                .map_err(|why| format!("`{name}`: {why}"))?,
                         })
                     })
                     .collect::<Result<_, String>>()?;
@@ -307,8 +357,7 @@ impl Pass {
             }
             Split::Replicated => Ok(None),
             Split::Inferred => Err(format!(
-                "`{}` leaves its cut to inference, which has not run",
-                param.name
+                "`{name}` leaves its cut to inference, which has not run"
             )),
         }
     }
@@ -365,7 +414,10 @@ impl Pass {
     }
 
     fn is_weight(&self, v: ValueId) -> bool {
-        matches!(self.trace.values[v.0 as usize].def, Def::Weight(_))
+        matches!(
+            self.trace.values[v.0 as usize].def,
+            Def::Weight(_) | Def::Bank(_)
+        )
     }
 
     fn cache_split(&self, v: ValueId) -> Option<bool> {
@@ -427,14 +479,49 @@ impl Pass {
         if let Some(seen) = self.whole.get(&v) {
             return Ok(*seen);
         }
-        let Def::Op(at) = self.trace.values[v.0 as usize].def else {
-            return Err(format!("value {} is held {dist:?} and no op makes it", v.0));
+        let (at, guard, is_direct_op) = match &self.trace.values[v.0 as usize].def {
+            Def::Op(at) => (*at, self.trace.nodes[*at as usize].guard.clone(), true),
+            Def::Merge(arms) => {
+                // Place the collective right after the last producing op of any
+                // merge arm, under the disjunction of the arms' guards (which
+                // collapses to `Guard::Always` for complementary `adp / ~adp`
+                // merges, yielding a single unguarded AllReduce).
+                fn last_op(trace: &Trace, id: ValueId) -> Option<u32> {
+                    match &trace.values.get(id.0 as usize)?.def {
+                        Def::Op(n) => Some(*n),
+                        Def::Merge(arms) => arms.iter().filter_map(|(a, _)| last_op(trace, *a)).max(),
+                        _ => None,
+                    }
+                }
+                let Some(at) = arms.iter().filter_map(|(a, _)| last_op(&self.trace, *a)).max()
+                else {
+                    return Err(format!(
+                        "value {} is a {dist:?} merge and no op makes any arm",
+                        v.0
+                    ));
+                };
+                let joined = arms
+                    .iter()
+                    .map(|(_, g)| g.clone())
+                    .reduce(poem_ir::Guard::or)
+                    .unwrap_or(poem_ir::Guard::Always);
+                let guard = if joined.equivalent(&poem_ir::Guard::Always) {
+                    poem_ir::Guard::Always
+                } else {
+                    joined
+                };
+                (at, guard, false)
+            }
+            _ => {
+                return Err(format!("value {} is held {dist:?} and no op makes it", v.0));
+            }
         };
         // When reducing a single-use widening cast of a narrower partial sum
         // (e.g. `Cast(o: Bf16 -> F32)` inside `residual_add`), reduce the
         // narrower source *before* the cast so NVLink moves half the bytes and
         // `residual_add_rmsnorm` stays contiguous for fusion.
-        if dist == Dist::Partial
+        if is_direct_op
+            && dist == Dist::Partial
             && self.readers.get(v.0 as usize).copied() == Some(1)
             && let Some(Node {
                 op: Operation::Elemwise(poem_ir::Elemwise::Cast { x: raw, y }),
@@ -490,7 +577,6 @@ impl Pass {
             }
             Dist::Whole => unreachable!(),
         };
-        let guard = self.trace.nodes[at as usize].guard.clone();
         self.after[at as usize].push(Node {
             op: Operation::Collective(op),
             guard,
@@ -557,6 +643,25 @@ impl Pass {
                 shares[at] = Some((*axis as usize, whole, local));
             }
         }
+        let mut bank_shares = vec![None; self.trace.banks.len()];
+        for (at, bank) in self.trace.banks.iter_mut().enumerate() {
+            if let Split::Cut {
+                axis,
+                segments,
+                heads,
+            } = &mut bank.shard
+            {
+                let whole: u64 = segments.iter().sum();
+                for (i, segment) in segments.iter_mut().enumerate() {
+                    let parts = Split::parts(heads.get(i).copied(), world)
+                        .map_err(|why| format!("`{}`: {why}", bank.name))?;
+                    *segment = split(*segment, parts, &bank.name)?;
+                }
+                let local: u64 = segments.iter().sum();
+                bank.shape[*axis as usize] = local;
+                bank_shares[at] = Some((*axis as usize, whole, local));
+            }
+        }
         for (v, decl) in self.trace.values.iter_mut().enumerate() {
             let Ty::Tensor { shape, .. } = &mut decl.ty else {
                 continue;
@@ -575,6 +680,13 @@ impl Pass {
                 // its param stores; it keeps the share its param keeps.
                 (Def::Weight(p), _) => {
                     if let Some((axis, whole, local)) = shares[*p as usize]
+                        && let Some(Dim::Const(extent)) = shape.get_mut(axis)
+                    {
+                        *extent = *extent * local / whole;
+                    }
+                }
+                (Def::Bank(b), _) => {
+                    if let Some((axis, whole, local)) = bank_shares[*b as usize]
                         && let Some(Dim::Const(extent)) = shape.get_mut(axis)
                     {
                         *extent = *extent * local / whole;

@@ -108,11 +108,11 @@ impl ForwardHybrid for MoeW4a8 {
             None,
         );
         // `by_token = true`: [T, HIDDEN] -> [T * TOP_K, INTER]
-        let up = ops::linear::moe_matmul_select(&h, &self.up, &routes, TOP_K, None);
+        let up = ops::linear::indexed_matmul(&h, &self.up, &routes, TOP_K, None);
         let act = ops::elemwise::gelu(&up, true);
         // `by_token = false`: [T * TOP_K, INTER] -> [T * TOP_K, HIDDEN]
-        let down = ops::linear::moe_matmul_select(&act, &self.down, &routes, TOP_K, None);
-        let combined = ops::linear::moe_weighted_sum(&down, &weights);
+        let down = ops::linear::indexed_matmul(&act, &self.down, &routes, TOP_K, None);
+        let combined = ops::linear::weighted_sum(&down, &weights);
         let logits = ops::linear::lm_head(&combined, &self.head);
         poem::output("logits", &logits, None);
     }

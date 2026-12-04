@@ -186,6 +186,7 @@ impl Package {
                     state: root.state,
                     forward: root.forward,
                     spec: c,
+                    primary: root.primary,
                 })
             });
         crate::star::layout::COMPUTE.with(|c| c.set(before));

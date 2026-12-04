@@ -14,7 +14,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
@@ -908,10 +908,10 @@ def routed_mlp(c, w_dt):
             routing.sqrt_softplus(renormalize = c.renorm, scaling = c.scaling),
             bias = s.bias,
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, c.top_k)
-        up = ops.linear.moe_matmul_select(x, s.up, routes, c.top_k)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k)
+        up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k)
         act = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
-        return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, c.top_k), weights)
+        return ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), weights)
 
     return module(s, forward)
 
@@ -965,20 +965,20 @@ def moe_flash(c, experts, top_k, is_hash, gate_dt, up_dt, down_dt, shared_dt, si
             # DeepSeek's expert weighs its activations before its down leg
             # quantizes them, and sums its routes and the shared expert in f32.
             act = glu(
-                ops.linear.moe_matmul_select(x, s.gate_up.gate, routes, top_k),
+                ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
                 gating.swiglu(),
-                up = ops.linear.moe_matmul_select(x, s.gate_up.up, routes, top_k),
+                up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
                 weights = weights,
                 limit = c.swiglu_limit,
             )
-            return ops.linear.moe_sum_add(ops.linear.moe_matmul_select(act, s.down, routes, top_k), shared)
+            return ops.linear.sum_add(ops.linear.indexed_matmul(act, s.down, routes, top_k), shared)
         act = glu(
-            ops.linear.moe_matmul_select(x, s.gate_up.gate, routes, top_k),
+            ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
             gating.swiglu(),
-            up = ops.linear.moe_matmul_select(x, s.gate_up.up, routes, top_k),
+            up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
             limit = c.swiglu_limit,
         )
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), weights)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), weights)
         return residual_add(shared, routed)
 
     return module(s, forward)
@@ -994,7 +994,6 @@ def decoder_layer(
         has_dspark = False,
         engram_mod = None):
     """Hyper-connected decoder layer: attention (LoRA-adapted), MLP, optional Engram."""
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_mix = hc_mix(c, dynamic = dynamic_mix),
         attn_norm = rmsnorm(c.hidden, norm_dt, eps = c.norm_eps) if has_norms else None,
@@ -1002,8 +1001,7 @@ def decoder_layer(
         attn = attn_mod,
         mlp_mix = hc_mix(c, dynamic = dynamic_mix),
         mlp = mlp_mod,
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
         engram = engram_mod,
     )
 
@@ -1021,7 +1019,7 @@ def decoder_layer(
             comb_mix = comb_mix.on(replayed)
             if mix != None:
                 mix = struct(mixes = mix.mixes.on(replayed), scale = mix.scale, base = mix.base)
-        o = apply_lora(x, o, s, rows.adapters)
+        o = s.lora(x, o)
         if replays:
             # The correction lands on every row it is read for: a replaying
             # layer's, the decoder's (a DSpark deployment's trunk's).
@@ -1102,7 +1100,6 @@ def mtp_head(c, window_dt):
             plan = plan,
             positions = positions,
             ids = token,
-            adapters = rows.adapters,
             kv_heads = rows.kv_heads,
             floor = None,
             replay_plan = None,
@@ -1184,7 +1181,6 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
             plan = None,
             positions = drafted.positions(),
             ids = d_ids,
-            adapters = rows.adapters,
             kv_heads = rows.kv_heads,
             floor = None,
             replay_plan = None,
@@ -1238,7 +1234,7 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
 
 def model(c, deploy):
     if deploy.kv == dtype.e4m3:
-        kv_cfg = struct(window = kv_rows.v4, pool = kv_rows.v4, keys = dtype.bf16)
+        kv_cfg = struct(window = kv_rows.fp8_mla576, pool = kv_rows.fp8_mla576, keys = dtype.bf16)
     elif deploy.kv == dtype.nvfp4:
         kv_cfg = struct(window = kv_rows.mx8, pool = kv_rows.nv4, keys = kv_rows.fp4_keys)
     else:
@@ -1547,7 +1543,6 @@ def model(c, deploy):
         if s.dspark != None:
             ids = ids.on(~switch_is("block_draft", "on"))
         streams = hc_expand(s.embed(ids), c.streams)
-        adapters = inputs.adapter_routes()
         floor = None
         replay_plan = None
         if decoder != None:
@@ -1563,7 +1558,6 @@ def model(c, deploy):
             plan = plan,
             positions = positions,
             ids = ids,
-            adapters = adapters,
             kv_heads = kvh,
             floor = floor,
             replay_plan = replay_plan,

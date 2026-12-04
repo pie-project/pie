@@ -1458,6 +1458,35 @@ pub fn copy_any(stream: *mut core::ffi::c_void, dst: u64, src: u64, bytes: usize
     }
 }
 
+pub fn write_span(dst: u64, bytes: &[u8]) -> Result<()> {
+    if crate::sizing::active() && crate::sizing::stands_in(dst as usize) {
+        return Ok(());
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "device")]
+    {
+        use crate::device::rt;
+
+        // SAFETY: `dst` is a device span resolved against an allocation owned by
+        // this shell, and `bytes` stays live until `landed_copy` synchronizes.
+        unsafe {
+            landed_copy(
+                dst as *mut core::ffi::c_void,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
+            )
+        }
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = dst;
+        Err(Fault::Runtimeless)
+    }
+}
+
 pub fn zero_span(at: u64, len: usize) -> Result<()> {
     // A size-only walk (`crate::sizing`) copies nothing to or from a
     // stand-in span.

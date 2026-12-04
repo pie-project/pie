@@ -73,8 +73,11 @@ pub struct Weights {
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
-    /// Its param: the handle its tensor binds.
-    param: usize,
+    /// Its param index (legacy `ParamSource::Registered`), or `None` when
+    /// backed by `Trace::banks` (`Def::Bank(bank_idx)`).
+    param: Option<usize>,
+    /// Index in `Trace::banks` (`Def::Bank(idx)`), when declared via `adapter_weight`.
+    bank_idx: Option<usize>,
     /// Where its address table lies in the tables region: one GPU address
     /// an adapter id ([`ADAPTER_IDS`]), what the correction reads through.
     table_at: u64,
@@ -83,11 +86,44 @@ struct Bank {
     rows: u64,
     cols: u64,
     elem: u64,
+    dtype: Dtype,
 }
 
 pub use poem_exec::adapter::BankSeat;
 
 fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
+    if !trace.banks.is_empty() {
+        return trace
+            .banks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.kind == poem_ir::BankKind::AdapterBundle)
+            .map(|(idx, bank)| {
+                let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+                let (rows, cols) = match bank.shape.as_slice() {
+                    [dim] => (1, *dim),
+                    [r, c] => (*r, *c),
+                    [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+                    [] => (0, 0),
+                };
+                let slot = rows.saturating_mul(cols).saturating_mul(elem);
+                (
+                    bank.name.clone(),
+                    Bank {
+                        param: None,
+                        bank_idx: Some(idx),
+                        table_at: 0,
+                        adapters: ADAPTER_IDS,
+                        slot,
+                        rows,
+                        cols,
+                        elem,
+                        dtype: bank.dtype,
+                    },
+                )
+            })
+            .collect();
+    }
     trace
         .params
         .iter()
@@ -106,13 +142,15 @@ fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
             (
                 param.name.clone(),
                 Bank {
-                    param: at,
+                    param: Some(at),
+                    bank_idx: None,
                     table_at: 0,
                     adapters,
                     slot,
                     rows,
                     cols,
                     elem: poem_compiler::arena::elem_bytes(param.dtype).unwrap_or(0),
+                    dtype: param.dtype,
                 },
             )
         })
@@ -292,7 +330,7 @@ impl Weights {
             partition: (rank, world),
             store,
             mapped: Vec::new(),
-            table: WeightTable(weight_table, Vec::new()),
+            table: WeightTable(weight_table, Vec::new(), vec![None; trace.banks.len()]),
             banks: banks(trace, &places),
             bank_region: None,
             zero_plane: 0,
@@ -349,19 +387,36 @@ impl Weights {
         let mut table_at = crate::arena::room(self.widest_bank_plane());
         let mut entries: Vec<(u64, u64)> = Vec::new();
         for bank in self.banks.values_mut() {
-            let Some(Some(WeightRow::Dense(plane))) = self.table.0.get(bank.param).copied() else {
-                return Err(Fault::Unbound {
-                    what: format!("registered bank param {}'s plane", bank.param),
-                });
-            };
-            // The bank's tensor is its address table: an id a row.
-            handles.rebind_at(plane.buf, region.view(), region.at(table_at))?;
-            self.table.0[bank.param] = Some(WeightRow::Dense(Tensor::new(
-                plane.buf,
-                ADAPTER_IDS,
-                1,
-                Dtype::I64,
-            )));
+            if let Some(idx) = bank.bank_idx {
+                let handle = handles.bind(
+                    region.view(),
+                    region.at(table_at),
+                    u64::from(ADAPTER_IDS) * 8,
+                )?;
+                if self.table.2.len() <= idx {
+                    self.table.2.resize(idx + 1, None);
+                }
+                self.table.2[idx] = Some(Tensor::new(
+                    handle,
+                    u32::try_from(bank.rows).unwrap_or(u32::MAX),
+                    u32::try_from(bank.cols).unwrap_or(u32::MAX),
+                    bank.dtype,
+                ));
+            } else if let Some(param) = bank.param {
+                let Some(Some(WeightRow::Dense(plane))) = self.table.0.get(param).copied() else {
+                    return Err(Fault::Unbound {
+                        what: format!("registered bank param {param}'s plane"),
+                    });
+                };
+                // The bank's tensor is its address table: an id a row.
+                handles.rebind_at(plane.buf, region.view(), region.at(table_at))?;
+                self.table.0[param] = Some(WeightRow::Dense(Tensor::new(
+                    plane.buf,
+                    ADAPTER_IDS,
+                    1,
+                    Dtype::I64,
+                )));
+            }
             bank.table_at = table_at;
             for id in 0..u64::from(ADAPTER_IDS) {
                 entries.push((table_at + id * 8, zero));
@@ -1498,7 +1553,7 @@ fn warm(
         partition,
         store,
         mapped: files,
-        table: WeightTable(table, Vec::new()),
+        table: WeightTable(table, Vec::new(), vec![None; trace.banks.len()]),
         banks: banks(trace, places),
         bank_region: None,
         zero_plane: 0,

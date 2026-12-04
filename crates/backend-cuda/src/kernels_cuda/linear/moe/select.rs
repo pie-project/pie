@@ -87,7 +87,7 @@ pub fn matmul_select(
     y: &mut Tensor,
     experts: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
 
     #[cfg(feature = "cuda")]
     {
@@ -179,7 +179,7 @@ pub fn matmul_select_on(
     y: &mut Tensor,
     experts: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let fan = selected(OP, x, routes, y)?;
     match leg {
         Leg::Tiled => {
@@ -209,7 +209,7 @@ pub fn cheapest(
     y: &Tensor,
     experts: ExpertTable,
 ) -> Result<Leg, Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let fan = selected(OP, x, routes, y)?;
     let legs = legs(x, bank, y, experts);
     let none = || {
@@ -658,7 +658,7 @@ pub fn matmul_select_bias(
     seat: GroupSeat,
     experts: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     matmul_select_mxfp4(
         ctx,
         OP,
@@ -685,7 +685,7 @@ pub fn matmul_select_quant(
     seat: GroupSeat,
     experts: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     match biases {
         None => matmul_select_mxfp4(ctx, OP, x, codes, scales, None, routes, y, seat, experts),
         Some(biases) => {

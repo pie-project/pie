@@ -77,7 +77,7 @@ pub struct Cuda {
     /// Where a tier copy still landing on the swap stream is told landed.
     landed: Option<engine::LandingSink>,
     pending: Option<(FrameId, Vec<PendingStep>)>,
-    adapters: BTreeMap<InstanceId, crate::Binding>,
+    adapters: BTreeMap<InstanceId, HeldAdapter>,
     replay: Option<crate::replay::Replay>,
     /// This rank's place in its expert-parallel group (`size` 1 outside
     /// one): which experts' planes its banks load.
@@ -498,12 +498,27 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
     })
 }
 
+enum HeldAdapter {
+    Slotted(u32),
+    Owned(crate::Binding),
+}
+
+impl HeldAdapter {
+    fn slot(&self) -> u32 {
+        match self {
+            Self::Slotted(id) => *id,
+            Self::Owned(binding) => binding.slot,
+        }
+    }
+}
+
 fn adapter_of(
     shell: &mut Shell,
     program: engine::program::ProgramId,
     instance: InstanceId,
     seeds: &[(u32, Vec<u8>)],
-) -> EngineResult<Option<crate::Binding>> {
+    slots: &[u32],
+) -> EngineResult<Option<HeldAdapter>> {
     let Some(sink) = shell.program_adapter_sink(program).map_err(fault)? else {
         return Ok(None);
     };
@@ -527,6 +542,12 @@ fn adapter_of(
             })?;
         built.extend(crate::adapter::planes_of(*role, site, wire, &seats).map_err(fault)?);
     }
+    if !slots.is_empty() {
+        return shell
+            .land_adapter(instance, slots, built)
+            .map(|id| Some(HeldAdapter::Slotted(id)))
+            .map_err(fault);
+    }
     let planes: Vec<crate::AdapterPlane<'_>> = built
         .iter()
         .map(|(bank, bytes)| crate::AdapterPlane {
@@ -539,7 +560,7 @@ fn adapter_of(
             instance,
             planes: &planes,
         })
-        .map(Some)
+        .map(|b| Some(HeldAdapter::Owned(b)))
         .map_err(fault)
 }
 
@@ -1187,20 +1208,25 @@ impl Programs for Cuda {
                 scratch,
                 pair,
                 pair_generation,
-                ..
-            } => self
-                .loaded_mut()?
-                .rebind_program(
-                    id,
-                    crate::program::Slots {
-                        instance,
-                        rings,
-                        scratch,
-                        pair,
-                        pair_generation,
-                    },
-                )
-                .map_err(fault),
+                adapter,
+            } => {
+                let shell = self.loaded_mut()?;
+                if !adapter.is_empty() {
+                    shell.rebind_adapter(id, &adapter).map_err(fault)?;
+                }
+                shell
+                    .rebind_program(
+                        id,
+                        crate::program::Slots {
+                            instance,
+                            rings,
+                            scratch,
+                            pair,
+                            pair_generation,
+                        },
+                    )
+                    .map_err(fault)
+            }
             engine::program::Rebind::Parked { id, kept } => {
                 self.loaded_mut()?.park_program(id, kept).map_err(fault)
             }
@@ -1315,7 +1341,7 @@ impl Programs for Cuda {
                 },
             )
             .map_err(fault)?;
-        let landed = adapter_of(shell, binding.program, id, &seeds);
+        let landed = adapter_of(shell, binding.program, id, &seeds, &binding.adapter_slots);
         let bound = match landed {
             Ok(bound) => bound,
             Err(why) => {
@@ -1341,7 +1367,10 @@ impl Programs for Cuda {
         let held = self.adapters.remove(&id);
         let shell = self.loaded_mut()?;
         if let Some(held) = held {
-            shell.release_adapter(held);
+            match held {
+                HeldAdapter::Slotted(_) => shell.detach_adapter(id),
+                HeldAdapter::Owned(binding) => shell.release_adapter(binding),
+            }
         }
         // CUDA lays its guests' tables in their pairs' state, which the
         // runtime holds: it keeps none standing.
@@ -1999,7 +2028,7 @@ impl Cuda {
                 // The attachment is its pass's lanes, `lanes` of them from `lane`.
                 for at in attachment.lane..attachment.lane + attachment.lanes.max(1) {
                     if let Some(slot) = lane_adapters.get_mut(at as usize) {
-                        *slot = Some(bound.slot);
+                        *slot = Some(bound.slot());
                     }
                 }
             }

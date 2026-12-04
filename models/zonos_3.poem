@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "attend", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
@@ -215,17 +215,16 @@ def latent_moe(c, n_experts, top_k, dense_dt, experts_dt):
             bias = s.bias,
         )
         z = s.latent_down(x)
-        g = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
-        u = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+        g = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(z, s.up, routes, top_k)
         act = glu(g, gating.swiglu(), up = u)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return s.latent_up(routed)
 
     return module(s, forward)
 
-def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
+def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt, with_adapter):
     is_attn = (l + 1) % c.attn_every == 0
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_q = weight([c.hidden], dtype.f32),
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
@@ -237,16 +236,15 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
             if l < c.dense_layers
             else latent_moe(c, n_experts, top_k, dense_dt, experts_dt)
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden) if with_adapter else None,
     )
 
-    def forward(s, history, inputs, positions, routes):
+    def forward(s, history, inputs, positions):
         h_in = attn_res(history, s.attn_q, c.eps)
         x = s.attn_norm(h_in)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "q_proj") else s.mixer(x, inputs)
-        if routes != None:
-            o = apply_lora(x, o, s, routes)
+        if s.lora != None:
+            o = s.lora(x, o)
         history = history + [o]
         m_in = attn_res(history, s.mlp_q, c.eps)
         m = s.mlp(s.mlp_norm(m_in))
@@ -270,7 +268,7 @@ def model(c, deploy):
     s = struct(
         embed = embed(c.vocab, c.hidden, dense_dt),
         head = linear(c.hidden, c.out_vocab, dense_dt),
-        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv) for l in range(n_layers)],
+        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv, not has_audio) for l in range(n_layers)],
         final_q = weight([c.hidden], dtype.f32),
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         audio_in = audio_frontend(c) if has_audio else None,
@@ -286,9 +284,8 @@ def model(c, deploy):
             lm_in = inputs
         history = [s.embed(lm_in.tokens())]
         positions = lm_in.positions()
-        routes = lm_in.adapter_routes() if s.audio_in == None else None
         for layer in s.layers:
-            history = layer(history, lm_in, positions, routes)
+            history = layer(history, lm_in, positions)
         y = attn_res(history, s.final_q, c.eps)
         x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))

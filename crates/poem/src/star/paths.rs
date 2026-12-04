@@ -13,7 +13,7 @@ use starlark::values::{Heap, Value as Star, ValueLike};
 
 use crate::star::module::{DeferredLeaf, LeafKind, Module};
 use crate::star::state::StateValue;
-use crate::star::values::WeightValue;
+use crate::star::values::{AdapterWeightValue, WeightValue};
 
 /// A canonical multi-path alias recorded when the same weight, leaf, or state
 /// is visited at a second path during `paths::named`'s pre-order walk.
@@ -93,7 +93,16 @@ fn same(w: &crate::Weight, origin: u64) -> Same {
 
 enum Item<'a> {
     Weight(&'a crate::Weight),
+    Adapter(&'a crate::AdapterWeight),
     Leaf(&'a DeferredLeaf),
+}
+
+fn same_adapter(w: &crate::AdapterWeight, origin: u64) -> Same {
+    if w.name.is_empty() {
+        Same::Object(origin)
+    } else {
+        Same::Stated(w.name.clone())
+    }
 }
 
 /// The layout `m` with each weight named by its path in it, and every
@@ -112,6 +121,7 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
         &mut |v, item, path| {
             let key = match item {
                 Item::Weight(w) => same(w, origin(v)),
+                Item::Adapter(a) => same_adapter(a, origin(v)),
                 Item::Leaf(leaf) => Same::Leaf(leaf.leaf_id),
             };
             let canonical = seen.entry(key).or_insert_with(|| path.to_string());
@@ -145,6 +155,15 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                     }
                 }
                 heap.alloc(WeightValue(renamed))
+            }
+            Item::Adapter(a) => {
+                let name = seen[&same_adapter(a, origin(v))].clone();
+                if name == a.name {
+                    return v;
+                }
+                let mut renamed = a.clone();
+                renamed.name = name;
+                heap.alloc(AdapterWeightValue(renamed))
             }
             Item::Leaf(leaf) => {
                 let name = seen[&Same::Leaf(leaf.leaf_id)].clone();
@@ -180,6 +199,7 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                                 state: st,
                                 forward: leaf.forward_fn(heap),
                                 spec: Star::new_none(),
+                                primary: Star::new_none(),
                             })
                         } else if matches!(leaf.kind, LeafKind::ExpertBank { .. })
                             && !leaf.as_linear
@@ -190,6 +210,7 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                                 state: wv,
                                 forward: leaf.forward_fn(heap),
                                 spec: Star::new_none(),
+                                primary: Star::new_none(),
                             })
                         }
                     }
@@ -234,15 +255,37 @@ fn walk<'v>(
     if let Some(w) = v.downcast_ref::<WeightValue>() {
         return visit(v, Item::Weight(&w.0), path);
     }
+    if let Some(a) = v.downcast_ref::<AdapterWeightValue>() {
+        return visit(v, Item::Adapter(&a.0), path);
+    }
     if let Some(d) = v.downcast_ref::<DeferredLeaf>() {
         return visit(v, Item::Leaf(d), path);
     }
     if let Some(m) = Module::from_value(v) {
-        let state = walk(heap, m.state, path, visit, states);
+        let state = if let (Some(p), Some(s)) = (m.primary.unpack_str(), StructRef::from_value(m.state))
+        {
+            let fields: Vec<(String, Star<'v>)> = s
+                .iter()
+                .map(|(k, x)| {
+                    let k = k.as_str().to_string();
+                    let child_path = if k == p {
+                        path.to_string()
+                    } else {
+                        at(path, &k)
+                    };
+                    let x = walk(heap, x, &child_path, visit, states);
+                    (k, x)
+                })
+                .collect();
+            heap.alloc(AllocStruct(fields))
+        } else {
+            walk(heap, m.state, path, visit, states)
+        };
         return heap.alloc(Module {
             state,
             forward: m.forward,
             spec: m.spec,
+            primary: m.primary,
         });
     }
     if let Some(s) = v.downcast_ref::<StateValue>() {

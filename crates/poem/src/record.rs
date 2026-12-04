@@ -7,7 +7,7 @@ use poem_ir::{
     ParamLayout, ParamSource, Platform, RuntimeInput, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
-use crate::declare::Weight;
+use crate::declare::{AdapterWeight, Weight};
 use crate::fact::Predicate;
 
 const UNCLAIMED: u32 = u32::MAX;
@@ -274,6 +274,82 @@ impl Recorder {
             },
         });
         ValueId((p.values.len() - 1) as u32)
+    }
+
+    /// Intern a declared [`AdapterWeight`] into `Trace::banks` (`AdapterBundle`,
+    /// `CleanBacked`) and return its `Def::Bank` value id.
+    pub fn adapter_bank(&self, w: &AdapterWeight) -> ValueId {
+        let mut p = self.inner.borrow_mut();
+        let index = match p.banks.iter().position(|b| b.name == w.name) {
+            Some(seen) => {
+                let b = &p.banks[seen];
+                assert!(
+                    b.shape == w.shape && b.dtype == w.dtype && b.shard == w.shard,
+                    "`{}` is declared twice as an adapter bank with two shapes",
+                    w.name,
+                );
+                seen as u32
+            }
+            None => {
+                p.banks.push(poem_ir::BankDecl {
+                    name: w.name.clone(),
+                    kind: poem_ir::BankKind::AdapterBundle,
+                    shape: w.shape.clone(),
+                    dtype: w.dtype,
+                    shard: w.shard.clone(),
+                    unpin: poem_ir::UnpinMode::CleanBacked,
+                });
+                (p.banks.len() - 1) as u32
+            }
+        };
+        if let Some(seen) = p.values.iter().position(|v| v.def == Def::Bank(index)) {
+            return ValueId(seen as u32);
+        }
+        p.values.push(ValueDecl {
+            def: Def::Bank(index),
+            ty: Ty::Tensor {
+                shape: w.shape.iter().copied().map(Dim::Const).collect(),
+                dtype: w.dtype,
+            },
+        });
+        ValueId((p.values.len() - 1) as u32)
+    }
+
+    /// The trace's implicit `RuntimeInput::AdapterRoutes`, refined to `anchor`'s
+    /// guard when `anchor` is guarded.
+    pub(crate) fn adapter_routes_for(&self, anchor: &Value) -> Value {
+        let routes = self.input(
+            RuntimeInput::AdapterRoutes,
+            Ty::Tensor {
+                shape: vec![Dim::Tokens],
+                dtype: Dtype::I32,
+            },
+        );
+        let cond = anchor.cond();
+        let refined = if matches!(cond, Guard::Always) {
+            routes
+        } else {
+            routes.refined(cond.clone())
+        };
+        if matches!(anchor.shape().first(), Some(Dim::Readouts)) {
+            let key = format!("adapter_routes.readouts.{cond:?}");
+            return self.once(key, || {
+                let readout_rows = self.input(
+                    RuntimeInput::ReadoutRows,
+                    Ty::Tensor {
+                        shape: vec![Dim::Readouts],
+                        dtype: Dtype::I32,
+                    },
+                );
+                let rr = if matches!(cond, Guard::Always) {
+                    readout_rows
+                } else {
+                    readout_rows.refined(cond)
+                };
+                crate::ops::gather::gather_rows(&refined, &rr)
+            });
+        }
+        refined
     }
 
     /// Lift a declared weight into a [`Value`] so broadcasting ops (`add`, `mul`,

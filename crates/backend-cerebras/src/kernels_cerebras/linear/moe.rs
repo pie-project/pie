@@ -22,7 +22,7 @@ impl Kernel for Moe {
     }
 
     fn ops(&self) -> &'static [&'static str] {
-        &["linear.moe_route", "linear.moe_select"]
+        &["linear.moe_route", "linear.indexed_matmul"]
     }
 
     fn sources(&self) -> &'static [Source] {
@@ -60,7 +60,7 @@ impl UnitKernel for Moe {
                 skip.extend(g.nodes[2..].iter().copied());
                 routed.insert(g.nodes[1], g);
             }
-            Operation::Linear(Linear::MoeSelect { .. }) if routed.contains_key(&at) => {
+            Operation::Linear(Linear::IndexedMatmul { .. }) if routed.contains_key(&at) => {
                 use crate::kernels_cerebras::compile::stream::moe::{Kind, synth};
                 let g = routed.remove(&at).unwrap_or_else(|| unreachable!());
                 let at = g.route;

@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/nn.poem", "causal_conv", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale", "rmsnorm_gated")
 load("//lib/ssm.poem", "gdn_gates")
@@ -149,23 +149,21 @@ def gdn(c, proj_dt, dense_dt):
 
     return module(s, forward)
 
-def decoder_layer(l, c, proj_dt, dense_dt, kv_dt):
+def decoder_layer(l, c, proj_dt, dense_dt, kv_dt, with_adapter):
     is_attn = (l + 1) % c.attn_every == 0
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         mixer = gated_attn(c, proj_dt, kv_dt) if is_attn else gdn(c, proj_dt, dense_dt),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         mlp = swiglu(c.hidden, c.inter, proj_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden) if with_adapter else None,
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
-        if routes != None:
-            o = apply_lora(x, o, s, routes)
+        if s.lora != None:
+            o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -325,7 +323,7 @@ def model(c, deploy):
 
     s = struct(
         embed = embed(c.vocab, c.hidden, dense_dt),
-        layers = [decoder_layer(l, c, proj_dt, dense_dt, deploy.kv) for l in range(n_layers)],
+        layers = [decoder_layer(l, c, proj_dt, dense_dt, deploy.kv, not has_audio) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         head = flow_head(c) if has_audio else None,
         codec = audio_codec(c) if has_audio else None,
@@ -342,9 +340,8 @@ def model(c, deploy):
             lm_in = inputs
         y = s.embed(lm_in.tokens())
         positions = lm_in.positions()
-        routes = lm_in.adapter_routes() if s.head == None else None
         for layer in s.layers:
-            y = layer(y, lm_in, positions, routes)
+            y = layer(y, lm_in, positions)
         x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 

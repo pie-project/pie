@@ -4,7 +4,7 @@
 # does, NVFP4 ones.
 
 load("//lib/attn.poem", "attend", "logit_softcap")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm")
 load("//lib/norm.poem", "norm_gate", "rmsnorm_gated", "rmsnorm_no_scale")
@@ -142,10 +142,10 @@ def pooled_moe(c, experts, w, bank):
             bias = s.router_bias,
         )
         h = s.pool_norm(s.pool(x))
-        gate = ops.linear.moe_matmul_select(h, s.gate, routes, c.top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(h, s.up, routes, c.top_k))
-        out = norm_gate(ops.linear.moe_matmul_select(act, s.down, routes, c.top_k), s.expert_scale, None, None, c.post_norm_eps, 1.0)
-        return s.unpool(ops.linear.moe_weighted_sum(out, weights))
+        gate = ops.linear.indexed_matmul(h, s.gate, routes, c.top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(h, s.up, routes, c.top_k))
+        out = norm_gate(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), s.expert_scale, None, None, c.post_norm_eps, 1.0)
+        return s.unpool(ops.linear.weighted_sum(out, weights))
 
     return module(s, forward)
 
@@ -155,7 +155,6 @@ def decoder_layer(l, c, experts, w, routed, kv):
     hd = c.head_dim
     q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
     sm_scale = f32(f32(c.qk_scale) / f32(sqrt(hd)))
-    lora_a, lora_b = lora_banks(c.hidden)
     bank = w if l in c.dense_experts else routed
     s = struct(
         # q, k, v and the output gate `g`, each a projection of the normed row.
@@ -163,7 +162,7 @@ def decoder_layer(l, c, experts, w, routed, kv):
         k = linear(c.hidden, kv_w, w),
         v = linear(c.hidden, kv_w, w),
         g = linear(c.hidden, q_w, w),
-        o_proj = linear(q_w, c.hidden, w),
+        o_proj = lora(linear(q_w, c.hidden, w)),
         kv = kv,
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         attn_gate = weight([c.hidden], dtype.f32),
@@ -172,11 +171,9 @@ def decoder_layer(l, c, experts, w, routed, kv):
         post_ffw_scale = weight([c.hidden]),
         ffw_gate = weight([c.hidden], dtype.f32),
         mlp = pooled_moe(c, experts, w, bank),
-        lora_a = lora_a,
-        lora_b = lora_b,
     )
 
-    def forward(s, carried, inputs, positions, windows, routes, next_norm, next_plus_one):
+    def forward(s, carried, inputs, positions, windows, next_norm, next_plus_one):
         y, normed = carried
         win = windows[1 if is_full else 0]
         pages = inputs.kv(s.kv)
@@ -194,7 +191,7 @@ def decoder_layer(l, c, experts, w, routed, kv):
 
         # Each head normed, then gated, in one pass.
         a = rmsnorm_gated(a, gate, None, hd, c.norm_eps, "sigmoid")
-        o = apply_lora(normed, s.o_proj(a), s, routes)
+        o = s.o_proj(a)
         y, x = norm_gate(o, None, y, s.attn_gate, c.post_norm_eps, c.gate_temperature, (s.pre_ffw_norm.w, c.norm_eps))
 
         f = s.mlp(x)
@@ -228,7 +225,6 @@ def model(c, deploy):
         windows = [c.window, None]
         positions = inputs.positions()
         y = rmsnorm_no_scale(s.embed(inputs.tokens()), c.hidden, c.norm_eps)
-        routes = inputs.adapter_routes()
 
         # Each residual gate lands the norm the next sublayer reads beside the
         # stream: the attention's, the experts', the next layer's or the head's.
@@ -238,7 +234,7 @@ def model(c, deploy):
         for l, layer in enumerate(s.layers):
             last = l + 1 == len(s.layers)
             next_norm = s.final_norm.w if last else s.layers[l + 1].attn_norm.w
-            y, x = layer((y, x), inputs, positions, windows, routes, next_norm, not last)
+            y, x = layer((y, x), inputs, positions, windows, next_norm, not last)
         x = ops.gather.gather_rows(x, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 

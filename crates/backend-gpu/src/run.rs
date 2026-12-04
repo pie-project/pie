@@ -24,7 +24,11 @@ pub enum WeightRow {
 /// one binding cut by its rows: each piece's first row and bank, the pieces
 /// in order (none where the bank binds whole).
 #[derive(Clone, Debug, Default)]
-pub struct WeightTable(pub Vec<Option<WeightRow>>, pub Vec<Vec<(u32, Bank)>>);
+pub struct WeightTable(
+    pub Vec<Option<WeightRow>>,
+    pub Vec<Vec<(u32, Bank)>>,
+    pub Vec<Option<Tensor>>,
+);
 
 /// A fire's carve: each value's rectangle, and its capturing lanes.
 #[derive(Clone, Debug, Default, Hash)]
@@ -1004,7 +1008,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
                     )
                 })
             }
-            Def::Weight(w) | Def::Bank(w) => {
+            Def::Weight(w) => {
                 let row = *w as usize;
                 match self.weights.0.get(row).copied().flatten() {
                     Some(WeightRow::Dense(handle)) => handle,
@@ -1014,6 +1018,12 @@ impl<'c, B: GpuApi> Run<'c, B> {
                     ),
                     None => panic!("value {at} is weight {row}, which the shell has not bound"),
                 }
+            }
+            Def::Bank(b) => {
+                let idx = *b as usize;
+                self.weights.2.get(idx).copied().flatten().unwrap_or_else(|| {
+                    panic!("value {at} is adapter bank {idx}, which the shell has not bound")
+                })
             }
 
             Def::Op(_) | Def::Merge(_) => {
@@ -1026,6 +1036,13 @@ impl<'c, B: GpuApi> Run<'c, B> {
                  never to a tensor"
             ),
         }
+    }
+
+    pub(crate) fn is_adapter_bank(&self, id: ValueId) -> bool {
+        matches!(
+            self.values.get(id.0 as usize).map(|v| &v.def),
+            Some(Def::Bank(_))
+        )
     }
 
     pub fn spatial_moments(&self, clips: u32, groups: u32) -> Option<(Tensor, Tensor)> {

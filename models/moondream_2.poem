@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "add_bias", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gelu_tanh")
 load("//lib/nn.poem", "layernorm")
 load("//lib/reads.poem", "flattened")
@@ -153,19 +153,17 @@ def phi_attention(c, proj_dt, dense_dt, kv_dt):
     return module(s, forward)
 
 def phi_layer(c, proj_dt, dense_dt, kv_dt):
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         ln = layernorm(c.hidden, dense_dt, eps = c.eps),
         attn = phi_attention(c, proj_dt, dense_dt, kv_dt),
         fc1 = linear(c.hidden, c.inter, proj_dt, bias = dense_dt),
         fc2 = linear(c.inter, c.hidden, proj_dt, bias = dense_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.ln(y)
-        o = apply_lora(x, s.attn(x, inputs, positions), s, routes)
+        o = s.lora(x, s.attn(x, inputs, positions))
         m = s.fc2(gelu_tanh(s.fc1(x)))
         return residual_add(m, residual_add(o, y))
 
@@ -196,9 +194,8 @@ def model(c, deploy):
             imaged = y.on(fact.has(fact.Media))
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         positions = inputs.positions()
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
+            y = layer(y, inputs, positions)
         x = ops.gather.gather_rows(s.post_ln(y), inputs.readout_rows())
         output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
 

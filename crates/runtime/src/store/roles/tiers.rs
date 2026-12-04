@@ -20,25 +20,25 @@ impl Roles {
         self.host.is_some()
             || parts
                 .iter()
-                .filter(|part| !part.dead())
+                .filter(|part| !part.drop_on_park())
                 .all(|part| self.disk_holds(part.role))
     }
 
-    /// Disk slots for the live parts of `parts`, all or none: a dead part
-    /// holds nothing off the device. Each role's slots come from its own
-    /// disk chunks, a chunk opened whole where those are full.
+    /// Disk slots for the live parts of `parts`, all or none: a dead or
+    /// clean-backed part holds nothing off the device. Each role's slots come
+    /// from its own disk chunks, a chunk opened whole where those are full.
     pub(super) fn take_disk(&self, parts: &[Part]) -> Option<Vec<Part>> {
         let disk = self.disk.as_ref()?;
         if !parts
             .iter()
-            .filter(|part| !part.dead())
+            .filter(|part| !part.drop_on_park())
             .all(|part| self.disk_holds(part.role))
         {
             return None;
         }
         let mut taken: Vec<Part> = Vec::with_capacity(parts.len());
         for part in parts {
-            let refs = if part.dead() || part.refs.is_empty() {
+            let refs = if part.drop_on_park() || part.refs.is_empty() {
                 Vec::new()
             } else {
                 let per_chunk = self.disk_per_chunk(part.role)?;

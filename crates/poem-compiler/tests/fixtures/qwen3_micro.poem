@@ -3,7 +3,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "hadamard_plain", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
@@ -360,16 +360,15 @@ def routed_moe(c, experts, top_k, experts_dt, proj_dt, gate_dt):
 
     def forward(s, x):
         routes, weights = ops.linear.moe_route(s.router(x), experts, top_k, routing.softmax())
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, top_k), weights)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
         return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
     return module(s, forward)
 
 def decoder_layer(l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate_dt, kv_dt, scaling):
     """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + dense or routed MLP."""
-    lora_a, lora_b = lora_banks(c.hidden)
     is_attn = l % c.attn_every == c.attn_every - 1
     qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
     s = struct(
@@ -384,14 +383,13 @@ def decoder_layer(l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate_dt, k
         mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp = routed_moe(c, experts, top_k, experts_dt, mlp_dt, gate_dt) if c.routed else swiglu(c.hidden, c.inter, mlp_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, routes):
+    def forward(s, y, inputs):
         x = s.mixer_norm(y)
         o = s.attn(x, inputs) if s.attn != None else s.gdn(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -437,9 +435,8 @@ def model(c, deploy):
 
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, routes)
+            y = layer(y, inputs)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         head = s.embed if s.head == None else s.head
         logits = ops.linear.lm_head(x, head)

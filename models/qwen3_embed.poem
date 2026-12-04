@@ -5,7 +5,7 @@
 # project readout states through `lm_head` as `"logits"`.
 
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("//lib/rope.poem", "yarn")
 
@@ -184,7 +184,6 @@ def l2_normalize(x):
     return (xf * inv).cast(x.dtype())
 
 def decoder_layer(c, proj, kv):
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attention(
@@ -200,14 +199,13 @@ def decoder_layer(c, proj, kv):
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = swiglu(c.hidden, c.inter, proj),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, scaling, routes):
+    def forward(s, y, inputs, positions, scaling):
         x = s.attn_norm(y)
         o = s.attn(x, inputs, positions, scaling = scaling)
-        y = residual_add(apply_lora(x, o, s, routes), y)
+        y = residual_add(s.lora(x, o), y)
         x = s.mlp_norm(y)
         return residual_add(s.mlp(x), y)
 
@@ -233,11 +231,10 @@ def model(c, deploy):
     def forward(s, inputs):
         positions = inputs.positions()
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
         scaling = rope_scaling(rope_cfg)
 
         for layer in s.layers:
-            y = layer(y, inputs, positions, scaling, routes)
+            y = layer(y, inputs, positions, scaling)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         if c.reranker:
             logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)

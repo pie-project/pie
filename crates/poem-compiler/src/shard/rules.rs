@@ -52,6 +52,17 @@ pub(super) enum Rule {
     /// capture buffer, so downstream `Rule::Scores` layers accumulate their partial
     /// head shares in-place and `AllReduce(Sum)` yields the exact total once.
     CaptureRecv,
+    /// `Gather::Rows` reading a 1D per-request adapter bank (`Def::Bank`):
+    /// outputs `Dist::Split` when the bank is cut along axis 0, else `Dist::Whole`.
+    BankGather { bank: &'static str },
+    /// Elementwise multiplication of an activation by a 1D adapter scale vector
+    /// gathered from a `Def::Bank` (`IA3` / `DoRA` post-scale): splits with a
+    /// split activation, stays `Dist::Partial` when multiplying a partial sum by
+    /// a replicated scale, and stays `Dist::Whole` otherwise.
+    AdapterScale {
+        act: &'static str,
+        scale: &'static str,
+    },
 }
 
 /// An op whose `follow` inputs are split by head or channel, every output
@@ -157,10 +168,78 @@ fn heads(name: &str) -> Option<Heads> {
     })
 }
 
+/// If `v` is the output of `Gather::Rows` (optionally cast) reading a 1D
+/// `Def::Bank` (`AdapterBundle`), returns the underlying bank's `ValueId`.
+pub(super) fn gathered_1d_bank(trace: &poem_ir::Trace, v: ValueId) -> Option<ValueId> {
+    let decl = trace.values.get(v.0 as usize)?;
+    let poem_ir::Def::Op(node_idx) = decl.def else {
+        return None;
+    };
+    let node = trace.nodes.get(node_idx as usize)?;
+    match &node.op {
+        Operation::Gather(Gather::Rows { x, .. }) => is_1d_bank(trace, *x).then_some(*x),
+        Operation::Elemwise(Elemwise::Cast { x, .. }) => gathered_1d_bank(trace, *x),
+        _ => None,
+    }
+}
+
+/// Whether `v` is a 1D `Def::Bank` (`[dim]`).
+pub(super) fn is_1d_bank(trace: &poem_ir::Trace, v: ValueId) -> bool {
+    let Some(decl) = trace.values.get(v.0 as usize) else {
+        return false;
+    };
+    matches!(decl.def, poem_ir::Def::Bank(_))
+        && matches!(&decl.ty, Ty::Tensor { shape, .. } if shape.len() == 1)
+}
+
+/// Whether `v` is a 2D `Def::Bank` (`[out_dim, in_dim]`).
+pub(super) fn is_2d_bank(trace: &poem_ir::Trace, v: ValueId) -> bool {
+    let Some(decl) = trace.values.get(v.0 as usize) else {
+        return false;
+    };
+    matches!(decl.def, poem_ir::Def::Bank(_))
+        && matches!(&decl.ty, Ty::Tensor { shape, .. } if shape.len() == 2)
+}
+
 /// [`rule`], with type-aware overrides for row-wide head norms, scalar
-/// broadcast binary ops, 1D per-channel weight binary ops, and per-lane row
-/// broadcasts.
+/// broadcast binary ops, 1D per-channel weight binary ops, per-lane row
+/// broadcasts, and per-request `Def::Bank` adapter contractions/scales.
 pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
+    if let Operation::Linear(Linear::IndexedMatmul { bank, .. }) = op
+        && is_2d_bank(trace, *bank)
+    {
+        return Rule::Contract {
+            act: "x",
+            w: "bank",
+            out: 0,
+            input: 1,
+        };
+    }
+    if let Operation::Gather(Gather::Rows { x, .. }) = op
+        && is_1d_bank(trace, *x)
+    {
+        return Rule::BankGather { bank: "x" };
+    }
+    if let Operation::Elemwise(Elemwise::Binary {
+        x,
+        y,
+        op: BinaryOp::Mul,
+        ..
+    }) = op
+    {
+        if gathered_1d_bank(trace, *y).is_some() {
+            return Rule::AdapterScale {
+                act: "x",
+                scale: "y",
+            };
+        }
+        if gathered_1d_bank(trace, *x).is_some() {
+            return Rule::AdapterScale {
+                act: "y",
+                scale: "x",
+            };
+        }
+    }
     let ty = |v: ValueId| trace.values.get(v.0 as usize).map(|d| &d.ty);
     let is_1d_weight = |v: ValueId| {
         matches!(
@@ -366,7 +445,7 @@ pub(super) fn rule(op: &Operation) -> Rule {
         };
     }
     // An expert product contracts with its bank's split, as a product does.
-    if let Operation::Linear(Linear::MoeSelect { .. }) = op {
+    if let Operation::Linear(Linear::IndexedMatmul { .. }) = op {
         return Rule::Contract {
             act: "x",
             w: "bank",
@@ -376,7 +455,7 @@ pub(super) fn rule(op: &Operation) -> Rule {
     }
     // A weighted sum of routed rows is linear in them, and in a shared row
     // it adds.
-    if let Operation::Linear(Linear::MoeCombine { shared, .. }) = op {
+    if let Operation::Linear(Linear::WeightedSum { shared, .. }) = op {
         return match shared {
             None => Rule::Linear {
                 follow: &["routed"],
@@ -506,8 +585,18 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
             let weight = at.one(w).expect("a contraction reads a weight");
             match pass.weight_cut(weight)? {
                 None => {
-                    at.make_whole(pass, a)?;
-                    vec![Dist::Whole; outs.len()]
+                    if matches!(pass.dist(a)?, Dist::Partial)
+                        && matches!(
+                            op,
+                            Operation::Linear(Linear::IndexedMatmul { bias: None, .. })
+                        )
+                        && is_2d_bank(&pass.trace, weight)
+                    {
+                        vec![Dist::Partial; outs.len()]
+                    } else {
+                        at.make_whole(pass, a)?;
+                        vec![Dist::Whole; outs.len()]
+                    }
                 }
                 Some((axis, blocks)) if axis == out => {
                     at.make_whole(pass, a)?;
@@ -574,6 +663,35 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
         }
         Rule::Fill => vec![Dist::Whole; outs.len()],
         Rule::CaptureRecv => vec![Dist::Partial; outs.len()],
+        Rule::BankGather { bank } => {
+            at.whole_except(pass, &[bank])?;
+            let bank_val = at.one(bank).expect("a bank gather reads its bank");
+            match pass.weight_cut(bank_val)? {
+                None => vec![Dist::Whole; outs.len()],
+                Some((0, blocks)) => vec![Dist::Split(blocks); outs.len()],
+                Some((axis, _)) => {
+                    return Err(format!(
+                        "`{}` reads a 1D adapter bank split along axis {axis}",
+                        at.name
+                    ));
+                }
+            }
+        }
+        Rule::AdapterScale { act, scale } => {
+            at.whole_except(pass, &[act, scale])?;
+            let a = at.one(act).expect("adapter scale reads an activation");
+            let s = at.one(scale).expect("adapter scale reads a scale vector");
+            match (pass.dist(a)?, pass.dist(s)?) {
+                (Dist::Whole, Dist::Whole) => vec![Dist::Whole; outs.len()],
+                (Dist::Partial, Dist::Whole) => vec![Dist::Partial; outs.len()],
+                (Dist::Split(blocks), Dist::Split(_)) => vec![Dist::Split(blocks); outs.len()],
+                _ => {
+                    at.make_whole(pass, a)?;
+                    at.make_whole(pass, s)?;
+                    vec![Dist::Whole; outs.len()]
+                }
+            }
+        }
         Rule::ReduceSum => {
             at.whole_except(pass, &["x"])?;
             let x = at.one("x").expect("a reduce reads x");

@@ -52,6 +52,10 @@ pub struct WeightTable(
     /// A block-FP8 dense row's exponents spread to 1x32 blocks at load
     /// (`kernel.gemm.fp8_mx`), which a batch's rows read on cuBLASLt's MXFP8 GEMM.
     pub std::collections::BTreeMap<usize, Tensor>,
+    /// Per-request adapter bank device pointer tables (`Def::Bank(b)` -> `u64*`
+    /// table of `ADAPTER_IDS` plane pointers, carrying logical `[rows, cols]`
+    /// and `dtype` of one single-adapter plane).
+    pub Vec<Tensor>,
 );
 
 #[derive(Clone, Debug, Default)]
@@ -2322,10 +2326,11 @@ impl<'c> Run<'c> {
             Some(Def::Op(_) | Def::Merge(_)) => {
                 self.arena.slots.get(at).copied().flatten().is_some()
             }
-            Some(Def::Weight(w) | Def::Bank(w)) => matches!(
+            Some(Def::Weight(w)) => matches!(
                 self.weights.0.get(*w as usize).copied().flatten(),
                 Some(WeightRow::Dense(_) | WeightRow::Ordered(_))
             ),
+            Some(Def::Bank(b)) => self.weights.5.get(*b as usize).is_some(),
             Some(Def::Input(input)) => match input {
                 RuntimeInput::Tokens | RuntimeInput::ReadoutRows | RuntimeInput::Positions => true,
                 RuntimeInput::Mask => self.fire.geometry.first().and_then(|s| s.mask).is_some(),
@@ -2541,7 +2546,7 @@ impl<'c> Run<'c> {
                     )
                 })
             }
-            Def::Weight(w) | Def::Bank(w) => {
+            Def::Weight(w) => {
                 let row = *w as usize;
                 match self.weights.0.get(row).copied().flatten() {
                     Some(WeightRow::Dense(handle) | WeightRow::Ordered(handle)) => handle,
@@ -2552,6 +2557,9 @@ impl<'c> Run<'c> {
                     None => panic!("value {at} is weight {row}, which the shell has not bound"),
                 }
             }
+            Def::Bank(b) => *self.weights.5.get(*b as usize).unwrap_or_else(|| {
+                panic!("value {at} is adapter bank {b}, which the shell has not bound")
+            }),
             Def::Op(_) | Def::Merge(_) => self
                 .arena
                 .slots
@@ -2991,26 +2999,31 @@ impl<'c> Run<'c> {
         }
     }
 
+    /// Whether value `id` is a dynamic per-request adapter bank (`Def::Bank`).
+    pub(crate) fn is_adapter_bank(&self, id: ValueId) -> bool {
+        matches!(self.values.get(id.0 as usize).map(|v| &v.def), Some(Def::Bank(_)))
+    }
+
     /// Codes device pointer for a weight or bank value (`WeightRow::Planes` or
     /// `WeightRow::Dense`/`Ordered`), or `0` when absent.
     #[cfg(feature = "device")]
     pub(crate) fn weight_codes_ptr(&self, id: ValueId) -> u64 {
-        let Some(Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize).map(|v| &v.def)
-        else {
-            return 0;
-        };
-        match self.weights.0.get(*w as usize).copied().flatten() {
-            Some(WeightRow::Planes { codes, .. }) => codes.ptr,
-            Some(WeightRow::Dense(h) | WeightRow::Ordered(h)) => self.cut(id, h).ptr,
-            None => 0,
+        match self.values.get(id.0 as usize).map(|v| &v.def) {
+            Some(Def::Weight(w)) => match self.weights.0.get(*w as usize).copied().flatten() {
+                Some(WeightRow::Planes { codes, .. }) => codes.ptr,
+                Some(WeightRow::Dense(h) | WeightRow::Ordered(h)) => self.cut(id, h).ptr,
+                None => 0,
+            },
+            Some(Def::Bank(b)) => self.weights.5.get(*b as usize).map_or(0, |t| t.ptr),
+            _ => 0,
         }
     }
 
-    /// Codes tensor metadata `(dtype, rows, width)` for a split-plane weight or
-    /// bank value (`WeightRow::Planes`), or `None` when not split-plane.
+    /// Codes tensor metadata `(dtype, rows, width)` for a split-plane weight
+    /// value (`WeightRow::Planes`), or `None` when not split-plane.
     #[cfg(feature = "device")]
     pub(crate) fn weight_plane_meta(&self, id: ValueId) -> Option<(poem_ir::Dtype, u32, u32)> {
-        let (Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize)?.def else {
+        let Def::Weight(w) = self.values.get(id.0 as usize)?.def else {
             return None;
         };
         match self.weights.0.get(w as usize).copied().flatten() {
@@ -3020,13 +3033,13 @@ impl<'c> Run<'c> {
     }
 
     /// Detailed split-plane flags `(repacked, atoms, lanes, scales_dtype, has_aux1, is_host)`
-    /// for a `WeightRow::Planes` weight/bank value.
+    /// for a `WeightRow::Planes` weight value.
     #[cfg(feature = "device")]
     pub(crate) fn weight_plane_flags(
         &self,
         id: ValueId,
     ) -> Option<(bool, bool, bool, poem_ir::Dtype, bool, bool)> {
-        let (Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize)?.def else {
+        let Def::Weight(w) = self.values.get(id.0 as usize)?.def else {
             return None;
         };
         match self.weights.0.get(w as usize).copied().flatten() {
@@ -3050,11 +3063,10 @@ impl<'c> Run<'c> {
     }
 
     /// Auxiliary device pointer (`index`: 0 = scales, 1 = biases) for a
-    /// quantized weight or bank value, or `0` when absent.
+    /// quantized weight value, or `0` when absent.
     #[cfg(feature = "device")]
     pub(crate) fn weight_aux_ptr(&self, id: ValueId, index: u8) -> u64 {
-        let Some(Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize).map(|v| &v.def)
-        else {
+        let Some(Def::Weight(w)) = self.values.get(id.0 as usize).map(|v| &v.def) else {
             return 0;
         };
         match self.weights.0.get(*w as usize).and_then(Option::as_ref) {

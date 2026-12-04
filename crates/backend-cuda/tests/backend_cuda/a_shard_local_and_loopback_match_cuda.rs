@@ -340,16 +340,13 @@ impl ForwardHybrid for MicroLora {
             None, false, false,
         );
         let o = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let bank_a = Weight::sym("layer.0.lora_a", [4, 16, WIDTH], Dtype::Bf16).registered();
-        let bank_b = Weight::sym("layer.0.lora_b", [4, WIDTH, 16], Dtype::Bf16).registered();
+        let bank_a = poem::AdapterWeight::sym("layer.0.lora_a", [16, WIDTH], Dtype::Bf16);
+        let bank_b = poem::AdapterWeight::sym("layer.0.lora_b", [WIDTH, 16], Dtype::Bf16);
         let adapted = poem::fact::has(poem_ir::Builtin::Adapted);
-        let o = ops::linear::lora_correct(
-            &x.on(adapted.clone()),
-            &bank_a,
-            &bank_b,
-            &inputs.adapter_routes(),
-            &o.on(adapted),
-        );
+        let h_adp = ops::linear::adapter_matmul(&x.on(adapted.clone()), &bank_a);
+        let delta = ops::linear::adapter_matmul(&h_adp, &bank_b);
+        let o_adp = ops::elemwise::residual_add(&delta, &o.on(adapted.clone()));
+        let o = poem::Value::merge(vec![o_adp, o.on(!adapted)]);
         let y = ops::elemwise::residual_add(&o, &x);
         let logits = ops::linear::lm_head(&y, &table);
         poem::output("logits", &logits, None);

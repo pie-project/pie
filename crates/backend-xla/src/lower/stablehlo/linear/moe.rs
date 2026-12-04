@@ -2910,7 +2910,7 @@ pub fn matmul_select(
 ) -> Result<Val, Error> {
     Ok(select_entry(
         f,
-        "linear.moe_select",
+        "linear.indexed_matmul",
         x,
         Form::Dense(bank),
         None,
@@ -2931,7 +2931,7 @@ pub fn matmul_select_bias(
     y: Operand,
     tuning: Tuning,
 ) -> Result<Val, Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let form = form_of(OP, bank)?;
     Ok(select_entry(f, OP, x, form, Some(bias), routes, y, tuning, None)?.0)
 }
@@ -2944,7 +2944,7 @@ pub fn matmul_select_quant(
     y: Operand,
     tuning: Tuning,
 ) -> Result<Val, Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let form = form_of(OP, bank)?;
     Ok(select_entry(f, OP, x, form, None, routes, y, tuning, None)?.0)
 }
@@ -2963,7 +2963,7 @@ pub fn matmul_select_tiled(
     tuning: Tuning,
     x_tiled: Option<Tiled>,
 ) -> Result<(Val, Option<Tiled>), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let form = form_of(OP, bank)?;
     select_entry(f, OP, x, form, bias, routes, y, tuning, x_tiled)
 }
@@ -2995,7 +2995,7 @@ pub fn weighted_sum_tiled(
     weights: Operand,
     y: Landing,
 ) -> Result<Val, Error> {
-    const OP: &str = "linear.moe_combine";
+    const OP: &str = "linear.weighted_sum";
     expect(OP, weights, &[Dtype::F32])?;
     let plan = t.plan;
     let (tok, k, w) = (i64::from(y.rows), plan.top_k, i64::from(n));
@@ -3121,7 +3121,7 @@ pub fn weighted_sum(
     weights: Operand,
     y: Landing,
 ) -> Result<Val, Error> {
-    const OP: &str = "linear.moe_combine";
+    const OP: &str = "linear.weighted_sum";
     expect(OP, routed, &[Dtype::Bf16])?;
     expect(OP, weights, &[Dtype::F32])?;
     nonzero(OP, "the token rows", y.rows)?;

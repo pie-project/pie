@@ -150,6 +150,23 @@ fn pattern_methods(builder: &mut MethodsBuilder) {
         Ok(hold(v))
     }
 
+    fn adapter_weight(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(default = NoneOr::None)] shape: NoneOr<UnpackList<i32>>,
+    ) -> anyhow::Result<crate::star::values::AdapterWeightValue> {
+        let dims: Vec<u64> = match shape {
+            NoneOr::None => vec![64, 64],
+            NoneOr::Other(list) => list
+                .items
+                .into_iter()
+                .map(|n| u64::try_from(n).map_err(|_| anyhow::anyhow!("negative dim")))
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let w = with_active(|p| p.adapter_weight(name.to_owned(), dims))?;
+        Ok(crate::star::values::AdapterWeightValue(w))
+    }
+
     fn weight<'v>(
         #[starlark(this)] _this: &PatternHandle,
         #[starlark(require = pos)] name: &str,

@@ -358,8 +358,8 @@ def moe_mixer(c, n_experts, top_k, router_dt, experts_dt, shared_up_dt, shared_d
         # Super's and Ultra's experts read the residual squeezed to the latent
         # width; Nano's read it whole.
         z = s.down_latent(x) if s.down_latent != None else x
-        hidden = relu2(ops.linear.moe_matmul_select(z, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, top_k), weights)
+        hidden = relu2(ops.linear.indexed_matmul(z, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
         shared = s.shared_down(relu2(s.shared_up(x)))
         if s.up_latent != None:
             routed = s.up_latent(routed)

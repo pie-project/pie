@@ -141,17 +141,17 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
                         matches!(
                             node.op,
                             Operation::Linear(
-                                poem_ir::Linear::MoeSelect {
+                                poem_ir::Linear::IndexedMatmul {
                                     bias: None,
                                     quantized: false,
                                     quant: None,
                                     ..
-                                } | poem_ir::Linear::MoeSelect {
+                                } | poem_ir::Linear::IndexedMatmul {
                                     bias: None,
                                     quantized: true,
                                     quant: None,
                                     ..
-                                } | poem_ir::Linear::MoeSelect {
+                                } | poem_ir::Linear::IndexedMatmul {
                                     bias: None,
                                     quantized: true,
                                     quant: Some(_),

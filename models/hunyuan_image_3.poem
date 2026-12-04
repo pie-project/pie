@@ -149,8 +149,8 @@ def moe(c, banks, experts):
             c.top_k,
             routing.softmax(),
         )
-        act = glu(ops.linear.moe_matmul_select(x, s.experts_gate_up, routes, c.top_k), gating.swiglu(), c.moe_inter)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.experts_down, routes, c.top_k), weights)
+        act = glu(ops.linear.indexed_matmul(x, s.experts_gate_up, routes, c.top_k), gating.swiglu(), c.moe_inter)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.experts_down, routes, c.top_k), weights)
         return residual_add(s.shared(x), routed)
 
     return module(s, forward)

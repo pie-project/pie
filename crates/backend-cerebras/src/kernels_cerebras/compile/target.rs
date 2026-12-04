@@ -230,7 +230,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     }
                 }
             }
-            Operation::Linear(Linear::MoeSelect {
+            Operation::Linear(Linear::IndexedMatmul {
                 bias, quantized, ..
             }) => {
                 y.expert_bias |= bias.is_some();
@@ -251,7 +251,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             {
                 y.expert_bias = true;
             }
-            Operation::Linear(Linear::MoeCombine {
+            Operation::Linear(Linear::WeightedSum {
                 shared: Some(_), ..
             }) => {
                 return Err(refuse(

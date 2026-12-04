@@ -58,13 +58,13 @@ pub enum PageAxisOrder {
 /// keeping `crates/state` a zero-compiler-dependency leaf crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockScaleFormat {
-    /// DeepSeek V4 (`fp8_ds_mla`): 576 data bytes + 8 scale bytes per position.
-    V4,
-    /// V4.1 window (`mx8`): 512 data bytes + 16 scale bytes per position.
+    /// FlashMLA `fp8_ds_mla`: 576 data bytes + 8 scale bytes per position.
+    Fp8Mla576,
+    /// MXFP8 compressed rows: 512 data bytes + 16 scale bytes per position.
     Mx8,
-    /// V4.1 compressed (`nv4`): 256 data bytes + 32 scale bytes per position.
+    /// NVFP4 compressed rows: 256 data bytes + 32 scale bytes per position.
     Nv4,
-    /// V4.1 FP4 index keys: 64 data bytes + 4 scale bytes per position.
+    /// FP4 index keys: 64 data bytes + 4 scale bytes per position.
     Fp4Keys,
     /// Standard FP8 e4m3 latent rows of `width` columns with unit scale.
     Fp8 { width: u32 },
@@ -74,7 +74,7 @@ impl BlockScaleFormat {
     #[must_use]
     pub const fn data_bytes(self) -> u64 {
         match self {
-            Self::V4 => 576,
+            Self::Fp8Mla576 => 576,
             Self::Mx8 => 512,
             Self::Nv4 => 256,
             Self::Fp4Keys => 64,
@@ -85,7 +85,7 @@ impl BlockScaleFormat {
     #[must_use]
     pub const fn scale_bytes(self) -> u64 {
         match self {
-            Self::V4 => 8,
+            Self::Fp8Mla576 => 8,
             Self::Mx8 => 16,
             Self::Nv4 => 32,
             Self::Fp4Keys => 4,
@@ -249,7 +249,7 @@ mod tests {
             heads: HeadDistribution::Replicated,
             head_dim: 576,
             axis_order: PageAxisOrder::Nhd,
-            encoding: ElementEncoding::BlockScaled(BlockScaleFormat::V4),
+            encoding: ElementEncoding::BlockScaled(BlockScaleFormat::Fp8Mla576),
         };
         // 1 plane * 1 * 16 tokens * (576 + 8) bytes = 9344
         assert_eq!(mla.page_bytes(16), 16 * 584);

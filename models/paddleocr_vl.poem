@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gelu_tanh")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//lib/reads.poem", "flattened")
@@ -171,19 +171,17 @@ def ernie_attention(c, proj_dt, kv_dt, vision):
     return module(s, forward)
 
 def decoder_layer(c, proj_dt, kv_dt, vision):
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
         attn = ernie_attention(c, proj_dt, kv_dt, vision),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = swiglu(c.hidden, c.inter, proj_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs, positions), s, routes)
+        o = s.lora(x, s.attn(x, inputs, positions))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -214,9 +212,8 @@ def model(c, deploy):
             imaged = y.on(fact.has(fact.Media))
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         positions = inputs.mrope_positions() if s.tower != None else inputs.positions()
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
+            y = layer(y, inputs, positions)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

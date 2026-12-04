@@ -13,25 +13,18 @@ pub mod linear;
 pub mod sampling;
 pub mod ssm;
 
-pub use attn::{
-    Attn, Blocks, IndexScore, RaggedMask, Relative, SinkMatch, decode_sink, decode_sink_prefix,
-};
+pub use attn::{Attn, Blocks, IndexScore, RaggedMask, Relative};
 pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
-    BinaryOp, Elemwise, GateActivation, GatedResidualAddMatch, LayernormMatch, MropeForm, NormAxis,
-    NormGateMatch, NormGateNext, NormWeight, ReduceAxis, ReduceOp, ResBlendMatch,
-    RmsnormGatedMatch, RmsnormMatch, RopeForm, RopeFreqs, SinusoidMatch, Turn, UnaryOp, Yarn,
-    decode_add_bias, decode_gated_residual_add, decode_layernorm, decode_layernorm_prefix,
-    decode_norm_gate, decode_norm_gate_prefix, decode_res_blend, decode_res_blend_prefix,
-    decode_residual_add, decode_rmsnorm, decode_rmsnorm_gated, decode_rmsnorm_gated_prefix,
-    decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sinusoid, decode_sinusoid_prefix,
+    BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormWeight, ReduceAxis, ReduceOp,
+    RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
 };
 pub use extern_op::{Extern, ExternOp};
 pub use gather::{Gather, PixelOrder, TapKind};
-pub use linear::{ActQuant, GluAct, GluMatch, Linear, RouteScore, decode_glu, decode_glu_prefix};
+pub use linear::{ActQuant, GluAct, Linear, RouteScore};
 pub use sampling::Sampling;
-pub use ssm::{ConvOut, GdnGatesMatch, Ssm, gdn_gates_of, gdn_gates_of_slices};
+pub use ssm::{ConvOut, Ssm};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operation {

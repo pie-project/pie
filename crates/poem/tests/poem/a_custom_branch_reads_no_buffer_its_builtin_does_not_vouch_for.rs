@@ -1,8 +1,8 @@
 //! A buffer a lane may not carry is read only on rows a runtime switch says carry it.
 
 use poem::{
-    Dtype, ForwardHybrid, Input, Platform, Predicate, StateRows, Value, Weight, fact, ops, switch,
-    trace_hybrid,
+    AdapterWeight, Dtype, ForwardHybrid, Input, Platform, Predicate, StateRows, Value, Weight,
+    fact, ops, switch, trace_hybrid,
 };
 
 const WIDTH: u64 = 64;
@@ -25,11 +25,13 @@ impl ForwardHybrid for Probe {
             None,
         );
         let y = ops::linear::matmul(&x, &Weight::sym("w", [WIDTH, WIDTH], Dtype::Bf16));
-        let (a, b) = banks("w", 2, 8, WIDTH, Dtype::Bf16);
-        let routes = inputs.adapter_routes();
+        let a = AdapterWeight::sym("w.lora_a", [8, WIDTH], Dtype::Bf16);
+        let b = AdapterWeight::sym("w.lora_b", [WIDTH, 8], Dtype::Bf16);
         let logits = switch(&y)
             .case((self.rows)(), |y| {
-                ops::linear::lora_correct(&x.on((self.rows)()), &a, &b, &routes, y)
+                let h = ops::linear::adapter_matmul(&x.on((self.rows)()), &a);
+                let delta = ops::linear::adapter_matmul(&h, &b);
+                ops::elemwise::residual_add(&delta, y)
             })
             .otherwise(Value::clone);
         poem::output("logits", &logits, None);
@@ -59,19 +61,4 @@ fn a_custom_branch_reads_no_buffer_its_builtin_does_not_vouch_for() {
     traces(|| fact::scores() & fact::has(fact::Adapter))
         .expect("the flag narrowed to the lanes that carry routes reads them");
     traces(|| fact::has(fact::Adapter)).expect("so does the builtin alone");
-}
-
-/// A layer's two LoRA banks under `prefix`: `slots` adapters of `rank` over
-/// a `hidden`-wide residual, registered by the host.
-fn banks(
-    prefix: &str,
-    slots: u64,
-    rank: u64,
-    hidden: u64,
-    dense: Dtype,
-) -> (poem::Weight, poem::Weight) {
-    (
-        poem::Weight::sym(format!("{prefix}.lora_a"), [slots, rank, hidden], dense).registered(),
-        poem::Weight::sym(format!("{prefix}.lora_b"), [slots, hidden, rank], dense).registered(),
-    )
 }

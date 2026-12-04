@@ -6,7 +6,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 load("//lib/reads.poem", "flattened")
@@ -257,7 +257,6 @@ def attention(c, is_global, proj, kv):
 
 def decoder_layer(c, is_global, proj, kv):
     """Gemma 3 decoder layer: four plus-one RMSNorms around attention and GeGLU."""
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         attn = attention(c, is_global, proj, kv),
@@ -265,13 +264,12 @@ def decoder_layer(c, is_global, proj, kv):
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp = geglu(c.hidden, c.inter, proj),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, global_scaling, routes):
+    def forward(s, y, inputs, positions, global_scaling):
         normed = s.attn_norm(y)
-        o = apply_lora(normed, s.attn(normed, inputs, positions, global_scaling), s, routes)
+        o = s.lora(normed, s.attn(normed, inputs, positions, global_scaling))
         y = residual_add(s.post_attn_norm(o), y)
         f = s.mlp(s.pre_ffw_norm(y))
         return residual_add(s.post_ffw_norm(f), y)
@@ -369,10 +367,8 @@ def model(c, deploy):
         if towered != None:
             imaged = y.on(fact.has(fact.Media))
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
-
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, global_scaling, routes)
+            y = layer(y, inputs, positions, global_scaling)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 

@@ -50,3 +50,11 @@ pub fn planes_of(
 ) -> Result<Vec<(String, Vec<u8>)>> {
     poem_exec::adapter::planes_of(role, site, wire, seats).map_err(map_err)
 }
+
+pub fn banks_for(
+    role: Role,
+    site: Option<Site>,
+    seats: &[BankSeat],
+) -> Result<Vec<&BankSeat>> {
+    poem_exec::adapter::banks_for(role, site, seats).map_err(map_err)
+}

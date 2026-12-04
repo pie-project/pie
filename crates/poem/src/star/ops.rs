@@ -6,12 +6,14 @@
 //! `collective::send`
 //! `collective::recv`
 //! `conv::grid`
+//! `elemwise::adapter_scale`
 //! `elemwise::unary`
 //! `elemwise::reduce`
 //! `elemwise::reduce_sum`
 //! `elemwise::reduce_max`
 //! `elemwise::reduce_min`
 //! `gather::split_cols`
+//! `linear::adapter_matmul`
 //! `linear::try_einsum`
 
 use crate::ops;
@@ -1124,16 +1126,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "mul",
-        params: &["x", "y"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let y: Value = a.next()?;
-            result(heap, dsl("elemwise.mul", || ops::elemwise::mul(&x, &y))?)
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "add",
         params: &["x", "y"],
         call: |a, heap| {
@@ -1968,19 +1960,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "linear",
-        name: "matmul",
-        params: &["act", "w"],
-        call: |a, heap| {
-            let act: Value = a.next()?;
-            let w: Weight = a.next()?;
-            result(
-                heap,
-                dsl("linear.matmul", || ops::linear::matmul(&act, &w))?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
         name: "matmul_f32",
         params: &["act", "w"],
         call: |a, heap| {
@@ -2091,7 +2070,7 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "linear",
-        name: "moe_matmul_select",
+        name: "indexed_matmul",
         params: &["x", "bank", "routes", "top_k", "bias"],
         call: |a, heap| {
             let x: Value = a.next()?;
@@ -2101,57 +2080,37 @@ pub(crate) static OPS: &[Op] = &[
             let bias: Option<Weight> = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_matmul_select", || {
-                    ops::linear::moe_matmul_select(&x, &bank, &routes, top_k, bias.as_ref())
+                dsl("linear.indexed_matmul", || {
+                    ops::linear::indexed_matmul(&x, &bank, &routes, top_k, bias.as_ref())
                 })?,
             )
         },
     },
     Op {
         module: "linear",
-        name: "moe_weighted_sum",
+        name: "weighted_sum",
         params: &["routed", "weights"],
         call: |a, heap| {
             let routed: Value = a.next()?;
             let weights: Value = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_weighted_sum", || {
-                    ops::linear::moe_weighted_sum(&routed, &weights)
+                dsl("linear.weighted_sum", || {
+                    ops::linear::weighted_sum(&routed, &weights)
                 })?,
             )
         },
     },
     Op {
         module: "linear",
-        name: "moe_sum_add",
+        name: "sum_add",
         params: &["routed", "shared"],
         call: |a, heap| {
             let routed: Value = a.next()?;
             let shared: Value = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_sum_add", || {
-                    ops::linear::moe_sum_add(&routed, &shared)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "lora_correct",
-        params: &["x", "bank_a", "bank_b", "routes", "y"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let bank_a: Weight = a.next()?;
-            let bank_b: Weight = a.next()?;
-            let routes: Value = a.next()?;
-            let y: Value = a.next()?;
-            result(
-                heap,
-                dsl("linear.lora_correct", || {
-                    ops::linear::lora_correct(&x, &bank_a, &bank_b, &routes, &y)
-                })?,
+                dsl("linear.sum_add", || ops::linear::sum_add(&routed, &shared))?,
             )
         },
     },
@@ -2424,18 +2383,6 @@ pub(crate) static INPUTS: &[Op] = &[
         call: |a, heap| {
             let inputs: Input = a.next()?;
             result(heap, dsl("inputs.mask", || inputs.mask())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "adapter_routes",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(
-                heap,
-                dsl("inputs.adapter_routes", || inputs.adapter_routes())?,
-            )
         },
     },
     Op {

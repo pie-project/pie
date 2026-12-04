@@ -2946,8 +2946,22 @@ impl LoadedPacks {
             } else {
                 0
             };
+            let (seg_count, seg_cap, seg_max_rows, extra_ptr) =
+                if call.symbol == "fused.lora_shrink_expand" {
+                    match run.segments() {
+                        Some(seg) if seg.count == 0 => return Ok(true),
+                        Some(seg) => (seg.count, seg.cap, seg.max_rows, seg.list.ptr),
+                        None => (0, 0, 0, 0),
+                    }
+                } else {
+                    (0, 0, 0, 0)
+                };
             let routes_vid = find_in_slot(call, slots, "routes");
-            let mode_hash = if kv_info.is_some() {
+            let mode_hash = if call.symbol == "fused.lora_shrink_expand" {
+                (u64::from(seg_count))
+                    ^ (u64::from(seg_cap) << 16)
+                    ^ (u64::from(seg_max_rows) << 32)
+            } else if kv_info.is_some() {
                 hash_primitive_call(run, call, kv_slot_vid, None)
                     ^ (u64::from(is_decode_opt.unwrap_or(false)) << 1)
                     ^ (u64::from(mask_bits_ptr != 0) << 2)
@@ -2978,6 +2992,17 @@ impl LoadedPacks {
                 None => {
                     let mut call_snap =
                         build_call_snapshot_from_run(run, call, slots, bucket_rows, fan);
+                    if call.symbol == "fused.lora_shrink_expand" {
+                        call_snap
+                            .attrs
+                            .insert("seg_count".into(), BoundAttr::U32(seg_count));
+                        call_snap
+                            .attrs
+                            .insert("seg_cap".into(), BoundAttr::U32(seg_cap));
+                        call_snap
+                            .attrs
+                            .insert("seg_max_rows".into(), BoundAttr::U32(seg_max_rows));
+                    }
                     if let Some((_, pool)) = kv_info {
                         if let Some(is_dec) = is_decode_opt {
                             call_snap
@@ -3103,6 +3128,7 @@ impl LoadedPacks {
                 kv_pool_mode,
                 live_rows,
                 mask_bits_ptr,
+                extra_ptr,
                 ..Default::default()
             };
             self.dispatch_concrete_plan_with_meta(
@@ -8336,7 +8362,7 @@ mod rocm_primitive_manifest_tests {
         // linear.moe_combine (weighted_sum & sum_add)
         for sum_add in [false, true] {
             let mut c = CallSnapshot {
-                symbol: "linear.moe_combine".into(),
+                symbol: "linear.weighted_sum".into(),
                 bucket_rows: 16,
                 ..Default::default()
             };
@@ -8348,7 +8374,7 @@ mod rocm_primitive_manifest_tests {
             }
             set_slot(&mut c, "y", Dtype::Bf16, 16, 256);
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-            eval_and_verify(specs, &dev, "linear.moe_combine", &c, true);
+            eval_and_verify(specs, &dev, "linear.weighted_sum", &c, true);
         }
 
         // ssm.dyn_conv
@@ -9179,7 +9205,7 @@ mod sm_tma_safeguards {
         // 8. linear.moe_select SM90 FP8 W8A8 TMA (+ MemsetZero) & wgtma, SM120 MXFP4 W4A8 2-TMA (+ ws)
         {
             let mut c = CallSnapshot {
-                symbol: "linear.moe_select".into(),
+                symbol: "linear.indexed_matmul".into(),
                 bucket_rows: 64,
                 ..Default::default()
             };
@@ -9195,7 +9221,7 @@ mod sm_tma_safeguards {
             c.attrs.insert("ws".into(), BoundAttr::Bool(false));
             cases.push(TmaCase {
                 label: "linear.moe_select SM90 FP8 W8A8 TMA + MemsetZero",
-                symbol: "linear.moe_select",
+                symbol: "linear.indexed_matmul",
                 dev: dev90.clone(),
                 call: c.clone(),
                 expect_entry_substr: "moe_select_fp8a8_tma",
@@ -9209,7 +9235,7 @@ mod sm_tma_safeguards {
                 .insert("mode".into(), BoundAttr::Str("fp8a8_wgtma".into()));
             cases.push(TmaCase {
                 label: "linear.moe_select SM90 FP8 W8A8 WGTMA",
-                symbol: "linear.moe_select",
+                symbol: "linear.indexed_matmul",
                 dev: dev90.clone(),
                 call: c_wg,
                 expect_entry_substr: "moe_select_fp8a8_wgtma",
@@ -9231,7 +9257,7 @@ mod sm_tma_safeguards {
             ),
         ] {
             let mut c = CallSnapshot {
-                symbol: "linear.moe_select".into(),
+                symbol: "linear.indexed_matmul".into(),
                 bucket_rows: 64,
                 ..Default::default()
             };
@@ -9247,7 +9273,7 @@ mod sm_tma_safeguards {
             c.attrs.insert("ws".into(), BoundAttr::Bool(ws));
             cases.push(TmaCase {
                 label,
-                symbol: "linear.moe_select",
+                symbol: "linear.indexed_matmul",
                 dev: dev120.clone(),
                 call: c,
                 expect_entry_substr: substr,

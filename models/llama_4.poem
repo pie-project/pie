@@ -8,7 +8,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//lib/norm.poem", "rmsnorm_no_scale")
@@ -245,9 +245,9 @@ def moe(c, experts, top_k, proj, experts_dt):
             routing.sigmoid(renormalize = False, scaling = 1.0),
         )
         shared = s.shared(x)
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return residual_add(shared, routed)
 
     return module(s, forward)
@@ -256,19 +256,17 @@ def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv):
     """Pre-norm Llama 4 decoder layer: iRoPE/NoPE attention + LoRA + dense or MoE FFN."""
     is_nope = (l + 1) % c.no_rope_every == 0
     is_moe = (l + 1) % c.moe_step == 0
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attention(c, is_nope, proj, kv),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = moe(c, experts, top_k, proj, experts_dt) if is_moe else swiglu(c.hidden, c.inter, proj),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, scaling, routes):
+    def forward(s, y, inputs, positions, scaling):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs, positions, scaling), s, routes)
+        o = s.lora(x, s.attn(x, inputs, positions, scaling))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -377,10 +375,8 @@ def model(c, deploy):
         if towered != None:
             imaged = y.on(fact.has(fact.Media))
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
-
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, scaling, routes)
+            y = layer(y, inputs, positions, scaling)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

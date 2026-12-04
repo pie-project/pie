@@ -60,10 +60,10 @@ pub const ENTRIES: &[EntryInfo] = &[
     entry("gather.unpack_rows", Reads::Rows),
     entry("sampling.argmax", Reads::Rows),
     entry("sampling.top_k", Reads::Rows),
-    entry("linear.moe_combine", Reads::Rows),
+    entry("linear.weighted_sum", Reads::Rows),
     entry("linear.moe_route", Reads::Rows),
-    entry("linear.moe_select", Reads::Rows),
-    entry("linear.lora_correct", Reads::Rows),
+    entry("linear.indexed_matmul", Reads::Rows),
+    entry("fused.lora_shrink_expand", Reads::Rows),
     entry("linear.rel_bias", Reads::Rows),
     entry("linear.batched_matmul", Reads::Rows),
 ];

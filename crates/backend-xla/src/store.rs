@@ -219,6 +219,19 @@ pub struct ReadoutRing {
 /// multiple of chunk sublane size"): a registered bank `[slots, ..]` holds
 /// one plane of `..` an adapter. 0 where the model registers none.
 fn adapter_slot_bytes(trace: &Trace) -> u64 {
+    if !trace.banks.is_empty() {
+        return trace
+            .banks
+            .iter()
+            .filter(|b| b.kind == poem_ir::BankKind::AdapterBundle)
+            .map(|b| {
+                let cells: u64 = b.shape.iter().product();
+                let bytes = cells * poem_compiler::arena::elem_bytes(b.dtype).unwrap_or(0);
+                bytes.div_ceil(layout::TILE_BYTES) * layout::TILE_BYTES
+            })
+            .max()
+            .unwrap_or(0);
+    }
     trace
         .params
         .iter()

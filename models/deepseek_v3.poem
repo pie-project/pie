@@ -7,7 +7,7 @@
 
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
@@ -310,16 +310,15 @@ def moe(c, experts, top_k, proj, banks_dt):
             bias = s.bias,
         )
         shared = s.shared(x)
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return residual_add(shared, routed)
 
     return module(s, forward)
 
 def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv, keys):
     """Pre-norm MLA decoder layer with LoRA and dense or routed SwiGLU MLP."""
-    lora_a, lora_b = lora_banks(c.hidden)
     ix = indexer(c, proj, keys) if keys != None else None
     mlp = swiglu(c.hidden, c.dense_inter, proj) if l < c.dense_layers else moe(c, experts, top_k, proj, experts_dt)
     s = struct(
@@ -327,13 +326,12 @@ def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv, keys):
         attn = attention(c, proj, kv, ix = ix),
         mlp_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
         mlp = mlp,
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, scaling, routes):
+    def forward(s, y, inputs, positions, scaling):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs, positions, scaling), s, routes)
+        o = s.lora(x, s.attn(x, inputs, positions, scaling))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -375,9 +373,8 @@ def model(c, deploy):
             original_max_position = c.rope_original_max_position,
         )
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, scaling, routes)
+            y = layer(y, inputs, positions, scaling)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

@@ -411,7 +411,7 @@ fn a_lora_correction_adds_each_rows_own_adapter() {
                 let bank_b_v = l.read(bt)?;
                 let y_v = l.read(y)?;
                 let o_y = y;
-                if let Some(v) = lora::correct(l.f(), x_v, bank_a_v, bank_b_v, routes_v, y_v)? {
+                if let Some(v) = lora::correct(l.f(), x_v, bank_a_v, bank_b_v, routes_v, y_v, 1.0)? {
                     l.land(o_y, v)?;
                 }
                 Ok(())

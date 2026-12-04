@@ -223,7 +223,7 @@ pub fn matmul_select_mxfp4_lanes(
     y: &mut Tensor,
     table: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let op = OP;
     dtype_dispatch!(op, x.dtype, { Bf16 => () });
     // A table that may name mapped host memory reads as a located one: a
@@ -323,7 +323,7 @@ pub fn matmul_select_bias(
     y: &mut Tensor,
     table: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     matmul_select_mxfp4(ctx, OP, x, codes, scales, Some(bias), routes, y, table)
 }
 
@@ -338,7 +338,7 @@ pub fn matmul_select_quant(
     y: &mut Tensor,
     table: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     // A byte a code beside four a 128x128 block: an fp8 bank (`e4m3tile128`).
     if biases.is_none() && fp8_tiles(x, codes, scales, y) {
         return Err(refuse(
@@ -378,7 +378,7 @@ pub fn matmul_select_fp8_mfma(
     y: &mut Tensor,
     table: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
     let (q, act_scales) =
         crate::kernels_cuda::linear::act_quant::quantized_codes(ctx, OP, x, 128, false, 1)?;
@@ -399,7 +399,7 @@ pub fn matmul_select_fp8_quantized(
     y: &mut Tensor,
     table: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let op = OP;
     dtype_dispatch!(op, x.dtype, { Bf16 => () });
     if q.rows != x.rows

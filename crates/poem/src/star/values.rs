@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::{Dtype, Precision, Predicate, Weight};
+use crate::{AdapterWeight, Dtype, Precision, Predicate, Weight};
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{Methods, MethodsBuilder};
@@ -12,6 +12,7 @@ use starlark::starlark_simple_value;
 use starlark::values::ValueLike;
 use starlark::values::list::UnpackList;
 use starlark::values::none::NoneOr;
+use starlark::values::structs::StructRef;
 use starlark::values::{Heap, NoSerialize, StarlarkValue, Value};
 use starlark_derive::{starlark_module, starlark_value};
 
@@ -235,7 +236,48 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             state: this,
             forward: heap.alloc(crate::star::module::BuiltinForward::Linear),
             spec: Value::new_none(),
+            primary: Value::new_none(),
         }))
+    }
+}
+
+/// A per-request adapter weight bank declared via `adapter_weight(shape, dtype)`
+/// (`Def::Bank`, `BankKind::AdapterBundle`, `UnpinMode::CleanBacked`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct AdapterWeightValue(#[allocative(skip)] pub AdapterWeight);
+
+starlark_simple_value!(AdapterWeightValue);
+
+impl fmt::Display for AdapterWeightValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "adapter_weight({:?}, {:?}, {:?})",
+            self.0.name, self.0.shape, self.0.dtype
+        )
+    }
+}
+
+#[starlark_value(type = "adapter_weight")]
+impl<'v> StarlarkValue<'v> for AdapterWeightValue {
+    fn get_methods() -> Option<&'static Methods> {
+        Some(ADAPTER_WEIGHT_METHODS_STATICS.methods())
+    }
+}
+
+#[starlark_module]
+fn adapter_weight_methods(builder: &mut MethodsBuilder) {
+    #[starlark(attribute)]
+    fn name(this: &AdapterWeightValue) -> anyhow::Result<String> {
+        Ok(this.0.name.clone())
+    }
+    #[starlark(attribute)]
+    fn shape(this: &AdapterWeightValue) -> anyhow::Result<Vec<u64>> {
+        Ok(this.0.shape.clone())
+    }
+    #[starlark(attribute)]
+    fn dtype(this: &AdapterWeightValue) -> anyhow::Result<DtypeValue> {
+        Ok(DtypeValue(this.0.dtype))
     }
 }
 
@@ -277,15 +319,21 @@ pub fn predicate<'v>(value: Value<'v>) -> anyhow::Result<Predicate> {
 }
 
 /// The weight `value` is (either a plain [`WeightValue`] or a weight-backed
-/// Stage-0 [`Module`]).
+/// Stage-0 [`Module`], unwrapping `primary` wrappers transparently).
 pub fn weight<'v>(value: Value<'v>) -> anyhow::Result<Weight> {
     if let Some(w) = value.downcast_ref::<WeightValue>() {
         return Ok(w.0.clone());
     }
-    if let Some(m) = crate::star::module::Module::from_value(value)
-        && let Some(w) = m.state.downcast_ref::<WeightValue>()
-    {
-        return Ok(w.0.clone());
+    if let Some(m) = crate::star::module::Module::from_value(value) {
+        if let Some(w) = m.state.downcast_ref::<WeightValue>() {
+            return Ok(w.0.clone());
+        }
+        if let Some(p) = m.primary.unpack_str()
+            && let Some(s) = StructRef::from_value(m.state)
+            && let Some((_, inner)) = s.iter().find(|(k, _)| k.as_str() == p)
+        {
+            return weight(inner);
+        }
     }
     anyhow::bail!("a weight was wanted, not {}", value.get_type())
 }

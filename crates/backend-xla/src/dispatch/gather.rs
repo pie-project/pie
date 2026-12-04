@@ -505,8 +505,17 @@ impl Run<'_> {
             }),
             Gather::Rows { x, rows, y } => crate::lower::lower(self.ctx(), |l| {
                 let index_v = l.read(self.tensor(*rows))?;
-                let wide_v = l.read(self.uncut(*x))?;
                 let o_tight = self.tensor(*y);
+                if self.is_adapter_bank(*x) {
+                    let bank_v = self.gather_adapter_plane(*x, "gather.rows", l)?;
+                    if let Some(v) =
+                        crate::lower::stablehlo::linear::lora::bank_gather(l.f(), bank_v, index_v)?
+                    {
+                        l.land(o_tight, v)?;
+                    }
+                    return Ok(());
+                }
+                let wide_v = l.read(self.uncut(*x))?;
                 let v = gather::gather_rows(l.f(), wide_v, index_v, o_tight.landing())?;
                 l.land(o_tight, v)
             }),

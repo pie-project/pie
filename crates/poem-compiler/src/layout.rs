@@ -154,11 +154,25 @@ fn composed_of(trace: &Trace, regions: &[Region], stated_by: &[usize], names: &[
         return false;
     }
     stated_by.iter().all(|&r| {
-        regions[r].nodes.clone().all(|node| {
-            trace.nodes.get(node as usize).is_some_and(|node| {
+        let range = &regions[r].nodes;
+        range.clone().all(|node| {
+            let direct = trace.nodes.get(node as usize).is_some_and(|n| {
                 names
                     .iter()
-                    .any(|named| named == poem_ir::Operands::name(&node.op))
+                    .any(|named| named == poem_ir::Operands::name(&n.op))
+            });
+            if direct {
+                return true;
+            }
+            trace.covers.iter().any(|cover| {
+                cover.span.start >= range.start
+                    && cover.span.end <= range.end
+                    && cover.span.contains(&node)
+                    && cover.candidates.iter().any(|cand| {
+                        cand.call
+                            .as_ref()
+                            .is_some_and(|call| names.iter().any(|named| named == &call.symbol))
+                    })
             })
         })
     })
@@ -172,13 +186,28 @@ fn withdrawal_cost(
     profile: &DeviceProfile,
 ) -> f32 {
     let discount = if groupable { GROUPED_DISCOUNT } else { 1.0 };
-    discount
-        * rows
-            .iter()
-            .flat_map(|&r| regions[r].nodes.clone())
-            .filter_map(|node| trace.nodes.get(node as usize))
-            .map(|node| profile.family_us.of(&node.op))
-            .sum::<f32>()
+    let mut sum = 0.0f32;
+    for &r in rows {
+        let range = &regions[r].nodes;
+        let mut node = range.start;
+        while node < range.end {
+            if let Some(n) = trace.nodes.get(node as usize) {
+                sum += profile.family_us.of(&n.op);
+            }
+            let next = trace
+                .covers
+                .iter()
+                .filter(|c| {
+                    c.span.start == node && c.span.end <= range.end && !c.candidates.is_empty()
+                })
+                .map(|c| c.span.end)
+                .max()
+                .unwrap_or(node + 1)
+                .max(node + 1);
+            node = next;
+        }
+    }
+    discount * sum
 }
 
 const GROUPED_DISCOUNT: f32 = 0.05;

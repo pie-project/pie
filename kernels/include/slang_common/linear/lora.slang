@@ -21,6 +21,7 @@ struct Params {
     int in_width;
     int out_width;
     int rank;
+    float scaling;
 };
 PIE_PARAMS(5, Params, params);
 
@@ -69,7 +70,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         for (uint i = 0u; i < r; i++) {
             acc += slot_at(bank_b, brow + i) * waist[i];
         }
-        slot_put(y, out + n, bf16_to_f32(uint(y[out + n])) + acc);
+        slot_put(y, out + n, bf16_to_f32(uint(y[out + n])) + params.scaling * acc);
     }
 }
 
@@ -128,7 +129,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         }
         uint at = (out + n) >> 1;
         uint old = y[at];
-        y[at] = pack_bf16(bf16_to_f32(old & 0xffffu) + acc0, bf16_to_f32(old >> 16) + acc1);
+        y[at] = pack_bf16(
+            bf16_to_f32(old & 0xffffu) + params.scaling * acc0,
+            bf16_to_f32(old >> 16) + params.scaling * acc1
+        );
     }
 }
 

@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
@@ -170,31 +170,29 @@ def moe_mlp(c, n_experts, top_k, dense_dt, experts_dt):
             top_k,
             routing.softmax(),
         )
-        g = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        u = ops.linear.moe_matmul_select(x, s.up, routes, top_k)
+        g = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(x, s.up, routes, top_k)
         act = glu(g, gating.swiglu(), up = u)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
     return module(s, forward)
 
-def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
+def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt, with_adapter):
     is_attn = (l + 1) % c.attn_every == 0
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         mixer = gated_attn(c, proj_dt, kv_dt) if is_attn else gdn(c, proj_dt, dense_dt),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         mlp = moe_mlp(c, n_experts, top_k, dense_dt, experts_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden) if with_adapter else None,
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
-        if routes != None:
-            o = apply_lora(x, o, s, routes)
+        if s.lora != None:
+            o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -275,7 +273,7 @@ def model(c, deploy):
     s = struct(
         embed = embed(c.vocab, c.hidden, dense_dt),
         head = linear(c.hidden, c.vocab, dense_dt),
-        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv) for l in range(n_layers)],
+        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv, not has_audio) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         audio_dec = audio_decoder(c, deploy.kv) if has_audio else None,
     )
@@ -290,9 +288,8 @@ def model(c, deploy):
             lm_in = inputs
         y = s.embed(lm_in.tokens())
         positions = lm_in.positions()
-        routes = lm_in.adapter_routes() if s.audio_dec == None else None
         for layer in s.layers:
-            y = layer(y, lm_in, positions, routes)
+            y = layer(y, lm_in, positions)
         x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

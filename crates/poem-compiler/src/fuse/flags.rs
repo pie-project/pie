@@ -54,6 +54,7 @@ flags! {
     MoeMega = "fuse.moe_mega" => "fused.moe_mega",
     MoeExperts = "fuse.moe_experts" => "fused.moe_experts",
     MoeSelectGlu = "fuse.moe_select_glu" => "fused.moe_select_glu",
+    LoraShrinkExpand = "fuse.lora_shrink_expand" => "fused.lora_shrink_expand",
     MatmulSoftcap = "fuse.matmul_softcap" => "fused.matmul_softcap",
     Softcap = "fuse.softcap" => "fused.softcap",
     MlaLatentsRope = "fuse.mla_latents_rope" => "fused.mla_latents_rope",
