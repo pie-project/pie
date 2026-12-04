@@ -13,7 +13,7 @@ pub fn deserialize_component(engine: &Engine, precompiled: &[u8]) -> anyhow::Res
     // wasmtime cannot verify the code inside. They come from the host that
     // embeds this runtime (the page, in a browser), which is trusted as much
     // as the runtime itself: it supplies the language component's source too.
-    unsafe { Component::deserialize(engine, precompiled) }.map_err(|e| anyhow::anyhow!("{e}"))
+    unsafe { Component::deserialize(engine, precompiled) }.map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
 /// What macOS says about its memory.

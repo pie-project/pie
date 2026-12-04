@@ -439,7 +439,8 @@ impl ServiceHandler for ProgramService {
 /// A component serialized by `precompile_component`, loaded through
 /// `runtime_sys`, with its memory images made.
 fn deserialize_component(engine: &WasmEngine, precompiled: &[u8]) -> Result<Component> {
-    let component = crate::sys::deserialize_component(engine, precompiled)?;
+    let component = crate::sys::deserialize_component(engine, precompiled)
+        .map_err(|e| anyhow!(crate::bootstrap::sandbox_refusal(&e)))?;
     initialize_images(&component)?;
     Ok(component)
 }
@@ -458,8 +459,8 @@ pub async fn compile_wasm_component(
 ) -> Result<Component> {
     let engine = engine.clone();
     let compile = move || {
-        let component =
-            Component::from_binary(&engine, &wasm_binary).map_err(|e| anyhow!("{e}"))?;
+        let component = Component::from_binary(&engine, &wasm_binary)
+            .map_err(|e| anyhow!(crate::bootstrap::sandbox_refusal(&e)))?;
         initialize_images(&component)?;
         Ok::<_, anyhow::Error>(component)
     };
