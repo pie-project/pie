@@ -138,8 +138,7 @@ def conformer_layer(c, dt):
         q = linear(dim, dim, dt, bias = True),
         k = linear(dim, dim, dt, bias = True),
         v = linear(dim, dim, dt, bias = True),
-        out = [linear(hd, dim, dt) for _ in range(n_heads)],
-        out_bias = weight([dim], dtype.bf16),
+        out = linear(dim, dim, dt, bias = True),
         conv = conformer_conv(dim, c.conv_kernel, dt, c.eps),
         ff2 = conformer_ffn(dim, c.enc_ffn, dt, c.eps),
         norm_out = layernorm(dim, dtype.bf16, eps = c.eps),
@@ -157,12 +156,8 @@ def conformer_layer(c, dt):
         y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff1(y)), y)
         n = s.norm_attn(y)
         q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
-        o = None
-        for h in range(n_heads):
-            each = ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale)
-            part = s.out[h](each)
-            o = part if o == None else residual_add(part, o)
-        y = residual_add(add_bias(s.out_bias, o), y)
+        outs = [ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale) for h in range(n_heads)]
+        y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
         y = residual_add(s.conv(y, grid), y)
         y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff2(y)), y)
         return s.norm_out(y)
