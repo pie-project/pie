@@ -60,7 +60,7 @@ pub(crate) fn load_model_engines(
         let effective_pp_shards: Vec<String> = if !e.pp_shards.is_empty() {
             e.pp_shards.clone()
         } else if let Some(topo) = &cluster_topo
-            && topo.stages.len() > 1
+            && topo.staged()
         {
             topo.pp_shards()
         } else {
@@ -69,6 +69,7 @@ pub(crate) fn load_model_engines(
         let effective_tp_shards: Vec<String> = if !e.tp_shards.is_empty() {
             e.tp_shards.clone()
         } else if let Some(topo) = &cluster_topo
+            && !topo.staged()
             && topo.stages.len() == 1
             && topo.stages[0].members.len() > 1
         {
@@ -200,7 +201,10 @@ pub(crate) fn load_model_engines(
                 continue;
             }
             #[cfg(feature = "net")]
-            if pp_degree > 1 && !effective_pp_shards.is_empty() {
+            let staged = cluster_topo
+                .as_ref()
+                .is_some_and(crate::topology::ClusterTopology::staged);
+            if (pp_degree > 1 || staged) && !effective_pp_shards.is_empty() {
                 group_engines.push(crate::backend::create_gpu_pp_shard_group(
                     &embedded_base_opts,
                     &snapshot_dir,

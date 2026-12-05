@@ -262,25 +262,25 @@ fn walk<'v>(
         return visit(v, Item::Leaf(d), path);
     }
     if let Some(m) = Module::from_value(v) {
-        let state = if let (Some(p), Some(s)) = (m.primary.unpack_str(), StructRef::from_value(m.state))
-        {
-            let fields: Vec<(String, Star<'v>)> = s
-                .iter()
-                .map(|(k, x)| {
-                    let k = k.as_str().to_string();
-                    let child_path = if k == p {
-                        path.to_string()
-                    } else {
-                        at(path, &k)
-                    };
-                    let x = walk(heap, x, &child_path, visit, states);
-                    (k, x)
-                })
-                .collect();
-            heap.alloc(AllocStruct(fields))
-        } else {
-            walk(heap, m.state, path, visit, states)
-        };
+        let state =
+            if let (Some(p), Some(s)) = (m.primary.unpack_str(), StructRef::from_value(m.state)) {
+                let fields: Vec<(String, Star<'v>)> = s
+                    .iter()
+                    .map(|(k, x)| {
+                        let k = k.as_str().to_string();
+                        let child_path = if k == p {
+                            path.to_string()
+                        } else {
+                            at(path, &k)
+                        };
+                        let x = walk(heap, x, &child_path, visit, states);
+                        (k, x)
+                    })
+                    .collect();
+                heap.alloc(AllocStruct(fields))
+            } else {
+                walk(heap, m.state, path, visit, states)
+            };
         return heap.alloc(Module {
             state,
             forward: m.forward,

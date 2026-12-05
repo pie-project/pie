@@ -177,7 +177,6 @@ pub fn decode_gated_residual_add(nodes: &[crate::Node]) -> Option<GatedResidualA
     }
 }
 
-
 /// Decoded pure-math `layernorm` / `layernorm_no_scale` span.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayernormMatch {

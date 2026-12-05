@@ -30,7 +30,10 @@ pub fn correct(
         F32 => "lora_correct_f32",
     });
     debug_assert_eq!(routes.dtype, Dtype::I32, "`{OP}` walks i32 adapter ids");
-    debug_assert_eq!(y_out.rows, x.rows, "a correction lands one row per input row");
+    debug_assert_eq!(
+        y_out.rows, x.rows,
+        "a correction lands one row per input row"
+    );
     debug_assert_eq!(routes.rows, x.rows, "one adapter id per token row");
     debug_assert_eq!(routes.width, 1, "a correction routes one adapter per row");
 
@@ -98,12 +101,7 @@ pub fn bank_select(
 }
 
 /// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)` (IA3 / DoRA scale).
-pub fn bank_gather(
-    ctx: &Ctx<'_>,
-    table: Tensor,
-    routes: Tensor,
-    y: Tensor,
-) -> Result<(), Error> {
+pub fn bank_gather(ctx: &Ctx<'_>, table: Tensor, routes: Tensor, y: Tensor) -> Result<(), Error> {
     const OP: &str = "gather.rows";
 
     let entry = dtype_dispatch!(OP, y.dtype, {

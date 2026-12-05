@@ -660,7 +660,9 @@ fn gemm_only(
             ) => vec![*w],
             // A routed block-FP8 bank: its codes land `[K, E·N]` like a gemm
             // weight's (below), as the grouped-matmul kernel reads them.
-            Operation::Linear(op @ Linear::IndexedMatmul { .. }) => fp8_bank(op).into_iter().collect(),
+            Operation::Linear(op @ Linear::IndexedMatmul { .. }) => {
+                fp8_bank(op).into_iter().collect()
+            }
             _ => Vec::new(),
         };
         for &v in &inputs {

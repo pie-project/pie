@@ -89,6 +89,9 @@ pub trait DeviceDriver: Send {
         None
     }
 
+    /// [`crate::Engine::hold_warm`].
+    fn hold_warm(&mut self, _held: bool) {}
+
     fn committed_covers(&self) -> &'static [&'static str] {
         &[]
     }
@@ -273,6 +276,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn fire_ceiling(&self) -> Option<FireCeiling> {
         (**self).fire_ceiling()
+    }
+    fn hold_warm(&mut self, held: bool) {
+        (**self).hold_warm(held)
     }
     fn committed_covers(&self) -> &'static [&'static str] {
         (**self).committed_covers()
@@ -493,6 +499,9 @@ macro_rules! impl_device_driver_for_engine {
             }
             fn fire_ceiling(&self) -> Option<$crate::load::FireCeiling> {
                 $crate::Engine::fire_ceiling(self)
+            }
+            fn hold_warm(&mut self, held: bool) {
+                $crate::Engine::hold_warm(self, held)
             }
             fn committed_covers(&self) -> &'static [&'static str] {
                 $crate::Engine::committed_covers(self)

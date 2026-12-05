@@ -94,6 +94,22 @@ pub trait Encode {
         })
     }
 
+    /// Whether the buffer open now ends faulted, asked from any thread.
+    /// Only a live encode can.
+    fn watch_open(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+        Err(Error::Unsupported {
+            op: "collective.watch_open",
+        })
+    }
+
+    /// Commits work encoded so far without waiting for it, going on in a
+    /// fresh buffer. Only a live encode can.
+    fn commit_ahead(&self) -> Result<(), Error> {
+        Err(Error::Unsupported {
+            op: "collective.commit_ahead",
+        })
+    }
+
     /// Commits work encoded so far and waits for GPU completion so unified-memory
     /// host/SHM collectives see coherent bytes before continuing in a fresh command
     /// buffer.
@@ -101,6 +117,13 @@ pub trait Encode {
         Err(Error::Unsupported {
             op: "collective.sync_for_host",
         })
+    }
+
+    /// [`Encode::sync_for_host`] where a fence kernel fired last publishes
+    /// `value` to the host word at `word`: waits for the word.
+    fn sync_for_host_until(&self, word: std::ptr::NonNull<u32>, value: u32) -> Result<(), Error> {
+        let _ = (word, value);
+        self.sync_for_host()
     }
 }
 

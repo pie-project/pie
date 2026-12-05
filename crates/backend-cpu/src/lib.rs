@@ -997,6 +997,8 @@ impl CpuBackend {
                     self.max_fire_tokens = self.max_fire_tokens.max(min_tokens);
                     ApplyResult::U32(self.max_fire_tokens)
                 }
+                // No weight cache of its own: nothing lent.
+                ShardMutation::CapWeightLoan(_) => ApplyResult::U64(0),
                 ShardMutation::UpdateBudget {
                     device_bytes,
                     yield_ratio,

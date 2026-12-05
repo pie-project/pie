@@ -94,10 +94,7 @@ def checkpoints(m):
 
 fn write_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {
     let mut writer = ztensor::Writer::create(path).expect("ztensor writer");
-    let mut params: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut params: Vec<_> = trace.params.iter().collect();
     params.sort_by(|a, b| a.name.cmp(&b.name));
     let mut host = HashMap::with_capacity(params.len());
     for param in params {

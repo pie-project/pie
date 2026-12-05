@@ -407,10 +407,39 @@ impl Run<'_> {
                 *mark,
                 self.tensor(*floor)?,
             ),
-            // A DSpark stage's windows are served on CUDA.
-            Attn::KvEnds { .. } | Attn::WindowSink { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
-            }
+            Attn::KvEnds {
+                request_of_token,
+                cache,
+                ends,
+            } => attn::kv_ends(
+                self.ctx(),
+                self.tensor(*request_of_token)?,
+                self.pool(*cache)?,
+                self.last_page_lens(*cache)?,
+                self.tensor(*ends)?,
+            ),
+            Attn::WindowSink {
+                q,
+                positions,
+                request_of_token,
+                cache,
+                sink,
+                window,
+                head_dim,
+                sm_scale,
+                o,
+            } => attn::window_sink(
+                self.ctx(),
+                self.tensor(*q)?,
+                self.tensor(*positions)?,
+                self.tensor(*request_of_token)?,
+                self.pool(*cache)?,
+                self.tensor(*sink)?,
+                *window,
+                *head_dim,
+                *sm_scale,
+                self.tensor(*o)?,
+            ),
             Attn::Paged {
                 // A selection's arm reads no per-lane mask: a lane stating
                 // one on a class reading it in no other arm is refused

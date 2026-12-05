@@ -575,6 +575,11 @@ fn decoded(fixture: &Fixture, mut shell: Shell) -> Vec<Vec<f32>> {
     shell
         .commit_segments((first + 2 * span).div_ceil(segment))
         .expect("the segments commit");
+    decode(fixture, &mut shell)
+}
+
+/// [`decoded`] on `shell` as it stands, its segments committed already.
+fn decode(fixture: &Fixture, shell: &mut Shell) -> Vec<Vec<f32>> {
     let mut held = 0u32;
     let mut fed: Vec<u32> = (0..150u32).map(|at| (at * 37 + 11) % 256).collect();
     let mut rows = Vec::new();
@@ -711,16 +716,178 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
 }
 
 /// A held load whose pool cannot seat every atom beside the seats fills a
-/// ring of its own slots instead of reading weights in place, and says so;
-/// until a commit seats the atoms it reads, such a load is refused by the
-/// shape's name rather than read the zero slot.
+/// ring of its own slots instead of reading weights in place, states each
+/// ring-filled shape lendable (its floor what one fire reads, held in its
+/// own slots; no atom the runtime names), and lands the seated load's logits from its floor alone.
 #[test]
-fn a_held_load_its_pool_cannot_seat_is_ring_filled_or_refused_by_name() {
+fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable() {
     let _device = crate::device_alone();
     if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
+    let (fixture, want, mut ringed) = ring_filled();
+    let facts = ringed.pool_chunk_facts();
+    let lendable: Vec<_> = facts.weights.iter().filter(|w| w.lendable > 0).collect();
+    assert!(
+        !lendable.is_empty(),
+        "a ring-filled shape is stated lendable"
+    );
+    let rings = ringed.weight_rings();
+    assert!(!rings.is_empty() && rings.iter().all(|&(_, lent)| lent == 0));
+    assert!(lendable.iter().all(|w| w.seated.is_none()
+        && w.floor_slots > 0
+        && rings.iter().any(|&(floor, _)| floor == w.floor_slots)));
+    same("a ring at its floor", &decode(&fixture, &mut ringed), &want);
+}
+
+/// A held set naming the atoms a load seated whole takes no memory beside
+/// the pool's chunks though a ring-filled cache beside them is never whole:
+/// each cache's own copy goes on its own, none opened for a table read only
+/// from its slots.
+#[test]
+fn a_ring_beside_a_table_held_whole_keeps_no_copy_of_the_table() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let (fixture, want, mut ringed) = ring_filled();
+    let facts = ringed.pool_chunk_facts();
+    let seated: Vec<ResidentWeight> = facts
+        .weights
+        .iter()
+        .filter_map(|shape| shape.seated.map(|at| (shape, at)))
+        .flat_map(|(shape, at)| {
+            (0..shape.count).map(move |atom| ResidentWeight {
+                atom: WeightAtom {
+                    shape: shape.id,
+                    atom,
+                },
+                slot: at + atom,
+            })
+        })
+        .collect();
+    assert!(
+        !seated.is_empty() && facts.weights.iter().any(|w| w.lendable > 0),
+        "the load seats a table whole beside a ring"
+    );
+    let allocated = || {
+        backend_metal::Context::bind()
+            .expect("a device")
+            .allocated()
+    };
+    let before = allocated();
+    ringed
+        .weight_residency(&WeightResidency {
+            staging: Vec::new(),
+            resident: seated,
+            held: true,
+        })
+        .expect("the held set lands");
+    let after = allocated();
+    assert!(
+        after <= before,
+        "a held set naming the atoms the load seated takes no memory beside the pool's \
+         chunks: {before} bytes allocated before it, {after} after"
+    );
+    same(
+        "the table read from its slots alone",
+        &decode(&fixture, &mut ringed),
+        &want,
+    );
+}
+
+/// A ring lent slots of the pool's chunks grows into them and seats the
+/// atoms its commits read there, landing the seated load's logits; once the
+/// chunks are taken back, an atom that lay in one is filled again on its
+/// next read, and the logits stay the same.
+#[test]
+fn a_ring_grows_into_lent_chunks_and_an_atom_in_a_returned_chunk_is_refilled() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let (fixture, want, mut ringed) = ring_filled();
+    let facts = ringed.pool_chunk_facts();
+    let segment = facts.segment_chunks.max(1);
+    let first = ringed.pool_layout().free_chunk().div_ceil(segment) * segment;
+    let act = facts
+        .act_chunks
+        .iter()
+        .map(|&(_, chunks)| chunks)
+        .max()
+        .unwrap_or(0)
+        .max(facts.act_span_chunks.unwrap_or(0));
+    let top = facts.total_chunks.saturating_sub(act);
+    // Lend each lendable shape slots of chunks from `first` on, shape after
+    // shape, within half of what the pool's state reaches (the rest is the
+    // decode's).
+    let mut chunk = first;
+    let mut staging = Vec::new();
+    for shape in facts.weights.iter().filter(|w| w.lendable > 0) {
+        let spc = shape.slots_per_chunk.max(1);
+        let chunks = shape
+            .lendable
+            .div_ceil(spc)
+            .min(top.saturating_sub(chunk) / 2);
+        let slots: Vec<u32> = (chunk..chunk + chunks)
+            .flat_map(|c| (0..spc).map(move |k| c * spc + k))
+            .take(shape.lendable as usize)
+            .collect();
+        chunk += chunks;
+        staging.push((shape.id, slots));
+    }
+    assert!(chunk > first, "the pool has chunks to lend: {first}..{top}");
+    ringed
+        .commit_segments(chunk.div_ceil(segment))
+        .expect("the lent chunks' segments commit");
+    let lend = |staging| WeightResidency {
+        staging,
+        resident: Vec::new(),
+        held: true,
+    };
+    ringed
+        .weight_residency(&lend(staging.clone()))
+        .expect("the rings take the lent slots");
+    let rings = ringed.weight_rings();
+    assert!(
+        rings.iter().any(|&(_, lent)| lent > 0),
+        "a ring grew into its lent slots: {rings:?}"
+    );
+    same(
+        "a ring grown into lent chunks",
+        &decode(&fixture, &mut ringed),
+        &want,
+    );
+    // Every lent chunk taken back: the atoms in them are unseated and filled
+    // again, into the floor, on their next read.
+    let returned: Vec<_> = staging.iter().map(|(id, _)| (*id, Vec::new())).collect();
+    ringed
+        .weight_residency(&lend(returned))
+        .expect("the rings give their lent slots back");
+    assert!(ringed.weight_rings().iter().all(|&(_, lent)| lent == 0));
+    same(
+        "the lent chunks taken back",
+        &decode(&fixture, &mut ringed),
+        &want,
+    );
+    // Lent again, every other slot: the rings take them anew.
+    let halves: Vec<_> = staging
+        .iter()
+        .map(|(id, slots)| (*id, slots.iter().copied().step_by(2).collect()))
+        .collect();
+    ringed
+        .weight_residency(&lend(halves))
+        .expect("the rings take the slots lent again");
+    same("lent again", &decode(&fixture, &mut ringed), &want);
+}
+
+/// The dsv41 miniature held twice: its pool seating every atom (the logits
+/// it lands), and its pool cut to the seats and half the atoms' chunks, so
+/// it ring-fills.
+fn ring_filled() -> (Fixture, Vec<Vec<f32>>, Shell) {
     let name = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
     let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
     let boot = |kv_budget: Option<u64>| Boot {
@@ -743,7 +910,9 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_or_refused_by_name() {
         measure: engine::rates::Measuring::Time,
     };
     // Room for every atom: seated by the load, no ring.
-    let seated = Shell::load(boot(None)).unwrap_or_else(|why| panic!("{name} loads: {why}"));
+    let mut seated = Shell::load(boot(None))
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("{name} loads: {why}"));
     let facts = seated.pool_chunk_facts();
     let layout = seated.pool_layout();
     let atoms: u32 = facts
@@ -752,19 +921,17 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_or_refused_by_name() {
         .map(|shape| shape.count.div_ceil(shape.slots_per_chunk.max(1)))
         .sum();
     assert!(atoms > 2, "{name}: its weight shapes take chunks: {atoms}");
+    assert!(
+        seated.weight_rings().is_empty(),
+        "{name}: seated whole, no ring"
+    );
+    let want = decode(&fixture, &mut seated);
     drop(seated);
     // Room for the seats and half the atoms' chunks: the pool cannot seat
     // them all.
     let room = layout.chunk_bytes * u64::from(layout.free_chunk() + atoms / 2);
-    match Shell::load(boot(Some(room))) {
-        Ok(_) => panic!("{name}: a ring-filled load no commit seats is refused"),
-        Err(why) => {
-            let why = why.to_string();
-            assert!(
-                why.contains("no commit of this engine seats")
-                    && (why.contains("Rows shape") || why.contains("Expert shape")),
-                "{name}: refused by the shape's name: {why}"
-            );
-        }
-    }
+    let ringed = Shell::load(boot(Some(room)))
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("{name}: a ring-filled load serves: {why}"));
+    (fixture, want, ringed)
 }

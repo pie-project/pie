@@ -98,10 +98,7 @@ pub use poem_exec::adapter::BankSeat;
 
 type BuiltAdapterBanks = (BTreeMap<String, AdapterBank>, Option<Buffer>, Vec<Tensor>);
 
-fn build_adapter_banks(
-    trace: &Trace,
-    stream: *mut core::ffi::c_void,
-) -> Result<BuiltAdapterBanks> {
+fn build_adapter_banks(trace: &Trace, stream: *mut core::ffi::c_void) -> Result<BuiltAdapterBanks> {
     if trace.banks.is_empty() {
         return Ok((BTreeMap::new(), None, Vec::new()));
     }
@@ -267,9 +264,7 @@ fn restore_from_checkpoint(
     let mut transfers = Vec::with_capacity(places.len());
     let mut device_params = Vec::with_capacity(places.len());
     for (param, place) in places.iter().enumerate() {
-        if place.reserved == 0
-            || trace.params.get(param).is_none()
-        {
+        if place.reserved == 0 || trace.params.get(param).is_none() {
             continue;
         }
         let id = u32::try_from(param).unwrap_or(u32::MAX);
@@ -1525,10 +1520,13 @@ impl Weights {
     ) -> Result<()> {
         if !self.adapter_banks.is_empty() {
             for plane in planes {
-                let bank = self.adapter_banks.get(plane.bank).ok_or_else(|| Fault::Adapter {
-                    bank: plane.bank.to_string(),
-                    why: "is not an adapter bank this plan declares".to_string(),
-                })?;
+                let bank = self
+                    .adapter_banks
+                    .get(plane.bank)
+                    .ok_or_else(|| Fault::Adapter {
+                        bank: plane.bank.to_string(),
+                        why: "is not an adapter bank this plan declares".to_string(),
+                    })?;
                 if id >= ADAPTER_IDS {
                     return Err(Fault::Adapter {
                         bank: plane.bank.to_string(),
@@ -1669,10 +1667,10 @@ impl Weights {
             return Some("lays quantized scales in its products' own order at load");
         }
         if cfg!(feature = "rocm")
-            && trace.params.iter().any(|param| {
-                true
-                    && !matches!(param.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
-            })
+            && trace
+                .params
+                .iter()
+                .any(|param| true && !matches!(param.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32))
         {
             return Some("serves quantized planes, which the HIP build reorders at load");
         }

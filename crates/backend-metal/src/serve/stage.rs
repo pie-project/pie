@@ -2747,6 +2747,12 @@ impl Shell {
                 .with_tp(self.tp.as_ref().filter(|_| !dry))
                 .flushing_after(if dry { 0 } else { HEAD_LAUNCHES });
             let host_ran = std::cell::Cell::new(0u64);
+            // A routed bank the pool does not seat whole has a fire's routed
+            // experts seated before its select reads them: the routes come
+            // back through the shared staging, as a host-bridged
+            // collective's operand does.
+            let fill = super::expert_fill::PoolFill { pools: &self.pools };
+            let fills = self.pools.rings();
             let run = Run::new(
                 &sink,
                 &self.handles,
@@ -2763,11 +2769,14 @@ impl Shell {
             )
             .with_ane(self.ane.as_ref().filter(|_| form != Form::DryAlone), dry)
             .with_host_comm(self.host_comm.clone())
-            .with_host_staging(self.host_comm.as_ref().map(|_| crate::run::HostStaging {
-                device: &self.device,
-                slot: &self.comm_coll_staging,
-                ran: &host_ran,
-            }));
+            .with_host_staging((self.host_comm.is_some() || fills).then_some(
+                crate::run::HostStaging {
+                    device: &self.device,
+                    slot: &self.comm_coll_staging,
+                    ran: &host_ran,
+                },
+            ))
+            .with_expert_fill(fills.then_some(&fill as &dyn crate::run::ExpertFill));
             #[cfg(target_vendor = "apple")]
             let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
             let run = run.with_tp_rank(self.tp_rank);
@@ -3553,10 +3562,20 @@ impl Shell {
                         *folded
                     }
                 };
+                let pages = self
+                    .pools
+                    .rs_pages(pages, (!seated.refs).then_some(lane.slot))?;
+                // Each page checked backed, as the kv pages are, except in
+                // the load's walk: its fires are dropped, and its lanes'
+                // pages lie past the tables run, which may be all the load
+                // backed (a load seating no weight there: "this fire wants
+                // 763 committed chunks of the state pool and the load
+                // reserved 762").
+                for &page in pages.iter().filter(|_| !self.warming) {
+                    self.pools.admit_rs_page(page)?;
+                }
                 engine::fire::RsVerb::Buffer {
-                    pages: self
-                        .pools
-                        .rs_pages(pages, (!seated.refs).then_some(lane.slot))?,
+                    pages,
                     base: *base,
                     folded,
                     fold: *fold,

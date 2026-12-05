@@ -175,7 +175,6 @@ pub enum Elemwise {
     },
 }
 
-
 /// What an [`Elemwise::Binary`] computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinaryOp {
@@ -299,4 +298,3 @@ pub enum MropeForm {
     Blocked,
     Split,
 }
-

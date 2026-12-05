@@ -259,7 +259,10 @@ impl Shell {
         // kernels are built too. A guest program's pipelines are built at
         // its registration, not here.
         let facts = self.trace.facts.clone();
-        let mut forms: Vec<(bool, bool)> = facts
+        // A form's switches (a drafted block's lanes, say) are one of the
+        // sets the plan's requests state, named by their index.
+        let mut switch_sets: Vec<Vec<(String, String)>> = Vec::new();
+        let mut forms: Vec<(bool, bool, usize)> = facts
             .requests()
             .iter()
             .filter(|request| {
@@ -267,21 +270,35 @@ impl Shell {
                     == usize::from(request.query_len() != 1)
                         + usize::from(request.drafts())
                         + usize::from(request.captures_scores())
+                        + request.switches().len()
             })
-            .map(|request| (request.drafts(), request.captures_scores()))
+            .map(|request| {
+                let mut set = request.switches().to_vec();
+                set.sort_unstable();
+                let at = switch_sets
+                    .iter()
+                    .position(|s| *s == set)
+                    .unwrap_or_else(|| {
+                        switch_sets.push(set);
+                        switch_sets.len() - 1
+                    });
+                (request.drafts(), request.captures_scores(), at)
+            })
             // A scored form needs the load's capture seat (its `attn.scores`
             // outputs): a pipeline stage ahead of the last holds score ops of
             // its layers but no outputs, so it arms none.
-            .filter(|&(_, scores)| !scores || self.capture.is_some())
+            .filter(|&(_, scores, _)| !scores || self.capture.is_some())
             .collect();
         forms.sort_unstable();
         forms.dedup();
-        let word = |rows: u32, (drafts, scores): (bool, bool)| {
-            facts.word(
-                &poem::Request::new(rows, false)
+        let word = |rows: u32, (drafts, scores, switches): (bool, bool, usize)| {
+            let request = switch_sets[switches].iter().fold(
+                poem::Request::new(rows, false)
                     .drafting(drafts)
                     .capturing_scores(scores),
-            )
+                |request, (name, value)| request.switched(name, value),
+            );
+            facts.word(&request)
         };
         // The walk's lanes name slot refs, as the runtime's do: each shape's
         // first slot past the engine's tables run (the null chunk and the
@@ -386,10 +403,15 @@ impl Shell {
         // What the walk fires, each once: (rung, prompt rows, rows read
         // out, form, verb), a prompt of one row the decode forms.
         #[allow(clippy::type_complexity)]
-        let mut fired: std::collections::HashSet<(u32, u32, u32, (bool, bool), usize)> =
-            std::collections::HashSet::new();
+        let mut fired: std::collections::HashSet<(
+            u32,
+            u32,
+            u32,
+            (bool, bool, usize),
+            usize,
+        )> = std::collections::HashSet::new();
         #[allow(clippy::type_complexity)]
-        let mut plan: Vec<(u32, u32, u32, (bool, bool), usize)> = Vec::new();
+        let mut plan: Vec<(u32, u32, u32, (bool, bool, usize), usize)> = Vec::new();
         for shape in &steps.shapes {
             // The arena's rung the shape runs at: its own, or the
             // narrowest past it (a lattice's last rung is one fire's tokens).
@@ -434,7 +456,7 @@ impl Shell {
                 let reads = reads.min(rows);
                 for &form in forms
                     .iter()
-                    .filter(|(_, scores)| !scores || octaves.contains(&rung))
+                    .filter(|(_, scores, _)| !scores || octaves.contains(&rung))
                 {
                     for verb in verbs_of(shape.treatment) {
                         let key = (rung, rows, reads, form, verb);
@@ -451,10 +473,14 @@ impl Shell {
             .unwrap_or(u32::MAX)
             .max(1);
         let _ = crate::kernels_metal::linear::gemm::record_shapes(true);
+        // Each quantized projection's route at every row count below the
+        // most the walk fires it at (`qmm::cover_rows`): the bands and tops
+        // alone miss points the route keys on other row counts.
+        let _ = crate::kernels_metal::linear::qmm::cover_rows(true);
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, form, verb) in plan {
-                let (drafts, _) = form;
+                let (drafts, _, _) = form;
                 let (verb, held) = (&verbs[verb].0, verbs[verb].1);
                 let rows = rows.min(context.saturating_sub(held)).max(1);
                 let reads = reads.min(rows).min(readouts).max(1);
@@ -512,6 +538,11 @@ impl Shell {
         })();
         self.warming = false;
         let shapes = crate::kernels_metal::linear::gemm::record_shapes(false);
+        let covered = crate::kernels_metal::linear::qmm::cover_rows(false);
+        tracing::debug!(
+            covered,
+            "metal: the walk covered every row count of its quantized projections"
+        );
         let fires = walked?;
         // What the walk mapped goes back, and the rung stands where it
         // stood, its staged regions zeroed as the load laid them.

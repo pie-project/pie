@@ -12,7 +12,7 @@ use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Join, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Trace};
+use poem_ir::Trace;
 
 /// A dense model whose package states q, k and v apart.
 const ROW: &str = "qwen3-0.6b-bf16-kv-bf16";
@@ -94,10 +94,7 @@ fn values(name: &str, count: usize) -> Vec<u16> {
 /// other along the join's axis (a bank's experts each its legs' rows).
 fn write_checkpoint(path: &Path, trace: &Trace, joins: &[Join], unjoined: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("the checkpoint opens");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     let shape = |t: &Trace, name: &str| -> Vec<u64> {
         t.params

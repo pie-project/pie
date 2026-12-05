@@ -730,6 +730,12 @@ impl Engine for Metal {
         Some(FIRE_CEILING)
     }
 
+    fn hold_warm(&mut self, held: bool) {
+        if let Ok(shell) = self.loaded_mut() {
+            shell.hold_warm(held);
+        }
+    }
+
     fn device_facts(&self) -> Option<&DeviceFacts> {
         self.caps.as_ref().map(|caps| &caps.device)
     }
@@ -2413,5 +2419,65 @@ mod held_tables {
             "held {held} charges the {table}-byte table past its {table_floor}-byte floor \
              (whole {whole})"
         );
+    }
+
+    /// A tensor-parallel rank streams its band of a vocab-split Engram
+    /// table (its MXFP8 codes and exponents, gathered over the whole
+    /// vocabulary) and its routed banks through the weight cache, as one
+    /// rank does the whole: none is left to be read whole beside the dense
+    /// planes.
+    #[test]
+    fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
+        use poem_compiler::project::{MeshPlan, project_all_stages};
+        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+        let dep = poem_compiler::catalog::deployment(NAME)
+            .cloned()
+            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
+            .unwrap_or_else(|| panic!("no package spells `{NAME}`"));
+        let whole = dep
+            .package
+            .trace(
+                &dep.model.id,
+                &dep.deploy,
+                &dep.name,
+                poem_ir::Platform::Metal,
+            )
+            .expect("the miniature traces");
+        let one = project_all_stages(&whole, &MeshPlan::new(1, 1, 1)).expect("one rank");
+        let two = project_all_stages(&whole, &MeshPlan::new(1, 2, 1)).expect("two ranks");
+        let (one, two) = (&one[0].trace, &two[0].trace);
+        assert!(!mxfp8_rows(one).is_empty(), "{NAME} gathers no MXFP8 table");
+        assert_eq!(mxfp8_rows(two), mxfp8_rows(one), "the rank's band streams");
+        let budgets = ceiling_budgets();
+        let recipe = crate::chunks::recipe(
+            two,
+            &poem_compiler::Budgets::of(bake_budgets(&budgets, two)),
+        )
+        .expect("the recipe");
+        let shapes = Shape::of(two, &recipe);
+        let stated = |kind: WeightKind, p: usize| {
+            shapes.iter().any(|shape| {
+                shape.kind == kind && shape.planes.iter().any(|plane| plane.param == p)
+            })
+        };
+        for p in mxfp8_rows(two) {
+            assert!(
+                stated(WeightKind::Rows, p),
+                "`{}` is stated as no rows shape",
+                two.params[p].name
+            );
+        }
+        let banks = crate::store::streamed::streamed_experts(two);
+        assert!(
+            !banks.is_empty(),
+            "{NAME} at two ranks streams no routed bank"
+        );
+        for p in banks {
+            assert!(
+                stated(WeightKind::Expert, p),
+                "`{}` is stated as no expert shape",
+                two.params[p].name
+            );
+        }
     }
 }

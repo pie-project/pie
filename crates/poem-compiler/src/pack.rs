@@ -186,6 +186,14 @@ fn cut(param: &Param) -> bool {
     matches!(param.shard, Split::Cut { .. })
 }
 
+/// The axis the ranks cut `param` along, if they cut it.
+fn cut_along(param: &Param) -> Option<u32> {
+    match param.shard {
+        Split::Cut { axis, .. } => Some(axis),
+        _ => None,
+    }
+}
+
 /// The segments `param`'s cut holds.
 fn segments(param: &Param) -> usize {
     match &param.shard {
@@ -442,13 +450,13 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
         let mut rest = param.shape.clone();
         rest.remove(1);
         let key = format!(
-            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{}|{bias:?}",
+            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{:?}|{bias:?}",
             x.0,
             routes.0,
             param.dtype,
             node.guard,
             rows_of(&trace.values[y.0 as usize].ty),
-            cut(param),
+            cut_along(param),
         );
         keyed.entry(key).or_default().push(at);
     }
@@ -464,7 +472,9 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
         );
         if selects {
             let at = |i: usize| match &trace.nodes[nodes[i]].op {
-                Operation::Linear(Linear::IndexedMatmul { bank, bias, y, .. }) => (*bank, *bias, *y),
+                Operation::Linear(Linear::IndexedMatmul { bank, bias, y, .. }) => {
+                    (*bank, *bias, *y)
+                }
                 _ => unreachable!("grouped nodes are selects"),
             };
             if nodes.len() != 2 {
@@ -665,12 +675,13 @@ fn consistent(trace: &Trace, groups: Vec<Group>) -> Vec<Group> {
 }
 
 /// `legs` joined along their rows under `name`: each one's cut a segment of
-/// the joined one's, with its heads; legs every rank holds whole, whole. A
+/// the joined one's, with its heads; legs every rank holds whole, whole, and
+/// legs cut across their rows (banks by their experts) cut as each is. A
 /// plane of the weights' `rank` or a row each of their `rows` joins so; one
 /// of neither (a scalar input scale) is the first leg's.
 fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64]) -> Param {
     let first = legs[0];
-    let Split::Cut { .. } = first.shard else {
+    if cut_along(first).is_none_or(|along| along as usize != axis) {
         let mut shape = first.shape.clone();
         let along =
             |leg: &Param, i: usize| leg.shape.len() == rank || leg.shape.get(axis) == rows.get(i);
@@ -682,7 +693,7 @@ fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64])
             shape,
             ..first.clone()
         };
-    };
+    }
     let mut segments = Vec::new();
     let mut heads = Vec::new();
     let mut rows = 0;
@@ -831,7 +842,9 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
                 .nodes
                 .iter()
                 .map(|&at| match &trace.nodes[at].op {
-                    Operation::Linear(Linear::Matmul { y, .. } | Linear::IndexedMatmul { y, .. }) => *y,
+                    Operation::Linear(
+                        Linear::Matmul { y, .. } | Linear::IndexedMatmul { y, .. },
+                    ) => *y,
                     _ => unreachable!("grouped nodes are products"),
                 })
                 .collect(),

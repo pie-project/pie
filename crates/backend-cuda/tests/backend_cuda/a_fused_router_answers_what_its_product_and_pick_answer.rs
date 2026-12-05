@@ -51,10 +51,7 @@ fn values(name: &str, count: usize) -> Vec<u16> {
 
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("the checkpoint opens");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     // A hashed route's table names experts a token, each one of the
     // fewest experts any route of the row picks over.

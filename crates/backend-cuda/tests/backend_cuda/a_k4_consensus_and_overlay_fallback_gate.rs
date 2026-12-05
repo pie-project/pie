@@ -14,7 +14,7 @@ use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Trace};
+use poem_ir::Trace;
 
 const CEILING: u32 = 256;
 const OPS_ONLY: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n";
@@ -61,10 +61,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let wide = match param.dtype {

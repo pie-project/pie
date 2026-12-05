@@ -826,8 +826,8 @@ impl Shell {
             use poem_ir::{BankKind, Def, Operands, RuntimeInput};
             let mut ins = Vec::new();
             op.inputs(&mut ins);
-            ins.iter().any(|v| {
-                match boot.trace.values.get(v.0 as usize).map(|d| &d.def) {
+            ins.iter().any(
+                |v| match boot.trace.values.get(v.0 as usize).map(|d| &d.def) {
                     Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
                     Some(Def::Bank(b)) => boot
                         .trace
@@ -835,8 +835,8 @@ impl Shell {
                         .get(*b as usize)
                         .is_some_and(|bank| bank.kind == BankKind::Adapter),
                     _ => false,
-                }
-            })
+                },
+            )
         });
 
         // Windowed kv rows live in their own pool, a window per sequence

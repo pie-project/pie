@@ -34,8 +34,8 @@ fn trace() -> Trace {
         .trace(Platform::Cuda);
     poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
         .expect("regime desugar restores the decode/prefill axis");
-    let catalog = poem_compiler::kernels::builtin_catalog("cuda")
-        .filtered(|spec| spec.symbol == CORRECTION);
+    let catalog =
+        poem_compiler::kernels::builtin_catalog("cuda").filtered(|spec| spec.symbol == CORRECTION);
     poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new())
 }
 

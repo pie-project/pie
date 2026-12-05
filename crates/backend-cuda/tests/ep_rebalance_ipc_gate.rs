@@ -90,10 +90,7 @@ fn synth_values(name: &str, count: usize) -> Vec<u16> {
 
 fn write_micro_checkpoint(path: &Path, whole: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("create micro .zt");
-    let mut planes: Vec<_> = whole
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = whole.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let count: usize = param.shape.iter().product::<u64>() as usize;

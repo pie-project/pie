@@ -24,9 +24,9 @@ pub use ops::elemwise::ModulateForm;
 pub use poem_ir::{
     Attn, BlockDrafter, CacheRow, Collective, ConvOut, Def, Dim, Dtype, Elemwise, GateActivation,
     Gather, GeomKind, Guard, IndexScore, InputAxis, KernelSpec, KernelStage, Linear, MropeForm,
-    Operands, Operation, Param, PatternAlt, PatternSpec, PixelOrder, PlanDigest,
-    Platform, RaggedMask, RopeForm, RuntimeInput, Sampling, Selection, Split, TapKind, TensorReq,
-    Trace, Ty, ValueId, VoxelSegment, resolve_classes,
+    Operands, Operation, Param, PatternAlt, PatternSpec, PixelOrder, PlanDigest, Platform,
+    RaggedMask, RopeForm, RuntimeInput, Sampling, Selection, Split, TapKind, TensorReq, Trace, Ty,
+    ValueId, VoxelSegment, resolve_classes,
 };
 pub use record::{Arm, Primitive, Recorder, Refine, Switch, Value, restate, switch};
 

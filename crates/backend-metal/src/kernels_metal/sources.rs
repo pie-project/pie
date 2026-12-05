@@ -321,6 +321,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/sampling/argmax_rows.metal")),
     ),
     (
+        "sampling/markov_walk.metal",
+        include_str!(concat!(source_root!(), "/sampling/markov_walk.metal")),
+    ),
+    (
         "sampling/selector_walk.metal",
         include_str!(concat!(source_root!(), "/sampling/selector_walk.metal")),
     ),

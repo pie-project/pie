@@ -272,6 +272,12 @@ pub trait Engine: Send {
         None
     }
 
+    /// Whether the runtime holds work in flight on this engine (a
+    /// sequence's state pinned): a fire is coming, so a device that drops
+    /// what it keeps resident when idle keeps it. Told on each change; the
+    /// default ignores it.
+    fn hold_warm(&mut self, _held: bool) {}
+
     /// What the runtime's host cover depends on in this engine (`runtime`'s
     /// `measure_host_cover`): its device and driver, and the kernels and
     /// guest code a sampler's fire runs on it, as one fingerprint. A boot

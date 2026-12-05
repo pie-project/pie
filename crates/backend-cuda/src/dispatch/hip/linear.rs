@@ -80,9 +80,7 @@ impl Run<'_> {
 
     fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Linear::Matmul { .. } | Linear::RelBias { .. } => {
-                self.linear_matmul(op)
-            }
+            Linear::Matmul { .. } | Linear::RelBias { .. } => self.linear_matmul(op),
             Linear::BatchedMatmul { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
@@ -1247,9 +1245,7 @@ impl Run<'_> {
         // the bank names no expert, and the select reads none for it.
         let experts = codes.rows as i32;
         let named = |e: i32| (0..experts).contains(&e);
-        let mut unique: Vec<i32> = picked.iter().copied().filter(|e| named(*e)).collect();
-        unique.sort_unstable();
-        unique.dedup();
+        let mut unique = engine::chunk::routed_experts(&picked, codes.rows);
         // A size-only walk reads no routes: it stages the most experts the
         // fire can route to, so its select asks the scratch a fire's can.
         if crate::sizing::active() {

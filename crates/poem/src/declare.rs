@@ -1,6 +1,6 @@
 use poem_ir::{
-    ActQuant, BIASES, Dtype, GLOBAL_SCALES, INPUT_SCALES, Param, ParamLayout,
-    Platform, SCALES, Split, TILED_BAND, TILED_STEP,
+    ActQuant, BIASES, Dtype, GLOBAL_SCALES, INPUT_SCALES, Param, ParamLayout, Platform, SCALES,
+    Split, TILED_BAND, TILED_STEP,
 };
 
 #[derive(Clone, Debug)]

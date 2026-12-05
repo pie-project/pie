@@ -29,10 +29,7 @@ impl Drop for Scratch {
 
 fn generate_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     let mut host_map = HashMap::with_capacity(planes.len());
 

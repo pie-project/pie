@@ -2945,8 +2945,8 @@ impl<B: Serve> Shell<B> {
                 };
                 let mut ins = Vec::new();
                 op.inputs(&mut ins);
-                ins.iter().any(|v| {
-                    match boot.trace.values.get(v.0 as usize).map(|d| &d.def) {
+                ins.iter().any(
+                    |v| match boot.trace.values.get(v.0 as usize).map(|d| &d.def) {
                         Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
                         Some(Def::Bank(b)) => boot
                             .trace
@@ -2954,8 +2954,8 @@ impl<B: Serve> Shell<B> {
                             .get(*b as usize)
                             .is_some_and(|bank| bank.kind == BankKind::Adapter),
                         _ => false,
-                    }
-                })
+                    },
+                )
             });
             if runs_correction {
                 for class in region.mask.iter() {
@@ -12504,6 +12504,7 @@ mod held_tables {
             floor_slots: 1,
             name: format!("table{id}"),
             seated: None,
+            lendable: 0,
         }
     }
 

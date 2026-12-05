@@ -1833,6 +1833,119 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_hc_fold)],
 )
 
+# F4b. fused.hc_fold_pre_shifted & fused.hc_pre_shifted (Single-Pass mHC):
+# the fold, the streams' norm and projection in one launch (a threadgroup a
+# row's mix), then both gates and the sublayer input's norm in another (a
+# threadgroup a row). Decode-sized buckets only: every projection threadgroup
+# re-reads its row's streams, which a prefill's many rows leave to the
+# per-op kernels.
+_HC_SHIFTED_ROWS = 64
+
+def _metal_hc_shifted(call, dev, folds):
+    streams_slot = "residual" if folds else "streams"
+    if call.dtype(streams_slot) != dtype.bf16 or call.dtype("weight") != dtype.bf16:
+        return None
+    if call.dtype("plane") != dtype.f32 or call.dtype("prev") != dtype.f32:
+        return None
+    if folds and (call.dtype("x") != dtype.bf16 or call.dtype("post_in") != dtype.f32 or call.dtype("comb_in") != dtype.f32):
+        return None
+    for slot in ["scale", "base", "prev_scale", "prev_base"]:
+        if call.dtype(slot) != dtype.f32:
+            return None
+    rows = _rows(call)
+    if rows <= 0 or rows > _HC_SHIFTED_ROWS:
+        return None
+    fan = call.attr("streams", 0)
+    hidden = call.cols("y")
+    wide = call.cols(streams_slot)
+    # The kernels unroll over four streams (hc.metal's `HC_PRE_M`).
+    if fan != 4 or hidden <= 0 or wide != fan * hidden:
+        return None
+    mix_hc = 2 * fan + fan * fan
+    if call.cols("mixes") != mix_hc or call.rows("plane") != mix_hc or call.cols("plane") != wide:
+        return None
+    if call.cols("prev") < fan or call.cols("weight") != hidden:
+        return None
+    if folds and (call.cols("x") != hidden or call.cols("folded") != wide):
+        return None
+    project = launch(
+        source = "hc.metal",
+        entry = "hc_fold_norm_project_bfloat16" if folds else "hc_norm_project_bfloat16",
+        grid = [rows * mix_hc, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN(streams_slot),
+            IN("post_in"),
+            IN("comb_in"),
+            IN("plane", offset = False),
+            OUT("folded"),
+            OUT("mixes"),
+            i32_val(fan),
+            i32_val(hidden),
+            i32_val(mix_hc),
+            call.attr("mix_eps", 1e-6),
+        ],
+    )
+    gates = launch(
+        source = "hc.metal",
+        entry = "hc_gates_shifted_norm_bfloat16",
+        # Two threadgroups a row: the pre-mixed row and its norm; the gates.
+        grid = [2 * rows, 1, 1],
+        # `fused.rmsnorm`'s threadgroup at this width: its reduction order.
+        block = [_tg(hidden), 1, 1],
+        args = [
+            OUT("mixes"),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("prev"),
+            IN("prev_scale", offset = False),
+            IN("prev_base", offset = False),
+            OUT("folded") if folds else IN("streams"),
+            IN("weight", offset = False),
+            OUT("post"),
+            OUT("comb"),
+            OUT("y"),
+            i32_val(fan),
+            i32_val(hidden),
+            i32_val(call.cols("prev")),
+            call.attr("gate_eps", 1e-6),
+            call.attr("alpha", 2.0),
+            i32_val(call.attr("sinkhorn", 20)),
+            call.attr("prev_gate_eps", 1e-6),
+            call.attr("norm_eps", 1e-6),
+        ],
+    )
+    return plan(passes = [project, gates])
+
+def _metal_hc_fold_pre_shifted(call, dev):
+    return _metal_hc_shifted(call, dev, True)
+
+def _metal_hc_pre_shifted(call, dev):
+    return _metal_hc_shifted(call, dev, False)
+
+_HC_SHIFTED_ATTRS = ["mix_eps", "streams", "gate_eps", "alpha", "sinkhorn", "norm_eps", "prev_gate_eps"]
+
+kernel(
+    "fused.hc_fold_pre_shifted",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "residual", "post_in", "comb_in", "plane", "scale", "base", "prev", "prev_scale", "prev_base", "weight"],
+    outs = ["folded", "mixes", "post", "comb", "y"],
+    attrs = _HC_SHIFTED_ATTRS,
+    variants = [variant(when = {"residual.dtype": dtype.bf16}, configure = _metal_hc_fold_pre_shifted)],
+)
+
+kernel(
+    "fused.hc_pre_shifted",
+    target = "metal",
+    stage = "pre",
+    ins = ["streams", "plane", "scale", "base", "prev", "prev_scale", "prev_base", "weight"],
+    outs = ["mixes", "post", "comb", "y"],
+    attrs = _HC_SHIFTED_ATTRS,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _metal_hc_pre_shifted)],
+)
+
 # F5. fused.norm_gate
 def _metal_norm_gate(call, dev):
     dt = call.dtype("x")

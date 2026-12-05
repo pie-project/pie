@@ -32,8 +32,7 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
-    Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
-    ValueId,
+    Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty, ValueId,
 };
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
@@ -2128,7 +2127,24 @@ impl Run<'_> {
                 quant: None,
                 y,
             } => {
+                // A bank the tensor ranks cut by its experts is this rank's
+                // block of them, the blocks in rank order: a route another
+                // block holds makes a row of zeros, the ranks' rows summed
+                // after.
+                let by_experts = match self.trace.values[bank.0 as usize].def {
+                    Def::Weight(p) => matches!(
+                        self.trace.params[p as usize].shard,
+                        Split::Cut { axis: 0, .. }
+                    ),
+                    _ => false,
+                };
+                let rank = self
+                    .mesh
+                    .map(|m| m.tp_rank)
+                    .or_else(|| self.group.map(|g| g.rank))
+                    .unwrap_or(0);
                 let (xs, bank, r) = (self.floats(x)?, self.floats(bank)?, self.ints(routes)?);
+                let first = if by_experts { rank * bank.rows } else { 0 };
                 let count = r.rows * r.width;
                 let by_token = if xs.rows == count {
                     false
@@ -2146,9 +2162,11 @@ impl Run<'_> {
                     let Ok(e) = usize::try_from(e) else {
                         continue;
                     };
-                    if e >= bank.rows {
-                        return Err(format!("route to expert {e} of {}", bank.rows));
-                    }
+                    let e = match e.checked_sub(first) {
+                        Some(e) if e < bank.rows => e,
+                        _ if by_experts => continue,
+                        _ => return Err(format!("route to expert {e} of {}", bank.rows)),
+                    };
                     let row = xs.row(if by_token { route / r.width } else { route });
                     let plane = bank.row(e);
                     for (o, w) in out[route * n..(route + 1) * n]

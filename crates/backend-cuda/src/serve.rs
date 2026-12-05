@@ -1121,9 +1121,7 @@ impl Shell {
                     ),
                 });
             }
-            let addr = self
-                .pools
-                .slot_span(crate::store::layout::ADAPTER, slot)?;
+            let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
             crate::device::alloc::zero_span(addr, usize::try_from(slot_bytes).unwrap_or(0))?;
             crate::device::alloc::write_span(addr, bytes)?;
         }
@@ -1132,9 +1130,7 @@ impl Shell {
 
     fn point_landing(&mut self, landing: &AdapterLanding) -> Result<()> {
         for ((bank, _), &slot) in landing.planes.iter().zip(&landing.refs) {
-            let addr = self
-                .pools
-                .slot_span(crate::store::layout::ADAPTER, slot)?;
+            let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
             self.weights.point_adapter(bank, landing.id, Some(addr))?;
         }
         Ok(())
@@ -1206,9 +1202,7 @@ impl Shell {
         let id = landing.id;
         self.active_landings.entry(slots[0]).or_insert(key);
         for ((bank, _), &slot) in planes.iter().zip(slots) {
-            let addr = self
-                .pools
-                .slot_span(crate::store::layout::ADAPTER, slot)?;
+            let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
             self.weights.point_adapter(bank, id, Some(addr))?;
         }
         Ok(())

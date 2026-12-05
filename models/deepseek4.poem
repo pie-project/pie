@@ -38,6 +38,8 @@ SPECS = [
             # widened from its fp8, the Engram tables kept MXFP8 as released:
             # a few rows a token, read where they are held.
             schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
+            # ... with DSpark's head beside it.
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16, drafter = "dspark"),
             # V4.1's release as DeepSeek serves it: MXFP8 projections (32x32 blocks)
             # and MXFP4 experts, each against e4m3 activations in 1x32 blocks.
             schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
@@ -1405,7 +1407,7 @@ def model(c, deploy):
             w_dt, quant, banks_dt = dtype.u4g64, None, dtype.u4g64
         elif deploy.weights == [dtype.bf16, dtype.mxfp4] and deploy.drafter == None:
             w_dt, quant, banks_dt = dtype.bf16, None, dtype.mxfp4
-        elif deploy.weights == [dtype.u4g64, dtype.mxfp4] and deploy.drafter == None:
+        elif deploy.weights == [dtype.u4g64, dtype.mxfp4] and deploy.drafter in [None, "dspark"]:
             w_dt, quant, banks_dt, table_dt = dtype.u4g64, None, dtype.mxfp4, dtype.mxfp8
         elif (deploy.weights == [dtype.fp8b32a8g32, dtype.mxfp4a8g32]
               and deploy.drafter in [None, "dspark"]):
@@ -1630,7 +1632,7 @@ def checkpoints(m):
     def one(w, name):
         return struct(weight = w, names = [name], axis = None)
 
-    def joined(w, axis, names):
+    def many(w, axis, names):
         return struct(weight = w, names = names, axis = axis)
 
     def read_bank(reads, w, parts):
@@ -1727,7 +1729,7 @@ def checkpoints(m):
             reads.append(one(mtp.enorm.w, "aux.enorm.weight"))
             reads.append(one(mtp.hnorm.w, "aux.hnorm.weight"))
             reads.append(one(mtp.e_proj, "aux.e_proj.weight"))
-            reads.append(joined(mtp.h_proj, 0, ["aux.h_proj.weight"] * c.streams))
+            reads.append(many(mtp.h_proj, 0, ["aux.h_proj.weight"] * c.streams))
             layer_reads(mtp.block, lambda s: "aux.decoder." + s, reads)
             reads.append(one(mtp.hc_head.base, "aux.hc_head.base"))
             reads.append(one(mtp.hc_head.dynamic, "aux.hc_head.fn"))
@@ -1843,7 +1845,7 @@ def checkpoints(m):
             head_reads(reads, mtp.hc_head, "mtp.0.")
             reads.read(mtp.norm.w, "mtp.0.norm.weight")
 
-    def v41_block(reads, w, n, mlx):
+    def v41_block(reads, w, n, mlx, bank = read_bank):
         at = w.attn
         for mix, tag in [(w.attn_mix, "attn"), (w.mlp_mix, "ffn")]:
             name = lambda plane: n("{}_hc.{}".format(tag, plane)) if mlx else n("hc_{}_{}".format(tag, plane))
@@ -1893,9 +1895,9 @@ def checkpoints(m):
             reads.read(f.gate_up.up, n("ffn.switch_mlp.up_proj.weight"))
             reads.read(f.down, n("ffn.switch_mlp.down_proj.weight"))
         else:
-            read_bank(reads, f.gate_up.gate, [expert(e, "w1") for e in range(num_experts)])
-            read_bank(reads, f.gate_up.up, [expert(e, "w3") for e in range(num_experts)])
-            read_bank(reads, f.down, [expert(e, "w2") for e in range(num_experts)])
+            bank(reads, f.gate_up.gate, [expert(e, "w1") for e in range(num_experts)])
+            bank(reads, f.gate_up.up, [expert(e, "w3") for e in range(num_experts)])
+            bank(reads, f.down, [expert(e, "w2") for e in range(num_experts)])
         reads.read(f.shared.gate, n("ffn.shared_experts.gate_proj.weight" if mlx else "ffn.shared_experts.w1.weight"))
         reads.read(f.shared.up, n("ffn.shared_experts.up_proj.weight" if mlx else "ffn.shared_experts.w3.weight"))
         reads.read(f.shared.down, n("ffn.shared_experts.down_proj.weight" if mlx else "ffn.shared_experts.w2.weight"))
@@ -1908,33 +1910,58 @@ def checkpoints(m):
             reads.read_over(e.q_weight, n("engram.q_weight"), lambda x: x.bias(-1.0))
             reads.read_over(e.k_weight, n("engram.k_weight"), lambda x: x.bias(-1.0))
 
-    def read_v41(reads, m, mlx):
-        reads.read(m.embed, "model.embed_tokens.weight" if mlx else "embed.weight")
+    def owned(reads):
+        """`reads` for the planes an artifact already holds: each weight as the
+        artifact lays it, whatever the release named it."""
+        legs = {}
+
+        def own(w, name = None, over = None):
+            # The join a weight is a leg of, if any.
+            j = joined(w.name)
+            if j == None:
+                reads.read_own(w)
+                return
+            # A joined weight's legs are held once, as the join.
+            legs[w.name] = w
+            if all([leg in legs for leg in j.legs]):
+                reads.read_own(join([legs[leg] for leg in j.legs], j.name, axis = j.axis))
+
+        return struct(read = own, read_over = own)
+
+    def read_v41(reads, m, mlx, onto = False):
+        # Onto an artifact, the trunk is the artifact's own and only the head
+        # is read (from its overlay).
+        trunk = owned(reads) if onto else reads
+        bank = (lambda r, w, parts: r.read(w)) if onto else read_bank
+        trunk.read(m.embed, "model.embed_tokens.weight" if mlx else "embed.weight")
         if m.head != None:
-            reads.read(m.head, "lm_head.weight" if mlx else "head.weight")
-        reads.read(m.final_norm.w, "model.norm.weight" if mlx else "norm.weight")
+            trunk.read(m.head, "lm_head.weight" if mlx else "head.weight")
+        trunk.read(m.final_norm.w, "model.norm.weight" if mlx else "norm.weight")
         if m.token_map != None:
-            if not has("engram.token_map"):
+            if not onto and not has("engram.token_map"):
                 fail("`{}`: Engram hashes tokenizer-compressed ids, and this checkpoint carries no `engram.token_map`; write it beside the weights first (bench/engram_token_map.py in pie-project/benchmarks builds it)".format(m.token_map.name))
-            reads.read(m.token_map, "engram.token_map")
+            trunk.read(m.token_map, "engram.token_map")
 
         for l, w in enumerate(m.layers):
-            v41_block(reads, w, lambda s: ("model.layers.{}.{}" if mlx else "layers.{}.{}").format(l, s), mlx)
+            v41_block(trunk, w, lambda s: ("model.layers.{}.{}" if mlx else "layers.{}.{}").format(l, s), mlx, bank)
 
         ds = m.dspark
         if ds != None:
             if mlx:
                 fail("the DSpark head is read from DeepSeek's release only")
-            if not has("mtp.0.main_proj.weight"):
+            # The head in the release itself, or overlaid onto an artifact
+            # (`--aux`, its planes under `aux.`).
+            mtp = "mtp" if has("mtp.0.main_proj.weight") else "aux.mtp"
+            if not has(mtp + ".0.main_proj.weight"):
                 fail("this deployment declares a DSpark head, and the checkpoint holds no `mtp.0.main_proj`")
-            reads.read(ds.main_proj, "mtp.0.main_proj.weight")
-            reads.read(ds.main_norm.w, "mtp.0.main_norm.weight")
+            reads.read(ds.main_proj, mtp + ".0.main_proj.weight")
+            reads.read(ds.main_norm.w, mtp + ".0.main_norm.weight")
             for st_idx, w in enumerate(ds.stages):
-                v41_block(reads, w, lambda name: "mtp.{}.{}".format(st_idx, name), False)
+                v41_block(reads, w, lambda name: "{}.{}.{}".format(mtp, st_idx, name), False)
             last = len(ds.stages) - 1
-            reads.read(ds.norm.w, "mtp.{}.norm.weight".format(last))
-            reads.read(ds.markov_embed, "mtp.{}.markov_head.embed.weight".format(last))
-            reads.read(ds.markov_head, "mtp.{}.markov_head.head.weight".format(last))
+            reads.read(ds.norm.w, "{}.{}.norm.weight".format(mtp, last))
+            reads.read(ds.markov_embed, "{}.{}.markov_head.embed.weight".format(mtp, last))
+            reads.read(ds.markov_head, "{}.{}.markov_head.head.weight".format(mtp, last))
 
     def v41_mlx(reads, m):
         if not has("model.layers.0.ffn.switch_mlp.gate_proj.weight"):
@@ -2035,6 +2062,13 @@ def checkpoints(m):
                 map = [],
                 recognizes = lambda chk: has("model.layers.0.ffn.switch_mlp.gate_proj.weight"),
                 extra = v41_mlx,
+            ),
+            # An artifact with DSpark's head overlaid (`pie model import --aux`).
+            checkpoint(
+                "hf",
+                map = [],
+                recognizes = lambda chk: has("aux.mtp.0.main_proj.weight") and not has("embed.weight"),
+                extra = lambda reads, m: read_v41(reads, m, False, onto = True),
             ),
         ]
     return [

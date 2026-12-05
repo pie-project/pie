@@ -432,7 +432,15 @@ METAL_FUNC void qmv_codec_impl(
   const int sel = row * slots_per_row + slot;
   if (ROUTED) {
 
+    // A dropped route (no expert, or one another rank holds) lands a zero
+    // row: a sum over the routes reads it as no term.
     if (expert_ids[sel] < 0) {
+      device T* y_row = y + sel * out_vec_size + out_row;
+      if (simd_lid == 0) {
+        for (int r = 0; r < results_per_simdgroup && out_row + r < out_vec_size; r++) {
+          y_row[r] = T(0);
+        }
+      }
       return;
     }
     // Each expert's planes where the bank lays them, or where the weight

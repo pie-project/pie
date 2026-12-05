@@ -161,11 +161,7 @@ pub fn bank_select(
     let out_i = stated(OP, out_width)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(
-            LORA,
-            &format!("::pie::linear::bank_select<{t}>"),
-        ))
-        .apply(Launch::grid(
+        Fire::at(kernel(LORA, &format!("::pie::linear::bank_select<{t}>"))).apply(Launch::grid(
             [out_width.div_ceil(BLOCK), rows, 1],
             [BLOCK, 1, 1],
         )),
@@ -199,11 +195,16 @@ pub fn bank_gather(
     let width_i = stated(OP, width)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(
-            LORA,
-            &format!("::pie::linear::bank_gather<{t}>"),
-        ))
-        .apply(Launch::grid([width.div_ceil(BLOCK), rows, 1], [BLOCK, 1, 1])),
-        &[routes.arg(), bank.arg(), y_out.arg(), width_i.arg(), ctx.stage()],
+        Fire::at(kernel(LORA, &format!("::pie::linear::bank_gather<{t}>"))).apply(Launch::grid(
+            [width.div_ceil(BLOCK), rows, 1],
+            [BLOCK, 1, 1],
+        )),
+        &[
+            routes.arg(),
+            bank.arg(),
+            y_out.arg(),
+            width_i.arg(),
+            ctx.stage(),
+        ],
     )
 }

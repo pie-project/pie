@@ -18,7 +18,7 @@ use engine::chunk::{Evacuation, Growth};
 use engine::fire::{FoldLen, Lineage, WindowFold};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Trace};
+use poem_ir::Trace;
 
 const PAGE: u32 = 16;
 const CONTEXT: u32 = 256;
@@ -65,10 +65,7 @@ pub(super) fn write_serving(path: &Path, trace: &Trace) {
 /// `trace`'s checkpoint planes seeded by name, by name.
 pub(super) fn seeded(trace: &Trace) -> Vec<(String, Vec<u64>, ztensor::Leaf, Vec<u8>)> {
     let mut out = Vec::new();
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     // A packed plane's scales and zero points are made with it when the
     // import quantizes it: the container holds none of their own.
     let made: std::collections::BTreeSet<String> = planes
@@ -192,10 +189,12 @@ pub(super) fn deployed_fixture(name: &str) -> Fixture {
         .or_else(|| poem_compiler::catalog::repository().parse(name))
         .unwrap_or_else(|| panic!("no package spells `{name}`"))
         .trace(Platform::Metal);
-    let encoded = trace
-        .params
-        .iter()
-        .any(|param| packed(param.dtype));
+    deployed_fixture_of(trace, name)
+}
+
+/// [`deployed_fixture`] of `trace`, its files written under `name`.
+pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
+    let encoded = trace.params.iter().any(|param| packed(param.dtype));
     if !encoded {
         return fixture_from(trace, name);
     }

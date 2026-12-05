@@ -374,15 +374,15 @@ impl<'c> Run<'c> {
         op: &'static str,
         l: &mut crate::lower::Lower<'_, '_>,
     ) -> Result<crate::lower::stablehlo::tensor::Operand, crate::lower::stablehlo::Error> {
-        let (pool, plane, starts) = self.adapter_plane(bank).ok_or_else(|| {
-            crate::lower::stablehlo::Error::Backend {
-                op,
-                detail: "an adapter bank this fire binds no adapter planes for: an \
+        let (pool, plane, starts) =
+            self.adapter_plane(bank)
+                .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
+                    op,
+                    detail: "an adapter bank this fire binds no adapter planes for: an \
                          adapter's planes lie in the pool's Adapter slots and a fire \
                          reads only its own lanes' adapters"
-                    .to_string(),
-            }
-        })?;
+                        .to_string(),
+                })?;
         let pool_v = l.read(pool)?;
         let starts_v = l.read(starts)?;
         let f = l.f();

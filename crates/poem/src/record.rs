@@ -251,14 +251,7 @@ impl Recorder {
         for plane in w.planes() {
             let name = format!("{}{}", w.name, plane.suffix);
             let shard = restated(&w.shard, &w.shape, &plane.shape, &name);
-            let index = intern(
-                &mut p,
-                name,
-                plane.shape,
-                shard,
-                plane.dtype,
-                w.layout,
-            );
+            let index = intern(&mut p, name, plane.shape, shard, plane.dtype, w.layout);
             first.get_or_insert(index);
         }
         let first = first.expect("a weight stores at least one plane");

@@ -39,6 +39,7 @@ impl Mapping {
 
     pub fn of_file(file: std::fs::File, named: PathBuf) -> Result<Arc<Mapping>> {
         let what = || named.display().to_string();
+        unread_ahead(&file);
         let len = file
             .metadata()
             .map_err(|why| Fault::Mapped {
@@ -415,6 +416,29 @@ fn prefault(map: &Mapping, planes: &[(&str, u64, u64)]) {
             started.elapsed().as_secs_f64()
         );
     }
+}
+
+/// The file is read apart from its pages only by the fills a cache seats
+/// (`FileFills::read`), each for exactly the bytes it seats, scattered
+/// across the file: the kernel is told to read nothing ahead of them and to
+/// keep none of them, so no speculative read queues ahead of the next fill
+/// on the device and the pages the fill copied out do not crowd memory.
+/// Advice only: where the kernel refuses it, reads stay correct.
+fn unread_ahead(file: &std::fs::File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fcntl` on a descriptor the file owns, with integer
+        // arguments; it reads and writes no memory of ours.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::fcntl(fd, libc::F_RDAHEAD, 0);
+            libc::fcntl(fd, libc::F_NOCACHE, 1);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = file;
 }
 
 #[cfg(test)]

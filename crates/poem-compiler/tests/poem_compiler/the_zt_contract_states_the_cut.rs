@@ -228,11 +228,7 @@ fn one_entry_per_plan_param_under_the_plans_own_names() {
 
     for one in stated() {
         let supply = published(&one.contract);
-        let demand: BTreeSet<&str> = one
-            .params
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
+        let demand: BTreeSet<&str> = one.params.iter().map(|p| p.name.as_str()).collect();
         let named: BTreeSet<&str> = supply.keys().copied().collect();
         for name in demand.symmetric_difference(&named) {
             faults.push(format!(

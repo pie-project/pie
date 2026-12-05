@@ -628,6 +628,7 @@ impl ShardGroup {
         }
 
         verify_kernel_consensus_digest(&spec, &facts)?;
+        agree_weight_loans(&spec, &shards)?;
 
         Ok(Self {
             spec,
@@ -661,6 +662,20 @@ impl ShardGroup {
             loaded.caps.frames_in_flight = loaded.caps.frames_in_flight.max(self.spec.wave_depth);
             loaded.caps.limits.dispatch_depth =
                 loaded.caps.limits.dispatch_depth.max(self.spec.wave_depth);
+        }
+        // A block drafter lies on the stage its head does (a pipeline's
+        // last): the group drafts as that stage states, whichever shard owns
+        // the plan.
+        if loaded.caps.draft_block == 0
+            && let Some(drafter) = self
+                .facts
+                .values()
+                .map(|f| &f.loaded.caps)
+                .find(|caps| caps.draft_block > 0)
+        {
+            loaded.caps.draft_block = drafter.draft_block;
+            loaded.caps.draft_mask_token = drafter.draft_mask_token;
+            loaded.caps.draft_proposals_from = drafter.draft_proposals_from;
         }
         if self.facts.len() > 1 {
             let (orig_tok, orig_lanes) =
@@ -1890,6 +1905,62 @@ fn verify_kernel_consensus_digest(
     Ok(())
 }
 
+/// The ranks of one tensor-parallel stage fire in lockstep, so the one whose
+/// own weight caches the shard pool lends least sets the pace: each rank's
+/// loan is cut to the least of its stage's (`ShardMutation::CapWeightLoan`),
+/// and the room the others free stays theirs for kv. A stage where a rank
+/// cannot say what it lends is left as it is.
+fn agree_weight_loans(spec: &ShardGroupSpec, shards: &BTreeMap<u32, Shard>) -> Result<()> {
+    for stage in &spec.stages {
+        if stage.members.len() < 2 {
+            continue;
+        }
+        let ask = |id: u32, cap: Option<u64>| -> Result<Option<u64>> {
+            let Some(shard) = shards.get(&id) else {
+                return Ok(None);
+            };
+            Ok(
+                match shard
+                    .apply(vec![ShardMutation::CapWeightLoan(cap)])?
+                    .results
+                    .first()
+                {
+                    Some(ApplyResult::U64(bytes)) => Some(*bytes),
+                    _ => None,
+                },
+            )
+        };
+        let mut lent = Vec::with_capacity(stage.members.len());
+        for member in &stage.members {
+            match ask(member.shard_id, None)? {
+                Some(bytes) => lent.push((member.shard_id, bytes)),
+                None => break,
+            }
+        }
+        if lent.len() < stage.members.len() {
+            continue;
+        }
+        let least = lent.iter().map(|&(_, bytes)| bytes).min().unwrap_or(0);
+        if lent.iter().all(|&(_, bytes)| bytes == least) {
+            continue;
+        }
+        for &(id, bytes) in &lent {
+            if bytes > least {
+                let after = ask(id, Some(least))?;
+                tracing::info!(
+                    shard = id,
+                    lent = bytes,
+                    after = ?after,
+                    least,
+                    "shard group: a tensor-parallel rank's weight-cache loan is cut to its \
+                     stage's least, the pace its ranks fire at"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2782,6 +2853,158 @@ mod tests {
                 "tp2 group.live()"
             );
         }
+    }
+
+    #[test]
+    fn the_ranks_of_a_tensor_parallel_stage_are_lent_the_least_of_their_loans() {
+        struct Lending {
+            lent: u64,
+            asked: Arc<Mutex<Vec<Option<u64>>>>,
+        }
+        impl engine::wire::Backend for Lending {
+            fn kind(&self) -> &str {
+                "cpu"
+            }
+            fn open(&mut self, _: ShardLoadPlan) -> Result<ShardFacts> {
+                Ok(ShardFacts {
+                    kind: "cpu".into(),
+                    page_size: 16,
+                    loaded: engine::load::Loaded {
+                        caps: crate::tests::test_caps(),
+                        facts: engine::load::LoadFacts::default(),
+                    },
+                    device_facts: None,
+                    readout_facts: engine::program::ReadoutFacts::default(),
+                    fire_ceiling: None,
+                    tap_groups: None,
+                    cover_fingerprint: None,
+                    kernel_consensus_digest: None,
+                    committed_covers: Vec::new(),
+                    skips_measuring: true,
+                    measured_at_load: Vec::new(),
+                    asynchronous: false,
+                    disk_kv_tier: false,
+                    supports_programs: false,
+                    supports_channels: false,
+                    channel_hold_policy: engine::wire::ChannelHoldPolicy::None,
+                    supports_peers: false,
+                    supports_taps: false,
+                    supports_vm_memory: false,
+                    vm_swap_pages: 0,
+                    shard_layout: None,
+                })
+            }
+            fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {
+                let results = m
+                    .into_iter()
+                    .map(|m| match m {
+                        ShardMutation::CapWeightLoan(cap) => {
+                            self.asked.lock().unwrap().push(cap);
+                            if let Some(cap) = cap {
+                                self.lent = self.lent.min(cap);
+                            }
+                            ApplyResult::U64(self.lent)
+                        }
+                        _ => ApplyResult::Unit,
+                    })
+                    .collect();
+                Ok(engine::wire::ApplyAck { results })
+            }
+            fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+                Ok(FrameAck {
+                    frame_id: p.frame_id,
+                    steps: vec![FireTicket::default(); p.steps.len()],
+                    refused: Vec::new(),
+                    live_tallies: Vec::new(),
+                })
+            }
+            fn set_event_sink(&mut self, _: engine::wire::EventSink) {}
+        }
+        let plan = ShardGroupPlan {
+            replica_id: 0,
+            mesh: MeshDims {
+                dp: 1,
+                ep: 1,
+                pp: 1,
+                tp: 2,
+            },
+            wave_depth: 1,
+            comm: comm::CommConfig::default(),
+            stages: vec![StageAssignment {
+                pp_stage: 0,
+                tp_size: 2,
+                layer_start: 0,
+                layer_end: 2,
+                shard_ids: vec![0, 1],
+                backend_kind: "cpu".into(),
+            }],
+        };
+        let load_plan = |tp_rank| ShardLoadPlan {
+            handshake: engine::wire::ShardHandshake::default(),
+            coord: ShardCoord {
+                tp_rank,
+                tp_size: 2,
+                pp_size: 1,
+                ..ShardCoord::default()
+            },
+            request: LoadRequest {
+                trace: poem_ir::Trace {
+                    name: "t".into(),
+                    platform: poem_ir::Platform::Cuda,
+                    params: vec![],
+                    caches: vec![],
+                    banks: vec![],
+                    ragged_axes: vec![],
+                    cover_hints: vec![],
+                    covers: vec![],
+                    values: vec![],
+                    nodes: vec![],
+                    outputs: vec![],
+                    drafter: None,
+                    facts: poem_ir::Facts::default(),
+                    inputs: vec![],
+                },
+                checkpoint: engine::load::Checkpoint::None,
+                budgets: engine::load::Budgets::default(),
+                residency: engine::load::Residency::default(),
+                ordinal: 0,
+                frames_in_flight: 1,
+                steps: engine::StepRules::default(),
+            },
+            comm: comm::CommConfig::default(),
+            global_analysis: None,
+        };
+        let (big, small) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        ShardGroup::open(
+            &plan,
+            BTreeMap::from([(0, load_plan(0)), (1, load_plan(1))]),
+            BTreeMap::from([
+                (
+                    0,
+                    Shard::local(Box::new(Lending {
+                        lent: 58 << 30,
+                        asked: Arc::clone(&big),
+                    })),
+                ),
+                (
+                    1,
+                    Shard::local(Box::new(Lending {
+                        lent: 31 << 30,
+                        asked: Arc::clone(&small),
+                    })),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(*big.lock().unwrap(), vec![None, Some(31 << 30)]);
+        assert_eq!(
+            *small.lock().unwrap(),
+            vec![None],
+            "the least is left as it is"
+        );
     }
 
     #[test]

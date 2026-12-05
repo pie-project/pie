@@ -100,3 +100,87 @@ pub fn topk(
         ],
     )
 }
+
+/// DSpark's Markov walk over a drafted block's readouts
+/// (`sampling.markov_walk`): a depth a pass, each readout at the depth biased
+/// by `head . embed[t]` of the token its block's previous readout picked (at
+/// depth 0, its own), then its biased row's argmax landed in `picks` for the
+/// next depth to read. A readout outside any block keeps its row and picks -1.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_walk(
+    ctx: &Ctx<'_>,
+    logits: Tensor,
+    tokens: Tensor,
+    positions: Tensor,
+    ends: Tensor,
+    embed: Tensor,
+    head: Tensor,
+    block: u32,
+    biased: Tensor,
+    picks: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "sampling.markov_walk";
+    const RANK: u32 = 256;
+    const ROWS_PER_GROUP: u32 = 64;
+    let (bias, pick) = dtype_dispatch!(OP, logits.dtype, {
+        Bf16 => ("markov_bias_bfloat16", "markov_pick_bfloat16"),
+        F32 => ("markov_bias_float32", "markov_pick_float32"),
+    });
+    if biased.dtype != logits.dtype || picks.dtype != Dtype::I32 || picks.rows != logits.rows {
+        return Err(refuse(
+            OP,
+            "the biased logits are the logits' element, a pick i32 a readout",
+        ));
+    }
+    if embed.dtype != Dtype::Bf16 || head.dtype != Dtype::Bf16 {
+        return Err(refuse(OP, "the Markov embeddings and head are bf16"));
+    }
+    if embed.width != RANK || head.width != RANK || head.rows != logits.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "a rank-{RANK} head over the logits' {} columns, not [{}, {}] and [{}, {}]",
+                logits.width, embed.rows, embed.width, head.rows, head.width
+            ),
+        ));
+    }
+    let readouts = nonzero(OP, "readouts", logits.rows)?;
+    let steps = nonzero(OP, "the block's rows", block)?;
+    let vocab = nonzero(OP, "the vocabulary", logits.width)?;
+    let groups = vocab.div_ceil(ROWS_PER_GROUP);
+    let steps_arg = stated(OP, steps)?;
+    for step in 0..steps {
+        let step = stated(OP, step)?;
+        ctx.fire(
+            Fire::at("sampling/markov_walk.metal", bias)
+                .apply(Grid::of([groups * 256, readouts, 1], [256, 1, 1])),
+            &[
+                logits.arg(),
+                tokens.arg(),
+                positions.arg(),
+                ends.arg(),
+                embed.arg(),
+                head.arg(),
+                biased.arg_mut(),
+                picks.arg(),
+                stated(OP, vocab)?.arg(),
+                steps_arg.arg(),
+                step.arg(),
+            ],
+        )?;
+        ctx.fire(
+            Fire::at("sampling/markov_walk.metal", pick)
+                .apply(Grid::of([1024, readouts, 1], [1024, 1, 1])),
+            &[
+                biased.arg(),
+                positions.arg(),
+                ends.arg(),
+                picks.arg_mut(),
+                stated(OP, vocab)?.arg(),
+                steps_arg.arg(),
+                step.arg(),
+            ],
+        )?;
+    }
+    Ok(())
+}

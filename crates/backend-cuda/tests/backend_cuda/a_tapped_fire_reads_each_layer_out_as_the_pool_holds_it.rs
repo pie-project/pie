@@ -8,7 +8,7 @@ use backend_cuda::{Lane, Seated, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Trace};
+use poem_ir::Trace;
 
 const PAGE: u32 = 16;
 const CONTEXT: u32 = 256;
@@ -25,10 +25,7 @@ impl Drop for Scratch {
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer =
         ztensor::Writer::create(path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let count: usize = param.shape.iter().product::<u64>() as usize;

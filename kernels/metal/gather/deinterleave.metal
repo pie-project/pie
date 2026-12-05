@@ -87,3 +87,6 @@ template <typename T>
 instantiate_place_cols(bfloat16, bfloat)
 
 instantiate_place_cols(float32, float)
+
+// Integer columns (a router's routes read back to the host) land bit for bit.
+instantiate_place_cols(int32, int)

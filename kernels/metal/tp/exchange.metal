@@ -2,6 +2,9 @@
 // (backend-metal `tp`): every rank's slots lie `[rank][slot]` in one buffer
 // bound from the exchange's parity. Sums run in rank order and accumulate in
 // f32, so every rank lands the same bits.
+// `coherent(system)` and the system scope are behind Metal's internals
+// pragma (as in MLX's `fence.metal`): the host-read fence below needs both.
+#pragma METAL internals : enable
 #include <metal_stdlib>
 using namespace metal;
 
@@ -108,3 +111,70 @@ template [[host_name("tp_gather_uint32")]] [[kernel]] void tp_gather<uint>(
     const device uint*, device uint*, const constant uint&,
     const constant uint&, const constant uint&, const constant uint&,
     const constant uint&, uint2);
+
+// A host read's handoff without the command buffer's completion (backend-metal
+// `Run::host_read`): `host_coherent` rewrites the words the host is about to
+// read through a system-coherent pointer, and `host_fence`, ordered after it
+// by reading the same words, publishes `value` to a word the host spins on.
+// A buffer's completion was seen reported ~700 ms after the GPU ran its last
+// command in a fifth of a pipeline stage's fires.
+#ifndef __METAL_MEMORY_SCOPE_SYSTEM__
+#define __METAL_MEMORY_SCOPE_SYSTEM__ 3
+#endif
+constexpr constant thread_scope host_scope = static_cast<thread_scope>(__METAL_MEMORY_SCOPE_SYSTEM__);
+
+[[kernel]] void host_coherent(
+    volatile coherent(system) device uint* x [[buffer(0)]],
+    const constant uint& n [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+  if (i < n) {
+    x[i] = x[i];
+  }
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+}
+
+[[kernel]] void host_fence(
+    const device uint* after [[buffer(0)]],
+    volatile coherent(system) device uint* word [[buffer(1)]],
+    const constant uint& value [[buffer(2)]]) {
+  (void)after;
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+  word[0] = value;
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+}
+
+// The GPU's half of a host-bridged collective's landing (MLX fast synch's
+// wait): one thread spins until the host stores `value` (or later, wrapping)
+// to `landed`, a running kernel seeing the host's store through the
+// system-coherent pointer in under a microsecond. The buffer is never ended
+// for the host: the work after this runs the moment the host's half lands.
+// `after` orders it behind the publish its host half answers.
+[[kernel]] void host_await(
+    const device uint* after [[buffer(0)]],
+    volatile coherent(system) device uint* landed [[buffer(1)]],
+    const constant uint& value [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+  (void)after;
+  if (i != 0) {
+    return;
+  }
+  while (int(landed[0] - value) < 0) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+  }
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+}
+
+// `n` words the host wrote to `src` into `dst`, read through a
+// system-coherent pointer: no line an earlier exchange left in a GPU cache is
+// read in place of the host's bytes. `landed` orders it behind the await.
+[[kernel]] void host_take(
+    volatile coherent(system) const device uint* src [[buffer(0)]],
+    device uint* dst [[buffer(1)]],
+    const constant uint& n [[buffer(2)]],
+    const device uint* landed [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+  (void)landed;
+  if (i < n) {
+    dst[i] = src[i];
+  }
+}

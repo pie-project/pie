@@ -46,9 +46,20 @@ pub struct ShardArgs {
     /// point-to-point TB5 links, e.g. `--comm-advertise 10.0.1.2 --comm-advertise 10.0.2.2`).
     #[arg(long = "comm-advertise", value_name = "IP")]
     pub comm_advertise: Vec<String>,
+
+    /// This machine's device memory budget in bytes: a load takes no more of
+    /// the device than it, whatever budget the coordinator states (the
+    /// lesser of the two binds). The device is this machine's, so its
+    /// budget is stated here.
+    #[arg(long, value_name = "BYTES")]
+    pub budget_device: Option<u64>,
 }
 
-pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Result<ExitCode> {
+pub async fn run_shard(
+    global: crate::args::GlobalArgs,
+    diag: Option<String>,
+    args: ShardArgs,
+) -> Result<ExitCode> {
     let ctx = crate::daemon::init(
         crate::daemon::BootSpec::pie().version(env!("CARGO_PKG_VERSION")),
         global,
@@ -66,6 +77,8 @@ pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Resu
         home: crate::paths::pie_home(),
         data_port: args.comm_port,
         comm_advertise: args.comm_advertise,
+        diagnostics: diag,
+        budget_device: args.budget_device,
     };
 
     let server = server::shard_host::start(cfg)?;

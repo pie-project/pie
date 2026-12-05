@@ -72,10 +72,7 @@ fn bf16_bits_to_f32(b: u16) -> f32 {
 
 fn write_checkpoint(path: &Path, trace: &Trace) -> std::collections::HashMap<String, Vec<f32>> {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     let mut host_map = std::collections::HashMap::with_capacity(planes.len());
     for param in planes {

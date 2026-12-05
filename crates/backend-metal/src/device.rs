@@ -2,6 +2,7 @@ pub mod alloc;
 pub mod ctx;
 pub mod elastic;
 pub mod handles;
+pub(crate) mod host_service;
 #[cfg(target_vendor = "apple")]
 mod iokit;
 pub mod library;

@@ -628,9 +628,34 @@ fn overlay_onto_artifact(
     }
     refuse_a_decode_of_packed_codes(deployment, &contract, &metadata)?;
 
+    // The head's tensors: those read from the overlay alone, directly or
+    // through the contract's own intermediates (a widened plane quantized
+    // after, say) that are the head's themselves.
+    let head: BTreeSet<&str> = {
+        let mut head = BTreeSet::new();
+        loop {
+            let before = head.len();
+            for tensor in &contract.tensors {
+                let sources = tensor.expr.sources();
+                let outputs = tensor.expr.outputs();
+                if (!sources.is_empty() || !outputs.is_empty())
+                    && sources.iter().all(|name| name.starts_with(AUX_PREFIX))
+                    && outputs.iter().all(|name| head.contains(name))
+                {
+                    head.insert(tensor.name.as_str());
+                }
+            }
+            if head.len() == before {
+                break head;
+            }
+        }
+    };
     let is_head = |expr: &Expr| {
         let sources = expr.sources();
-        !sources.is_empty() && sources.iter().all(|name| name.starts_with(AUX_PREFIX))
+        let outputs = expr.outputs();
+        (!sources.is_empty() || !outputs.is_empty())
+            && sources.iter().all(|name| name.starts_with(AUX_PREFIX))
+            && outputs.iter().all(|name| head.contains(name))
     };
     let landing = checkpoint::plan::compile(&metadata, &contract, decode_target())
         .map_err(|err| anyhow!("{deployment}: the contract does not fit this artifact: {err}"))?;

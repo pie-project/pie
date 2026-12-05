@@ -59,6 +59,8 @@ pub struct ShardCore<D: DeviceDriver> {
     vm_pool: crate::vm_pool::VmPool,
     auth_token: Option<String>,
     checkpoint_override: Option<std::path::PathBuf>,
+    /// This machine's device budget ([`Self::with_device_budget`]).
+    device_budget: Option<u64>,
     blob_cache_dir: Option<std::path::PathBuf>,
     multi_shard: bool,
     stated_steps: engine::StatedSteps,
@@ -69,6 +71,18 @@ pub struct ShardCore<D: DeviceDriver> {
     supports_programs: bool,
     supports_channels: bool,
     page_size: u32,
+    /// What the engine was last told of work in flight
+    /// ([`engine::Engine::hold_warm`]).
+    warm: bool,
+}
+
+/// The budget a load takes: the coordinator's `stated` and this machine's
+/// `own`, the lesser where both are stated, either where one is.
+fn lesser_budget(stated: Option<u64>, own: Option<u64>) -> Option<u64> {
+    match (stated, own) {
+        (Some(stated), Some(own)) => Some(stated.min(own)),
+        (stated, own) => stated.or(own),
+    }
 }
 
 impl<D: DeviceDriver> ShardCore<D> {
@@ -82,8 +96,10 @@ impl<D: DeviceDriver> ShardCore<D> {
             vm_pool: crate::vm_pool::VmPool::new(),
             auth_token: None,
             checkpoint_override: None,
+            device_budget: None,
             blob_cache_dir: None,
             multi_shard: false,
+            warm: false,
             stated_steps: engine::StatedSteps::default(),
             shard_layout: None,
             asynchronous: false,
@@ -105,6 +121,20 @@ impl<D: DeviceDriver> ShardCore<D> {
     pub fn with_checkpoint_override(mut self, path: std::path::PathBuf) -> Self {
         self.checkpoint_override = Some(path);
         self
+    }
+
+    /// This machine's device budget: every load, and every budget the
+    /// runtime moves later, takes the lesser of it and the coordinator's.
+    /// A cluster's machines differ; each states what its own device gives.
+    #[must_use]
+    pub fn with_device_budget(mut self, bytes: u64) -> Self {
+        self.device_budget = Some(bytes);
+        self
+    }
+
+    /// `stated` bounded by this machine's own budget, where it states one.
+    fn own_budget(&self, stated: Option<u64>) -> Option<u64> {
+        lesser_budget(stated, self.device_budget)
     }
 
     #[must_use]
@@ -469,9 +499,13 @@ impl<D: DeviceDriver> ShardCore<D> {
                 device_bytes,
                 yield_ratio,
             } => {
+                let device_bytes = self.own_budget(device_bytes);
                 self.run_vm(|vm, d, evs| vm.update_budget(d, device_bytes, yield_ratio, evs))?;
                 Ok(ApplyResult::Unit)
             }
+            ShardMutation::CapWeightLoan(cap) => Ok(ApplyResult::U64(
+                self.run_vm(|vm, d, _| vm.cap_weight_loan(d, cap))?,
+            )),
         }
     }
 }
@@ -710,6 +744,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             .verify(&engine::wire::ShardHandshake::default())?;
         self.install_sinks();
         self.multi_shard = plan.coord.pp_size > 1 || plan.coord.tp_size > 1;
+        plan.request.residency.device.budget =
+            self.own_budget(plan.request.residency.device.budget);
         if let Some(ckpt) = &self.checkpoint_override {
             plan.request.checkpoint = engine::load::Checkpoint::Path(ckpt.clone());
         } else if let engine::load::Checkpoint::Remote {
@@ -918,6 +954,11 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         if let Some(event) = self.vm_pool.capacity_event_if_changed() {
             self.emit(event);
         }
+        let warm = self.vm_pool.holds_pinned_records();
+        if warm != self.warm {
+            self.warm = warm;
+            self.driver.hold_warm(warm);
+        }
         Ok(ApplyAck { results })
     }
 
@@ -980,6 +1021,10 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         self.driver.host_room()
     }
 
+    fn fire_ceiling(&self) -> Option<engine::load::FireCeiling> {
+        self.driver.fire_ceiling()
+    }
+
     fn committed_covers_static(&self) -> &'static [&'static str] {
         self.driver.committed_covers()
     }
@@ -992,6 +1037,24 @@ mod tests {
     use super::*;
     use engine::fire::{FrameId, FrameTicket};
     use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+    #[test]
+    fn a_machines_own_budget_bounds_the_coordinators() {
+        let gib = 1u64 << 30;
+        // m64 states 40 GiB; the coordinator's 78 GiB (sized for the 128 GB
+        // stage) does not lift it, and a smaller one still binds.
+        assert_eq!(
+            lesser_budget(Some(78 * gib), Some(40 * gib)),
+            Some(40 * gib)
+        );
+        assert_eq!(
+            lesser_budget(Some(30 * gib), Some(40 * gib)),
+            Some(30 * gib)
+        );
+        assert_eq!(lesser_budget(None, Some(40 * gib)), Some(40 * gib));
+        assert_eq!(lesser_budget(Some(78 * gib), None), Some(78 * gib));
+        assert_eq!(lesser_budget(None, None), None);
+    }
 
     #[derive(Debug)]
     struct MirrorProbe(Arc<[AtomicU64; 2]>);

@@ -266,6 +266,10 @@ constant constexpr uint kMixGates = kGroupRoutes;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  // A dropped route (no expert, or one another rank holds) sits in no tile:
+  // the first tile's first group marks it so `moe_sg_combine` adds no term.
+  if (tile == 0 && group.y == 0 && lid < n && uint(staged[lid]) >= min(experts, kGroupExperts))
+    inv[lid] = -1;
   if (int(tile) >= count_of)
     return;
   const int expert = expert_of;
@@ -368,6 +372,9 @@ constant constexpr uint kMixGates = kGroupRoutes;
   float4 acc = float4(0.0f);
   for (uint k = 0; k < top_k; ++k) {
     const uint route = row * top_k + k;
+    // A dropped route's row is zero: no term.
+    if (inv[route] < 0)
+      continue;
     acc = fma(float4(*reinterpret_cast<const device vec<bfloat, 4> *>(down + ulong(inv[route]) * width + c)),
               mix[route], acc);
   }

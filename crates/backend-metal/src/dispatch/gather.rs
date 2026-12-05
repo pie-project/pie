@@ -40,6 +40,14 @@ impl Run<'_> {
     }
 
     fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_metal::Error> {
+        // A ring-filled table has the rows this fire's ids name seated
+        // first: its gather reads slots only, never a window over the file.
+        if let Gather::Embed {
+            ids, table, vocab, ..
+        } = op
+        {
+            self.fill_rows(*ids, *table, *vocab)?;
+        }
         match op {
             Gather::NgramIds {
                 ids,
@@ -57,7 +65,12 @@ impl Run<'_> {
                 let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
                     return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
                 };
-                let ext_ids = self.rs_extend(OP, &seat, *ids)?;
+                // Each n-gram window buffers the ids in its own state's row.
+                let window = match self.values().get(state.0 as usize).map(|d| &d.def) {
+                    Some(poem_ir::Def::Cache(row)) => Some(*row),
+                    _ => None,
+                };
+                let ext_ids = self.rs_extend_into(OP, &seat, *ids, window)?;
                 gather::ngram::ngram_ids_committed(
                     self.ctx(),
                     ext_ids,
@@ -242,8 +255,13 @@ impl Run<'_> {
                         });
                     }
                 };
+                // A tensor-parallel rank's band of a vocab-split table
+                // (fewer rows than the vocabulary it is gathered over) holds
+                // the rank's rows of it, which the trace's all-reduce after
+                // the gather sums: ids are read past the band's start.
                 let codes = self.tensor(*table)?;
                 let guard = codes.rows.min(*vocab);
+                let offset = gather::band_start(codes.rows, *vocab, self.tp_rank());
                 gather::embed_concat_mxfp8(
                     self.ctx(),
                     self.tensor(*ids)?,
@@ -251,6 +269,7 @@ impl Run<'_> {
                     self.tensor(*scales)?,
                     rows,
                     guard,
+                    offset,
                     self.tensor(*y)?,
                 )
             }

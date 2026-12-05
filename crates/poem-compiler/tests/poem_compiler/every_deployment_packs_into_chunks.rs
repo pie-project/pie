@@ -702,3 +702,35 @@ fn gemma4_per_layer_row_tables_have_distinct_gather_site_indices() {
         "each per-layer embedding table must get its own gather-site index"
     );
 }
+
+/// A routed shape's floor on a backend that fills a layer's experts before
+/// its select reads them (`ChunkProfile::layer_floor`, Metal) holds one
+/// whole layer, so a prefill routing to every expert is served in one fill;
+/// every other backend's floor stays sized for decode, below a layer.
+#[test]
+fn a_routed_floor_holds_a_whole_layer_only_where_the_backend_fills_layers() {
+    let name = "dsv41-flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
+    for (chunk, whole_layer) in [
+        (ChunkProfile::ON_DEVICE_METAL, true),
+        (ChunkProfile::SERVER_CUDA, false),
+    ] {
+        let (_, recipe) = planned_on(name, chunk);
+        let experts: Vec<_> = recipe
+            .weights
+            .iter()
+            .filter(|w| w.kind == chunk::WeightKind::Expert)
+            .collect();
+        assert!(!experts.is_empty(), "{name} streams its routed experts");
+        for slot in experts {
+            let layer = slot.banks.iter().map(|b| b.atoms).max().unwrap() * u64::from(slot.pieces);
+            assert_eq!(
+                slot.floor >= layer,
+                whole_layer,
+                "floor {} vs a layer's {layer} atoms (layer_floor {})",
+                slot.floor,
+                chunk.layer_floor
+            );
+            assert!(slot.floor <= slot.slots);
+        }
+    }
+}

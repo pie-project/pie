@@ -77,7 +77,8 @@ template <
     int BN,
     bool SELECTED = false,
     bool PACKED = false,
-    bool REL = false>
+    bool REL = false,
+    typename S = T>
 inline void sdpa_paged_decode_body(
     const device T* queries,
     const device T* k_pages,
@@ -96,7 +97,7 @@ inline void sdpa_paged_decode_body(
     const uint attention_mask_stride,
     const device uint* attention_mask_enabled,
     const int window,
-    const device T* sinks,
+    const device S* sinks,
     device float* lse,
     threadgroup float* outputs,
     threadgroup float* max_scores,
@@ -158,7 +159,9 @@ inline void sdpa_paged_decode_body(
   const int r          = req_of_token[row];
   const int q_pos      = position_ids[row];
 
-  const int mask_word  = FAST_FULL ? 0 : int((attention_mask_enabled[row] & 3u));
+  // A reader stating no mask plane (nil) reads every key of its window.
+  const int mask_word  = (FAST_FULL || attention_mask_enabled == nullptr)
+      ? 0 : int((attention_mask_enabled[row] & 3u));
   const bool wide      = window < 0 || mask_word == 2;
   const int  extent    = window < 0 ? (-window - 1) : window;
   const int kv_start   =
@@ -424,6 +427,61 @@ template <
       sinks, nullptr, outputs, max_scores, sum_exp_scores, factors,
       final_sum, nullptr, 0, 1, tid, tpg, simd_gid, simd_lid);
 }
+
+// DeepSeek's window attention with its sinks folded in (`attn.window_sink`):
+// each row reads the `window` keys of its lane that end at `positions[row]`
+// (a DSpark block's rows each at the block's last), whatever its own
+// position, its sink (`S`, one a head) in the denominator. No mask.
+template <typename T, int D, typename S>
+[[kernel]] [[max_total_threads_per_threadgroup(1024)]] void sdpa_paged_window_sink(
+    const device T* queries     [[buffer(0)]],
+    const device T* k_pages     [[buffer(1)]],
+    const device T* v_pages     [[buffer(2)]],
+    device T* out               [[buffer(3)]],
+    const constant int& gqa_factor          [[buffer(4)]],
+    const device int* position_ids          [[buffer(5)]],
+    const device int* req_of_token          [[buffer(6)]],
+    const device uint* kv_page_indices      [[buffer(7)]],
+    const device uint* kv_page_indptr       [[buffer(8)]],
+    const constant int& page_size           [[buffer(9)]],
+    const constant int& n_kv_heads          [[buffer(10)]],
+    const constant float& scale             [[buffer(11)]],
+    const constant int& window              [[buffer(12)]],
+    const device S* sinks                   [[buffer(13)]],
+    const constant ulong& k_page_stride [[buffer(14)]],
+    const constant ulong& v_page_stride [[buffer(15)]],
+    const constant ulong& k_offset [[buffer(16)]],
+    const constant ulong& v_offset [[buffer(17)]],
+    uint3 tid       [[threadgroup_position_in_grid]],
+    uint3 tpg       [[threadgroups_per_grid]],
+    uint simd_gid   [[simdgroup_index_in_threadgroup]],
+    uint simd_lid   [[thread_index_in_simdgroup]]) {
+  threadgroup float outputs[sdpa_decode_outputs<32>()];
+  threadgroup float max_scores[32];
+  threadgroup float sum_exp_scores[32];
+  threadgroup float factors[32];
+  threadgroup float final_sum[1];
+  if (req_of_token[tid.y] < 0 || position_ids[tid.y] < 0) return;
+  sdpa_paged_decode_body<T, D, D, true, false, 0, false, 32, false, false, false, S>(
+      queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
+      kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
+      nullptr, 0, nullptr, window,
+      sinks, nullptr, outputs, max_scores, sum_exp_scores, factors,
+      final_sum, nullptr, 0, 1, tid, tpg, simd_gid, simd_lid);
+}
+
+template [[host_name("sdpa_paged_window_sink_bfloat16_f32_d_512")]] [[kernel]] void
+sdpa_paged_window_sink<bfloat, 512, float>(
+    const device bfloat*, const device bfloat*, const device bfloat*, device bfloat*,
+    const constant int&, const device int*, const device int*, const device uint*,
+    const device uint*, const constant int&, const constant int&, const constant float&,
+    const constant int&, const device float*, PIE_KV_LAYOUT_TYPES uint3, uint3, uint, uint);
+template [[host_name("sdpa_paged_window_sink_bfloat16_d_512")]] [[kernel]] void
+sdpa_paged_window_sink<bfloat, 512, bfloat>(
+    const device bfloat*, const device bfloat*, const device bfloat*, device bfloat*,
+    const constant int&, const device int*, const device int*, const device uint*,
+    const device uint*, const constant int&, const constant int&, const constant float&,
+    const constant int&, const device bfloat*, PIE_KV_LAYOUT_TYPES uint3, uint3, uint, uint);
 
 template <typename T, int D, int V = D>
 [[kernel]] [[max_total_threads_per_threadgroup(1024)]] void sdpa_paged_selected(

@@ -798,10 +798,9 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 && !beside.contains(&(plane as u32))
         });
         if !unlisted
-            && companions.iter().all(|plane| {
-                matches!(classes[*plane], Residency::Expert(_))
-                    && true
-            })
+            && companions
+                .iter()
+                .all(|plane| matches!(classes[*plane], Residency::Expert(_)) && true)
         {
             out.push(at);
             out.extend(companions);

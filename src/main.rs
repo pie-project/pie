@@ -329,7 +329,9 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
         Command::Node(args) => return ops::node::run_node(cli.global, args).await,
         Command::Pool(args) => return ops::node::run_pool(cli.global, args).await,
-        Command::Shard(args) => return ops::shard::run_shard(cli.global, args).await,
+        Command::Shard(args) => {
+            return ops::shard::run_shard(cli.global, cli.diag.clone(), args).await;
+        }
         _ => {}
     }
 

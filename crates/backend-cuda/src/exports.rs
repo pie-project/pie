@@ -261,16 +261,15 @@ pub(crate) fn corrected_classes(trace: &Trace, compiled: &CompiledModel) -> poem
     classes_running(trace, compiled, |op| {
         let mut ins = Vec::new();
         op.inputs(&mut ins);
-        ins.iter().any(|v| {
-            match trace.values.get(v.0 as usize).map(|d| &d.def) {
+        ins.iter()
+            .any(|v| match trace.values.get(v.0 as usize).map(|d| &d.def) {
                 Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
                 Some(Def::Bank(b)) => trace
                     .banks
                     .get(*b as usize)
                     .is_some_and(|bank| bank.kind == BankKind::Adapter),
                 _ => false,
-            }
-        })
+            })
     })
 }
 

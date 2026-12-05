@@ -32,6 +32,7 @@ use engine::frame::{Demand, Enqueued as EnqueuedPhase, Prepared as PreparedPhase
 use engine::runahead::Runahead;
 use eta_ir::registry::Stage;
 
+mod expert_fill;
 mod harvest;
 mod pipelines;
 mod programs;
@@ -472,7 +473,10 @@ const ANE_COMPILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20
 /// The weight shape kinds whose atoms a commit seats in its ring before it
 /// reads them ([`Pools::ring_seat`]): a ring-filled load of any other kind is
 /// refused at load.
-const RING_SEATED: &[engine::chunk::WeightKind] = &[];
+const RING_SEATED: &[engine::chunk::WeightKind] = &[
+    engine::chunk::WeightKind::Expert,
+    engine::chunk::WeightKind::Rows,
+];
 
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
@@ -536,7 +540,13 @@ impl Shell {
             return Ok(Vec::new());
         }
         let mut caches = Vec::with_capacity(shapes.len());
-        for shape in shapes {
+        for mut shape in shapes {
+            // A tensor-parallel rank's share of a plane the serving file
+            // stores whole, in no one run of it, is filled an entry's runs at
+            // a time into the cache's slots alone.
+            for plane in &mut shape.planes {
+                plane.share = weights.share(plane.param).cloned();
+            }
             // A token-id table goes through the weight cache in every load,
             // as routed banks do: the decision, named.
             if shape.kind == engine::chunk::WeightKind::Rows {
@@ -916,16 +926,15 @@ impl Classes {
             use poem_ir::{BankKind, Def, Operands, RuntimeInput};
             let mut ins = Vec::new();
             op.inputs(&mut ins);
-            ins.iter().any(|v| {
-                match trace.values.get(v.0 as usize).map(|d| &d.def) {
+            ins.iter()
+                .any(|v| match trace.values.get(v.0 as usize).map(|d| &d.def) {
                     Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
                     Some(Def::Bank(b)) => trace
                         .banks
                         .get(*b as usize)
                         .is_some_and(|bank| bank.kind == BankKind::Adapter),
                     _ => false,
-                }
-            })
+                })
         });
         Ok(Classes {
             masked,
@@ -1933,19 +1942,91 @@ impl PreparedLoad<'_> {
         // the serving file, into a ring of its own slots in the tables run
         // (each shape's floor), and reads no weight in place: a window over
         // the file the GPU reads is wired, past what memory holds.
-        let shapes: Vec<(u32, u32)> = weight_caches
+        // Each shape the pool cannot seat whole beside the seats (and the
+        // shapes seated whole before it) is ring-filled: its atoms are
+        // filled from the serving file, at each commit, into a ring of the
+        // engine's own slots in the tables run (the shape's floor), and no
+        // weight is read in place (a window over the file the GPU reads is
+        // wired, past what memory holds). The shapes that fit are seated
+        // whole, the smallest first, so a table that fits stays held while a
+        // routed bank past memory rings.
+        // A shape holding a tensor-parallel rank's share of a plane the
+        // serving file stores whole, in no one run of it, is ring-filled
+        // whatever the pool seats: no window reads it in place
+        // (`Cache::rings_only`). Only a load whose weights the runtime holds
+        // rings; any other is refused by name.
+        let mut ring: Vec<bool> = weight_caches
             .iter()
-            .map(|cache| (cache.shape.count, cache.shape.per_chunk))
+            .map(|cache| crate::store::streamed::Cache::rings_only(&cache.shape))
             .collect();
-        let ringed = boot.residency.weights_held()
-            && !weight_caches.is_empty()
-            && !Pools::seats_every_atom(&layout, &shapes);
+        if let Some(cache) = weight_caches
+            .iter()
+            .find(|cache| crate::store::streamed::Cache::rings_only(&cache.shape))
+            && !boot.residency.weights_held()
+        {
+            return Err(Fault::Residency(format!(
+                "{}: a tensor-parallel rank's share of a plane the serving file stores whole, \
+                 in no one run of it, is read only from slots the engine fills from the file \
+                 (a ring), and this load's weights are not held, so the runtime would name \
+                 slots and leave the rest read in place: hold the weights, or serve an \
+                 artifact imported for this tensor-parallel width",
+                cache.shape.name
+            )));
+        }
+        if boot.residency.weights_held() && !weight_caches.is_empty() {
+            let chunks = |cache: &crate::store::streamed::Cache| {
+                cache.shape.count.div_ceil(cache.shape.per_chunk.max(1))
+            };
+            let whole = |ring: &[bool], layout: &crate::store::layout::Layout| {
+                let kept: Vec<(u32, u32)> = weight_caches
+                    .iter()
+                    .zip(ring)
+                    .filter(|(_, ringed)| !**ringed)
+                    .map(|(cache, _)| (cache.shape.count, cache.shape.per_chunk))
+                    .collect();
+                Pools::seats_every_atom(layout, &kept)
+            };
+            let mut by_size: Vec<usize> = (0..weight_caches.len()).collect();
+            by_size.sort_by_key(|&at| std::cmp::Reverse(chunks(&weight_caches[at])));
+            // Ring the largest shapes until the rest seat whole; laying the
+            // rings takes chunks of the pool, so check again after each lay.
+            // The rings lie in the tables run, which the pool's bytes leave
+            // out: they are counted with the model's bytes, before each lay,
+            // so the pool laid around them shrinks by them.
+            let model_base = model_bytes.get();
+            by_size.retain(|&at| !ring[at]);
+            let mut next = by_size.into_iter();
+            // The shapes ringed whatever the pool seats are laid first.
+            let mut forced = ring.iter().any(|ringed| *ringed);
+            while forced || !whole(&ring, &layout) {
+                if !forced {
+                    let Some(at) = next.next() else { break };
+                    ring[at] = true;
+                }
+                forced = false;
+                let ring_bytes: u64 = weight_caches
+                    .iter()
+                    .zip(&ring)
+                    .filter(|(_, ringed)| **ringed)
+                    .map(|(cache, _)| crate::store::streamed::Cache::ring_bytes_for(&cache.shape))
+                    .sum();
+                let ring_chunks =
+                    u32::try_from(ring_bytes.div_ceil(rows.chunk_bytes.max(1))).unwrap_or(u32::MAX);
+                model_bytes.set(model_base + u64::from(ring_chunks) * rows.chunk_bytes);
+                (paging, pool_bytes, layout) =
+                    room(tables_chunks.saturating_add(ring_chunks)).lay()?;
+            }
+        }
+        let ringed = ring.iter().any(|r| *r);
         if ringed {
             // Until a commit seats the atoms it reads, a ring slot no atom
             // fills reads the zero slot: such a load is refused by name,
             // never served.
             if let Some(cache) = weight_caches
                 .iter()
+                .zip(&ring)
+                .filter(|(_, ringed)| **ringed)
+                .map(|(cache, _)| cache)
                 .find(|cache| !RING_SEATED.contains(&cache.shape.kind))
             {
                 return Err(Fault::Residency(format!(
@@ -1955,15 +2036,7 @@ impl PreparedLoad<'_> {
                     cache.shape.name, cache.shape.count, cache.shape.kind
                 )));
             }
-            let ring_bytes: u64 = weight_caches
-                .iter()
-                .map(|cache| crate::store::streamed::Cache::ring_bytes_for(&cache.shape))
-                .sum();
-            let ring_chunks =
-                u32::try_from(ring_bytes.div_ceil(rows.chunk_bytes.max(1))).unwrap_or(u32::MAX);
-            model_bytes.set(model_bytes.get() + u64::from(ring_chunks) * rows.chunk_bytes);
-            (paging, pool_bytes, layout) = room(tables_chunks.saturating_add(ring_chunks)).lay()?;
-            for cache in &weight_caches {
+            for (cache, _) in weight_caches.iter().zip(&ring).filter(|(_, r)| **r) {
                 tracing::info!(
                     "{}: ring-filled, a ring of {} slots of {} bytes: the pool cannot seat its {} \
                      atoms beside the seats, so each commit's atoms are filled from the serving \
@@ -2090,7 +2163,7 @@ impl PreparedLoad<'_> {
             scratch.bytes(),
         )?;
         scratch.seat(arena.store().clone(), arena.scratch_at());
-        pools.seat_weights(&device, &handles, weight_caches, ringed)?;
+        pools.seat_weights(&device, &handles, weight_caches, &ring)?;
         weights.lay_banks(&handles, |bytes| pools.run_table(&device, bytes))?;
         if scratch.constant_bytes() > 0 {
             scratch.lay_constants(pools.run_table(&device, scratch.constant_bytes())?)?;
@@ -2100,7 +2173,7 @@ impl PreparedLoad<'_> {
         // A load whose weights the runtime holds seats every atom in pool
         // slots itself, from the serving file where it reads them there,
         // and states where (`WeightShape::seated`); the runtime adopts it.
-        if boot.residency.weights_held() && !pools.weight_caches().is_empty() && !pools.rings() {
+        if boot.residency.weights_held() && pools.weight_caches().iter().any(|c| !c.ringed()) {
             match pools.preseat_plan() {
                 Some(plan) => {
                     let started = std::time::Instant::now();
@@ -2471,6 +2544,17 @@ impl Shell {
         *self.pools.layout()
     }
 
+    /// Each ring-filled weight cache's ring: its floor's slots and the
+    /// slots of pool chunks lent to it now.
+    #[must_use]
+    pub fn weight_rings(&self) -> Vec<(u32, u32)> {
+        self.pools
+            .weight_caches()
+            .iter()
+            .filter_map(crate::store::streamed::Cache::ring_size)
+            .collect()
+    }
+
     /// The page ids kernels address kv list slot refs `refs` by.
     pub fn kv_page_ids(&self, refs: &[u32]) -> Result<Vec<u32>> {
         self.pools.kv_pages(refs, None)
@@ -2494,6 +2578,16 @@ impl Shell {
     pub fn weight_residency(&mut self, residency: &engine::chunk::WeightResidency) -> Result<()> {
         if self.pools.weight_caches().is_empty() && residency.resident.is_empty() {
             return Ok(());
+        }
+        // A change of the rings' loan alone (the shard pool taking lent
+        // chunks back for kv, or lending more): the slots it changes, no
+        // table rewritten whole, the queue drained only where a slot given
+        // back holds an atom a commit in flight may read.
+        if self.pools.lends_only(residency) {
+            if self.pools.ring_returns_held(residency) {
+                self.drain()?;
+            }
+            return self.pools.ring_relend(residency);
         }
         self.drain()?;
         let mut frame = self.device.frame()?;
@@ -2540,7 +2634,8 @@ impl Shell {
 
     /// Puts the weights' own copies in the queue's residency set wherever a
     /// fire may read one in place: a cache whose atoms are not all in slots
-    /// under a held set, and the load did not seat them all.
+    /// under a held set, and the load did not seat them all. A cache a held
+    /// set seats whole reads none in place, whatever the caches beside it.
     fn hold_weight_hosts(
         device: &Context,
         handles: &Handles,
@@ -2555,10 +2650,16 @@ impl Shell {
         if whole {
             return Ok(());
         }
+        let held = pools.weights_held();
         let mut opened = false;
         for cache in pools.weight_caches_mut() {
-            // A ring-filled cache reads no weight in place: no window.
-            if !cache.hosts_resident() && !cache.released() && !cache.ringed() {
+            // A ring-filled cache reads no weight in place: no window; nor
+            // does one a held set seats whole (its copy is given back).
+            if !cache.hosts_resident()
+                && !cache.released()
+                && !cache.ringed()
+                && !(held && cache.whole())
+            {
                 // A weight the load reads out of the serving file gets a
                 // window of its own now that a miss reads it in place.
                 cache.open_files(|param, handle, grain| {
@@ -4033,5 +4134,14 @@ mod tables {
         assert!(!tables_in_place(250, Some(101), 100));
         // A pool that cannot be laid without them: seated.
         assert!(!tables_in_place(150, None, 100));
+    }
+}
+
+impl Shell {
+    /// Whether the engine holds work in flight ([`crate::keepalive::KeepAlive::hold`]).
+    pub fn hold_warm(&self, held: bool) {
+        if let Some(keepalive) = &self.keepalive {
+            keepalive.hold(held);
+        }
     }
 }

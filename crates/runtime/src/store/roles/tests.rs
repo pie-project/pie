@@ -945,7 +945,12 @@ fn more_than_eight_distinct_adapters_share_clean_evict_and_reseat_without_d2h() 
     assert_eq!(roles.lock().unwrap().slots(Owner::Adapter(100)), reseated);
 
     // Unpark holder(1): rebound to the re-seated slots cleanly.
-    let u1 = roles.lock().unwrap().prepare_unpark(holder(1)).unwrap().unwrap();
+    let u1 = roles
+        .lock()
+        .unwrap()
+        .prepare_unpark(holder(1))
+        .unwrap()
+        .unwrap();
     roles.lock().unwrap().commit(u1);
     let stale = roles.lock().unwrap().stale(holder(1));
     assert!(matches!(

@@ -80,6 +80,78 @@ pattern_def(
 )
 
 # ---------------------------------------------------------------------------
+# 2b. fused.hc_fold_pre_shifted & fused.hc_pre_shifted (Single-Pass mHC)
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1's Single-Pass mHC: the streams' own mixes gate only the post
+# and combine mixes (their own pre-mixed row is dead), and the row the next
+# sublayer reads is the *previous* sublayer's mixes' pre-mix of the streams,
+# normed. The mixes are exported: the next sublayer's pre-mix reads them.
+def _shifted_pre(p, streams):
+    normed = hc_rmsnorm_f32(streams, p.f32("mix_eps"))
+    p.name("normed", normed)
+    mixes = hc_project(normed, p.weight("plane", [24, 4 * W]), 4)
+    p.export("mixes", mixes)
+    _, post, comb = hc_gates(
+        mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.export("post", post)
+    p.export("comb", comb)
+    prev = p.tensor("prev", ["tokens", 24], dtype.f32)
+    x, _, _ = hc_gates(
+        prev, streams, p.weight("prev_scale", [3]), p.weight("prev_base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.name("pre", x)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    p.export("y", y)
+
+def _pat_hc_fold_pre_shifted(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    streams = hc_fold(
+        p.rows("x", W),
+        p.rows("residual", 4 * W),
+        p.rows("post_in", 4),
+        p.rows("comb_in", 16),
+    )
+    p.export("folded", streams)
+    _shifted_pre(p, streams)
+
+pattern_def(
+    symbol = "fused.hc_fold_pre_shifted",
+    patterns = [_pat_hc_fold_pre_shifted],
+    ins = [
+        "x",
+        "residual",
+        "post_in",
+        "comb_in",
+        "plane",
+        "scale",
+        "base",
+        "prev",
+        "prev_scale",
+        "prev_base",
+        "weight",
+    ],
+    outs = ["folded", "mixes", "post", "comb", "y"],
+    priority = 245,
+)
+
+def _pat_hc_pre_shifted(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    _shifted_pre(p, p.rows("streams", 4 * W))
+
+pattern_def(
+    symbol = "fused.hc_pre_shifted",
+    patterns = [_pat_hc_pre_shifted],
+    ins = ["streams", "plane", "scale", "base", "prev", "prev_scale", "prev_base", "weight"],
+    outs = ["mixes", "post", "comb", "y"],
+    priority = 235,
+)
+
+# ---------------------------------------------------------------------------
 # 3. fused.hc_gates_norm
 # ---------------------------------------------------------------------------
 def _pat_hc_gates_norm(p):

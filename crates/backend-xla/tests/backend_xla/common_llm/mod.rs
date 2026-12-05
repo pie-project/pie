@@ -74,10 +74,7 @@ fn fnv(name: &str) -> u64 {
 /// near one, the rest small (backend-metal's fixture writer).
 pub fn write_checkpoint(path: &std::path::Path, trace: &poem_ir::Trace, seed: u64) {
     let mut writer = ztensor::Writer::create(path).expect("the fixture writes");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     // A packed plane (gpt-oss's MXFP4 experts) is stored as the bf16 it is
     // quantized from, at the shape it has before the load packs it, and its
     // scales are the load's own (backend-cuda `golden_logits::seeded_planes`).
@@ -303,11 +300,10 @@ impl Model {
         // artifact is imported from the seeded floats, by the plan's own
         // names (backend-cuda `golden_logits::fixture_as`).
         let encoded = trace.params.iter().any(|param| {
-            true
-                && !matches!(
-                    param.dtype,
-                    poem::Dtype::Bf16 | poem::Dtype::F32 | poem::Dtype::I64 | poem::Dtype::I32
-                )
+            true && !matches!(
+                param.dtype,
+                poem::Dtype::Bf16 | poem::Dtype::F32 | poem::Dtype::I64 | poem::Dtype::I32
+            )
         });
         if encoded {
             let floats = dir.join("floats.zt");

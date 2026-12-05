@@ -25,7 +25,7 @@ use poem_compiler::Budget;
 use poem_exec::sanitize::{
     GUARD_ZONE_F32S, POISON_F32_BITS, SanitizerFailure, SanitizerTolerance, run_3_replay_canary,
 };
-use poem_ir::{Trace};
+use poem_ir::Trace;
 
 const CEILING: u32 = 256;
 const OPS_ONLY: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n";
@@ -202,10 +202,7 @@ DONE:
 
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let wide = match param.dtype {

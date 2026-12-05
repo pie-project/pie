@@ -30,6 +30,12 @@ pub struct ShardHostConfig {
     pub data_port: Option<u16>,
     /// Optional interface IPs advertised to peers (`--comm-advertise`, repeatable).
     pub comm_advertise: Vec<String>,
+    /// The engine diagnostics word list (`pie --diag …`), stated into the
+    /// engine's boot as `pie serve` states it; `None` states none.
+    pub diagnostics: Option<String>,
+    /// This machine's device memory budget (`pie shard --budget-device`):
+    /// every load takes the lesser of it and the coordinator's.
+    pub budget_device: Option<u64>,
 }
 
 /// Starts a [`ShardServer`] serving the requested backend over authenticated TLS 1.3.
@@ -40,7 +46,9 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     let seed = cfg.seed;
     let checkpoint_override = cfg.checkpoint.clone();
     let home = cfg.home.clone();
+    let diagnostics = cfg.diagnostics.clone();
     let device = cfg.device.clone();
+    let budget_device = cfg.budget_device;
 
     // Validate backend availability eagerly before opening the TLS listener.
     match engine_kind.as_str() {
@@ -57,7 +65,13 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     }
 
     let factory: BackendFactory = Arc::new(move || -> engine::error::Result<Box<dyn Backend>> {
-        let _ = (&home, &device, &checkpoint_override);
+        let _ = (
+            &home,
+            &device,
+            &checkpoint_override,
+            &diagnostics,
+            budget_device,
+        );
         #[cfg(any(
             feature = "backend-cuda",
             feature = "vulkan",
@@ -70,6 +84,9 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 .with_blob_cache_dir(home.join("cache").join("blobs"));
             if let Some(ckpt) = &checkpoint_override {
                 core = core.with_checkpoint_override(ckpt.clone());
+            }
+            if let Some(bytes) = budget_device {
+                core = core.with_device_budget(bytes);
             }
             Box::new(core)
         };
@@ -110,7 +127,12 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
             #[cfg(all(feature = "metal", target_vendor = "apple"))]
             "metal" => {
                 let cache_dir = crate::disk::engine_cache_dir(&home);
-                let boot_doc = crate::backend::metal_boot_doc(None, &home, &cache_dir, false);
+                let boot_doc = crate::backend::metal_boot_doc(
+                    diagnostics.as_deref(),
+                    &home,
+                    &cache_dir,
+                    false,
+                );
                 let eng =
                     backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;

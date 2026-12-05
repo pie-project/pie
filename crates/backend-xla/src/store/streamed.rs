@@ -159,6 +159,7 @@ impl Shape {
             floor_slots: self.floor,
             name: self.name.clone(),
             seated: Some(self.first_chunk * self.per_chunk),
+            lendable: 0,
         }
     }
 
@@ -319,7 +320,7 @@ pub fn streamed_experts(trace: &Trace) -> Vec<(usize, u32, Option<u32>)> {
                 && param.shape.len() == 3
                 && param.shape[0] == u64::from(atom.experts)
                 && param.experts.is_none())
-                .then_some((p, atom.experts, atom.layer))
+            .then_some((p, atom.experts, atom.layer))
         })
         .collect()
 }

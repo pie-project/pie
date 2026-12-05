@@ -234,9 +234,7 @@ impl Plan {
         let bytes = crate::weights::plane_bytes(trace)?;
         let mut freed = 0u64;
         for (at, param) in trace.params.iter().enumerate() {
-            if param.placement != poem_ir::ParamPlacement::Host
-                || self.streamed_whole(at)
-            {
+            if param.placement != poem_ir::ParamPlacement::Host || self.streamed_whole(at) {
                 continue;
             }
             let reserved = bytes[at].next_multiple_of(crate::weights::ALIGN);

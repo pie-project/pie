@@ -25,6 +25,15 @@ pub use cover::{
     DeviceWindowPtr, ExecCapability, HostLiveRows, LayoutReq, Realization, RealizeGuard,
     RegionRead, RowSource, SynthSite,
 };
+pub use decode::{
+    GatedResidualAddMatch, GdnGatesMatch, GluMatch, LayernormMatch, NormGateMatch, NormGateNext,
+    ResBlendMatch, RmsnormGatedMatch, RmsnormMatch, SinkMatch, SinusoidMatch, decode_add_bias,
+    decode_gated_residual_add, decode_glu, decode_glu_prefix, decode_layernorm,
+    decode_layernorm_prefix, decode_norm_gate, decode_norm_gate_prefix, decode_res_blend,
+    decode_res_blend_prefix, decode_residual_add, decode_rmsnorm, decode_rmsnorm_gated,
+    decode_rmsnorm_gated_prefix, decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink,
+    decode_sink_prefix, decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
+};
 pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrace};
 pub use fact::{Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl};
 pub use guard::Guard;
@@ -35,15 +44,6 @@ pub use kernel::{
     StepPrepareSpec, TensorReq, WhenValue, plan_consensus_digest,
 };
 pub use operands::{Operands, Part, Slot};
-pub use decode::{
-    GatedResidualAddMatch, GdnGatesMatch, GluMatch, LayernormMatch, NormGateMatch, NormGateNext,
-    ResBlendMatch, RmsnormGatedMatch, RmsnormMatch, SinkMatch, SinusoidMatch, decode_add_bias,
-    decode_gated_residual_add, decode_glu, decode_glu_prefix, decode_layernorm,
-    decode_layernorm_prefix, decode_norm_gate, decode_norm_gate_prefix, decode_res_blend,
-    decode_res_blend_prefix, decode_residual_add, decode_rmsnorm, decode_rmsnorm_gated,
-    decode_rmsnorm_gated_prefix, decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink,
-    decode_sink_prefix, decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
-};
 pub use ops::{
     ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
     ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
