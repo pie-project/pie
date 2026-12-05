@@ -1551,8 +1551,12 @@ impl Builder {
                 freqs: Some(f),
                 q_out,
                 k_out,
-            } if f.mscale == 1.0 => {
-                let turn = rotation(self.width, *head_dim, *theta, turn)?;
+            } if f.mscale.is_finite() && f.mscale > 0.0 => {
+                let mut turn = rotation(self.width, *head_dim, *theta, turn)?;
+                // (a scale its cos and sin carry: YaRN's or longrope's attention factor)
+                if f.mscale != 1.0 {
+                    turn.mscale = Some(turn.mscale.unwrap_or(1.0) * f.mscale);
+                }
                 let pos = self.get(*positions)?;
                 let qo = self
                     .b

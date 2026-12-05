@@ -595,6 +595,7 @@ pub fn lower(trace: &Trace, reading: &str, clip: [u32; 3], round16: bool) -> R<T
         next: trace.values.len() as u32,
     };
     let mut pending: Vec<u32> = Vec::new();
+    let mut carried: Vec<u32> = Vec::new();
     for (at, n) in trace.nodes.iter().enumerate() {
         if !l.pre.runs[at] || l.pre.host[at] {
             continue;
@@ -603,11 +604,11 @@ pub fn lower(trace: &Trace, reading: &str, clip: [u32; 3], round16: bool) -> R<T
             pending.push(at as u32);
             continue;
         }
-        let run = std::mem::take(&mut pending);
+        let run = grid::with_carried(trace, &mut carried, std::mem::take(&mut pending));
         l.run(&run)?;
         l.node(at)?;
     }
-    let run = std::mem::take(&mut pending);
+    let run = grid::with_carried(trace, &mut carried, std::mem::take(&mut pending));
     l.run(&run)?;
     let mut outs = Vec::new();
     for o in &trace.outputs {

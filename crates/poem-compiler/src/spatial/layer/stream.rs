@@ -316,8 +316,13 @@ pub fn lower_with(
         .collect();
     let first = stage_of.iter().position(Option::is_some);
     let last = stage_of.iter().rposition(Option::is_some);
-    let (Some(first), Some(last)) = (first, last) else {
-        return Err(format!("{name}: the stream step runs no layers"));
+    // (a step of no layers, a classifier's head or a codec's projection: its exit alone, after
+    // a layer before its first node)
+    let layerless = first.is_none();
+    let (first, last) = match (first, last) {
+        (Some(f), Some(l)) => (f, l),
+        _ if (0..nodes).any(|at| any[at]) => (0, 0),
+        _ => return Err(format!("{name}: the stream step runs no layers")),
     };
     // a row selection commutes only with each row's own ops: none across rows after it
     if let Some(at) = (0..nodes).find(|&at| any[at] && readout(trace, &trace.nodes[at].op))
@@ -405,10 +410,30 @@ pub fn lower_with(
         _ => 0,
     };
     let first_stage = stage_of[first];
-    let hidden = (0..nodes)
-        .rev()
-        .find(|&at| stage_of[at] == first_stage)
-        .map_or(0, hidden_of);
+    let hidden = if layerless {
+        // (the width of the rows it reads first: its first row node's widest input)
+        (0..nodes)
+            .find(|&at| any[at] && !lane[at] && host[at].is_none())
+            .map_or(0, |at| {
+                let mut ins = Vec::new();
+                trace.nodes[at].op.inputs(&mut ins);
+                ins.iter()
+                    .filter_map(|v| match trace.values.get(v.0 as usize).map(|d| &d.ty) {
+                        Some(Ty::Tensor { shape, .. }) if shape.len() > 1 => match shape.last() {
+                            Some(Dim::Const(n)) => Some(*n as u32),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or_else(|| hidden_of(at))
+            })
+    } else {
+        (0..nodes)
+            .rev()
+            .find(|&at| stage_of[at] == first_stage)
+            .map_or(0, hidden_of)
+    };
 
     let reader = |runs: Vec<bool>| Reader {
         trace,
@@ -445,6 +470,7 @@ pub fn lower_with(
         }
         let s = match stage_of[at] {
             Some(s) => s,
+            None if layerless => Stage::Exit,
             None if at < first => Stage::Entry,
             None if at > last => Stage::Exit,
             None => Stage::Between { stack: after },

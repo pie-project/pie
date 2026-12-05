@@ -1297,6 +1297,39 @@ pub(crate) fn readers(t: &Trace, word: u64, v: ValueId) -> usize {
         .count()
 }
 
+/// `run`, the casts of checkpoint vectors `carried` it reads taken in; a run of nothing but such
+/// casts (a norm's f32 gain of its bf16 weight, read past a non-elementwise op) lowers to no
+/// region alone: carried to the runs that read it, and empty.
+pub(crate) fn with_carried(t: &Trace, carried: &mut Vec<u32>, mut run: Vec<u32>) -> Vec<u32> {
+    let vector_cast = |n: u32| match &t.nodes[n as usize].op {
+        Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. }) => matches!(
+            t.values.get(x.0 as usize),
+            Some(d) if matches!(d.def, Def::Weight(_))
+                && matches!(&d.ty, Ty::Tensor { shape, .. } if shape.len() == 1)
+        ),
+        _ => false,
+    };
+    if !run.is_empty() && run.iter().all(|&n| vector_cast(n)) {
+        carried.extend(run);
+        return Vec::new();
+    }
+    let (mut ins, mut outs, mut add) = (Vec::new(), Vec::new(), Vec::new());
+    for &n in &run {
+        ins.clear();
+        t.nodes[n as usize].op.inputs(&mut ins);
+        for &c in carried.iter() {
+            outs.clear();
+            t.nodes[c as usize].op.outputs(&mut outs);
+            if outs.iter().any(|o| ins.contains(o)) && !run.contains(&c) && !add.contains(&c) {
+                add.push(c);
+            }
+        }
+    }
+    run.extend(add);
+    run.sort_unstable();
+    run
+}
+
 /// `run` as regions, split where it does not lower as one (as a stream unit's).
 pub(crate) fn split_runs(t: &Trace, run: &[u32]) -> R<Vec<Chain>> {
     if let Some(c) = chain::lower_run(t, run) {
@@ -1540,6 +1573,7 @@ fn build(
         next: trace.values.len() as u32,
     };
     let mut pending: Vec<u32> = Vec::new();
+    let mut carried: Vec<u32> = Vec::new();
     for (at, n) in trace.nodes.iter().enumerate() {
         if !runs[at] || b.host[at] {
             continue;
@@ -1548,11 +1582,11 @@ fn build(
             pending.push(at as u32);
             continue;
         }
-        let run = std::mem::take(&mut pending);
+        let run = with_carried(trace, &mut carried, std::mem::take(&mut pending));
         b.run(&run).map_err(|e| format!("{name}: {e}"))?;
         b.node(at as u32)?;
     }
-    let run = std::mem::take(&mut pending);
+    let run = with_carried(trace, &mut carried, std::mem::take(&mut pending));
     b.run(&run).map_err(|e| format!("{name}: {e}"))?;
     // a value the reading reads out leaves from the weight PEs
     let mut outs = Vec::new();
