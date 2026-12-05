@@ -9,13 +9,14 @@ load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/nn.poem", "layernorm")
 
 TEMPLATE = template("raw", stop = ["[SEP]", "</s>"])
-TOKENIZER = tokenizer(markers = [["[CLS]", "<s>"], ["[SEP]", "</s>"]])
+TOKENIZER_BERT = tokenizer(markers = [["[CLS]", "[SEP]"]])
+TOKENIZER_SPM = tokenizer(markers = [["<s>", "</s>"]])
 
 SPECS = [
     spec(
         "all-minilm-l6-v2",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_BERT,
         arch = "bert_embed",
         layers = 6,
         vocab = 30522,
@@ -36,7 +37,7 @@ SPECS = [
     spec(
         "bge-small-en-v1.5",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_BERT,
         arch = "bert_embed",
         layers = 12,
         vocab = 30522,
@@ -57,7 +58,7 @@ SPECS = [
     spec(
         "bge-base-en-v1.5",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_BERT,
         arch = "bert_embed",
         layers = 12,
         vocab = 30522,
@@ -78,7 +79,7 @@ SPECS = [
     spec(
         "bge-large-en-v1.5",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_BERT,
         arch = "bert_embed",
         layers = 24,
         vocab = 30522,
@@ -99,7 +100,7 @@ SPECS = [
     spec(
         "all-mpnet-base-v2",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_SPM,
         arch = "bert_embed",
         layers = 12,
         vocab = 30527,
@@ -121,7 +122,7 @@ SPECS = [
         "bert-embed-mini",
         mini = True,
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_BERT,
         arch = "bert_embed",
         layers = 2,
         vocab = 4096,

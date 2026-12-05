@@ -7,9 +7,9 @@ load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "lora")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 
-TEMPLATE = template("chatml", stop = ["<|end_of_text|>", "<|im_end|>"])
+TEMPLATE = template("raw", stop = ["<|end_of_text|>", "<|end_of_role|>"])
 TOKENIZER = tokenizer(
-    markers = [["<|end_of_text|>", "<|im_end|>"]],
+    markers = [["<|end_of_text|>"]],
     parts = {"vision": [["<fake_token_around_image>", "<image>"]]},
 )
 

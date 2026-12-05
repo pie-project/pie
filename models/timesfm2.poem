@@ -7,7 +7,7 @@
 # pre/post (1 + scale) RMSNorm + point & 1024-step quantile forecast heads).
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "pad_heads", "relu", "residual_add")
+load("//lib/elemwise.poem", "relu", "residual_add")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 
 TEMPLATE = template("raw", stop = ["</s>"])
@@ -130,15 +130,8 @@ def residual_block(in_dim, hidden_dim, out_dim, dt, bias = True):
 
     return module(s, forward)
 
-def padded_head_dim(hd):
-    for target in (64, 128, 256):
-        if hd <= target:
-            return target
-    return hd
-
 def timesfm_attention(c, proj, kv):
     hd = c.head_dim
-    phd = padded_head_dim(hd)
     fields = dict(
         o = linear(c.hidden, c.hidden, proj, bias = c.attn_bias),
         scaling = weight([hd], dtype.f32),
@@ -165,14 +158,8 @@ def timesfm_attention(c, proj, kv):
         if c.rotary:
             q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
         q = per_dim_scale(q, s.scaling, hd)
-        if phd != hd:
-            q = pad_heads(q, c.heads, hd, phd)
-            k = pad_heads(k, c.heads, hd, phd)
-            v = pad_heads(v, c.heads, hd, phd)
         ops.attn.kv_append(k, v, s.kv)
-        a = attend(q, inputs, s.kv, c.heads, c.heads, phd, 1.0, mask = True)
-        if phd != hd:
-            a, _ = ops.gather.split_heads(a, c.heads, hd, phd - hd)
+        a = attend(q, inputs, s.kv, c.heads, c.heads, hd, 1.0, mask = True)
         return s.o(a)
 
     return module(s, forward)
@@ -213,7 +200,7 @@ def model(c, deploy):
     patch_in = 2 * c.patch_len
     point_out = c.horizon_len * c.num_quantiles
     quantile_out = c.quantile_horizon_len * c.num_quantiles
-    kv = lambda: state([tokens, 2, c.heads, padded_head_dim(c.head_dim)], deploy.kv)
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim], deploy.kv)
 
     s = struct(
         input_ff = residual_block(patch_in, c.hidden, c.hidden, dense_dt, bias = True),

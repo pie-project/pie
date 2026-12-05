@@ -745,9 +745,9 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             )
 
     # -----------------------------------------------------------------------
-    # 3. FALLBACK PATH (`paged.cu`) for non-FA2 head dims (e.g. hd=96)
+    # 3. FALLBACK PATH (`paged.cu`) for non-FA2 head dims (e.g. hd=32/48/80/96)
     # -----------------------------------------------------------------------
-    if hd > 128 or kv_fp8 or has_lse or (has_sinks and not sink_is_f32):
+    if hd > 512 or kv_fp8 or has_lse or (has_sinks and not sink_is_f32):
         return None
     # Split-KV partials lie (row, head, split) over the bucket's rows, so a
     # large bucket's slab is rows * heads * splits wide. Past 16 rows the
@@ -765,7 +765,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     use_warp = (hd == 64 or hd == 128) and not use_gqa
     work_entry = "pie_paged_attn_bf16_gqa_d{}_g{}".format(hd, group) if use_gqa else ("pie_paged_attn_bf16_warp" if use_warp else "pie_paged_attn_bf16")
     work_grid_y = kvh if use_gqa else qh
-    work_block = (256 if hd == 128 else 128) if use_gqa else (32 if use_warp else (64 if hd <= 64 else 128))
+    gen_block = 64 if hd <= 64 else (128 if hd <= 128 else 256)
+    work_block = (256 if hd == 128 else 128) if use_gqa else (32 if use_warp else gen_block)
     split_counter_floats = 65536 if use_gqa else 0
     scratch_bytes = (split_counter_floats + call.bucket_rows * qh * max_splits * (hd + 1)) * 4
     eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
@@ -811,7 +812,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
         source = "paged.cu",
         entry = "pie_paged_merge_bf16",
         grid = [call.bucket_rows, qh, 1],
-        block = [64 if hd <= 64 else 128, 1, 1],
+        block = [gen_block, 1, 1],
         args = [STEP_PLAN, SCRATCH, out_arg, call.bucket_rows, qh, hd, max_splits],
     )
     return plan(step_prepare = prep, passes = [work, merge], scratch_bytes = scratch_bytes)
@@ -1152,16 +1153,16 @@ def _voxel_attn(call, dev):
     if not call.attr("aligned16", False):
         return None
     width = call.cols("q")
-    if width == 32 or width == 64:
-        qpw = 8
-    elif width == 128 or width == 256:
-        qpw = 4
-    elif width == 384 or width == 512:
-        qpw = 2
-    elif width == 640 or width == 1024:
-        qpw = 1
-    else:
+    if width <= 0 or width > 1024 or width % 32 != 0:
         return None
+    if width <= 64:
+        qpw = 8
+    elif width <= 256:
+        qpw = 4
+    elif width <= 512:
+        qpw = 2
+    else:
+        qpw = 1
     q_rows = call.attr("q_rows", 0)
     lanes = call.attr("lanes", 0)
     seg_frames = call.attr("seg_frames", -1)

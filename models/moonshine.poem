@@ -5,11 +5,11 @@
 # RoPE self-attention, encoder cross-attention, SwiGLU FFN, and tied LM head.
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "pad_heads", "residual_add")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
-TEMPLATE = template("chatml", stop = ["</s>"])
+TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(markers = [["<s>", "</s>"]])
 
 SPECS = [
@@ -26,7 +26,6 @@ SPECS = [
         d_model = 416,
         heads = 8,
         head_dim = 52,
-        pad_head_dim = 64,
         rotary_dim = 32,
         ffn = 1664,
         enc_layers = 8,
@@ -47,7 +46,6 @@ SPECS = [
         d_model = 288,
         heads = 8,
         head_dim = 36,
-        pad_head_dim = 64,
         rotary_dim = 32,
         ffn = 1152,
         enc_layers = 6,
@@ -66,7 +64,6 @@ SPECS = [
         d_model = 208,
         heads = 4,
         head_dim = 52,
-        pad_head_dim = 64,
         rotary_dim = 32,
         ffn = 416,
         enc_layers = 2,
@@ -110,7 +107,6 @@ def audio_stem(c):
 def encoder_layer(c, dt):
     dim = c.d_model
     hd = c.head_dim
-    phd = c.pad_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
@@ -125,21 +121,19 @@ def encoder_layer(c, dt):
 
     def forward(s, y, positions, g):
         n = s.ln1(y)
-        q = pad_heads(s.q(n), c.heads, hd, phd)
-        k = pad_heads(s.k(n), c.heads, hd, phd)
-        v = pad_heads(s.v(n), c.heads, hd, phd)
-        q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        o_pad = ops.attn.ragged(
+        q, k, v = s.q(n), s.k(n), s.v(n)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        o = ops.attn.ragged(
             ops.gather.pack_rows(q, g.perm),
             ops.gather.pack_rows(k, g.perm),
             ops.gather.pack_rows(v, g.perm),
             g.csr,
             g.csr,
-            phd,
+            hd,
             sm_scale,
             unmasked(),
         )
-        o, _ = ops.gather.split_heads(ops.gather.unpack_rows(o_pad, g.perm), c.heads, hd, phd - hd)
+        o = ops.gather.unpack_rows(o, g.perm)
         y = residual_add(s.out(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln2(y)), False)), y)
 
@@ -166,7 +160,6 @@ def moonshine_encoder(c, dt):
 def decoder_layer(c, dt, kv_dt):
     dim = c.d_model
     hd = c.head_dim
-    phd = c.pad_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
@@ -174,7 +167,7 @@ def decoder_layer(c, dt, kv_dt):
         self_k = linear(dim, dim, dt),
         self_v = linear(dim, dim, dt),
         self_o = linear(dim, dim, dt),
-        kv = state([tokens, 2, c.heads, phd], kv_dt),
+        kv = state([tokens, 2, c.heads, hd], kv_dt),
         ln2 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
         cross_q = linear(dim, dim, dt),
         cross_k = linear(dim, dim, dt),
@@ -187,30 +180,25 @@ def decoder_layer(c, dt, kv_dt):
 
     def forward(s, y, dec_arm, positions, mem, dec_g, mem_g):
         n1 = s.ln1(y)
-        q = pad_heads(s.self_q(n1), c.heads, hd, phd)
-        k = pad_heads(s.self_k(n1), c.heads, hd, phd)
-        v = pad_heads(s.self_v(n1), c.heads, hd, phd)
-        q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        q, k, v = s.self_q(n1), s.self_k(n1), s.self_v(n1)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
         ops.attn.kv_append(k, v, s.kv)
-        so_pad = attend(q, dec_arm, s.kv, c.heads, c.heads, phd, sm_scale, mask = True)
-        so, _ = ops.gather.split_heads(so_pad, c.heads, hd, phd - hd)
+        so = attend(q, dec_arm, s.kv, c.heads, c.heads, hd, sm_scale, mask = True)
         y = residual_add(s.self_o(so), y)
 
         n2 = s.ln2(y)
-        cq = pad_heads(s.cross_q(n2), c.heads, hd, phd)
-        ck = pad_heads(s.cross_k(mem), c.heads, hd, phd)
-        cv = pad_heads(s.cross_v(mem), c.heads, hd, phd)
-        co_pad = ops.attn.ragged(
+        cq, ck, cv = s.cross_q(n2), s.cross_k(mem), s.cross_v(mem)
+        co = ops.attn.ragged(
             ops.gather.pack_rows(cq, dec_g.perm),
             ops.gather.pack_rows(ck, mem_g.perm),
             ops.gather.pack_rows(cv, mem_g.perm),
             dec_g.csr,
             mem_g.csr,
-            phd,
+            hd,
             sm_scale,
             group_block_diagonal(),
         )
-        co, _ = ops.gather.split_heads(ops.gather.unpack_rows(co_pad, dec_g.perm), c.heads, hd, phd - hd)
+        co = ops.gather.unpack_rows(co, dec_g.perm)
         y = residual_add(s.cross_o(co), y)
 
         # Moonshine decoder MLP splits fc1 output into [value, gate] (gate is second half).

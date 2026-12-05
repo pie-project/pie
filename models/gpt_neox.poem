@@ -6,7 +6,7 @@
 # import time.
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "pad_heads", "residual_add")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "layernorm")
 
 TEMPLATE = template("raw", stop = ["<|endoftext|>"])
@@ -172,18 +172,11 @@ SPECS = [
     ),
 ]
 
-# Submodules: GPT-NeoX partial-RoPE attention (with head padding when head_dim
-# is not in {64, 128, 256}), exact GELU MLP, and parallel-residual layer.
-
-def padded_head_dim(hd):
-    for target in (64, 128, 256):
-        if hd <= target:
-            return target
-    return hd
+# Submodules: GPT-NeoX partial-RoPE attention, exact GELU MLP, and
+# parallel-residual layer.
 
 def neox_attention(c, proj, dense_dt, kv):
     hd = c.head_dim
-    phd = padded_head_dim(hd)
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         qkv = linear(c.hidden, 3 * c.hidden, proj, bias = dense_dt),
@@ -194,14 +187,8 @@ def neox_attention(c, proj, dense_dt, kv):
     def forward(s, x, inputs, positions):
         q, k, v = ops.gather.split_qkv(s.qkv(x), c.hidden, c.hidden)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        if phd != hd:
-            q = pad_heads(q, c.heads, hd, phd)
-            k = pad_heads(k, c.heads, hd, phd)
-            v = pad_heads(v, c.heads, hd, phd)
         ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, c.heads, c.heads, phd, sm_scale, mask = True)
-        if phd != hd:
-            o, _ = ops.gather.split_heads(o, c.heads, hd, phd - hd)
+        o = attend(q, inputs, s.kv, c.heads, c.heads, hd, sm_scale, mask = True)
         return s.dense(o)
 
     return module(s, forward)
@@ -237,8 +224,7 @@ def decoder_layer(c, proj, dense_dt, kv):
 def model(c, deploy):
     proj = roles(deploy, "proj", exact = True).proj
     dense_dt = compute(proj)
-    phd = padded_head_dim(c.head_dim)
-    kv = lambda: state([tokens, 2, c.heads, phd], deploy.kv)
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim], deploy.kv)
     n_layers = deploy.layers or c.layers
 
     s = struct(

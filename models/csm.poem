@@ -7,7 +7,7 @@ load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "elu", "residual_add")
 load("//lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "swiglu")
 
-TEMPLATE = template("chatml", stop = ["<|end_of_text|>", "<|eot_id|>"])
+TEMPLATE = template("raw", stop = ["<|end_of_text|>", "<|eot_id|>"])
 TOKENIZER = tokenizer(markers = [["<|begin_of_text|>", "<|end_of_text|>"]])
 
 SPECS = [
@@ -497,10 +497,10 @@ def checkpoints(m):
         for l, layer in enumerate(tf.layers):
             lp = "{}layers.{}.".format(pfx, l)
             read_ln(reads, layer.attn_norm, lp + "input_layernorm")
-            reads.read(layer.attn.q, lp + "self_attn.q_proj.weight")
-            reads.read(layer.attn.k, lp + "self_attn.k_proj.weight")
-            reads.read(layer.attn.v, lp + "self_attn.v_proj.weight")
-            reads.read(layer.attn.o, lp + "self_attn.o_proj.weight")
+            reads.read(layer.q, lp + "self_attn.q_proj.weight")
+            reads.read(layer.k, lp + "self_attn.k_proj.weight")
+            reads.read(layer.v, lp + "self_attn.v_proj.weight")
+            reads.read(layer.o, lp + "self_attn.o_proj.weight")
             reads.read(layer.attn_scale, lp + "self_attn_layer_scale.scale")
             read_ln(reads, layer.mlp_norm, lp + "post_attention_layernorm")
             reads.read(layer.fc1, lp + "mlp.fc1.weight")

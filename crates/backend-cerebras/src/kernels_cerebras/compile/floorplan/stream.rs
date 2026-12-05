@@ -461,6 +461,7 @@ impl Stream {
                 root: Coord::new(0, 0),
             },
             stores: Vec::new(),
+            eta: None,
             roles: crate::kernels_cerebras::compile::floor::Grid::filled(
                 self.w,
                 self.h,

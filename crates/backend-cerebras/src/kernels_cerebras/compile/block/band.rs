@@ -1,6 +1,6 @@
 //! The head as a band below the units (gpt-oss): `rows` dims-rows (dims-row i takes the last
 //! unit's CX row i) and the head control row in their middle, by `cols` vocabulary columns from
-//! x 0. Each band column reduces into the control row; under the token loop ([`BandLoop`]) the
+//! x 0. Each band column reduces into the control row; under the token loop ([`super::eta_vm::EtaVm`]) the
 //! control row max-reduces the argmax and the winner's embedding returns along the band bus
 //! ([`BUS_COLOUR`]) into unit 0's CX rows.
 //!
@@ -20,7 +20,6 @@ use crate::kernels_cerebras::compile::wiring::{
 
 use super::Block;
 use super::head::{self, HEAD_COL_CAST, HEAD_IN, HEAD_ROW_REDUCE, HEAD_ROW_WORD};
-use super::token_loop::{self, EMB_WEST};
 use super::units::{HANDOFF_OUT, ROW_L1, ROW_L2, X_OUT};
 
 type R<T> = Result<T, String>;
@@ -57,13 +56,13 @@ pub struct Band {
 }
 
 /// The band's geometry on a floor: its first row, its control row's local index.
-struct At {
-    y0: u32,
+pub(super) struct At {
+    pub(super) y0: u32,
     hxc: u32,
 }
 
 impl At {
-    fn of(floor: &Floor) -> At {
+    pub(super) fn of(floor: &Floor) -> At {
         let r = &floor.head.rect;
         At {
             y0: r.y,
@@ -72,11 +71,11 @@ impl At {
     }
 
     /// Dims-row i's y.
-    fn row(&self, i: u32) -> u32 {
+    pub(super) fn row(&self, i: u32) -> u32 {
         self.y0 + skip(i, self.hxc)
     }
 
-    fn ctl(&self) -> u32 {
+    pub(super) fn ctl(&self) -> u32 {
         self.y0 + self.hxc
     }
 }
@@ -213,65 +212,5 @@ impl Block for Band {
         }
         out.rcfg(Rect::new(0, at.ctl(), self.cols, 1));
         Ok(())
-    }
-}
-
-/// The token loop over the band: the control row's max-reduce into its middle (two-level by
-/// `reduce.token_loop`), then per dims-row i the bus west to column 0 ([`EMB_WEST`]: [`BUS_TX`]
-/// -> [`BUS`]), east along the dims-row and up unit 0's MoE column i ([`BAND_V1`]), west into
-/// its CX row i ([`BAND_W2`]).
-pub struct BandLoop;
-
-impl Block for BandLoop {
-    fn wire(&self, plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
-        let at = At::of(floor);
-        let cols = floor.head.rect.w;
-        w.link(token_loop::loop_reduce(
-            plan,
-            (0..cols).map(|j| Coord::new(j, at.ctl())).collect(),
-            (cols / 2) as usize,
-        ));
-        let u0 = floor.units.first().ok_or("band: no units")?;
-        if u0.rect.y + u0.rect.h != at.y0 {
-            return Err("band: unit 0 sits on the band".into());
-        }
-        if cols < 2 {
-            return Err("band: a band of one column".into());
-        }
-        for i in 0..floor.head.rect.h - 1 {
-            let yb = at.row(i);
-            w.path(Path {
-                pts: (0..cols).rev().map(|j| Coord::new(j, yb)).collect(),
-                class: EMB_WEST,
-                send: BUS_TX,
-                recv: BUS,
-            });
-            let ci = u0.cx_x() + 1 + i;
-            let yu = u0.row_y(i);
-            if ci >= cols {
-                return Err("band: the return column past the band".into());
-            }
-            let mut pts: Vec<Coord> = (0..=ci).map(|x| Coord::new(x, yb)).collect();
-            pts.extend((yu..yb).rev().map(|yy| Coord::new(ci, yy)));
-            w.path(Path {
-                pts,
-                class: BAND_V1,
-                send: V1_TX,
-                recv: V1_RX,
-            });
-            w.path(Path {
-                pts: (u0.cx_x()..=ci).rev().map(|x| Coord::new(x, yu)).collect(),
-                class: BAND_W2,
-                send: W2_TX,
-                recv: token_loop::EMB_IN,
-            });
-        }
-        Ok(())
-    }
-
-    fn colours(&self) -> Vec<(Class, u8)> {
-        let mut c = token_loop::COLOURS.to_vec();
-        c.extend([(EMB_WEST, BUS_COLOUR), (BAND_V1, 8), (BAND_W2, 13)]);
-        c
     }
 }

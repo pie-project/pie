@@ -22,6 +22,7 @@ macro_rules! csl {
 pub const KERNELS: &[(&str, &str)] = &[
     csl!("runtime", "cx.csl"),
     csl!("runtime", "cy.csl"),
+    csl!("runtime", "eta_vm.csl"),
     csl!("runtime", "head_ctl.csl"),
     csl!("runtime", "head_pe.csl"),
     csl!("runtime", "ple_gemma.csl"),
@@ -43,6 +44,7 @@ pub const OPS: &[(&str, &str)] = &[
     csl!("gather", "cy_ple.csl"),
     csl!("attn", "cy_swa.csl"),
     csl!("prim", "fabric.csl"),
+    csl!("collective", "fold.csl"),
     csl!("ssm", "gdn.csl"),
     csl!("attn", "kv.csl"),
     csl!("prim", "math.csl"),
@@ -52,6 +54,10 @@ pub const OPS: &[(&str, &str)] = &[
     csl!("elemwise", "rope.csl"),
     csl!("runtime", "seats.csl"),
     csl!("collective", "seg.csl"),
+    csl!("sampling", "vm_exec.csl"),
+    csl!("sampling", "vm_lane.csl"),
+    csl!("sampling", "vm_math.csl"),
+    csl!("sampling", "vm_sock.csl"),
     csl!("attn", "swa.csl"),
     csl!("prim", "wpe.csl"),
 ];

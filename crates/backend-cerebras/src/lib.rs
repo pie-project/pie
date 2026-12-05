@@ -19,6 +19,7 @@ pub mod prepare;
 pub mod reading;
 pub mod sdk;
 pub mod units;
+pub mod vm;
 pub mod wafer;
 
 use std::path::Path;

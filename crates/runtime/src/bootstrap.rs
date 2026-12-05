@@ -1449,7 +1449,9 @@ fn verify_config(config: &Config) -> Result<()> {
 
     let model = &config.model;
     ensure!(
-        model.metadata.tokenizer.is_some() || model.tokenizer_path.exists(),
+        model.metadata.tokenizer.is_some()
+            || model::is_standalone_tokenizer_file(&model.tokenizer_path)
+            || model::deployment_allows_absent_tokenizer(&model.model_id, &model.tokenizer_path),
         "Model {:?}: tokenizer not found at {:?}",
         model.name,
         model.tokenizer_path

@@ -52,6 +52,59 @@ pub struct Launch {
     /// Each seat's rows streamed ahead of the laps ([`crate::artifact::seat_rows`]; none: laps
     /// alone).
     pub stream: Vec<usize>,
+    /// Each seat's draw where it is not the argmax: the wafer's Gumbel draw or its EtaVm's.
+    pub draw: Vec<Option<Draw>>,
+}
+
+/// A seat's draw on the wafer other than the argmax.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Draw {
+    /// The head's VM lanes' Gumbel draw.
+    Gumbel(Sample),
+    /// The guest's whole pass in the EtaVm's sockets ([`Vm`]).
+    Vm(Vm),
+}
+
+impl Draw {
+    #[must_use]
+    pub fn gumbel(&self) -> Option<Sample> {
+        match self {
+            Draw::Gumbel(s) => Some(*s),
+            Draw::Vm(_) => None,
+        }
+    }
+}
+
+/// A seat's pass in the EtaVm: its placed program and its bank (the channels when the want was
+/// made). The same draw while it is the same instance's program, its knobs unchanged: the
+/// slots its passes store are the sockets' own from the run's start.
+#[derive(Clone, Debug)]
+pub struct Vm {
+    pub instance: u64,
+    pub placed: std::sync::Arc<crate::vm::image::Placed>,
+    pub knobs: u64,
+    pub bank: std::sync::Arc<crate::vm::image::Bank>,
+    /// The seat's run does not go on from where its last stopped (a new lane, or its rows past
+    /// that run's dropped): the bank is put again, the channels' as they are.
+    pub fresh: bool,
+}
+
+impl PartialEq for Vm {
+    fn eq(&self, other: &Vm) -> bool {
+        self.instance == other.instance
+            && std::sync::Arc::ptr_eq(&self.placed, &other.placed)
+            && self.knobs == other.knobs
+    }
+}
+
+/// A seat's Gumbel draw (`vm_lane.csl`'s GARG): row `r`'s token the argmax of logits `scale` plus
+/// Gumbel noise keyed `(key, c0 + r)`, as eta-ir's `GumbelArgmax` draws it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    pub scale: f32,
+    pub key: u32,
+    /// The rng counter at row 0: row `r`'s is `c0 + r` (wrapping).
+    pub c0: u32,
 }
 
 enum Job {
@@ -138,7 +191,7 @@ impl Model {
         if let Some(w) = &l.windows {
             m.windows(w)?;
         }
-        let winners = m.ring_launch(&l.first, &l.pos, &l.force, l.passes, &l.stream)?;
+        let winners = m.ring_launch(&l.first, &l.pos, &l.force, l.passes, &l.stream, &l.draw)?;
         let logits = if l.logits {
             vec![m.logits()?]
         } else {
@@ -210,6 +263,8 @@ pub struct Wafer {
     pub pool: Option<(usize, usize)>,
     /// Whether the program runs the token loop (a template's WL build; a unit program's rows).
     pub token_loop: bool,
+    /// The EtaVm's sockets' arenas (none: the program has none).
+    pub eta: Option<crate::vm::image::Arena>,
 }
 
 impl Wafer {
@@ -225,7 +280,8 @@ impl Wafer {
         let art = artifact::read(&program)?;
         let posted_loop = art.host.loop_len as usize;
         let token_loop = art.host.token_loop;
-        Wafer::spawn(posted_loop, token_loop, move || {
+        let eta = crate::vm::image::Arena::of(&art.host);
+        let w = Wafer::spawn(posted_loop, token_loop, move || {
             let sdk = Sdk::open_at(&sdk_lib).map_err(|e| e.to_string())?;
             let mut rt =
                 Runtime::new(sdk, &program, platform, "WARNING").map_err(|e| e.to_string())?;
@@ -235,6 +291,10 @@ impl Wafer {
             tracing::info!(s = t0.elapsed().as_secs_f64(), "artifact: program loaded");
             let m = ArtifactModel::open(Box::new(rt), &weights, &art, vocab)?;
             Ok(Model::Artifact(Box::new(m)))
+        });
+        w.map(|mut w| {
+            w.eta = eta;
+            w
         })
     }
 
@@ -391,6 +451,7 @@ impl Wafer {
             ring,
             pool,
             token_loop,
+            eta: None,
         })
     }
 

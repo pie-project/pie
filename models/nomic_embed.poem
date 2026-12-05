@@ -9,13 +9,14 @@ load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/nn.poem", "layernorm", "swiglu")
 
 TEMPLATE = template("raw", stop = ["[SEP]", "</s>"])
-TOKENIZER = tokenizer(markers = [["[CLS]", "<s>"], ["[SEP]", "</s>"]])
+TOKENIZER_BERT = tokenizer(markers = [["[CLS]", "[SEP]"]])
+TOKENIZER_SPM = tokenizer(markers = [["<s>", "</s>"]])
 
 SPECS = [
     spec(
         "nomic-embed-text-v1.5",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_BERT,
         arch = "nomic_embed",
         layers = 12,
         vocab = 30528,
@@ -41,7 +42,7 @@ SPECS = [
     spec(
         "snowflake-arctic-embed-l-v2.0",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_SPM,
         arch = "nomic_embed",
         layers = 24,
         vocab = 250002,
@@ -67,7 +68,7 @@ SPECS = [
     spec(
         "gte-multilingual-base",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_SPM,
         arch = "nomic_embed",
         layers = 12,
         vocab = 250048,
@@ -94,7 +95,7 @@ SPECS = [
         "nomic-embed-mini",
         mini = True,
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_BERT,
         arch = "nomic_embed",
         layers = 2,
         vocab = 4096,

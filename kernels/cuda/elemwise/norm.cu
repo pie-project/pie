@@ -832,18 +832,28 @@ __device__ __forceinline__ void group_norm_stats_impl(
     const int end = min(n, begin + chunk);
     const int tid = threadIdx.x;
 
+    const int cg = c / groups;
+    const int t_per_group = BLOCK / groups;
+    const int g_id = tid / t_per_group;
+    const int sub = tid % t_per_group;
+
     float cnt = 0.f;
     float mean = 0.f;
     float m2 = 0.f;
-    if (tid < c) {
+    if (g_id < groups) {
+        const int ch_lo = g_id * cg;
+        const int ch_hi = ch_lo + cg;
         // `base`: the row `grid` addresses `x`'s row 0 at.
-        const bf16* at = x + static_cast<long long>(g.off - base + begin) * c + tid;
-        for (int v = begin; v < end; ++v, at += c) {
-            const float val = bf16_to_f32(ldg(at));
-            cnt += 1.f;
-            const float d = val - mean;
-            mean += d / cnt;
-            m2 += d * (val - mean);
+        const long long row0 = static_cast<long long>(g.off - base + begin);
+        for (int ch = ch_lo + sub; ch < ch_hi; ch += t_per_group) {
+            const bf16* at = x + row0 * c + ch;
+            for (int v = begin; v < end; ++v, at += c) {
+                const float val = bf16_to_f32(ldg(at));
+                cnt += 1.f;
+                const float d = val - mean;
+                mean += d / cnt;
+                m2 += d * (val - mean);
+            }
         }
     }
     s_cnt[tid] = cnt;
@@ -852,11 +862,12 @@ __device__ __forceinline__ void group_norm_stats_impl(
     __syncthreads();
 
     if (tid < groups) {
-        const int cg = c / groups;
         float gcnt = 0.f;
         float gmean = 0.f;
         float gm2 = 0.f;
-        for (int i = tid * cg; i < (tid + 1) * cg; ++i) {
+        const int lo = tid * t_per_group;
+        const int hi = lo + t_per_group;
+        for (int i = lo; i < hi; ++i) {
             welford_merge(gcnt, gmean, gm2, s_cnt[i], s_mean[i], s_m2[i]);
         }
         partials[(static_cast<long long>(l) * splits + split) * groups + tid] =

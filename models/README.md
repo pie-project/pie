@@ -50,7 +50,7 @@ rebuilding Pie.
    `_` only):
    - **Tight binding (family + generation)**: Attach generation digits directly
      with no `_`, `.`, or `v` (`llama4`, `gemma4`, `deepseek4`, `qwen25`,
-     `qwen35`, `flux2`, `glm5`, `mimo2`, `infix1`).
+     `qwen35`, `flux2`, `glm5`, `mimo2`).
    - **Loose binding (`_`)**: Reserve `_` for compound proper nouns
      (`gpt_oss`, `fish_drama3`, `cohere_transcribe`), letter+digit sub-series
      (`kimi_k3`, `minimax_m3`, `f5_tts`), and trailing variant/role qualifiers
@@ -62,9 +62,10 @@ rebuilding Pie.
      groups siblings together (`gemma4_diffusion`, `hunyuan3_image`,
      `qwen25_vl`, `glm5_next`).
    - **Zero-suffix default**: Omit `_dense`, `_base`, `_llm` on the default
-     architecture of a generation (`qwen3`, not `qwen3_dense`). Omit `1` on
-     single-generation models (`whisper`, `kokoro`, `inkling`); include `1`
-     only when numbered from release (`flux1`, `infix1`).
+     architecture of a generation (`qwen3`, not `qwen3_dense`). Always omit `1`
+     on first-generation packages and start numbering at `2` (`llama` →
+     `llama2`, `flux` → `flux2`, `mistral` → `mistral3`, `inkling` →
+     `inkling2`, `falcon`, `infix`, `whisper`).
    - **Disambiguate, don't tag**: Never add `_vl`, `_asr`, `_tts`, `_embed`,
      `_image` as category tags on standalone models (`bert`, `xlm_roberta`,
      `whisper`, `sdxl`, `gemma4`). Use them only when part of the proper name

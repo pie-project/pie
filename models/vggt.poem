@@ -365,7 +365,8 @@ def tracker_self_block(dim, heads, eps, dense_dt):
             sm_scale,
             group_block_diagonal(),
         )
-        y = residual_add(s.out(ops.gather.unpack_rows(o, g.perm)), y)
+        o = ops.gather.unpack_rows(o, g.perm)
+        y = residual_add(s.out(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
     return module(s, forward)
@@ -398,7 +399,8 @@ def tracker_cross_block(dim, heads, eps, dense_dt):
             sm_scale,
             group_block_diagonal(),
         )
-        y = residual_add(s.out(ops.gather.unpack_rows(o, q_g.perm)), y)
+        o = ops.gather.unpack_rows(o, q_g.perm)
+        y = residual_add(s.out(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
     return module(s, forward)

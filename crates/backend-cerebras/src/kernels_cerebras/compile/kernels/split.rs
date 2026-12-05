@@ -8,12 +8,12 @@ use crate::kernels_cerebras::compile::abi::{
 use crate::kernels_cerebras::compile::block::band::{
     BAND_IN, BAND_OUT, BAND_V1, BAND_VERT, BUS, BUS_COLOUR, V1_RX, W2_TX,
 };
+use crate::kernels_cerebras::compile::block::eta_vm::{EMB_IN, EMB_WEST};
 use crate::kernels_cerebras::compile::block::head::{
     HEAD_COL_CAST, HEAD_IN, HEAD_ROW_REDUCE, HEAD_ROW_WORD,
 };
 use crate::kernels_cerebras::compile::block::moe::{CYA, CYM, ROUTER, WA, WM};
 use crate::kernels_cerebras::compile::block::segments::ONORM_CAST;
-use crate::kernels_cerebras::compile::block::token_loop::{EMB_IN, EMB_WEST};
 use crate::kernels_cerebras::compile::block::units::{
     RELAY_POST, RELAY_PRE, ROW_CAST, X_IN, X_OUT,
 };
@@ -55,6 +55,13 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("lgt", "f32"),
     ("force", "u32"),
     ("nforce", "u32"),
+    ("vop", "u32"),
+    ("vseat", "u32"),
+    ("vscale", "f32"),
+    ("vkey", "u32"),
+    ("vctr", "u32"),
+    ("vhead", "u32"),
+    ("vsum", "u32"),
 ];
 
 params! {

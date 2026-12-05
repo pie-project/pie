@@ -1,8 +1,9 @@
 // wafer/head_pe.csl: a head weight PE. The head block is HC columns of HDc hidden dims (a control
 // column, head_ctl.csl, in the middle) by HR rows of VR vocabulary rows. A PE holds its VR x HDc
 // lm_head tile (f16, [dim][vocab row]) and the final norm's (1 + w), takes x's dims, and sends its
-// VR logit partials into its row's reduction. The final norm's rsqrt is a positive scalar of the
-// token, so the greedy argmax skips it (the host applies it to `lgt`).
+// VR logit partials into its row's reduction, then its dims' sum of x^2. The final norm's rsqrt is
+// a positive scalar of the token: the greedy argmax skips it (the host applies it to `lgt`), the
+// control PE's draw at a temperature takes it from the row's sum of squares.
 // x roles (rcfg): 0 take the column multicast; 1 relay A: take the odd CX row's half (HX), send it
 // north (HN); 2 relay B: take the even row's half and A's, multicast them along the column (HM).
 // Token loop (flags bit 0): the PE also holds its embedding tile (bf16, [vocab row][dim]). The
@@ -47,12 +48,13 @@ var hg_ptr: [*]f32 = &hg;
 var x = @zeros([HDc]f32);
 var xr = @zeros([HDc]f32);
 var xp = @zeros([NPX * HDc]@fp16());
-var y: [VR]f32 align(16) = @zeros([VR]f32);
+var y: [VR + 1]f32 align(16) = @zeros([VR + 1]f32);   // the partials, then x's sum of squares
 const x_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{HDc} -> x[i] });
 const xr_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{HDc} -> xr[i] });
 const hg_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{HDc} -> hg[i] });
 const xp_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{HDc} -> xp[i] });
 const y_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VR} -> y[i] });
+const ys_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VR + 1} -> y[i] });
 var a_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VR} -> hw[i] });
 
 // (queues: see the header)
@@ -72,7 +74,7 @@ const C_PARK: color = @get_color(16);
 const ut_a = @get_ut_id(4);
 const ut_b = @get_ut_id(5);
 const rr = @import_module("ops/red.csl", .{ .fab = fab, .IN1 = q_ra, .IN2 = q_rb, .OUT = q_ro, .UT1 = ut_a, .UT2 = ut_b, .FIFOW = 32 });
-const NR: u16 = 12;
+param NR: u16 = 12;   // route slots (14 with the EtaVm's paths through the head)
 const RQ: u16 = 1 + 2 * NR;
 var rcfg = @zeros([RQ + 17 - 2 * BAND + GRP]u32);   // (see the header)
 var rcfg_ptr: [*]u32 = &rcfg;
@@ -122,7 +124,7 @@ fn recv_x() void {
     @fmovs(fab.fout(q_xo, HDc), x_d);
   }
 }
-fn send_r() void { rr.send(y_d, VR); }
+fn send_r() void { rr.send(ys_d, VR + 1); }
 
 // ---------------------------------------------------------------- the wafer token loop
 var hemb = @zeros([if (GRP == 0) VR * HDc + 1 else 1]u16);
@@ -237,6 +239,11 @@ task pass_task() void {
     stamp(0);
     recv_x();
     stamp(1);
+    // x's sum of squares over this PE's dims (the row's columns hold every dim once): the final
+    // norm's rms at the control PE, which a draw at a temperature needs
+    var ss: f32 = 0.0;
+    var d: u16 = 0;
+    while (d < HDc) : (d += 1) { ss += x[d] * x[d]; }
     va_restore();
     @fmuls(xr_d, x_d, hg_d);
     if (XSC == 1) {   // x hg by 2^-S into f16, the partials back by 2^S
@@ -270,6 +277,7 @@ task pass_task() void {
       }
       if (HACC16 == 1) { @fh2s(y_d, yh_d); }
     }
+    y[VR] = ss;
     stamp(2);
     send_r();
     stamp(3);

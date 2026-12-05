@@ -359,6 +359,10 @@ pub struct Plan {
     /// ([`super::block::seats`], `SEATS`): 1, one sequence.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub seats: u32,
+    /// Tier-2 eta programs on the wafer: the EtaVm's sockets east of the head
+    /// ([`super::block::eta_sockets`], the preset's `ETA`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eta: bool,
 }
 
 fn one() -> u32 {

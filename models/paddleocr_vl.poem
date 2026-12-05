@@ -9,7 +9,7 @@ load("//lib/mlp.poem", "gelu_tanh")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//lib/reads.poem", "flattened")
 
-TEMPLATE = template("chatml", stop = ["</s>", "<|end_of_sentence|>"])
+TEMPLATE = template("raw", stop = ["</s>", "<|end_of_sentence|>"])
 TOKENIZER = tokenizer(
     markers = [["</s>"]],
     parts = {"vision": [["<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"]]},

@@ -4,9 +4,9 @@
 
 use super::{BlockKind, NetKind, Problem, Solution};
 use crate::kernels_cerebras::compile::block::{
-    band, head, head_groups, ple, shared_kv, token_loop, units,
+    band, eta_vm, head, head_groups, ple, shared_kv, units,
 };
-use crate::kernels_cerebras::compile::floor::{Coord, Floor, Grid};
+use crate::kernels_cerebras::compile::floor::{Coord, Floor, Grid, Rect};
 use crate::kernels_cerebras::compile::role::PeRole;
 use crate::kernels_cerebras::compile::wiring::{Link, Wiring};
 
@@ -34,10 +34,10 @@ fn kind(l: &Link) -> NetKind {
         // (an across path joins two units or the last unit and an east head)
         NetKind::HeadInput
     } else if any(&[
-        token_loop::EMB_UP,
-        token_loop::EMB_DOWN,
-        token_loop::EMB_SPLIT,
-        token_loop::EMB_WEST,
+        eta_vm::EMB_UP,
+        eta_vm::EMB_DOWN,
+        eta_vm::EMB_SPLIT,
+        eta_vm::EMB_WEST,
         band::BAND_V1,
         band::BAND_W2,
     ]) {
@@ -60,7 +60,17 @@ pub fn problem(floor: &Floor, w: &Wiring) -> R<Problem> {
     for r in &floor.relays {
         rects.push((BlockKind::Relay, *r));
     }
-    rects.push((BlockKind::Head, floor.head.rect));
+    // (the EtaVm's sockets ride east of the head: one block)
+    let head = match floor.eta {
+        Some(e) => Rect::new(
+            floor.head.rect.x,
+            floor.head.rect.y,
+            e.x + e.w - floor.head.rect.x,
+            floor.head.rect.h,
+        ),
+        None => floor.head.rect,
+    };
+    rects.push((BlockKind::Head, head));
     for (i, s) in floor.stores.iter().enumerate() {
         rects.push((BlockKind::Store(i), s.rect));
     }
@@ -136,7 +146,12 @@ pub fn floor(p: &Problem, floor: &Floor, s: &Solution) -> R<Floor> {
     if !floor.head.rect.is_empty() {
         let i = at(&BlockKind::Head)?;
         let d = s.delta(p, i);
-        out.head.rect = s.rect(p, i);
+        let r = s.rect(p, i);
+        out.head.rect = Rect::new(r.x, r.y, floor.head.rect.w, r.h);
+        if let Some(e) = floor.eta {
+            let c = super::shift(Coord::new(e.x, e.y), d)?;
+            out.eta = Some(Rect::new(c.x, c.y, e.w, e.h));
+        }
         out.head.root = super::shift(floor.head.root, d)?;
         out.head.ctl = match floor.head.ctl {
             crate::kernels_cerebras::compile::floor::CtlLine::Column(x) => {

@@ -82,6 +82,11 @@ impl Shell {
                     },
                     held: Some(0),
                     voxels: if voxel_class.is_none_or(|first| first == class) {
+                        if voxel_class.is_none()
+                            && let Some((most, _)) = self.seat_patches(class)
+                        {
+                            voxel_room.0 = voxel_room.0.min(most);
+                        }
                         let voxels = self.synthetic_voxels(class, rows, &mut voxel_room);
                         if voxels.is_some() {
                             voxel_class = Some(class);

@@ -62,6 +62,23 @@ pub struct HostLayout {
     /// A ring of seats ([`crate::kernels_cerebras::compile::block::seats`]); `None`: one sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seats: Option<SeatsHost>,
+    /// The EtaVm's sockets ([`crate::kernels_cerebras::compile::block::eta_sockets`]); `None`: tier 1 only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta: Option<EtaHost>,
+}
+
+/// Where the EtaVm's sockets are (three columns, socket `k` at `rect.x + k`) and the arenas a
+/// socket PE holds (`ops/vm_exec.csl`'s params): the engine places a seat's program in them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EtaHost {
+    pub rect: Rect,
+    pub wide_slots: u32,
+    pub narrow: u32,
+    pub scratch: u32,
+    pub code: u32,
+    pub rtab: u32,
+    pub bank: u32,
+    pub wide_bank: u32,
 }
 
 /// Where a ring's host words go: its seats, and every unit's CY row (`spos`, `sbase`).
@@ -212,6 +229,19 @@ impl HostLayout {
             } else {
                 Vec::new()
             },
+            eta: f.eta.map(|rect| {
+                use crate::kernels_cerebras::compile::block::eta_sockets as e;
+                EtaHost {
+                    rect,
+                    wide_slots: e::WS,
+                    narrow: e::NP,
+                    scratch: e::NS,
+                    code: e::CODE,
+                    rtab: e::RTAB,
+                    bank: e::NB,
+                    wide_bank: e::WB,
+                }
+            }),
             seats: (prog.plan.seats > 1).then(|| SeatsHost {
                 m: prog.plan.seats,
                 cy: f.units.iter().flat_map(cy_rects).collect(),

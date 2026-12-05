@@ -487,6 +487,11 @@ pub enum StructSlot {
     Prefill(PrefillPlan),
 
     Mla(MlaPlan),
+
+    /// Device-planned paged attention (`paged.cu`), used for head widths
+    /// outside the FA2 host-planner lattice (`64/128/256/512`). Carries
+    /// whether this window runs in the decode regime.
+    DevicePlanned(bool),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2576,6 +2581,15 @@ impl<'c> Run<'c> {
         }
     }
 
+    pub(crate) fn has_arena_slot(&self, id: ValueId) -> bool {
+        self.arena
+            .slots
+            .get(id.0 as usize)
+            .copied()
+            .flatten()
+            .is_some()
+    }
+
     /// Whether this compile serves `node`: every value it reads or makes
     /// that the arena holds has its slot (a regime split's twin that no
     /// class of the compile runs has none).
@@ -3496,6 +3510,7 @@ impl<'c> Run<'c> {
                     "m{:?}{:?}{}{}",
                     p.info, p.workspace, p.num_heads, p.causal
                 ),
+                StructSlot::DevicePlanned(use_decode) => write!(sink, "dp{use_decode}"),
             };
         }
         sink.0.finish()
@@ -3562,7 +3577,10 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn is_decode_plan(&self, id: ValueId) -> bool {
-        matches!(self.slot(id), StructSlot::Decode(_))
+        matches!(
+            self.slot(id),
+            StructSlot::Decode(_) | StructSlot::DevicePlanned(true)
+        )
     }
 
     /// Whether unified `Attn::Plan` should build a `DecodePlan` vs. a
@@ -3654,6 +3672,10 @@ impl<'c> Run<'c> {
             }
         }
         true
+    }
+
+    pub(crate) fn is_device_planned(&self, id: ValueId) -> bool {
+        matches!(self.slot(id), StructSlot::DevicePlanned(_))
     }
 
     pub(crate) fn decode_plan(&self, id: ValueId) -> &DecodePlan {

@@ -672,8 +672,26 @@ impl FireCtx<'_> {
             rows,
             p.composition.bucket(),
         ));
+        // A fire that runs the side streams carves the arena laid out for
+        // them (`CompiledModel::arena_forked`); the rest the one in order.
+        let forks = !self.device.side_ctx().is_empty()
+            && record::forks(self.compiled, p.composition.bucket(), &p.key.islands);
+        let (map, forked) = match &self.compiled.arena_forked {
+            Some(forked) if forks => (forked, true),
+            _ => (&self.compiled.arena, false),
+        };
+        // `arena_forked` is carved for `max_lanes.min(forked_until)` lanes
+        // (`temporal::plan`); a fire that forks has `bucket <= forked_until`,
+        // so its live lanes fit within that narrowed ceiling.
+        let lane_cap = if forked {
+            self.budget
+                .max_lanes
+                .min(self.compiled.streams.forked_until)
+        } else {
+            self.budget.max_lanes
+        };
         let carve_lanes = u64::from(p.lane_carve).max(u64::from(lane_count));
-        let lane_value_rows = carve_lanes.min(u64::from(self.budget.max_lanes));
+        let lane_value_rows = carve_lanes.min(u64::from(lane_cap));
         // A guest input's rows past the fire's own are read by its padded
         // rows: they hold zeros, not what an earlier fire fed.
         for seat in self.inputs.guest_seats() {
@@ -723,14 +741,6 @@ impl FireCtx<'_> {
             p.composition.patch_rows(),
             p.composition.patch_bucket(),
         ));
-        // A fire that runs the side streams carves the arena laid out for
-        // them (`CompiledModel::arena_forked`); the rest the one in order.
-        let forks = !self.device.side_ctx().is_empty()
-            && record::forks(self.compiled, p.composition.bucket(), &p.key.islands);
-        let (map, forked) = match &self.compiled.arena_forked {
-            Some(forked) if forks => (forked, true),
-            _ => (&self.compiled.arena, false),
-        };
         let mut slots = self.arena.fire_slots(
             self.pools,
             map,
@@ -741,7 +751,7 @@ impl FireCtx<'_> {
                 // carry, which is what the arena laid it for: the body's
                 // lane capacity sizes its lane tables, never a lane value's
                 // slot, so a padded lane row lands in no neighbour's.
-                lanes: carve_lanes.min(u64::from(self.budget.max_lanes)),
+                lanes: lane_value_rows,
                 patches: carve_patches,
                 images: u64::from(p.composition.images()),
                 voxels: u64::from(p.composition.voxel_widest()),

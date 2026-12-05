@@ -23,6 +23,10 @@ const SCHEDULE_BLOCK: u32 = 1024;
 
 const HEAD_DIMS: [u32; 3] = [64, 128, 256];
 
+const MAX_GENERAL_HEAD_DIM: u32 = 512;
+
+const GENERAL_WARPS: u32 = 4;
+
 const KV_CHUNK_SENTINEL: i32 = i32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,11 +115,11 @@ pub fn ragged(
     dtype_dispatch!(OP, q.dtype, { Bf16 => () });
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
-    if !HEAD_DIMS.contains(&head_dim) {
+    if head_dim == 0 || head_dim > MAX_GENERAL_HEAD_DIM {
         return Err(refuse(
             OP,
             format!(
-                "no ragged fa2 unit is stamped at head width {head_dim}; the arm holds 64/128/256"
+                "ragged attention supports head widths 1..={MAX_GENERAL_HEAD_DIM}; got {head_dim}"
             ),
         ));
     }
@@ -152,6 +156,23 @@ pub fn ragged(
                 kv_indptr.rows.saturating_sub(1)
             ),
         ));
+    }
+    if !HEAD_DIMS.contains(&head_dim) {
+        return ragged_general(
+            ctx,
+            q,
+            k,
+            v,
+            q_indptr,
+            kv_indptr,
+            groups,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            sm_scale,
+            mask,
+            o,
+        );
     }
     let rows = count(OP, "the query rows this attention answers", q.rows)?;
     let group_size = num_q_heads / num_kv_heads;
@@ -302,4 +323,111 @@ pub fn ragged(
             )
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ragged_general(
+    ctx: &Ctx,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_indptr: Tensor,
+    kv_indptr: Tensor,
+    groups: i32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    sm_scale: f32,
+    mask: RaggedMask,
+    o: &mut Tensor,
+) -> Result<(), Error> {
+    if q.rows == 0 {
+        return Ok(());
+    }
+    let head_dim_max = match head_dim {
+        1..=64 => 64u32,
+        65..=128 => 128,
+        129..=256 => 256,
+        257..=512 => 512,
+        _ => unreachable!("checked by caller"),
+    };
+    let (mask_mode, mask_bits, mask_indptr, rel_bias, max_len) = match mask {
+        RaggedMask::None => (
+            0u32,
+            ArgValue::ABSENT,
+            ArgValue::ABSENT,
+            ArgValue::ABSENT,
+            0u32,
+        ),
+        RaggedMask::Custom { bits, indptr } => {
+            if bits.dtype != Dtype::U8 || indptr.dtype != Dtype::I64 || indptr.rows != q_indptr.rows
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "a custom mask is u8 bits and an i64 byte offset a group; this one is \
+                         {:?} bits and {} {:?} offsets for {} groups",
+                        bits.dtype,
+                        indptr.rows,
+                        indptr.dtype,
+                        q_indptr.rows.saturating_sub(1)
+                    ),
+                ));
+            }
+            (1u32, bits.arg(), indptr.arg(), ArgValue::ABSENT, 0u32)
+        }
+        RaggedMask::RelativeBias { table, max_len } => {
+            let span = max_len
+                .checked_mul(2)
+                .and_then(|n| n.checked_sub(1))
+                .filter(|_| max_len > 0)
+                .ok_or_else(|| {
+                    refuse(
+                        OP,
+                        format!("a relative bias over {max_len} positions has no table width"),
+                    )
+                })?;
+            if table.dtype != Dtype::F32 || table.rows < num_q_heads || table.width != span {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "the relative bias table is {} x {} {:?}; the arm reads one f32 row of \
+                         {span} (2 · {max_len} − 1) per query head, {num_q_heads} of them",
+                        table.rows, table.width, table.dtype
+                    ),
+                ));
+            }
+            (
+                2u32,
+                ArgValue::ABSENT,
+                ArgValue::ABSENT,
+                table.arg(),
+                max_len,
+            )
+        }
+    };
+    let smem = (head_dim + GENERAL_WARPS * head_dim + 2 * GENERAL_WARPS) * 4;
+    let sym = format!("::pie::attn::ragged_general<{head_dim_max}, {GENERAL_WARPS}, {mask_mode}>");
+    ctx.fire(
+        OP,
+        Fire::at(kernel(RAGGED, &sym))
+            .apply(Launch::grid([q.rows, num_q_heads, 1], [GENERAL_WARPS * 32, 1, 1]).smem(smem)),
+        &[
+            q.arg(),
+            k.arg(),
+            v.arg(),
+            o.arg(),
+            q_indptr.arg(),
+            kv_indptr.arg(),
+            groups.arg(),
+            stated(OP, num_q_heads)?.arg(),
+            stated(OP, num_kv_heads)?.arg(),
+            stated(OP, head_dim)?.arg(),
+            sm_scale_or_default(sm_scale, head_dim).arg(),
+            mask_bits,
+            mask_indptr,
+            rel_bias,
+            max_len.arg(),
+        ],
+    )
 }

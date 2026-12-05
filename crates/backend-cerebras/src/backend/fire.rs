@@ -102,6 +102,15 @@ fn one_reader(step: &engine::fire::Step, at: usize) -> bool {
         == 1
 }
 
+/// Whether lane `at` of `step` is its pass's only lane: no other lane's row is read with it.
+fn alone(step: &engine::fire::Step, at: usize) -> bool {
+    let at = at as u32;
+    step.attachments
+        .iter()
+        .filter(|a| !a.adapter_only && (a.lane..a.lane + a.lanes.max(1)).contains(&at))
+        .all(|a| a.lanes <= 1)
+}
+
 /// Whether `mask` (alternating runs: excluded, admitted, ...) lets a row at
 /// `position` see every position up to its own: the causal mask the model
 /// runs. Anything else this engine cannot run.
@@ -578,14 +587,50 @@ impl CerebrasEngine {
                 } else {
                     // Greedy: the lane's one reader takes only the argmax of
                     // the logits.
-                    let greedy = attached
+                    let draw = attached
                         .get(&at)
-                        .is_some_and(|&instance| self.programs.greedy_reads(instance, &name))
-                        && one_reader(step, at);
+                        .and_then(|&instance| self.programs.draw(instance, &name));
+                    let greedy = draw.is_some_and(|draw| draw.argmax) && one_reader(step, at);
                     if self.ring.is_some() {
                         // the lanes' rows run together below, each lane on its seat
                         let history = self.kv.history(lane.slot, &pages[at], start)?;
-                        let last = greedy && self.lookahead() > 0 && rows == [n - 1];
+                        let ahead = self.lookahead() > 0 && rows == [n - 1];
+                        // a draw the wafer draws itself, a pass over this lane alone: a Gumbel
+                        // draw on the head's VM lanes, else the whole pass in the EtaVm
+                        let instance = attached.get(&at).copied();
+                        let eta = self
+                            .model
+                            .as_ref()
+                            .and_then(|w| w.eta.map(|a| (a, w.vocab as u32)));
+                        let on_wafer =
+                            ahead && !greedy && !self.debug.host_draws && alone(step, at);
+                        let sample = match (draw.filter(|_| on_wafer), instance) {
+                            (Some(d), Some(instance)) => match (d.garg, eta) {
+                                (Some(g), _) => self
+                                    .programs
+                                    .sample(instance, g, (start + n - 1) as usize)
+                                    .map(wafer::Draw::Gumbel),
+                                (None, Some((arena, vocab))) => {
+                                    match self.programs.vm(instance, &name, &arena, vocab) {
+                                        Ok(vm) => Some(wafer::Draw::Vm(vm)),
+                                        Err(why) => {
+                                            fault_lane(
+                                                &mut outcome,
+                                                step,
+                                                at,
+                                                &format!("the EtaVm does not run its pass: {why}"),
+                                            );
+                                            logits.push(Vec::new());
+                                            read_rows.push(rows);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                (None, None) => None,
+                            },
+                            _ => None,
+                        };
+                        let last = (greedy || sample.is_some()) && ahead;
                         wants.push(ring::Want {
                             slot: lane.slot,
                             instance: attached.get(&at).copied(),
@@ -596,6 +641,7 @@ impl CerebrasEngine {
                                 rows.iter().map(|&r| (start + r) as usize).collect()
                             },
                             left: lane.rows_left.map(|r| r as usize),
+                            sample,
                         });
                         seated.push((at, history));
                         Vec::new()
@@ -765,20 +811,20 @@ impl CerebrasEngine {
                 continue;
             }
             match self.epilogue_outputs(attachment, &name, width, &mut logits, &known) {
-                Ok((outputs, argmaxed)) => {
-                    let fired = if argmaxed.is_empty() {
-                        self.programs.fire_interpreted(
+                Ok((outputs, drawn)) => {
+                    let fired = match drawn {
+                        None => self.programs.fire_interpreted(
                             attachment.instance,
                             &outputs,
                             Stage::Epilogue,
-                        )
-                    } else {
-                        self.programs.fire_argmaxed(
+                        ),
+                        Some(tokens) => self.programs.fire_bound(
                             attachment.instance,
                             &outputs,
-                            &argmaxed,
+                            &name,
+                            tokens,
                             Stage::Epilogue,
-                        )
+                        ),
                     };
                     if let Err(refused) = fired {
                         fault_pass(&mut outcome, attachment, "epilogue", &refused.to_string());
@@ -904,10 +950,10 @@ impl CerebrasEngine {
         width: u32,
         logits: &mut [Vec<Vec<f32>>],
         known: &[Option<u32>],
-    ) -> EngineResult<Argmaxed> {
+    ) -> EngineResult<Epilogue> {
         let mut outputs: Vec<(String, u32, Value)> = Vec::new();
-        // outputs answered by their argmax alone (a greedy lane the model told only that)
-        let mut argmaxed: Vec<(String, u32, Vec<i32>)> = Vec::new();
+        // the tokens the wafer drew, where the model told the pass's lanes only those
+        let mut drawn = None;
         for (out_name, k) in self.programs.outputs_of(attachment.instance) {
             let lane = attachment.lane as usize + k as usize;
             if out_name != name && out_name.starts_with("attn.") {
@@ -928,8 +974,7 @@ impl CerebrasEngine {
                 .clone()
                 .all(|l| known.get(l).copied().flatten().is_some())
             {
-                let ids = lanes_of.map(|l| known[l].unwrap_or(0) as i32).collect();
-                argmaxed.push((out_name.clone(), k, ids));
+                drawn = Some(lanes_of.map(|l| known[l].unwrap_or(0) as i32).collect());
                 continue;
             }
             for l in lanes_of {
@@ -954,12 +999,12 @@ impl CerebrasEngine {
                 outputs.push((out_name.clone(), k, Value::F32(flat)));
             }
         }
-        Ok((outputs, argmaxed))
+        Ok((outputs, drawn))
     }
 }
 
-/// An epilogue's outputs: its logits rows, and those answered by their argmax alone.
-type Argmaxed = (Vec<(String, u32, Value)>, Vec<(String, u32, Vec<i32>)>);
+/// An epilogue's outputs: its logits rows, or the tokens the wafer drew in their place.
+type Epilogue = (Vec<(String, u32, Value)>, Option<Vec<i32>>);
 
 /// The tokens, positions and masks of a step's lanes, as their instances
 /// resolve them.
