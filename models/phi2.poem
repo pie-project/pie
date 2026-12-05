@@ -4,7 +4,7 @@
 # and head-dimension padding (`80 -> 128`) around FlashAttention-2.
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "add_bias", "pad_heads", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/mlp.poem", "gelu_tanh")
 load("//lib/nn.poem", "layernorm")
 
@@ -53,18 +53,11 @@ SPECS = [
     ),
 ]
 
-# Submodules: Phi-2 biased partial-RoPE attention with FA2 head-dim padding
-# (`80 -> 128`), GELU-tanh MLP, and single-norm parallel decoder block.
-
-def padded_head_dim(hd):
-    for target in (64, 128, 256):
-        if hd <= target:
-            return target
-    return hd
+# Submodules: Phi-2 biased partial-RoPE attention, GELU-tanh MLP, and
+# single-norm parallel decoder block.
 
 def phi2_attention(c, proj, dense_dt, kv):
     hd = c.head_dim
-    phd = padded_head_dim(hd)
     q_w = c.q_heads * hd
     kv_w = c.kv_heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
@@ -79,14 +72,8 @@ def phi2_attention(c, proj, dense_dt, kv):
     def forward(s, x, inputs, positions):
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        if phd != hd:
-            q = pad_heads(q, c.q_heads, hd, phd)
-            k = pad_heads(k, c.kv_heads, hd, phd)
-            v = pad_heads(v, c.kv_heads, hd, phd)
         ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, phd, sm_scale, mask = True)
-        if phd != hd:
-            o, _ = ops.gather.split_heads(o, c.q_heads, hd, phd - hd)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
         return s.dense(o)
 
     return module(s, forward)
@@ -122,8 +109,7 @@ def decoder_layer(c, proj, dense_dt, kv):
 def model(c, deploy):
     proj = roles(deploy, "proj", exact = True).proj
     dense_dt = compute(proj)
-    phd = padded_head_dim(c.head_dim)
-    kv = lambda: state([tokens, 2, c.kv_heads, phd], deploy.kv)
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
     n_layers = deploy.layers or c.layers
 
     s = struct(

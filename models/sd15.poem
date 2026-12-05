@@ -4,7 +4,7 @@
 # conv proj_in/proj_out), CLIP-L causal text encoder (QuickGELU), and 4-ch
 # AutoencoderKL VAE (`scaling_factor = 0.18215`).
 
-load("//lib/elemwise.poem", "copy", "pad_heads", "residual_add", "sinusoid")
+load("//lib/elemwise.poem", "copy", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
@@ -85,16 +85,6 @@ SPECS = [
 # Submodules: UNet2DConditionModel (ResNet2D, BasicTransformerBlock,
 # SpatialTransformer, down/mid/up stages), CLIP-L text encoder, and 4-ch VAE.
 
-def pad_head_dim(hd):
-    """Rounds an arbitrary head width up to the nearest FA2 ragged lattice width."""
-    if hd <= 64:
-        return 64
-    if hd <= 128:
-        return 128
-    if hd <= 256:
-        return 256
-    fail("UNet attention head_dim {} exceeds FA2 maximum 256".format(hd))
-
 def quick_gelu(x):
     """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
     xf = x.cast(dtype.f32)
@@ -146,7 +136,6 @@ def unet_resnet(c_in, c_out, time_dim, groups, eps, banks):
 def transformer_block(ch, heads, context_dim, eps, banks):
     """SD 1.5 BasicTransformerBlock: self-attn, CLIP cross-attn, and GEGLU FFN."""
     hd = ch // heads
-    phd = pad_head_dim(hd)
     inter = 4 * ch
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
@@ -168,22 +157,12 @@ def transformer_block(ch, heads, context_dim, eps, banks):
     def forward(s, x, kv_ctx, vg_csr, cg_csr):
         h1 = s.norm1(x)
         q1, k1, v1 = s.attn1_q(h1), s.attn1_k(h1), s.attn1_v(h1)
-        if phd > hd:
-            q1 = pad_heads(q1, heads, hd, phd)
-            k1 = pad_heads(k1, heads, hd, phd)
-            v1 = pad_heads(v1, heads, hd, phd)
-        o1 = ops.attn.ragged(q1, k1, v1, vg_csr, vg_csr, phd, sm_scale, group_block_diagonal())
-        if phd > hd:
-            o1, _ = ops.gather.split_heads(o1, heads, hd, phd - hd)
+        o1 = ops.attn.ragged(q1, k1, v1, vg_csr, vg_csr, hd, sm_scale, group_block_diagonal())
         x = residual_add(s.attn1_out(o1), x)
 
         h2 = s.norm2(x)
         q2 = s.attn2_q(h2)
-        if phd > hd:
-            q2 = pad_heads(q2, heads, hd, phd)
-        o2 = ops.attn.ragged(q2, kv_ctx[0], kv_ctx[1], vg_csr, cg_csr, phd, sm_scale, group_block_diagonal())
-        if phd > hd:
-            o2, _ = ops.gather.split_heads(o2, heads, hd, phd - hd)
+        o2 = ops.attn.ragged(q2, kv_ctx[0], kv_ctx[1], vg_csr, cg_csr, hd, sm_scale, group_block_diagonal())
         x = residual_add(s.attn2_out(o2), x)
 
         val, gate = ops.gather.split_cols(s.ff_in(s.norm3(x)), inter)
@@ -286,33 +265,28 @@ def unet(c, banks):
         cg_perm = ctx_in.row_permutation()
         cg_csr = ctx_in.group_indptr()
 
-        # Project and FA2-pad all text cross-attention K/V on the Tokens unit before entering Voxels.
+        # Project all text cross-attention K/V on the Tokens unit before entering Voxels.
         ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim)
 
-        def project_kvs(st, ch, heads):
+        def project_kvs(st):
             if st == None:
                 return None
-            hd = ch // heads
-            phd = pad_head_dim(hd)
             out = []
             for b in st.blocks:
                 cb = copy(ctx)
                 k = ops.gather.pack_rows(b.attn2_k(cb), cg_perm)
                 v = ops.gather.pack_rows(b.attn2_v(cb), cg_perm)
-                if phd > hd:
-                    k = pad_heads(k, heads, hd, phd)
-                    v = pad_heads(v, heads, hd, phd)
                 out.append((k, v))
             return out
 
         down_kvs = [
-            [project_kvs(a, chs[i], heads_list[i]) for a in stage_a]
-            for i, stage_a in enumerate(s.down_attn)
+            [project_kvs(a) for a in stage_a]
+            for stage_a in s.down_attn
         ]
-        mid_kvs = project_kvs(s.mid_attn, top, heads_list[-1])
+        mid_kvs = project_kvs(s.mid_attn)
         up_kvs = [
-            [project_kvs(a, chs[n_stages - 1 - i], heads_list[n_stages - 1 - i]) for a in stage_a]
-            for i, stage_a in enumerate(s.up_attn)
+            [project_kvs(a) for a in stage_a]
+            for stage_a in s.up_attn
         ]
 
         grid = img_in.grid()

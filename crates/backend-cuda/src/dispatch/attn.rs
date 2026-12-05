@@ -198,6 +198,22 @@ impl Run<'_> {
             } => {
                 let seat = self.planning(*kv_indptr, *plan)?;
                 let use_decode = self.plan_as_decode(*plan, seat.shape, seat.window);
+                #[cfg(not(feature = "rocm"))]
+                if !plan::head_dim_instantiated(seat.shape.head_dim)
+                    && seat.shape.head_dim > 0
+                    && seat.shape.head_dim <= 512
+                    && !self.resolving_builtins_on()
+                    && self
+                        .loaded_packs()
+                        .is_some_and(crate::plugins::LoadedPacks::has_attn_paged)
+                {
+                    // Non-FA2 head widths (e.g. 32, 48, 80, 96) dispatch to
+                    // `paged.cu` (`pie_paged_step_prepare` + `pie_paged_attn_bf16`),
+                    // which builds its own step plan on the device without an FA2
+                    // host plan.
+                    self.put(*plan, StructSlot::DevicePlanned(use_decode));
+                    return Ok(());
+                }
                 if use_decode {
                     let built = {
                         let fire = self.bindings();
@@ -618,6 +634,9 @@ impl Run<'_> {
                         }
                     }
                 }
+                if self.is_device_planned(*plan) {
+                    return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
+                }
                 if self.is_decode_plan(*plan) {
                     return attn::decode(
                         self.ctx(),
@@ -829,6 +848,9 @@ impl Run<'_> {
                             }
                         }
                     }
+                }
+                if self.is_device_planned(*plan) {
+                    return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
                     return attn::decode_lse(

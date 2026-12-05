@@ -4,7 +4,7 @@
 # stem, CLS token, learned 1D positional embeddings, bidirectional exact-GELU
 # encoder, and 1000-class ImageNet linear classification head.
 
-load("//lib/elemwise.poem", "pad_heads", "residual_add")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/reads.poem", "flattened")
 
@@ -98,12 +98,6 @@ SPECS = [
 # Submodules: Conv2d patch projection stem (Voxel), pre-LN exact-GELU ViT
 # encoder block, and CLS + 1D positional embedding encoder with classifier head.
 
-def padded_head_dim(hd):
-    for target in (64, 128, 256):
-        if hd <= target:
-            return target
-    return hd
-
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
     s = struct(
@@ -122,7 +116,6 @@ def patch_stem(c):
 def vit_layer(c, proj, dense_dt):
     dim = c.hidden
     hd = c.head_dim
-    phd = padded_head_dim(hd)
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, dense_dt, eps = c.eps),
@@ -138,23 +131,17 @@ def vit_layer(c, proj, dense_dt):
     def forward(s, y, g):
         n = s.norm1(y)
         q, k, v = s.q(n), s.k(n), s.v(n)
-        if phd != hd:
-            q = pad_heads(q, c.heads, hd, phd)
-            k = pad_heads(k, c.heads, hd, phd)
-            v = pad_heads(v, c.heads, hd, phd)
         a = ops.attn.ragged(
             ops.gather.pack_rows(q, g.perm),
             ops.gather.pack_rows(k, g.perm),
             ops.gather.pack_rows(v, g.perm),
             g.csr,
             g.csr,
-            phd,
+            hd,
             sm_scale,
             unmasked(),
         )
         a = ops.gather.unpack_rows(a, g.perm)
-        if phd != hd:
-            a, _ = ops.gather.split_heads(a, c.heads, hd, phd - hd)
         y = residual_add(s.o(a), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
