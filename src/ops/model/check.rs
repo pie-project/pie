@@ -634,10 +634,10 @@ fn stanza(source: &str, dir: &Path) -> Checked {
         Err(why) => return unsupported(checked, &why.to_string()),
     };
     let registered: Vec<&str> = trace
-        .params
+        .banks
         .iter()
-        .filter(|param| param.source == poem::ParamSource::Registered)
-        .map(|param| param.name.as_str())
+        .filter(|bank| bank.kind == poem_ir::BankKind::Adapter)
+        .map(|bank| bank.name.as_str())
         .collect();
     match stated
         .banks

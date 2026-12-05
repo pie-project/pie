@@ -57,6 +57,7 @@ fn profiles_every_case() {
     qwen36_string_merges_are_exact();
     glm_and_nemotron_ignore_merges_are_exact();
     deepseek_multi_regex_profile_is_exact();
+    gpt2_standalone_byte_level_and_legacy_model_type_are_exact();
     gemma_byte_fallback_profile_is_exact();
     grammar_bytes_are_decoder_aware_and_exclude_specials();
     a_unigram_walks_and_wraps_exactly_as_hugging_face_does();
@@ -114,6 +115,31 @@ fn deepseek_multi_regex_profile_is_exact() {
         true,
     );
     assert_exact(&tokenizer, &["abc", "1234", "你好1234", "<|special|>abc"]);
+}
+
+fn gpt2_standalone_byte_level_and_legacy_model_type_are_exact() {
+    let mut tokenizer = byte_level_json(
+        serde_json::Value::Null,
+        &[r".+"],
+        false,
+        MergeFormat::String,
+        false,
+    );
+    tokenizer["pre_tokenizer"] = json!({
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "trim_offsets": true,
+    });
+    tokenizer["model"].as_object_mut().unwrap().remove("type");
+    assert_exact(
+        &tokenizer,
+        &[
+            "abc",
+            "Hello, world!",
+            "It's 1234\n  you're   done!",
+            "<|special|>abc 123",
+        ],
+    );
 }
 
 fn gemma_byte_fallback_profile_is_exact() {

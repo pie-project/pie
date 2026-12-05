@@ -1,0 +1,192 @@
+# Phi-2 (`microsoft/phi-2`): 32-layer parallel attention + GELU-tanh MLP
+# decoder sharing a single `input_layernorm` per block, with biased Q/K/V/O,
+# MLP, and LM head projections, partial RoPE (`32 / 80` dims, `theta = 10000.0`),
+# and head-dimension padding (`80 -> 128`) around FlashAttention-2.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "add_bias", "pad_heads", "residual_add")
+load("//lib/mlp.poem", "gelu_tanh")
+load("//lib/nn.poem", "layernorm")
+
+TEMPLATE = template("raw", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "phi2",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "phi2",
+        layers = 32,
+        vocab = 51200,
+        hidden = 2560,
+        q_heads = 32,
+        kv_heads = 32,
+        head_dim = 80,
+        rotary_dim = 32,
+        inter = 10240,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "phi2-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "phi2",
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 4,
+        head_dim = 64,
+        rotary_dim = 32,
+        inter = 1024,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: Phi-2 biased partial-RoPE attention with FA2 head-dim padding
+# (`80 -> 128`), GELU-tanh MLP, and single-norm parallel decoder block.
+
+def padded_head_dim(hd):
+    for target in (64, 128, 256):
+        if hd <= target:
+            return target
+    return hd
+
+def phi2_attention(c, proj, dense_dt, kv):
+    hd = c.head_dim
+    phd = padded_head_dim(hd)
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(c.hidden, q_w, proj, bias = dense_dt),
+        k = linear(c.hidden, kv_w, proj, bias = dense_dt),
+        v = linear(c.hidden, kv_w, proj, bias = dense_dt),
+        dense = linear(q_w, c.hidden, proj, bias = dense_dt),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        if phd != hd:
+            q = pad_heads(q, c.q_heads, hd, phd)
+            k = pad_heads(k, c.kv_heads, hd, phd)
+            v = pad_heads(v, c.kv_heads, hd, phd)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, phd, sm_scale, mask = True)
+        if phd != hd:
+            o, _ = ops.gather.split_heads(o, c.q_heads, hd, phd - hd)
+        return s.dense(o)
+
+    return module(s, forward)
+
+def phi2_mlp(c, proj, dense_dt):
+    s = struct(
+        fc1 = linear(c.hidden, c.inter, proj, bias = dense_dt),
+        fc2 = linear(c.inter, c.hidden, proj, bias = dense_dt),
+    )
+
+    def forward(s, x):
+        return s.fc2(gelu_tanh(s.fc1(x)))
+
+    return module(s, forward)
+
+def decoder_layer(c, proj, dense_dt, kv):
+    s = struct(
+        input_layernorm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        attn = phi2_attention(c, proj, dense_dt, kv),
+        mlp = phi2_mlp(c, proj, dense_dt),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.input_layernorm(y)
+        a = s.attn(x, inputs, positions)
+        m = s.mlp(x)
+        return residual_add(m, residual_add(a, y))
+
+    return module(s, forward)
+
+# Root model: Phi-2 causal language model with biased untied LM head.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    phd = padded_head_dim(c.head_dim)
+    kv = lambda: state([tokens, 2, c.kv_heads, phd], deploy.kv)
+    n_layers = deploy.layers or c.layers
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        layers = [decoder_layer(c, proj, dense_dt, kv()) for _ in range(n_layers)],
+        final_layernorm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        head = linear(c.hidden, c.vocab, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_layernorm(y), inputs.readout_rows())
+        output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face Phi-2 safetensors under `model.*` and `lm_head.*`.
+
+def checkpoints(m):
+    c = m.spec
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("model.embed_tokens.weight")
+                and has("model.final_layernorm.weight")
+                and has("model.layers.0.self_attn.dense.weight")
+                and has("lm_head.bias")
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.q_heads,
+                "num_key_value_heads": c.kv_heads,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "layer_norm_eps": c.eps,
+                "rope_theta": c.theta,
+            },
+            map = [
+                ("model.embed_tokens.weight", "embed"),
+                ("model.final_layernorm.weight", "final_layernorm.w"),
+                ("model.final_layernorm.bias", "final_layernorm.bias"),
+                ("lm_head.weight", "head.w"),
+                ("lm_head.bias", "head.bias"),
+                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.input_layernorm.w"),
+                ("model.layers.{l}.input_layernorm.bias", "layers.{l}.input_layernorm.bias"),
+                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q.w"),
+                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k.w"),
+                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v.w"),
+                ("model.layers.{l}.self_attn.q_proj.bias", "layers.{l}.attn.q.bias"),
+                ("model.layers.{l}.self_attn.k_proj.bias", "layers.{l}.attn.k.bias"),
+                ("model.layers.{l}.self_attn.v_proj.bias", "layers.{l}.attn.v.bias"),
+                ("model.layers.{l}.self_attn.dense.weight", "layers.{l}.attn.dense.w"),
+                ("model.layers.{l}.self_attn.dense.bias", "layers.{l}.attn.dense.bias"),
+                ("model.layers.{l}.mlp.fc1.weight", "layers.{l}.mlp.fc1.w"),
+                ("model.layers.{l}.mlp.fc1.bias", "layers.{l}.mlp.fc1.bias"),
+                ("model.layers.{l}.mlp.fc2.weight", "layers.{l}.mlp.fc2.w"),
+                ("model.layers.{l}.mlp.fc2.bias", "layers.{l}.mlp.fc2.bias"),
+            ],
+        ),
+    ]

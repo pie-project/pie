@@ -2292,6 +2292,9 @@ impl Pools {
         let Some(highest) = highest else {
             return Ok(());
         };
+        if self.chunks.layout().shape(Kind::List).is_none() {
+            return Ok(());
+        }
         self.kv_within(highest)?;
         self.seat_pages(Kind::List, pages.iter().map(|&page| u64::from(page)))
     }
@@ -2302,12 +2305,14 @@ impl Pools {
         kv_ranges: &[(u64, u64)],
         window_pages: &[Vec<u64>],
     ) -> Result<()> {
-        self.seat_pages(
-            Kind::List,
-            kv_ranges
-                .iter()
-                .flat_map(|&(first, count)| first..first.saturating_add(count)),
-        )?;
+        if self.chunks.layout().shape(Kind::List).is_some() {
+            self.seat_pages(
+                Kind::List,
+                kv_ranges
+                    .iter()
+                    .flat_map(|&(first, count)| first..first.saturating_add(count)),
+            )?;
+        }
         let _ = demand;
         if self.chunks.by_refs() {
             // Each window list's slot refs are its own.

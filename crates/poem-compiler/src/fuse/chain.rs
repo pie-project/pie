@@ -1157,6 +1157,17 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
         computed.extend_from_slice(&ids);
     }
 
+    // Every gathered input's index (`input.by`) must be an external `each`
+    // parameter of this chain so `RegionRead.by` can bind its plane; an index
+    // computed inside the chain has no external plane to gather from.
+    for input in &ins {
+        if let Some(by) = input.by
+            && !ins.iter().any(|held| held.value == by && held.each)
+        {
+            return None;
+        }
+    }
+
     let mut b = Builder::new(u32::try_from(ins.len()).ok()?, width);
     for (k, input) in (0u32..).zip(&ins) {
         if input.by.is_some() || input.from > 0 || reads_parted(trace, run, input.value, explicit) {

@@ -153,3 +153,34 @@ def sinusoid(t, dim, max_period, flip_sin_cos, scale = 1.0):
     s = angle.sin()
     c = angle.cos()
     return upper.select(s, c) if flip_sin_cos else upper.select(c, s)
+
+def relu(x):
+    """Elementwise ReLU `max(x, 0)` computed in F32 and cast back."""
+    return x.cast(dtype.f32).max(0.0).cast(x.dtype)
+
+def elu(x, alpha = 1.0):
+    """Elementwise ELU (`x` where `x >= 0`, `alpha * (exp(x) - 1)` otherwise) in F32."""
+    xf = x.cast(dtype.f32)
+    neg = xf.exp() - 1.0
+    if alpha != 1.0:
+        neg = neg * alpha
+    return xf.ge(0.0).select(xf, neg).cast(x.dtype)
+
+def pad_heads(x, heads, head_dim, padded_head_dim):
+    """Zero-pads each head of `x` from `head_dim` to `padded_head_dim`
+    (`[R, heads * head_dim] -> [R, heads * padded_head_dim]`)."""
+    cols = iota_like(x, heads * padded_head_dim)
+    h_idx = cols // padded_head_dim
+    in_h = cols % padded_head_dim
+    valid = in_h.lt(head_dim)
+    src_col = h_idx * head_dim + valid.select(in_h, 0.0)
+    gathered = x.gather_cols(src_col)
+    return valid.select(gathered.cast(dtype.f32), 0.0).cast(x.dtype)
+
+def unpad_heads(x, heads, padded_head_dim, head_dim):
+    """Slices each head of `x` back from `padded_head_dim` to `head_dim`
+    (`[R, heads * padded_head_dim] -> [R, heads * head_dim]`)."""
+    cols = iota_like(x, heads * head_dim)
+    h_idx = cols // head_dim
+    in_h = cols % head_dim
+    return x.gather_cols(h_idx * padded_head_dim + in_h)

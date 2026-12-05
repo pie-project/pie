@@ -2271,7 +2271,9 @@ impl Shell {
                         group.layout.frames,
                         whole.len() as u32,
                     );
-                    self.pools.seat_kv_pages(&whole[..backed as usize])?;
+                    if !self.pools.page_planes().is_empty() {
+                        self.pools.seat_kv_pages(&whole[..backed as usize])?;
+                    }
                 }
             }
             let windowed = (0..device_geometries.len())

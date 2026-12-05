@@ -77,6 +77,19 @@ def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out =
 
     return module(s, forward)
 
+def geglu(hidden, inter, dtype = None, bias = False):
+    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+    s = struct(
+        gate = linear(hidden, inter, dtype, bias = bias),
+        up = linear(hidden, inter, dtype, bias = bias),
+        down = linear(inter, hidden, dtype, bias = bias),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
+
+    return module(s, forward)
+
 def moe(
         hidden,
         inter,
@@ -166,7 +179,8 @@ def attention(
         rotary_dim = None,
         qk_norm = None,
         biased = False,
-        adapted = False):
+        adapted = False,
+        scores = True):
     """Grouped-query attention over paged `kv` (`module(s, forward)`).
 
     `biased`: enables linear bias on `q`, `k`, `v` (`s.q.w`, `s.q.bias`, …).
@@ -202,7 +216,7 @@ def attention(
             q, k = s.q_norm(q), s.k_norm(k)
         q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotation, k = k, scaling = scaling)
         ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = True)
+        o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = scores)
         return s.o(o)
 
     return module(s, forward)

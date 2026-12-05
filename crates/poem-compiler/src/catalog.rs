@@ -1152,6 +1152,43 @@ mod lb1_tests {
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
             ("xlm_roberta", "xlm-roberta-embed-mini-bf16-kv-bf16"),
+            ("chronos", "chronos-mini-bf16-kv-bf16"),
+            ("clip", "clip-mini-bf16-kv-bf16"),
+            ("csm", "csm-mini-bf16-kv-bf16"),
+            ("depth_anything2", "depth-anything2-mini-bf16-kv-bf16"),
+            ("dino2", "dino2-mini-bf16-kv-bf16"),
+            ("dino3", "dino3-mini-bf16-kv-bf16"),
+            ("esm2", "esm2-mini-bf16-kv-bf16"),
+            ("esm_c", "esm-c-mini-bf16-kv-bf16"),
+            ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
+            ("mimi", "mimi-mini-bf16-kv-bf16"),
+            ("modernbert", "modernbert-mini-bf16-kv-bf16"),
+            ("moonshine", "moonshine-mini-bf16-kv-bf16"),
+            ("owl2", "owl2-mini-bf16-kv-bf16"),
+            ("pi0", "pi0-mini-bf16-kv-bf16"),
+            ("sam2", "sam2-mini-bf16-kv-bf16"),
+            ("sd35", "sd35-mini-bf16-kv-bf16"),
+            ("siglip2", "siglip2-mini-bf16-kv-bf16"),
+            ("smolvla", "smolvla-mini-bf16-kv-bf16"),
+            ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
+            ("t5", "t5-mini-bf16-kv-bf16"),
+            ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
+            ("vggt", "vggt-mini-bf16-kv-bf16"),
+            ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
+            ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
+            ("bart", "bart-mini-bf16-kv-bf16"),
+            ("convnext", "convnext-mini-bf16-kv-bf16"),
+            ("falcon1", "falcon1-mini-bf16-kv-bf16"),
+            ("gemma2", "gemma2-mini-bf16-kv-bf16"),
+            ("gpt2", "gpt2-mini-bf16-kv-bf16"),
+            ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
+            ("llama1", "llama1-mini-bf16-kv-bf16"),
+            ("llama2", "llama2-mini-bf16-kv-bf16"),
+            ("mistral1", "mistral1-mini-bf16-kv-bf16"),
+            ("mixtral", "mixtral-mini-bf16-kv-bf16"),
+            ("phi2", "phi2-mini-bf16-kv-bf16"),
+            ("sd15", "sd15-mini-bf16-kv-bf16"),
+            ("vit", "vit-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
         let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
@@ -1231,8 +1268,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            74,
-            "expected 74 single-file model packages in models/"
+            111,
+            "expected 111 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
@@ -1248,9 +1285,9 @@ mod lb1_tests {
             // letter+digit sub-series (`kimi_k3`, `minimax_m3`, `f5_tts`), and
             // trailing disambiguating qualifiers (`qwen3_vl`, `glm5_next`, `gemma4_diffusion`).
             let tokens: Vec<&str> = stem.split('_').collect();
-            let is_v_gen = |tok: &str| {
-                tok.strip_prefix('v')
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            let has_v_gen = |tok: &str| {
+                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+                prefix.len() < tok.len() && prefix.ends_with('v')
             };
             let canonical_tokens = !stem.is_empty()
                 && !stem.contains('.')
@@ -1260,12 +1297,12 @@ mod lb1_tests {
                             .bytes()
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                         && !tok.bytes().all(|b| b.is_ascii_digit())
-                        && !is_v_gen(tok)
+                        && !has_v_gen(tok)
                         && !matches!(*tok, "dense" | "base" | "llm")
                 });
             if !canonical_tokens {
                 violations.push(format!(
-                    "{name}: invalid package filename (use `{{family}}{{gen}}[_qualifier].poem`, e.g. `deepseek4.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; no `_vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
+                    "{name}: invalid package filename (use `{{family}}{{gen}}[_qualifier].poem`, e.g. `deepseek4.poem`, `dino2.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; no `_vN`/`vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
                 ));
             }
             let text = std::fs::read_to_string(path).expect("read model file");
