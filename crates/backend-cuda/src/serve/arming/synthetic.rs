@@ -48,8 +48,7 @@ impl Shell {
         let mut voxel_room = self.voxels.as_ref().map_or((0, 0), |store| {
             let seat = store.seat();
             (
-                u32::try_from(seat.rows).unwrap_or(u32::MAX)
-                    / self.token_patch().iter().product::<u32>(),
+                u32::try_from(seat.rows).unwrap_or(u32::MAX),
                 u32::try_from(seat.clips).unwrap_or(u32::MAX),
             )
         });
@@ -168,7 +167,7 @@ impl Shell {
         let row_bytes = self.voxel_row_bytes(class)?;
         let (most, _) = self.seat_patches(class)?;
         let patches = most.min(rows).min(room.0);
-        let (clips, voxels) = self.clips_of(patches, room.1)?;
+        let (clips, voxels) = self.clips_of(class, patches, room.1)?;
         room.0 -= patches;
         room.1 -= u32::try_from(clips.len()).unwrap_or(room.1);
         Some(SyntheticVoxels {
@@ -197,17 +196,17 @@ impl Shell {
             .copied()?;
         let rows = u32::try_from(seat.rows * u64::from(read) / u64::from(grown.max(1)))
             .unwrap_or(u32::MAX);
-        let patches = rows / self.token_patch().iter().product::<u32>();
+        let patches = rows / self.token_patch(class).iter().product::<u32>();
         let clips = u32::try_from(seat.clips.max(1)).unwrap_or(u32::MAX);
         (patches > 0).then_some((patches, clips))
     }
 
-    /// The voxel seat's token patch (`[pt, ph, pw]`, a single voxel without
-    /// one).
-    pub(super) fn token_patch(&self) -> [u32; 3] {
+    /// The voxel seat's token patch for `class` (`[pt, ph, pw]`, a single
+    /// voxel without one).
+    pub(super) fn token_patch(&self, class: usize) -> [u32; 3] {
         self.voxels
             .as_ref()
-            .and_then(|store| store.seat().token_patch)
+            .and_then(|store| store.seat().patch_for_class(class))
             .unwrap_or([1, 1, 1])
             .map(|p| p.max(1))
     }
@@ -215,8 +214,13 @@ impl Shell {
     /// `patches` token patches as clips: laid along t over at most `clips`
     /// clips, the first taking what the even split leaves; the boxes and
     /// their voxels. `None` where there are none.
-    pub(super) fn clips_of(&self, patches: u32, clips: u32) -> Option<(Vec<[u32; 3]>, u32)> {
-        let [pt, ph, pw] = self.token_patch();
+    pub(super) fn clips_of(
+        &self,
+        class: usize,
+        patches: u32,
+        clips: u32,
+    ) -> Option<(Vec<[u32; 3]>, u32)> {
+        let [pt, ph, pw] = self.token_patch(class);
         let clips = clips.min(patches);
         if clips == 0 {
             return None;

@@ -466,7 +466,10 @@ fn unfused(
     };
     let wide = n as usize * epi.parts() as usize;
     let row_bytes = wide * epi.product_bytes();
-    let run = unfused_run(row_bytes, m);
+    let budget = ctx
+        .scratch_stream_laid(ANCHOR_PRODUCTS)
+        .map_or(UNFUSED_BYTES, |laid| laid.min(UNFUSED_BYTES));
+    let run = (budget / row_bytes).clamp(1, m as usize);
     let products = ctx
         .scratch_stream(op, ANCHOR_PRODUCTS, run * row_bytes)?
         .addr() as u64;

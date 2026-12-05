@@ -66,7 +66,11 @@ impl Run<'_> {
                         missing_region.get_or_insert(key);
                         continue;
                     }
-                    let ran = if cover.outs.first().is_some_and(|out| self.lane_shaped(*out)) {
+                    let ran = if cover
+                        .outs
+                        .first()
+                        .is_some_and(|out| self.lane_shaped(*out) || self.voxel_shaped(*out))
+                    {
                         self.unseated(|| self.region(&cover.ins, reads, width, key, &cover.outs))
                     } else {
                         self.region(&cover.ins, reads, width, key, &cover.outs)

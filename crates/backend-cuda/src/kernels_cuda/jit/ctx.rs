@@ -451,6 +451,21 @@ impl Ctx {
         }
     }
 
+    /// The laid byte capacity of stream-scoped slab `name`, or `None` while
+    /// sizing or when no slab was placed for it.
+    #[must_use]
+    pub fn scratch_stream_laid(&self, name: &'static str) -> Option<usize> {
+        #[cfg(feature = "cuda")]
+        {
+            crate::kernels_cuda::jit::device::laid_bytes(self.slabs.0, self.owner, name, NO_REGION)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = name;
+            None
+        }
+    }
+
     /// A slab one per stream, whatever region asks: for a tile a launch
     /// fills and the next launch on the same stream consumes, so a model
     /// with hundreds of such regions holds one tile a stream, not one a

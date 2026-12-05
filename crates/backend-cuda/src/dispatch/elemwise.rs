@@ -8,7 +8,9 @@ impl DispatchElemwise for Run<'_> {
     fn dispatch(&mut self, op: &Elemwise) -> Result<(), KernelError> {
         let mut outputs = Vec::new();
         op.outputs(&mut outputs);
-        let lanes = outputs.first().is_some_and(|out| self.lane_shaped(*out));
+        let lanes = outputs
+            .first()
+            .is_some_and(|out| self.lane_shaped(*out) || self.voxel_shaped(*out));
         let res = if lanes {
             let held = match self.ctx().stage() {
                 crate::kernels_cuda::ArgValue::Ptr(at) => at,

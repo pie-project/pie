@@ -1529,9 +1529,16 @@ impl Shell {
         });
         let patch_fold = patch_fold(&boot.trace);
         let voxels = match boot.voxels.as_ref() {
-            Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => Some(
-                crate::voxels::Store::reserve(crate::voxels::Seat::of(&boot.trace, ladder))?,
-            ),
+            Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => {
+                let class_patches = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[])
+                    .classes
+                    .into_iter()
+                    .map(|c| c.patch)
+                    .collect();
+                Some(crate::voxels::Store::reserve(
+                    crate::voxels::Seat::of(&boot.trace, ladder).with_class_patches(class_patches),
+                )?)
+            }
             _ => None,
         };
         let drops_patch_rows = boot.trace.nodes.iter().any(|node| {

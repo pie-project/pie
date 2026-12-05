@@ -1827,14 +1827,28 @@ impl<'c> Run<'c> {
     /// them per token) one token takes. An expert region's value is laid
     /// over every rank's tokens at the bucket.
     pub(crate) fn plane_fan(&self, plane: ValueId) -> u32 {
-        // A plane over selected rows (a readout's, a lane's) is no packing of
-        // the token rows, however many rows its carve gives it: a readout
-        // ceiling may pass a narrow fire's tokens.
+        // A plane over selected, lane, voxel, or ragged rows is no per-token
+        // packing (`TokensTimes(k)`), however many rows its carve or scale
+        // factor gives it: a readout ceiling or upsampled voxel grid may
+        // exceed the fire's token count.
         if let Some(Ty::Tensor { shape, .. }) =
             self.values.get(plane.0 as usize).map(|decl| &decl.ty)
             && matches!(
                 shape.first(),
-                Some(Dim::Readouts | Dim::Lanes | Dim::LanesPlus(_) | Dim::Const(_))
+                Some(
+                    Dim::Readouts
+                        | Dim::Lanes
+                        | Dim::LanesPlus(_)
+                        | Dim::Const(_)
+                        | Dim::Voxels
+                        | Dim::VoxelsScaled(..)
+                        | Dim::Images
+                        | Dim::ImagesPlus(_)
+                        | Dim::Clips
+                        | Dim::ClipsPlus(_)
+                        | Dim::Patches
+                        | Dim::Ragged { .. }
+                )
             )
         {
             return 1;
@@ -2032,6 +2046,7 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::Mask)
                 | Def::Input(RuntimeInput::Geometry {
                     kind: GeomKind::Indices
+                        | GeomKind::GroupOfLane
                         | GeomKind::GroupIndptr { .. }
                         | GeomKind::LaneIndptr { .. },
                     ..
@@ -2098,7 +2113,17 @@ impl<'c> Run<'c> {
                     handle.rows,
                 )
             }
-            Dim::Lanes => return handle,
+            Dim::Lanes => {
+                // Under a captured whole-fire body, keep the fire's lane carve
+                // so one body serves every lane count without re-capturing.
+                // Otherwise (or on a sub-window such as a per-stream `merge`
+                // branch), slice to this window's own lanes so branches read
+                // and write only their own rows.
+                if self.standing().armed() && self.standing().whole {
+                    return handle;
+                }
+                lane(0)
+            }
             // A capturing lane's rows are its reader's, never a carve's.
             Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages => return handle,
             Dim::LanesPlus(k) => lane(k),
@@ -2260,6 +2285,13 @@ impl<'c> Run<'c> {
         matches!(
             &self.values[id.0 as usize].ty,
             Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Lanes | Dim::Readouts))
+        )
+    }
+
+    pub(crate) fn voxel_shaped(&self, id: ValueId) -> bool {
+        matches!(
+            &self.values[id.0 as usize].ty,
+            Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Voxels | Dim::VoxelsScaled(..)))
         )
     }
 

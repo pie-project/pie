@@ -1752,10 +1752,18 @@ pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
     if source.path.is_file() {
         return Ok(None);
     }
-    let candidates: [&str; 2] = if checkpoint::file::diffusers::is_pipeline(&source.path) {
-        [checkpoint::file::diffusers::PIPELINE_INDEX, "config.json"]
+    let candidates: [&str; 3] = if checkpoint::file::diffusers::is_pipeline(&source.path) {
+        [
+            checkpoint::file::diffusers::PIPELINE_INDEX,
+            checkpoint::file::diffusers::MODULAR_PIPELINE_INDEX,
+            "config.json",
+        ]
     } else {
-        ["config.json", checkpoint::file::diffusers::PIPELINE_INDEX]
+        [
+            "config.json",
+            checkpoint::file::diffusers::PIPELINE_INDEX,
+            checkpoint::file::diffusers::MODULAR_PIPELINE_INDEX,
+        ]
     };
     for name in candidates {
         let path = source.path.join(name);

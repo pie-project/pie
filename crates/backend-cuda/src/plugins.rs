@@ -1610,7 +1610,8 @@ impl LoadedPacks {
 
             let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
             let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
-            let unwindowed = meta.unwindowed || lane_shaped || expert_shaped;
+            let voxel_shaped = call.outs.iter().flatten().any(|&v| run.voxel_shaped(v));
+            let unwindowed = meta.unwindowed || lane_shaped || expert_shaped || voxel_shaped;
             let first_out_id = call.outs.iter().flatten().next().copied();
             let fan = first_out_id.map_or(1, |v| run.plane_fan(v).max(1));
             let first_out_rows = first_out_id
@@ -1896,7 +1897,11 @@ impl LoadedPacks {
                 .dispatch_poem_configure(run, cover_id, bid.0 as usize, spec, call, cfg, rows)
                 .map(Some),
             KernelImpl::Launch(plan) => {
-                let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+                let lane_shaped = call
+                    .outs
+                    .iter()
+                    .flatten()
+                    .any(|&v| run.lane_shaped(v) || run.voxel_shaped(v));
                 let first_out_rows = call
                     .outs
                     .iter()
@@ -2900,7 +2905,8 @@ impl LoadedPacks {
 
             let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
             let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
-            let unwindowed = lane_shaped || expert_shaped;
+            let voxel_shaped = call.outs.iter().flatten().any(|&v| run.voxel_shaped(v));
+            let unwindowed = lane_shaped || expert_shaped || voxel_shaped;
             let first_out_id = call.outs.iter().flatten().next().copied();
             let fan = first_out_id.map_or(1, |v| run.plane_fan(v).max(1));
             let first_out_rows = first_out_id.map(|v| run.tensor(v).rows);
@@ -4155,7 +4161,11 @@ impl LoadedPacks {
             let slots = self.slots.get(&call.symbol);
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
-            let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+            let lane_shaped = call
+                .outs
+                .iter()
+                .flatten()
+                .any(|&v| run.lane_shaped(v) || run.voxel_shaped(v));
             let stage_ptr = if lane_shaped {
                 0
             } else {

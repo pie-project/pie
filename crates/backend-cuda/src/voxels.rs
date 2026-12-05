@@ -15,6 +15,7 @@ pub struct Seat {
     pub widths: Vec<u32>,
     pub dtype: Dtype,
     pub token_patch: Option<[u32; 3]>,
+    pub class_patches: Vec<Option<[u32; 3]>>,
 }
 
 impl Seat {
@@ -29,6 +30,21 @@ impl Seat {
     #[must_use]
     pub fn payload_bytes(&self) -> u64 {
         self.rows * self.row_bytes()
+    }
+
+    #[must_use]
+    pub fn with_class_patches(mut self, class_patches: Vec<Option<[u32; 3]>>) -> Self {
+        self.class_patches = class_patches;
+        self
+    }
+
+    #[must_use]
+    pub fn patch_for_class(&self, class: usize) -> Option<[u32; 3]> {
+        if self.class_patches.is_empty() {
+            self.token_patch
+        } else {
+            self.class_patches.get(class).copied().flatten()
+        }
     }
 
     #[must_use]
@@ -67,6 +83,7 @@ impl Seat {
             widths,
             dtype,
             token_patch,
+            class_patches: Vec::new(),
         }
     }
 }
@@ -200,6 +217,7 @@ impl Tables {
                 let at = lane.voxel_offset as usize * row_bytes;
                 payload[at..at + need].copy_from_slice(shot.payload);
             }
+            let patch = seat.patch_for_class(lane.class as usize);
             let mut row: i64 = i64::from(lane.voxel_offset);
             let mut token_row: i64 = i64::from(lane.row_offset);
             let at_lane = lane_of.get(lane.source as usize).copied().unwrap_or(0) as i32;
@@ -208,7 +226,7 @@ impl Tables {
                 let at = (lane.clip_offset as usize + c) * 4;
                 grid[at..at + 4].copy_from_slice(&[*t as i32, *h as i32, *w as i32, row as i32]);
                 row += i64::from(*t) * i64::from(*h) * i64::from(*w);
-                if let Some(p) = seat.token_patch {
+                if let Some(p) = patch {
                     if p.contains(&0) || t % p[0] != 0 || h % p[1] != 0 || w % p[2] != 0 {
                         return Err(Fault::VoxelPayload {
                             lane: lane.source,
@@ -227,7 +245,7 @@ impl Tables {
             }
             // A lane whose class reads no token grid is one row (a VAE's);
             // one that does carries its clips' patches, then any pad rows.
-            if seat.token_patch.is_some()
+            if patch.is_some()
                 && lane.rows != 1
                 && token_row > i64::from(lane.row_offset) + i64::from(lane.rows)
             {

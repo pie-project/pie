@@ -2867,12 +2867,12 @@ impl Shell {
                 .map(|&(q, kv)| (q, kv, unmasked()))
                 .collect());
         }
-        let patch = self
-            .voxels
-            .as_ref()
-            .and_then(|store| store.seat().token_patch);
         let mut guests = vec![poem_exec::fire::GuestRows::default(); lanes.len()];
         for row in composition.lanes() {
+            let patch = self
+                .voxels
+                .as_ref()
+                .and_then(|store| store.seat().patch_for_class(row.class as usize));
             let clips = clips_of
                 .get(row.source as usize)
                 .copied()

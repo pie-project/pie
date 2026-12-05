@@ -130,6 +130,23 @@ fn scope_of(stream: *mut c_void, region: u32) -> usize {
     }
 }
 
+/// The laid byte capacity of `(name, region)` in `arena`, or `None` while
+/// sizing or when no slab was placed for it.
+pub(crate) fn laid_bytes(
+    arena: u32,
+    owner: *mut c_void,
+    name: &'static str,
+    region: u32,
+) -> Option<usize> {
+    if crate::kernels_cuda::sizing::active() {
+        return None;
+    }
+    locked()
+        .get(&arena)
+        .and_then(|held| held.placed.get(&(name, region, scope_of(owner, region))))
+        .map(|slab| slab.bytes)
+}
+
 /// The slab laid for `(name, region)` in `arena`, at least `bytes` long.
 /// `owner` is the stream a stream-scoped slab belongs to: the launching
 /// stream, or the one whose order it launches in. A slab is laid zeroed

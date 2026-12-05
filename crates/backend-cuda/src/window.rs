@@ -907,7 +907,7 @@ impl Windows {
             let admitted = span.rows == 0
                 || (window.is_interval()
                     && (moves || (span.row_offset == 0 && span.rows >= total))
-                    && (span.lane_offset == 0 || finds_its_lane));
+                    && (finds_its_lane || (span.lane_offset == 0 && span.rows >= total)));
             if !admitted && crate::serve::diag::on().arm_trace {
                 eprintln!(
                     "[admit] region {region} run {run} islands: rows={} row_offset={} lanes={} \

@@ -787,7 +787,7 @@ impl Shell {
             };
             let Some((boxes, rows)) = self
                 .seat_patches(class)
-                .and_then(|(patches, clips)| self.clips_of(patches, clips))
+                .and_then(|(patches, clips)| self.clips_of(class, patches, clips))
             else {
                 continue;
             };

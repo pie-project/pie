@@ -2,8 +2,9 @@
 # single-stream 28-layer GQA gated-attention DiT with TextFusion (`layerwise` +
 # `refiner` blocks), Qwen3-VL 4B 12-tap text encoder, and 16-ch 3D/2D RMSNorm VAE.
 
-load("//lib/elemwise.poem", "add_bias", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("//lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "standardize")
 
 TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -28,10 +29,10 @@ SPECS = [
         dit_layers = 28,
         latent_ch = 16,
         patch = 2,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        shift = 3.0,
+        rope_dims = [32, 48, 48, 0],
+        rope_theta = 1000.0,
+        eps = 1e-5,
+        shift = 1.15,
         tf_dim = 2560,
         tf_heads = 20,
         tf_head_dim = 128,
@@ -46,12 +47,20 @@ SPECS = [
         te_inter = 9728,
         te_theta = 5000000.0,
         te_eps = 1e-6,
-        te_taps = [3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36],
+        te_taps = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35],
         vae_dec_blocks = [384, 384, 192, 96],
         vae_dec_ups = [192, 192, 96],
         vae_enc_blocks = [96, 192, 384, 384],
         vae_dec_resnets = 3,
         vae_enc_resnets = 2,
+        latents_mean = [
+            -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+            0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+        ],
+        latents_std = [
+            2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+            3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
+        ],
     ),
     spec(
         "krea2-mini",
@@ -69,10 +78,10 @@ SPECS = [
         dit_layers = 2,
         latent_ch = 16,
         patch = 2,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        shift = 3.0,
+        rope_dims = [32, 48, 48, 0],
+        rope_theta = 1000.0,
+        eps = 1e-5,
+        shift = 1.15,
         tf_dim = 128,
         tf_heads = 1,
         tf_head_dim = 128,
@@ -93,6 +102,8 @@ SPECS = [
         vae_enc_blocks = [32, 32, 32, 32],
         vae_dec_resnets = 1,
         vae_enc_resnets = 1,
+        latents_mean = [0.0] * 16,
+        latents_std = [1.0] * 16,
     ),
 ]
 
@@ -100,18 +111,18 @@ SPECS = [
 # Qwen3-VL 12-tap text encoder, and 16-channel RMSNorm 3D/2D VAE.
 
 def fusion_block(dim, head_dim, inter, eps, banks):
-    """Unmodulated gated-attention SwiGLU block used in TextFusion layerwise/refiner stages."""
+    """Unmodulated gated-attention SwiGLU block used in TextFusion refiner stages (sequence attention)."""
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
-        prenorm = rmsnorm(dim, dtype.f32, eps = eps),
+        prenorm = rmsnorm(dim, dtype.f32, eps = eps, plus_one = True),
         wq = linear(dim, dim, banks),
         wk = linear(dim, dim, banks),
         wv = linear(dim, dim, banks),
-        q_norm = rmsnorm_head(head_dim, dtype.f32, eps = eps),
-        k_norm = rmsnorm_head(head_dim, dtype.f32, eps = eps),
+        q_norm = rmsnorm_head(head_dim, dtype.f32, eps = eps, plus_one = True),
+        k_norm = rmsnorm_head(head_dim, dtype.f32, eps = eps, plus_one = True),
         gate = linear(dim, dim, banks),
         wo = linear(dim, dim, banks),
-        postnorm = rmsnorm(dim, dtype.f32, eps = eps),
+        postnorm = rmsnorm(dim, dtype.f32, eps = eps, plus_one = True),
         mlp = swiglu(dim, inter, banks),
     )
 
@@ -136,34 +147,83 @@ def fusion_block(dim, head_dim, inter, eps, banks):
 
     return module(s, forward)
 
+def layerwise_block(dim, head_dim, inter, eps, banks):
+    """Unmodulated gated-attention SwiGLU block attending across the N tapped TE layers per token."""
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        prenorm = rmsnorm(dim, dtype.f32, eps = eps, plus_one = True),
+        wq = linear(dim, dim, banks),
+        wk = linear(dim, dim, banks),
+        wv = linear(dim, dim, banks),
+        q_norm = rmsnorm_head(head_dim, dtype.f32, eps = eps, plus_one = True),
+        k_norm = rmsnorm_head(head_dim, dtype.f32, eps = eps, plus_one = True),
+        gate = linear(dim, dim, banks),
+        wo = linear(dim, dim, banks),
+        postnorm = rmsnorm(dim, dtype.f32, eps = eps, plus_one = True),
+        mlp = swiglu(dim, inter, banks),
+    )
+
+    def forward(s, taps):
+        n = len(taps)
+        qs, ks, vs, gates = [], [], [], []
+        for t in taps:
+            h = s.prenorm(t)
+            qs.append(s.q_norm(s.wq(h)).cast(dtype.f32))
+            ks.append(s.k_norm(s.wk(h)).cast(dtype.f32))
+            vs.append(s.wv(h).cast(dtype.f32))
+            gates.append(s.gate(h))
+        outs = []
+        for i in range(n):
+            qi = qs[i]
+            scores = [(qi * ks[j]).sum_head(head_dim) * sm_scale for j in range(n)]
+            m = scores[0]
+            for j in range(1, n):
+                m = m.max(scores[j])
+            exps = [(scores[j] - m).exp() for j in range(n)]
+            denom = exps[0]
+            for j in range(1, n):
+                denom = denom + exps[j]
+            acc = exps[0] * vs[0]
+            for j in range(1, n):
+                acc = acc + exps[j] * vs[j]
+            o = gate_sigmoid_mul((acc / denom).cast(taps[i].dtype), gates[i])
+            x = residual_add(s.wo(o), taps[i])
+            outs.append(residual_add(s.mlp(s.postnorm(x)), x))
+        return outs
+
+    return module(s, forward)
+
 def text_fusion(c, banks):
-    """Krea-2 TextFusion: multi-tap projector, layerwise + refiner blocks, and txtmlp."""
+    """Krea-2 TextFusion: cross-tap layerwise blocks, tap projector, sequence refiners, and txtmlp."""
     n_taps = len(c.te_taps)
     s = struct(
         proj_w = [weight([1], dtype.f32) for _ in range(n_taps)],
-        layerwise = [fusion_block(c.tf_dim, c.tf_head_dim, c.tf_inter, c.eps, banks) for _ in range(c.tf_layerwise)],
+        layerwise = [layerwise_block(c.tf_dim, c.tf_head_dim, c.tf_inter, c.eps, banks) for _ in range(c.tf_layerwise)],
         refiners = [fusion_block(c.tf_dim, c.tf_head_dim, c.tf_inter, c.eps, banks) for _ in range(c.tf_refiners)],
-        txt_norm = rmsnorm(c.tf_dim, dtype.f32, eps = c.eps),
+        txt_norm = rmsnorm(c.tf_dim, dtype.f32, eps = c.eps, plus_one = True),
         txt_fc1 = linear(c.tf_dim, c.dim, banks, bias = True),
         txt_fc2 = linear(c.dim, c.dim, banks, bias = True),
     )
 
     def forward(s, ctx_raw, cg):
+        taps = []
         rem = ctx_raw
-        acc = None
         for i in range(n_taps):
             if i + 1 < n_taps:
                 part, rem = ops.gather.split_cols(rem, c.tf_dim)
             else:
                 part = rem
-            weighted = part.cast(dtype.f32) * s.proj_w[i]
+            taps.append(part)
+        for b in s.layerwise:
+            taps = b(taps)
+        acc = None
+        for i in range(n_taps):
+            weighted = taps[i].cast(dtype.f32) * s.proj_w[i]
             acc = weighted if acc == None else acc + weighted
         h = acc.cast(ctx_raw.dtype)
-        for b in s.layerwise:
-            h = b(h, cg)
         for b in s.refiners:
             h = b(h, cg)
-        return s.txt_fc2(ops.elemwise.silu(s.txt_fc1(s.txt_norm(h))))
+        return s.txt_fc2(ops.elemwise.gelu(s.txt_fc1(s.txt_norm(h)), True))
 
     return module(s, forward)
 
@@ -175,15 +235,15 @@ def dit_block(c, banks):
     thetas = [c.rope_theta] * 4
     s = struct(
         mod_lin = weight([6 * dim], dtype.f32),
-        prenorm = rmsnorm(dim, dtype.f32, eps = c.eps),
+        prenorm = rmsnorm(dim, dtype.f32, eps = c.eps, plus_one = True),
         wq = linear(dim, dim, banks),
         wk = linear(dim, kv_w, banks),
         wv = linear(dim, kv_w, banks),
-        q_norm = rmsnorm_head(hd, dtype.f32, eps = c.eps),
-        k_norm = rmsnorm_head(hd, dtype.f32, eps = c.eps),
+        q_norm = rmsnorm_head(hd, dtype.f32, eps = c.eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, dtype.f32, eps = c.eps, plus_one = True),
         gate = linear(dim, dim, banks),
         wo = linear(dim, dim, banks),
-        postnorm = rmsnorm(dim, dtype.f32, eps = c.eps),
+        postnorm = rmsnorm(dim, dtype.f32, eps = c.eps, plus_one = True),
         mlp = swiglu(dim, c.inter, banks),
     )
 
@@ -212,15 +272,15 @@ def denoiser(c, banks):
     patch = [1, c.patch, c.patch]
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        first = linear(in_ch, dim, banks, bias = True),
-        tmlp_0 = linear(256, dim, banks, bias = True),
-        tmlp_2 = linear(dim, dim, banks, bias = True),
+        first = linear(in_ch, dim, dtype.bf16, bias = True),
+        tmlp_0 = linear(256, dim, dtype.bf16, bias = True),
+        tmlp_2 = linear(dim, dim, dtype.bf16, bias = True),
         tproj = linear(dim, 6 * dim, banks, bias = True),
         txtfusion = text_fusion(c, banks),
         blocks = [dit_block(c, banks) for _ in range(c.dit_layers)],
-        last_norm = rmsnorm(dim, dtype.f32, eps = c.eps),
+        last_norm = rmsnorm(dim, dtype.f32, eps = c.eps, plus_one = True),
         last_mod = weight([2 * dim], dtype.f32),
-        last_linear = linear(dim, in_ch, banks, bias = True),
+        last_linear = linear(dim, in_ch, dtype.bf16, bias = True),
     )
 
     def forward(s, arm):
@@ -228,7 +288,7 @@ def denoiser(c, banks):
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 3), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -248,8 +308,8 @@ def denoiser(c, banks):
             return ops.gather.unpack_rows(o, joint.perm)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        temb = s.tmlp_2(ops.elemwise.silu(s.tmlp_0(sinusoid(t, 256, 10000.0, True, 1.0))))
-        tproj = s.tproj(ops.elemwise.silu(temb))
+        temb = s.tmlp_2(ops.elemwise.gelu(s.tmlp_0(sinusoid(t, 256, 10000.0, True, 1.0)), True))
+        tproj = s.tproj(ops.elemwise.gelu(temb, True))
 
         ctx_raw = txt_in.input("context", dtype.bf16, "row", len(c.te_taps) * c.tf_dim)
         txt = s.txtfusion(ctx_raw, cg)
@@ -263,8 +323,8 @@ def denoiser(c, banks):
             x = b(x, tproj, lanes, positions, attention)
 
         target = x.on(~text)
-        t_head, _ = ops.gather.split_cols(tproj, 2 * dim)
-        mod_out = add_bias(s.last_mod, copy(t_head)).on(~text)
+        t_pair = ops.gather.concat_cols([temb, temb])
+        mod_out = add_bias(s.last_mod, t_pair).on(~text)
         h = modulate(s.last_norm(target), mod_out, lanes.on(~text), "scale_shift")
         velocity = ops.conv.unpatchify(s.last_linear(h), tgrid, patch, grid)
         output("velocity", velocity)
@@ -307,7 +367,7 @@ def text_encoder(c, banks, kv):
     taps = c.te_taps
     n_layers = taps[-1]
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, banks),
+        embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
         layers = [te_layer(c, banks, kv) for _ in range(n_layers)],
     )
 
@@ -365,6 +425,7 @@ def vae_mid(ch, eps):
 
 def vae(c):
     """16-channel RMSNorm 3D/2D VAE (`qwen_image_vae.safetensors`) in image mode."""
+    vae_eps = 1e-12
     shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
     shape2d = conv([3, 3], [1, 1], [1, 1])
     shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
@@ -377,7 +438,7 @@ def vae(c):
     for i, ch in enumerate(c.vae_dec_blocks):
         stage = []
         for _ in range(c.vae_dec_resnets):
-            stage.append(vae_resnet(c_prev, ch, c.eps))
+            stage.append(vae_resnet(c_prev, ch, vae_eps))
             c_prev = ch
         up_res.append(stage)
         if i < len(c.vae_dec_ups):
@@ -392,31 +453,35 @@ def vae(c):
     for i, ch in enumerate(c.vae_enc_blocks):
         stage = []
         for _ in range(c.vae_enc_resnets):
-            stage.append(vae_resnet(c_prev, ch, c.eps))
+            stage.append(vae_resnet(c_prev, ch, vae_eps))
             c_prev = ch
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_enc_blocks) else None)
 
     s = struct(
+        denorm_bias = weight([c.latent_ch], dtype.f32, values = [f32(-mu / sd) for mu, sd in zip(c.latents_mean, c.latents_std)]),
+        denorm_scale = weight([c.latent_ch], dtype.f32, values = [f32(sd) for sd in c.latents_std]),
+        z_mean = weight([c.latent_ch], dtype.f32, values = [f32(mu) for mu in c.latents_mean]),
+        z_rstd = weight([c.latent_ch], dtype.f32, values = [f32(1.0 / sd) for sd in c.latents_std]),
         post_quant_conv = conv3d(c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         quant_conv = conv3d(2 * c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(c.latent_ch, dec_top, 27, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(dec_top, c.eps),
+        dec_mid = vae_mid(dec_top, vae_eps),
         dec_up_res = up_res,
         dec_up_conv = up_conv,
-        dec_norm = rmsnorm(c.vae_dec_blocks[-1], dtype.f32, eps = c.eps),
+        dec_norm = rmsnorm(c.vae_dec_blocks[-1], dtype.f32, eps = vae_eps),
         dec_out = conv3d(c.vae_dec_blocks[-1], 3, 27, dtype.bf16, bias = dtype.f32),
         enc_in = conv3d(3, c.vae_enc_blocks[0], 27, dtype.bf16, bias = dtype.f32),
         enc_dn_res = dn_res,
         enc_dn_conv = dn_conv,
-        enc_mid = vae_mid(enc_top, c.eps),
-        enc_norm = rmsnorm(enc_top, dtype.f32, eps = c.eps),
+        enc_mid = vae_mid(enc_top, vae_eps),
+        enc_norm = rmsnorm(enc_top, dtype.f32, eps = vae_eps),
         enc_out = conv3d(enc_top, 2 * c.latent_ch, 27, dtype.bf16, bias = dtype.f32),
     )
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -424,7 +489,8 @@ def vae(c):
             if upc != None:
                 h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
                 h = upc(h, dgrid, shape2d)[0]
-        output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
+        pixels = clamp(s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], -1.0, 1.0)
+        output("pixels", pixels, grid = dgrid)
 
         egrid = encode_arm.grid()
         eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
@@ -435,7 +501,7 @@ def vae(c):
                 eh, egrid = dnc(eh, egrid, shape_down)
         eh = s.enc_out(ops.elemwise.silu(s.enc_norm(s.enc_mid(eh, egrid))), egrid, shape3)[0]
         mean = s.quant_conv(eh, egrid, shape1)[0]
-        output("pixels", mean, grid = egrid)
+        output("pixels", standardize(mean, s.z_mean, s.z_rstd), grid = egrid)
 
     return module(s, forward)
 
@@ -490,9 +556,6 @@ def checkpoints(m):
     def read_b(reads, proj, stem):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
-
-    def reordered(e, order, width, axis = 0):
-        return concat(axis, [e.slice(axis, i * width, width) for i in order])
 
     def read_conv(reads, cv, stem):
         name = stem + ".weight"
@@ -597,12 +660,10 @@ def checkpoints(m):
 
     def read_dit(reads, d, p):
         dim = c.dim
-        order6 = [1, 0, 2, 4, 3, 5]
         read_b(reads, d.first, p + "first")
         read_b(reads, d.tmlp_0, p + "tmlp.0")
         read_b(reads, d.tmlp_2, p + "tmlp.2")
-        reads.read_over(d.tproj.w, p + "tproj.1.weight", lambda e: reordered(e, order6, dim))
-        reads.read_over(d.tproj.bias, p + "tproj.1.bias", lambda e: reordered(e, order6, dim))
+        read_b(reads, d.tproj, p + "tproj.1")
 
         n_taps = len(c.te_taps)
         proj_name = p + "txtfusion.projector.weight"
@@ -618,15 +679,12 @@ def checkpoints(m):
 
         for i, b in enumerate(d.blocks):
             bp = p + "blocks.{}.".format(i)
-            reads.read_over(b.mod_lin, bp + "mod.lin", lambda e: reordered(e, order6, dim))
+            reads.read(b.mod_lin, bp + "mod.lin")
             read_fusion_block(reads, b, bp)
 
         reads.read(d.last_norm.w, p + "last.norm.scale")
         lmod_name = p + "last.modulation.lin"
-        reads.read_expr(
-            d.last_mod,
-            reordered(src(lmod_name).transmute([2 * dim], stored(lmod_name)), [1, 0], dim),
-        )
+        reads.read_expr(d.last_mod, src(lmod_name).transmute([2 * dim], stored(lmod_name)))
         read_b(reads, d.last_linear, p + "last.linear")
 
     def read(reads, m, p):

@@ -4,12 +4,12 @@
 # PH3ImageTextConnector, and AutoencoderKLPH3Image (3D ResNet encoder + 36-layer
 # ViT 16x decoder).
 
-load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("//lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
-load("//lib/norm.poem", "standardize")
+load("//lib/norm.poem", "rmsnorm_no_scale", "standardize")
 
-TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
+TEMPLATE = template("raw", stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
 
 SPECS = [
@@ -227,6 +227,62 @@ def denoiser_block(c, banks):
 
     return module(s, forward)
 
+def rope_positions(c):
+    """MiniMax-H3 3-D RoPE positions: text on axis 0, spatial grids aspect-normalised onto [0, 32) about 16."""
+    grid_centre = 16.0
+    frame_ticks = 17.0 / 3.0
+    rope_axes = 3
+    patch = [1, c.patch, c.patch]
+    s = struct(
+        four = weight([1], dtype.f32, values = [4.0]),
+        five = weight([1], dtype.f32, values = [5.0]),
+        minus_four = weight([1], dtype.f32, values = [-4.0]),
+        minus_span = weight([1], dtype.f32, values = [-5.0 / 3.0]),
+        centre = weight([1], dtype.f32, values = [grid_centre]),
+    )
+
+    def forward(s, arm, txt_in, img_in):
+        def column(v, slot, total):
+            tail = v if slot == 0 else ops.gather.split_cols(v, slot)[1]
+            return tail if slot + 1 == total else ops.gather.split_cols(tail, 1)[0]
+
+        def frames_time(k):
+            five = add_bias(s.five, ops.elemwise.scale(0.0, copy(k)))
+            tail = ops.elemwise.mod(add_bias(s.four, copy(k)), five)
+            return ops.elemwise.add(ops.elemwise.scale(frame_ticks, copy(k)), add_bias(s.minus_four, tail))
+
+        def grid_axis(cell, n, area):
+            span = ops.elemwise.add(ops.elemwise.scale(2.0, copy(cell)), ops.elemwise.scale(-1.0, copy(n)))
+            return add_bias(s.centre, ops.elemwise.scale(grid_centre, ops.elemwise.div(span, area)))
+
+        lanes = arm.request_of_token()
+        groups = arm.group_of_lane()
+        cells, size = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), rope_axes)
+        k, i, j = [column(cells, a, rope_axes) for a in range(rope_axes)]
+        _, nh, nw = [column(size, a, rope_axes) for a in range(rope_axes)]
+        _, img_size = ops.gather.split_cols(ops.conv.cells(img_in.token_grid(patch), img_in.positions(), 0), rope_axes)
+        peer = ops.gather.group_first(
+            ops.gather.pack_rows(img_size, img_in.row_permutation()),
+            img_in.group_indptr(),
+            groups,
+            lanes,
+        )
+        v_frames = column(peer, 0, rope_axes)
+        text_rows = ops.gather.group_rows(txt_in.group_indptr(), groups, lanes)
+        area = ops.elemwise.sqrt(ops.elemwise.mul(nh, nw))
+        h = grid_axis(i, nh, area)
+        w = grid_axis(j, nw, area)
+        img_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, frames_time(k)), h, w])
+        last = add_bias(s.minus_span, frames_time(v_frames))
+        ref_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
+
+        t, v = fact.switch("stream", "context"), fact.switch("stream", "latents")
+        computed = merge([cells.on(t), img_rows.on(~t).on(v), ref_rows.on(~t).on(~v)])
+        given = fact.switch("positions", "given")
+        return merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
+
+    return module(s, forward)
+
 def denoiser(c, banks):
     """P-Image-OSS 50-layer MiniMax-H3 image DiT over text, target image, and reference images."""
     patch = [1, c.patch, c.patch]
@@ -234,14 +290,15 @@ def denoiser(c, banks):
     s = struct(
         proj_in = linear(in_ch, c.hidden, dtype.bf16, bias = True),
         condition = linear(c.text_dim, c.hidden, banks, bias = True),
-        t_in = linear(c.t_freq, c.t_hidden, banks, bias = True),
-        t_out = linear(c.t_hidden, c.t_dim, banks, bias = True),
+        t_in = linear(c.t_freq, c.t_hidden, dtype.bf16, bias = True),
+        t_out = linear(c.t_hidden, c.t_dim, dtype.bf16, bias = True),
         refine = [refiner_block(c, banks) for _ in range(c.refiners)],
         refine_norm = rmsnorm(c.hidden, eps = c.eps),
         blocks = [denoiser_block(c, banks) for _ in range(c.blocks)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         final_adaln = linear(c.t_dim, 2 * c.hidden, banks, bias = True),
-        proj_out = linear(c.hidden, in_ch, banks, bias = True),
+        proj_out = linear(c.hidden, in_ch, dtype.bf16, bias = True),
+        rope_pos = rope_positions(c),
     )
 
     def forward(s, arm):
@@ -252,15 +309,14 @@ def denoiser(c, banks):
         img_in, ref_in = vis_in.on(image), vis_in.on(~image)
 
         lanes = arm.request_of_token()
-        given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 3)
-        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
+        positions = s.rope_pos(arm, txt_in, img_in)
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
         geom = struct(perm = txt_in.row_permutation(), csr = txt_in.lane_indptr(), mask = unmasked())
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        temb = s.t_out(ops.elemwise.silu(s.t_in(sinusoid(t, c.t_freq, 10000.0, True, 1.0))))
+        t_h3 = ops.elemwise.add(fill_like(t, 1.0), ops.elemwise.scale(-1.0, t))
+        temb = s.t_out(ops.elemwise.silu(s.t_in(sinusoid(t_h3, c.t_freq, 10000.0, True, 1.0))))
         stemb = ops.elemwise.silu(temb)
         stemb_txt, stemb_img = stemb.on(text), stemb.on(~text)
 
@@ -280,10 +336,10 @@ def denoiser(c, banks):
         for b in s.blocks:
             x = b(x, stemb_txt, stemb_img, lanes, joint, positions)
 
-        target = x.on(~text).on(image)
-        mod_out = s.final_adaln(stemb_img).on(image)
-        h = modulate(s.final_norm(target), mod_out, lanes.on(~text).on(image), "scale_shift")
-        velocity = ops.conv.unpatchify(s.proj_out(h), img_tgrid, patch, img_grid)
+        final_mod = s.final_adaln(stemb)
+        h = modulate(s.final_norm(x), final_mod, lanes, "scale_shift")
+        target = h.on(~text).on(image)
+        velocity = ops.conv.unpatchify(ops.elemwise.scale(-1.0, s.proj_out(target)), img_tgrid, patch, img_grid)
         output("velocity", velocity)
         return velocity
 
@@ -325,13 +381,15 @@ def text_encoder(c, banks, kv):
     n_layers = taps[-1]
     cat_dim = len(taps) * c.te_hidden
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, banks),
+        embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
         layers = [te_layer(c, banks, kv) for _ in range(n_layers)],
+        norm = rmsnorm(c.te_hidden, eps = c.te_eps),
         tc_in_mean = weight([cat_dim], dtype.f32),
         tc_in_rstd = weight([cat_dim], dtype.f32),
-        tc_proj = linear(cat_dim, c.text_dim, banks),
+        tc_proj = linear(cat_dim, c.text_dim, dtype.bf16),
         tc_out_std = weight([c.text_dim], dtype.f32),
         tc_out_mean = weight([c.text_dim], dtype.f32),
+        tc_sink = weight([c.text_dim], dtype.f32),
     )
 
     def forward(s, arm):
@@ -342,10 +400,13 @@ def text_encoder(c, banks, kv):
         for l, layer in enumerate(s.layers):
             y = layer(y, arm, plan, positions)
             if l + 1 in taps:
-                rows.append(y)
+                rows.append(s.norm(y) if l + 1 == n_layers else y)
         cat = rows[0] if len(rows) == 1 else ops.gather.concat_cols(rows)
         proj = s.tc_proj(standardize(cat, s.tc_in_mean, s.tc_in_rstd))
         out = add_bias(s.tc_out_mean, (proj.cast(dtype.f32) * s.tc_out_std).cast(proj.dtype))
+        is_sink = ops.gather.reshape(positions.cast(dtype.f32).eq(0.0), [1])
+        sink_row = fill_like(out.cast(dtype.f32), 0.0) + s.tc_sink
+        out = is_sink.select(sink_row, out.cast(dtype.f32)).cast(out.dtype)
         output("hidden", out)
         return out
 
@@ -360,12 +421,12 @@ def group_norm(ch, groups, eps):
     return module(s, forward)
 
 def vae_vit_block(c):
-    """AutoencoderKLPH3Image ViT decoder block with 2D RoPE, SwiGLU, and LayerScale."""
+    """AutoencoderKLPH3Image ViT decoder block with Q/K RMSNorm, 3-axis RoPE, SwiGLU, and LayerScale."""
     dim = c.vae_dec_dim
     hd = c.vae_dec_head_dim
     inter = c.vae_dec_inter
-    half_r = c.vae_dec_rope_dim // 2
-    rope_dims = [half_r, half_r, 0, 0]
+    axis_r = c.vae_dec_rope_dim // 3
+    rope_dims = [axis_r, axis_r, axis_r, 0]
     thetas = [c.vae_dec_rope_theta] * 4
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
@@ -381,10 +442,12 @@ def vae_vit_block(c):
         scale2 = weight([dim], dtype.f32),
     )
 
-    def forward(s, x, g, hw):
+    def forward(s, x, g, pos3):
         h = s.norm1(x)
-        q = ops.elemwise.rope_axes(s.q(h), hw, rope_dims, thetas, "neox", c.vae_dec_rope_dim, hd)
-        k = ops.elemwise.rope_axes(s.k(h), hw, rope_dims, thetas, "neox", c.vae_dec_rope_dim, hd)
+        q = rmsnorm_no_scale(s.q(h), hd, c.vae_dec_eps)
+        k = rmsnorm_no_scale(s.k(h), hd, c.vae_dec_eps)
+        q = ops.elemwise.rope_axes(q, pos3, rope_dims, thetas, "neox", c.vae_dec_rope_dim, hd)
+        k = ops.elemwise.rope_axes(k, pos3, rope_dims, thetas, "neox", c.vae_dec_rope_dim, hd)
         o = ops.attn.ragged(
             ops.gather.pack_rows(q, g.perm),
             ops.gather.pack_rows(k, g.perm),
@@ -444,6 +507,10 @@ def vae(c):
         z_mean = weight([c.latent_ch], dtype.f32, values = c.latents_mean),
         z_std = weight([c.latent_ch], dtype.f32, values = c.latents_std),
         z_rstd = weight([c.latent_ch], dtype.f32, values = [1.0 / v for v in c.latents_std]),
+        img_zero = weight([3], dtype.f32, values = [0.0, 0.0, 0.0]),
+        img_scale = weight([3], dtype.f32, values = [0.458, 0.448, 0.450]),
+        img_bias = weight([3], dtype.f32, values = [-0.030, -0.088, -0.188]),
+        img_rscale = weight([3], dtype.f32, values = [1.0 / 0.458, 1.0 / 0.448, 1.0 / 0.450]),
         post_quant_conv = linear(c.latent_ch, c.latent_ch, dtype.bf16, bias = True),
         dec_proj_in = linear(c.latent_ch, c.vae_dec_dim, dtype.bf16, bias = True),
         dec_blocks = [vae_vit_block(c) for _ in range(c.vae_dec_layers)],
@@ -459,25 +526,42 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm = None, dec_tokens = None):
         if dec_tokens == None:
+            two_pi = 6.283185307179586
+            frame_pos = two_pi * (2.0 * (0.5 / 7.0) - 1.0)
             tgrid = decode_arm.token_grid([1, 1, 1])
-            z = decode_arm.input("latents", dtype.bf16, "row", c.latent_ch)
+            z = ops.conv.patchify(
+                decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch),
+                decode_arm.grid(),
+                [1, 1, 1],
+                tgrid,
+            )
             z = add_bias(s.z_mean, standardize(z, s.z_zero, s.z_std))
             z = s.post_quant_conv(z)
-            pos3, _ = ops.gather.split_cols(ops.conv.cells(tgrid, decode_arm.positions(), 0), 3)
-            _, hw = ops.gather.split_cols(pos3, 1)
+            cells, size = ops.gather.split_cols(ops.conv.cells(tgrid, decode_arm.positions(), 0), 3)
+            c_t, c_hw = ops.gather.split_cols(cells, 1)
+            c_h, c_w = ops.gather.split_cols(c_hw, 1)
+            _, s_hw = ops.gather.split_cols(size, 1)
+            s_h, s_w = ops.gather.split_cols(s_hw, 1)
+            pt = fill_like(c_t, frame_pos)
+            ph = ((c_h + 0.5) * 2.0 / s_h - 1.0) * two_pi
+            pw = ((c_w + 0.5) * 2.0 / s_w - 1.0) * two_pi
+            pos3 = ops.gather.concat_cols([pt, ph, pw])
             g = struct(perm = decode_arm.row_permutation(), csr = decode_arm.lane_indptr())
             h = s.dec_proj_in(z)
             for b in s.dec_blocks:
-                h = b(h, g, hw)
+                h = b(h, g, pos3)
             return s.dec_proj_out(s.dec_norm_out(h))
 
         dgrid = decode_arm.grid()
-        vox = ops.conv.unpatchify(dec_tokens, dgrid, [1, 1, 1], dgrid)
+        tgrid = decode_arm.token_grid([1, 1, 1])
+        vox = ops.conv.unpatchify(dec_tokens, tgrid, [1, 1, 1], dgrid)
         pixels, pgrid = ops.conv.pixel_shuffle(vox, dgrid, [1, c.spatial_compression, c.spatial_compression])
+        pixels = clamp(add_bias(s.img_bias, standardize(pixels, s.img_zero, s.img_scale)), -1.0, 1.0)
         output("pixels", pixels, grid = pgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
+        epix = standardize(encode_arm.input("pixels", dtype.bf16, "voxel", 3), s.img_bias, s.img_rscale)
+        eh = s.enc_in(epix, egrid, shape3)[0]
         for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
             for res in stage:
                 eh = res(eh, egrid)
@@ -534,7 +618,7 @@ def generative(m):
         schedule = schedule(
             "flow",
             shift = f32(c.shift),
-            train_steps = 1000,
+            train_steps = 1,
             pinned_sigmas = c.pinned_sigmas,
         ),
     )
@@ -591,7 +675,7 @@ def checkpoints(m):
         reads.read(b.attn.q_norm.w, stem + ".attn.norm_q.weight")
         reads.read(b.attn.k_norm.w, stem + ".attn.norm_k.weight")
         reads.read(b.attn.out, stem + ".attn.to_out.0.weight")
-        reads.read(b.mlp.fc1, stem + ".ff.net.0.proj.weight")
+        reads.read_over(b.mlp.fc1, stem + ".ff.net.0.proj.weight", lambda e: reordered(e, [1, 0], c.inter))
         reads.read(b.mlp.fc2, stem + ".ff.net.2.weight")
 
     def read_dit(reads, d, p):
@@ -632,6 +716,7 @@ def checkpoints(m):
             reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+        reads.read(te.norm.w, prefix + "norm.weight")
 
         tcp = "text_connector." if has("text_connector.proj.weight") else "tc."
         reads.read(te.tc_in_mean, tcp + "input_mean")
@@ -644,6 +729,7 @@ def checkpoints(m):
         reads.read(te.tc_proj, tcp + "proj.weight")
         reads.read(te.tc_out_std, tcp + "output_std")
         reads.read(te.tc_out_mean, tcp + "output_mean")
+        reads.read(te.tc_sink, tcp + "sink_embedding")
 
     def read_vae_resnet(reads, r, stem):
         read_gn(reads, r.norm1, stem + ".norm1")
@@ -677,7 +763,7 @@ def checkpoints(m):
                 read_b(reads, b.k, bp + "attn.to_k")
                 read_b(reads, b.v, bp + "attn.to_v")
                 read_b(reads, b.out, bp + "attn.to_out.0")
-                read_b(reads, b.ff_in, bp + "ff.net.0.proj")
+                read_mod(reads, b.ff_in, bp + "ff.net.0.proj", [1, 0], c.vae_dec_inter)
                 read_b(reads, b.ff_out, bp + "ff.net.2")
         read_gn(reads, v.dec_norm_out, at("decoder.norm_out"))
         read_b(reads, v.dec_proj_out, at("decoder.proj_out"))
