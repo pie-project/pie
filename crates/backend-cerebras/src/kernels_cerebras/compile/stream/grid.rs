@@ -49,20 +49,23 @@ impl Val {
 /// A gather's re-ordering of its source rows into each output row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Kind {
-    /// A `k` convolution's taps (stride `s`, front padding `p`), over its input grid, that grid
-    /// the source's upsampled by `up` (1: the source's own).
+    /// A `k` convolution's taps (stride `s`, front padding `p`, dilation `d`), over its input
+    /// grid, that grid the source's upsampled by `up` (1: the source's own).
     Conv {
         k: [u32; 2],
         s: [u32; 2],
         p: [u32; 2],
         up: u32,
+        d: [u32; 2],
     },
     /// Nearest upsampling by `f` an axis (h, w).
     Up(u32),
-    /// Pixel shuffle by `r` (h, w): an output row is a channel of every `r²` of its source row.
-    Shuffle(u32),
-    /// Pixel unshuffle by `r`: an output row is `r²` source rows interleaved.
-    Unshuffle(u32),
+    /// Pixel shuffle by `r` (h, w; w alone where its grid is a row), of `rr` blocks (`r²`, or
+    /// `r`): an output row is a channel of every `rr` of its source row.
+    Shuffle(u32, u32),
+    /// Pixel unshuffle by `r` along w and `rh` (`r`, or 1) along h: an output row is `rh r`
+    /// source rows interleaved.
+    Unshuffle(u32, u32),
 }
 
 /// A pass's gather: `src`'s rows (on `side`, `src_grid`) re-ordered into the rows of `out`
@@ -87,8 +90,8 @@ impl Gather {
     pub fn taps(&self) -> u32 {
         match self.kind {
             Kind::Conv { k, .. } => k[0] * k[1],
-            Kind::Up(_) | Kind::Shuffle(_) => 1,
-            Kind::Unshuffle(r) => r * r,
+            Kind::Up(_) | Kind::Shuffle(..) => 1,
+            Kind::Unshuffle(r, rh) => r * rh,
         }
     }
 
@@ -98,12 +101,12 @@ impl Gather {
         let ws = self.src_grid[2];
         let mut out = Vec::new();
         match self.kind {
-            Kind::Conv { k, s, p, up } => {
+            Kind::Conv { k, s, p, up, d } => {
                 let [_, hi, wi] = self.in_grid;
                 for a in 0..k[0] {
                     for b in 0..k[1] {
-                        let iy = i64::from(y * s[0] + a) - i64::from(p[0]);
-                        let ix = i64::from(x * s[1] + b) - i64::from(p[1]);
+                        let iy = i64::from(y * s[0] + a * d[0]) - i64::from(p[0]);
+                        let ix = i64::from(x * s[1] + b * d[1]) - i64::from(p[1]);
                         if iy < 0 || ix < 0 || iy >= i64::from(hi) || ix >= i64::from(wi) {
                             continue;
                         }
@@ -113,11 +116,11 @@ impl Gather {
                 }
             }
             Kind::Up(f) => out.push((0, (y / f) * ws + x / f)),
-            Kind::Shuffle(r) => out.push((0, (y / r) * ws + x / r)),
-            Kind::Unshuffle(r) => {
-                for i in 0..r {
+            Kind::Shuffle(r, _) => out.push((0, (y / r) * ws + x / r)),
+            Kind::Unshuffle(r, rh) => {
+                for i in 0..rh {
                     for j in 0..r {
-                        out.push((i * r + j, (y * r + i) * ws + x * r + j));
+                        out.push((i * r + j, (y * rh + i) * ws + x * r + j));
                     }
                 }
             }
@@ -183,6 +186,18 @@ pub struct Mv {
     pub from: Side,
     pub input: MvIn,
     pub output: ValueId,
+    /// A depthwise convolution's taps (0: a dense product): its weight `[channels, taps]`, its
+    /// tile each output's own channel's taps, zero off them.
+    pub dw: u32,
+    /// An identity's offset: output column `c + shift` is input column `c` (a split's part, a
+    /// concatenation's).
+    pub shift: i32,
+    /// A permutation's mates: output column `c` is input column `perm[c]` (a static peer
+    /// gather's; past the input, zero).
+    pub perm: Option<Vec<u32>>,
+    /// All ones: every output column the sum of the input's `k` (a row's sum, an identity's
+    /// flag beside it).
+    pub ones: bool,
 }
 
 /// A group norm: its input, output and parameters.
@@ -349,9 +364,13 @@ impl GridProgram {
                 }
             }
             MvIn::Gathered { taps, c_in } => {
-                let c = c_in / self.p;
+                // (a tap's chunk of channels at a time, as the gather lays them; a padding
+                // channel past the input a column past the weight's: zero)
+                let c = c_in.div_ceil(self.p);
                 (0..taps)
-                    .flat_map(|t| (k * c..(k + 1) * c).map(move |e| t * c_in + e))
+                    .flat_map(|t| {
+                        (k * c..(k + 1) * c).map(move |e| if e < c_in { t * c_in + e } else { u32::MAX })
+                    })
                     .collect()
             }
         }
@@ -460,12 +479,61 @@ pub fn clip_of(trace: &Trace, reading: &str, rows: u32) -> [u32; 3] {
         .iter()
         .find_map(|n| match &n.op {
             Operation::Conv(Conv::Patchify { x, p, .. }) if voxels.contains(x) => Some(p[1] * p[2]),
+            // (a patch embedding: a convolution strided over the voxels)
+            Operation::Conv(Conv::Conv3d { x, stride, .. })
+                if voxels.contains(x) && stride[1] * stride[2] > 1 =>
+            {
+                Some(stride[1] * stride[2])
+            }
             _ => None,
         })
         .unwrap_or(1);
     let n = rows * area;
-    let s = (f64::from(n)).sqrt().round() as u32;
-    [1, s.max(1), s.max(1)]
+    // (the axes its convolutions turn along: one alone, a sequence's clip along it)
+    let mut axes = [false; 3];
+    for nd in trace.nodes.iter().filter(|n| n.guard.holds(word)) {
+        if let Operation::Conv(Conv::Conv3d { k, stride, .. }) = &nd.op {
+            for a in 0..3 {
+                axes[a] |= k[a] > 1 || stride[a] > 1;
+            }
+        }
+    }
+    // (the clip each grid of the reading's maps from)
+    let maps = |clip: [u32; 3]| {
+        let mut grids: BTreeMap<ValueId, Vec<i32>> = BTreeMap::new();
+        for nd in trace.nodes.iter().filter(|n| n.guard.holds(word)) {
+            if let Operation::Conv(Conv::Grid { grid, rule, y }) = &nd.op {
+                let src = match grids.get(grid) {
+                    Some(g) => g.clone(),
+                    None if matches!(trace.values[grid.0 as usize].def, Def::Input(RuntimeInput::Grid)) => {
+                        vec![clip[0] as i32, clip[1] as i32, clip[2] as i32, 0]
+                    }
+                    None => continue,
+                };
+                let Some(out) = rule.apply(&src) else {
+                    return false;
+                };
+                grids.insert(*y, out);
+            }
+        }
+        true
+    };
+    let line = |a: usize| {
+        let at = |t: u32| {
+            let mut c = [1u32; 3];
+            c[a] = t;
+            c
+        };
+        (1..=n.max(1)).rev().map(at).find(|&c| maps(c)).unwrap_or(at(n.max(1)))
+    };
+    match axes {
+        [true, false, false] => return line(0),
+        [false, false, true] => return line(2),
+        [false, true, false] => return line(1),
+        _ => {}
+    }
+    let s = ((f64::from(n)).sqrt().round() as u32).max(1);
+    (1..=s).rev().map(|s| [1, s, s]).find(|&c| maps(c)).unwrap_or([1, s, s])
 }
 
 /// The voxels a token row of the trace's latent holds: the area its patchify of a voxel input
@@ -533,9 +601,18 @@ struct B<'t> {
     gns: Vec<Gn>,
     attn: Option<Attention>,
     next: u32,
+    /// A sequence's grid laid along w: each op's per-axis arrays turned.
+    temporal: bool,
+    /// The one-column values a run's row sums widen to the row's width.
+    over: BTreeMap<ValueId, u32>,
 }
 
 impl B<'_> {
+    /// An op's per-axis array (t, h, w), turned where the grid is a sequence's laid along w.
+    fn turn(&self, a: [u32; 3]) -> [u32; 3] {
+        if self.temporal { [a[1], a[2], a[0]] } else { a }
+    }
+
     fn def(&self, v: ValueId) -> &Def {
         &self.t.values[v.0 as usize].def
     }
@@ -730,9 +807,356 @@ impl B<'_> {
         if nodes.is_empty() {
             return Ok(());
         }
+        if let Some((pi, idx)) = self.static_peer(nodes) {
+            let (x, y) = match &self.t.nodes[nodes[pi] as usize].op {
+                Operation::Elemwise(poem_ir::Elemwise::Peer { x, y, .. }) => (*x, *y),
+                _ => unreachable!(),
+            };
+            let before = &idx.1;
+            self.run(before)?;
+            self.permuted(x, y, idx.0)?;
+            return self.run(&nodes[pi + 1..]);
+        }
+        if self.row_sums(nodes)? {
+            return Ok(());
+        }
+        if let Some(t2) = self.narrow(nodes) {
+            for c in split_runs(&t2, nodes)? {
+                self.chain(c)?;
+            }
+            return Ok(());
+        }
         for c in split_runs(self.t, nodes)? {
             self.chain(c)?;
         }
+        Ok(())
+    }
+
+    /// A peer gather in `nodes` whose index the run makes of constants alone (its iotas and
+    /// fills' rows their shapes only): its position, its index's every column, and the nodes
+    /// before it to run (less those that make the index for it alone).
+    #[allow(clippy::type_complexity)]
+    fn static_peer(&self, nodes: &[u32]) -> Option<(usize, (Vec<u32>, Vec<u32>))> {
+        use poem_ir::Elemwise as El;
+        let t = self.t;
+        let pi = nodes.iter().position(|&n| {
+            matches!(t.nodes[n as usize].op, Operation::Elemwise(El::Peer { .. }))
+        })?;
+        let Operation::Elemwise(El::Peer { x, at, y }) = &t.nodes[nodes[pi] as usize].op else {
+            return None;
+        };
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        let mut want = vec![*at];
+        let mut lin = Vec::new();
+        for &n in nodes[..pi].iter().rev() {
+            outs.clear();
+            t.nodes[n as usize].op.outputs(&mut outs);
+            if !outs.iter().any(|o| want.contains(o)) {
+                continue;
+            }
+            lin.push(n);
+            match &t.nodes[n as usize].op {
+                // (a shape alone read)
+                Operation::Elemwise(El::Iota { .. } | El::Fill { .. }) => {}
+                op => {
+                    ins.clear();
+                    op.inputs(&mut ins);
+                    want.extend(ins.iter().copied());
+                }
+            }
+        }
+        lin.reverse();
+        // every input of the index's nodes made among them
+        for &n in &lin {
+            if matches!(
+                t.nodes[n as usize].op,
+                Operation::Elemwise(El::Iota { .. } | El::Fill { .. })
+            ) {
+                continue;
+            }
+            ins.clear();
+            t.nodes[n as usize].op.inputs(&mut ins);
+            for v in &ins {
+                let made = lin.iter().any(|&m| {
+                    outs.clear();
+                    t.nodes[m as usize].op.outputs(&mut outs);
+                    outs.contains(v)
+                });
+                if !made {
+                    return None;
+                }
+            }
+        }
+        let c = chain::lower_run(t, &lin)?;
+        let k = c.outs.iter().position(|o| o.value == *at)?;
+        let args: Vec<poem_loop::interp::Arg> = c
+            .region
+            .params
+            .iter()
+            .map(|p| match p {
+                poem_loop::Shape::Scalar => poem_loop::interp::Arg::Scalar(0.0),
+                _ => poem_loop::interp::Arg::Row(vec![0.0; c.region.width as usize]),
+            })
+            .collect();
+        let rows = poem_loop::interp::eval(&c.region, &args).ok()?;
+        let wy = width(t, *y);
+        let row = rows.get(k)?;
+        if row.len() != wy as usize {
+            return None;
+        }
+        let wx = width(t, *x);
+        let idx: Vec<u32> = row
+            .iter()
+            .map(|&m| if m >= 0.0 && (m as u32) < wx { m as u32 } else { u32::MAX })
+            .collect();
+        // the index's nodes another node reads too stay
+        let mut read: BTreeSet<ValueId> = BTreeSet::new();
+        for (at_, n) in t.nodes.iter().enumerate() {
+            if !n.guard.holds(self.word) || lin.contains(&(at_ as u32)) || at_ as u32 == nodes[pi] {
+                continue;
+            }
+            ins.clear();
+            n.op.inputs(&mut ins);
+            read.extend(ins.iter().copied());
+        }
+        let before: Vec<u32> = nodes[..pi]
+            .iter()
+            .copied()
+            .filter(|n| {
+                if !lin.contains(n) {
+                    return true;
+                }
+                let mut o = Vec::new();
+                t.nodes[*n as usize].op.outputs(&mut o);
+                o.iter().any(|v| read.contains(v))
+            })
+            .collect();
+        Some((pi, (idx, before)))
+    }
+
+    /// The trace with `nodes`' one-column rows two columns wide, where every row they read or
+    /// make is one column (the region lowering's scalar a row otherwise); `None` elsewhere.
+    fn narrow(&self, nodes: &[u32]) -> Option<Trace> {
+        use poem_ir::Elemwise as El;
+        let t = self.t;
+        let (mut vs, mut ins) = (Vec::new(), Vec::new());
+        for &n in nodes {
+            ins.clear();
+            t.nodes[n as usize].op.inputs(&mut ins);
+            t.nodes[n as usize].op.outputs(&mut ins);
+            vs.extend(ins.iter().copied());
+        }
+        let rowed = |v: &ValueId| {
+            !matches!(t.values[v.0 as usize].def, Def::Weight(_))
+                && matches!(&t.values[v.0 as usize].ty, Ty::Tensor { shape, .. }
+                    if shape.len() == 2 && !matches!(shape[0], poem_ir::Dim::Const(_)))
+        };
+        let rows: Vec<ValueId> = vs.into_iter().filter(rowed).collect();
+        if rows.is_empty() || rows.iter().any(|&v| width(t, v) != 1) {
+            return None;
+        }
+        let mut t2 = t.clone();
+        for v in rows {
+            if let Ty::Tensor { shape, .. } = &mut t2.values[v.0 as usize].ty {
+                shape[1] = poem_ir::Dim::Const(2);
+            }
+        }
+        for &n in nodes {
+            if let Operation::Elemwise(El::Fill { width, .. }) = &mut t2.nodes[n as usize].op {
+                *width = 2;
+            }
+        }
+        Some(t2)
+    }
+
+    /// A run with a row's sums (`Reduce` of a row's columns, a layer norm's): each sum an
+    /// all-ones matvec, every output column the row's sum; the run's one-column values widened to
+    /// the row's width (lowered over a trace so widened), the rest cut at the sums. `false` where
+    /// the run sums no row.
+    fn row_sums(&mut self, nodes: &[u32]) -> R<bool> {
+        use poem_ir::{Elemwise as El, ReduceAxis, ReduceOp};
+        let t = self.t;
+        let sum = |n: u32| match &t.nodes[n as usize].op {
+            Operation::Elemwise(El::Reduce {
+                x,
+                op: ReduceOp::Sum,
+                axis: ReduceAxis::Row,
+                y,
+            }) => Some((*x, *y)),
+            _ => None,
+        };
+        let sums: Vec<u32> = nodes.iter().copied().filter(|&n| sum(n).is_some()).collect();
+        if sums.is_empty() {
+            return Ok(false);
+        }
+        let c = width(t, sum(sums[0]).unwrap().0);
+        if c <= 1 || sums.iter().any(|&n| width(t, sum(n).unwrap().0) != c) {
+            return Err(format!("node {}: row sums of rows of several widths", sums[0]));
+        }
+        // the run's one-column values, read by none past it
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        let mut narrow: BTreeSet<ValueId> = BTreeSet::new();
+        for &n in nodes {
+            outs.clear();
+            t.nodes[n as usize].op.outputs(&mut outs);
+            narrow.extend(outs.iter().copied().filter(|&o| width(t, o) == 1));
+        }
+        for (at, nd) in t.nodes.iter().enumerate() {
+            if nodes.contains(&(at as u32)) || !nd.guard.holds(self.word) {
+                continue;
+            }
+            ins.clear();
+            nd.op.inputs(&mut ins);
+            if let Some(v) = ins.iter().find(|v| narrow.contains(v)) {
+                return Err(format!("node {at}: reads %{}, a row's sum's value past its run", v.0));
+            }
+        }
+        let mut t2 = t.clone();
+        for &v in &narrow {
+            if let Ty::Tensor { shape, .. } = &mut t2.values[v.0 as usize].ty
+                && let Some(last) = shape.last_mut()
+            {
+                *last = poem_ir::Dim::Const(u64::from(c));
+            }
+            self.over.insert(v, c);
+        }
+        let fill = |n: u32| matches!(t.nodes[n as usize].op, Operation::Elemwise(El::Fill { .. }));
+        for &n in nodes {
+            if let Operation::Elemwise(El::Fill { width, .. }) = &mut t2.nodes[n as usize].op
+                && *width == 1
+            {
+                *width = c;
+            }
+        }
+        let mut fills: Vec<u32> = nodes.iter().copied().filter(|&n| fill(n)).collect();
+        let mut seg: Vec<u32> = Vec::new();
+        let flush = |b: &mut Self, seg: &mut Vec<u32>| -> R<()> {
+            if seg.is_empty() {
+                return Ok(());
+            }
+            seg.sort_unstable();
+            for ch in split_runs(&t2, seg)? {
+                b.chain(ch)?;
+            }
+            seg.clear();
+            Ok(())
+        };
+        for &n in nodes {
+            if fill(n) {
+                continue;
+            }
+            let Some((x, y)) = sum(n) else {
+                seg.push(n);
+                continue;
+            };
+            flush(self, &mut seg)?;
+            self.avail(&[x])?;
+            let xv = self.vals[&x].clone();
+            if xv.head {
+                return Err(format!("node {n}: a row's sum of a value whole at one root"));
+            }
+            // (the run's fills, rows of their own beside its first sum's input)
+            for f in std::mem::take(&mut fills) {
+                let Operation::Elemwise(El::Fill { value, y: fy, .. }) = &t.nodes[f as usize].op
+                else {
+                    continue;
+                };
+                let fw = self.over.get(fy).copied().unwrap_or_else(|| width(t, *fy));
+                self.make(
+                    *fy,
+                    Val {
+                        width: fw,
+                        grid: xv.grid,
+                        side: xv.side,
+                        head: false,
+                        round: false,
+                    },
+                );
+                // (x 0 + value over the sum's input row: a row the grid carries)
+                use poem_loop::{Binary, Literal, Op, Region, Shape};
+                if fw != c {
+                    return Err(format!("node {f}: a fill {fw} wide beside rows of {c}"));
+                }
+                let region = Region {
+                    width: fw,
+                    params: vec![Shape::Row],
+                    ops: vec![
+                        Op::Const(Literal::F32(0.0)),
+                        Op::Binary(Binary::Mul, 0, 1),
+                        Op::Const(Literal::F32(*value)),
+                        Op::Binary(Binary::Add, 2, 3),
+                    ],
+                    results: vec![4],
+                    rounds: Vec::new(),
+                };
+                self.own_region(region, vec![RegIn::Row(x)], *fy);
+            }
+            self.make(
+                y,
+                Val {
+                    width: c,
+                    grid: xv.grid,
+                    side: xv.side.flip(),
+                    head: false,
+                    round: false,
+                },
+            );
+            let i = self.mvs.len();
+            self.mvs.push(Mv {
+                node: u32::MAX,
+                weight: x,
+                ident: true,
+                k: xv.width,
+                n: c,
+                from: xv.side,
+                input: MvIn::Value(x),
+                output: y,
+                dw: 0,
+                shift: 0,
+                perm: None,
+                ones: true,
+            });
+            self.push(false, Step::Matvec(i));
+        }
+        flush(self, &mut seg)?;
+        Ok(true)
+    }
+
+    /// `y`, `x`'s columns gathered by `idx` (each output its mate's): a permutation matvec.
+    fn permuted(&mut self, x: ValueId, y: ValueId, idx: Vec<u32>) -> R<()> {
+        let t = self.t;
+        self.avail(&[x])?;
+        let xv = self.vals[&x].clone();
+        if xv.head {
+            return Err(format!("value %{}: a gather of a value whole at one root", x.0));
+        }
+        let wy = width(t, y);
+        self.make(
+            y,
+            Val {
+                width: wy,
+                grid: xv.grid,
+                side: xv.side.flip(),
+                head: false,
+                round: matches!(dtype(t, y), Some(Dtype::Bf16 | Dtype::F16)),
+            },
+        );
+        let i = self.mvs.len();
+        self.mvs.push(Mv {
+            node: u32::MAX,
+            weight: x,
+            ident: true,
+            k: xv.width,
+            n: wy,
+            from: xv.side,
+            input: MvIn::Value(x),
+            output: y,
+            dw: 0,
+            shift: 0,
+            perm: Some(idx),
+            ones: false,
+        });
+        self.push(false, Step::Matvec(i));
         Ok(())
     }
 
@@ -791,7 +1215,7 @@ impl B<'_> {
         let outs: Vec<ValueId> = c.outs.iter().map(|o| o.value).collect();
         for o in &c.outs {
             let val = Val {
-                width: width(self.t, o.value),
+                width: self.over.get(&o.value).copied().unwrap_or_else(|| width(self.t, o.value)),
                 grid,
                 side,
                 head,
@@ -838,6 +1262,10 @@ impl B<'_> {
             from: x.side,
             input: MvIn::Value(v),
             output: m,
+                    dw: 0,
+                    shift: 0,
+                    perm: None,
+                    ones: false,
         });
         self.push(false, Step::Matvec(i));
         Ok(m)
@@ -930,6 +1358,135 @@ impl B<'_> {
         let round = |v: ValueId| matches!(dtype(t, v), Some(Dtype::Bf16 | Dtype::F16));
         match &node.op {
             Operation::Conv(Conv::Grid { .. }) => Ok(()),
+            // a split of a row's columns: each part an identity matvec off its columns
+            Operation::Gather(poem_ir::Gather::SplitCols { x, widths, outs }) => {
+                self.avail(&[*x])?;
+                let xv = self.vals[x].clone();
+                if xv.head {
+                    return Err(refuse("gather.split_cols of a value whole at one root".into()));
+                }
+                let mut off = 0i32;
+                for (&o, &w) in outs.iter().zip(widths) {
+                    self.make(
+                        o,
+                        Val {
+                            width: w,
+                            grid: xv.grid,
+                            side: xv.side.flip(),
+                            head: false,
+                            round: round(o),
+                        },
+                    );
+                    let i = self.mvs.len();
+                    self.mvs.push(Mv {
+                        node: u32::MAX,
+                        weight: *x,
+                        ident: true,
+                        k: xv.width,
+                        n: w,
+                        from: xv.side,
+                        input: MvIn::Value(*x),
+                        output: o,
+                        dw: 0,
+                        shift: -off,
+                        perm: None,
+                    ones: false,
+                    });
+                    self.push(false, Step::Matvec(i));
+                    off += w as i32;
+                }
+                Ok(())
+            }
+            // a concatenation: each part to the whole width by an identity matvec at its
+            // columns, the parts summed
+            Operation::Gather(poem_ir::Gather::ConcatCols { xs, y }) => {
+                self.avail(xs)?;
+                if xs.iter().any(|x| self.vals[x].head) {
+                    return Err(refuse("gather.concat_cols of a part whole at a root".into()));
+                }
+                // (the parts on one side: those on the other moved to it)
+                let first = self.vals[&xs[0]].clone();
+                let mut moved = Vec::new();
+                for &x in xs {
+                    moved.push(if self.vals[&x].side == first.side {
+                        x
+                    } else {
+                        self.moved(x, first.side)?
+                    });
+                }
+                let xs = &moved;
+                let wy = width(t, *y);
+                let side = first.side.flip();
+                let cur = self.cur();
+                let mut parts = Vec::new();
+                let mut off = 0i32;
+                for &x in xs {
+                    let w = self.vals[&x].width;
+                    let p = self.pseudo(Val {
+                        width: wy,
+                        grid: first.grid,
+                        side,
+                        head: false,
+                        round: false,
+                    });
+                    self.made.insert(p, (cur, false));
+                    let i = self.mvs.len();
+                    self.mvs.push(Mv {
+                        node: u32::MAX,
+                        weight: x,
+                        ident: true,
+                        k: w,
+                        n: wy,
+                        from: first.side,
+                        input: MvIn::Value(x),
+                        output: p,
+                        dw: 0,
+                        shift: off,
+                        perm: None,
+                    ones: false,
+                    });
+                    self.push(false, Step::Matvec(i));
+                    parts.push(p);
+                    off += w as i32;
+                }
+                let val = Val {
+                    width: wy,
+                    grid: first.grid,
+                    side,
+                    head: false,
+                    round: round(*y),
+                };
+                self.make(*y, val);
+                let n = parts.len() as u32;
+                let mut ops = Vec::new();
+                let mut acc = 0u32;
+                for k in 1..n {
+                    ops.push(poem_loop::Op::Binary(poem_loop::Binary::Add, acc, k));
+                    acc = n + k - 1;
+                }
+                if ops.is_empty() {
+                    ops.push(poem_loop::Op::Binary(
+                        poem_loop::Binary::Add,
+                        0,
+                        n,
+                    ));
+                    ops.insert(0, poem_loop::Op::Const(poem_loop::Literal::F32(0.0)));
+                    acc = n + 1;
+                }
+                let region = poem_loop::Region {
+                    width: wy,
+                    params: vec![poem_loop::Shape::Row; n as usize],
+                    ops,
+                    results: vec![acc],
+                    rounds: if round(*y) {
+                        vec![(acc, Dtype::Bf16)]
+                    } else {
+                        Vec::new()
+                    },
+                };
+                self.own_region(region, parts.into_iter().map(RegIn::Row).collect(), *y);
+                Ok(())
+            }
             Operation::Conv(Conv::Conv3d {
                 x,
                 w,
@@ -941,20 +1498,40 @@ impl B<'_> {
                 dilation,
                 depthwise,
                 cache,
+                time_pad,
                 y,
                 ..
             }) => {
+                // (a sequence's frames along w: its taps, strides, pads and dilations turned)
+                let (k, stride, pad, dilation) = (
+                    &self.turn(*k),
+                    &self.turn(*stride),
+                    &self.turn(*pad),
+                    &self.turn(*dilation),
+                );
                 if k[0] != 1 || stride[0] != 1 || pad[0] != 0 {
                     return Err(refuse(format!(
                         "conv.conv3d of {k:?} taps, stride {stride:?}: a kernel across frames"
                     )));
                 }
-                if *causal_t || *depthwise || cache.is_some() || *dilation != [1, 1, 1] {
+                // (a causal convolution pads in front alone: its output grid says so)
+                if (*causal_t && !self.temporal)
+                    || cache.is_some()
+                    || *time_pad != poem_ir::TimePad::Zero
+                    || dilation[0] != 1
+                {
                     return Err(refuse(
-                        "conv.conv3d causal, depthwise, dilated or cached: a plain convolution's \
-                         taps alone"
-                            .into(),
+                        "conv.conv3d causal or cached: a plain convolution's taps alone".into(),
                     ));
+                }
+                // (a depthwise one's channels its own: a tile of its weights' diagonal, the tile's
+                // zeros off it held as the dense one's, the weight budget its taps' bound)
+                if *depthwise && width(t, *x) != width(t, *y) {
+                    return Err(refuse(format!(
+                        "conv.conv3d depthwise of {k:?} taps, {} to {} channels: one channel each",
+                        width(t, *x),
+                        width(t, *y)
+                    )));
                 }
                 if self.is_host(*x) {
                     self.host_value(*x)?;
@@ -963,7 +1540,9 @@ impl B<'_> {
                 let taps = k[1] * k[2];
                 let grid = self.grid_of(*y)?;
                 let xs = self.vals.get(x).map(|v| v.side);
-                let pointwise = taps == 1 && *stride == [1, 1, 1] && *pad == [0, 0, 0];
+                let pointwise =
+                    !*depthwise && taps == 1 && *stride == [1, 1, 1] && *pad == [0, 0, 0];
+                let dil = [dilation[1], dilation[2]];
                 let (input, from) = if pointwise {
                     self.avail(&[*x])?;
                     (MvIn::Value(*x), self.vals[x].side)
@@ -995,6 +1574,7 @@ impl B<'_> {
                         s: [stride[1], stride[2]],
                         p: [pad[1], pad[2]],
                         up,
+                        d: dil,
                     };
                     let gv = self.pseudo(raw_in);
                     if let Some(g) = fold {
@@ -1035,6 +1615,10 @@ impl B<'_> {
                     from,
                     input,
                     output: raw,
+                    dw: if *depthwise { taps } else { 0 },
+                    shift: 0,
+                    perm: None,
+                    ones: false,
                 });
                 self.push(false, Step::Matvec(m));
                 let val = Val {
@@ -1134,15 +1718,26 @@ impl B<'_> {
                 | Conv::PixelShuffle { x, y, .. }
                 | Conv::PixelUnshuffle { x, y, .. }),
             ) => {
+                // (a sequence's along w alone, turned)
+                let row = self.temporal;
                 let kind = match op {
                     Conv::Upsample { factor, .. } if factor[0] == 1 && factor[1] == factor[2] => {
                         Kind::Up(factor[1])
                     }
+                    Conv::Upsample { factor, .. } if row && self.turn(*factor)[..2] == [1, 1] => {
+                        Kind::Up(self.turn(*factor)[2])
+                    }
                     Conv::PixelShuffle { r, trim_t: 0, .. } if r[0] == 1 && r[1] == r[2] => {
-                        Kind::Shuffle(r[1])
+                        Kind::Shuffle(r[1], r[1] * r[1])
+                    }
+                    Conv::PixelShuffle { r, trim_t: 0, .. } if row && self.turn(*r)[..2] == [1, 1] => {
+                        Kind::Shuffle(self.turn(*r)[2], self.turn(*r)[2])
                     }
                     Conv::PixelUnshuffle { r, .. } if r[0] == 1 && r[1] == r[2] => {
-                        Kind::Unshuffle(r[1])
+                        Kind::Unshuffle(r[1], r[1])
+                    }
+                    Conv::PixelUnshuffle { r, .. } if row && self.turn(*r)[..2] == [1, 1] => {
+                        Kind::Unshuffle(self.turn(*r)[2], 1)
                     }
                     _ => {
                         return Err(refuse(format!(
@@ -1152,7 +1747,7 @@ impl B<'_> {
                     }
                 };
                 let f = match kind {
-                    Kind::Up(f) | Kind::Shuffle(f) | Kind::Unshuffle(f) => f,
+                    Kind::Up(f) | Kind::Shuffle(f, _) | Kind::Unshuffle(f, _) => f,
                     Kind::Conv { .. } => 1,
                 };
                 if !f.is_power_of_two() {
@@ -1213,6 +1808,10 @@ impl B<'_> {
                     from,
                     input: MvIn::Value(*act),
                     output: *y,
+                    dw: 0,
+                    shift: 0,
+                    perm: None,
+                    ones: false,
                 });
                 self.push(false, Step::Matvec(m));
                 Ok(())
@@ -1300,7 +1899,7 @@ pub(crate) fn readers(t: &Trace, word: u64, v: ValueId) -> usize {
 /// `run`, the casts of checkpoint vectors `carried` it reads taken in; a run of nothing but such
 /// casts (a norm's f32 gain of its bf16 weight, read past a non-elementwise op) lowers to no
 /// region alone: carried to the runs that read it, and empty.
-pub(crate) fn with_carried(t: &Trace, carried: &mut Vec<u32>, mut run: Vec<u32>) -> Vec<u32> {
+pub(crate) fn with_carried(t: &Trace, carried: &mut Vec<u32>, run: Vec<u32>) -> Vec<u32> {
     let vector_cast = |n: u32| match &t.nodes[n as usize].op {
         Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. }) => matches!(
             t.values.get(x.0 as usize),
@@ -1309,10 +1908,9 @@ pub(crate) fn with_carried(t: &Trace, carried: &mut Vec<u32>, mut run: Vec<u32>)
         ),
         _ => false,
     };
-    if !run.is_empty() && run.iter().all(|&n| vector_cast(n)) {
-        carried.extend(run);
-        return Vec::new();
-    }
+    let (casts, rest): (Vec<u32>, Vec<u32>) = run.into_iter().partition(|&n| vector_cast(n));
+    carried.extend(casts);
+    let mut run = rest;
     let (mut ins, mut outs, mut add) = (Vec::new(), Vec::new(), Vec::new());
     for &n in &run {
         ins.clear();
@@ -1552,6 +2150,14 @@ fn build(
             break;
         }
     }
+    // a sequence's grid ([T, 1, 1]: frames alone) laid along w, its rows in the same order
+    let temporal = clip[0] > 1 && clip[1] == 1 && clip[2] == 1;
+    let (clip, grids) = if temporal {
+        let turn = |g: [u32; 3]| [g[1], g[2], g[0]];
+        (turn(clip), grids.into_iter().map(|(v, g)| (v, turn(g))).collect())
+    } else {
+        (clip, grids)
+    };
     let mut b = B {
         t: trace,
         word,
@@ -1571,6 +2177,8 @@ fn build(
         gns: Vec::new(),
         attn: None,
         next: trace.values.len() as u32,
+        temporal,
+        over: BTreeMap::new(),
     };
     let mut pending: Vec<u32> = Vec::new();
     let mut carried: Vec<u32> = Vec::new();
@@ -1660,7 +2268,7 @@ fn build(
         }
         for pass in &b.passes {
             if let Some(gt) = &pass.gather
-                && matches!(gt.kind, Kind::Shuffle(_) | Kind::Unshuffle(_))
+                && matches!(gt.kind, Kind::Shuffle(..) | Kind::Unshuffle(..))
             {
                 for v in [gt.src, gt.out] {
                     if !b.vals[&v].width.is_multiple_of(p) {
@@ -2278,7 +2886,12 @@ pub fn emulate(g: &GridProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
                                     let x = vals
                                         .get(&v.0)
                                         .ok_or_else(|| format!("pass {pi}: %{} not made", v.0))?;
-                                    x[t * w..(t + 1) * w].to_vec()
+                                    // (a narrow run's value: narrower than its region, the rest
+                                    // of its row the padding a root holds)
+                                    let vw = width(*v).min(w);
+                                    let mut row = x[t * vw..(t + 1) * vw].to_vec();
+                                    row.resize(w, 0.0);
+                                    row
                                 }
                                 RegIn::Res(Res::Value { v, from }) => {
                                     let x = weight(*v)?;
@@ -2290,8 +2903,8 @@ pub fn emulate(g: &GridProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
                         }
                         let got =
                             eval(&r.region, &args).map_err(|e| format!("region {ri}: {e:?}"))?;
-                        for (o, row) in outs.iter_mut().zip(got) {
-                            o.extend(row);
+                        for ((o, row), v) in outs.iter_mut().zip(got).zip(&r.outs) {
+                            o.extend(row.into_iter().take(width(*v)));
                         }
                     }
                     for (v, o) in r.outs.iter().zip(outs) {
@@ -2315,15 +2928,15 @@ pub fn emulate(g: &GridProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
                                         out[r * ow + tap as usize * cs..][..cs].copy_from_slice(row)
                                     }
                                     Kind::Up(_) => out[r * ow..][..cs].copy_from_slice(row),
-                                    Kind::Shuffle(f) => {
-                                        let rr = (f * f) as usize;
+                                    Kind::Shuffle(f, rr) => {
+                                        let rr = rr as usize;
                                         let k = ((y % f) * f + x % f) as usize;
                                         for c in 0..ow {
                                             out[r * ow + c] = row[c * rr + k];
                                         }
                                     }
-                                    Kind::Unshuffle(f) => {
-                                        let rr = (f * f) as usize;
+                                    Kind::Unshuffle(f, fh) => {
+                                        let rr = (f * fh) as usize;
                                         for c in 0..cs {
                                             out[r * ow + c * rr + tap as usize] = row[c];
                                         }

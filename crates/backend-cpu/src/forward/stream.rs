@@ -1076,9 +1076,9 @@ impl Run<'_> {
                 k,
                 stride,
                 pad,
-                causal_t: false,
                 dilation,
-                depthwise: false,
+                depthwise,
+                time_pad: poem_ir::TimePad::Zero,
                 cache: None,
                 y_grid,
                 y,
@@ -1089,7 +1089,13 @@ impl Run<'_> {
                 let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
                 let (cin, cout) = (xs.width, ws.rows);
                 let taps = (k[0] * k[1] * k[2]) as usize;
-                if ws.width != taps * cin {
+                if depthwise && (ws.width != taps || ws.rows != cin) {
+                    return Err(format!(
+                        "conv.conv3d: a depthwise kernel {} x {} for {cin} channels of {taps} taps",
+                        ws.rows, ws.width
+                    ));
+                }
+                if !depthwise && ws.width != taps * cin {
                     return Err(format!(
                         "conv.conv3d: a kernel of {} columns for {taps} taps of {cin}",
                         ws.width
@@ -1131,7 +1137,12 @@ impl Run<'_> {
                         }
                         let dst = &mut out[(o.off + r) * cout..(o.off + r + 1) * cout];
                         for (nn, d) in dst.iter_mut().enumerate() {
-                            *d = dot(ws.row(nn), &patch) + b.as_ref().map_or(0.0, |b| b.v[nn]);
+                            let acc = if depthwise {
+                                (0..taps).map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn]).sum()
+                            } else {
+                                dot(ws.row(nn), &patch)
+                            };
+                            *d = acc + b.as_ref().map_or(0.0, |b| b.v[nn]);
                         }
                     }
                 }

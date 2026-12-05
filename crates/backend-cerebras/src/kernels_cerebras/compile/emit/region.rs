@@ -523,7 +523,8 @@ impl Printer<'_> {
         // a row's comparisons (and their joins) over its values: 0 / 1 words, a scalar loop
         let data_bool = elem == Elem::Bool
             && shape == Shape::Row
-            && matches!(op, Op::Binary(b, ..) if b.compares() || b.logic());
+            && (matches!(op, Op::Binary(b, ..) if b.compares() || b.logic())
+                || matches!(op, Op::Cast(_, Elem::Bool)));
         if elem != Elem::F32 && !matches!(op, Op::Broadcast(_)) && !data_bool {
             return refuse(format!(
                 "op {k} ({op:?}): a row's bools or indices that depend on its values"
@@ -736,13 +737,16 @@ impl Printer<'_> {
             Unary::Floor => format!("math.floor1({x})"),
             Unary::Sign => format!("math.sign1({x})"),
             Unary::Not => format!("(if (({x}) == 0.0) @as(f32, 1.0) else @as(f32, 0.0))"),
-            Unary::Sin | Unary::Cos => return None,
+            Unary::Sin => format!("math.sin1({x})"),
+            Unary::Cos => format!("math.cos1({x})"),
         })
     }
 
     fn row(&mut self, v: ValueId, op: &Op, k: usize) -> R<()> {
         // cos / sin of an angle: rotation tables
-        if let Op::Unary(u @ (Unary::Cos | Unary::Sin), a) = *op {
+        if let Op::Unary(u @ (Unary::Cos | Unary::Sin), a) = *op
+            && (self.trig.contains_key(&a) || self.angle_terms(a).is_some())
+        {
             let (cb, sb) = self.trig_of(a, k)?;
             self.vals
                 .insert(v, Val::Buf(if u == Unary::Cos { cb } else { sb }));
@@ -751,6 +755,19 @@ impl Printer<'_> {
         let dst = self.new_buf();
         let d = format!("B{dst}");
         match *op {
+            // (a row's truth: 0 / 1 words)
+            Op::Cast(a, Elem::Bool) => {
+                let xs = self.elem_of(a)?;
+                let _ = writeln!(
+                    self.body,
+                    "  {{ var i: u16 = 0; while (i < C) : (i += 1) {{ b{dst}[i] = if ({xs} != 0.0) 1.0 else 0.0; }} }}"
+                );
+            }
+            // (a comparison's 0 / 1 words as f32: themselves)
+            Op::Cast(a, Elem::F32) => {
+                let x = self.row_of(a)?;
+                let _ = writeln!(self.body, "  @fmovs({d}, {x});");
+            }
             Op::Unary(u, a) => {
                 let x = self.row_of(a)?;
                 match u {
