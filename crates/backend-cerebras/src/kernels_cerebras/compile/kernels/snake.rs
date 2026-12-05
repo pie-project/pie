@@ -6,9 +6,9 @@
 use crate::kernels_cerebras::compile::abi::{
     FILLER, Kernel, KernelBuild, Kernels, Lit, Params, params,
 };
+use crate::kernels_cerebras::compile::block::eta_vm::EMB_IN;
 use crate::kernels_cerebras::compile::block::gdn::{GDN, Gdn, SOURCE_NONE};
 use crate::kernels_cerebras::compile::block::segments::{ONORM, ONORM_CAST};
-use crate::kernels_cerebras::compile::block::token_loop::EMB_IN;
 use crate::kernels_cerebras::compile::block::units::{
     RELAY_POST, RELAY_PRE, ROW_CAST, X_IN, X_OUT,
 };
@@ -45,6 +45,13 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("lgt", "f32"),
     ("force", "u32"),
     ("nforce", "u32"),
+    ("vop", "u32"),
+    ("vseat", "u32"),
+    ("vscale", "f32"),
+    ("vkey", "u32"),
+    ("vctr", "u32"),
+    ("vhead", "u32"),
+    ("vsum", "u32"),
 ];
 
 params! {

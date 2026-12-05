@@ -174,6 +174,9 @@ fn ring(
         .collect();
     let (mut ms, mut compute_ms, mut timed, mut launches) = (0.0, 0.0, 0usize, 0usize);
     let (mut reads, mut last) = (Vec::new(), 0);
+    let sample: Option<f32> = std::env::var("PIE_BENCH_SAMPLE")
+        .ok()
+        .and_then(|v| v.parse().ok());
     for g in &groups {
         let mut at = vec![0usize; g.len()];
         let mut done = vec![false; g.len()];
@@ -233,7 +236,23 @@ fn ring(
                 .collect();
             let n = st.iter().sum::<usize>() + l * g.len();
             let (t0, c0) = (std::time::Instant::now(), m.host_ns[2]);
-            let r = m.ring_launch(&first, &at, &force, n, &st)?;
+            // (`PIE_BENCH_SAMPLE=<scale>`: every seat draws by the wafer's Gumbel draw at that
+            // scale, its own key: the sampled pass's cost; its tokens then are not the golden's)
+            let draw: Vec<Option<backend_cerebras::wafer::Draw>> = match sample {
+                Some(scale) => (0..g.len())
+                    .map(|i| {
+                        Some(backend_cerebras::wafer::Draw::Gumbel(
+                            backend_cerebras::wafer::Sample {
+                                scale,
+                                key: 0x5eed + i as u32,
+                                c0: 0,
+                            },
+                        ))
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let r = m.ring_launch(&first, &at, &force, n, &st, &draw)?;
             if let Some(p) = probes {
                 reads.push(probed(m, p)?);
                 last = n - 1;

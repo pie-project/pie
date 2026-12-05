@@ -75,6 +75,11 @@ pub enum Place {
         row: u32,
         root: bool,
     },
+    /// An EtaVm socket PE (`block::eta_sockets`): its head row, its socket.
+    Eta {
+        row: u32,
+        sock: u32,
+    },
     /// A storage column's PE: it holds items `[first, first + count)` (none: a route-only PE of
     /// the column), at `level` from the column's foot, `top` the column's top PE.
     Store {

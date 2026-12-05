@@ -10,7 +10,9 @@ use poem_compiler::spatial::layer::{LayerProgram, Mixer, Phase};
 use poem_ir::GluAct;
 
 use crate::kernels_cerebras::compile::block::Block;
-use crate::kernels_cerebras::compile::block::band::{Band, BandLoop};
+use crate::kernels_cerebras::compile::block::band::Band;
+use crate::kernels_cerebras::compile::block::eta_sockets::EtaSockets;
+use crate::kernels_cerebras::compile::block::eta_vm::EtaVm;
 use crate::kernels_cerebras::compile::block::gdn::Gdn;
 use crate::kernels_cerebras::compile::block::head::{HeadCopies, HeadEast};
 use crate::kernels_cerebras::compile::block::head_groups::HeadGroups;
@@ -20,7 +22,6 @@ use crate::kernels_cerebras::compile::block::row_runs::RunCopies;
 use crate::kernels_cerebras::compile::block::seats::Seats;
 use crate::kernels_cerebras::compile::block::segments::{Onorm, Scores};
 use crate::kernels_cerebras::compile::block::shared_kv::SharedKv;
-use crate::kernels_cerebras::compile::block::token_loop::TokenLoop;
 use crate::kernels_cerebras::compile::block::units::{UnitCopies, Units, UnitsCopies};
 use crate::kernels_cerebras::compile::floorplan::{Aux, Floorplan, HeadAt, Segment};
 use crate::kernels_cerebras::compile::kernels::KernelSet;
@@ -367,14 +368,20 @@ pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Bloc
                 copies: take(copies.head, "head")?,
             }));
             if fp.token_loop {
-                out.push(Box::new(TokenLoop));
+                out.push(Box::new(EtaVm { at: h.at }));
+            }
+            if plan.eta {
+                out.push(Box::new(EtaSockets));
             }
         }
-        HeadAt::Groups => out.push(Box::new(HeadGroups {
-            cols: h.cols,
-            rows: h.rows,
-            copies: take(copies.head, "head")?,
-        })),
+        HeadAt::Groups => {
+            out.push(Box::new(HeadGroups {
+                cols: h.cols,
+                rows: h.rows,
+                copies: take(copies.head, "head")?,
+            }));
+            out.push(Box::new(EtaVm { at: h.at }));
+        }
         HeadAt::Band => {
             out.push(Box::new(Band {
                 cols: h.cols,
@@ -382,7 +389,7 @@ pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Bloc
                 vocab_rows: h.vocab_rows,
             }));
             if fp.token_loop {
-                out.push(Box::new(BandLoop));
+                out.push(Box::new(EtaVm { at: h.at }));
             }
         }
     }
@@ -492,6 +499,41 @@ mod tests {
             crate::kernels_cerebras::compile::floorplan::plan(&p.plan.shape, &preset)
                 .and_then(Program::of)
                 .unwrap_or_else(|e| panic!("{name} {set}: {e}"));
+        }
+    }
+
+    /// The EtaVm's sockets compose east of the head and emit (`ETA=1`).
+    #[test]
+    fn the_eta_sockets_compose() {
+        for name in ["llama31-8b-bf16-kv-bf16", "qwen3-8b-bf16-kv-bf16"] {
+            let p = searched(name);
+            let preset = p.preset.set("ETA=1").unwrap();
+            let prog = crate::kernels_cerebras::compile::floorplan::plan(&p.plan.shape, &preset)
+                .and_then(Program::of)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let e = prog
+                .floor
+                .eta
+                .unwrap_or_else(|| panic!("{name}: no sockets"));
+            assert_eq!(
+                e.x,
+                prog.floor.head.rect.x + prog.floor.head.rect.w,
+                "{name}"
+            );
+            let levers =
+                crate::kernels_cerebras::compile::emit::params::Levers::of(&prog.plan.levers, "")
+                    .unwrap();
+            let dir =
+                std::env::temp_dir().join(format!("eta-sockets-{}-{name}", std::process::id()));
+            crate::kernels_cerebras::compile::build::emit(
+                &prog,
+                &levers,
+                None,
+                &dir,
+                &crate::kernels_cerebras::compile::build::EMITS,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

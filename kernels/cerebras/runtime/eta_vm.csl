@@ -1,0 +1,113 @@
+// wafer/eta_vm.csl: an eta VM PE of the head's EtaVm (three columns east of the head, one PE a
+// socket a head row; ops/vm_exec.csl FAM 1..3). A tier-2 pass: the row's control PE sends socket 0
+// [seat, its VR logits]; socket 0 multicasts them to the other two; all three run the seat's
+// program over the row (each its socket's ops, the results crossing, ops/vm_sock.csl; the
+// collectives down each column's fold chain, ops/fold.csl); socket 0 sends the token back to the
+// control PE. A seat word END ends the launch.
+//
+// rcfg from RQ: [0..6) iq2..iq7 (iq2 / iq3 the next socket's and the one after's multicast, iq4
+// the control PE's words (socket 0), iq5 / iq6 the fold's inputs, iq7 its cast), [6] spare colour,
+// [7..10) oq2..oq4 (oq2 this socket's multicast, oq3 the token to the control PE (socket 0), oq4
+// the fold's send: a member's chain, the root's cast), [10] the fold role, [11] this row's first
+// vocabulary id.
+// emeta (host-written): [0] the vocabulary.
+param memcpy_params;
+param VR: u16;
+param FAM: u16;      // socket FAM - 1 (ops/vm_exec.csl)
+param SEATS: u16 = 1;
+param WS: u16 = 12;
+param NP: u16 = 256;
+param NS: u16 = 64;
+param CODE: u16 = 1024;
+param RTAB: u16 = 160;
+param NB: u16 = 64;
+param WB: u16 = 4;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const fab = @import_module("ops/fabric.csl", .{ .NQ = 6 });
+const q_xa = @get_input_queue(2);
+const q_xb = @get_input_queue(3);
+const q_in = @get_input_queue(4);
+const q_f1 = @get_input_queue(5);
+const q_f2 = @get_input_queue(6);
+const q_fc = @get_input_queue(7);
+const q_xo = @get_output_queue(2);
+const q_out = @get_output_queue(3);
+const q_fo = @get_output_queue(4);
+const fold = @import_module("ops/fold.csl", .{ .fab = fab, .IN1 = q_f1, .IN2 = q_f2, .OUT = q_fo, .CAST = q_fo,
+  .QCAST = q_fc, .N = 256 });
+const pair = @import_module("ops/vm_sock.csl", .{ .fab = fab, .XO = q_xo, .XA = q_xa, .XB = q_xb });
+const vm = @import_module("ops/vm_exec.csl", .{ .VR = VR, .WS = WS, .NP = NP, .NS = NS, .CODE = CODE,
+  .RTAB = RTAB, .SEATS = SEATS, .NB = NB, .WB = WB, .fold = fold, .FAM = FAM, .pair = pair });
+
+const NR: u16 = 12;
+const RQ: u16 = 1 + 2 * NR;
+var rcfg = @zeros([RQ + 12]u32);
+var rcfg_ptr: [*]u32 = &rcfg;
+var emeta = @zeros([1]u32);
+var emeta_ptr: [*]u32 = &emeta;
+
+const END: u32 = 0xffffffff;
+var row = @zeros([VR + 1]u32);   // [seat, the VR logits]
+var tok = @zeros([1]u32);
+var passes = @zeros([1]u32);     // tier-2 passes this launch (diagnostics)
+var passes_ptr: [*]u32 = &passes;
+
+fn init() void {
+  fab.routes(&rcfg);
+  var fq = [6]u16 { @as(u16, rcfg[RQ]), @as(u16, rcfg[RQ + 1]), @as(u16, rcfg[RQ + 2]),
+                    @as(u16, rcfg[RQ + 3]), @as(u16, rcfg[RQ + 4]), @as(u16, rcfg[RQ + 5]) };
+  fab.bind_iqs(&fq, @as(u16, rcfg[RQ + 6]));
+  fab.oqc(2, rcfg[RQ + 7]); fab.oqc(3, rcfg[RQ + 8]); fab.oqc(4, rcfg[RQ + 9]);
+  fold.role = @as(u16, rcfg[RQ + 10]);
+  vm.init();
+  sys_mod.unblock_cmd_stream();
+}
+
+const run_id: local_task_id = @get_local_task_id(8);
+task run_task() void {
+  passes[0] = 0;
+  while (true) {
+    if (FAM == 1) {
+      pair.take_from(q_in, &row, 1);
+      pair.send(&row, 1);
+    } else {
+      pair.take(FAM == 3, &row, 1);
+    }
+    if (row[0] == END) { break; }
+    if (FAM == 1) {
+      pair.take_from(q_in, @ptrcast([*]u32, &row[1]), VR);
+      pair.send(@ptrcast([*]u32, &row[1]), VR);
+    } else {
+      pair.take(FAM == 3, @ptrcast([*]u32, &row[1]), VR);
+    }
+    tok[0] = vm.run(@as(u16, row[0]), @ptrcast([*]f32, &row[1]), rcfg[RQ + 11], emeta[0]);
+    if (FAM == 1) { pair.send_to(q_out, &tok, 1); }
+    passes[0] += 1;
+  }
+  sys_mod.unblock_cmd_stream();
+}
+fn compute(steps: u32, start_pos: u32) void { @activate(run_id); }
+
+comptime {
+  @bind_local_task(run_task, run_id);
+  @initialize_queue(q_xa, .{ .color = @get_color(13) });
+  @initialize_queue(q_xb, .{ .color = @get_color(14) });
+  @initialize_queue(q_in, .{ .color = @get_color(17) });
+  @initialize_queue(q_f1, .{ .color = @get_color(18) });
+  @initialize_queue(q_f2, .{ .color = @get_color(19) });
+  @initialize_queue(q_fc, .{ .color = @get_color(20) });
+  @initialize_queue(q_xo, .{ .color = @get_color(16) });
+  @initialize_queue(q_out, .{ .color = @get_color(16) });
+  @initialize_queue(q_fo, .{ .color = @get_color(16) });
+  @export_symbol(vm.vcode_ptr, "vcode");
+  @export_symbol(vm.vrtab_ptr, "vrtab");
+  @export_symbol(vm.vprog_ptr, "vprog");
+  @export_symbol(vm.vbank_ptr, "vbank");
+  @export_symbol(vm.vwbank_ptr, "vwbank");
+  @export_symbol(emeta_ptr, "emeta");
+  @export_symbol(passes_ptr, "passes");
+  @export_symbol(rcfg_ptr, "rcfg");
+  @export_symbol(init);
+  @export_symbol(compute);
+}

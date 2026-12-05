@@ -7,13 +7,13 @@
 //! ramp; a spare colour ([`Pe::spare`]) avoids the kernel's final and compile-time colours.
 
 use crate::kernels_cerebras::compile::abi::{Kernel, params, words};
+use crate::kernels_cerebras::compile::block::eta_vm::{
+    EMB_DOWN, EMB_SPLIT, EMB_UP, EMB_WEST, LOOP_CAST, LOOP_REDUCE, TURN_EVEN, TURN_ODD, TURN_TOP,
+};
 use crate::kernels_cerebras::compile::block::head::{
     HEAD_COL_CAST, HEAD_RELAY, HEAD_ROW_REDUCE, HEAD_ROW_WORD, ROLE_RELAY, ROLE_SOURCE,
 };
 use crate::kernels_cerebras::compile::block::segments::{SCORE_CAST, SEGMENT};
-use crate::kernels_cerebras::compile::block::token_loop::{
-    EMB_DOWN, EMB_SPLIT, EMB_UP, EMB_WEST, LOOP_CAST, LOOP_REDUCE, TURN_EVEN, TURN_ODD, TURN_TOP,
-};
 use crate::kernels_cerebras::compile::block::units::{
     COL_CAST, COL_REDUCE, HANDOFF_ACROSS, ROW_CAST, ROW_REDUCE,
 };
@@ -326,6 +326,11 @@ words! {
 }
 
 /// A head PE's words: the route table, [`HeadWords`].
+/// A head PE's route slots: 14 where the EtaVm's paths cross the head (`NR`), else 12.
+pub fn head_routes(pe: &Pe) -> usize {
+    if pe.prog.plan.eta { 14 } else { 12 }
+}
+
 pub fn head(pe: &Pe, h: HeadIo) -> R<Vec<u32>> {
     let pk = pe.parks(7)?;
     let ro = pe.member(HEAD_ROW_REDUCE)?;
@@ -394,7 +399,7 @@ pub fn head(pe: &Pe, h: HeadIo) -> R<Vec<u32>> {
         emb_west,
         emb_split,
     };
-    let mut w = pe.routes(12)?;
+    let mut w = pe.routes(head_routes(pe))?;
     w.extend(hw.words());
     Ok(w)
 }
@@ -468,7 +473,7 @@ pub fn hctl(pe: &Pe, vocab: u32, token_loop: bool) -> R<Vec<u32>> {
         loop_role,
         token_loop: u32::from(token_loop),
     };
-    let mut w = pe.routes(12)?;
+    let mut w = pe.routes(head_routes(pe))?;
     w.extend(hw.words());
     Ok(w)
 }

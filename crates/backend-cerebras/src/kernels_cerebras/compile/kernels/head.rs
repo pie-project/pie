@@ -5,10 +5,10 @@
 //! ([`groups`]); the band's are [`super::split::band`].
 
 use crate::kernels_cerebras::compile::abi::{Kernel, KernelBuild, Kernels, params};
+use crate::kernels_cerebras::compile::block::eta_vm::TURN;
 use crate::kernels_cerebras::compile::block::head::ROLE;
 use crate::kernels_cerebras::compile::block::head_groups::group_dims;
 use crate::kernels_cerebras::compile::block::ple::TOKEN;
-use crate::kernels_cerebras::compile::block::token_loop::TURN;
 use crate::kernels_cerebras::compile::floor::CtlLine;
 use crate::kernels_cerebras::compile::program::Program;
 use crate::kernels_cerebras::compile::role::{Kind, Place};
@@ -58,7 +58,10 @@ pub const HEAD_PE: Kernel = Kernel {
 
 pub const HEAD_CTL: Kernel = Kernel {
     source: "head_ctl.csl",
-    owns: &["res", "rcfg", "tdbg", "ring", "lgt", "force", "nforce"],
+    owns: &[
+        "res", "rcfg", "tdbg", "ring", "lgt", "force", "nforce", "vop", "vseat", "vscale", "vkey",
+        "vctr", "vhead", "vsum",
+    ],
     params: HeadCtl::NAMES,
     route_slots: 12,
     rcfg: Some(head_ctl),
@@ -93,7 +96,8 @@ fn head_ctl(pe: &Pe) -> R<Vec<u32>> {
 pub const HEAD_CTL_TB: Kernel = Kernel {
     source: "head_ctl.csl",
     owns: &[
-        "res", "rcfg", "tdbg", "ring", "lgt", "force", "nforce", "tin",
+        "res", "rcfg", "tdbg", "ring", "lgt", "force", "nforce", "tin", "vop", "vseat", "vscale",
+        "vkey", "vctr", "vhead", "vsum",
     ],
     params: HeadCtlTb::NAMES,
     route_slots: 12,
