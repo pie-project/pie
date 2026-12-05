@@ -582,6 +582,36 @@ fn mixed(trace: &Trace, c: &Chain) -> bool {
     ws.len() > 1
 }
 
+/// Takes into `run` the host's casts of checkpoint vectors its nodes read (a norm's f32 gain of
+/// its bf16 weight): a root region reads a vector whole, a host value it could not. The host
+/// still makes the cast's value for whatever else reads it.
+fn with_vector_casts(trace: &Trace, host: &BTreeSet<u32>, run: &mut Vec<u32>) {
+    let mut ins = Vec::new();
+    let mut add = Vec::new();
+    for &n in run.iter() {
+        ins.clear();
+        trace.nodes[n as usize].op.inputs(&mut ins);
+        for v in &ins {
+            let Some(Def::Op(m)) = trace.values.get(v.0 as usize).map(|d| &d.def) else {
+                continue;
+            };
+            let Operation::Elemwise(Elemwise::Cast { x, .. }) = &trace.nodes[*m as usize].op else {
+                continue;
+            };
+            let vector = matches!(trace.values.get(x.0 as usize),
+                Some(d) if matches!(d.def, Def::Weight(_))
+                    && matches!(&d.ty, Ty::Tensor { shape, .. } if shape.len() == 1));
+            if vector && host.contains(m) && !run.contains(m) && !add.contains(m) {
+                add.push(*m);
+            }
+        }
+    }
+    if !add.is_empty() {
+        run.extend(add);
+        run.sort_unstable();
+    }
+}
+
 /// The region of `run`, split where a run does not lower as one (each part lowered alone).
 fn regions(trace: &Trace, run: &[u32]) -> R<Vec<Chain>> {
     if run.is_empty() {
@@ -712,6 +742,7 @@ pub fn lower_through(
         }
         // flush the run of root ops before the next step
         if !pending.is_empty() {
+            with_vector_casts(trace, host, &mut pending);
             for mut c in regions(trace, &pending)? {
                 // a layer's slice of a stacked row value (a per-layer embedding's projection):
                 // the row roots hold the stacked value's columns, not the slice's as a value of

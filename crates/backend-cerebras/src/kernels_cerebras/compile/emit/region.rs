@@ -588,15 +588,9 @@ impl Printer<'_> {
             }
             Op::Unary(u, a) => {
                 let x = self.operand(a)?;
-                match u {
-                    Unary::Neg => format!("-({x})"),
-                    Unary::Abs => format!("(if (({x}) < 0.0) -({x}) else ({x}))"),
-                    Unary::Rsqrt => format!("math.rsqrt({x})"),
-                    Unary::Sqrt => format!("({x}) * math.rsqrt({x})"),
-                    Unary::Recip => format!("math.recip({x})"),
-                    Unary::Exp => format!("math.exp1({x})"),
-                    Unary::Log => format!("math.ln1({x})"),
-                    u => return refuse(format!("op {k}: a scalar's {u:?}")),
+                match Self::unary_expr(u, &x) {
+                    Some(e) => e,
+                    None => return refuse(format!("op {k}: a scalar's {u:?}")),
                 }
             }
             Op::Binary(b, x, y) => {
@@ -670,11 +664,9 @@ impl Printer<'_> {
             }
             Op::Unary(u, a) => {
                 let x = el(self, a)?;
-                match u {
-                    Unary::Rsqrt => format!("math.rsqrt({x})"),
-                    Unary::Recip => format!("math.recip({x})"),
-                    Unary::Neg => format!("-({x})"),
-                    u => return refuse(format!("op {k}: a head's {u:?}")),
+                match Self::unary_expr(u, &x) {
+                    Some(e) => e,
+                    None => return refuse(format!("op {k}: a head's {u:?}")),
                 }
             }
             Op::Binary(b, x, y) => {
@@ -727,6 +719,25 @@ impl Printer<'_> {
             "  {{ var j: u16 = 0; while (j < {nh}) : (j += 1) {{ {f}({d}, {xs}, {ys}); }} }}"
         );
         Ok(true)
+    }
+
+    /// A unary op over the scalar expression `x`, as the root's math computes it.
+    fn unary_expr(u: Unary, x: &str) -> Option<String> {
+        Some(match u {
+            Unary::Neg => format!("-({x})"),
+            Unary::Abs => format!("(if (({x}) < 0.0) -({x}) else ({x}))"),
+            Unary::Rsqrt => format!("math.rsqrt({x})"),
+            Unary::Sqrt => format!("({x}) * math.rsqrt({x})"),
+            Unary::Recip => format!("math.recip({x})"),
+            Unary::Exp => format!("math.exp1({x})"),
+            Unary::Log => format!("math.ln1({x})"),
+            Unary::Tanh => format!("math.tanh1({x})"),
+            Unary::Erf => format!("math.erf1({x})"),
+            Unary::Floor => format!("math.floor1({x})"),
+            Unary::Sign => format!("math.sign1({x})"),
+            Unary::Not => format!("(if (({x}) == 0.0) @as(f32, 1.0) else @as(f32, 0.0))"),
+            Unary::Sin | Unary::Cos => return None,
+        })
     }
 
     fn row(&mut self, v: ValueId, op: &Op, k: usize) -> R<()> {
@@ -782,7 +793,17 @@ impl Printer<'_> {
                             "  {{ var i: u16 = 0; while (i < C) : (i += 1) {{ b{dst}[i] = {e}; }} }}"
                         );
                     }
-                    u => return refuse(format!("op {k}: a row's {u:?}")),
+                    // the rest a word at a time (erf, floor, log, ...)
+                    u => {
+                        let xs = self.elem_of(a)?;
+                        let Some(e) = Self::unary_expr(u, &xs) else {
+                            return refuse(format!("op {k}: a row's {u:?}"));
+                        };
+                        let _ = writeln!(
+                            self.body,
+                            "  {{ var i: u16 = 0; while (i < C) : (i += 1) {{ b{dst}[i] = {e}; }} }}"
+                        );
+                    }
                 }
             }
             // a comparison or a join of comparisons over the row's values: 0 / 1 words
