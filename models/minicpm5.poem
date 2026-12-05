@@ -7,8 +7,8 @@ load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("//lib/peft.poem", "lora")
 load("//lib/nn.poem", "moe", "rmsnorm", "swiglu")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
+TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "</s>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "</s>"], ["<|im_start|>"]])
 
 SPECS = [
     spec(

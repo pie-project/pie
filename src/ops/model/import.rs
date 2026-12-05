@@ -334,8 +334,10 @@ pub fn run(
                 Some(bytes)
             }
             None => {
-                println!("convert: no config.json beside the weights");
-                None
+                println!(
+                    "convert: no config.json beside the weights; carrying empty {{}} as {CONFIG_OBJECT}"
+                );
+                Some(b"{}".to_vec())
             }
         },
     };
@@ -1750,7 +1752,12 @@ pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
     if source.path.is_file() {
         return Ok(None);
     }
-    for name in ["config.json", checkpoint::file::diffusers::PIPELINE_INDEX] {
+    let candidates: [&str; 2] = if checkpoint::file::diffusers::is_pipeline(&source.path) {
+        [checkpoint::file::diffusers::PIPELINE_INDEX, "config.json"]
+    } else {
+        ["config.json", checkpoint::file::diffusers::PIPELINE_INDEX]
+    };
+    for name in candidates {
         let path = source.path.join(name);
         if !path.exists() {
             continue;

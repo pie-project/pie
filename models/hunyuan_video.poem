@@ -8,7 +8,7 @@ load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("//lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale")
 
-TEMPLATE = template("chatml", stop = ["<|eot_id|>", "<|end_of_text|>"])
+TEMPLATE = template("raw", stop = ["<|eot_id|>", "<|end_of_text|>"])
 TOKENIZER = tokenizer(markers = [["<|begin_of_text|>", "<|end_of_text|>"]])
 
 SPECS = [
@@ -354,7 +354,7 @@ def llama_layer(c, banks, kv):
 def llama_encoder(c, banks, kv):
     """Llama-3 8B text encoder emitting hidden states."""
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, banks),
+        embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
         layers = [llama_layer(c, banks, kv) for _ in range(c.te_layers)],
         final_norm = rmsnorm(c.te_hidden, eps = c.te_eps),
     )
@@ -399,7 +399,7 @@ def clip_layer(hidden, heads, head_dim, inter, eps, banks, kv):
 def clip_encoder(c, banks, kv):
     """CLIP-L pooled text encoder."""
     s = struct(
-        embed = embed(c.clip_vocab, c.clip_hidden, banks),
+        embed = embed(c.clip_vocab, c.clip_hidden, dtype.bf16),
         pos_embed = weight([c.clip_max_pos, c.clip_hidden], dtype.bf16),
         layers = [
             clip_layer(c.clip_hidden, c.clip_heads, c.clip_head_dim, c.clip_inter, c.clip_eps, banks, kv)
@@ -617,15 +617,7 @@ def checkpoints(m):
         reads.read_over(proj.bias, stem + ".bias", rows)
 
     def slice_col(reads, w, name, start, length):
-        held = stored(name)
-        want = encoding(w.dtype)
-        sliced = src(name).slice(1, start, length)
-        if held == want:
-            reads.read_expr(w, sliced)
-            return
-        staged = w.name + ".read"
-        reads.push(tensor(staged, sliced, held, shape = w.shape, internal = True))
-        reads.push(tensor(w.name, out(staged).cast(want), want, shape = w.shape))
+        reads.read_over(w, name, lambda e: e.slice(1, start, length))
 
     def read_conv(reads, cv, stem):
         name = stem + ".weight"

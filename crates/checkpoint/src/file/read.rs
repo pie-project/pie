@@ -66,20 +66,27 @@ fn with_sidecars(snapshot_dir: &Path, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn named_safetensors_files(snapshot_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(snapshot_dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<PathBuf> = entries
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("safetensors"))
-        })
-        .collect();
-    found.sort();
+    let mut found = Vec::new();
+    for dir in [
+        snapshot_dir.to_path_buf(),
+        snapshot_dir.join("speech_tokenizer"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut local: Vec<PathBuf> = entries
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("safetensors"))
+            })
+            .collect();
+        local.sort();
+        found.extend(local);
+    }
     found
 }
 

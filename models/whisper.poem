@@ -7,7 +7,7 @@ load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
-TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
+TEMPLATE = template("raw", stop = ["<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|endoftext|>", "<|startoftranscript|>"]])
 
 SPECS = [

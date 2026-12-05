@@ -359,7 +359,7 @@ def text_encoder(banks):
     max_tokens = 512
     eps = 1e-6
     s = struct(
-        embed = embed(vocab, hidden, banks),
+        embed = embed(vocab, hidden, dtype.bf16),
         layers = [text_layer(hidden, heads, head_dim, inter, buckets, max_tokens, banks) for _ in range(layers)],
         final_norm = rmsnorm(hidden, eps = eps),
     )
