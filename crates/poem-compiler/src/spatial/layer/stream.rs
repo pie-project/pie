@@ -212,6 +212,17 @@ impl Body<'_, '_> {
                     head_dim: *head_dim,
                     causal: false,
                 };
+                // (q, k and v straight off their projections, no packing between: the store
+                // phase the packs open, opened here over the operands)
+                if !matches!(self.phases.last(), Some(Phase::Mixer { .. })) {
+                    let store = Op {
+                        op: "gather.pack_rows",
+                        width: op.width,
+                        params: Vec::new(),
+                    };
+                    let stored: Vec<poem_ir::ValueId> = acts.iter().copied().take(3).collect();
+                    self.mixer(store, Some(kind.clone()), &stored, &[])?;
+                }
                 // every row's keys and values are stored before any query reads them
                 self.joint(op, kind, outs)
             }
