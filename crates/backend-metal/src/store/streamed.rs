@@ -1696,16 +1696,27 @@ pub struct Ring {
     /// two reads (0: read once): when it is read next, as its reads so far
     /// say. Kept past an atom's eviction, so an atom commits read again and
     /// again keeps its pace across a refill.
+    /// The gap saturates (a pace past `u32::MAX` commits is no pace).
     last: Vec<u64>,
-    gap: Vec<u64>,
-    /// The ring slot each atom lies in.
-    at: Vec<Option<u32>>,
+    gap: Vec<u32>,
+    /// Each atom's reads as of its last, each faded by the commits since it
+    /// ([`Ring::rate`]): how often the routes name it lately. Kept past its
+    /// eviction like its pace.
+    reads: Vec<f32>,
+    /// The ring slot each atom lies in ([`UNSEATED`]: none). A row-streamed
+    /// table names an atom a row, hundreds of millions of them: what the
+    /// ring keeps of each atom is host memory beside the budget, so it keeps
+    /// it narrow.
+    at: Vec<u32>,
     /// Where the next search for a free slot starts.
     next: usize,
     /// Whether each slot may hold an atom: a lent slot taken back may not
     /// until it is lent again ([`Ring::retire`], [`Ring::revive`]).
     live: Vec<bool>,
 }
+
+/// [`Ring`]'s `at` for an atom no slot holds.
+const UNSEATED: u32 = u32::MAX;
 
 /// Why [`Ring::seat`] seated nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1725,7 +1736,8 @@ impl Ring {
             used: vec![0; slots as usize],
             last: vec![0; atoms as usize],
             gap: vec![0; atoms as usize],
-            at: vec![None; atoms as usize],
+            reads: vec![0.0; atoms as usize],
+            at: vec![UNSEATED; atoms as usize],
             next: 0,
             live: vec![true; slots as usize],
         }
@@ -1744,7 +1756,7 @@ impl Ring {
         let k = slot as usize;
         let gone = self.holder.get_mut(k)?.take();
         if let Some(atom) = gone {
-            self.at[atom as usize] = None;
+            self.at[atom as usize] = UNSEATED;
         }
         self.live[k] = false;
         self.used[k] = 0;
@@ -1778,7 +1790,10 @@ impl Ring {
     /// The ring slot `atom` lies in, if it is seated.
     #[must_use]
     pub fn slot_of(&self, atom: u32) -> Option<u32> {
-        self.at.get(atom as usize).copied().flatten()
+        self.at
+            .get(atom as usize)
+            .copied()
+            .filter(|&slot| slot != UNSEATED)
     }
 
     /// Seats `atoms` for commit `seq` (commits up to `landed` have landed):
@@ -1824,14 +1839,15 @@ impl Ring {
             return Ok(Vec::new());
         }
         // The free slots: read by no commit in flight and not kept for this
-        // one. Of them the empty go first, then the atoms read next the
-        // latest ([`Ring::next_read`]), ties from `next` round. A ring larger
+        // one. Of them the empty go first, then the atoms a slot is worth
+        // least for ([`Ring::worth`]), ties from `next` round. A ring larger
         // than what its commits name keeps every atom they read again; one
         // smaller, read in a sweep (a wide fire's layers in turn), keeps the
         // atoms the sweep reads soonest, where evicting the least recently
-        // read would evict each atom just before its next read.
+        // read would evict each atom just before its next read; and of atoms
+        // due alike, the ones the routes name most.
         let count = self.holder.len();
-        let mut free: Vec<(std::cmp::Reverse<u64>, usize, usize)> = Vec::new();
+        let mut free: Vec<(f64, usize, usize)> = Vec::new();
         let mut oldest = u64::MAX;
         for k in 0..count {
             let slot = (self.next + k) % count;
@@ -1840,8 +1856,8 @@ impl Ring {
                 continue;
             }
             if self.used[slot] <= landed {
-                let next = self.holder[slot].map_or(u64::MAX, |atom| self.next_read(atom, seq));
-                free.push((std::cmp::Reverse(next), k, slot));
+                let worth = self.holder[slot].map_or(-1.0, |atom| self.worth(atom, seq));
+                free.push((worth, k, slot));
             } else {
                 oldest = oldest.min(self.used[slot]);
             }
@@ -1849,11 +1865,14 @@ impl Ring {
         if free.len() < missing.len() {
             return Err(RingShort::Wait { until: oldest });
         }
+        let order = |a: &(f64, usize, usize), b: &(f64, usize, usize)| {
+            a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+        };
         if free.len() > missing.len() {
-            free.select_nth_unstable(missing.len());
+            free.select_nth_unstable_by(missing.len(), order);
             free.truncate(missing.len());
         }
-        free.sort_unstable();
+        free.sort_unstable_by(order);
         let free: Vec<usize> = free.into_iter().map(|(_, _, slot)| slot).collect();
         for &slot in &kept {
             self.read(slot as usize, seq);
@@ -1862,10 +1881,10 @@ impl Ring {
         for (&atom, &slot) in missing.iter().zip(&free) {
             let evicted = self.holder[slot].take();
             if let Some(gone) = evicted {
-                self.at[gone as usize] = None;
+                self.at[gone as usize] = UNSEATED;
             }
             self.holder[slot] = Some(atom);
-            self.at[atom as usize] = Some(u32::try_from(slot).unwrap_or(u32::MAX));
+            self.at[atom as usize] = u32::try_from(slot).unwrap_or(UNSEATED);
             self.read(slot, seq);
             seated.push((atom, u32::try_from(slot).unwrap_or(u32::MAX), evicted));
             self.next = (slot + 1) % count;
@@ -1879,10 +1898,30 @@ impl Ring {
         if let Some(atom) = self.holder[slot] {
             let a = atom as usize;
             if self.last[a] != 0 && self.last[a] < seq {
-                self.gap[a] = seq - self.last[a];
+                self.gap[a] = u32::try_from(seq - self.last[a]).unwrap_or(u32::MAX);
+            }
+            if self.last[a] < seq {
+                self.reads[a] = (self.rate(atom, seq) + 1.0) as f32;
             }
             self.last[a] = seq;
         }
+    }
+
+    /// `atom`'s reads faded to commit `now`: each read counts `e^(-t/T)`
+    /// a read `t` commits ago, `T` the ring's atoms, the commits it takes the
+    /// routes to name as many atoms as the table holds at one a commit.
+    fn rate(&self, atom: u32, now: u64) -> f64 {
+        let a = atom as usize;
+        let since = now.saturating_sub(self.last[a]) as f64;
+        f64::from(self.reads[a]) * (-since / self.at.len().max(1) as f64).exp()
+    }
+
+    /// What a slot holding `atom` is worth at commit `now`: the reads it
+    /// serves each commit it is held, its rate over the commits until its
+    /// next read ([`Ring::next_read`]).
+    fn worth(&self, atom: u32, now: u64) -> f64 {
+        let until = self.next_read(atom, now).saturating_sub(now).max(1);
+        self.rate(atom, now) / until as f64
     }
 
     /// The commit `atom` is read next, as its reads say, at commit `now`:
@@ -1890,7 +1929,10 @@ impl Ring {
     /// as far past `now`; one read once, as far past `now` as its read lies
     /// behind it (no pace yet, and the longer unread the later).
     fn next_read(&self, atom: u32, now: u64) -> u64 {
-        let (last, gap) = (self.last[atom as usize], self.gap[atom as usize]);
+        let (last, gap) = (
+            self.last[atom as usize],
+            u64::from(self.gap[atom as usize]),
+        );
         if gap == 0 {
             return now.saturating_add(now.saturating_sub(last));
         }
@@ -2039,10 +2081,11 @@ mod ring {
         ring.seat(&[0, 2], 4, 3).expect("hits");
         let seated = ring.seat(&[7], 5, 4).expect("every slot landed");
         assert_eq!(seated, vec![(7, seated[0].1, Some(1))]);
+        // Atoms 7 and 3 are due alike; 7, read once, goes before 3, read twice.
         let seated = ring.seat(&[8], 6, 5).expect("every slot landed");
-        assert_eq!(seated[0].2, Some(3));
+        assert_eq!(seated[0].2, Some(7));
         // The atoms read again stayed.
-        assert!(ring.slot_of(0).is_some() && ring.slot_of(2).is_some());
+        assert!([0, 2, 3].iter().all(|&atom| ring.slot_of(atom).is_some()));
     }
 
     #[test]
