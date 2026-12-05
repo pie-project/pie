@@ -1407,14 +1407,14 @@ impl Cache {
         let Some(ring) = &mut self.ring else {
             return Vec::new();
         };
-        let wanted: std::collections::HashSet<u32> = lent.iter().copied().collect();
+        let wanted = RefSet::of(lent.iter().copied());
         let mut held = ring.ring.borrow_mut();
-        let mut kept = std::collections::HashSet::new();
+        let mut kept = RefSet::within(&wanted);
         let mut unseated = Vec::new();
         for (k, at) in ring.lent.iter_mut().enumerate() {
             let slot = ring.floor + u32::try_from(k).unwrap_or(u32::MAX);
             match *at {
-                Some(r) if wanted.contains(&r) => {
+                Some(r) if wanted.contains(r) => {
                     kept.insert(r);
                 }
                 Some(_) => {
@@ -1424,7 +1424,7 @@ impl Cache {
                 None => {}
             }
         }
-        let mut new = lent.iter().copied().filter(|r| !kept.contains(r));
+        let mut new = lent.iter().copied().filter(|&r| !kept.contains(r));
         // Slots given back before take the new loans first, then the ring
         // grows.
         for (k, at) in ring.lent.iter_mut().enumerate() {
@@ -1450,8 +1450,8 @@ impl Cache {
         let Some(ring) = &self.ring else {
             return Vec::new();
         };
-        let now: std::collections::HashSet<u32> = ring.lent.iter().flatten().copied().collect();
-        lent.iter().copied().filter(|r| !now.contains(r)).collect()
+        let now = RefSet::of(ring.lent.iter().flatten().copied());
+        lent.iter().copied().filter(|&r| !now.contains(r)).collect()
     }
 
     /// Whether a slot `lent` leaves out (as [`Cache::ring_lend`] takes it)
@@ -1462,10 +1462,10 @@ impl Cache {
         let Some(ring) = &self.ring else {
             return false;
         };
-        let wanted: std::collections::HashSet<u32> = lent.iter().copied().collect();
+        let wanted = RefSet::of(lent.iter().copied());
         let held = ring.ring.borrow();
         ring.lent.iter().enumerate().any(|(k, at)| {
-            at.is_some_and(|r| !wanted.contains(&r))
+            at.is_some_and(|r| !wanted.contains(r))
                 && held
                     .holder(ring.floor + u32::try_from(k).unwrap_or(u32::MAX))
                     .is_some()
@@ -1694,6 +1694,12 @@ pub struct Ring {
     holder: Vec<Option<u32>>,
     /// The commit that last read each ring slot (0: none).
     used: Vec<u64>,
+    /// Each atom's last read (the commit) and the commits between its last
+    /// two reads (0: read once): when it is read next, as its reads so far
+    /// say. Kept past an atom's eviction, so an atom commits read again and
+    /// again keeps its pace across a refill.
+    last: Vec<u64>,
+    gap: Vec<u64>,
     /// The ring slot each atom lies in.
     at: Vec<Option<u32>>,
     /// Where the next search for a free slot starts.
@@ -1719,6 +1725,8 @@ impl Ring {
         Ring {
             holder: vec![None; slots as usize],
             used: vec![0; slots as usize],
+            last: vec![0; atoms as usize],
+            gap: vec![0; atoms as usize],
             at: vec![None; atoms as usize],
             next: 0,
             live: vec![true; slots as usize],
@@ -1813,17 +1821,19 @@ impl Ring {
         if missing.is_empty() {
             // Every atom is seated already: a hit fills nothing.
             for &slot in &kept {
-                self.used[slot as usize] = seq;
+                self.read(slot as usize, seq);
             }
             return Ok(Vec::new());
         }
         // The free slots: read by no commit in flight and not kept for this
-        // one. Of them the least recently read go first (an empty slot was
-        // read by none), ties from `next` round, so a ring larger than one
-        // commit keeps the atoms commits read again and evicts the ones read
-        // longest ago.
+        // one. Of them the empty go first, then the atoms read next the
+        // latest ([`Ring::next_read`]), ties from `next` round. A ring larger
+        // than what its commits name keeps every atom they read again; one
+        // smaller, read in a sweep (a wide fire's layers in turn), keeps the
+        // atoms the sweep reads soonest, where evicting the least recently
+        // read would evict each atom just before its next read.
         let count = self.holder.len();
-        let mut free: Vec<(u64, usize, usize)> = Vec::new();
+        let mut free: Vec<(std::cmp::Reverse<u64>, usize, usize)> = Vec::new();
         let mut oldest = u64::MAX;
         for k in 0..count {
             let slot = (self.next + k) % count;
@@ -1832,7 +1842,8 @@ impl Ring {
                 continue;
             }
             if self.used[slot] <= landed {
-                free.push((self.used[slot], k, slot));
+                let next = self.holder[slot].map_or(u64::MAX, |atom| self.next_read(atom, seq));
+                free.push((std::cmp::Reverse(next), k, slot));
             } else {
                 oldest = oldest.min(self.used[slot]);
             }
@@ -1847,7 +1858,7 @@ impl Ring {
         free.sort_unstable();
         let free: Vec<usize> = free.into_iter().map(|(_, _, slot)| slot).collect();
         for &slot in &kept {
-            self.used[slot as usize] = seq;
+            self.read(slot as usize, seq);
         }
         let mut seated = Vec::with_capacity(missing.len());
         for (&atom, &slot) in missing.iter().zip(&free) {
@@ -1857,11 +1868,40 @@ impl Ring {
             }
             self.holder[slot] = Some(atom);
             self.at[atom as usize] = Some(u32::try_from(slot).unwrap_or(u32::MAX));
-            self.used[slot] = seq;
+            self.read(slot, seq);
             seated.push((atom, u32::try_from(slot).unwrap_or(u32::MAX), evicted));
             self.next = (slot + 1) % count;
         }
         Ok(seated)
+    }
+
+    /// Marks `slot`'s atom read by commit `seq`.
+    fn read(&mut self, slot: usize, seq: u64) {
+        self.used[slot] = seq;
+        if let Some(atom) = self.holder[slot] {
+            let a = atom as usize;
+            if self.last[a] != 0 && self.last[a] < seq {
+                self.gap[a] = seq - self.last[a];
+            }
+            self.last[a] = seq;
+        }
+    }
+
+    /// The commit `atom` is read next, as its reads say, at commit `now`:
+    /// its last read and the gap between its last two; one overdue that far
+    /// as far past `now`; one read once, as far past `now` as its read lies
+    /// behind it (no pace yet, and the longer unread the later).
+    fn next_read(&self, atom: u32, now: u64) -> u64 {
+        let (last, gap) = (self.last[atom as usize], self.gap[atom as usize]);
+        if gap == 0 {
+            return now.saturating_add(now.saturating_sub(last));
+        }
+        let due = last.saturating_add(gap);
+        if due >= now {
+            due
+        } else {
+            now.saturating_add(now - due)
+        }
     }
 
     /// The first of `atoms` no ring slot holds.
@@ -1877,6 +1917,29 @@ impl Ring {
 #[cfg(test)]
 mod ring {
     use super::{Ring, RingShort};
+
+    /// A fire's layers read in turn, each naming its atoms, more of them
+    /// than the ring holds: least-recently-read eviction evicts each atom
+    /// just before its next read and refills every one. The ring keeps the
+    /// atoms it has read most and turns over the rest in the slots left, so
+    /// a sweep of 8 atoms through 6 slots hits the ones it keeps.
+    #[test]
+    fn a_sweep_wider_than_the_ring_keeps_most_of_it() {
+        let mut ring = Ring::new(6, 8);
+        let (mut seq, mut misses, mut reads) = (0u64, 0usize, 0usize);
+        for sweep in 0..200u32 {
+            for layer in 0..4u32 {
+                seq += 1;
+                let atoms = [2 * layer, 2 * layer + 1];
+                let seated = ring.seat(&atoms, seq, seq - 1).expect("one layer fits");
+                if sweep >= 100 {
+                    misses += seated.len();
+                    reads += atoms.len();
+                }
+            }
+        }
+        assert!(misses * 2 <= reads, "{misses} misses of {reads} reads");
+    }
 
     #[test]
     fn a_seated_atom_is_not_refilled_by_the_next_commit() {
@@ -2019,6 +2082,53 @@ mod ring {
             ring.seat(&[0, 1, 2, 3, 4], 4, 3),
             Err(RingShort::Never { named: 5, slots: 4 })
         );
+    }
+}
+
+/// A set of slot refs, one bit a ref over the span they lie in: a ring's
+/// loan is millions of refs (a table's rows of a few hundred bytes), which
+/// a loan change compares whole, so the set costs a bit a ref and a pass,
+/// not a hash a ref.
+struct RefSet {
+    low: u32,
+    bits: Vec<u64>,
+}
+
+impl RefSet {
+    fn of(refs: impl Iterator<Item = u32> + Clone) -> RefSet {
+        let low = refs.clone().min().unwrap_or(0);
+        let high = refs.clone().max().unwrap_or(0);
+        let mut set = RefSet {
+            low,
+            bits: vec![0; ((high - low) as usize >> 6) + 1],
+        };
+        for r in refs {
+            set.insert(r);
+        }
+        set
+    }
+
+    /// An empty set over `span`'s range: only refs in it are inserted.
+    fn within(span: &RefSet) -> RefSet {
+        RefSet {
+            low: span.low,
+            bits: vec![0; span.bits.len()],
+        }
+    }
+
+    fn insert(&mut self, r: u32) {
+        if let Some(k) = r.checked_sub(self.low).map(|k| k as usize)
+            && let Some(word) = self.bits.get_mut(k >> 6)
+        {
+            *word |= 1 << (k & 63);
+        }
+    }
+
+    fn contains(&self, r: u32) -> bool {
+        r.checked_sub(self.low)
+            .map(|k| k as usize)
+            .and_then(|k| self.bits.get(k >> 6).map(|word| word >> (k & 63) & 1 == 1))
+            .unwrap_or(false)
     }
 }
 
