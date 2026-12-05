@@ -83,10 +83,54 @@ where
         .iter()
         .map(|s| u32::try_from(s.step.lanes.len()).unwrap_or(u32::MAX))
         .collect();
-    if let Err(err) = backend.fire(packet) {
+    let fired = match backend.fire(packet) {
+        Ok(ack) => ack,
+        Err(err) => {
+            settle_failed(frame_id, &step_lanes, &err, &mut emit);
+            return;
+        }
+    };
+    // A refusal names lanes of the first step that did not fire: no one
+    // waits on a posted fire's ticket, so that step and every one after it
+    // settle here, the refused lanes by their own reason and the rest as
+    // never run, or the runtime would wait on them for ever.
+    if fired.steps.len() < step_lanes.len() {
+        let at = fired.steps.len();
+        for (step_idx, &lanes) in step_lanes.iter().enumerate().skip(at) {
+            let mut outcome = StepOutcome::lost(
+                lanes,
+                format!("step {step_idx} of frame {} never ran: a lane before it was refused", frame_id.0),
+            );
+            if step_idx == at {
+                for refusal in &fired.refused {
+                    if let Some(lane) = outcome.faulted.iter_mut().find(|f| f.lane == refusal.lane) {
+                        *lane = refusal.clone();
+                    }
+                }
+            }
+            emit(ShardEvent::StepSettled {
+                done: StepDone {
+                    frame: frame_id,
+                    step: u32::try_from(step_idx).unwrap_or(u32::MAX),
+                },
+                outcome,
+                outbound_cells: Vec::new(),
+                outbound_drained: false,
+            });
+        }
+    }
+}
+
+/// Settles every step of a posted fire the backend failed: lanes it named
+/// by their own faults, the whole step lost otherwise.
+fn settle_failed<F>(frame_id: engine::FrameId, step_lanes: &[u32], err: &Error, emit: &mut F)
+where
+    F: FnMut(ShardEvent),
+{
+    {
         let reason = err.to_string();
-        for (step_idx, lanes) in step_lanes.into_iter().enumerate() {
-            let outcome = match &err {
+        for (step_idx, &lanes) in step_lanes.iter().enumerate() {
+            let outcome = match err {
                 Error::Lanes(faults) => StepOutcome {
                     wrote: Vec::new(),
                     faulted: faults.clone(),
@@ -104,5 +148,73 @@ where
                 outbound_drained: false,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::error::Result;
+    use engine::wire::{ApplyAck, ShardFacts, ShardLoadPlan, ShardMutation, StepPacket};
+    use engine::{FireTicket, FrameId, LaneFault};
+
+    /// Fires the first step of a frame and refuses lane 1 of the second.
+    struct Refusing;
+    impl Backend for Refusing {
+        fn kind(&self) -> &str {
+            "cpu"
+        }
+        fn open(&mut self, _plan: ShardLoadPlan) -> Result<ShardFacts> {
+            Err(Error::unsupported("cpu", "refusing_open"))
+        }
+        fn apply(&mut self, _mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+            Ok(ApplyAck::default())
+        }
+        fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+            Ok(FrameAck {
+                frame_id: p.frame_id,
+                steps: vec![FireTicket::default()],
+                refused: vec![LaneFault {
+                    lane: 1,
+                    instance: None,
+                    reason: "no room".into(),
+                }],
+                live_tallies: Vec::new(),
+            })
+        }
+    }
+
+    fn step(lanes: usize) -> StepPacket {
+        let mut step = engine::Step::default();
+        step.lanes = vec![Default::default(); lanes];
+        StepPacket {
+            control: engine::wire::ControlPlan::Inline(Default::default()),
+            step,
+            inbound_cells: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_posted_fire_settles_the_steps_a_refusal_kept_from_running() {
+        let packet = FramePacket {
+            frame_id: FrameId(7),
+            wave_slot: Default::default(),
+            steps: vec![step(2), step(3), step(2)],
+            barrier: false,
+        };
+        let buf = rmp_serde::to_vec(&packet).unwrap();
+        let mut settled = Vec::new();
+        dispatch_async_fire(&mut Refusing, &buf, |ev| {
+            if let ShardEvent::StepSettled { done, outcome, .. } = ev {
+                settled.push((done.step, outcome.faulted));
+            }
+        });
+        // The fired step settles where it lands; the two after it here.
+        assert_eq!(settled.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![1, 2]);
+        let refused = &settled[0].1;
+        assert_eq!(refused.len(), 3, "every lane of the refused step faults");
+        assert_eq!(refused[1].reason, "no room", "the refused lane by its own reason");
+        assert!(refused[0].reason.contains("never ran"));
+        assert_eq!(settled[1].1.len(), 2);
     }
 }

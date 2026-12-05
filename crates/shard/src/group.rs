@@ -482,6 +482,22 @@ impl ShardGroup {
             #[cfg(not(target_arch = "wasm32"))]
             let coords_ref = Arc::clone(&comm_coordinators);
             shard.set_event_sink(Arc::new(move |ev| {
+                // A step that faulted on a shard short of the eta settles
+                // nothing the runtime waits on, and its peers wait on what it
+                // never sent them: a fault of the group, as its failed fire is
+                // where the group waits on every shard.
+                let ev = match ev {
+                    ShardEvent::StepSettled { done, outcome, .. }
+                        if !owns_eta && !outcome.faulted.is_empty() =>
+                    {
+                        let first = &outcome.faulted[0];
+                        ShardEvent::Fault(format!(
+                            "step {} of frame {} faulted lane {}: {}",
+                            done.step, done.frame.0, first.lane, first.reason
+                        ))
+                    }
+                    other => other,
+                };
                 #[cfg(not(target_arch = "wasm32"))]
                 let fatal_msg = if let ShardEvent::Fault(reason) = &ev {
                     for coord in coords_ref.lock().unwrap().iter() { coord.abort(reason); }
