@@ -12504,6 +12504,7 @@ mod held_tables {
             floor_slots: 1,
             name: format!("table{id}"),
             seated: None,
+            lendable: 0,
         }
     }
 

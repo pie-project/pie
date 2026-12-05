@@ -1322,7 +1322,9 @@ impl VmPool {
         } else {
             0
         };
-        let chunks = u32::try_from(free).unwrap_or(u32::MAX).saturating_add(to_back);
+        let chunks = u32::try_from(free)
+            .unwrap_or(u32::MAX)
+            .saturating_add(to_back);
         u32::try_from(open)
             .unwrap_or(u32::MAX)
             .saturating_add(chunks.saturating_mul(shape.slots_per_chunk.max(1)))

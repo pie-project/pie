@@ -65,7 +65,13 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     }
 
     let factory: BackendFactory = Arc::new(move || -> engine::error::Result<Box<dyn Backend>> {
-        let _ = (&home, &device, &checkpoint_override, &diagnostics, budget_device);
+        let _ = (
+            &home,
+            &device,
+            &checkpoint_override,
+            &diagnostics,
+            budget_device,
+        );
         #[cfg(any(
             feature = "backend-cuda",
             feature = "vulkan",

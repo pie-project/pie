@@ -744,7 +744,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             .verify(&engine::wire::ShardHandshake::default())?;
         self.install_sinks();
         self.multi_shard = plan.coord.pp_size > 1 || plan.coord.tp_size > 1;
-        plan.request.residency.device.budget = self.own_budget(plan.request.residency.device.budget);
+        plan.request.residency.device.budget =
+            self.own_budget(plan.request.residency.device.budget);
         if let Some(ckpt) = &self.checkpoint_override {
             plan.request.checkpoint = engine::load::Checkpoint::Path(ckpt.clone());
         } else if let engine::load::Checkpoint::Remote {
@@ -1042,8 +1043,14 @@ mod tests {
         let gib = 1u64 << 30;
         // m64 states 40 GiB; the coordinator's 78 GiB (sized for the 128 GB
         // stage) does not lift it, and a smaller one still binds.
-        assert_eq!(lesser_budget(Some(78 * gib), Some(40 * gib)), Some(40 * gib));
-        assert_eq!(lesser_budget(Some(30 * gib), Some(40 * gib)), Some(30 * gib));
+        assert_eq!(
+            lesser_budget(Some(78 * gib), Some(40 * gib)),
+            Some(40 * gib)
+        );
+        assert_eq!(
+            lesser_budget(Some(30 * gib), Some(40 * gib)),
+            Some(30 * gib)
+        );
         assert_eq!(lesser_budget(None, Some(40 * gib)), Some(40 * gib));
         assert_eq!(lesser_budget(Some(78 * gib), None), Some(78 * gib));
         assert_eq!(lesser_budget(None, None), None);
