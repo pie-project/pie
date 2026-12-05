@@ -888,8 +888,6 @@ impl FileFills {
         if into.len() < bytes {
             into.resize(bytes, 0);
         }
-        let since = std::time::Instant::now();
-        let _clock = ReadClock(since, bytes as u64);
         self.file
             .file()
             .read_exact_at(&mut into[..bytes], from)
@@ -2129,16 +2127,5 @@ impl RefSet {
             .map(|k| k as usize)
             .and_then(|k| self.bits.get(k >> 6).map(|word| word >> (k & 63) & 1 == 1))
             .unwrap_or(false)
-    }
-}
-
-/// Adds a fill's file read to the fire's clock when dropped.
-struct ReadClock(std::time::Instant, u64);
-
-impl Drop for ReadClock {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        crate::diag::clock::READ_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
-        crate::diag::clock::READ_BYTES.fetch_add(self.1, Relaxed);
     }
 }

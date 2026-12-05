@@ -233,13 +233,7 @@ pub(crate) fn seat_routed(
     param: usize,
     experts: &[i32],
 ) -> std::result::Result<(), String> {
-    let since = std::time::Instant::now();
     fill.fill(param, experts)?;
-    crate::diag::clock::add(
-        &crate::diag::clock::FILL_NS,
-        &crate::diag::clock::FILL_N,
-        since,
-    );
     match fill.unseated(param, experts) {
         None => Ok(()),
         Some(expert) => Err(format!(

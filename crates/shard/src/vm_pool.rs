@@ -1151,13 +1151,7 @@ impl VmPool {
             return Ok(false);
         }
         let next = self.committed_segments + 1;
-        let since = std::time::Instant::now();
         engine.commit_segments(next)?;
-        tracing::debug!(
-            to = next,
-            ms = since.elapsed().as_secs_f64() * 1e3,
-            "segment committed"
-        );
         self.committed_segments = next;
         Ok(true)
     }
@@ -2509,15 +2503,7 @@ impl VmPool {
             }
             if releasable > 0 {
                 let target = self.committed_segments.saturating_sub(releasable);
-                let since = std::time::Instant::now();
-                let released = engine.release_segments(target);
-                tracing::info!(
-                    from = self.committed_segments,
-                    to = target,
-                    ms = since.elapsed().as_secs_f64() * 1e3,
-                    "segments released"
-                );
-                if released.is_ok() {
+                if engine.release_segments(target).is_ok() {
                     self.committed_segments = target;
                 }
             }

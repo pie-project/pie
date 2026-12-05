@@ -1785,9 +1785,6 @@ impl Run<'_> {
             return Ok(());
         };
         let named = engine::chunk::routed_experts(&picked, experts);
-        if crate::diag::on().route_trace {
-            eprintln!("[route p={param} of={experts} e={named:?}]");
-        }
         if named.is_empty() {
             return Ok(());
         }
@@ -1830,15 +1827,7 @@ impl Run<'_> {
             // A band past what an i32 id names holds none of them.
             Err(_) => Vec::new(),
         };
-        let since = std::time::Instant::now();
-        let r = fill
-            .fill_rows(param, &picked)
-            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail });
-        crate::diag::clock::add(
-            &crate::diag::clock::ROWS_NS,
-            &crate::diag::clock::ROWS_N,
-            since,
-        );
-        r
+        fill.fill_rows(param, &picked)
+            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
     }
 }

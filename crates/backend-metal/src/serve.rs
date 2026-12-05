@@ -3534,21 +3534,8 @@ impl engine::frame::Shell for Shell {
         // ran since the last fire (the load's tuning and warm runs before
         // the first, behind-serving slices between fires) is let go.
         crate::encode::reset_kernel_profile();
-        crate::diag::clock::reset();
-        let wall = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis())
-        };
-        let began = wall();
         let walked = self.walk_once(&prepared)?;
-        fire_trace(|| {
-            format!(
-                "forward-encoded wall={began}..{} {}",
-                wall(),
-                crate::diag::clock::line()
-            )
-        });
+        fire_trace(|| "forward-encoded".to_string());
         let profile = crate::encode::kernel_profile();
         if !profile.is_empty() {
             let total: u64 = profile.iter().map(|(_, ns, _)| ns).sum();

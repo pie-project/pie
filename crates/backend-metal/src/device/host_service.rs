@@ -149,9 +149,7 @@ fn run(job: Job, fault: &Mutex<Option<String>>) {
                 std::slice::from_raw_parts_mut(recv.0.0.as_ptr(), recv.1),
             )
         };
-        let net = Instant::now();
         let done = work(input, output);
-        crate::diag::clock::add(&crate::diag::clock::NET_NS, &crate::diag::clock::NET_N, net);
         if let Err(why) = done {
             fault.lock().unwrap().get_or_insert(why);
         }

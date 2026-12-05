@@ -2513,12 +2513,10 @@ impl Shell {
         let mut recvs: Vec<(HostP2pTarget, Vec<u8>)> = Vec::new();
         let mut total_bytes: u64 = 0;
         for s in self.collect_host_p2p(p, true)? {
-            let since = std::time::Instant::now();
             let raw = hc.recv_bytes(s.comm, s.tag).map_err(|e| Fault::Device {
                 call: "collective.recv",
                 why: e.to_string(),
             })?;
-            crate::diag::clock::add(&crate::diag::clock::PP_NS, &crate::diag::clock::PP_N, since);
             if raw.len() != s.nbytes {
                 return Err(Fault::Device {
                     call: "collective.recv",
@@ -2639,12 +2637,10 @@ impl Shell {
         })?;
         for &(comm, tag, off, nbytes) in sends {
             let raw = staging.as_slice(off, nbytes)?;
-            let since = std::time::Instant::now();
             hc.send_bytes(comm, tag, raw).map_err(|e| Fault::Device {
                 call: "collective.send",
                 why: e.to_string(),
             })?;
-            crate::diag::clock::add(&crate::diag::clock::PP_NS, &crate::diag::clock::PP_N, since);
         }
         Ok(())
     }

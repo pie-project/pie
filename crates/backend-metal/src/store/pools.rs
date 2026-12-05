@@ -2546,23 +2546,9 @@ impl Pools {
             let at = self.weight_slot(per_chunk, slot_bytes, slot)?;
             Ok((at, self.pool.address(at)))
         };
-        let book = std::time::Instant::now();
         let seated = cache.ring_seat(atoms, seq, landed, &lent_at)?;
-        crate::diag::clock::BOOK_NS.fetch_add(
-            book.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let copy = std::time::Instant::now();
-        let _copied = CopyClock(copy);
         match seated {
             Ok(fills) => {
-                let bytes: u64 = fills
-                    .iter()
-                    .flat_map(|f| &f.runs)
-                    .map(|r| r.len * r.count)
-                    .sum();
-                crate::diag::clock::COPY_BYTES
-                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 // A ring slot lies in the tables run, laid back to back, so
                 // one may cross a chunk's end: its bytes are written through
                 // the run's host spans, piece by piece, as the run's tables
@@ -3208,16 +3194,4 @@ pub struct GuestPiece {
     /// Its offset in the pool: what its host runs are asked by.
     pub global: u64,
     pub bytes: u64,
-}
-
-/// Adds a ring fill's copy time to the fire's clock when dropped.
-struct CopyClock(std::time::Instant);
-
-impl Drop for CopyClock {
-    fn drop(&mut self) {
-        crate::diag::clock::COPY_NS.fetch_add(
-            self.0.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
 }
