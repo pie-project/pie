@@ -344,6 +344,10 @@ pub fn region_cols(r: &Reader, chain: &poem_compiler::fuse::chain::Chain) -> Vec
 #[must_use]
 pub fn region_span(r: &Reader, chain: &poem_compiler::fuse::chain::Chain) -> u32 {
     let w = chain.region.width;
+    // (a part of a biased product: its columns of the product, its result as wide as it)
+    if !chain.outs.is_empty() && chain.outs.iter().all(|o| r.width(o.value) == w) {
+        return w;
+    }
     // every row parameter a whole value of one width (not halves of a packed row)
     let widths: Vec<Option<u32>> = row_params(r, chain)
         .iter()
@@ -476,15 +480,38 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
         cols,
         spill: false,
     };
-    // the column regions, in order
-    for s in &u.steps {
-        let Step::Region {
-            side: Side::Col,
-            chain,
-        } = s
-        else {
-            continue;
-        };
+    // the column regions, in order; one over values none of which is placed yet, whose
+    // results a later column region reads, after them (the consumer lays its results out)
+    let col_chains: Vec<&poem_compiler::fuse::chain::Chain> = u
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Region {
+                side: Side::Col,
+                chain,
+            } => Some(chain),
+            _ => None,
+        })
+        .collect();
+    let mut order: Vec<usize> = Vec::new();
+    let mut later: Vec<usize> = Vec::new();
+    for (i, chain) in col_chains.iter().enumerate() {
+        let read_later = col_chains[i + 1..]
+            .iter()
+            .any(|c| c.ins.iter().any(|x| chain.outs.iter().any(|o| o.value == x.value)));
+        let unplaced = region_cols(r, chain).iter().all(|c| {
+            !cols.iter().flatten().any(|s| {
+                s.base == c.base.0 && s.from < c.from + c.width && c.from < s.from + s.len
+            })
+        });
+        if read_later && unplaced && region_span(r, chain) == chain.region.width {
+            later.push(i);
+        } else {
+            order.push(i);
+        }
+    }
+    order.extend(later.into_iter().rev());
+    for chain in order.into_iter().map(|i| col_chains[i]) {
         let w = chain.region.width;
         let at = lay(cols.clone()).region_of(Side::Col, &chain.region, &region_cols(r, chain));
         if at.roots == 0 || (at.reps == 1 && at.chunk != w && !w.is_multiple_of(at.roots)) {

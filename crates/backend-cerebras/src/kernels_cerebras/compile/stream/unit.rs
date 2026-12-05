@@ -484,6 +484,17 @@ impl Reader<'_> {
                     width,
                 }
             }
+            // (a biased product's split: each part's bias chain its own region, the part its
+            // result, the whole never made)
+            Operation::Gather(Gather::SplitCols { x, widths, outs })
+                if outs.len() > 1 && bias_lineage(self.trace, *x, widths.iter().sum()).is_some() =>
+            {
+                Cols {
+                    base: v,
+                    from: 0,
+                    width,
+                }
+            }
             Operation::Gather(Gather::SplitCols { x, widths, outs }) => {
                 let mut off = 0u32;
                 for (&o, &w) in outs.iter().zip(widths) {
@@ -580,6 +591,98 @@ fn mixed(trace: &Trace, c: &Chain) -> bool {
         .map(|(_, i)| width(i.value))
         .collect();
     ws.len() > 1
+}
+
+/// The elementwise ops (in trace order) that make `x`, `w` columns wide, from a matmul's
+/// product: casts and a bias (a checkpoint vector, or the host's cast of one) added, subtracted
+/// or multiplied in. `None` where `x` is not so made, or no bias is in it.
+pub fn bias_lineage(trace: &Trace, x: ValueId, w: u32) -> Option<Vec<u32>> {
+    let def = |v: ValueId| trace.values.get(v.0 as usize).map(|d| &d.def);
+    let width = |v: ValueId| match trace.values.get(v.0 as usize).map(|d| &d.ty) {
+        Some(Ty::Tensor { shape, .. }) => match shape.last() {
+            Some(Dim::Const(n)) => *n as u32,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let vector = |v: ValueId| {
+        matches!(trace.values.get(v.0 as usize),
+            Some(d) if matches!(d.def, Def::Weight(_))
+                && matches!(&d.ty, Ty::Tensor { shape, .. } if shape.len() == 1))
+    };
+    // a bias operand: the vector, or the node that casts it
+    let bias = |v: ValueId| -> Option<Option<u32>> {
+        if width(v) != w {
+            return None;
+        }
+        if vector(v) {
+            return Some(None);
+        }
+        match def(v) {
+            Some(Def::Op(c)) => match &trace.nodes[*c as usize].op {
+                Operation::Elemwise(Elemwise::Cast { x, .. }) if vector(*x) => Some(Some(*c)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let mut v = x;
+    let mut l = Vec::new();
+    let mut biased = false;
+    for _ in 0..8 {
+        if width(v) != w {
+            return None;
+        }
+        let Some(Def::Op(m)) = def(v) else {
+            return None;
+        };
+        match &trace.nodes[*m as usize].op {
+            Operation::Linear(Linear::Matmul { .. }) => {
+                if !biased || l.is_empty() {
+                    return None;
+                }
+                l.sort_unstable();
+                return Some(l);
+            }
+            Operation::Elemwise(Elemwise::Cast { x: a, .. }) => {
+                l.push(*m);
+                v = *a;
+            }
+            Operation::Elemwise(Elemwise::Binary {
+                x: a,
+                y: b,
+                op: poem_ir::BinaryOp::Add | poem_ir::BinaryOp::Sub | poem_ir::BinaryOp::Mul,
+                ..
+            }) => {
+                let (row, cast) = match (bias(*a), bias(*b)) {
+                    (None, Some(c)) => (*a, c),
+                    (Some(c), None) => (*b, c),
+                    _ => return None,
+                };
+                l.push(*m);
+                l.extend(cast);
+                biased = true;
+                v = row;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The split a biased product's chain is cut by ([`bias_lineage`]): its node, its widths, its
+/// parts and the chain's nodes.
+fn biased_split(trace: &Trace, nodes: &[u32]) -> Vec<(u32, Vec<u32>, Vec<ValueId>, Vec<u32>)> {
+    let mut out = Vec::new();
+    for &n in nodes {
+        if let Operation::Gather(Gather::SplitCols { x, widths, outs }) = &trace.nodes[n as usize].op
+            && outs.len() > 1
+            && let Some(l) = bias_lineage(trace, *x, widths.iter().sum())
+        {
+            out.push((n, widths.clone(), outs.clone(), l));
+        }
+    }
+    out
 }
 
 /// Takes into `run` the host's casts of checkpoint vectors its nodes read (a norm's f32 gain of
@@ -743,7 +846,33 @@ pub fn lower_through(
         // flush the run of root ops before the next step
         if !pending.is_empty() {
             with_vector_casts(trace, host, &mut pending);
-            for mut c in regions(trace, &pending)? {
+            let mut chains: Vec<Chain> = Vec::new();
+            for (sn, widths, outs, l) in biased_split(trace, nodes) {
+                if !l.iter().any(|n| pending.contains(n)) {
+                    continue;
+                }
+                let c = chain::lower_run(trace, &l)
+                    .filter(|c| c.outs.len() == 1)
+                    .ok_or_else(|| refuse(sn, "a biased product's chain lowers to no region".into()))?;
+                let mut off = 0;
+                for (&o, &w) in outs.iter().zip(&widths) {
+                    let mut p = c.clone();
+                    p.region.width = w;
+                    for k in 0..p.ins.len() {
+                        if p.region.params[k] != poem_loop::Shape::Scalar && !p.ins[k].one {
+                            p.ins[k].from += off;
+                        }
+                    }
+                    p.outs[0].value = o;
+                    chains.push(p);
+                    off += w;
+                }
+                pending.retain(|n| !l.contains(n));
+            }
+            if !pending.is_empty() {
+                chains.extend(regions(trace, &pending)?);
+            }
+            for mut c in chains {
                 // a layer's slice of a stacked row value (a per-layer embedding's projection):
                 // the row roots hold the stacked value's columns, not the slice's as a value of
                 // its own width; re-laid through the columns (two identity matvecs) first
