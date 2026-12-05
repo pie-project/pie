@@ -518,7 +518,7 @@ impl<'g> Gen<'g> {
                                 p[1],
                                 hi,
                                 wi,
-                                up.trailing_zeros(),
+                                fword(up),
                                 ws,
                                 rm,
                                 cs,
@@ -534,7 +534,7 @@ impl<'g> Gen<'g> {
                             self.val(gt.out)
                         };
                         gp.extend([
-                            N(f.trailing_zeros()),
+                            N(fword(f)),
                             N(ws),
                             N(rm),
                             N(cs),
@@ -554,7 +554,7 @@ impl<'g> Gen<'g> {
                             self.shuf.push((rr, c));
                         }
                         gp.extend([
-                            N(r.trailing_zeros()),
+                            N(fword(r)),
                             N(ws),
                             N(rm),
                             N(cs),
@@ -656,22 +656,31 @@ impl<'g> Gen<'g> {
     }
 }
 
+/// A resampling factor's program word: a power of two's shift, another factor 32 past it (an
+/// integer divide on the PE: `dv`, `md`, `ml`).
+fn fword(f: u32) -> u32 {
+    if f.is_power_of_two() { f.trailing_zeros() } else { 32 + f }
+}
+
 /// The interpreter every root runs over its program (`prog`): each pass's sweep, its ops a row
 /// (`ROOT_OPS`), its finals (a group norm's scale and shift from its input's sums).
 const SWEEP: &str = "fn shr(v: u16, n: u16) u16 { if (n == 0) { return v; } var q = v; var l: u16 = 0; while (l < n) : (l += 1) { q = q >> 1; } return q; }
+fn dv(v: u16, l: u16) u16 { if (l < 32) { return shr(v, l); } return v / (l - 32); }
+fn md(v: u16, l: u16) u16 { if (l < 32) { return v & ((@as(u16, 1) << l) - 1); } return v % (l - 32); }
+fn ml(v: u16, l: u16) u16 { if (l < 32) { return v << l; } return v * (l - 32); }
 fn nconv(y: u16, x: u16, kdh: u16, kdw: u16, sh: u16, sw: u16, ph: u16, pw: u16, hi: u16, wi: u16, lu: u16, ws: u16) u16 {
   var iy: i16 = @as(i16, y * sh + ((kdh & 0xff) - 1) * (kdh >> 8)) - @as(i16, ph);
   if (iy > @as(i16, hi) - 1) { iy = @as(i16, hi) - 1; }
   var ix: i16 = @as(i16, x * sw + ((kdw & 0xff) - 1) * (kdw >> 8)) - @as(i16, pw);
   if (ix > @as(i16, wi) - 1) { ix = @as(i16, wi) - 1; }
   if (iy < 0 or ix < 0) { return 0; }
-  return shr(@as(u16, iy), lu) * ws + shr(@as(u16, ix), lu) + 1;
+  return dv(@as(u16, iy), lu) * ws + dv(@as(u16, ix), lu) + 1;
 }
 fn need(a: u16, y: u16, x: u16) u16 {
   const gk = prog[a + 3];
   if (gk == 1) { return nconv(y, x, prog[a + 4], prog[a + 5], prog[a + 6], prog[a + 7], prog[a + 8], prog[a + 9], prog[a + 10], prog[a + 11], prog[a + 12], prog[a + 13]); }
   if (gk == 4) { const r = prog[a + 4]; const rh = prog[a + 10]; return (y * rh + rh - 1) * prog[a + 5] + x * r + r; }
-  return shr(y, prog[a + 4]) * prog[a + 5] + shr(x, prog[a + 4]) + 1;
+  return dv(y, prog[a + 4]) * prog[a + 5] + dv(x, prog[a + 4]) + 1;
 }
 fn sweep(a: u16) void {
   const rows = prog[a]; const w = prog[a + 1]; const srows = prog[a + 2]; const gk = prog[a + 3];
@@ -743,12 +752,12 @@ fn gconv(a: u16, y: u16, x: u16) void {
   while (i < kh) : (i += 1) {
     const iy: i16 = iy0 + @as(i16, i * dh);
     const rowin = iy >= 0 and iy < hi;
-    const sy: u16 = if (rowin) shr(@as(u16, iy), lu) * ws else 0;
+    const sy: u16 = if (rowin) dv(@as(u16, iy), lu) * ws else 0;
     var j: u16 = 0;
     while (j < kw) : (j += 1) {
       const ix: i16 = ix0 + @as(i16, j * dw);
       if (rowin and ix >= 0 and ix < wi) {
-        const srow: u16 = sy + shr(@as(u16, ix), lu);
+        const srow: u16 = sy + dv(@as(u16, ix), lu);
         @fmovs(dst, @set_dsd_length(@increment_dsd_offset(D_ring, @as(i16, (srow & rm) * cs), f32), cs));
       } else {
         @fmovs(dst, 0.0);
@@ -907,13 +916,13 @@ fn root_ops(kg: &Gen) -> String {
          const l = prog[a + 4]; const ws = prog[a + 5]; const rm = prog[a + 6]; const cs = prog[a + 7]; const dst = prog[a + 8];\n",
     );
     o.push_str(
-        "  if (gk == 2) { const srow = shr(y, l) * ws + shr(x, l); const c = prog[a + 9];\n    \
+        "  if (gk == 2) { const srow = dv(y, l) * ws + dv(x, l); const c = prog[a + 9];\n    \
          @fmovs(@set_dsd_length(@increment_dsd_offset(D_mem, @as(i16, dst), f32), c), @set_dsd_length(@increment_dsd_offset(D_ring, @as(i16, (srow & rm) * cs), f32), c)); return; }\n",
     );
     for &(rr, c) in &kg.shuf {
         let _ = writeln!(
             o,
-            "  if (gk == 3 and prog[a + 10] == {rr} and prog[a + 9] == {c}) {{ const m = (@as(u16, 1) << l) - 1; const srow = shr(y, l) * ws + shr(x, l); const kk = ((y & m) << l) + (x & m);\n    \
+            "  if (gk == 3 and prog[a + 10] == {rr} and prog[a + 9] == {c}) {{ const srow = dv(y, l) * ws + dv(x, l); const kk = ml(md(y, l), l) + md(x, l);\n    \
              @fmovs(@set_dsd_length(@increment_dsd_offset(D_mem, @as(i16, dst), f32), {c}), @increment_dsd_offset(D_rs{rr}_{c}, @as(i16, (srow & rm) * cs + kk), f32)); return; }}"
         );
     }

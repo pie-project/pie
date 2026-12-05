@@ -1750,11 +1750,9 @@ impl B<'_> {
                     Kind::Up(f) | Kind::Shuffle(f, _) | Kind::Unshuffle(f, _) => f,
                     Kind::Conv { .. } => 1,
                 };
-                if !f.is_power_of_two() {
-                    return Err(refuse(format!(
-                        "{} by {f}: a factor of two's powers alone (a shift)",
-                        node.op.name()
-                    )));
+                // (a factor past 2^15 - 32 has no program word)
+                if f == 0 || f > 1024 {
+                    return Err(refuse(format!("{} by {f}", node.op.name())));
                 }
                 if self.is_host(*x) {
                     self.host_value(*x)?;
