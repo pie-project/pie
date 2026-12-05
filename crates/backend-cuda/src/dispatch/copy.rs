@@ -64,11 +64,14 @@ impl Run<'_> {
                 return;
             };
             // The mask bits are no rows: a copied window's lanes read them
-            // in place, through their gathered offsets.
+            // in place, through their gathered offsets. Cover-internal SSA
+            // intermediates (`Placement::Elided`) hold no arena slot and never
+            // cross the region boundary.
             if matches!(
                 decl.def,
                 Def::Cache(_) | Def::Input(poem_ir::RuntimeInput::Mask)
             ) || matches!(decl.ty, Ty::Struct(_))
+                || (matches!(decl.def, Def::Op(_) | Def::Merge(_)) && !self.has_arena_slot(id))
             {
                 return;
             }

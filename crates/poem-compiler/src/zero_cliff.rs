@@ -97,6 +97,14 @@ pub fn enforce_zero_cliff(
 
         if matches!(
             node.op,
+            Operation::Elemwise(Elemwise::RelativeBucketBias { .. })
+        ) {
+            // Runtime-indexed by sequence positions (via the active arm), not a
+            // weight-only dequantization/materialization subgraph.
+            continue;
+        }
+        if matches!(
+            node.op,
             Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. })
         ) {
             // Fill/Iota is pure constant unless its `like` is runtime-shaped;

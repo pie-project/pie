@@ -475,6 +475,7 @@ impl Touches {
         touches
     }
 
+    #[cfg(test)]
     fn edge(&self, regions: &[Region], a: usize, b: usize) -> bool {
         if self.barrier[a] || self.barrier[b] {
             return true;
@@ -525,6 +526,7 @@ fn arms(through: &[Option<Vec<ValueId>>], value: ValueId) -> &[ValueId] {
     }
 }
 
+#[cfg(test)]
 fn meets<T: Ord>(a: &[T], b: &[T]) -> bool {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -548,15 +550,120 @@ impl Ordered {
 }
 
 fn closure(regions: &[Region], touches: &Touches) -> Ordered {
+    use std::collections::HashMap;
+
     let n = regions.len();
     let words = n.div_ceil(64);
     let mut after: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+    if n < 2 {
+        return Ordered { after };
+    }
+
+    let mut readers: HashMap<ValueId, Vec<usize>> = HashMap::new();
+    let mut writers: HashMap<ValueId, Vec<usize>> = HashMap::new();
+    let mut row_users: HashMap<u32, Vec<usize>> = HashMap::new();
+    for r in 0..n {
+        for &v in &touches.reads[r] {
+            readers.entry(v).or_default().push(r);
+        }
+        for &v in &touches.writes[r] {
+            writers.entry(v).or_default().push(r);
+        }
+        for &row in &touches.rows[r] {
+            row_users.entry(row).or_default().push(r);
+        }
+    }
+
+    let mut next_barrier: Vec<Option<usize>> = vec![None; n];
+    let mut next_exclusive: Vec<Option<usize>> = vec![None; n];
+    let mut seen_barrier: Option<usize> = None;
+    let mut seen_exclusive: Option<usize> = None;
+    for r in (0..n).rev() {
+        next_barrier[r] = seen_barrier;
+        next_exclusive[r] = seen_exclusive;
+        if touches.barrier[r] {
+            seen_barrier = Some(r);
+        }
+        if touches.exclusive[r] {
+            seen_exclusive = Some(r);
+        }
+    }
+
+    let mut out: Vec<usize> = Vec::new();
     for a in (0..n).rev() {
-        for b in a + 1..n {
-            if !touches.edge(regions, a, b) {
+        if touches.barrier[a] {
+            // A barrier reaches every later region `(a + 1)..n`.
+            let start = a + 1;
+            if start < n {
+                let first_w = start / 64;
+                let last_w = (n - 1) / 64;
+                let start_mask = !0u64 << (start % 64);
+                let end_bits = n % 64;
+                let end_mask = if end_bits == 0 {
+                    !0u64
+                } else {
+                    (1u64 << end_bits) - 1
+                };
+                if first_w == last_w {
+                    after[a][first_w] = start_mask & end_mask;
+                } else {
+                    after[a][first_w] = start_mask;
+                    for w in (first_w + 1)..last_w {
+                        after[a][w] = !0u64;
+                    }
+                    after[a][last_w] = end_mask;
+                }
+            }
+            continue;
+        }
+
+        out.clear();
+        if let Some(b) = next_barrier[a] {
+            out.push(b);
+        }
+        if touches.exclusive[a]
+            && let Some(b) = next_exclusive[a]
+        {
+            out.push(b);
+        }
+        for &v in &touches.writes[a] {
+            if let Some(list) = readers.get(&v) {
+                let pos = list.partition_point(|&r| r <= a);
+                out.extend_from_slice(&list[pos..]);
+            }
+            if let Some(list) = writers.get(&v) {
+                let pos = list.partition_point(|&r| r <= a);
+                if let Some(&b) = list.get(pos) {
+                    out.push(b);
+                }
+            }
+        }
+        for &v in &touches.reads[a] {
+            if let Some(list) = writers.get(&v) {
+                let pos = list.partition_point(|&r| r <= a);
+                if let Some(&b) = list.get(pos) {
+                    out.push(b);
+                }
+            }
+        }
+        for &row in &touches.rows[a] {
+            if let Some(list) = row_users.get(&row) {
+                let pos = list.partition_point(|&r| r <= a);
+                for &b in &list[pos..] {
+                    if !regions[a].mask.disjoint(&regions[b].mask) {
+                        out.push(b);
+                    }
+                }
+            }
+        }
+
+        out.sort_unstable();
+        out.dedup();
+        for &b in &out {
+            if after[a][b / 64] & (1u64 << (b % 64)) != 0 {
                 continue;
             }
-            after[a][b / 64] |= 1 << (b % 64);
+            after[a][b / 64] |= 1u64 << (b % 64);
             let (head, tail) = after.split_at_mut(b);
             for (word, reached) in head[a].iter_mut().zip(&tail[0]) {
                 *word |= *reached;
@@ -564,4 +671,90 @@ fn closure(regions: &[Region], touches: &Touches) -> Ordered {
         }
     }
     Ordered { after }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem_ir::ClassSet;
+
+    fn closure_reference(regions: &[Region], touches: &Touches) -> Ordered {
+        let n = regions.len();
+        let words = n.div_ceil(64);
+        let mut after: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+        for a in (0..n).rev() {
+            for b in a + 1..n {
+                if !touches.edge(regions, a, b) {
+                    continue;
+                }
+                after[a][b / 64] |= 1 << (b % 64);
+                let (head, tail) = after.split_at_mut(b);
+                for (word, reached) in head[a].iter_mut().zip(&tail[0]) {
+                    *word |= *reached;
+                }
+            }
+        }
+        Ordered { after }
+    }
+
+    #[test]
+    fn fast_closure_matches_reference_bitwise() {
+        let n = 135;
+        let mut regions = Vec::with_capacity(n);
+        let mut touches = Touches {
+            reads: Vec::with_capacity(n),
+            writes: Vec::with_capacity(n),
+            rows: Vec::with_capacity(n),
+            barrier: Vec::with_capacity(n),
+            exclusive: Vec::with_capacity(n),
+        };
+        for i in 0..n {
+            let mut mask = ClassSet::default();
+            mask.insert(i % 4);
+            if i % 7 == 0 {
+                mask.insert((i + 1) % 4);
+            }
+            regions.push(Region {
+                nodes: (i as u32)..(i as u32 + 1),
+                mask,
+                phase: Phase::Capture,
+                axis: None,
+                lowering: Lowering::AlwaysLaunch,
+                stream: 0,
+                wait: Vec::new(),
+                open: None,
+                close: None,
+                collective: false,
+                ep_collective: false,
+                eager_only: false,
+            });
+            let mut r = Vec::new();
+            let mut w = Vec::new();
+            let mut rows = Vec::new();
+            if i > 0 {
+                r.push(ValueId((i * 7 % 23) as u32));
+            }
+            if i % 3 == 0 {
+                w.push(ValueId((i * 5 % 23) as u32));
+            }
+            if i % 5 == 0 {
+                rows.push((i / 5 % 4) as u32);
+            }
+            r.sort_unstable();
+            r.dedup();
+            w.sort_unstable();
+            w.dedup();
+            rows.sort_unstable();
+            rows.dedup();
+            touches.reads.push(r);
+            touches.writes.push(w);
+            touches.rows.push(rows);
+            touches.barrier.push(i == 42 || i == 110);
+            touches.exclusive.push(i % 11 == 3);
+        }
+
+        let fast = closure(&regions, &touches);
+        let naive = closure_reference(&regions, &touches);
+        assert_eq!(fast.after, naive.after);
+    }
 }

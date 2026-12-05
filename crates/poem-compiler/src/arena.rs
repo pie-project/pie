@@ -224,7 +224,14 @@ pub struct Span {
 pub struct Concurrency {
     region_of: Vec<u32>,
     pairs: Vec<(u32, u32)>,
-    paired: Vec<((u32, u32), (u32, u32))>,
+    /// Disjoint `(nodes.start, nodes.end)` intervals of regions participating
+    /// in at least one concurrent pair, sorted ascending by `start`.
+    active_bounds: Vec<(u32, u32)>,
+    /// Symmetric adjacency bitsets over `active_bounds` (`R` bits per active region).
+    adj: Vec<Vec<u64>>,
+    /// Inclusive node bounding box `(min_start, max_end - 1)` across all
+    /// concurrent peers of each active region.
+    peer_bounds: Vec<(u32, u32)>,
 }
 
 impl Concurrency {
@@ -233,7 +240,9 @@ impl Concurrency {
         Concurrency {
             region_of: map_regions(regions, nodes),
             pairs: Vec::new(),
-            paired: Vec::new(),
+            active_bounds: Vec::new(),
+            adj: Vec::new(),
+            peer_bounds: Vec::new(),
         }
     }
 
@@ -250,17 +259,60 @@ impl Concurrency {
             .collect();
         pairs.sort_unstable();
         pairs.dedup();
-        let bounds = |r: u32| {
+
+        let bounds = |r: u32| -> (u32, u32) {
             let region = regions
                 .get(r as usize)
                 .expect("a fork pair names a region of this template");
             (region.nodes.start, region.nodes.end)
         };
-        let paired = pairs.iter().map(|&(a, b)| (bounds(a), bounds(b))).collect();
+
+        // Collect all non-empty regions appearing in at least one pair, ordered
+        // by node start so `reach()` locates touched regions in O(log R).
+        let mut active_regions: Vec<(u32, u32, u32)> = Vec::new();
+        for &(a, b) in &pairs {
+            let (as_, ae) = bounds(a);
+            let (bs, be) = bounds(b);
+            if as_ < ae && bs < be {
+                active_regions.push((as_, ae, a));
+                active_regions.push((bs, be, b));
+            }
+        }
+        active_regions.sort_unstable();
+        active_regions.dedup_by_key(|entry| entry.2);
+
+        let r_count = active_regions.len();
+        let active_bounds: Vec<(u32, u32)> =
+            active_regions.iter().map(|&(s, e, _)| (s, e)).collect();
+        let mut region_idx: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::with_capacity(r_count);
+        for (i, &(_, _, reg)) in active_regions.iter().enumerate() {
+            region_idx.insert(reg, i);
+        }
+
+        let words = r_count.div_ceil(64);
+        let mut adj: Vec<Vec<u64>> = vec![vec![0u64; words]; r_count];
+        let mut peer_bounds: Vec<(u32, u32)> = vec![(u32::MAX, 0); r_count];
+        for &(a, b) in &pairs {
+            let (Some(&ia), Some(&ib)) = (region_idx.get(&a), region_idx.get(&b)) else {
+                continue;
+            };
+            adj[ia][ib / 64] |= 1u64 << (ib % 64);
+            adj[ib][ia / 64] |= 1u64 << (ia % 64);
+            let (as_, ae) = active_bounds[ia];
+            let (bs, be) = active_bounds[ib];
+            peer_bounds[ia].0 = peer_bounds[ia].0.min(bs);
+            peer_bounds[ia].1 = peer_bounds[ia].1.max(be - 1);
+            peer_bounds[ib].0 = peer_bounds[ib].0.min(as_);
+            peer_bounds[ib].1 = peer_bounds[ib].1.max(ae - 1);
+        }
+
         Concurrency {
             region_of: map_regions(regions, nodes),
             pairs,
-            paired,
+            active_bounds,
+            adj,
+            peer_bounds,
         }
     }
 
@@ -277,47 +329,87 @@ impl Concurrency {
         &self.pairs
     }
 
-    /// Which fork pairs' two sides `span` meets, as bitsets: two spans
-    /// overlap when they touch, or when one meets a pair's side and the other
-    /// meets the other. Computed once per span, so a placement's every
-    /// overlap test is a few words of AND rather than a walk of the pairs.
+    /// Which concurrent regions `span` meets (`touched`) and the union of all
+    /// regions concurrent with them (`peers`), as compact region-indexed
+    /// bitsets (`R` bits instead of `|pairs|` bits). Two spans overlap when
+    /// they touch, or when `peers` of one intersects `touched` of the other.
     #[must_use]
     pub fn reach(&self, span: Span) -> Reach {
-        let words = self.paired.len().div_ceil(64);
-        let (mut one, mut two) = (vec![0u64; words], vec![0u64; words]);
-        for (i, &(a, b)) in self.paired.iter().enumerate() {
-            let bit = 1u64 << (i % 64);
-            if meets(a, span) {
-                one[i / 64] |= bit;
-            }
-            if meets(b, span) {
-                two[i / 64] |= bit;
-            }
+        if self.active_bounds.is_empty() {
+            return Reach {
+                span,
+                touched: Vec::new(),
+                peers: Vec::new(),
+                peer_span: None,
+            };
         }
-        Reach { span, one, two }
+        let lo = self
+            .active_bounds
+            .partition_point(|&(_, end)| end <= span.first);
+        let hi = self
+            .active_bounds
+            .partition_point(|&(start, _)| start <= span.last);
+        if lo >= hi {
+            return Reach {
+                span,
+                touched: Vec::new(),
+                peers: Vec::new(),
+                peer_span: None,
+            };
+        }
+        let words = self.active_bounds.len().div_ceil(64);
+        let mut touched = vec![0u64; words];
+        let mut peers = vec![0u64; words];
+        let mut peer_lo = u32::MAX;
+        let mut peer_hi = 0u32;
+        for i in lo..hi {
+            touched[i / 64] |= 1u64 << (i % 64);
+            for (dst, &src) in peers.iter_mut().zip(&self.adj[i]) {
+                *dst |= src;
+            }
+            let (p_lo, p_hi) = self.peer_bounds[i];
+            peer_lo = peer_lo.min(p_lo);
+            peer_hi = peer_hi.max(p_hi);
+        }
+        let peer_span = (peer_lo <= peer_hi).then_some(Span {
+            first: peer_lo,
+            last: peer_hi,
+        });
+        Reach {
+            span,
+            touched,
+            peers,
+            peer_span,
+        }
     }
 }
 
-/// A span with the fork-pair sides it meets ([`Concurrency::reach`]).
+/// A span with the concurrent regions it meets and their peers ([`Concurrency::reach`]).
 #[derive(Debug, Clone)]
 pub struct Reach {
     span: Span,
-    one: Vec<u64>,
-    two: Vec<u64>,
+    touched: Vec<u64>,
+    peers: Vec<u64>,
+    peer_span: Option<Span>,
 }
 
 impl Reach {
     #[must_use]
     pub fn overlaps(&self, other: &Reach) -> bool {
-        let across = |a: &[u64], b: &[u64]| a.iter().zip(b).any(|(x, y)| x & y != 0);
-        touching(self.span, other.span)
-            || across(&self.one, &other.two)
-            || across(&self.two, &other.one)
+        if touching(self.span, other.span) {
+            return true;
+        }
+        let Some(p) = self.peer_span else {
+            return false;
+        };
+        if other.touched.is_empty() || !touching(p, other.span) {
+            return false;
+        }
+        self.peers
+            .iter()
+            .zip(&other.touched)
+            .any(|(x, y)| x & y != 0)
     }
-}
-
-fn meets((start, end): (u32, u32), span: Span) -> bool {
-    start <= span.last && span.first < end
 }
 
 fn map_regions(regions: &[Region], nodes: usize) -> Vec<u32> {
@@ -1586,28 +1678,70 @@ fn place(
     const BUCKET: u32 = 256;
     const MAX_BUCKETS_PER_SPAN: usize = 4;
     let mut placed: Vec<(u64, u64, Reach)> = Vec::with_capacity(columns.len());
+    let mut seen_gen: Vec<u32> = Vec::with_capacity(columns.len());
+    let mut stamp: u32 = 0;
     let mut buckets: Vec<Vec<usize>> = Vec::new();
     let mut wide: Vec<usize> = Vec::new();
     let mut blockers: Vec<(u64, u64)> = Vec::new();
     let mut bytes = 0u64;
     for column in &columns {
         let reach = conc.reach(column.span);
-        let has_fork = reach.one.iter().any(|&w| w != 0) || reach.two.iter().any(|&w| w != 0);
         let b0 = (column.span.first / BUCKET) as usize;
         let b1 = (column.span.last / BUCKET) as usize;
         blockers.clear();
-        if has_fork {
-            blockers.extend(
-                placed
-                    .iter()
-                    .filter(|(_, _, live)| live.overlaps(&reach))
-                    .map(|(at, size, _)| (*at, at + size)),
-            );
-        } else {
-            let end_b = b1.min(buckets.len().saturating_sub(1));
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen_gen.fill(0);
+            stamp = 1;
+        }
+        if let Some(ps) = reach.peer_span {
+            let pb0 = (ps.first / BUCKET) as usize;
+            let pb1 = (ps.last / BUCKET) as usize;
             if b0 < buckets.len() {
+                let end_b = b1.min(buckets.len() - 1);
                 for bucket in &buckets[b0..=end_b] {
                     for &idx in bucket {
+                        if seen_gen[idx] == stamp {
+                            continue;
+                        }
+                        seen_gen[idx] = stamp;
+                        let (at, size, ref live) = placed[idx];
+                        if live.overlaps(&reach) {
+                            blockers.push((at, at + size));
+                        }
+                    }
+                }
+            }
+            if pb0 < buckets.len() {
+                let end_pb = pb1.min(buckets.len() - 1);
+                for bucket in &buckets[pb0..=end_pb] {
+                    for &idx in bucket {
+                        if seen_gen[idx] == stamp {
+                            continue;
+                        }
+                        seen_gen[idx] = stamp;
+                        let (at, size, ref live) = placed[idx];
+                        if live.overlaps(&reach) {
+                            blockers.push((at, at + size));
+                        }
+                    }
+                }
+            }
+            for &idx in &wide {
+                let (at, size, ref live) = placed[idx];
+                if live.overlaps(&reach) {
+                    blockers.push((at, at + size));
+                }
+            }
+        } else {
+            if b0 < buckets.len() {
+                let end_b = b1.min(buckets.len() - 1);
+                for bucket in &buckets[b0..=end_b] {
+                    for &idx in bucket {
+                        if seen_gen[idx] == stamp {
+                            continue;
+                        }
+                        seen_gen[idx] = stamp;
                         let (at, size, ref live) = placed[idx];
                         if touching(live.span, reach.span) {
                             blockers.push((at, at + size));
@@ -1617,7 +1751,7 @@ fn place(
             }
             for &idx in &wide {
                 let (at, size, ref live) = placed[idx];
-                if live.overlaps(&reach) {
+                if touching(live.span, reach.span) {
                     blockers.push((at, at + size));
                 }
             }
@@ -1642,7 +1776,8 @@ fn place(
         }
         let idx = placed.len();
         placed.push((at, column.size, reach));
-        if !has_fork && b1.saturating_sub(b0) < MAX_BUCKETS_PER_SPAN {
+        seen_gen.push(0);
+        if b1.saturating_sub(b0) < MAX_BUCKETS_PER_SPAN {
             if b1 >= buckets.len() {
                 buckets.resize_with(b1 + 1, Vec::new);
             }
