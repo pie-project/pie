@@ -299,7 +299,34 @@ pub fn lower_with(
         .iter()
         .map(|c| trace.nodes.iter().map(|n| n.guard.holds(c.word)).collect())
         .collect();
-    let any: Vec<bool> = (0..nodes).map(|at| per.iter().any(|r| r[at])).collect();
+    let mut any: Vec<bool> = (0..nodes).map(|at| per.iter().any(|r| r[at])).collect();
+    // (a cast of a checkpoint vector no node the step runs reads: another reading's)
+    {
+        let vector_cast = |at: usize| match &trace.nodes[at].op {
+            Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. }) => matches!(
+                trace.values.get(x.0 as usize),
+                Some(d) if matches!(d.def, Def::Weight(_))
+                    && matches!(&d.ty, Ty::Tensor { shape, .. } if shape.len() == 1)
+            ),
+            _ => false,
+        };
+        let mut read: std::collections::BTreeSet<poem_ir::ValueId> = Default::default();
+        let mut ins = Vec::new();
+        for at in (0..nodes).filter(|&at| any[at] && !vector_cast(at)) {
+            ins.clear();
+            trace.nodes[at].op.inputs(&mut ins);
+            read.extend(ins.iter().copied());
+        }
+        let mut outs = Vec::new();
+        let casts: Vec<usize> = (0..nodes).filter(|&at| any[at] && vector_cast(at)).collect();
+        for at in casts {
+            outs.clear();
+            trace.nodes[at].op.outputs(&mut outs);
+            if !outs.iter().any(|o| read.contains(o)) && !trace.outputs.iter().any(|o| outs.contains(&o.value)) {
+                any[at] = false;
+            }
+        }
+    }
 
     // Graph-based block & stack partition from dataflow mixers + skip adds.
     let partitioned = super::super::partition::partition(trace, &any);
