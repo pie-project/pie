@@ -1011,6 +1011,10 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         self.driver.host_room()
     }
 
+    fn fire_ceiling(&self) -> Option<engine::load::FireCeiling> {
+        self.driver.fire_ceiling()
+    }
+
     fn committed_covers_static(&self) -> &'static [&'static str] {
         self.driver.committed_covers()
     }

@@ -467,8 +467,19 @@ impl Shard {
         self.facts.as_ref().is_none_or(|f| f.disk_kv_tier)
     }
     #[must_use]
+    /// The engine's fire ceiling: as its load stated it, else as the engine
+    /// states it before any load (a remote shard's at its handshake).
     pub fn fire_ceiling(&self) -> Option<FireCeiling> {
-        self.facts.as_ref().and_then(|f| f.fire_ceiling)
+        if let Some(facts) = &self.facts {
+            return facts.fire_ceiling;
+        }
+        match &*self.transport.lock().unwrap() {
+            Transport::Local(b) => b.fire_ceiling(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(client) => client.fire_ceiling(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Loopback(_) => None,
+        }
     }
     #[must_use]
     pub fn cover_fingerprint(&self) -> Option<String> {

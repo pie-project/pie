@@ -137,6 +137,10 @@ enum ServerHello {
         data_port: Option<u16>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         comm_advertise: Vec<String>,
+        /// The shard engine's fire ceiling, stated before its load, so the
+        /// coordinator asks the load for the budgets this engine serves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fire_ceiling: Option<engine::load::FireCeiling>,
     },
     Rejected {
         code: RejectCode,
@@ -466,6 +470,7 @@ struct HandshakeMeta {
     backend_kind: String,
     data_port: Option<u16>,
     comm_advertise: Vec<String>,
+    fire_ceiling: Option<engine::load::FireCeiling>,
     #[cfg_attr(not(test), allow(dead_code))]
     proto: ProtocolVersion,
 }
@@ -475,6 +480,7 @@ pub(crate) struct RemoteClient {
     backend_kind: String,
     data_port: Option<u16>,
     comm_advertise: Vec<String>,
+    fire_ceiling: Option<engine::load::FireCeiling>,
     #[cfg(test)]
     tls_version: ProtocolVersion,
     out_tx: tokio_mpsc::UnboundedSender<ClientOutMsg>,
@@ -599,12 +605,14 @@ async fn connect_and_handshake(
             backend_kind,
             data_port,
             comm_advertise,
+            fire_ceiling,
         } => Ok((
             tls,
             HandshakeMeta {
                 backend_kind,
                 data_port,
                 comm_advertise,
+                fire_ceiling,
                 proto,
             },
         )),
@@ -783,6 +791,7 @@ impl RemoteClient {
             backend_kind: meta.backend_kind,
             data_port: meta.data_port,
             comm_advertise: meta.comm_advertise,
+            fire_ceiling: meta.fire_ceiling,
             #[cfg(test)]
             tls_version: meta.proto,
             out_tx,
@@ -817,6 +826,9 @@ impl RemoteClient {
     }
     pub(crate) fn comm_advertise(&self) -> &[String] {
         &self.comm_advertise
+    }
+    pub(crate) fn fire_ceiling(&self) -> Option<engine::load::FireCeiling> {
+        self.fire_ceiling
     }
     #[cfg(test)]
     pub(crate) fn tls_version(&self) -> ProtocolVersion {
@@ -1104,6 +1116,7 @@ async fn handle_connection(
             backend_kind: backend_kind.clone(),
             data_port: cfg.data_port,
             comm_advertise: cfg.comm_advertise.clone(),
+            fire_ceiling: backend.fire_ceiling(),
         },
     )
     .await
@@ -1266,6 +1279,50 @@ mod tests {
         }
     }
 
+    /// A shard whose engine states a fire ceiling before any load.
+    struct CeilingBackend(engine::load::FireCeiling);
+    impl Backend for CeilingBackend {
+        fn kind(&self) -> &str {
+            "metal"
+        }
+        fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
+            DummyBackend.open(plan)
+        }
+        fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+            DummyBackend.apply(mutations)
+        }
+        fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+            DummyBackend.fire(p)
+        }
+        fn fire_ceiling(&self) -> Option<engine::load::FireCeiling> {
+            Some(self.0)
+        }
+    }
+
+    /// A remote shard states its engine's fire ceiling at the handshake,
+    /// before any load: a coordinator lowering a stage for it asks the
+    /// budgets that engine serves, not a fallback.
+    #[test]
+    fn a_remote_shard_states_its_fire_ceiling_before_its_load() {
+        let ceiling = engine::load::FireCeiling {
+            lanes: 512,
+            tokens: 10240,
+            page_size: Some(32),
+            context_binds: false,
+        };
+        let server = ShardServer::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::new(move || Ok(Box::new(CeilingBackend(ceiling)))),
+            RemoteServerConfig::new("ceiling-token"),
+        )
+        .unwrap();
+        let mut cfg = RemoteConnectConfig::new("ceiling-token");
+        cfg.expected_cert_sha256 = Some(server.cert_sha256());
+        let client = RemoteClient::connect(&server.bound_addr().to_string(), cfg).unwrap();
+        assert_eq!(client.backend_kind(), "metal");
+        assert_eq!(client.fire_ceiling(), Some(ceiling));
+    }
+
     #[test]
     fn tls13_auth_and_abi_schema_rejection_and_valid_connect() {
         let server = ShardServer::bind(
@@ -1343,6 +1400,7 @@ mod tests {
                         backend_kind: "cpu".into(),
                         data_port: None,
                         comm_advertise: Vec::new(),
+                        fire_ceiling: None,
                     },
                 )
                 .await;
@@ -1387,6 +1445,7 @@ mod tests {
                         backend_kind: "cpu".into(),
                         data_port: None,
                         comm_advertise: Vec::new(),
+                        fire_ceiling: None,
                     },
                 )
                 .await;
@@ -1460,6 +1519,7 @@ mod tests {
                         backend_kind: "cpu".into(),
                         data_port: None,
                         comm_advertise: Vec::new(),
+                        fire_ceiling: None,
                     },
                 )
                 .await

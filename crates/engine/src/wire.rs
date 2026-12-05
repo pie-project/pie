@@ -1111,6 +1111,12 @@ pub trait Backend: Send {
     fn host_room(&self) -> Option<crate::HostRoom> {
         None
     }
+    /// The widest fire the engine serves, stated before any load
+    /// ([`crate::driver::DeviceDriver::fire_ceiling`]): what a coordinator
+    /// asks this shard's load for.
+    fn fire_ceiling(&self) -> Option<FireCeiling> {
+        None
+    }
     fn committed_covers_static(&self) -> &'static [&'static str] {
         &[]
     }
