@@ -1899,6 +1899,19 @@ impl VmPool {
         events: &mut Vec<ShardEvent>,
     ) -> Result<RecordPieces> {
         let shapes = self.record_shapes.clone();
+        // What the record's pieces lack of free room is taken back from the
+        // weight caches' loan in one give-back, not a chunk a piece.
+        let lacking: u32 = shapes
+            .iter()
+            .map(|meta| {
+                meta.pieces
+                    .saturating_sub(self.slots_free_for(*meta))
+                    .div_ceil(meta.slots_per_chunk.max(1))
+            })
+            .sum();
+        if lacking > 0 && !self.lent.is_empty() {
+            self.give_back_lent(engine, lacking, None)?;
+        }
         let mut out = Vec::with_capacity(shapes.len());
         for meta in shapes {
             let mut slots = Vec::with_capacity(meta.pieces as usize);
