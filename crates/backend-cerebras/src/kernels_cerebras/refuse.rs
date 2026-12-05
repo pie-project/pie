@@ -5,7 +5,7 @@ use poem_ir::{BankKind, Dtype, Trace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// A PEFT adapter: a bank, a registration or a lane naming one.
+    /// A PEFT adapter: a registration or a lane naming one.
     Adapters(String),
     /// A bank streamed from DRAM: the wafer holds its weights stationary.
     StreamedBank(String),
@@ -53,12 +53,11 @@ fn unpacks(dtype: Dtype) -> bool {
 }
 
 /// The first thing `trace` states that the wafer does not run, refused before anything compiles.
+/// An adapter bank is not: the model's own weights run without one, and an adapter a registration
+/// or a lane names is refused where it is named.
 pub fn admit(trace: &Trace) -> Result<(), Refusal> {
-    if let Some(bank) = trace.banks.first() {
-        return Err(match bank.kind {
-            BankKind::Adapter => Refusal::Adapters(format!("bank {}", bank.name)),
-            BankKind::Experts => Refusal::StreamedBank(bank.name.clone()),
-        });
+    if let Some(bank) = trace.banks.iter().find(|b| matches!(b.kind, BankKind::Experts)) {
+        return Err(Refusal::StreamedBank(bank.name.clone()));
     }
     match trace.params.iter().find(|p| !unpacks(p.dtype)) {
         Some(p) => Err(Refusal::Encoding {
