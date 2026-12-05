@@ -8,6 +8,7 @@ use crate::error::Result;
 pub struct KeepAlive {
     last: Arc<AtomicU64>,
     busy: Arc<AtomicU64>,
+    held: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     epoch: std::time::Instant,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -28,6 +29,17 @@ impl KeepAlive {
     pub fn touch(&self) {
         self.last
             .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Whether the engine holds work in flight (a sequence's state pinned):
+    /// held, the spin fills every idle gap, not only the linger after a
+    /// fire. A device idle past about a second has the driver unwire the
+    /// process's whole working set, and the next fire's submit waits in the
+    /// kernel to wire it again (seconds for tens of GiB) while every peer of
+    /// a split model waits on it; so while a fire is coming the device is
+    /// never left idle that long. Released, the device may go idle.
+    pub fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::Relaxed);
     }
 
     /// A fire the device runs from its encoding to its harvest: the spin
@@ -53,6 +65,7 @@ impl KeepAlive {
         let epoch = std::time::Instant::now();
         let last = Arc::new(AtomicU64::new(u64::MAX / 2));
         let busy = Arc::new(AtomicU64::new(0));
+        let held = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let queue = device
             .device()
@@ -71,7 +84,12 @@ impl KeepAlive {
         let sink = crate::device::Buffer::zeroed(device, 256)?;
         let iters: u32 = crate::diag::on().keepalive_iters.unwrap_or(DEFAULT_ITERS);
         let linger = LINGER_MS;
-        let (last_t, stop_t, busy_t) = (Arc::clone(&last), Arc::clone(&stop), Arc::clone(&busy));
+        let (last_t, stop_t, busy_t, held_t) = (
+            Arc::clone(&last),
+            Arc::clone(&stop),
+            Arc::clone(&busy),
+            Arc::clone(&held),
+        );
         let carry = Carry {
             queue,
             pipeline,
@@ -87,7 +105,7 @@ impl KeepAlive {
                     }
                     let now = epoch.elapsed().as_millis() as u64;
                     let last = last_t.load(Ordering::Relaxed);
-                    if now.saturating_sub(last) > linger {
+                    if !held_t.load(Ordering::Relaxed) && now.saturating_sub(last) > linger {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         continue;
                     }
@@ -142,6 +160,7 @@ impl KeepAlive {
         Ok(KeepAlive {
             last,
             busy,
+            held,
             stop,
             epoch,
             thread: Some(thread),

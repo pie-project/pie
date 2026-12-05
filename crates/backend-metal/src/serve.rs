@@ -4149,3 +4149,12 @@ mod tables {
         assert!(!tables_in_place(150, None, 100));
     }
 }
+
+impl Shell {
+    /// Whether the engine holds work in flight ([`crate::keepalive::KeepAlive::hold`]).
+    pub fn hold_warm(&self, held: bool) {
+        if let Some(keepalive) = &self.keepalive {
+            keepalive.hold(held);
+        }
+    }
+}

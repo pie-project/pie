@@ -730,6 +730,12 @@ impl Engine for Metal {
         Some(FIRE_CEILING)
     }
 
+    fn hold_warm(&mut self, held: bool) {
+        if let Ok(shell) = self.loaded_mut() {
+            shell.hold_warm(held);
+        }
+    }
+
     fn device_facts(&self) -> Option<&DeviceFacts> {
         self.caps.as_ref().map(|caps| &caps.device)
     }

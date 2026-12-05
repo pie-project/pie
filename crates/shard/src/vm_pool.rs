@@ -347,6 +347,14 @@ impl VmPool {
         }
     }
 
+    /// Whether a sequence's state is pinned: work in flight, a fire coming.
+    #[must_use]
+    pub fn holds_pinned_records(&self) -> bool {
+        self.records
+            .values()
+            .any(|record| matches!(record, RecordState::Pinned { .. }))
+    }
+
     #[must_use]
     pub fn is_initialized(&self) -> bool {
         self.initialized

@@ -71,6 +71,9 @@ pub struct ShardCore<D: DeviceDriver> {
     supports_programs: bool,
     supports_channels: bool,
     page_size: u32,
+    /// What the engine was last told of work in flight
+    /// ([`engine::Engine::hold_warm`]).
+    warm: bool,
 }
 
 /// The budget a load takes: the coordinator's `stated` and this machine's
@@ -96,6 +99,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             device_budget: None,
             blob_cache_dir: None,
             multi_shard: false,
+            warm: false,
             stated_steps: engine::StatedSteps::default(),
             shard_layout: None,
             asynchronous: false,
@@ -948,6 +952,11 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         }
         if let Some(event) = self.vm_pool.capacity_event_if_changed() {
             self.emit(event);
+        }
+        let warm = self.vm_pool.holds_pinned_records();
+        if warm != self.warm {
+            self.warm = warm;
+            self.driver.hold_warm(warm);
         }
         Ok(ApplyAck { results })
     }
