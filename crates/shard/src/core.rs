@@ -953,7 +953,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         if let Some(event) = self.vm_pool.capacity_event_if_changed() {
             self.emit(event);
         }
-        let warm = self.vm_pool.holds_pinned_records();
+        let warm = self.vm_pool.holds_pinned_state();
         if warm != self.warm {
             self.warm = warm;
             self.driver.hold_warm(warm);
