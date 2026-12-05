@@ -1130,7 +1130,7 @@ mod lb1_tests {
             ("deepseek3", "deepseek-v3-mini-bf16-kv-bf16"),
             ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
             ("florence2", "florence2-mini-bf16-kv-bf16"),
-            ("flux1", "flux1-mini-bf16-kv-bf16"),
+            ("flux", "flux1-mini-bf16-kv-bf16"),
             ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
             ("krea2", "krea2-mini-bf16-kv-bf16"),
@@ -1178,13 +1178,13 @@ mod lb1_tests {
             ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
             ("bart", "bart-mini-bf16-kv-bf16"),
             ("convnext", "convnext-mini-bf16-kv-bf16"),
-            ("falcon1", "falcon1-mini-bf16-kv-bf16"),
+            ("falcon", "falcon1-mini-bf16-kv-bf16"),
             ("gemma2", "gemma2-mini-bf16-kv-bf16"),
             ("gpt2", "gpt2-mini-bf16-kv-bf16"),
             ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
-            ("llama1", "llama1-mini-bf16-kv-bf16"),
+            ("llama", "llama1-mini-bf16-kv-bf16"),
             ("llama2", "llama2-mini-bf16-kv-bf16"),
-            ("mistral1", "mistral1-mini-bf16-kv-bf16"),
+            ("mistral", "mistral1-mini-bf16-kv-bf16"),
             ("mixtral", "mixtral-mini-bf16-kv-bf16"),
             ("phi2", "phi2-mini-bf16-kv-bf16"),
             ("sd15", "sd15-mini-bf16-kv-bf16"),
@@ -1289,6 +1289,10 @@ mod lb1_tests {
                 let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
                 prefix.len() < tok.len() && prefix.ends_with('v')
             };
+            let ends_with_gen1 = |tok: &str| {
+                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+                &tok[prefix.len()..] == "1"
+            };
             let canonical_tokens = !stem.is_empty()
                 && !stem.contains('.')
                 && tokens.iter().all(|tok| {
@@ -1298,11 +1302,12 @@ mod lb1_tests {
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                         && !tok.bytes().all(|b| b.is_ascii_digit())
                         && !has_v_gen(tok)
+                        && !ends_with_gen1(tok)
                         && !matches!(*tok, "dense" | "base" | "llm")
                 });
             if !canonical_tokens {
                 violations.push(format!(
-                    "{name}: invalid package filename (use `{{family}}{{gen}}[_qualifier].poem`, e.g. `deepseek4.poem`, `dino2.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; no `_vN`/`vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
+                    "{name}: invalid package filename (use `{{family}}[{{gen}}][_qualifier].poem`, e.g. `llama.poem`, `llama4.poem`, `deepseek4.poem`, `dino2.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; omit `1` on first generation, no `_vN`/`vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
                 ));
             }
             let text = std::fs::read_to_string(path).expect("read model file");
