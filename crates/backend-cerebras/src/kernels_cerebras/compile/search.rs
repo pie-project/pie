@@ -66,6 +66,18 @@ pub fn search(shape: &Shape, ask: &Asked, keep: usize) -> R<Vec<Scored>> {
 }
 
 fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<Scored>> {
+    search_gapped(shape, ask, positions, keep, false)
+        .or_else(|e| search_gapped(shape, ask, positions, keep, true).map_err(|_| e))
+}
+
+/// [`search_at`], an odd unit count's two unit columns snaked over a gap slot where `gapped`.
+fn search_gapped(
+    shape: &Shape,
+    ask: &Asked,
+    positions: u32,
+    keep: usize,
+    gapped: bool,
+) -> R<Vec<Scored>> {
     crate::kernels_cerebras::compile::compose::refuse(shape)?;
     let layer = time::kinds_layer(shape);
     let pinned: Vec<String> = ask
@@ -74,6 +86,7 @@ fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<S
         .filter_map(|kv| kv.split_once('=').map(|(k, _)| k.to_string()))
         .collect();
     let s = Search {
+        gapped,
         pinned,
         shape,
         positions,
@@ -151,6 +164,8 @@ fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<S
 }
 
 struct Search<'a> {
+    /// An odd unit count's two unit columns snaked over a gap slot.
+    gapped: bool,
     /// The keys the ask set: not moved.
     pinned: Vec<String>,
     shape: &'a Shape,
@@ -163,6 +178,11 @@ impl Search<'_> {
     /// `p`'s plan, step and room, if it plans, serves the positions and fits.
     fn score(&self, p: &Preset) -> Option<Scored> {
         let mut plan = floorplan::plan(self.shape, p).ok()?;
+        // (two unit columns of an odd count: a gap slot at the far column's second row)
+        let n = plan.partition.units;
+        if self.gapped && plan.partition.unit_grid.is_none() && n >= 5 && n % 2 == 1 {
+            plan.partition.unit_grid = Some((2, n.div_ceil(2)));
+        }
         if plan.contract.positions < self.positions {
             return None;
         }
