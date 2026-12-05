@@ -576,6 +576,8 @@ extern "C" __global__ void pie_rmsnorm_gated_warp_bf16(
     uint32_t weight_is_f32,
     uint32_t weight_width
 ) {
+    pie::pdl_wait();
+    pie::pdl_launch();
     uint32_t live_rows, row_offset;
     resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
     const uint32_t heads = width / head_dim;
@@ -723,6 +725,8 @@ extern "C" __global__ void pie_rmsnorm_gated_bf16(
     uint32_t weight_is_f32,
     uint32_t weight_width
 ) {
+    pie::pdl_wait();
+    pie::pdl_launch();
     uint32_t live_rows, row_offset;
     resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
     const uint32_t heads = width / head_dim;
@@ -874,6 +878,8 @@ extern "C" __global__ void pie_gate_sigmoid_mul_bf16(
     uint32_t per_head,
     float scale
 ) {
+    pie::pdl_wait();
+    pie::pdl_launch();
     uint32_t live_rows, row_offset;
     resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
     const uint32_t row = blockIdx.x;

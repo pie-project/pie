@@ -434,6 +434,7 @@ def _rmsnorm_gated_bf16(call, dev):
     has_w = 1 if call.has("weight") else 0
     w_is_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
     w_width = call.cols("weight") if has_w else hd
+    pdl = call.tuning("pdl", False)
     if hd <= 256 and hd % 4 == 0:
         warps_per_cta = 8
         total_heads = call.bucket_rows * heads
@@ -443,6 +444,7 @@ def _rmsnorm_gated_bf16(call, dev):
             entry = "pie_rmsnorm_gated_warp_bf16",
             grid = [grid_x, 1, 1],
             block = [warps_per_cta * 32, 1, 1],
+            programmatic = pdl,
             args = [
                 IN("x"),
                 IN("gate"),
@@ -466,6 +468,7 @@ def _rmsnorm_gated_bf16(call, dev):
         entry = "pie_rmsnorm_gated_bf16",
         grid = [call.bucket_rows, heads, 1],
         block = [block_x, 1, 1],
+        programmatic = pdl,
         args = [
             IN("x"),
             IN("gate"),
@@ -507,6 +510,7 @@ def _gate_sigmoid_mul_bf16(call, dev):
         entry = "pie_gate_sigmoid_mul_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [block_x, 1, 1],
+        programmatic = call.tuning("pdl", False),
         args = [IN("x"), IN("gate"), OUT("y"), WINDOW, LIVE_ROWS, w, gw, per_head, scale],
     )
 

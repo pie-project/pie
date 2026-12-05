@@ -247,6 +247,11 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
     int tiles,
     const u32* __restrict__ win)
 {
+    // A programmatic dependent (`kernel.pdl`) touches nothing until its
+    // producer (`conv1d`) is done; its own dependents (`rmsnorm_gated`) may
+    // launch from here.
+    pdl_wait();
+    pdl_launch();
     constexpr int MR = 8;
     constexpr int VEC = 8;
     extern __shared__ __align__(16) unsigned char gdn_ring[];
@@ -546,6 +551,8 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
     Carry carry,
     const u32* __restrict__ win)
 {
+    pdl_wait();
+    pdl_launch();
     constexpr int MR = 8;
     constexpr int VEC = 8;
     extern __shared__ __align__(16) unsigned char gdn_ring[];
@@ -1166,6 +1173,8 @@ __global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
     Carry carry,
     const u32* __restrict__ win)
 {
+    pdl_wait();
+    pdl_launch();
     constexpr int MR = 8;
     constexpr int VEC = 8;
     const int lane = threadIdx.x & 31;
@@ -1288,6 +1297,8 @@ __global__ void __launch_bounds__(256) gdn_fold(
     const GroupFold* __restrict__ folds,
     int groups)
 {
+    pdl_wait();
+    pdl_launch();
     constexpr int MR = 8;
     constexpr int VEC = 8;
     const int h = blockIdx.x;

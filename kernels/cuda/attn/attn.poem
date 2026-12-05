@@ -146,6 +146,7 @@ def _build_merge_pass(call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_b
             entry = "::pie::attn::pie_fa2_merge_warp<{}, {}, {}, {}>".format(hd, sink_ty, live_col, pre_str),
             grid = [blocks, 1, 1],
             block = [32 * warps, 1, 1],
+            programmatic = pdl,
             args = [
                 STEP_PLAN,
                 SCRATCH,

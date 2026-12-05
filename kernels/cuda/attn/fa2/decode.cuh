@@ -241,8 +241,8 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
                 __powf(rope_rcp_theta,
                        float(2 * ((tx * vec_size + i) % (head_dim / 2))) / float(head_dim));
     }
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    asm volatile("griddepcontrol.wait;");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
     q_vec = vec_apply_llama_rope<vec_size, bdx>(
@@ -250,8 +250,8 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
         q_rope_offset_val);
   } else {
 
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    asm volatile("griddepcontrol.wait;");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
     q_vec.cast_load(q + params.q_indptr[batch_idx] * q_stride_n + qo_head_idx * q_stride_h +
@@ -384,7 +384,7 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
       lse[bx * num_qo_heads + qo_head_idx] = st.get_lse();
     }
   }
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.launch_dependents;");
 #endif
 }
@@ -396,7 +396,7 @@ __global__ void BatchDecodeWithPagedKVCacheKernel(const __grid_constant__ Params
   extern __shared__ uint8_t smem[];
   // pie: a programmatic dependent (`kernel.pdl`) reads nothing, its
   // params' tables included, until its producer is done.
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   BatchDecodeWithPagedKVCacheDevice<POS_ENCODING_MODE, num_stages_smem, tile_size_per_bdx, vec_size,

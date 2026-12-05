@@ -194,8 +194,11 @@ impl Delta {
         };
         ctx.fire(
             op,
-            Fire::at(kernel(GDN_RECURRENT, entrypoint))
-                .apply(Launch::grid([blocks, 1, 1], [32 * warps, 1, 1]).smem(fused_smem(warps))),
+            Fire::at(kernel(GDN_RECURRENT, entrypoint)).apply(
+                Launch::grid([blocks, 1, 1], [32 * warps, 1, 1])
+                    .smem(fused_smem(warps))
+                    .programmatic(ctx.tuning().pdl()),
+            ),
             &[
                 qkv.arg(),
                 gates.arg(),
@@ -318,7 +321,8 @@ pub fn gated_delta_carried(
         OP,
         Fire::at(kernel(GDN_RECURRENT, &entrypoint)).apply(
             Launch::grid([blocks, 1, 1], [32 * warps, 1, 1])
-                .smem(fused_smem(warps) + CARRIED_ROWS_SMEM),
+                .smem(fused_smem(warps) + CARRIED_ROWS_SMEM)
+                .programmatic(ctx.tuning().pdl()),
         ),
         &[
             qkv.arg(),

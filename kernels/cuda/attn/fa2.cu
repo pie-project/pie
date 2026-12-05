@@ -237,9 +237,10 @@ __global__ void pie_fa2_decode_paged(
     float softcap,
     uint32_t has_mask) {
     extern __shared__ uint8_t smem[];
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
+    // A programmatic dependent (`kernel.pdl`) touches nothing until its
+    // producer is done; launch dependents only at tail so persistent merge /
+    // o_proj CTAs do not contend for SMs while attention waves are active.
+    pie::pdl_wait();
     const auto* hdr = reinterpret_cast<const PieFa2DecodePlan*>(step_plan_slab);
     const bool split = hdr->partition_kv != 0u;
     const uint32_t page_size = meta->page_size > 0u ? meta->page_size : 16u;
@@ -316,6 +317,7 @@ __global__ void pie_fa2_decode_paged(
 
     BatchDecodeWithPagedKVCacheDevice<POS_ENCODING_MODE, num_stages_smem, tile_size_per_bdx,
                                       vec_size, bdx, bdy, bdz, AttentionVariant>(params, smem);
+    pie::pdl_launch();
 }
 
 template <typename KTraits, typename Params>

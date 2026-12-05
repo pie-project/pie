@@ -336,6 +336,7 @@ def _gated_delta(call, dev):
                     grid = [blocks, 1, 1],
                     block = [32 * warps, 1, 1],
                     smem = smem,
+                    programmatic = call.tuning("pdl", False),
                     args = [
                         IN("qkv", offset = False),
                         IN("gates", offset = False),
