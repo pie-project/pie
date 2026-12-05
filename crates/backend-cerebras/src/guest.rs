@@ -82,6 +82,9 @@ pub struct Plane {
 
     channels: BTreeMap<ChannelId, Arc<ChannelState>>,
     instances: BTreeMap<InstanceId, Instance>,
+    /// Each program's pass over an output as the EtaVm's sockets hold it (or why it does not
+    /// place), once.
+    placed: BTreeMap<(ProgramId, String), Result<Arc<crate::vm::image::Placed>, String>>,
     next_program: u64,
     next_instance: u64,
 
@@ -465,50 +468,79 @@ impl Plane {
         })
     }
 
-    /// Whether `instance`'s program reads output `name` only through `reduce_argmax` (reshapes
-    /// allowed): its passes then need only the argmax, not the logits.
-    pub fn greedy_reads(&self, instance: InstanceId, name: &str) -> bool {
-        use eta_compiler::codegen::launch::ValueOrigin;
-        use eta_ir::op::tags;
-        let Some(seat) = self.instances.get(&instance) else {
-            return false;
+    /// Where `instance`'s program draws its token from output `name`, if its passes need only
+    /// that token ([`crate::vm::draw::draw`]).
+    #[must_use]
+    pub fn draw(&self, instance: InstanceId, name: &str) -> Option<crate::vm::draw::Draw> {
+        let seat = self.instances.get(&instance)?;
+        crate::vm::draw::draw(&seat.plan.package, name)
+    }
+
+    /// `instance`'s Gumbel draw `garg` as the wafer draws it from row `row` on: the scale and rng
+    /// state its next pass reads, the counter taken back to row 0 (it steps once a pass).
+    #[must_use]
+    pub fn sample(
+        &self,
+        instance: InstanceId,
+        garg: crate::vm::draw::Garg,
+        row: usize,
+    ) -> Option<crate::wafer::Sample> {
+        let channels = &self.instances.get(&instance)?.inst.channels;
+        let scale = match channels.get(garg.scale as usize)?.current() {
+            Value::F32(v) if v.len() == 1 => v[0],
+            _ => return None,
         };
-        let package = &seat.plan.package;
-        let mut rows: Vec<u32> = Vec::new();
-        for value in &package.values {
-            if value.source == ValueOrigin::Output {
-                if value.output.as_deref() != Some(name) {
-                    return false;
-                }
-                rows.push(value.id);
-            }
-        }
-        if rows.is_empty() {
-            return false;
-        }
-        let ops: Vec<&eta_compiler::codegen::launch::LaunchOp> =
-            package.stages.iter().flat_map(|stage| &stage.ops).collect();
-        // Follow the logits through reshapes; any other reader is a no.
-        while let Some(value) = rows.pop() {
-            if package
-                .stages
-                .iter()
-                .any(|stage| stage.puts.iter().any(|put| put.value == value))
-            {
-                return false;
-            }
-            for op in &ops {
-                if !op.reads().any(|read| read == value) {
-                    continue;
-                }
-                match op.tag {
-                    tags::REDUCE_ARGMAX => {}
-                    tags::RESHAPE => rows.push(op.result_id),
-                    _ => return false,
-                }
-            }
-        }
-        true
+        let (key, ctr) = match channels.get(garg.state as usize)?.current() {
+            Value::U32(v) if v.len() == 2 => (v[0], v[1]),
+            Value::I32(v) if v.len() == 2 => (v[0] as u32, v[1] as u32),
+            _ => return None,
+        };
+        Some(crate::wafer::Sample {
+            scale,
+            key,
+            c0: ctr.wrapping_sub(row as u32),
+        })
+    }
+
+    /// `instance`'s pass over output `name` as the EtaVm's sockets run it (in `arena`, over
+    /// `vocab` lanes), its bank its channels as they are; why not where it does not place.
+    pub fn vm(
+        &mut self,
+        instance: InstanceId,
+        name: &str,
+        arena: &crate::vm::image::Arena,
+        vocab: u32,
+    ) -> Result<crate::wafer::Vm, String> {
+        use crate::vm::image;
+        let seat = self
+            .instances
+            .get(&instance)
+            .ok_or_else(|| format!("no instance {instance}"))?;
+        let placed = self
+            .placed
+            .entry((seat.program, name.to_string()))
+            .or_insert_with(|| image::placed(&seat.plan.package, name, vocab, arena).map(Arc::new))
+            .clone()?;
+        let values = placed
+            .program
+            .bank
+            .iter()
+            .map(|slot| {
+                seat.inst
+                    .channels
+                    .get(slot.channel as usize)
+                    .map(|c| image::lanes(&c.current()))
+                    .ok_or_else(|| format!("instance {instance} has no channel {}", slot.channel))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bank = image::bank(&placed.device, &values, vocab as usize, arena.vr as usize);
+        Ok(crate::wafer::Vm {
+            instance: instance.0,
+            knobs: image::knobs(&placed, &values),
+            placed,
+            bank: Arc::new(bank),
+            fresh: true,
+        })
     }
 
     #[must_use]
@@ -547,26 +579,32 @@ impl Plane {
         }
     }
 
-    /// One pass of `instance` as [`Plane::fire_interpreted`], with the outputs in `argmax`
-    /// (name, the pass's lane, each row's argmax) answered by their argmax alone: no logits row is
-    /// made, copied or scanned. Exact where [`Plane::greedy_reads`] holds (the output reaches only
-    /// reshapes and `reduce_argmax`); any other reader gets the one-hot rows the argmax stands for.
+    /// One pass of `instance` as [`Plane::fire_interpreted`], its output `name` known by the
+    /// tokens its draw ([`Plane::draw`]) took, one a row: no logits row is made, copied or
+    /// scanned, and nothing the draw alone needs runs.
     #[doc(hidden)]
-    pub fn fire_argmaxed(
+    pub fn fire_bound(
         &mut self,
         instance: InstanceId,
         outputs: &[(String, u32, Value)],
-        argmax: &[(String, u32, Vec<i32>)],
+        name: &str,
+        tokens: Vec<i32>,
         at: Stage,
     ) -> Result<(), Refusal> {
         let seat = self.instances.get_mut(&instance).ok_or(Refusal::Closed {
             what: "instance",
             id: instance.0,
         })?;
+        let draw = crate::vm::draw::draw(&seat.plan.package, name).ok_or_else(|| {
+            Refusal::Program(format!(
+                "instance {instance} needs output `{name}` beyond the token it draws"
+            ))
+        })?;
         let inputs = PassInputs { outputs };
-        let mut runner = Argmaxed {
-            argmax,
-            carried: std::collections::HashMap::new(),
+        let mut runner = crate::vm::bound::Bound {
+            output: name,
+            draw: draw.value,
+            tokens,
         };
         let outcome = eta_exec::step_with(&mut seat.inst, &seat.plan, &inputs, &mut runner, at);
         let program = seat.program;
@@ -776,140 +814,5 @@ impl Plane {
             )));
         }
         Ok(ring.front())
-    }
-}
-
-/// The interpreter with some outputs known by their rows' argmax ([`Plane::fire_argmaxed`]): an
-/// output it binds, and the reshapes of it, carry the argmax; `reduce_argmax` of one is the
-/// argmax; any other op reading one gets the one-hot rows.
-struct Argmaxed<'a> {
-    argmax: &'a [(String, u32, Vec<i32>)],
-    /// Value id -> its rows' argmax (an output or a reshape of one).
-    carried: std::collections::HashMap<u32, Vec<i32>>,
-}
-
-impl Argmaxed<'_> {
-    fn of(&self, root: &eta_compiler::codegen::launch::LaunchValue) -> Option<&Vec<i32>> {
-        let name = root.output.as_deref()?;
-        self.argmax
-            .iter()
-            .find(|(n, lane, _)| n == name && *lane == root.lane)
-            .map(|(_, _, rows)| rows)
-    }
-
-    /// Value `id`'s one-hot rows, in place of its argmax.
-    fn materialize(
-        &mut self,
-        package: &eta_compiler::codegen::launch::LaunchPackage,
-        id: u32,
-        vals: &mut [Value],
-    ) {
-        let Some(rows) = self.carried.remove(&id) else {
-            return;
-        };
-        let numel: usize = package.values[id as usize]
-            .shape
-            .iter()
-            .map(|&d| d as usize)
-            .product::<usize>()
-            .max(1);
-        let width = numel / rows.len().max(1);
-        let mut v = vec![0f32; numel];
-        for (r, &at) in rows.iter().enumerate() {
-            if let Some(cell) = v.get_mut(r * width + at as usize) {
-                *cell = 1.0;
-            }
-        }
-        vals[id as usize] = Value::F32(v);
-    }
-}
-
-impl eta_exec::StageRunner for Argmaxed<'_> {
-    fn binds(&self, root: &eta_compiler::codegen::launch::LaunchValue) -> bool {
-        self.of(root).is_some()
-    }
-
-    fn run(
-        &mut self,
-        plan: &ExecPlan,
-        sp: &eta_exec::StagePlan,
-        roots: &[u32],
-        _wanted: &[u32],
-        vals: &mut [Value],
-    ) -> eta_exec::Result<()> {
-        use eta_compiler::eval::interp::Evaled;
-        use eta_ir::op::Op;
-        let package = &plan.package;
-        for &id in roots {
-            let root = &package.values[id as usize];
-            if matches!(
-                root.source,
-                eta_compiler::codegen::launch::ValueOrigin::Output
-            ) && let Some(rows) = self.of(root)
-            {
-                let rows = rows.clone();
-                self.carried.insert(id, rows);
-            }
-        }
-        let no_outputs = eta_compiler::eval::interp::PassInputs::default();
-        let ty_of = |id: u32| plan.types[id as usize];
-        for &id in &sp.value_ids {
-            let Some(op) = sp.op_by_result.get(&id).and_then(|&k| sp.ops.get(k)) else {
-                continue;
-            };
-            let operands = op.operands();
-            let a0 = operands.first().copied();
-            let carried = a0.and_then(|a| self.carried.get(&a).cloned());
-            match (op, carried) {
-                (Op::Reshape { .. }, Some(rows)) => {
-                    self.carried.insert(id, rows);
-                    continue;
-                }
-                (Op::ReduceArgmax(_), Some(rows)) => {
-                    let shape = &package.values[a0.unwrap_or(0) as usize].shape;
-                    let want: usize = if shape.len() < 2 {
-                        1
-                    } else {
-                        shape[..shape.len() - 1]
-                            .iter()
-                            .map(|&d| d as usize)
-                            .product()
-                    };
-                    if want == rows.len() {
-                        vals[id as usize] = Value::I32(rows);
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-            for &a in &operands {
-                self.materialize(package, a, vals);
-            }
-            let fault = |message: String| eta_exec::Error { message };
-            match eta_compiler::eval::interp::eval_op(op, vals, &ty_of, &no_outputs, &package.names)
-                .map_err(|e| fault(e.to_string()))?
-            {
-                Evaled::One(value) => vals[id as usize] = value,
-                Evaled::Two(first, second) => {
-                    vals[id as usize] = first;
-                    vals[id as usize + 1] = second;
-                }
-                Evaled::Kernel { args, .. } => match args[..] {
-                    [arg] => vals[id as usize] = vals[arg as usize].clone(),
-                    _ => {
-                        return Err(fault(format!(
-                            "value {id}: the identity boundary takes one value"
-                        )));
-                    }
-                },
-                Evaled::Sink { .. } => {}
-                Evaled::Chan(_) => {
-                    return Err(fault(format!(
-                        "value {id}: a channel op among a stage's ops"
-                    )));
-                }
-            }
-        }
-        Ok(())
     }
 }

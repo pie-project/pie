@@ -113,6 +113,8 @@ pub struct Debug {
     pub set: String,
     /// Kernel levers past the plan's (`K:V,...`).
     pub levers: String,
+    /// Every draw at a temperature on the host, from the logits (the wafer's own Gumbel draw off).
+    pub host_draws: bool,
 }
 
 impl Config {

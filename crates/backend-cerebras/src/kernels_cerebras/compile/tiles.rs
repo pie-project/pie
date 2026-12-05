@@ -214,8 +214,61 @@ pub fn spec_of(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<spec
 
 /// Cuts `params` for `plan` into `out`.
 pub fn stage(plan: &Plan, params: &dyn Params, out: &Path) -> R<()> {
+    let params = &Named(params);
     let spec = spec_of(plan, &|n| params.get(n).map(|p| p.shape.to_vec()))?;
     cut::cut(&spec, params, &Out::new(out)?)
+}
+
+/// The param the cut asks for by its earlier name (`layers.0.attn_norm`, `layers.0.qkv`,
+/// `layers.0.attn.o_bias`, `layers.0.attn.banks.qkv`, `layers.0.o_proj`) under poem3's module path
+/// for it (`layers.0.attn_norm.w`, `layers.0.attn.qkv`, `layers.0.attn.o_proj.bias`,
+/// `layers.0.attn.o`), where `has` holds no param of the name itself.
+pub fn named(name: &str, has: &dyn Fn(&str) -> bool) -> Option<String> {
+    if has(name) {
+        return Some(name.to_string());
+    }
+    let (at, rest) = match name.strip_prefix("layers.") {
+        Some(r) => r
+            .split_once('.')
+            .map_or(("", name), |(l, r)| (&name[..7 + l.len() + 1], r)),
+        None => ("", name),
+    };
+    let places: &[&str] = if at.is_empty() {
+        &[""]
+    } else {
+        &["", "attn.", "mlp."]
+    };
+    let unbanked = rest
+        .strip_prefix("attn.banks.")
+        .map(|r| format!("attn.{r}"));
+    let rests: Vec<String> = [Some(rest.to_string()), unbanked]
+        .into_iter()
+        .flatten()
+        .flat_map(|r| {
+            let bare = r.strip_suffix("_proj").map(String::from);
+            [Some(r), bare]
+        })
+        .flatten()
+        .collect();
+    places.iter().find_map(|m| {
+        rests.iter().find_map(|rest| {
+            let r = format!("{at}{m}{rest}");
+            let mut forms = vec![r.clone(), format!("{r}.w")];
+            if let Some(stem) = r.strip_suffix("_bias") {
+                forms.extend([format!("{stem}.bias"), format!("{stem}_proj.bias")]);
+            }
+            forms.into_iter().find(|f| has(f))
+        })
+    })
+}
+
+/// `params` by [`named`].
+struct Named<'a>(&'a dyn Params);
+
+impl Params for Named<'_> {
+    fn get(&self, name: &str) -> Option<Param<'_>> {
+        self.0.get(&named(name, &|n| self.0.get(n).is_some())?)
+    }
 }
 
 /// `2^k` exactly (subnormal down to `2^-149`, infinity past `2^127`).

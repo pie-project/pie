@@ -14,7 +14,6 @@ use crate::kernels_cerebras::compile::wiring::{Class, Multicast, NoteKey, Path, 
 use super::Block;
 use super::head::{self, HEAD_COL_CAST, HEAD_IN, HeadCopies, ROLE, ROLE_SOURCE};
 use super::row_runs::dims_of;
-use super::token_loop::{self, EMB_DOWN, EMB_IN, EMB_UP, EMB_WEST, TURN, TURN_EVEN, TURN_TOP};
 use super::units::{HANDOFF_ACROSS, X_OUT};
 
 type R<T> = Result<T, String>;
@@ -26,11 +25,11 @@ pub const HEAD_GROUP: [Class; 2] = Class::pair("CH");
 pub const CHAIN_IN: Slot = Slot::io("head_groups.chain_in");
 pub const CHAIN_OUT: Slot = Slot::io("head_groups.chain_out");
 pub const CAST: Slot = Slot::io("head_groups.cast");
-const UP_OUT: Slot = Slot::io("head_groups.up_out");
-const UP_IN: Slot = Slot::io("head_groups.up_in");
-const DOWN_OUT: Slot = Slot::io("head_groups.down_out");
-const DOWN_IN: Slot = Slot::io("head_groups.down_in");
-const WEST_OUT: Slot = Slot::io("head_groups.west_out");
+pub(super) const UP_OUT: Slot = Slot::io("head_groups.up_out");
+pub(super) const UP_IN: Slot = Slot::io("head_groups.up_in");
+pub(super) const DOWN_OUT: Slot = Slot::io("head_groups.down_out");
+pub(super) const DOWN_IN: Slot = Slot::io("head_groups.down_in");
+pub(super) const WEST_OUT: Slot = Slot::io("head_groups.west_out");
 
 /// The dims a group member's CX forwards along its chain (its group's rows past it), on the
 /// last unit (x north) and unit 0 (the embedding south).
@@ -46,7 +45,7 @@ pub struct HeadGroups {
 }
 
 /// The plan's head groups.
-fn groups(plan: &Plan) -> R<&[Vec<u32>]> {
+pub(super) fn groups(plan: &Plan) -> R<&[Vec<u32>]> {
     plan.partition
         .head
         .groups
@@ -87,20 +86,14 @@ impl Block for HeadGroups {
         Ok(())
     }
 
-    /// The head rows; per group the x in and the embedding's return; the max-reduce down the
-    /// control column.
+    /// The head rows; per group the x in and its chains (the embedding's return and the
+    /// max-reduce are [`super::eta_vm::EtaVm`]'s).
     fn wire(&self, plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
         let gs = groups(plan)?;
         check(plan, gs)?;
         head::head_rows(plan, floor, w)?;
         let hb = &floor.head;
-        let hcol = hb.ctl_x().ok_or("head groups: no control column")?;
         let (y0, hr) = (hb.rect.y, hb.rect.h);
-        w.link(token_loop::loop_reduce(
-            plan,
-            (y0..y0 + hr).map(|y| Coord::new(hcol, y)).collect(),
-            (hr / 2) as usize,
-        ));
         let (u0, ul) = match (floor.units.first(), floor.units.last()) {
             (Some(a), Some(b)) if a.rect.y == b.rect.y => (a, b),
             _ => return Err("head groups: unit 0 and the last unit share no rows".into()),
@@ -123,31 +116,6 @@ impl Block for HeadGroups {
                 class: HEAD_COL_CAST,
                 slot: CAST,
             });
-            // the embedding back: up the column, down to the group's first row, west into unit
-            // 0's CX, down the chain
-            let te = u0.row_y(g[0]);
-            w.path(Path {
-                pts: (y0..y0 + hr).rev().map(|yy| Coord::new(hx, yy)).collect(),
-                class: EMB_UP,
-                send: UP_OUT,
-                recv: UP_IN,
-            });
-            if te > y0 {
-                w.path(Path {
-                    pts: (y0..=te).map(|yy| Coord::new(hx, yy)).collect(),
-                    class: EMB_DOWN,
-                    send: DOWN_OUT,
-                    recv: DOWN_IN,
-                });
-            }
-            w.path(Path {
-                pts: (u0.cx_x()..=hx).rev().map(|x| Coord::new(x, te)).collect(),
-                class: EMB_WEST,
-                send: WEST_OUT,
-                recv: EMB_IN,
-            });
-            w.note(Coord::new(hx, y0), TURN, TURN_TOP);
-            w.note(Coord::new(hx, te), TURN, TURN_EVEN);
             for k in 0..g.len() {
                 let (a, b) = (Coord::new(ul.cx_x(), ul.row_y(g[k])), u0.cx_x());
                 let fw = forward(g, k);
@@ -180,7 +148,7 @@ impl Block for HeadGroups {
     }
 
     fn colours(&self) -> Vec<(Class, u8)> {
-        [head::COLOURS, token_loop::COLOURS, COLOURS].concat()
+        [head::COLOURS, COLOURS].concat()
     }
 
     fn bindings(&self, prog: &Program, out: &mut Copies) -> R<()> {

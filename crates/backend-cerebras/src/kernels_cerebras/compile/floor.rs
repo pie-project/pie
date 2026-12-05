@@ -244,6 +244,9 @@ pub struct Floor {
     pub relays: Vec<Rect>,
     pub head: HeadBlock,
     pub stores: Vec<StoreBlock>,
+    /// The EtaVm's sockets east of the head (`block::eta_sockets`), when placed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta: Option<Rect>,
     /// Every PE's role.
     pub roles: Grid<PeRole>,
 }
@@ -332,6 +335,7 @@ pub struct FloorBuilder {
     pub relays: Vec<Rect>,
     pub stores: Vec<StoreBlock>,
     pub head: Option<HeadBlock>,
+    pub eta: Option<Rect>,
     roles: Grid<PeRole>,
 }
 
@@ -541,6 +545,7 @@ impl FloorBuilder {
             relays: self.relays,
             head,
             stores: self.stores,
+            eta: self.eta,
             roles: self.roles,
         }
     }

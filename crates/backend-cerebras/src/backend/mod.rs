@@ -422,7 +422,8 @@ impl Engine for CerebrasEngine {
                 cap,
                 self.lookahead(),
                 ring_pool,
-            );
+            )
+            .rewinding(!facts.has_state() && facts.windowed_layers().is_ok_and(|w| w.is_empty()));
             model_context = u32::try_from(ring.positions()).unwrap_or(model_context);
             self.ring = Some(ring);
         }

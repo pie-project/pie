@@ -6,15 +6,18 @@ use std::collections::HashMap;
 
 use engine::program::InstanceId;
 
-use super::fire::FIRST_LOOP;
 use super::kv::Cached;
 use crate::wafer;
 
-/// The laps a launch seating a lane runs past its rows (the run-on launch takes the rest).
-const JOIN_LOOP: usize = 1;
+/// The most laps a launch runs past its rows.
+const MAX_RING_LAPS: usize = 32;
 
-/// The last laps a launch running on to every seat's last row leaves to a launch of their own.
-const TAIL: usize = 4;
+/// The laps a launch seating a lane runs past its rows: its first token straight back.
+const JOIN_LAPS: usize = 1;
+
+/// The most laps a launch runs on while a seat's lane waits on a draw that ran once (a prompt's
+/// last): its next draw's want comes once the launch is back, and its seat runs nothing till then.
+const ONCE_LAPS: usize = 2;
 
 /// A lane's rows in a fire: every token to its last row, and the positions whose logits are read
 /// (none: the argmax after the last).
@@ -26,6 +29,8 @@ pub(super) struct Want {
     /// The most rows the lane runs past `fed` ([`engine::fire::Lane::rows_left`]; none: not
     /// known).
     pub(super) left: Option<usize>,
+    /// Its rows' draw where the wafer draws it other than by the argmax.
+    pub(super) sample: Option<wafer::Draw>,
 }
 
 /// What a lane's want was answered with.
@@ -46,6 +51,8 @@ struct Lane {
     asked: usize,
     /// The positions past which it runs no row, as it last said (none: not known).
     end: Option<usize>,
+    /// The draw its known rows were drawn by (none: the argmax).
+    sample: Option<wafer::Draw>,
 }
 
 /// One seat's passes of the launch out: its lane, the position and token they start from, the
@@ -63,6 +70,9 @@ struct Seat {
     lane: Option<u32>,
     /// The wafer holds the lane's known rows here (no other sequence ran since).
     holds: bool,
+    /// The lane and the row its last run landed at: a run on from there finds the seat's draw
+    /// state as that run left it.
+    end: Option<(u32, usize)>,
 }
 
 /// The seats' shared KV pool: its positions, and each seat's window in it (first position,
@@ -159,8 +169,6 @@ pub(super) struct Ring {
     /// The laps a launch may run, and those past a lane's rows it runs at most.
     most: usize,
     ahead: usize,
-    /// The next launch's laps past its rows: short after a lane joins or leaves.
-    next: usize,
     seats: Vec<Seat>,
     lanes: HashMap<u32, Lane>,
     fires: u64,
@@ -169,6 +177,8 @@ pub(super) struct Ring {
     reading: Option<usize>,
     /// The seat whose row the launch out ends on, its logits read.
     reader: Option<usize>,
+    /// Whether a seat may go back to a row it ran ([`Ring::rewinding`]).
+    rewinds: bool,
 }
 
 impl Ring {
@@ -192,14 +202,21 @@ impl Ring {
             pool,
             most,
             ahead: ahead.clamp(1, most),
-            next: FIRST_LOOP,
             seats: vec![Seat::default(); seats],
             lanes: HashMap::new(),
             fires: 0,
             out: None,
             reading: None,
             reader: None,
+            rewinds: false,
         }
+    }
+
+    /// Lets a seat go back to a row it ran: a model of no recurrent state (its attention reads
+    /// no entry past the row, the ones it ran written over as it runs them again).
+    pub(super) fn rewinding(mut self, rewinds: bool) -> Ring {
+        self.rewinds = rewinds;
+        self
     }
 
     /// The positions a sequence may reach on a seat.
@@ -377,6 +394,12 @@ impl Ring {
         }
     }
 
+    /// The laps a launch runs past its rows: [`MAX_RING_LAPS`] (its lanes' frames end sooner,
+    /// but the next comes straight after; where a lane's rows end, `last_laps` stops it).
+    fn bound(&self) -> usize {
+        MAX_RING_LAPS.min(self.ahead)
+    }
+
     /// The laps past which no seat's lane runs a row, from where the next launch starts each
     /// (`wants` its rows); none where a seat's lane states no last row.
     fn last_laps(&self, wants: &[(u32, &[u32], bool)]) -> Option<usize> {
@@ -413,6 +436,7 @@ impl Ring {
                 self.seats[j] = Seat {
                     lane: Some(slot),
                     holds: false,
+                    end: None,
                 };
             }
         }
@@ -424,8 +448,9 @@ impl Ring {
         let m = self.seats.len();
         let wants = &wants[..wants.len().min(m)];
         let slots: Vec<u32> = wants.iter().map(|w| w.0).collect();
+        let joins = slots.iter().any(|&s| self.seat_of(s).is_none());
         self.seat(&slots);
-        let laps = self.next.max(1).min(self.ahead);
+        let laps = if joins { JOIN_LAPS } else { self.bound() };
         let mut needs: Vec<(u32, usize, bool)> =
             wants.iter().map(|w| (w.0, w.1.len(), true)).collect();
         for s in &self.seats {
@@ -468,10 +493,6 @@ impl Ring {
             .iter()
             .map(|w| w.1.len() - self.from(w.0, w.1) - streamed(self, w.0))
             .max();
-        let joins = wants.iter().any(|w| self.from(w.0, w.1) == 0);
-        if joins {
-            self.next = FIRST_LOOP;
-        }
         let room = wants
             .iter()
             .filter_map(|w| {
@@ -504,15 +525,20 @@ impl Ring {
                 };
         }
         if passes == 0 {
-            let first = if joins { JOIN_LOOP } else { self.next };
-            let mut laps = first.max(need.unwrap_or(0)).min(self.ahead);
+            let mut laps = laps.max(need.unwrap_or(0)).min(self.ahead);
             laps = laps.min(room.unwrap_or(laps));
             // (no further than the seats' lanes' last rows, where each states its own)
             if let Some(most) = self.last_laps(wants) {
                 laps = laps.min(most.max(need.unwrap_or(0)));
-                if wants.is_empty() && laps == most && most > 2 * TAIL {
-                    laps = most - TAIL;
-                }
+            }
+            // (a seat's lane drawn by a draw that runs once: back soon for its next want)
+            let once = self.seats.iter().any(|s| {
+                s.lane.and_then(|slot| self.lanes.get(&slot)).is_some_and(
+                    |l| matches!(&l.sample, Some(wafer::Draw::Vm(vm)) if vm.placed.once),
+                )
+            });
+            if once {
+                laps = laps.min(ONCE_LAPS.max(need.unwrap_or(0)));
             }
             for (j, s) in self.seats.iter().enumerate() {
                 if let (Some(slot), true) = (s.lane, s.holds)
@@ -527,7 +553,6 @@ impl Ring {
                 }
             }
             passes = sum + laps.min(self.most - sum.div_ceil(m)) * m;
-            self.next = if joins { FIRST_LOOP } else { self.ahead };
         }
         let mut launch = wafer::Launch {
             first: vec![0; m],
@@ -537,6 +562,7 @@ impl Ring {
             logits: reads,
             windows: None,
             stream: stream.clone(),
+            draw: vec![None; m],
         };
         // (none to run on: nothing out)
         if passes == 0 && wants.is_empty() {
@@ -569,27 +595,18 @@ impl Ring {
             });
             self.seats[j].holds = if laps > 0 { run.is_some() } else { seat.holds };
             if let Some(run) = &run {
+                launch.draw[j] = self.lanes.get(&run.slot).and_then(|l| l.sample.clone());
+                if let Some(wafer::Draw::Vm(vm)) = &mut launch.draw[j] {
+                    vm.fresh = seat.end != Some((run.slot, run.pos));
+                }
                 launch.first[j] = run.first;
                 launch.pos[j] = run.pos;
                 launch.force[j].clone_from(&run.force);
-                let known = &mut self.lanes.entry(run.slot).or_default().known;
-                let again = wants.iter().find(|w| w.0 == run.slot).map_or(0, |w| {
-                    known
-                        .tokens
-                        .iter()
-                        .zip(w.1)
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                });
-                if run.pos == 0 && again > 0 {
-                    tracing::info!(
-                        slot = run.slot,
-                        seat = j,
-                        again,
-                        "ring: a lane's seat starts again from 0, its rows forced"
-                    );
-                }
-                known.truncate(run.pos);
+                self.lanes
+                    .entry(run.slot)
+                    .or_default()
+                    .known
+                    .truncate(run.pos);
             }
             // (a seat running no lane's rows has no window)
             if let Some(p) = self.pool.as_mut().filter(|_| laps > 0 && run.is_none()) {
@@ -622,13 +639,20 @@ impl Ring {
             let Some(lane) = self.lanes.get_mut(&run.slot) else {
                 continue;
             };
-            let mut token = run.first;
             let rows = order.iter().zip(winners).filter(|((s, _), _)| *s == j);
+            // (a lane cut back while the launch ran: its rows are not the lane's, the seat ends
+            // past them)
+            if lane.known.tokens.len() != run.pos {
+                self.seats[j].end = Some((run.slot, run.pos + rows.count()));
+                continue;
+            }
+            let mut token = run.first;
             for (lap, (_, &best)) in rows.enumerate() {
                 lane.known.tokens.push(token);
                 lane.known.argmax.push(Some(best));
                 token = run.force.get(lap).copied().unwrap_or(best);
             }
+            self.seats[j].end = Some((run.slot, lane.known.tokens.len()));
         }
     }
 
@@ -645,7 +669,6 @@ impl Ring {
 
     /// The lanes `instance` fired last are done: their seats are free.
     pub(super) fn close(&mut self, instance: InstanceId) {
-        self.next = FIRST_LOOP;
         let done = |l: &Lane| l.instance == Some(instance);
         // (a freed seat's window shrinks to an even share)
         let m = self.seats.len();
@@ -707,7 +730,40 @@ impl Ring {
             lane.fired = self.fires;
             lane.asked = w.fed.len();
             lane.end = w.left.map(|left| w.fed.len() + left);
+            // (a draw that runs once draws no row past the want's: the ring runs none)
+            if let Some(wafer::Draw::Vm(vm)) = &w.sample
+                && vm.placed.once
+            {
+                lane.end = Some(lane.end.map_or(w.fed.len(), |e| e.min(w.fed.len())));
+            }
             lane.instance = w.instance.or(lane.instance);
+            // (rows drawn by another draw than the want's are not its: a seat that ran its row
+            // can't go back, so it starts again from 0)
+            // (a Gumbel draw at the same scale is the same draw whatever its key: rows drawn
+            // under another key are as good a sample, each row's noise its own)
+            let same = match (&lane.sample, &w.sample) {
+                (Some(wafer::Draw::Gumbel(a)), Some(wafer::Draw::Gumbel(b))) => a.scale == b.scale,
+                (a, b) => a == b,
+            };
+            if lane.sample != w.sample {
+                lane.sample = w.sample.clone();
+                if !same && lane.known.tokens.len() >= w.fed.len() {
+                    // (the rows the want feeds hold, but its last: the draw changed reads
+                    // from there; a seat that can't go back runs them all again from 0)
+                    let keep = if self.rewinds {
+                        lane.known
+                            .tokens
+                            .iter()
+                            .zip(&w.fed)
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                            .min(w.fed.len().saturating_sub(1))
+                    } else {
+                        0
+                    };
+                    lane.known.truncate(keep);
+                }
+            }
         }
         Ok(wants.iter().map(|_| Got::default()).collect())
     }
@@ -861,6 +917,10 @@ mod tests {
         pool: Option<(usize, usize)>,
         wins: Vec<(usize, usize)>,
         lost: Vec<bool>,
+        /// Whether a seat may go back to a row it ran, and the times one did (and one restarted).
+        rewinds: bool,
+        back: usize,
+        zero: usize,
     }
 
     impl Fake {
@@ -875,6 +935,9 @@ mod tests {
                 pool: None,
                 wins: Vec::new(),
                 lost: vec![false; m],
+                rewinds: false,
+                back: 0,
+                zero: 0,
             }
         }
     }
@@ -919,8 +982,13 @@ mod tests {
                     );
                 }
                 if p == 0 {
+                    self.zero += usize::from(!self.seats[j].is_empty());
                     self.seats[j].clear();
                     self.lost[j] = false;
+                }
+                if self.rewinds && p > 0 && p < self.seats[j].len() {
+                    self.back += 1;
+                    self.seats[j].truncate(p);
                 }
                 assert!(!self.lost[j], "seat {j} ran on over cells it lost");
                 assert_eq!(self.seats[j].len(), p, "seat {j} rolled back");
@@ -937,7 +1005,14 @@ mod tests {
                     winners[s - m]
                 };
                 self.seats[j].push(token);
-                winners.push(next(&self.seats[j]));
+                // (a sampled seat's winner also its key's and its row's counter's)
+                let drawn = l
+                    .draw
+                    .get(j)
+                    .and_then(Option::as_ref)
+                    .and_then(wafer::Draw::gumbel)
+                    .map_or(0, |d| d.key.wrapping_add(d.c0.wrapping_add(p as u32)));
+                winners.push(next(&self.seats[j]).wrapping_add(drawn) % 1000);
             }
             let logits = l.logits.then(|| vec![winners[l.passes - 1] as f32]);
             self.out = Some(Ok((winners, logits.into_iter().collect())));
@@ -961,6 +1036,71 @@ mod tests {
             fed: fed.to_vec(),
             logits: logits.to_vec(),
             left: None,
+            sample: None,
+        }
+    }
+
+    /// A sampled lane's every row is drawn by its sample at its own counter (`c0 +` the row), from
+    /// the cache or a launch, however far the ring ran ahead; rows drawn by another draw (the
+    /// argmax, another scale) are drawn again, and by another key at the same scale kept (the
+    /// row its old key's or its new one's).
+    #[test]
+    fn a_sampled_lanes_rows_are_drawn_by_its_sample() {
+        let drawn = |fed: &[u32], key: Option<u32>| {
+            let row = (fed.len() - 1) as u32;
+            key.map_or(next(fed), |k| (next(fed) + k + 100 + row) % 1000)
+        };
+        // (key, scale, the key before at the same scale)
+        let draws = [
+            (None, 1.0, None),
+            (None, 1.0, None),
+            (Some(3), 1.0, None),
+            (Some(3), 1.0, None),
+            (Some(3), 1.0, None),
+            (Some(3), 1.0, None),
+            (Some(9), 2.0, None),
+            (Some(9), 2.0, None),
+            (None, 1.0, None),
+            (Some(9), 2.0, None),
+            (Some(4), 2.0, Some(9)),
+            (Some(4), 2.0, Some(9)),
+        ];
+        for rewinds in [false, true] {
+            let mut dev = Fake::new(1, 64, 32, 0);
+            dev.rewinds = rewinds;
+            let mut ring = Ring::new(1, 64, 32, 8, None).rewinding(rewinds);
+            let mut fed = vec![5u32, 6, 7];
+            for (i, (key, scale, before)) in draws.into_iter().enumerate() {
+                let mut w = want(1, &fed, &[]);
+                w.sample = key.map(|key| {
+                    wafer::Draw::Gumbel(wafer::Sample {
+                        scale,
+                        key,
+                        c0: 100,
+                    })
+                });
+                let got = ring.rows(&mut dev, &[w], true).unwrap();
+                let t = got[0].argmax.expect("an argmax");
+                let ok = t == drawn(&fed, key) || before.is_some_and(|b| t == drawn(&fed, Some(b)));
+                assert!(ok, "fire {i}: {t}");
+                fed.push(t);
+            }
+            // (a draw changed: a seat that may go back does, from the want's last row, else from 0)
+            if rewinds {
+                assert!(
+                    dev.back > 0 && dev.zero == 0,
+                    "back {} zero {}",
+                    dev.back,
+                    dev.zero
+                );
+            } else {
+                assert!(
+                    dev.back == 0 && dev.zero > 0,
+                    "back {} zero {}",
+                    dev.back,
+                    dev.zero
+                );
+            }
         }
     }
 
@@ -984,7 +1124,10 @@ mod tests {
                     let rows = 8 + rng(24) as usize;
                     ((1 + rng(3 * m as u32) as usize) * rows, rows)
                 });
-                let mut ring = Ring::new(m, positions, 256, [32, 8, 1][rng(3) as usize], pool);
+                // (a third of them may go back to a row they ran)
+                let rewinds = seed % 3 == 0;
+                let mut ring = Ring::new(m, positions, 256, [32, 8, 1][rng(3) as usize], pool)
+                    .rewinding(rewinds);
                 positions = ring.positions();
                 // (Pie's lanes hold no more of the pool than its pages)
                 let pages = ring.pool_pages(16).map(|(s, p)| (s as usize, p as usize));
@@ -992,6 +1135,7 @@ mod tests {
                 let room = pages.map_or(usize::MAX, |(_, p)| p);
                 let mut dev = Fake::new(m, positions, 256, rng(3) as usize);
                 dev.pool = pool;
+                dev.rewinds = rewinds;
                 // slot -> its tokens, whether it samples, how often it fires
                 let mut lanes: HashMap<u32, (Vec<u32>, bool, u32)> = HashMap::new();
                 for _ in 0..400 {

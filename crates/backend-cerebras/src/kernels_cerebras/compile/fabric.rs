@@ -1115,6 +1115,7 @@ mod tests {
                 root: Coord::new(0, 0),
             },
             stores: Vec::new(),
+            eta: None,
             roles: Grid::filled(w, h, PeRole::IDLE),
         }
     }

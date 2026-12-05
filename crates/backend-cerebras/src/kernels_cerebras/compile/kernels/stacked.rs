@@ -4,9 +4,9 @@
 //! their rcfg writers.
 
 use crate::kernels_cerebras::compile::abi::{Kernel, KernelBuild, Kernels, params};
+use crate::kernels_cerebras::compile::block::eta_vm::EMB_IN;
 use crate::kernels_cerebras::compile::block::ple::{self, STORE, TOKEN, bus, column_of, store_of};
 use crate::kernels_cerebras::compile::block::shared_kv::{self, LINE};
-use crate::kernels_cerebras::compile::block::token_loop::EMB_IN;
 use crate::kernels_cerebras::compile::block::units::{RELAY_POST, RELAY_PRE, X_IN, X_OUT};
 use crate::kernels_cerebras::compile::fabric::Colour;
 use crate::kernels_cerebras::compile::plan::LayerKind;
@@ -42,6 +42,13 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("lgt", "f32"),
     ("force", "u32"),
     ("nforce", "u32"),
+    ("vop", "u32"),
+    ("vseat", "u32"),
+    ("vscale", "f32"),
+    ("vkey", "u32"),
+    ("vctr", "u32"),
+    ("vhead", "u32"),
+    ("vsum", "u32"),
     ("ptab", "u16"),
     ("psend", "u32"),
     ("tin", "u32"),

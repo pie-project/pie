@@ -17,6 +17,8 @@ use super::weights::Copies;
 use super::wiring::{Class, Wiring};
 
 pub mod band;
+pub mod eta_sockets;
+pub mod eta_vm;
 pub mod gdn;
 pub mod head;
 pub mod head_groups;
@@ -26,7 +28,6 @@ pub mod row_runs;
 pub mod seats;
 pub mod segments;
 pub mod shared_kv;
-pub mod token_loop;
 pub mod units;
 
 type R<T> = Result<T, String>;

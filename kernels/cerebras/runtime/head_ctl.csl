@@ -1,5 +1,6 @@
 // wafer/head_ctl.csl: the head's control PE (one a head row, in the head's middle column). Roots
-// its row's logit reduction, then takes the row's argmax over its VR vocabulary rows: res = [max,
+// its row's logit reduction, then draws over its VR vocabulary rows by its seat's eta VM program
+// (ops/vm_lane.csl; tier 1: the row's argmax): res = [max,
 // the winning id (as f32), passes] and lgt (the row's logits) for the host. With the token loop
 // on (rcfg WL 1) the rows' (max, id) are max-reduced down this column (ties to the lower id); the
 // root records the winner in `ring`, takes `force[s]` instead for the first `nforce` steps, and
@@ -15,6 +16,10 @@
 // row word.
 // TB 1 (token bus): a storage row's control PE (rcfg [13] on, [14] the colour) sends the winning id
 // west on queue 5 after its row word (-1 on the last step; before the first, `tin`).
+// EVM 1 (TB 0): rcfg [13] on, [14] the EtaVm send's colour (oq5), [15] the token's (iq4 while a
+// tier-2 pass waits, then the loop-back's again). A tier-2 pass (ops/vm_lane.csl `ext`) sends the
+// core [seat, the row as the model's logits] and takes its token, this row's draw (0, token); the
+// launch's end sends END.
 // WFORCE != 0 (diagnostics): the root's winner is (s WFORCE + 7) % (VR WFN), exercising every
 // head row's return path.
 param memcpy_params;
@@ -25,7 +30,9 @@ param WFORCE: u32 = 0;  // (diagnostics) != 0: the root's winner is (s WFORCE + 
 param WFN: u32 = 1;
 param FIFOW: u16 = 32;  // the reduction's FIFO depth (words)
 param TB: u16 = 0;      // 1: the token bus (see the header)
+param EVM: u16 = 0;     // 1: the EtaVm pair east of the head (see the header)
 param SEATS: u16 = 1;   // a ring of seats (ops/seats.csl): pass s's token is pass s + SEATS's //+seats
+const SEATS: u16 = 1;   // (no ring: one seat) //-seats
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const fab = @import_module("ops/fabric.csl", .{ .NQ = 6 });
@@ -38,11 +45,12 @@ var tdbg_ptr: [*]u32 = &tdbg;
 var tsc = @zeros([3]u16);
 fn stamp(i: u16) void { timestamp.get_timestamp(&tsc); tdbg[i] = @as(u32, tsc[0]) | (@as(u32, tsc[1]) << 16); }
 
-var t: [VR]f32 align(16) = @zeros([VR]f32);
+var t: [VR + 1]f32 align(16) = @zeros([VR + 1]f32);   // the row's logits, then x's sum of squares
 const t_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VR} -> t[i] });
+const ts_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VR + 1} -> t[i] });
 var t_ptr: [*]f32 = &t;           // "lgt": the row's VR logits of the last step
 const tb_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VR / 8} -> t[8 * i] });
-const am = @import_module("ops/argmax.csl", .{ .VR = VR, .VARG = VARG, .t = &t, .t_d = t_d, .tb_d = tb_d });
+const vm = @import_module("ops/vm_lane.csl", .{ .VR = VR, .VARG = VARG, .SEATS = SEATS, .CAP = CAP, .t = &t, .t_d = t_d, .tb_d = tb_d });
 var res = @zeros([4]f32);
 var res_ptr: [*]f32 = &res;
 const q_w = @get_input_queue(2);
@@ -57,9 +65,9 @@ const q_ww = @get_output_queue(4);   // the row word
 const ut_a = @get_ut_id(4);
 const ut_b = @get_ut_id(5);
 const red = @import_module("ops/red.csl", .{ .fab = fab, .IN1 = q_e, .IN2 = q_w, .OUT = q_lo, .LOOP = q_lb, .UT1 = ut_a, .UT2 = ut_b, .FIFOW = FIFOW });
-const NR: u16 = 12;
+param NR: u16 = 12;   // route slots (14 with the EtaVm's paths)
 const RQ: u16 = 1 + 2 * NR;
-var rcfg = @zeros([RQ + 13 + 2 * TB]u32);   // (see the header)
+var rcfg = @zeros([RQ + 13 + 2 * TB + 3 * EVM]u32);   // (see the header)
 var rcfg_ptr: [*]u32 = &rcfg;
 
 fn init() void {
@@ -74,6 +82,11 @@ fn init() void {
     tb_on = rcfg[RQ + 13] != 0;
     if (tb_on) { fab.oqc(5, rcfg[RQ + 14]); }
   }
+  if (EVM == 1) {
+    evm_on = rcfg[RQ + 13] != 0;
+    if (evm_on) { fab.oqc(5, rcfg[RQ + 14]); }
+  }
+  vm.init();
   timestamp.enable_tsc();
   sys_mod.unblock_cmd_stream();
 }
@@ -119,6 +132,7 @@ fn wloop(s: u32, best: f32, id: f32) void {
     if (s < nforce[0] and s < CAP) { wm[1] = @as(f32, force[s]); }   // the host's forced tokens //-seats
     if (s < CAP and force[s] != NOF) { wm[1] = @as(f32, force[s]); }   // the host's forced tokens //+seats
     if (s < 64) { stamp(2 + @as(u16, s)); }
+    if (EVM == 1) { wm[0] = if (forced(s + 1)) 1.0 else 0.0; }   // (the next step's forced flag)
     @fmovs(fab.fout(q_wo, 2), wm_d);
   } else {
     if (wrole != 0) { @fmovs(wr_d, fab.fin(q_w1, 2)); wmerge(); }
@@ -127,6 +141,7 @@ fn wloop(s: u32, best: f32, id: f32) void {
     @fmovs(wm_d, fab.fin(q_wm, 2));
   }
   stamp(68);
+  if (EVM == 1) { eskip = wm[0] != 0.0; }
   const win = @as(u32, wm[1]);
   const base = rcfg[RQ + 4];
   if (s + 1 >= n_steps) { wo[0] = -1.0e9; } //-seats
@@ -141,25 +156,63 @@ fn wloop(s: u32, best: f32, id: f32) void {
   stamp(69);
 }
 
+// the EtaVm's sockets (EVM 1). A forced step's draw is the host's token: its pass runs no program
+// (none of its bank's stores). The root knows a step's force; every row learns it a step ahead, in
+// the winner's cast (wm[0], spare there), step 0's cast alone as the launch starts.
+var evm_on = false;
+var eskip = false;
+fn forced(s: u32) bool {
+  var f = false;
+  if (s < nforce[0] and s < CAP) { f = true; } //-seats
+  if (s < CAP and force[s] != NOF) { f = true; } //+seats
+  return f;
+}
+fn evm_first() void {
+  if ((wrole & 4) != 0) {
+    wm[0] = if (forced(0)) 1.0 else 0.0;
+    wm[1] = 0.0;
+    @fmovs(fab.fout(q_wo, 2), wm_d);
+  } else {
+    @fmovs(wm_d, fab.fin(q_wm, 2));
+  }
+  eskip = wm[0] != 0.0;
+}
+const q_ev = @get_output_queue(5);
+var ew = @zeros([1]u32);
+const ew_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> ew[i] });
+fn evm_draw(seat: u16) f32 {
+  ew[0] = @as(u32, seat);
+  @mov32(fab.fout(q_ev, 1), ew_d);
+  @fmovs(fab.fout(q_ev, VR), t_d);
+  fab.iqc(4, rcfg[RQ + 15]);
+  @mov32(ew_d, fab.fin(q_lb, 1));
+  fab.iqc(4, rcfg[RQ + 2]);
+  return @as(f32, ew[0]);
+}
+
 var n_steps: u32 = 0;
 const pass_id: local_task_id = @get_local_task_id(8);
 task pass_task() void {
   var s: u32 = 0;
+  if (EVM == 1 and wl_on and n_steps > 0) { evm_first(); }
   while (s < n_steps) : (s += 1) {
     if (TB == 1) {
       if (s == 0 and tb_on) { tbw[0] = @as(f32, tin[0]); @fmovs(fab.fout(q_tb, 1), tbw_d); } //-seats
     }
     stamp(0);
-    red.root(t_d, VR);
+    vm.pre(s, rcfg[RQ + 4]);   // (what the draw needs before the logits: a Gumbel draw's noise)
+    red.root(ts_d, VR + 1);
     stamp(66);
-    am.find();
-    res[0] = am.best;
-    res[1] = @as(f32, rcfg[RQ + 4] + @as(u32, am.at));
+    vm.run(s, rcfg[RQ + 4]);
+    res[0] = vm.best;
+    res[1] = @as(f32, rcfg[RQ + 4] + @as(u32, vm.at));
+    if (EVM == 1 and vm.ext < SEATS) { res[0] = 0.0; if (!eskip) { res[1] = evm_draw(vm.ext); } }
     res[2] += 1.0;
     stamp(67);
-    if (wl_on) { wloop(s, am.best, res[1]); }
+    if (wl_on) { wloop(s, vm.best, res[1]); }
     stamp(1);
   }
+  if (EVM == 1 and evm_on) { ew[0] = 0xffffffff; @mov32(fab.fout(q_ev, 1), ew_d); }
   sys_mod.unblock_cmd_stream();
 }
 fn compute(steps: u32, start_pos: u32) void {
@@ -179,10 +232,18 @@ comptime {
   @initialize_queue(q_wo, .{ .color = @get_color(16) });
   @initialize_queue(q_ww, .{ .color = @get_color(16) });
   if (TB == 1) { @initialize_queue(q_tb, .{ .color = @get_color(16) }); }
+  if (EVM == 1) { @initialize_queue(q_ev, .{ .color = @get_color(16) }); }
   @export_symbol(ring_ptr, "ring");
   if (TB == 1) { @export_symbol(tin_ptr, "tin"); }
   @export_symbol(force_ptr, "force");
   @export_symbol(nforce_ptr, "nforce");
+  @export_symbol(vm.vop_ptr, "vop");
+  @export_symbol(vm.vseat_ptr, "vseat");
+  @export_symbol(vm.vscale_ptr, "vscale");
+  @export_symbol(vm.vkey_ptr, "vkey");
+  @export_symbol(vm.vctr_ptr, "vctr");
+  @export_symbol(vm.vhead_ptr, "vhead");
+  @export_symbol(vm.vsum_ptr, "vsum");
   @export_symbol(t_ptr, "lgt");
   @export_symbol(res_ptr, "res");
   @export_symbol(tdbg_ptr, "tdbg");

@@ -16,6 +16,7 @@ use crate::kernels_cerebras::compile::npy::Npy;
 
 use crate::device::Device;
 use crate::sdk::Rect;
+use crate::wafer;
 
 type R<T> = std::result::Result<T, String>;
 
@@ -102,6 +103,27 @@ pub struct ArtifactModel {
     force: Option<Vec<u32>>,
     /// A ring's per-layer-input files by storage column (`pt<store>_<n>`).
     ple: Vec<Vec<Rows>>,
+    /// The head's VM lanes draw by a seat's [`wafer::Sample`] (their `vseat` not all greedy), and
+    /// they hold the head's constants (`vhead`).
+    sampling: bool,
+    vhead_put: bool,
+    /// The draw words last put (`vseat`, `vscale`, `vkey`, `vsum`): put again only changed.
+    draw_put: [Vec<u32>; 4],
+    /// (debug) the last `vctr` put
+    draw_ctr: Vec<u32>,
+    /// What the EtaVm's sockets hold.
+    eta: EtaPut,
+}
+
+/// The EtaVm's sockets' words last put: `emeta`, the seats' programs (`vcode`, `vrtab`,
+/// `vprog`), and the draw each seat's bank was put for (its stores the sockets' since).
+#[derive(Default)]
+struct EtaPut {
+    meta: bool,
+    prog: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
+    /// The programs `vcode` holds, in order (kept there while the seats' fit beside them).
+    resident: Vec<std::sync::Arc<crate::vm::image::Placed>>,
+    bank: Vec<Option<wafer::Vm>>,
 }
 
 /// Where a token's embedding row comes from: the head's tiles (`hemb`), the tied head's weight
@@ -242,6 +264,11 @@ impl ArtifactModel {
             kept: None,
             force: None,
             ple,
+            sampling: false,
+            vhead_put: false,
+            draw_put: Default::default(),
+            draw_ctr: Vec::new(),
+            eta: EtaPut::default(),
             hl,
             dev,
         })
@@ -258,6 +285,210 @@ impl ArtifactModel {
         let r = self.dev.put("tin", rect(&r), v.len(), &words);
         self.host_ns[1] += ns(t0);
         r
+    }
+
+    /// The head's VM lanes' words for a launch drawing by `draw` (`vm_lane.csl`): the head's
+    /// constants once (`vhead`: the vocabulary, the final norm's 1 / hidden and eps, `lgt`'s
+    /// prescale, the softcap), each seat's
+    /// program (`vseat`: 1 its Gumbel draw, 0 the argmax), scale and key, each seat's rng counter
+    /// at its first lap (`vctr`: seat `j`'s row `k` of the launch is row `pos[j] + k`, its first
+    /// lap's row `stream[j]`; the wafer adds a lap's), and the streamed passes (`vsum`); each but
+    /// `vctr` only where it changed. Nothing where no seat draws by a sample and none did the
+    /// launch before.
+    fn put_draws(
+        &mut self,
+        draw: &[Option<wafer::Draw>],
+        pos: &[usize],
+        stream: &[usize],
+    ) -> R<()> {
+        let on = draw.iter().any(Option::is_some);
+        if !on && !self.sampling {
+            return Ok(());
+        }
+        let r = self.hl.logits;
+        let pes = (r.w * r.h) as usize;
+        let every = |v: &[u32]| -> Vec<u32> { (0..pes).flat_map(|_| v.iter().copied()).collect() };
+        let t0 = Instant::now();
+        if !self.vhead_put {
+            // the model's logits from `lgt`, as [`Self::logits`] makes them
+            let head = [
+                self.vocab as u32,
+                (1.0 / self.hidden as f32).to_bits(),
+                self.eps.to_bits(),
+                (1.0 / self.lgt_scale).to_bits(),
+                self.hl.softcap.unwrap_or(0.0).to_bits(),
+            ];
+            self.dev.put("vhead", rect(&r), head.len(), &every(&head))?;
+            self.vhead_put = true;
+        }
+        let m = self.seats();
+        let at = |j: usize| {
+            draw.get(j)
+                .and_then(Option::as_ref)
+                .and_then(wafer::Draw::gumbel)
+        };
+        let seat: Vec<u32> = (0..m)
+            .map(|j| match draw.get(j) {
+                Some(Some(wafer::Draw::Gumbel(_))) => 1,
+                Some(Some(wafer::Draw::Vm(_))) => 2,
+                _ => 0,
+            })
+            .collect();
+        let mut put = |dev: &mut Box<dyn Device>, k: usize, name: &str, v: Vec<u32>| -> R<()> {
+            if self.draw_put[k] != v {
+                dev.put(name, rect(&r), v.len(), &every(&v))?;
+                self.draw_put[k] = v;
+            }
+            Ok(())
+        };
+        put(&mut self.dev, 0, "vseat", seat)?;
+        if (0..m).any(|j| at(j).is_some()) {
+            let scale: Vec<u32> = (0..m)
+                .map(|j| at(j).map_or(0, |d| d.scale.to_bits()))
+                .collect();
+            let key: Vec<u32> = (0..m).map(|j| at(j).map_or(0, |d| d.key)).collect();
+            let ctr: Vec<u32> = (0..m)
+                .map(|j| {
+                    let first =
+                        pos.get(j).copied().unwrap_or(0) + stream.get(j).copied().unwrap_or(0);
+                    at(j).map_or(0, |d| d.c0.wrapping_add(first as u32))
+                })
+                .collect();
+            put(&mut self.dev, 1, "vscale", scale)?;
+            put(&mut self.dev, 2, "vkey", key)?;
+            self.dev.put("vctr", rect(&r), m, &every(&ctr))?;
+            self.draw_ctr = ctr;
+        }
+        // (every drawn seat's lanes tell the streamed passes from the laps by it)
+        let sum = stream.iter().sum::<usize>() as u32;
+        put(&mut self.dev, 3, "vsum", vec![sum])?;
+        self.put_eta(draw)?;
+        self.sampling = on;
+        self.host_ns[1] += ns(t0);
+        Ok(())
+    }
+
+    /// The EtaVm's words for a launch drawing by `draw`: `emeta` once, the seats' programs where
+    /// they changed, and the bank of each seat whose draw is new or fresh (the rest the
+    /// sockets' own: read back where a fresh one is put beside them).
+    fn put_eta(&mut self, draw: &[Option<wafer::Draw>]) -> R<()> {
+        let m = self.seats();
+        let vms: Vec<Option<&wafer::Vm>> = (0..m)
+            .map(|j| match draw.get(j) {
+                Some(Some(wafer::Draw::Vm(v))) => Some(v),
+                _ => None,
+            })
+            .collect();
+        self.eta.bank.resize(m, None);
+        for (j, v) in vms.iter().enumerate() {
+            if v.is_none() {
+                self.eta.bank[j] = None;
+            }
+        }
+        if vms.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let (Some(e), Some(arena)) = (self.hl.eta.as_ref(), crate::vm::image::Arena::of(&self.hl))
+        else {
+            return Err("artifact: an EtaVm draw, the program has no EtaVm".into());
+        };
+        let er = e.rect;
+        let all = rect(&er);
+        let pes = (er.w * er.h) as usize;
+        let every = |v: &[u32]| -> Vec<u32> { (0..pes).flat_map(|_| v.iter().copied()).collect() };
+        if !self.eta.meta {
+            self.dev
+                .put("emeta", all, 1, &every(&[self.vocab as u32]))?;
+            self.eta.meta = true;
+        }
+        let placed: Vec<Option<&crate::vm::image::Placed>> =
+            vms.iter().map(|v| v.map(|v| &*v.placed)).collect();
+        let keep: Vec<&crate::vm::image::Placed> = self.eta.resident.iter().map(|p| &**p).collect();
+        let (code, table, prog, laid) = crate::vm::image::pack_keeping(&keep, &placed, &arena)?;
+        let laid: Vec<std::sync::Arc<crate::vm::image::Placed>> = laid
+            .into_iter()
+            .map(|p| {
+                vms.iter()
+                    .flatten()
+                    .map(|v| &v.placed)
+                    .chain(&self.eta.resident)
+                    .find(|q| std::ptr::eq(&***q, p))
+                    .cloned()
+                    .ok_or("artifact: a laid program of no seat")
+            })
+            .collect::<Result<_, _>>()?;
+        self.eta.resident = laid;
+        let packed = (code, table, prog);
+        if self.eta.prog.as_ref() != Some(&packed) {
+            let (code, table, prog) = &packed;
+            // (only what changed: the seats' entries alone where the code holds their programs)
+            let was = self.eta.prog.as_ref();
+            if was.is_none_or(|w| w.0 != *code) {
+                self.dev.put("vcode", all, code.len(), &every(code))?;
+            }
+            if was.is_none_or(|w| w.1 != *table) {
+                self.dev.put("vrtab", all, table.len(), &every(table))?;
+            }
+            if was.is_none_or(|w| w.2 != *prog) {
+                self.dev.put("vprog", all, prog.len(), &every(prog))?;
+            }
+            self.eta.prog = Some(packed);
+        }
+        let stale: Vec<usize> = (0..m)
+            .filter(|&j| vms[j].is_some_and(|v| v.fresh || self.eta.bank[j].as_ref() != Some(v)))
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let s0 = rect(&floor::Rect::new(er.x, er.y, 1, er.h));
+        let (h, nb, wb, vr) = (
+            er.h as usize,
+            arena.bank as usize,
+            arena.wide_bank as usize,
+            arena.vr as usize,
+        );
+        // (the seats that go on keep their banks: read back to be put again beside)
+        let keep = (0..m).any(|j| vms[j].is_some() && !stale.contains(&j));
+        let mut narrow = if keep {
+            self.dev.get("vbank", s0, m * nb)?
+        } else {
+            vec![0; h * m * nb]
+        };
+        for &j in &stale {
+            let b = &vms[j]
+                .ok_or("artifact: a stale seat without its draw")?
+                .bank;
+            for row in 0..h {
+                let at = row * m * nb + j * nb;
+                narrow[at..at + b.narrow.len()].copy_from_slice(&b.narrow);
+            }
+        }
+        self.dev.put("vbank", s0, m * nb, &narrow)?;
+        if stale
+            .iter()
+            .any(|&j| vms[j].is_some_and(|v| v.placed.device.wide_bank > 0))
+        {
+            let n = m * wb * vr;
+            let mut wide = if keep {
+                self.dev.get("vwbank", s0, n)?
+            } else {
+                vec![0; h * n]
+            };
+            for &j in &stale {
+                let b = &vms[j]
+                    .ok_or("artifact: a stale seat without its draw")?
+                    .bank;
+                for (row, w) in b.wide.iter().enumerate().take(h) {
+                    let at = row * n + j * wb * vr;
+                    wide[at..at + w.len()].copy_from_slice(w);
+                }
+            }
+            self.dev.put("vwbank", s0, n, &wide)?;
+        }
+        for &j in &stale {
+            self.eta.bank[j] = vms[j].cloned();
+        }
+        Ok(())
     }
 
     /// A ring's first lap's per-layer inputs, each seat's first token's (`pls`).
@@ -535,6 +766,7 @@ impl ArtifactModel {
         force: &[Vec<u32>],
         n: usize,
         stream: &[usize],
+        draw: &[Option<wafer::Draw>],
     ) -> R<Vec<u32>> {
         let m = self.seats();
         if first.len() != m || pos.len() != m || force.len() != m || stream.len() > m {
@@ -547,6 +779,7 @@ impl ArtifactModel {
             return Err(format!("artifact: {n} passes past the ring's {}", self.cap));
         }
         let order = seat_rows(m, stream, n);
+        self.put_draws(draw, pos, stream)?;
         let mut rows = vec![0usize; m];
         for &(j, _) in &order {
             rows[j] += 1;

@@ -23,7 +23,7 @@
 //! keys; `--positions` the positions the program must serve. The plan carries the kernel levers
 //! its program ships with; `build --levers` sets more over them. `--seats N` is `--set SEATS=N`;
 //! `--seats auto` picks the ring with the most seats the memory model fits
-//! ([`kernels_cerebras::compile::search::seats`]); `--link` links the picks in turn until one does.
+//! ([`crate::kernels_cerebras::compile::search::seats`]); `--link` links the picks in turn until one does.
 //!
 //! `build` writes everything the plan builds into `<dir>` (the sources, the artifact), its
 //! kernels the embedded ones unless `--kernels` names a directory. `link` compiles a build
