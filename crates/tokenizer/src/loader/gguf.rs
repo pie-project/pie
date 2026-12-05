@@ -119,10 +119,13 @@ fn pipeline_named(pre: Option<&str>) -> Result<Pipeline> {
     };
     Ok(Pipeline::ByteLevelRegex {
         nfc,
+        collapse_whitespace: false,
+        lowercase: false,
         splitters: vec![Splitter {
             regex: fancy_regex::Regex::new(pattern)?,
             keep_gaps: true,
         }],
         bpe_mode: BpeMode::Merge,
+        end_of_word_suffix: None,
     })
 }

@@ -103,11 +103,14 @@ pub fn from_str(ranks: &str, config_json: &[u8], label: &str) -> Result<Tokenize
         bpe,
         Pipeline::ByteLevelRegex {
             nfc: false,
+            collapse_whitespace: false,
+            lowercase: false,
             splitters: vec![Splitter {
                 regex: split_regex,
                 keep_gaps: true,
             }],
             bpe_mode: BpeMode::PreferWholeToken,
+            end_of_word_suffix: None,
         },
         added_tokens,
     )

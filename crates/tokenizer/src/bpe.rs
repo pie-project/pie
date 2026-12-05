@@ -216,12 +216,17 @@ impl BpeTable {
         self.byte_fallback_ids.iter().all(Option::is_some)
     }
 
+    pub(crate) fn has_any_high_byte_fallback(&self) -> bool {
+        self.byte_fallback_ids[128..].iter().any(Option::is_some)
+    }
+
     pub(crate) fn has_all_byte_atoms(&self) -> bool {
-        // Every byte that can appear in valid UTF-8 (`0x00..=0xBF`, `0xC2..=0xF4`).
-        // Bytes `0xC0`, `0xC1`, and `0xF5..=0xFF` are illegal in UTF-8 and omitted
-        // by UTF-8-trained BPE vocabularies such as GPT-NeoX / Pythia.
-        (0x00u8..=0xBF)
-            .chain(0xC2u8..=0xF4)
+        // Printable ASCII (`0x20..=0x7E`) plus common whitespace (`\t`, `\n`, `\r`).
+        // Corpus-trained byte-level BPE vocabularies (GPT-NeoX / Pythia, Falcon)
+        // omit unused C0 control bytes and bytes illegal in UTF-8 (`0xC0`, `0xC1`, `0xF5..=0xFF`).
+        [0x09u8, 0x0A, 0x0D]
+            .into_iter()
+            .chain(0x20u8..=0x7E)
             .all(|byte| self.bytes_to_id(&[byte]).is_some())
     }
 
@@ -610,6 +615,91 @@ pub(crate) fn bpe_encode_bytes(
     }
 }
 
+pub(crate) fn bpe_encode_bytes_with_suffix(
+    piece: &[u8],
+    suffix: &[u8],
+    bpe: &BpeTable,
+    prefer_whole_token: bool,
+    unk_token_id: Option<TokenId>,
+    out: &mut Vec<TokenId>,
+) {
+    if piece.is_empty() {
+        return;
+    }
+    let n = piece.len();
+    let mut last_buf: SmallVec<[u8; 16]> = SmallVec::with_capacity(1 + suffix.len());
+    last_buf.push(piece[n - 1]);
+    last_buf.extend_from_slice(suffix);
+
+    if n == 1 {
+        match bpe
+            .bytes_to_id(&last_buf)
+            .or_else(|| bpe.bytes_to_id(piece))
+        {
+            Some(id) => out.push(id),
+            None => fallback_into(piece, bpe, false, unk_token_id, out),
+        }
+        return;
+    }
+
+    if prefer_whole_token {
+        let mut whole = Vec::with_capacity(n + suffix.len());
+        whole.extend_from_slice(piece);
+        whole.extend_from_slice(suffix);
+        if let Some(id) = bpe.bytes_to_id(&whole) {
+            out.push(id);
+            return;
+        }
+    }
+
+    let mut initial_ids: SmallVec<[TokenId; 32]> = SmallVec::with_capacity(n);
+    let mut all_resolved = true;
+    for i in 0..n - 1 {
+        match bpe.bytes_to_id(&piece[i..i + 1]) {
+            Some(id) => initial_ids.push(id),
+            None => {
+                all_resolved = false;
+                initial_ids.push(TokenId::MAX);
+            }
+        }
+    }
+    match bpe
+        .bytes_to_id(&last_buf)
+        .or_else(|| bpe.bytes_to_id(&piece[n - 1..n]))
+    {
+        Some(id) => initial_ids.push(id),
+        None => {
+            all_resolved = false;
+            initial_ids.push(TokenId::MAX);
+        }
+    }
+
+    if all_resolved {
+        let merged = bpe_merge(&initial_ids, bpe);
+        out.extend_from_slice(&merged);
+        return;
+    }
+
+    let mut i = 0;
+    while i < n {
+        if initial_ids[i] == TokenId::MAX {
+            fallback_into(&piece[i..i + 1], bpe, false, unk_token_id, out);
+            i += 1;
+        } else {
+            let start = i;
+            while i < n && initial_ids[i] != TokenId::MAX {
+                i += 1;
+            }
+            let seg = &initial_ids[start..i];
+            if seg.len() == 1 {
+                out.push(seg[0]);
+            } else {
+                out.extend_from_slice(&bpe_merge(seg, bpe));
+            }
+        }
+    }
+}
+
 pub(crate) fn bpe_encode_chars(
     piece: &str,
     bpe: &BpeTable,
@@ -690,7 +780,7 @@ fn fallback_into(
     unk_token_id: Option<TokenId>,
     out: &mut Vec<TokenId>,
 ) {
-    if byte_fallback {
+    if byte_fallback && bpe.has_complete_byte_fallback() {
         for &b in bytes {
             if let Some(id) = bpe.byte_fallback(b).or(unk_token_id) {
                 out.push(id);

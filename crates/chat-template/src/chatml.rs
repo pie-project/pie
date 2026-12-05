@@ -87,6 +87,15 @@ impl ChatMLInstruct {
             quiet_header.extend(&gap);
         }
 
+        let (think_open, think_close) = if config.thinking {
+            (
+                vec![special(&tokenizer, THINK_OPEN)?],
+                special(&tokenizer, THINK_CLOSE)?,
+            )
+        } else {
+            (Vec::new(), 0)
+        };
+
         Ok(Self {
             system_prefix: header("system"),
             user_prefix: header("user"),
@@ -95,8 +104,8 @@ impl ChatMLInstruct {
             quiet_header,
             turn_suffix,
             stop_ids,
-            think_open: vec![special(&tokenizer, THINK_OPEN)?],
-            think_close: special(&tokenizer, THINK_CLOSE)?,
+            think_open,
+            think_close,
             tool_response_prefix,
             tool_response_suffix,
             tokenizer,
