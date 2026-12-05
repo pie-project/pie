@@ -1112,7 +1112,7 @@ mod lb1_tests {
             ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("ergo", "ergo-mini-bf16-kv-bf16"),
             ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
-            ("infix1", "infix-v1-mini-bf16-kv-bf16"),
+            ("infix", "infix-v1-mini-bf16-kv-bf16"),
             ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
             ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
