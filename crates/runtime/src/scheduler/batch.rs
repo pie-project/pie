@@ -43,6 +43,10 @@ pub(crate) struct RequestCapacityUsage {
     /// The voxel clips and voxel rows carried in `FireRequest::voxels`.
     pub(crate) clips: usize,
     pub(crate) voxel_rows: usize,
+    /// The recurrent-state snapshots its lanes land inside the fire
+    /// (`Lane::rs_snapshots`): a step lands no more than the engine's body
+    /// holds ([`snapshot_cap`]), else it walks with no recorded body.
+    pub(crate) snapshots: usize,
 }
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
@@ -84,7 +88,20 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         patch_rows,
         clips,
         voxel_rows,
+        snapshots: req
+            .request
+            .lanes
+            .iter()
+            .map(|lane| lane.rs_snapshots.len())
+            .fold(0usize, usize::saturating_add),
     }
+}
+
+/// The snapshots one step lands where its body was recorded
+/// (`EtaCaps::rs_snapshots`); 0, no bound (a scheduler built in a test has
+/// no model).
+fn snapshot_cap() -> usize {
+    crate::model::registered().map_or(0, |model| model.eta_caps().rs_snapshots as usize)
 }
 
 pub(crate) struct AdmissionLimits {
@@ -313,6 +330,8 @@ pub(crate) struct StepGroup {
     patch_rows: usize,
     clips: usize,
     voxel_rows: usize,
+    /// The snapshots its members land: no more than [`snapshot_cap`].
+    snapshots: usize,
     /// Lanes taken, and whether any decodes: a step of prompts only holds
     /// no more than `prefill_lanes`.
     lanes: usize,
@@ -442,6 +461,12 @@ impl StepGroup {
             && (limits.max_voxel_rows == 0
                 || self.forward_requests == 0
                 || self.voxel_rows.saturating_add(usage.voxel_rows) <= limits.max_voxel_rows)
+            // Snapshots past what a body holds would walk the whole step
+            // eagerly: the member goes in a later step instead.
+            && (usage.snapshots == 0
+                || self.forward_requests == 0
+                || self.snapshots.saturating_add(usage.snapshots) <= snapshot_cap()
+                || snapshot_cap() == 0)
     }
 
     /// Whether a step holding `request` too keeps its members' replay
@@ -501,6 +526,7 @@ impl StepGroup {
         self.patch_rows = self.patch_rows.saturating_add(usage.patch_rows);
         self.clips = self.clips.saturating_add(usage.clips);
         self.voxel_rows = self.voxel_rows.saturating_add(usage.voxel_rows);
+        self.snapshots = self.snapshots.saturating_add(usage.snapshots);
         if self.replay_rungs.is_none() {
             self.replay_rungs.clone_from(&request.request.replay_rungs);
         }
