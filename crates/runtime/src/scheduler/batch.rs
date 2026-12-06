@@ -402,6 +402,13 @@ impl StepGroup {
             return false;
         }
         let usage = request_capacity_usage(request, page_size);
+        // A member carrying images takes a step of its own: the engine
+        // replays a recorded body only for a lone one-image fire, and walks
+        // a step mixing images with other members eagerly, every lane in it
+        // waiting out the slower step.
+        if usage.images > 0 || self.images > 0 {
+            return false;
+        }
         // Prompts only, past what the engine carries a body for: refused
         // until a decoding lane joins.
         let lanes = self.lanes.saturating_add(request.request.lanes.len());
@@ -1589,10 +1596,10 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_past_the_image_or_patch_row_ceiling_splits_across_steps() {
+    fn a_burst_of_image_requests_takes_a_step_each() {
         // 20 single-image requests (64 patch rows each) arriving in one burst
-        // against a 16-image / 1024-patch-row seat: step 1 closes at 16 images
-        // (1024 rows), step 2 carries the remaining 4 images (256 rows).
+        // against a 16-image / 1024-patch-row seat: each takes a step alone
+        // (the engine replays a body only for a lone one-image fire).
         let burst: Vec<Box<PendingRequest>> = (0..20u64)
             .map(|i| pending(media_request(vec![64], 16, i as u32), InstanceId(i + 1)))
             .collect();
@@ -1606,7 +1613,7 @@ mod tests {
         };
         let (frame, _) =
             build_frame_submission(vec![burst], limits, 16, &SchedulerStats::default());
-        assert_eq!(frame.steps.len(), 2, "20 images split across 2 steps");
+        assert_eq!(frame.steps.len(), 20, "20 images take 20 steps");
         let step_counts: Vec<(usize, u32)> = frame
             .steps
             .iter()
@@ -1626,22 +1633,21 @@ mod tests {
                 (imgs, rows)
             })
             .collect();
-        assert_eq!(step_counts, vec![(16, 1024), (4, 256)]);
+        assert_eq!(step_counts, vec![(1, 64); 20]);
 
-        // Patch-row bound tighter than image count: 5 requests x 300 patch rows
-        // against max_images=16, max_patch_rows=1024 -> 3 (900 rows) + 2 (600 rows).
+        // 5 requests x 300 patch rows: a step each.
         let wide_burst: Vec<Box<PendingRequest>> = (0..5u64)
             .map(|i| pending(media_request(vec![300], 16, i as u32), InstanceId(100 + i)))
             .collect();
         let (wide_frame, _) =
             build_frame_submission(vec![wide_burst], limits, 16, &SchedulerStats::default());
-        assert_eq!(wide_frame.steps.len(), 2);
+        assert_eq!(wide_frame.steps.len(), 5);
         let wide_rows: Vec<u32> = wide_frame
             .steps
             .iter()
             .map(|s| s.submission.media.iter().map(|m| m.payload_rows()).sum())
             .collect();
-        assert_eq!(wide_rows, vec![900, 600]);
+        assert_eq!(wide_rows, vec![300; 5]);
 
         // Voxel clips and voxel rows split identically.
         let voxel_burst: Vec<Box<PendingRequest>> = (0..5u64)
