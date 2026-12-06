@@ -1357,6 +1357,30 @@ def _dense_bidirectional(call, dev):
     if q_rows <= 0 or num_segments <= 0:
         return None
     sm_scale = call.attr("sm_scale", 0.0)
+    # Flash style on the tensor cores (`dense_bidirectional_mma`): 64 rows of
+    # a head a block, 16 a warp, bf16 `mma.sync` for `Q Kᵀ` and `P V`. Up to
+    # 96 columns, in pairs; its output may differ from the kernels below in a
+    # last bf16 bit (P rounds to bf16 before `P V`).
+    if head_dim <= 96 and head_dim % 2 == 0 and dev.sm_major >= 8:
+        return launch(
+            source = "cuda/attn/dense.cu",
+            entry = "::pie::attn::dense_bidirectional_mma<{}>".format(head_dim),
+            grid = [(q_rows + 63) // 64, num_q_heads, 1],
+            block = [128, 1, 1],
+            smem = 0,
+            args = [
+                IN("q", offset = False),
+                IN("k", offset = False),
+                IN("v", offset = False),
+                OUT("o", offset = False),
+                IN("segments", offset = False),
+                i32_val(num_segments),
+                i32_val(num_q_heads),
+                i32_val(num_kv_heads),
+                i32_val(q_rows),
+                f32_val(sm_scale),
+            ],
+        )
     # A thread a (row, warp) of the kernel below, its answer bit for bit
     # (`dense_bidirectional_rows`): 32 rows of a head a block, sharing each
     # key tile. Its accumulators sit in registers: up to 96 columns, in pairs.

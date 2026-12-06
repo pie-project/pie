@@ -1,5 +1,6 @@
 #include "prim/device.cuh"
 #include "prim/voxels.cuh"
+#include "prim/mma.cuh"
 
 namespace pie::attn {
 
@@ -183,6 +184,14 @@ __device__ __forceinline__ void span_of(
 
 __device__ __forceinline__ float lo_f32(unsigned w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float hi_f32(unsigned w) { return __uint_as_float(w & 0xffff0000u); }
+
+// 2^x by the SFU, -inf to 0.
+__device__ __forceinline__ float ex2(float x)
+{
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 }
 
@@ -412,6 +421,340 @@ __global__ __launch_bounds__(128) void dense_bidirectional_rows(
             sum += merge[((w - 1) * ROWS + lane) * STATE + 2 + d] * scale[w];
         }
         out[d] = f32_to_bf16(sum * inv);
+    }
+}
+
+// The same attention on the tensor cores, flash style: a block takes 64 rows
+// of one head, a warp 16 of them, and walks its rows' keys 64 (48 past 80
+// columns) at a time through shared memory, double buffered by `cp.async`. `Q Kᵀ` and `P V` are bf16 `mma.sync` tiles with f32
+// accumulators, the softmax online in f32 (base 2) between them; the columns
+// pad to a multiple of 16 with zeros. P rounds to bf16 for `P V`, as flash
+// attention rounds it, so an output may differ from the kernels above in its
+// last bit. A row's keys are its segment's; a key tile holds the union of the
+// block's rows' segments and each row masks what is not its own.
+template <int HD>
+__global__ __launch_bounds__(128) void dense_bidirectional_mma(
+    const bf16* __restrict__ q,
+    const bf16* __restrict__ k,
+    const bf16* __restrict__ v,
+    bf16* __restrict__ o,
+    const i32* __restrict__ segments,
+    int num_segments,
+    int num_q_heads,
+    int num_kv_heads,
+    int q_rows,
+    float sm_scale)
+{
+    using namespace dense_rows;
+    constexpr int WARPS = 4;
+    constexpr int ROWS = 16 * WARPS;
+    constexpr int D = (HD + 15) / 16 * 16;
+    // Key tiles of 32, as many stages of K and V as 48 KiB of static shared
+    // memory holds: three tiles in flight while a fourth is used.
+    constexpr int KEYS = 32;
+    constexpr int KSTEPS = D / 16;
+    constexpr int DTILES = D / 8;
+    constexpr int LD = D + 8;
+    constexpr int STAGES = D <= 80 ? 4 : 3;
+    constexpr int TILE = KEYS * LD;
+    static_assert(HD % 2 == 0, "columns load in pairs");
+
+    __shared__ __align__(16) bf16 k_s[STAGES * TILE];
+    __shared__ __align__(16) bf16 v_s[STAGES * TILE];
+    __shared__ int block_span[2];
+
+    const float neg_inf = __int_as_float(0xff800000u);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int head = static_cast<int>(blockIdx.y);
+    const int q0 = static_cast<int>(blockIdx.x) * ROWS;
+    const int group = num_q_heads / num_kv_heads;
+    const int kv_head = head / group;
+    const long long q_stride = static_cast<long long>(num_q_heads) * HD;
+    const long long kv_stride = static_cast<long long>(num_kv_heads) * HD;
+
+    if (tid == 0) {
+        const int first = segments[0];
+        const int total = segments[num_segments];
+        const int lo_row = max(q0, first);
+        const int hi_row = min(q0 + ROWS, min(total, q_rows)) - 1;
+        int kb = 0;
+        int ke = 0;
+        if (lo_row <= hi_row) {
+            int e0;
+            int b1;
+            span_of(segments, num_segments, lo_row, kb, e0);
+            span_of(segments, num_segments, hi_row, b1, ke);
+        }
+        block_span[0] = kb;
+        block_span[1] = ke;
+    }
+
+    // This thread's two rows: g and g + 8 of its warp's 16.
+    int row[2];
+    int begin[2];
+    int end[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        row[h] = q0 + warp * 16 + g + 8 * h;
+        begin[h] = -1;
+        end[h] = -1;
+        if (row[h] < q_rows) {
+            span_of(segments, num_segments, row[h], begin[h], end[h]);
+        }
+    }
+    // The warp's keys: the union of its rows' segments.
+    int warp_begin = 0x7fffffff;
+    int warp_end = -1;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        if (end[h] > begin[h]) {
+            warp_begin = min(warp_begin, begin[h]);
+            warp_end = max(warp_end, end[h]);
+        }
+    }
+    // And the keys every one of its rows takes: no mask there.
+    int whole_begin = end[0] > begin[0] && end[1] > begin[1] ? max(begin[0], begin[1]) : 0x7fffffff;
+    int whole_end = end[0] > begin[0] && end[1] > begin[1] ? min(end[0], end[1]) : -1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        warp_begin = min(warp_begin, __shfl_xor_sync(0xffffffffu, warp_begin, off));
+        warp_end = max(warp_end, __shfl_xor_sync(0xffffffffu, warp_end, off));
+        whole_begin = max(whole_begin, __shfl_xor_sync(0xffffffffu, whole_begin, off));
+        whole_end = min(whole_end, __shfl_xor_sync(0xffffffffu, whole_end, off));
+    }
+
+    // Q's A fragments, zero past the row's columns and for rows without keys.
+    unsigned qa[KSTEPS][4];
+#pragma unroll
+    for (int ks = 0; ks < KSTEPS; ++ks) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int h = r & 1;
+            const int c = ks * 16 + 2 * t + 8 * (r >> 1);
+            unsigned w = 0u;
+            if (c < HD && end[h] > begin[h]) {
+                w = *reinterpret_cast<const unsigned*>(
+                    q + static_cast<long long>(row[h]) * q_stride + static_cast<long long>(head) * HD + c);
+            }
+            qa[ks][r] = w;
+        }
+    }
+
+    // The padding columns stay zero in every stage.
+    if (D > HD) {
+        for (int i = tid; i < STAGES * KEYS * (D - HD); i += WARPS * 32) {
+            const int key = i / (D - HD);
+            const int c = HD + i - key * (D - HD);
+            k_s[key * LD + c] = f32_to_bf16(0.f);
+            v_s[key * LD + c] = f32_to_bf16(0.f);
+        }
+    }
+
+    float acc[DTILES][4];
+#pragma unroll
+    for (int dt = 0; dt < DTILES; ++dt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            acc[dt][e] = 0.f;
+        }
+    }
+    float running_max[2] = {neg_inf, neg_inf};
+    float running_sum[2] = {0.f, 0.f};
+    const float scale_log2 = sm_scale * 1.4426950408889634f;
+
+    __syncthreads();
+    const int kb = block_span[0];
+    const int ke = block_span[1];
+
+    // Keys base .. base + KEYS - 1 into stage `s`, zero past `ke`, by `cp.async`.
+    auto load = [&](int base, int s) {
+        bf16* ks_ = k_s + s * TILE;
+        bf16* vs_ = v_s + s * TILE;
+        if constexpr (HD % 8 == 0) {
+            constexpr int CHUNKS = HD / 8;
+            for (int i = tid; i < KEYS * CHUNKS; i += WARPS * 32) {
+                const int key = i / CHUNKS;
+                const int c = (i - key * CHUNKS) * 8;
+                const int j = base + key;
+                const bool in = j < ke;
+                const long long at = static_cast<long long>(in ? j : kb) * kv_stride
+                    + static_cast<long long>(kv_head) * HD + c;
+                const int bytes = in ? 16 : 0;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(ks_ + key * LD + c)),
+                             "l"(k + at), "r"(bytes));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(vs_ + key * LD + c)),
+                             "l"(v + at), "r"(bytes));
+            }
+        } else {
+            constexpr int PAIRS = HD / 2;
+            for (int i = tid; i < KEYS * PAIRS; i += WARPS * 32) {
+                const int key = i / PAIRS;
+                const int c = (i - key * PAIRS) * 2;
+                const int j = base + key;
+                const bool in = j < ke;
+                const long long at = static_cast<long long>(in ? j : kb) * kv_stride
+                    + static_cast<long long>(kv_head) * HD + c;
+                const int bytes = in ? 4 : 0;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_addr(ks_ + key * LD + c)),
+                             "l"(k + at), "r"(bytes));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_addr(vs_ + key * LD + c)),
+                             "l"(v + at), "r"(bytes));
+            }
+        }
+    };
+
+    // Tile `i` lands in stage i % STAGES, STAGES - 1 tiles ahead of its use;
+    // a group is committed for every tile, empty past the last.
+    const int tiles = ke > kb ? (ke - kb + KEYS - 1) / KEYS : 0;
+#pragma unroll
+    for (int i = 0; i < STAGES - 1; ++i) {
+        if (i < tiles) {
+            load(kb + i * KEYS, i);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    for (int it = 0; it < tiles; ++it) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 2));
+        // Every warp is past tile it - 1: its stage takes tile it + STAGES - 1.
+        __syncthreads();
+        if (it + STAGES - 1 < tiles) {
+            load(kb + (it + STAGES - 1) * KEYS, (it + STAGES - 1) % STAGES);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        const int base = kb + it * KEYS;
+        const int stage = it % STAGES;
+        const bf16* ks_ = k_s + stage * TILE;
+        const bf16* vs_ = v_s + stage * TILE;
+
+        if (base < warp_end && base + KEYS > warp_begin) {
+            // S = Q Kᵀ over the tile's 64 keys, 8 at a time.
+            float s[KEYS / 8][4];
+#pragma unroll
+            for (int nt = 0; nt < KEYS / 8; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    s[nt][e] = 0.f;
+                }
+                // K's B fragments by `ldmatrix`, two column steps a load.
+                const bf16* kr = ks_ + (nt * 8 + (lane & 7)) * LD + (lane >> 3) * 8;
+#pragma unroll
+                for (int kk = 0; kk + 1 < KSTEPS; kk += 2) {
+                    unsigned r[4];
+                    ldmatrix_x4(r, kr + kk * 16);
+                    const unsigned b0[2] = {r[0], r[1]};
+                    const unsigned b1[2] = {r[2], r[3]};
+                    mma_m16n8k16(s[nt], qa[kk], b0);
+                    mma_m16n8k16(s[nt], qa[kk + 1], b1);
+                }
+                if constexpr (KSTEPS % 2 == 1) {
+                    unsigned b[2];
+                    ldmatrix_x2(b, ks_ + (nt * 8 + (lane & 7)) * LD + (KSTEPS - 1) * 16 + ((lane >> 3) & 1) * 8);
+                    mma_m16n8k16(s[nt], qa[KSTEPS - 1], b);
+                }
+            }
+            // Scale to base 2, mask the keys not of each row's segment.
+            float tile_max[2] = {neg_inf, neg_inf};
+            if (base >= whole_begin && base + KEYS <= whole_end) {
+#pragma unroll
+                for (int nt = 0; nt < KEYS / 8; ++nt) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        s[nt][e] *= scale_log2;
+                        tile_max[e >> 1] = fmaxf(tile_max[e >> 1], s[nt][e]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < KEYS / 8; ++nt) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int h = e >> 1;
+                        const int j = base + nt * 8 + 2 * t + (e & 1);
+                        const bool in = j >= begin[h] && j < end[h];
+                        s[nt][e] = in ? s[nt][e] * scale_log2 : neg_inf;
+                        tile_max[h] = fmaxf(tile_max[h], s[nt][e]);
+                    }
+                }
+            }
+            float shift[2];
+            float rescale[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                tile_max[h] = fmaxf(tile_max[h], __shfl_xor_sync(0xffffffffu, tile_max[h], 1));
+                tile_max[h] = fmaxf(tile_max[h], __shfl_xor_sync(0xffffffffu, tile_max[h], 2));
+                const float widened = fmaxf(running_max[h], tile_max[h]);
+                shift[h] = widened == neg_inf ? 0.f : widened;
+                rescale[h] = dense_rows::ex2(running_max[h] - shift[h]);
+                running_max[h] = widened;
+            }
+            float tile_sum[2] = {0.f, 0.f};
+#pragma unroll
+            for (int nt = 0; nt < KEYS / 8; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int h = e >> 1;
+                    s[nt][e] = dense_rows::ex2(s[nt][e] - shift[h]);
+                    tile_sum[h] += s[nt][e];
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                running_sum[h] = running_sum[h] * rescale[h] + tile_sum[h];
+            }
+#pragma unroll
+            for (int dt = 0; dt < DTILES; ++dt) {
+                acc[dt][0] *= rescale[0];
+                acc[dt][1] *= rescale[0];
+                acc[dt][2] *= rescale[1];
+                acc[dt][3] *= rescale[1];
+            }
+            // O += P V, 16 keys a step; V's B fragments by `ldmatrix.trans`.
+#pragma unroll
+            for (int kk = 0; kk < KEYS / 16; ++kk) {
+                const unsigned a[4] = {
+                    pack_bf16x2(s[2 * kk][0], s[2 * kk][1]),
+                    pack_bf16x2(s[2 * kk][2], s[2 * kk][3]),
+                    pack_bf16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                    pack_bf16x2(s[2 * kk + 1][2], s[2 * kk + 1][3]),
+                };
+                const bf16* vr = vs_ + (kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LD + (lane >> 4) * 8;
+#pragma unroll
+                for (int dp = 0; dp < DTILES / 2; ++dp) {
+                    unsigned r[4];
+                    ldmatrix_x4_trans(r, vr + dp * 16);
+                    const unsigned b0[2] = {r[0], r[1]};
+                    const unsigned b1[2] = {r[2], r[3]};
+                    mma_m16n8k16(acc[2 * dp], a, b0);
+                    mma_m16n8k16(acc[2 * dp + 1], a, b1);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        running_sum[h] += __shfl_xor_sync(0xffffffffu, running_sum[h], 1);
+        running_sum[h] += __shfl_xor_sync(0xffffffffu, running_sum[h], 2);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        if (row[h] >= q_rows) {
+            continue;
+        }
+        const float inv = running_sum[h] > 0.f ? 1.f / running_sum[h] : 0.f;
+        unsigned* out = reinterpret_cast<unsigned*>(
+            o + static_cast<long long>(row[h]) * q_stride + static_cast<long long>(head) * HD);
+#pragma unroll
+        for (int dt = 0; dt < DTILES; ++dt) {
+            const int c = dt * 8 + 2 * t;
+            if (c < HD) {
+                out[c >> 1] = pack_bf16x2(acc[dt][2 * h] * inv, acc[dt][2 * h + 1] * inv);
+            }
+        }
     }
 }
 

@@ -4162,11 +4162,11 @@ kernel(
             ],
         );
 
-        // 2. attn.dense — a thread a row up to 96 columns, the warp-a-row
-        // kernel's stamps 128 and 256 past it
+        // 2. attn.dense — the tensor-core kernel up to 96 columns, the
+        // warp-a-row kernel's stamps 128 and 256 past it
         for (hd, entry) in [
-            (48u32, "::pie::attn::dense_bidirectional_rows<48>"),
-            (72, "::pie::attn::dense_bidirectional_rows<72>"),
+            (48u32, "::pie::attn::dense_bidirectional_mma<48>"),
+            (72, "::pie::attn::dense_bidirectional_mma<72>"),
             (128, "::pie::attn::dense_bidirectional<128, 4>"),
             (192, "::pie::attn::dense_bidirectional<256, 4>"),
         ] {
