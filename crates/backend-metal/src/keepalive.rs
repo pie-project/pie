@@ -43,7 +43,9 @@ impl KeepAlive {
     }
 
     /// A fire the device runs from its encoding to its harvest: the spin
-    /// stands aside meanwhile, so it fills the device's idle gaps only.
+    /// paces itself to one a linger meanwhile, so it neither crowds the
+    /// fire's work nor leaves the device idle while the fire waits on the
+    /// host.
     pub fn begin(&self) {
         self.busy.fetch_add(1, Ordering::Relaxed);
     }
@@ -99,6 +101,7 @@ impl KeepAlive {
             .name("pie-metal-keepalive".to_string())
             .spawn(move || {
                 let carry = carry;
+                let mut spun_t = 0u64;
                 loop {
                     if stop_t.load(Ordering::Relaxed) {
                         break;
@@ -109,10 +112,19 @@ impl KeepAlive {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         continue;
                     }
-                    if busy_t.load(Ordering::Relaxed) > 0 {
-                        std::thread::sleep(std::time::Duration::from_micros(20));
+                    // A fire's encoding waits on the host as well as the
+                    // device (a peer's hidden state, the routing read back,
+                    // the experts filled from the file), the device idle the
+                    // while: the spin paces itself then rather than stands
+                    // aside, one spin a linger, so a fire waiting past a
+                    // second never finds the working set unwired.
+                    if busy_t.load(Ordering::Relaxed) > 0
+                        && now.saturating_sub(spun_t) < linger
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                         continue;
                     }
+                    spun_t = now;
                     let spun = objc2::rc::autoreleasepool(|_| {
                         let Some(buffer) = carry.queue.commandBuffer() else {
                             return false;
