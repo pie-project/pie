@@ -36,6 +36,8 @@ impl Done {
             beam_common: Vec::new(),
             wrote: self.wrote.clone(),
             faulted: self.faulted.clone(),
+            next_tokens: Vec::new(),
+            outbound_cells: Vec::new(),
         };
         match &self.fed {
             Some(fed) => engine::StepOutcome {
@@ -57,6 +59,7 @@ impl Done {
             wrote: self.wrote.clone(),
             faulted: self.faulted.clone(),
             next_tokens: Vec::new(),
+            outbound_cells: Vec::new(),
         };
         match self.fed.clone() {
             None => then(self, outcome),
