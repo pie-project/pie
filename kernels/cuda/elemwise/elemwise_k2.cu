@@ -557,6 +557,116 @@ extern "C" __global__ void pie_layernorm_bf16(
     }
 }
 
+// 7a. Warp-per-row fast path for `fused.layernorm`: bf16 rows of width % 8 == 0
+// and width <= 8 * 8 * 32 (2048). One read of the row held in registers, two
+// warp-shuffle reductions, no block barriers; a block carries blockDim.x / 32 rows.
+// Narrow rows (vision towers at 144..1152 channels over tens of thousands of
+// tokens) otherwise leave most of a 256-thread block idle behind two
+// block-wide reductions per row.
+extern "C" __global__ void pie_layernorm_warp_bf16(
+    const pie::bf16* __restrict__ x,
+    const void* __restrict__ weight,
+    const void* __restrict__ bias,
+    pie::bf16* __restrict__ y,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t live_rows_fallback,
+    uint32_t width,
+    float eps,
+    uint32_t has_weight,
+    uint32_t has_bias,
+    uint32_t weight_is_f32,
+    uint32_t bias_is_f32
+) {
+    constexpr int VMAX = 8;  // uint4 (8 x bf16) per lane
+    uint32_t live_rows, row_offset;
+    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= live_rows) return;
+    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const bool use_w = has_weight && weight != nullptr;
+    const bool use_b = has_bias && bias != nullptr;
+    if (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) != 0u) {
+        // Unaligned planes: the same row, scalar, three reads.
+        const pie::bf16* xr = x + base;
+        pie::bf16* yr = y + base;
+        float s = 0.0f;
+        for (uint32_t c = lane; c < width; c += 32u) s += pie::bf16_to_f32(xr[c]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        const float m = s / static_cast<float>(width);
+        float q = 0.0f;
+        for (uint32_t c = lane; c < width; c += 32u) {
+            const float d = pie::bf16_to_f32(xr[c]) - m;
+            q = fmaf(d, d, q);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+        const float is = rsqrtf(q / static_cast<float>(width) + eps);
+        for (uint32_t c = lane; c < width; c += 32u) {
+            float r = (pie::bf16_to_f32(xr[c]) - m) * is;
+            if (use_w) r *= load_bf16_or_f32(weight, c, weight_is_f32);
+            if (use_b) r += load_bf16_or_f32(bias, c, bias_is_f32);
+            yr[c] = pie::f32_to_bf16(r);
+        }
+        return;
+    }
+    const uint4* xv = reinterpret_cast<const uint4*>(x + base);
+    uint4* yv = reinterpret_cast<uint4*>(y + base);
+    const uint32_t vecs = width >> 3;
+
+    float v[VMAX][8];
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < VMAX; ++j) {
+        const uint32_t i = lane + 32u * j;
+        if (i < vecs) {
+            const uint4 q = xv[i];
+            const pie::bf16* p = reinterpret_cast<const pie::bf16*>(&q);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                v[j][e] = pie::bf16_to_f32(p[e]);
+                sum += v[j][e];
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float mean = sum / static_cast<float>(width);
+
+    float var = 0.0f;
+#pragma unroll
+    for (int j = 0; j < VMAX; ++j) {
+        if (lane + 32u * j < vecs) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float d = v[j][e] - mean;
+                var = fmaf(d, d, var);
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) var += __shfl_xor_sync(0xffffffffu, var, o);
+    const float inv_std = rsqrtf(var / static_cast<float>(width) + eps);
+
+#pragma unroll
+    for (int j = 0; j < VMAX; ++j) {
+        const uint32_t i = lane + 32u * j;
+        if (i < vecs) {
+            const uint32_t c0 = i << 3;
+            pie::bf16 o8[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float r = (v[j][e] - mean) * inv_std;
+                if (use_w) r *= load_bf16_or_f32(weight, c0 + e, weight_is_f32);
+                if (use_b) r += load_bf16_or_f32(bias, c0 + e, bias_is_f32);
+                o8[e] = pie::f32_to_bf16(r);
+            }
+            yv[i] = *reinterpret_cast<const uint4*>(o8);
+        }
+    }
+}
+
 // 8a. Multi-warp-per-block vectorized fast path for `fused.rmsnorm_gated`
 // (head_dim <= 256, head_dim % 4 == 0): 8 warps (256 threads) per CTA, 1 warp
 // per (row, head), float4/uint2 loads & stores, zero __syncthreads().

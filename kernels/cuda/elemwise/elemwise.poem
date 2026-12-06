@@ -389,6 +389,28 @@ def _layernorm_bf16(call, dev):
     w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
     b_f32 = 1 if (has_b and call.dtype("bias") == dtype.f32) else 0
     eps = call.attr("eps", 1e-5)
+    if w % 8 == 0 and w <= 576:
+        rows_per_cta = 8
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_layernorm_warp_bf16",
+            grid = [(call.bucket_rows + rows_per_cta - 1) // rows_per_cta, 1, 1],
+            block = [rows_per_cta * 32, 1, 1],
+            args = [
+                IN("x"),
+                IN("weight", offset = False) if has_w else NULL_PTR,
+                IN("bias", offset = False) if has_b else NULL_PTR,
+                OUT("y"),
+                WINDOW,
+                LIVE_ROWS,
+                w,
+                eps,
+                has_w,
+                has_b,
+                w_f32,
+                b_f32,
+            ],
+        )
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_layernorm_bf16",
