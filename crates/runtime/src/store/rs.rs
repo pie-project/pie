@@ -1500,6 +1500,24 @@ impl RsStore {
         self.fork(ws).map(Some)
     }
 
+    /// Whether a checkpoint is taken now: a checkpoint is cache, and its
+    /// set's next write copies the state it shares to a fresh record. Taken
+    /// only while the device holds a free record for that copy beyond the
+    /// copies already owed (a record each that two or more hold), so cache
+    /// never leaves running work short of a record: under that pressure the
+    /// state is written in place and nothing is kept.
+    pub fn checkpoint_room(&self) -> bool {
+        if self.slots.capacity() == 0 {
+            return true;
+        }
+        let owed = self
+            .refs
+            .iter()
+            .filter(|&(&id, &count)| count > 1 && !self.is_page(id) && !self.is_host(id))
+            .count();
+        self.slots.available() > owed
+    }
+
     /// Keeps `snapshot`, a hidden working set no process holds, as `key`.
     pub fn keep(&mut self, snapshot: RsWorkingSetId, key: Hash256, owner: Option<ProcessId>) {
         let kept = RsCheckpoint {

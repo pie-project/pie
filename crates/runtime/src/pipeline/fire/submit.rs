@@ -1681,6 +1681,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     kv: ws.id,
                     rs,
                     snapshot,
+                    declined: false,
                     pages,
                     key: keys[pages as usize - 1],
                 }
