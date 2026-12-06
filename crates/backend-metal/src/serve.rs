@@ -821,6 +821,35 @@ impl Shell {
     }
 }
 
+/// Sets each cache's floor to the one `recipe` states for its shape: the
+/// rows one fire of the load's ruled top reads. A shape `recipe` lays out
+/// otherwise (its slot or atoms moved) keeps the floor it was placed with.
+fn refloor_caches(
+    caches: &mut [crate::store::streamed::Cache],
+    trace: &Trace,
+    recipe: &poem_compiler::chunk::ChunkRecipe,
+) {
+    let shapes = crate::store::streamed::Shape::of(trace, recipe);
+    for cache in caches {
+        let Some(now) = shapes.iter().find(|shape| shape.id == cache.shape.id) else {
+            continue;
+        };
+        if now.kind == cache.shape.kind
+            && now.slot_bytes == cache.shape.slot_bytes
+            && now.count == cache.shape.count
+            && now.floor != cache.shape.floor
+        {
+            tracing::info!(
+                "{}: floor {} slots at the ruled top, {} as asked",
+                cache.shape.name,
+                now.floor,
+                cache.shape.floor
+            );
+            cache.shape.floor = now.floor;
+        }
+    }
+}
+
 /// What a load placed before its top rung is ruled, which a load narrowed
 /// to the ruled top keeps: the weights do not depend on the fire's size.
 struct Placed {
@@ -1308,11 +1337,21 @@ impl PreparedLoad<'_> {
             mut weights,
             ane,
             recipe,
-            weight_caches,
+            mut weight_caches,
         } = match placed {
             Some(placed) => placed,
             None => place_weights(&device, &chip, &boot, &budgets, ane_cache.as_deref())?,
         };
+        // Narrowed to the ruled top, the weights stay where they were placed,
+        // but a cache's floor is the rows one fire reads: the fire the load
+        // now serves, not the one it asked before the top was ruled. A token
+        // table's floor (and ring, and its share of the pool's loan) grows
+        // with the fire's tokens.
+        if ruled.is_some() {
+            let narrowed =
+                crate::chunks::recipe_near(&boot.trace, &budgets, boot.residency.chunk_bytes())?;
+            refloor_caches(&mut weight_caches, &boot.trace, &narrowed);
+        }
 
         // The kv pool and the recurrent-state buffers beside it: both are
         // wired for the life of the load, in what the device's measured
