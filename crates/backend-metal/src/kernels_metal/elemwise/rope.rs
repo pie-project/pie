@@ -204,14 +204,20 @@ pub fn full(
     interleaved: bool,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
-    if interleaved {
-        return Err(refuse(
-            OP,
-            "interleaved pairs are stated, and every neox arm rotates halves",
-        ));
-    }
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
     let base = theta.log2();
+    if interleaved {
+        // The ramped arm turns adjacent pairs; a factor of one leaves every
+        // frequency where the plain rotation puts it.
+        let ramp = Ramp {
+            factor: 1.0,
+            low_dim: 0.0,
+            high_dim: 0.0,
+            mscale: 1.0,
+        };
+        rotate_ramped(ctx, OP, q, positions, base, head_dim, ramp, true)?;
+        return rotate_ramped(ctx, OP, k, positions, base, head_dim, ramp, true);
+    }
     let span = head_dim / 2;
     rotate(ctx, OP, q, positions, base, head_dim, head_dim, span)?;
     rotate(ctx, OP, k, positions, base, head_dim, head_dim, span)
