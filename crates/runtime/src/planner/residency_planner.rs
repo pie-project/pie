@@ -1910,6 +1910,22 @@ impl ResidencyPlanner {
                 inner.to_end.peak(),
             )
         });
+        // In a shared pool a lane's state takes chunks its kv would take:
+        // its state, as pages, adds to its kv, and the pages hold no more
+        // lanes than that sum fits (each pool counted alone held every
+        // chunk, and the bound came out near twice what the device holds).
+        let lanes = match peak {
+            Some((kv, rs)) => {
+                let state = self.port.rs_as_pages(rs);
+                if state > 0 {
+                    let shared = u64::from(kv_total) / u64::from(kv.saturating_add(state).max(1));
+                    lanes.map(|lanes| lanes.min(shared))
+                } else {
+                    lanes
+                }
+            }
+            None => lanes,
+        };
         // Told when it moves, not at every read.
         static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
         let now = lanes.unwrap_or(u64::MAX - 1);
