@@ -581,7 +581,12 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
         .normalizer
         .as_ref()
         .context("missing Prepend + Replace normalizer")?;
-    let mut normalizers = sequence_children(normalizer, "normalizers")?;
+    // A lone Replace is the one-node sequence `[Replace]`.
+    let mut normalizers = if node_type(normalizer) == "Replace" {
+        vec![normalizer]
+    } else {
+        sequence_children(normalizer, "normalizers")?
+    };
     if normalizers
         .first()
         .is_some_and(|n| node_type(n) == "Precompiled")

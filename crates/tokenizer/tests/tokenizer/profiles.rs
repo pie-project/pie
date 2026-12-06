@@ -58,6 +58,7 @@ fn profiles_every_case() {
     glm_and_nemotron_ignore_merges_are_exact();
     deepseek_multi_regex_profile_is_exact();
     gpt2_standalone_byte_level_and_legacy_model_type_are_exact();
+    a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
     falcon_punctuation_digits_byte_level_profile_is_exact();
     clip_end_of_word_suffix_and_normalizer_profile_is_exact();
     chatterbox_whitespace_char_bpe_profile_is_exact();
@@ -347,6 +348,12 @@ fn gemma_byte_fallback_profile_is_exact() {
 
     let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
     assert_eq!(pie.decode(&[0xE5 + 6, 0x8F + 6], Specials::Keep), "��");
+}
+
+fn a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact() {
+    let mut tokenizer = gemma_json();
+    tokenizer["pre_tokenizer"] = serde_json::Value::Null;
+    assert_exact(&tokenizer, &["a b", "a  b ", "叫", "<special>a b"]);
 }
 
 fn grammar_bytes_are_decoder_aware_and_exclude_specials() {
