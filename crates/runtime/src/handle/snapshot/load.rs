@@ -159,7 +159,7 @@ pub(in crate::handle) async fn load(
         }
     };
     let rs = match &manifest.state {
-        Some(saved) => match load_state(engine, saved, &state_bytes, grant.as_mut()).await {
+        Some(saved) => match load_state(engine, saved, state_bytes, grant.as_mut()).await {
             Ok(rs) => Some(rs),
             Err(error) => {
                 free(slots);
@@ -216,7 +216,7 @@ pub(in crate::handle) async fn load(
 async fn load_state(
     engine: usize,
     saved: &SavedState,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     mut grant: Option<&mut AllocationGrant>,
 ) -> Result<RsWorkingSet, HandleError> {
     let stores = store_registry::get(0, engine);
@@ -270,7 +270,7 @@ async fn load_state(
                 engine,
                 device.unwrap_or(MemoryDomain::HostPinned),
                 refs,
-                bytes.to_vec(),
+                bytes,
             )
             .await
         }

@@ -135,12 +135,12 @@ async def t_evict(c, prog, whole):
     # A peer's restore moved pages under `pair`, which wakes with nothing owed.
     r3 = await run(c, prog, pair, [first[-1]], 20, drawn=12)
     check("nor does the pair lose it", r3 == r)
-    for h in hogs + [w, fk2, pair]: await h.close()
     if METAL and not st["resident"]:
         loaded = await c.load_snapshot("disk/one")
         rest = await run(c, prog, loaded, [first[-1]], 20, drawn=12)
-        check("a snapshot of a disk-parked set resumes exactly", first + rest == whole)
+        check("a snapshot of a disk-parked set resumes exactly", rest == r)
         await loaded.close(); await c.delete_snapshot("disk/one")
+    for h in hogs + [w, fk2, pair]: await h.close()
 
 async def t_quota(c, prog, whole):
     # Past the host tier (--host-budget) the host is short: with no worker
@@ -223,12 +223,13 @@ async def t_snapshot(c, prog, whole):
     saved = await w.save("s/one"); check("a save says what it kept", saved["tokens"] == (await w.stat())["tokens"], str(saved))
     second = await run(c, prog, w, [first[-1]], 8, drawn=12)
     await w.save("s/two")
+    expected = await run(c, prog, w, [second[-1]], 12, drawn=20)
     two = await c.load_snapshot("s/two"); st = await two.stat()
     check("a load is parked in its engine tier", st["state"] == "parked" and st["resident"] == METAL, str(st))
     rest = await run(c, prog, two, [second[-1]], 12, drawn=20)
-    check("a loaded set resumes exactly", first + second + rest == whole)
+    check("a loaded set resumes exactly", rest == expected)
     one = await c.load_snapshot("s/one"); r = await run(c, prog, one, [first[-1]], 20, drawn=12)
-    check("and so does an older one", first + r == whole)
+    check("and so does an older one", r == second + expected)
     try: await w.save("s/one"); check("a name taken is refused", False)
     except HandleError as e: check("a name taken is refused", e.code == "in_use", str(e))
     listed = await c.list_snapshots("s/")
