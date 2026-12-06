@@ -387,6 +387,44 @@ pub(crate) fn host_grid(
     Some(table)
 }
 
+/// Refuses a fire whose clips some grid rule of the trace does not admit
+/// ([`poem_ir::GridRule::admits`]): its out rows would pass the share the
+/// rule's planes were carved at.
+pub(crate) fn check_grid_rules(trace: &poem_ir::Trace, fire_grid: &[i32]) -> Result<()> {
+    use poem_ir::{Conv, Operation};
+
+    for node in &trace.nodes {
+        let Operation::Conv(Conv::Grid { grid, rule, .. }) = &node.op else {
+            continue;
+        };
+        // A grid this rule's chain does not reach from the fire's (another
+        // op made it) or a box an earlier rule maps to nothing writes no out
+        // rows of this rule's to check.
+        let Some(table) = host_grid(trace, fire_grid, *grid) else {
+            continue;
+        };
+        for clip in table.as_chunks::<4>().0 {
+            let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
+            if !rule.admits(extent) {
+                return Err(Fault::Program {
+                    at: "voxel grid",
+                    why: format!(
+                        "a {}x{}x{} clip is outside what {rule:?} admits: its out rows would \
+                         pass the {:?} share its planes are carved at (use extents its \
+                         strides divide; the fire's grid opens {:?})",
+                        extent[0],
+                        extent[1],
+                        extent[2],
+                        rule.row_scale(),
+                        &fire_grid[..fire_grid.len().min(12)]
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn i32_bytes(values: &[i32]) -> &[u8] {
     // SAFETY: `i32` has no padding and any bit pattern is a valid byte.
     unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) }

@@ -230,6 +230,29 @@ impl Shell {
         clips: u32,
     ) -> Option<(Vec<[u32; 3]>, u32)> {
         let [pt, ph, pw] = self.token_patch(class);
+        // A class without a token patch lays its clips in spatial blocks
+        // every grid rule of the trace admits ([`poem_ir::GridRule::admits`]),
+        // so a strided stem's planes, carved at their share, hold the
+        // synthetic fire's out rows.
+        let [_, bh, bw] = voxel_block(&self.trace);
+        if ph == 1 && pw == 1 && bh * bw > 1 {
+            let units = patches / (bh * bw);
+            let clips = clips.min(units);
+            if clips == 0 {
+                return None;
+            }
+            let each = units / clips;
+            let boxes = (0..clips)
+                .map(|at| {
+                    [
+                        (each + if at == 0 { units % clips } else { 0 }) * pt,
+                        bh,
+                        bw,
+                    ]
+                })
+                .collect();
+            return Some((boxes, units * pt * bh * bw));
+        }
         let clips = clips.min(patches);
         if clips == 0 {
             return None;
@@ -383,4 +406,65 @@ impl Shell {
         self.arming = false;
         armed
     }
+}
+
+/// The spatial block (`[1, h, w]`) every grid rule of `trace` admits: over
+/// each rule's chain back to the fire's grid, the product of each spatial
+/// axis's stride or factor where a rule divides that axis's rows; the most
+/// any chain needs.
+pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
+    use poem_ir::{Conv, Def, GridRule, Operation, RuntimeInput};
+
+    let factor = |rule: GridRule| -> [u32; 2] {
+        match rule {
+            GridRule::Conv { stride, .. } => {
+                // The axes `row_scale` divides by their stride.
+                let (_, mut left) = rule.row_scale();
+                let mut f = [1, 1];
+                for at in [1, 2] {
+                    let s = stride[at].max(1);
+                    if s > 1 && left % s == 0 {
+                        f[at - 1] = s;
+                        left /= s;
+                    }
+                }
+                f
+            }
+            GridRule::AvgDown { factor } => [factor[1].max(1), factor[2].max(1)],
+            GridRule::Unshuffle { r } => [r[1].max(1), r[2].max(1)],
+            GridRule::Upsample { .. } | GridRule::Shuffle { .. } => [1, 1],
+        }
+    };
+    let made_by = |value: poem_ir::ValueId| {
+        trace.nodes.iter().find_map(|node| match &node.op {
+            Operation::Conv(Conv::Grid { grid, rule, y }) if *y == value => Some((*grid, *rule)),
+            _ => None,
+        })
+    };
+    let mut block = [1u32, 1, 1];
+    for node in &trace.nodes {
+        let Operation::Conv(Conv::Grid { y, .. }) = &node.op else {
+            continue;
+        };
+        let mut chain = [1u32, 1];
+        let mut at = *y;
+        let mut steps = 0;
+        while !matches!(
+            trace.values[at.0 as usize].def,
+            Def::Input(RuntimeInput::Grid)
+        ) {
+            let Some((from, rule)) = made_by(at) else {
+                break;
+            };
+            let f = factor(rule);
+            chain = [chain[0].saturating_mul(f[0]), chain[1].saturating_mul(f[1])];
+            at = from;
+            steps += 1;
+            if steps > trace.values.len() {
+                break;
+            }
+        }
+        block = [1, block[1].max(chain[0]), block[2].max(chain[1])];
+    }
+    block
 }

@@ -577,6 +577,9 @@ impl FireCtx<'_> {
             &p.group_masks,
             p.lengths.table_lanes(),
         )?;
+        if !p.voxel_tables.grid.is_empty() {
+            crate::voxels::check_grid_rules(self.trace, &p.voxel_tables.grid)?;
+        }
         let voxels = if p.voxel_tables.grid.is_empty() {
             None
         } else {
