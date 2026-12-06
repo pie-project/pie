@@ -465,7 +465,7 @@ fn unfused(
     n: i32,
     k: i32,
 ) -> Result<bool, Error> {
-    if biased_on_lt(ctx, op, epi, act, w, ins, outs, m, n, k)? {
+    if biased_on_lt(ctx, op, epi, act, w, ins, outs, paging, m, n, k)? {
         return Ok(true);
     }
     let Some(leg) = RowLeg::of(epi, n.unsigned_abs()) else {
@@ -546,6 +546,7 @@ fn biased_on_lt(
     w: u64,
     ins: &[In],
     outs: &[u64],
+    paging: Option<Paging>,
     m: i32,
     n: i32,
     k: i32,
@@ -640,9 +641,34 @@ fn biased_on_lt(
             .collect();
         let run_outs: Vec<u64> = (0..outs.len())
             .zip(outs)
-            .map(|(r, &out)| out + (from * epi.window(r, n.unsigned_abs()).width as usize * 2) as u64)
+            .map(|(r, &out)| {
+                // a cache's rows are its page's and slot's, not the run's
+                if epi.paged(r).is_some() {
+                    out
+                } else {
+                    out + (from * epi.window(r, n.unsigned_abs()).width as usize * 2) as u64
+                }
+            })
             .collect();
-        leg.fire(twin, ctx, products, &run_ins, &run_outs, None, rows_i.unsigned_abs(), n.unsigned_abs())?;
+        // a paged result's live rows from the run's first
+        let run_paging = paging.map(|p| Paging {
+            valid: if p.valid == 0 {
+                0
+            } else {
+                p.valid + from as u64
+            },
+            ..p
+        });
+        leg.fire(
+            twin,
+            ctx,
+            products,
+            &run_ins,
+            &run_outs,
+            run_paging,
+            rows_i.unsigned_abs(),
+            n.unsigned_abs(),
+        )?;
         from += rows;
     }
     Ok(true)

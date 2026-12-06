@@ -499,7 +499,7 @@ impl Epilogue {
         } else {
             None
         };
-        let twin = if parts == 1 && !round && !plain && fixed.is_none() && anchored.paged.is_empty() {
+        let twin = if parts == 1 && !round && !plain {
             match bias_then_round(&region, &inputs) {
                 Some(at) => {
                     let mut rounded = anchored.clone();
