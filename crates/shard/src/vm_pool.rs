@@ -1243,11 +1243,34 @@ impl VmPool {
     #[must_use]
     pub fn target_kv_capacity_pages(&self) -> u32 {
         self.kv_shape.map_or(0, |kv| {
-            u32::try_from(
-                u64::from(self.kv_chunks_capacity()).saturating_mul(u64::from(kv.slots_per_chunk)),
-            )
-            .unwrap_or(u32::MAX)
+            let chunks = self
+                .kv_chunks_capacity()
+                .saturating_sub(self.non_kv_slack_chunks());
+            u32::try_from(u64::from(chunks).saturating_mul(u64::from(kv.slots_per_chunk)))
+                .unwrap_or(u32::MAX)
         })
+    }
+
+    /// Whole chunks' worth of free slots inside the chunks the state shapes
+    /// beside kv (records, rs and window buffers) hold open: room only that
+    /// shape can use. The runtime charges those shapes as if packed, so a
+    /// target that left this slack in would state kv room no slot backs, and
+    /// a fire granted against it would find no device slot.
+    fn non_kv_slack_chunks(&self) -> u32 {
+        let kv = self.kv_shape.map(|s| s.id);
+        let mut free: HashMap<ShapeId, (u64, u32)> = HashMap::new();
+        for chunk in self.open_chunks.values() {
+            if Some(chunk.shape) == kv || !self.is_state_shape(chunk.shape) {
+                continue;
+            }
+            let entry = free
+                .entry(chunk.shape)
+                .or_insert((0, chunk.slots_per_chunk.max(1)));
+            entry.0 += chunk.free_indices.len() as u64;
+        }
+        free.values()
+            .map(|&(slots, spc)| u32::try_from(slots / u64::from(spc)).unwrap_or(u32::MAX))
+            .sum()
     }
 
     #[must_use]
