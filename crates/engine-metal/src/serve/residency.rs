@@ -372,6 +372,53 @@ impl Shell {
         self.pools.write_slot_bytes(id, slot, bytes)
     }
 
+    pub(crate) fn read_snapshot_slots(
+        &mut self,
+        disk: bool,
+        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> Result<Vec<u8>> {
+        self.drain()?;
+        let mut bytes = Vec::new();
+        for (shape, refs) in slots {
+            for &slot in refs {
+                bytes.extend(if disk {
+                    self.pools.read_disk_slot(*shape, slot)?
+                } else {
+                    self.pools.read_slot_bytes(*shape, slot)?
+                });
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn write_snapshot_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
+        mut bytes: &[u8],
+    ) -> Result<()> {
+        self.drain()?;
+        for (shape, refs) in slots {
+            let size = self.pools.slot_bytes(*shape)? as usize;
+            for &slot in refs {
+                let (data, rest) = bytes.split_at_checked(size).ok_or_else(|| Fault::Unbound {
+                    what: "snapshot slot bytes are cut short".into(),
+                })?;
+                self.pools.write_slot_bytes(*shape, slot, data)?;
+                if *shape == crate::store::layout::FIXED {
+                    let key = self.pools.physical(*shape, slot)?;
+                    self.frozen_ahead.remove(&key);
+                }
+                bytes = rest;
+            }
+        }
+        if !bytes.is_empty() {
+            return Err(Fault::Unbound {
+                what: "extra snapshot slot bytes".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// The bytes one disk chunk takes.
     #[must_use]
     pub fn disk_chunk_bytes(&self) -> u64 {

@@ -1053,7 +1053,7 @@ impl Pools {
     }
 
     /// The physical slot kernels address for slot ref `slot` of `shape`.
-    fn physical(&self, id: ShapeId, slot: u32) -> Result<u32> {
+    pub(crate) fn physical(&self, id: ShapeId, slot: u32) -> Result<u32> {
         let shape = *self.shape(id)?;
         let (chunk, index) = self.place(&shape, slot)?;
         Ok(chunk * shape.per_chunk + index)
@@ -2203,6 +2203,20 @@ impl Pools {
             });
         }
         Ok(u64::from(chunk) * self.disk_chunk_bytes() + u64::from(index) * shape.slot_bytes)
+    }
+
+    pub(crate) fn read_disk_slot(&mut self, id: ShapeId, slot: u32) -> Result<Vec<u8>> {
+        let bytes = self.shape(id)?.slot_bytes;
+        let at = self.disk_place(id, slot)?;
+        let mut out = Vec::new();
+        let disk = self.disk.as_mut().ok_or_else(|| Fault::Unbound {
+            what: "disk tier".into(),
+        })?;
+        disk.copy(at, bytes, false, |data, _| {
+            out.extend_from_slice(data);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// Copies whole slots of `id` (slot refs `ids`) and disk refs `slots`

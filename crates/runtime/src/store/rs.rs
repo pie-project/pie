@@ -812,7 +812,7 @@ impl RsStore {
         self.disk.as_ref().map_or(0, |disk| disk.rows.len())
     }
 
-    /// The refs of an off-device row (a host row, or a disk row), by shape.
+    /// A row’s slot refs, by shape.
     fn row_refs(&self, id: RsSlotId) -> Vec<(::engine::chunk::ShapeId, Vec<u32>)> {
         if self.is_disk(id) {
             return self
@@ -822,7 +822,11 @@ impl RsStore {
                 .map(|row| row.refs.clone())
                 .unwrap_or_default();
         }
-        self.host_pool_of(id).slot_refs(id)
+        if self.is_host(id) {
+            self.host_pool_of(id).slot_refs(id)
+        } else {
+            self.pool_of(id).slot_refs(id)
+        }
     }
 
     /// The disk row `id`, where it is one.
@@ -1102,7 +1106,7 @@ impl RsStore {
         self.release_host(rows);
     }
 
-    /// A shared pool's host rows `rows` as the engine names them: for each
+    /// A shared pool's `rows` as the engine names them: for each
     /// row in order, the refs of each shape it spans (a record's pieces, a
     /// list slot), runs of one shape merged. The order the bytes of
     /// `Tiers::read` lie in.

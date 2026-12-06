@@ -425,12 +425,19 @@ pub(crate) enum HostKvOp {
         target_arch = "wasm32",
         allow(dead_code, reason = "the browser has no host or disk tier")
     )]
-    ReadTier(Vec<(::engine::chunk::ShapeId, Vec<u32>)>),
+    ReadTier(
+        ::engine::MemoryDomain,
+        Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
+    ),
     #[cfg_attr(
         target_arch = "wasm32",
         allow(dead_code, reason = "the browser has no host or disk tier")
     )]
-    WriteTier(Vec<(::engine::chunk::ShapeId, Vec<u32>)>, Vec<u8>),
+    WriteTier(
+        ::engine::MemoryDomain,
+        Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
+        Vec<u8>,
+    ),
     /// The engine's tap groups (`Taps::groups`), as JSON.
     TapGroups,
     /// The weight cache's resident set (`WeightCache::set_residency`),
