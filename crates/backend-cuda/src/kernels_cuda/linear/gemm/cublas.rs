@@ -55,8 +55,12 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
             return Some(Skeleton::Skinny);
         }
     }
+    // Past `kernel.gemm.streamed_until` rows the CUDA-core streaming
+    // skeletons' FMAs outrun the weight's bytes: the tensor cores take them.
+    let streams = u32::try_from(m).is_ok_and(|rows| rows <= tuning.gemm_streamed_until());
     [Skeleton::Gemv, Skeleton::Rows]
         .into_iter()
+        .filter(|_| streams)
         .find(|s| s.covers(epi, m, n, k, &tuning))
         .or_else(|| {
             let rows = u32::try_from(m).ok()?;

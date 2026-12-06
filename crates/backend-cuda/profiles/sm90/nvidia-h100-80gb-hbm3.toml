@@ -8,6 +8,10 @@ device = "NVIDIA H100 80GB HBM3"
 # attn.qkv_rows_from = 48 reset to its default: the tune timed it 1.8% faster on gpt-oss-20b,
 # which never reads it here (the QK-normed qkv append; it has no QK norm): the win was noise.
 gemm.rows_m = 4  # 1.7% faster end to end
+# an anchored projection past one row on cuBLASLt or the skinny skeleton, not the CUDA-core gemv and
+# rows skeletons (whose FMAs outrun the weight's bytes there): Gemma 4 26B-A4B bf16 decode at 8 rows
+# 9.8 -> 7.5 ms a step, at 16 rows 13.9 -> 9.0 ms
+gemm.streamed_until = 1
 # mla.expanded_from = 49152 reset to its default: the tune timed it 1.5% faster on gpt-oss-20b,
 # which never reads it here (MLA attention; it has none): the win was noise.
 qmm.split_warps_per_sm = 29  # 3.4% faster end to end
