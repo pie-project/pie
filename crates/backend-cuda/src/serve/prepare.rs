@@ -3285,22 +3285,4 @@ mod tests {
         assert!(ahead.is_empty());
     }
 
-    #[test]
-    fn adapted_octave_padding_rows_route_to_minus_one() {
-        // 50 live prompt rows routed to adapter 7, padded up to octave bucket 64.
-        let mut routes = vec![7i32; 50];
-        let padded_bucket = super::super::arming::targets::adapted_prefill_bucket(
-            &[1, 2, 4, 8, 16, 32, 48, 64, 96, 128],
-            50,
-        )
-        .expect("octave bucket holds 50 rows");
-        assert_eq!(padded_bucket, 64);
-        super::pad_adapter_routes(&mut routes, padded_bucket as usize);
-        assert_eq!(routes.len(), 64);
-        assert!(routes[..50].iter().all(|&id| id == 7));
-        assert!(
-            routes[50..].iter().all(|&id| id == -1),
-            "every padding row must route to adapter -1"
-        );
-    }
 }

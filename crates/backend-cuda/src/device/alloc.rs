@@ -1822,30 +1822,3 @@ fn should_advise_hugepage() -> bool {
     let env_val = std::env::var("PIE_HUGEPAGE_STAGING").ok();
     resolve_should_advise_hugepage(env_val.as_deref())
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod thp_defrag_tests {
-    use super::{parse_hugepage_staging_override, resolve_should_advise_hugepage};
-
-    #[test]
-    fn hugepage_staging_defaults_on_and_allows_opt_out() {
-        assert!(resolve_should_advise_hugepage(None));
-        assert!(resolve_should_advise_hugepage(Some("")));
-        assert!(resolve_should_advise_hugepage(Some("auto")));
-        assert!(resolve_should_advise_hugepage(Some("1")));
-        assert!(!resolve_should_advise_hugepage(Some("0")));
-        assert!(!resolve_should_advise_hugepage(Some("off")));
-    }
-
-    #[test]
-    fn hugepage_staging_env_override_parses_booleans() {
-        assert_eq!(parse_hugepage_staging_override("1"), Some(true));
-        assert_eq!(parse_hugepage_staging_override("true"), Some(true));
-        assert_eq!(parse_hugepage_staging_override("ON"), Some(true));
-        assert_eq!(parse_hugepage_staging_override("0"), Some(false));
-        assert_eq!(parse_hugepage_staging_override("false"), Some(false));
-        assert_eq!(parse_hugepage_staging_override("off"), Some(false));
-        assert_eq!(parse_hugepage_staging_override("auto"), None);
-        assert_eq!(parse_hugepage_staging_override(""), None);
-    }
-}

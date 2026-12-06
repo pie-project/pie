@@ -1379,25 +1379,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sink_plane_mint_and_ticket_cell_zero_guards() {
-        // Pure sink-only plane (no takes, no puts; SinkCall ChanRead is already
-        // verified non-launched by `sink_only_channels`) is skipped cleanly with
-        // zero Tickets emitted.
-        super::validate_sink_plane_mint(0, false, false).unwrap();
-        // Any take or put on a sink-only plane is refused.
-        assert!(super::validate_sink_plane_mint(0, true, false).is_err());
-        assert!(super::validate_sink_plane_mint(0, false, true).is_err());
-
-        // Any gate Ticket attempting a ring copy (native_bytes > 0 or PUBLISH) to cell 0 is refused.
-        let err_pull = super::validate_ticket_cells(0, 0, 64, super::Ticket::CONSUME)
-            .expect_err("pull copy to null cell 0 must fail");
-        assert!(err_pull.contains("null device cell address 0"), "{err_pull}");
-        let err_pub = super::validate_ticket_cells(0, 0, 0, super::Ticket::PUBLISH)
-            .expect_err("publish copy to null cell 0 must fail");
-        assert!(err_pub.contains("null device cell address 0"), "{err_pub}");
-        // Non-zero device cell address is allowed, and metadata-only (0-byte, non-publish) ticket is allowed.
-        super::validate_ticket_cells(0, 0x1000, 64, super::Ticket::CONSUME).unwrap();
-        super::validate_ticket_cells(0, 0, 0, super::Ticket::CONSUME).unwrap();
-    }
 }

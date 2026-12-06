@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "adapter-bodies",
-    "lora-serve",
     "asap-grammar-aligned-decoding",
     "attention-sink",
     "beam-search",

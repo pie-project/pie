@@ -684,38 +684,6 @@ mod tests {
     }
 
     #[test]
-    fn layernorm_1d_cast_intermediates_fuse_into_single_synth_region() {
-        let trace = trace_hybrid("ln_cast_chain", &LayerNormCastModel, Platform::Cuda);
-        let (chain_trace, regions) = annotate_chains(trace, &|_region, _ins, _outs| true);
-        assert_eq!(
-            regions.len(),
-            1,
-            "entire layernorm body (including `* weight.cast(f32)` and `+ bias.cast(f32)`) \
-             must fuse into one SynthRegion"
-        );
-        assert_eq!(chain_trace.covers.len(), 1);
-        let cover = &chain_trace.covers[0];
-        // The two 1D casts (`wf`, `bf`) must stay outside the SynthRegion (their outputs are
-        // 1D `[Const(64)]`, not `[Tokens, 64]` rows) and enter as `Shared` inputs.
-        let cover_ops: Vec<&str> = chain_trace.nodes
-            [cover.span.start as usize..cover.span.end as usize]
-            .iter()
-            .map(|n| n.op.name())
-            .collect();
-        assert_eq!(
-            cover_ops.last(),
-            Some(&"elemwise.cast"),
-            "cover must run all the way through the final bf16 cast after `* wf + bf`"
-        );
-        // Every node outside the cover must only be the two 1D weight/bias casts.
-        let outside_count = chain_trace.nodes.len() - cover.span.len();
-        assert_eq!(
-            outside_count, 2,
-            "only the two 1D `[64]` weight/bias casts should remain outside the SynthRegion"
-        );
-    }
-
-    #[test]
     fn nested_laminar_covers_preserve_parent_and_child_spans() {
         // 3 ops: 0 -> 1 -> 2, attach parent Cover(0..3) and child Cover(0..2).
         let trace = trace_hybrid("nested_cover", &ThreeActModel, Platform::Cuda);

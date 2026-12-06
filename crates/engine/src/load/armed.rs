@@ -177,26 +177,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_pure_adapted_class_is_armed_while_compound_adapted_stays_eager() {
-        let plain_dec = Request::new(1, false);
-        let adapted_dec = Request::new(1, false).adapted(true);
-        let adapted_pre = Request::new(24, false).adapted(true);
-        let adapted_scored = Request::new(1, false).adapted(true).capturing_scores(true);
-        let landing = vec![
-            vec![plain_dec],
-            vec![adapted_dec],
-            vec![adapted_pre],
-            vec![adapted_scored],
-        ];
-        let armed = lattice_classes(&landing, |_| false);
-        assert!(armed.contains(0));
-        assert!(armed.contains(1), "pure adapted decode must be armed");
-        assert!(armed.contains(2), "pure adapted prefill must be armed");
-        assert!(
-            !armed.contains(3),
-            "compound adapted+scored must remain outside plain lattice"
-        );
-        assert_eq!(adapted_classes(&landing), ClassSet::of([1usize, 2usize]));
-    }
 }

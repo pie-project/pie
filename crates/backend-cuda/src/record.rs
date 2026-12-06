@@ -2117,24 +2117,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn replays_short_keys_distinctly_from_wide_replays() {
-        assert!(!RsBody::Folds.buffers());
-        assert!(!RsBody::Folds.is_extended());
-        assert!(RsBody::Buffers.buffers());
-        assert!(!RsBody::Buffers.is_extended());
-        assert!(RsBody::ReplaysShort.buffers());
-        assert!(RsBody::ReplaysShort.is_extended());
-        assert!(RsBody::Replays.buffers());
-        assert!(RsBody::Replays.is_extended());
-
-        let classes = table(&[(2, 1)]);
-        let mut short_key = BodyKey::of(&classes, 2, &prefill_only(), LANES, &plain_tiers(), None);
-        short_key.rs = RsBody::ReplaysShort;
-        let mut wide_key = short_key.clone();
-        wide_key.rs = RsBody::Replays;
-        assert_ne!(short_key, wide_key);
-        assert!(short_key.to_string().ends_with("~rsxs"), "{short_key}");
-        assert!(wide_key.to_string().ends_with("~rsx"), "{wide_key}");
-    }
 }

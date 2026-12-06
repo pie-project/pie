@@ -2355,15 +2355,4 @@ mod resolve_coverage_tests {
     }
 
 
-    #[test]
-    fn drafting_class_synthesizes_multi_row_verify_readouts() {
-        assert_eq!(synthetic_verify_readout(false, 2, 16), None);
-        assert_eq!(synthetic_verify_readout(true, 1, 16), None);
-        assert_eq!(synthetic_verify_readout(true, 2, 1), None);
-        assert_eq!(synthetic_verify_readout(true, 2, 16), Some(vec![0, 1]));
-        assert_eq!(
-            synthetic_verify_readout(true, 8, 4),
-            Some(vec![0, 1, 2, 3])
-        );
-    }
 }

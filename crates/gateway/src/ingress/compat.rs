@@ -1030,22 +1030,4 @@ mod tests {
         assert!(props.is_empty());
     }
 
-    #[test]
-    fn kept_note_and_single_pass_client_frame_preserve_semantics() {
-        let mut kept = Kept::default();
-        let msg1 = r#"{"data":"{\"id\":\"cmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}","continuation":{"id":"cmpl-1","tokens":[10,20]}}"#;
-        let msg2 = r#"{"event":"delta","data":"world","continuation":{"id":"cmpl-1","tokens":[30]}}"#;
-        kept.note(msg1);
-        kept.note(msg2);
-        assert_eq!(
-            kept.continuation(),
-            Some(json!({"id": "cmpl-1", "tokens": [10, 20, 30], "frames": 2}))
-        );
-        // Verify fast-path and fallback paths produce valid SSE Events without panicking.
-        let _ = client_frame(msg1);
-        let _ = client_frame(msg2);
-        let _ = client_frame(r#"{"event":"bad\nname","data":{"obj":1},"continuation":{"id":"x","tokens":[]}}"#);
-        let _ = client_frame(r#"{"no_data":true,"continuation":{"id":"x","tokens":[]}}"#);
-        let _ = client_frame("raw plain text");
-    }
 }

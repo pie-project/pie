@@ -127,11 +127,11 @@ pub struct Knobs {
     /// Disable all custom kernel covers (`--no-kernels` Reference Floor, N6.2):
     /// execute every primitive op directly on the Reference Floor + `poem-loop`.
     pub no_kernels: bool,
-    /// Evaluation ablation knob: disable `poem-loop` `SynthRegion` chain fusion
-    /// so Tier-1 executes standalone un-fused primitives on the Reference Floor.
+    /// Disable `poem-loop` `SynthRegion` chain fusion, so the Reference Floor
+    /// runs every primitive unfused.
     pub disable_synth_regions: bool,
-    /// Evaluation ablation knob: bypass PQ-tree C1P seriation and compile with
-    /// un-seriated `ClassOrder::Identity` (mode/declaration order).
+    /// Bypass PQ-tree C1P seriation and compile with `ClassOrder::Identity`
+    /// (declaration order).
     pub force_identity_order: bool,
     /// A test's graph mode, and recording mode where given (none: the
     /// profile's bodies), in place of serving's captured bodies.

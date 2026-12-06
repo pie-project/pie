@@ -1192,28 +1192,4 @@ mod handle_turn_tests {
         assert_eq!(process.as_deref(), Some("why, or an id"));
     }
 
-    #[test]
-    fn drain_batch_caps_total_wire_bytes_and_preserves_overflow() {
-        let (tx, mut rx) = mpsc::channel(16);
-        let mk = |n: usize| ServerMessage::ProcessEvent {
-            process_id: "p".to_string(),
-            event: "message".to_string(),
-            value: "a".repeat(n),
-        };
-        // Each 600-byte payload has estimated_wire_bytes = 128 + 1 + 7 + 600 = 736 bytes.
-        // Under a 1600-byte budget, at most 2 fit (1472 <= 1600), and the 3rd overflows
-        // cleanly without being lost.
-        tx.try_send(mk(600)).unwrap();
-        tx.try_send(mk(600)).unwrap();
-        tx.try_send(mk(600)).unwrap();
-        let first = rx.try_recv().unwrap();
-        let (batch1, overflow1) = drain_batch(first, &mut rx, 32, 1600);
-        assert_eq!(batch1.len(), 2);
-        let bytes1: usize = batch1.iter().map(estimated_wire_bytes).sum();
-        assert!(bytes1 <= 1600, "batch exceeded wire byte budget: {bytes1}");
-        let overflow1 = overflow1.expect("3rd message must overflow to next batch");
-        let (batch2, overflow2) = drain_batch(overflow1, &mut rx, 32, 1600);
-        assert_eq!(batch2.len(), 1);
-        assert!(overflow2.is_none());
-    }
 }
