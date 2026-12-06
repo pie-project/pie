@@ -1349,7 +1349,15 @@ fn open_gpu_endpoints(
             if let Some(tok) = auth_token {
                 core = core.with_auth_token(tok.clone());
             }
-            shards.insert(shard_id, shard::Shard::local(Box::new(core)));
+            // A stage among others runs on a worker of its own, so the group
+            // posts it waves (`ShardGroup::pipelined`) and its fire does not
+            // hold the caller while the stages after it run.
+            let shard = if endpoints.len() > 1 {
+                shard::Shard::loopback(Box::new(core))
+            } else {
+                shard::Shard::local(Box::new(core))
+            };
+            shards.insert(shard_id, shard);
             kinds.push(kind.to_string());
             budgets.push(b);
         } else {

@@ -1,7 +1,7 @@
 //! Multi-shard `ShardGroup` coordinator for `1 Runtime Process = 1 Model Replica`
 //! across `PP x TP` topologies (Rev 7 §2.1, §2.3, §2.4).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use engine::caps::DeviceFacts;
@@ -316,6 +316,9 @@ struct GroupEvents {
     tap_sink: Option<TapSink>,
     split_steps: VecDeque<(FrameId, u32)>,
     in_flight_steps: Vec<(engine::StepDone, u32)>,
+    /// The next tokens the eta's settled steps left each instance, taken by
+    /// the instance's next step ([`ShardGroup::resolve_from_settled`]).
+    next_tokens: HashMap<engine::InstanceId, engine::SettledTokens>,
 }
 
 impl GroupEvents {
@@ -331,6 +334,7 @@ impl GroupEvents {
             tap_sink: None,
             split_steps: VecDeque::new(),
             in_flight_steps: Vec::new(),
+            next_tokens: HashMap::new(),
         }))
     }
 }
@@ -482,6 +486,22 @@ impl ShardGroup {
             #[cfg(not(target_arch = "wasm32"))]
             let coords_ref = Arc::clone(&comm_coordinators);
             shard.set_event_sink(Arc::new(move |ev| {
+                // A step that faulted on a shard short of the eta settles
+                // nothing the runtime waits on, and its peers wait on what it
+                // never sent them: a fault of the group, as its failed fire is
+                // where the group waits on every shard.
+                let ev = match ev {
+                    ShardEvent::StepSettled { done, outcome, .. }
+                        if !owns_eta && !outcome.faulted.is_empty() =>
+                    {
+                        let first = &outcome.faulted[0];
+                        ShardEvent::Fault(format!(
+                            "step {} of frame {} faulted lane {}: {}",
+                            done.step, done.frame.0, first.lane, first.reason
+                        ))
+                    }
+                    other => other,
+                };
                 #[cfg(not(target_arch = "wasm32"))]
                 let fatal_msg = if let ShardEvent::Fault(reason) = &ev {
                     for coord in coords_ref.lock().unwrap().iter() { coord.abort(reason); }
@@ -525,6 +545,11 @@ impl ShardGroup {
                             }
                         }
                         ShardEvent::StepSettled { done, outcome, .. } if owns_eta => {
+                            // Before the runtime hears the step, so its next
+                            // step finds them.
+                            for tokens in &outcome.next_tokens {
+                                g.next_tokens.insert(tokens.instance, tokens.clone());
+                            }
                             let adjusted = if g.split_steps.front().is_some_and(|(fid, _)| *fid == done.frame) {
                                 engine::StepDone { frame: done.frame, step: g.split_steps.pop_front().unwrap().1 }
                             } else { *done };
@@ -954,6 +979,44 @@ impl ShardGroup {
         Ok(())
     }
 
+    /// `sp`'s control with its next tokens filled as the eta's
+    /// `ResolveStepControl` would fill them, from the tokens its instances'
+    /// settled steps left ([`engine::StepOutcome::next_tokens`]), where every
+    /// instance it attaches left them and it carries no inbound cells (which
+    /// land before a resolve reads). Each instance's tokens serve one step:
+    /// they are taken whether they serve it or not.
+    fn resolve_from_settled(&self, sp: &StepPacket) -> Option<StepControl> {
+        let mut g = self.events.lock().unwrap();
+        let attached: Vec<_> = sp.step.attachments.iter().filter(|a| !a.adapter_only).collect();
+        let taken: Vec<Option<engine::SettledTokens>> =
+            attached.iter().map(|a| g.next_tokens.remove(&a.instance)).collect();
+        drop(g);
+        if !sp.inbound_cells.is_empty() || taken.iter().any(Option::is_none) {
+            return None;
+        }
+        let mut control = sp.control.base().clone();
+        for (attachment, tokens) in attached.iter().zip(taken.into_iter().flatten()) {
+            let first = attachment.lane as usize;
+            for (local, lane) in tokens.lanes.iter().enumerate() {
+                let lane_idx = first + local;
+                if lane_idx + 1 >= control.qo_indptr.len() {
+                    break;
+                }
+                let start = control.qo_indptr[lane_idx] as usize;
+                let end = (control.qo_indptr[lane_idx + 1] as usize).min(control.tokens.len());
+                if start >= end || lane.is_empty() {
+                    continue;
+                }
+                if tokens.first_only {
+                    control.tokens[start] = lane[0];
+                } else if lane.len() == end - start {
+                    control.tokens[start..end].copy_from_slice(lane);
+                }
+            }
+        }
+        Some(control)
+    }
+
     pub fn fire_wave(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
         let wave_slot = self.spec.wave_slot_for(cohort);
         packet.wave_slot = wave_slot;
@@ -1048,8 +1111,12 @@ impl ShardGroup {
         }
         if self.shards.len() > 1 {
             let (mut idxs, mut ops) = (Vec::new(), Vec::new());
-            for (idx, sp) in packet.steps.iter().enumerate() {
+            for (idx, sp) in packet.steps.iter_mut().enumerate() {
                 if !sp.step.attachments.is_empty() && matches!(sp.control, ControlPlan::Inline(_)) {
+                    if let Some(resolved) = self.resolve_from_settled(sp) {
+                        sp.control = ControlPlan::Inline(resolved);
+                        continue;
+                    }
                     idxs.push(idx);
                     ops.push(ShardMutation::ResolveStepControl {
                         step: sp.step.clone(),
@@ -1127,7 +1194,25 @@ impl ShardGroup {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let outcomes: Vec<(u32, Result<FrameAck>)> = {
+        let outcomes: Vec<(u32, Result<FrameAck>)> = if self.pipelined() {
+            // Each shard's worker runs the wave after its earlier ones, in
+            // the order posted: a stage starts it once the one before it
+            // sends, not once the last stage settled the wave before.
+            self.shards
+                .iter_mut()
+                .zip(per_shard_packets)
+                .map(|((&id, sh), (_, pkt))| {
+                    let res = sh.post_fire(pkt);
+                    if let Err(err) = &res {
+                        let reason = format!("shard {id} fire failed: {err}");
+                        for c in self.comm_coordinators.lock().unwrap().iter() {
+                            c.abort(&reason);
+                        }
+                    }
+                    (id, res)
+                })
+                .collect()
+        } else {
             let coords_abort = Arc::clone(&self.comm_coordinators);
             std::thread::scope(|scope| {
                 self.shards
@@ -1267,7 +1352,15 @@ impl ShardGroup {
     }
     #[must_use]
     pub fn asynchronous(&self) -> bool {
-        self.eta_shard().asynchronous()
+        self.pipelined() || self.eta_shard().asynchronous()
+    }
+
+    /// Whether waves are posted to every shard's own worker without waiting
+    /// on them, so stages overlap across waves: a group of shards that all
+    /// post ([`Shard::posts`]).
+    #[must_use]
+    pub fn pipelined(&self) -> bool {
+        self.shards.len() > 1 && self.shards.values().all(Shard::posts)
     }
     #[must_use]
     pub fn supports_programs(&self) -> bool {
@@ -1462,6 +1555,7 @@ impl ShardGroup {
         self.eta_shard_mut().bind_instance(binding)
     }
     pub fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+        self.events.lock().unwrap().next_tokens.remove(&id);
         self.eta_shard_mut().close_instance(id)
     }
     pub fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
@@ -1536,11 +1630,18 @@ impl ShardGroup {
             return Ok(());
         }
         let mut batch = Vec::new();
+        let posted = self.pipelined();
         let flush = |shards: &BTreeMap<u32, Shard>, b: &mut Vec<ShardMutation>| -> Result<()> {
             if !b.is_empty() {
                 let ops = std::mem::take(b);
                 for sh in shards.values() {
-                    sh.apply(ops.clone())?;
+                    // Posted, they run on each shard after the fires before
+                    // them, which is the order they must hold in.
+                    if posted {
+                        sh.post_apply(ops.clone())?;
+                    } else {
+                        sh.apply(ops.clone())?;
+                    }
                 }
             }
             Ok(())

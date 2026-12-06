@@ -699,6 +699,7 @@ impl<B: Host> Gpu<B> {
                 beam_common: Vec::new(),
                 wrote: std::mem::take(&mut pending.wrote),
                 faulted: std::mem::take(&mut pending.faulted),
+                next_tokens: Vec::new(),
             };
             // The frame settled: every step's forward landed.
             if let Some(fed) = pending.fed.take() {

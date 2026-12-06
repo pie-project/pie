@@ -56,6 +56,7 @@ impl Done {
             beam_common: Vec::new(),
             wrote: self.wrote.clone(),
             faulted: self.faulted.clone(),
+            next_tokens: Vec::new(),
         };
         match self.fed.clone() {
             None => then(self, outcome),

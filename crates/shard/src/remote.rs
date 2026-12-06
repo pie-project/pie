@@ -29,7 +29,8 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::dispatch::{
-    dispatch_async_fire, dispatch_sync, dispatch_sync_fire, encode_sync_fire_reply,
+    dispatch_async_fire, dispatch_posted_apply, dispatch_sync, dispatch_sync_fire,
+    encode_sync_fire_reply,
 };
 
 pub const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(2);
@@ -61,6 +62,9 @@ const TAG_PING: u8 = 0x05;
 /// Coordinator → shard: a peer this shard may be waiting for is gone (its
 /// open failed); end this process's peer waits (`comm::abort_peer_waits`).
 const TAG_ABORT: u8 = 0x06;
+/// Coordinator → shard: mutations queued behind the fires posted before
+/// them, answered with nothing (a failure is a fault event).
+const TAG_POSTED_APPLY: u8 = 0x07;
 const TAG_SYNC_RESP: u8 = 0x81;
 const TAG_FIRE_RESP: u8 = 0x82;
 const TAG_EVENT: u8 = 0x83;
@@ -922,6 +926,13 @@ impl RemoteClient {
         })
     }
 
+    /// Queues `mutations` behind the work before them, waiting on nothing.
+    pub(crate) fn apply_posted(&mut self, mutations: &[ShardMutation]) -> Result<()> {
+        let payload = rmp_serde::to_vec(mutations)
+            .map_err(|e| Error::Invalid(format!("remote posted apply encode: {e}")))?;
+        self.send_frame(TAG_POSTED_APPLY, payload)
+    }
+
     pub(crate) fn drain_events(&mut self) -> Vec<ShardEvent> {
         let mut out = std::mem::take(&mut *self.events.lock().unwrap());
         if let Ok(WireResponse::Events(more)) = self.call_sync(WireRequest::DrainEvents) {
@@ -1061,6 +1072,7 @@ enum ServerWorkerReq {
     Sync(Vec<u8>),
     SyncFire(Vec<u8>),
     AsyncFire(Vec<u8>),
+    PostedApply(Vec<u8>),
     Close,
 }
 
@@ -1177,6 +1189,13 @@ async fn handle_connection(
                             }
                         })
                     }
+                    ServerWorkerReq::PostedApply(buf) => {
+                        dispatch_posted_apply(backend.as_mut(), &buf, |ev| {
+                            if let Ok(p) = rmp_serde::to_vec(&ev) {
+                                let _ = ev_tx_err.send((TAG_EVENT, p));
+                            }
+                        })
+                    }
                     ServerWorkerReq::Close => break,
                 }
             }
@@ -1202,6 +1221,7 @@ async fn handle_connection(
             }
             TAG_SYNC_FIRE => ServerWorkerReq::SyncFire(payload),
             TAG_ASYNC_FIRE => ServerWorkerReq::AsyncFire(payload),
+            TAG_POSTED_APPLY => ServerWorkerReq::PostedApply(payload),
             TAG_PING => {
                 if out_tx.send((TAG_PONG, Vec::new())).is_err() {
                     break;

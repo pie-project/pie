@@ -2426,6 +2426,56 @@ impl Shell {
     /// Resolves guest-driven tokens for `StepControl` broadcast across PP stages
     /// (Stage `P-1` runs guest prologues once and reads the resolved token cells
     /// from unified shared memory before forwarding `StepControl` to Stages `0..P-2`).
+    /// The next tokens `attachments`' instances read once the step that
+    /// wrote them has settled, as [`Shell::resolve_step_control`] reads them
+    /// for their next step: a lane's token cell, else its envelope's
+    /// `embed_tokens`, else nothing (its step's own tokens stand). An
+    /// instance whose prologue runs writes them only at its next step, so
+    /// it is left out.
+    pub fn settled_tokens(&mut self, attachments: &[Attached]) -> Vec<engine::SettledTokens> {
+        let mut out = Vec::new();
+        for attached in attachments {
+            if attached.adapter_only || self.programs.prologue_runs(attached.instance) {
+                continue;
+            }
+            let count = attached.lanes.max(1) as usize;
+            let (Ok(token_cell), Ok(envelope)) = (
+                self.programs.token_cell(attached.instance),
+                self.programs.envelope(attached.instance),
+            ) else {
+                continue;
+            };
+            let first_only = token_cell.is_some();
+            let mut lanes = Vec::with_capacity(count);
+            for local in 0..count {
+                let lane_idx = attached.lane as usize + local;
+                let tokens = if let Some((buf, cell)) = token_cell.as_ref() {
+                    let mut raw = [0u8; 4];
+                    if buf.read(*cell + 4 * local as u64, &mut raw).is_err() {
+                        break;
+                    }
+                    vec![u32::from_le_bytes(raw)]
+                } else if let Some(env) = envelope.as_ref() {
+                    match env.lane(local, lane_idx).and_then(|ports| ports.tokens().map(<[u32]>::to_vec)) {
+                        Ok(tokens) => tokens,
+                        Err(_) => break,
+                    }
+                } else {
+                    Vec::new()
+                };
+                lanes.push(tokens);
+            }
+            if lanes.len() == count {
+                out.push(engine::SettledTokens {
+                    instance: attached.instance,
+                    lanes,
+                    first_only,
+                });
+            }
+        }
+        out
+    }
+
     pub fn resolve_step_control(
         &mut self,
         attachments: &[Attached],
@@ -3511,7 +3561,9 @@ fn beam_faulted(
 /// A fire's word to its completion sink, given why its buffer failed, or
 /// the attached instances whose epilogues faulted: their lanes, the
 /// instance and why.
-type Told = Box<dyn Fn(Option<String>, &[Faulted]) + Send>;
+/// What a harvest tells the completion sink: why the step was lost, the
+/// lanes that faulted, and the next tokens it left its instances.
+type Told = Box<dyn Fn(Option<String>, &[Faulted], Vec<engine::SettledTokens>) + Send>;
 
 /// An attached instance whose epilogue did not commit: the step's lanes it
 /// is attached at, the instance, and why.
@@ -3691,7 +3743,7 @@ impl engine::frame::Shell for Shell {
             }
             words
         };
-        let tell: Told = Box::new(move |refused: Option<String>, faulted: &[Faulted]| {
+        let tell: Told = Box::new(move |refused: Option<String>, faulted: &[Faulted], next_tokens| {
             let refused = refused.or_else(|| verdict.as_ref().and_then(|verdict| verdict()));
             if let Some(done) = done.as_ref() {
                 let outcome = match &refused {
@@ -3704,6 +3756,7 @@ impl engine::frame::Shell for Shell {
                             .iter()
                             .map(|&(instance, word)| (instance, word.read()))
                             .collect();
+                        outcome.next_tokens = next_tokens;
                         outcome
                     }
                     Some(why) => engine::StepOutcome::lost(
@@ -3789,7 +3842,7 @@ impl engine::frame::Shell for Shell {
                 {
                     faulted.extend(beam_faulted(check));
                 }
-                tell(refused, &faulted);
+                tell(refused, &faulted, Vec::new());
             }
         })));
         let pending = match pending {
