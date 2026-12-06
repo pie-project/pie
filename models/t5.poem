@@ -1,5 +1,5 @@
 # T5 / Flan-T5 & UMT5 Encoder-Decoder (`google/flan-t5-base`,
-# `google/flan-t5-large`, `google/flan-t5-xl`, `google/umt5-xxl`):
+# `google/flan-t5-large`, `google/flan-t5-xl`, `google/flan-t5-xxl`, `google/umt5-xxl`):
 # pre-RMSNorm encoder-decoder Transformer with unscaled attention (`sm_scale = 1.0`),
 # T5 relative-position bucket bias (layer-0 shared on Flan-T5, per-layer on UMT5),
 # gated-GELU (`wi_0`, `wi_1`, `wo`) FFN, cross-attention over encoder memory, and
@@ -73,6 +73,29 @@ SPECS = [
         d_kv = 64,
         heads = 32,
         d_ff = 5120,
+        dec_layers = 24,
+        rel_buckets = 32,
+        rel_max_dist = 128,
+        max_len = 512,
+        per_layer_bias = False,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "flan-t5-xxl",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "t5",
+        layers = 24,
+        vocab = 32128,
+        d_model = 4096,
+        d_kv = 64,
+        heads = 64,
+        d_ff = 10240,
         dec_layers = 24,
         rel_buckets = 32,
         rel_max_dist = 128,

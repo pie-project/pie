@@ -1,4 +1,4 @@
-# Qwen2.5-VL (`Qwen/Qwen2.5-VL-{3B,7B,72B}-Instruct`): 32-layer RMSNorm +
+# Qwen2.5-VL (`Qwen/Qwen2.5-VL-{3B,7B,32B,72B}-Instruct`): 32-layer RMSNorm +
 # biased SwiGLU ViT with 2D RoPE and spatial 2x2 patch merger feeding an M-RoPE
 # Qwen2.5 trunk with biased Q/K/V projections.
 
@@ -96,6 +96,40 @@ SPECS = [
         kv_heads = 8,
         head_dim = 128,
         inter = 29568,
+        tied = False,
+        theta = 1000000.0,
+        eps = 1e-6,
+        mrope_sections = [16, 24, 24],
+        vision = struct(
+            depth = 32,
+            hidden = 1280,
+            heads = 16,
+            inter = 3456,
+            patch = 14,
+            temporal = 2,
+            merge = 2,
+            eps = 1e-6,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+        ],
+    ),
+    spec(
+        "qwen25-vl-32b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen2_5_vl",
+        parts = ["vision"],
+        layers = 64,
+        vocab = 152064,
+        hidden = 5120,
+        q_heads = 40,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 27648,
         tied = False,
         theta = 1000000.0,
         eps = 1e-6,

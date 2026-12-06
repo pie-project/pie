@@ -1,4 +1,4 @@
-# Falcon 1 (`tiiuae/falcon-7b`, `tiiuae/falcon-40b`): bias-free parallel
+# Falcon 1/2 (`tiiuae/falcon-7b`, `tiiuae/falcon-11B`, `tiiuae/falcon-40b`): bias-free parallel
 # attention + exact GELU MLP decoder with full RoPE (`theta = 10000.0`) and
 # tied embeddings (`65024`). Falcon-7B uses multi-query attention (`71` Q / `1`
 # KV head) with a single shared `input_layernorm` (`new_decoder_architecture =
@@ -27,6 +27,8 @@ SPECS = [
         head_dim = 64,
         inter = 18176,
         new_decoder_architecture = False,
+        single_ln = True,
+        tied = True,
         theta = 10000.0,
         eps = 1e-5,
         schema = [
@@ -47,7 +49,31 @@ SPECS = [
         head_dim = 64,
         inter = 32768,
         new_decoder_architecture = True,
+        single_ln = False,
+        tied = True,
         theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "falcon-11b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "falcon1",
+        layers = 60,
+        vocab = 65024,
+        hidden = 4096,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 16384,
+        new_decoder_architecture = True,
+        single_ln = True,
+        tied = False,
+        theta = 500042.0,
         eps = 1e-5,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
@@ -68,6 +94,8 @@ SPECS = [
         head_dim = 64,
         inter = 1024,
         new_decoder_architecture = False,
+        single_ln = True,
+        tied = True,
         theta = 10000.0,
         eps = 1e-5,
     ),
@@ -112,7 +140,7 @@ def decoder_layer(c, proj, dense_dt, kv):
         attn = falcon_attention(c, proj, kv),
         mlp = falcon_mlp(c, proj),
     )
-    if c.new_decoder_architecture:
+    if not c.single_ln:
         fields["ln_attn"] = layernorm(c.hidden, dense_dt, eps = c.eps)
         fields["ln_mlp"] = layernorm(c.hidden, dense_dt, eps = c.eps)
     else:
@@ -120,7 +148,7 @@ def decoder_layer(c, proj, dense_dt, kv):
     s = struct(**fields)
 
     def forward(s, y, inputs, positions):
-        if c.new_decoder_architecture:
+        if not c.single_ln:
             a = s.attn(s.ln_attn(y), inputs, positions)
             m = s.mlp(s.ln_mlp(y))
         else:
@@ -141,6 +169,7 @@ def model(c, deploy):
 
     s = struct(
         embed = embed(c.vocab, c.hidden),
+        head = None if c.tied else linear(c.hidden, c.vocab, proj),
         layers = [decoder_layer(c, proj, dense_dt, kv()) for _ in range(n_layers)],
         ln_f = layernorm(c.hidden, dense_dt, eps = c.eps),
     )
@@ -151,7 +180,7 @@ def model(c, deploy):
         for layer in s.layers:
             y = layer(y, inputs, positions)
         x = ops.gather.rows(s.ln_f(y), inputs.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.embed))
+        output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
 
     return module(s, forward)
 
@@ -179,14 +208,18 @@ def checkpoints(m):
     def read(reads, m):
         reads.read(m.embed, "transformer.word_embeddings.weight")
         read_ln(reads, m.ln_f, "transformer.ln_f")
+        if m.head != None:
+            reads.read(m.head, "lm_head.weight")
         for l, w in enumerate(m.layers):
             n = lambda leaf: "transformer.h.{}.{}".format(l, leaf)
-            if c.new_decoder_architecture:
+            if c.single_ln:
+                read_ln(reads, w.input_layernorm, n("input_layernorm"))
+            else:
                 read_ln(reads, w.ln_attn, n("ln_attn"))
                 read_ln(reads, w.ln_mlp, n("ln_mlp"))
+            if c.new_decoder_architecture:
                 read_grouped_qkv(reads, w.attn.qkv, n("self_attention.query_key_value.weight"))
             else:
-                read_ln(reads, w.input_layernorm, n("input_layernorm"))
                 reads.read(w.attn.qkv, n("self_attention.query_key_value.weight"))
             reads.read(w.attn.dense, n("self_attention.dense.weight"))
             reads.read(w.mlp.dense_h_to_4h, n("mlp.dense_h_to_4h.weight"))
@@ -209,10 +242,11 @@ def checkpoints(m):
                 has("transformer.word_embeddings.weight")
                 and has("transformer.h.0.self_attention.query_key_value.weight")
                 and (
-                    has("transformer.h.0.ln_attn.weight")
-                    if c.new_decoder_architecture
-                    else has("transformer.h.0.input_layernorm.weight")
+                    has("transformer.h.0.input_layernorm.weight")
+                    if c.single_ln
+                    else has("transformer.h.0.ln_attn.weight")
                 )
+                and (has("lm_head.weight") if not c.tied else True)
             ),
             states = states,
             extra = read,
