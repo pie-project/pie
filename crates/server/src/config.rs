@@ -733,6 +733,13 @@ pub struct RuntimeConfig {
     /// What handle snapshots may take on disk; past it a save is refused.
     #[serde(default = "default_snapshot_budget")]
     pub snapshot_budget: ByteSize,
+    /// Whether a forward pass keeps the prompt checkpoints its program asks
+    /// for (`ForwardPass::checkpoints`), so a later prompt sharing the prefix
+    /// resumes from them. `false` keeps none: every prompt is computed whole,
+    /// and no device room goes to cached prefixes (vLLM's
+    /// `--no-enable-prefix-caching`). Default `true`.
+    #[serde(default = "default_true")]
+    pub prefix_caching: bool,
 }
 
 /// The policies a worker and a controller run when their configuration
@@ -757,6 +764,7 @@ impl Default for RuntimeConfig {
             max_concurrent_processes: None,
             worker_policy: default_worker_policy(),
             snapshot_budget: default_snapshot_budget(),
+            prefix_caching: true,
         }
     }
 }

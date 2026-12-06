@@ -22,6 +22,18 @@ use super::pie;
 
 /// Asked checkpoints, on a lane whose set shares nothing: refused, whichever
 /// of `state` and `checkpoints` comes second.
+/// Whether forward passes keep the prompt checkpoints programs ask for
+/// (`[runtime] prefix_caching`; set at bootstrap, on until then).
+static PREFIX_CACHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn set_prefix_caching(on: bool) {
+    PREFIX_CACHING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn prefix_caching() -> bool {
+    PREFIX_CACHING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 const UNSHARED_CHECKPOINT: &str =
     "a checkpoint on a set that shares nothing can never be resumed; ask share first";
 
@@ -664,6 +676,11 @@ impl ProcessCtx {
         this: Resource<ForwardPass>,
         mut slots: Vec<u32>,
     ) -> Anyhow<Result<(), String>> {
+        // A deployment that caches no prefixes keeps none: the pass runs
+        // as one that asked for none.
+        if !prefix_caching() {
+            slots.clear();
+        }
         slots.sort_unstable();
         slots.dedup();
         let lanes = self

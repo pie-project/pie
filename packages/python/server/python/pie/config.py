@@ -43,6 +43,9 @@ class RuntimeConfig:
     # The worker-plane policy: a built-in name or a .wasm path. None: the
     # server's default ("default"); "noop" writes no rows.
     worker_policy: Optional[str] = None
+    # Whether prompt checkpoints are kept for prefix reuse. None: the
+    # server's default (True); False matches vLLM's --no-enable-prefix-caching.
+    prefix_caching: Optional[bool] = None
 
 
 @dataclass

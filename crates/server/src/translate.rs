@@ -106,6 +106,7 @@ fn runtime_config(
             max_upload_mb: user.server.max_upload.as_mib() as usize,
             allow_upload: user.server.allow_upload,
             allow_weight_reload: user.server.allow_weight_reload,
+            prefix_caching: user.runtime.prefix_caching,
             languages_dir: home.join("languages"),
             compile_cache_dir: Some(home.join("cache").join("wasmtime")),
         },

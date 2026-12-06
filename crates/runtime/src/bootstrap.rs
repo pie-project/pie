@@ -177,6 +177,9 @@ pub struct RuntimeConfig {
     /// system's alone run.
     pub allow_upload: bool,
     pub allow_weight_reload: bool,
+    /// Whether forward passes keep the prompt checkpoints programs ask for
+    /// (`[runtime] prefix_caching`); `false` keeps none.
+    pub prefix_caching: bool,
     /// Where the `<language>.wasm` language components live.
     pub languages_dir: PathBuf,
     /// Where wasmtime caches compiled code across boots; `None` compiles
@@ -388,6 +391,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
+    crate::inferlet::host::forward::set_prefix_caching(config.runtime.prefix_caching);
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
