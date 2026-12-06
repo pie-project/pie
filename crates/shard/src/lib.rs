@@ -90,6 +90,17 @@ struct EventBridge {
     custom: Option<EventSink>,
     outbound_cells: HashMap<(InstanceId, u32), VecDeque<Vec<u8>>>,
     outbound_drained: AtomicBool,
+    /// Cells the engine's own take returned before the step that put them
+    /// told them: each one's telling, when it comes, is dropped.
+    taken_ahead: HashMap<(InstanceId, u32), u32>,
+    /// The instances each posted step attaches, until it settles, and how
+    /// many such steps each instance has in flight: a take of one waits for
+    /// them where the engine tells its cells with its steps.
+    posted: HashMap<(engine::FrameId, u32), Vec<InstanceId>>,
+    in_flight: HashMap<InstanceId, u32>,
+    /// Whether the engine tells the cells its steps put with them.
+    tells_cells: bool,
+    settled: Arc<std::sync::Condvar>,
 }
 
 /// Independently scheduled execution domain speaking (`Open`, `Apply`, `Fire`, `<- ShardEvent`).
@@ -293,6 +304,25 @@ impl Shard {
         } else {
             Vec::new()
         };
+        {
+            let mut b = self.bridge.lock().unwrap();
+            for (index, sp) in packet.steps.iter().enumerate() {
+                let instances: Vec<InstanceId> = sp
+                    .step
+                    .attachments
+                    .iter()
+                    .filter(|a| !a.adapter_only)
+                    .map(|a| a.instance)
+                    .collect();
+                if instances.is_empty() {
+                    continue;
+                }
+                for &instance in &instances {
+                    *b.in_flight.entry(instance).or_default() += 1;
+                }
+                b.posted.insert((packet.frame_id, u32::try_from(index).unwrap_or(u32::MAX)), instances);
+            }
+        }
         let ack = match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.fire(packet),
             #[cfg(not(target_arch = "wasm32"))]
@@ -411,13 +441,37 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         {
             g.outbound_drained
                 .store(*outbound_drained, Ordering::Release);
+            if !outbound_cells.is_empty() {
+                g.tells_cells = true;
+            }
             for (instance, channel, cell) in outbound_cells {
-                g.outbound_cells
-                    .entry((*instance, *channel))
-                    .or_default()
-                    .push_back(cell.clone());
+                let key = (*instance, *channel);
+                if let Some(ahead) = g.taken_ahead.get_mut(&key)
+                    && *ahead > 0
+                {
+                    *ahead -= 1;
+                    continue;
+                }
+                g.outbound_cells.entry(key).or_default().push_back(cell.clone());
             }
         }
+        if let ShardEvent::StepSettled { done, .. } = &event
+            && let Some(instances) = g.posted.remove(&(done.frame, done.step))
+        {
+            for instance in instances {
+                if let Some(n) = g.in_flight.get_mut(&instance) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        g.in_flight.remove(&instance);
+                    }
+                }
+            }
+        }
+        if matches!(event, ShardEvent::Fault(_)) {
+            g.posted.clear();
+            g.in_flight.clear();
+        }
+        g.settled.notify_all();
         (
             g.completion.clone(),
             g.taps.clone(),
@@ -901,18 +955,45 @@ impl Shard {
         if !self.supports_channels() {
             return Err(Error::unsupported(self.kind_static, "take_channel"));
         }
+        let key = (instance, channel);
         {
             let mut b = self.bridge.lock().unwrap();
-            if let Some(q) = b.outbound_cells.get_mut(&(instance, channel))
+            if let Some(q) = b.outbound_cells.get_mut(&key)
                 && let Some(bytes) = q.pop_front()
             {
+                drop(b);
+                // The engine still holds the cell: its own take moves its
+                // head, queued behind the work posted before it (the step
+                // that put the cell among it), so the host need not wait on
+                // that work for what the step already told.
+                self.post_apply(vec![ShardMutation::TakeChannel { instance, channel }])?;
                 return Ok(Some(bytes));
             }
             if self.piggyback_channels && b.outbound_drained.load(Ordering::Acquire) {
                 return Ok(None);
             }
+            // A step of the instance in flight tells the cells it puts when
+            // it settles, where the engine tells them: until then the
+            // channel holds nothing the host may take yet, and asking the
+            // engine would wait on its thread, maybe busy with another
+            // cohort's step, holding the host's thread with it.
+            if b.tells_cells && b.in_flight.get(&instance).is_some_and(|&n| n > 0) {
+                return Ok(None);
+            }
         }
-        apply_expect!(self, ShardMutation::TakeChannel { instance, channel }, ApplyResult::OptBytes(b) => b)
+        let taken: Option<Vec<u8>> = apply_expect!(self, ShardMutation::TakeChannel { instance, channel }, ApplyResult::OptBytes(b) => b)?;
+        if taken.is_some() {
+            // The engine's take may run ahead of the step telling the cell
+            // it took: that telling is dropped when it comes.
+            let mut b = self.bridge.lock().unwrap();
+            match b.outbound_cells.get_mut(&key).filter(|q| !q.is_empty()) {
+                Some(q) => {
+                    q.pop_front();
+                }
+                None => *b.taken_ahead.entry(key).or_default() += 1,
+            }
+        }
+        Ok(taken)
     }
 
     pub fn export_kv_to_pool(

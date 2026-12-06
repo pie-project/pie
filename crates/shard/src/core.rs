@@ -238,17 +238,18 @@ impl<D: DeviceDriver> ShardCore<D> {
             Arc::clone(&self.sync_emitted),
         );
         self.driver
-            .on_complete(Arc::new(move |done: StepDone, outcome: StepOutcome| {
+            .on_complete(Arc::new(move |done: StepDone, mut outcome: StepOutcome| {
                 if done.frame.0 == sync_frame.load(Ordering::Acquire) {
                     sync_emitted.fetch_add(1, Ordering::AcqRel);
                 }
+                let outbound_cells = std::mem::take(&mut outcome.outbound_cells);
                 push_event(
                     &sink,
                     &events,
                     ShardEvent::StepSettled {
                         done,
                         outcome,
-                        outbound_cells: Vec::new(),
+                        outbound_cells,
                         outbound_drained: false,
                     },
                 );

@@ -152,6 +152,7 @@ where
                     faulted: faults.clone(),
                     beam_common: Vec::new(),
                     next_tokens: Vec::new(),
+                    outbound_cells: Vec::new(),
                 },
                 _ => StepOutcome::lost(lanes, reason.clone()),
             };

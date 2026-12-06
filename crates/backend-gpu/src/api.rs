@@ -700,6 +700,7 @@ impl<B: Host> Gpu<B> {
                 wrote: std::mem::take(&mut pending.wrote),
                 faulted: std::mem::take(&mut pending.faulted),
                 next_tokens: Vec::new(),
+                outbound_cells: Vec::new(),
             };
             // The frame settled: every step's forward landed.
             if let Some(fed) = pending.fed.take() {

@@ -1497,6 +1497,80 @@ impl Plane {
         bound.session.token_cell(&program.plan)
     }
 
+    /// The cells instance `id`'s newest pass in flight puts for the host
+    /// to read ([`Session::host_read_puts`]); none with none in flight.
+    pub fn host_read_puts(
+        &self,
+        id: InstanceId,
+    ) -> Result<Vec<(u32, held::Held, u64, usize)>> {
+        let Some(bound) = self.instances.get(&id) else {
+            return Ok(Vec::new());
+        };
+        let Some(program) = self.programs.get(&bound.program_id) else {
+            return Ok(Vec::new());
+        };
+        bound.session.host_read_puts(&program.plan)
+    }
+
+    /// The instances whose next pass reads its tokens off a shared ring that
+    /// a pass of `feeding` now in flight puts (a program whose epilogue
+    /// feeds another's tokens, as a drafter its verifier's), none of them in
+    /// flight itself: each one's token cell, the ring's head, as the
+    /// feeding pass's commit leaves it.
+    pub fn fed_token_cells(&self, feeding: &[InstanceId]) -> Vec<(InstanceId, held::Held, u64)> {
+        let mut puts: Vec<&Arc<SharedRing>> = Vec::new();
+        for id in feeding {
+            let Some(bound) = self.instances.get(id) else { continue };
+            let Some(program) = self.programs.get(&bound.program_id) else { continue };
+            for (channel, ring) in bound.shared.iter().enumerate() {
+                if let Some(ring) = ring
+                    && program.plan.puts_channel(channel as u32, Attach::Epilogue)
+                {
+                    puts.push(ring);
+                }
+            }
+        }
+        if puts.is_empty() {
+            return Vec::new();
+        }
+        let mut cells = Vec::new();
+        for (id, bound) in &self.instances {
+            if feeding.contains(id) || bound.session.in_flight() > 0 || bound.parked {
+                continue;
+            }
+            let Some(program) = self.programs.get(&bound.program_id) else { continue };
+            let Some(binding) = program.plan.package.ports.iter().find(|binding| {
+                binding.port == eta_ir::registry::Port::EmbedTokens && !binding.is_const
+            }) else {
+                continue;
+            };
+            let fed = bound
+                .shared
+                .get(binding.channel as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|mine| puts.iter().any(|theirs| Arc::ptr_eq(mine, theirs)));
+            if fed && let Ok(Some((held, at))) = bound.session.token_cell_held(&program.plan) {
+                cells.push((*id, held, at));
+            }
+        }
+        cells
+    }
+
+    /// [`Self::token_cell`] as the region holding the cell, for a read on
+    /// the host off the lane thread ([`Session::token_cell_held`]).
+    pub fn token_cell_held(&self, id: InstanceId) -> Result<Option<(held::Held, u64)>> {
+        let Some(bound) = self.instances.get(&id) else {
+            return Ok(None);
+        };
+        if bound.session.in_flight() == 0 {
+            return Ok(None);
+        }
+        let Some(program) = self.programs.get(&bound.program_id) else {
+            return Ok(None);
+        };
+        bound.session.token_cell_held(&program.plan)
+    }
+
     /// Passes of instance `id` that may fly while its next is staged:
     /// none unless it runs ahead ([`Session::ahead_depth`]).
     #[must_use]

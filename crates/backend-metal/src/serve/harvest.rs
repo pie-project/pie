@@ -101,7 +101,7 @@ impl Shell {
             } else {
                 Vec::new()
             };
-            told(waited.as_ref().err().map(ToString::to_string), &faulted, next_tokens);
+            told(waited.as_ref().err().map(ToString::to_string), &faulted, next_tokens, Vec::new());
         }
         if let Some(keepalive) = &self.keepalive {
             keepalive.end();

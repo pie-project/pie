@@ -265,6 +265,49 @@ impl Session {
         self.rings.cell_at(channel, cursor.head).map(Some)
     }
 
+    /// Where the newest pass in flight puts each cell the host reads: a
+    /// channel the host reads that its epilogue puts, the cell at the tail
+    /// that pass's commit leaves less one, and its bytes. Read once the
+    /// pass's buffer completed, they are what the host's takes will find.
+    pub fn host_read_puts(&self, plan: &ExecPlan) -> Result<Vec<(u32, held::Held, u64, usize)>> {
+        if self.airborne.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cursors = self.staging_cursors(plan);
+        let mut cells = Vec::new();
+        for (channel, declared) in plan.package.channels.iter().enumerate() {
+            let at = channel as u32;
+            if declared.host_role != eta_ir::container::HostRole::Reader
+                || !plan.puts_channel(at, Stage::Epilogue)
+                || self.rings.shared(channel).is_some()
+            {
+                continue;
+            }
+            let Some(tail) = cursors.get(channel).map(|c| c.tail).filter(|&t| t > 0) else {
+                continue;
+            };
+            let (held, offset) = self.rings.cell_held(channel, tail - 1)?;
+            cells.push((at, held, offset, self.shape_of(at)?.cell_bytes()));
+        }
+        Ok(cells)
+    }
+
+    /// [`Self::token_cell`]'s cell as the region holding it and the byte it
+    /// starts at there, for a read on the host off the lane thread.
+    pub fn token_cell_held(&self, plan: &ExecPlan) -> Result<Option<(held::Held, u64)>> {
+        let Some(binding) = plan.package.ports.iter().find(|binding| {
+            binding.port == eta_ir::registry::Port::EmbedTokens && !binding.is_const
+        }) else {
+            return Ok(None);
+        };
+        let channel = binding.channel as usize;
+        let cursors = self.staging_cursors(plan);
+        let Some(cursor) = cursors.get(channel) else {
+            return Ok(None);
+        };
+        self.rings.cell_held(channel, cursor.head).map(Some)
+    }
+
     /// Whether it may keep two passes in flight. A ring it shares stays
     /// predictable: the fence lets it run ahead only while no sharer of its
     /// rings fires in the step or has a frame in flight (`fence_instances`).

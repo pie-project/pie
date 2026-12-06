@@ -319,6 +319,9 @@ struct GroupEvents {
     /// The next tokens the eta's settled steps left each instance, taken by
     /// the instance's next step ([`ShardGroup::resolve_from_settled`]).
     next_tokens: HashMap<engine::InstanceId, engine::SettledTokens>,
+    /// Told each time an eta step settles: a step whose tokens an earlier
+    /// step of its frame leaves waits on it.
+    settled: Arc<std::sync::Condvar>,
 }
 
 impl GroupEvents {
@@ -335,6 +338,7 @@ impl GroupEvents {
             split_steps: VecDeque::new(),
             in_flight_steps: Vec::new(),
             next_tokens: HashMap::new(),
+            settled: Arc::new(std::sync::Condvar::new()),
         }))
     }
 }
@@ -550,6 +554,7 @@ impl ShardGroup {
                             for tokens in &outcome.next_tokens {
                                 g.next_tokens.insert(tokens.instance, tokens.clone());
                             }
+                            g.settled.notify_all();
                             let adjusted = if g.split_steps.front().is_some_and(|(fid, _)| *fid == done.frame) {
                                 engine::StepDone { frame: done.frame, step: g.split_steps.pop_front().unwrap().1 }
                             } else { *done };
@@ -985,13 +990,33 @@ impl ShardGroup {
     /// instance it attaches left them and it carries no inbound cells (which
     /// land before a resolve reads). Each instance's tokens serve one step:
     /// they are taken whether they serve it or not.
-    fn resolve_from_settled(&self, sp: &StepPacket) -> Option<StepControl> {
+    fn resolve_from_settled(&self, sp: &StepPacket, frame: FrameId) -> Option<StepControl> {
         let mut g = self.events.lock().unwrap();
         let attached: Vec<_> = sp.step.attachments.iter().filter(|a| !a.adapter_only).collect();
+        // An earlier step of this frame still in flight may leave the
+        // tokens this one reads (an epilogue feeding another program's):
+        // its settling tells them, sooner than the eta's thread would.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while attached.iter().any(|a| !g.next_tokens.contains_key(&a.instance))
+            && g.in_flight_steps.iter().any(|(done, _)| done.frame == frame)
+        {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let settled = Arc::clone(&g.settled);
+            g = settled.wait_timeout(g, deadline - now).unwrap().0;
+        }
         let taken: Vec<Option<engine::SettledTokens>> =
             attached.iter().map(|a| g.next_tokens.remove(&a.instance)).collect();
         drop(g);
-        if !sp.inbound_cells.is_empty() || taken.iter().any(Option::is_none) {
+        if !sp.inbound_cells.is_empty()
+            || taken.iter().any(Option::is_none)
+            || attached
+                .iter()
+                .zip(&taken)
+                .any(|(a, t)| t.as_ref().is_some_and(|t| t.lanes.len() < a.lanes.max(1) as usize))
+        {
             return None;
         }
         let mut control = sp.control.base().clone();
@@ -1113,7 +1138,7 @@ impl ShardGroup {
             let (mut idxs, mut ops) = (Vec::new(), Vec::new());
             for (idx, sp) in packet.steps.iter_mut().enumerate() {
                 if !sp.step.attachments.is_empty() && matches!(sp.control, ControlPlan::Inline(_)) {
-                    if let Some(resolved) = self.resolve_from_settled(sp) {
+                    if let Some(resolved) = self.resolve_from_settled(sp, packet.frame_id) {
                         sp.control = ControlPlan::Inline(resolved);
                         continue;
                     }

@@ -446,6 +446,17 @@ impl Rings {
 
     /// The buffer and byte the cell of `sequence` lies at, as a kernel
     /// binds it.
+    /// The region holding channel `channel`'s cell `sequence` and the byte
+    /// it starts at there: read on the host through the heaps under it
+    /// ([`super::held::Held::read`]), as a completion handler may.
+    pub fn cell_held(&self, channel: usize, sequence: u64) -> Result<(super::held::Held, u64)> {
+        let index = self.index(channel, sequence)?;
+        self.with_cells(channel, |cells| {
+            let (held, at) = cells.locate(index)?;
+            Ok((held.clone(), at))
+        })
+    }
+
     pub fn cell_at(&self, channel: usize, sequence: u64) -> Result<(Buffer, u64)> {
         let index = self.index(channel, sequence)?;
         self.with_cells(channel, |cells| {

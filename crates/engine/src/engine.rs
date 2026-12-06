@@ -71,6 +71,12 @@ pub struct StepOutcome {
     /// next step's control from them without asking the stage again.
     #[serde(default)]
     pub next_tokens: Vec<SettledTokens>,
+    /// The cells the step's passes put on channels the host reads, each
+    /// instance's in the order put, where the engine reads them with the
+    /// step: the host takes them from here, and the engine's own take
+    /// follows behind its earlier work.
+    #[serde(default)]
+    pub outbound_cells: Vec<(InstanceId, u32, Vec<u8>)>,
 }
 
 /// A lane of a step that faulted: lane `lane` of the step's
@@ -98,6 +104,7 @@ impl StepOutcome {
             faulted: Vec::new(),
             beam_common: Vec::new(),
             next_tokens: Vec::new(),
+            outbound_cells: Vec::new(),
         }
     }
 
@@ -111,6 +118,7 @@ impl StepOutcome {
             faulted: every_lane(lanes, reason.into()),
             beam_common: Vec::new(),
             next_tokens: Vec::new(),
+            outbound_cells: Vec::new(),
         }
     }
 

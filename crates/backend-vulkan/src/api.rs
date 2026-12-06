@@ -166,6 +166,7 @@ impl Host for Api {
                 wrote: std::mem::take(&mut step_pending.wrote),
                 faulted: std::mem::take(&mut step_pending.faulted),
                 next_tokens: Vec::new(),
+                outbound_cells: Vec::new(),
             };
             // Its rows are read: the forward landed.
             if let Some(fed) = step_pending.fed.take() {
@@ -180,6 +181,7 @@ impl Host for Api {
                 wrote: Vec::new(),
                 faulted: std::mem::take(&mut step_pending.faulted),
                 next_tokens: Vec::new(),
+                outbound_cells: Vec::new(),
             };
             step_pending.faulted = merged(held, faulted).faulted;
         }

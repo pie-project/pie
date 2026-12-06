@@ -3563,7 +3563,10 @@ fn beam_faulted(
 /// instance and why.
 /// What a harvest tells the completion sink: why the step was lost, the
 /// lanes that faulted, and the next tokens it left its instances.
-type Told = Box<dyn Fn(Option<String>, &[Faulted], Vec<engine::SettledTokens>) + Send>;
+type Told = Box<
+    dyn Fn(Option<String>, &[Faulted], Vec<engine::SettledTokens>, Vec<(engine::InstanceId, u32, Vec<u8>)>)
+        + Send,
+>;
 
 /// An attached instance whose epilogue did not commit: the step's lanes it
 /// is attached at, the instance, and why.
@@ -3743,7 +3746,7 @@ impl engine::frame::Shell for Shell {
             }
             words
         };
-        let tell: Told = Box::new(move |refused: Option<String>, faulted: &[Faulted], next_tokens| {
+        let tell: Told = Box::new(move |refused: Option<String>, faulted: &[Faulted], next_tokens, outbound_cells| {
             let refused = refused.or_else(|| verdict.as_ref().and_then(|verdict| verdict()));
             if let Some(done) = done.as_ref() {
                 let outcome = match &refused {
@@ -3757,6 +3760,7 @@ impl engine::frame::Shell for Shell {
                             .map(|&(instance, word)| (instance, word.read()))
                             .collect();
                         outcome.next_tokens = next_tokens;
+                        outcome.outbound_cells = outbound_cells;
                         outcome
                     }
                     Some(why) => engine::StepOutcome::lost(
@@ -3795,6 +3799,48 @@ impl engine::frame::Shell for Shell {
                 .collect();
             (Some((tell, checks)), None, None, beam_check)
         };
+        // A pipeline's last stage tells the next tokens each attached
+        // instance's epilogue put with the step, from the completion handler:
+        // the cell its next pass reads them from, named now that this pass
+        // is staged ([`Programs::token_cell`] past the passes in flight), so
+        // the group fills the next step's control without asking this
+        // stage's lane thread, busy with another cohort's step.
+        let token_reads: Vec<(engine::InstanceId, u32, crate::program::held::Held, u64)> =
+            if in_handler.is_some() && self.host_comm.is_some() {
+                let mut reads: Vec<_> = attached
+                    .iter()
+                    .filter(|(instance, _)| !self.programs.prologue_runs(*instance))
+                    .filter_map(|(instance, lanes)| {
+                        let (buf, cell) = self.programs.token_cell_held(*instance).ok().flatten()?;
+                        Some((*instance, lanes.end.saturating_sub(lanes.start).max(1), buf, cell))
+                    })
+                    .collect();
+                // And those of the instances this step's passes feed, one
+                // token each: the step after it in the frame reads them.
+                let feeding: Vec<engine::InstanceId> = attached.iter().map(|(i, _)| *i).collect();
+                for (instance, held, at) in self.programs.fed_token_cells(&feeding) {
+                    if !self.programs.prologue_runs(instance) {
+                        reads.push((instance, 1, held, at));
+                    }
+                }
+                reads
+            } else {
+                Vec::new()
+            };
+        // And the cells each attached instance's pass puts for the host to
+        // read, so the host's takes do not wait on that thread either.
+        let outbound_reads: Vec<(engine::InstanceId, u32, crate::program::held::Held, u64, usize)> =
+            if in_handler.is_some() && self.host_comm.is_some() {
+                let mut reads = Vec::new();
+                for (instance, _) in &attached {
+                    for (channel, buf, offset, bytes) in self.programs.host_read_puts(*instance)? {
+                        reads.push((*instance, channel, buf, offset, bytes));
+                    }
+                }
+                reads
+            } else {
+                Vec::new()
+            };
         // The windowed lanes' folds, after the forward that read their rows:
         // queue order lands them before any later fire reads the rings.
         let folds = std::mem::take(&mut self.window_folds);
@@ -3842,7 +3888,44 @@ impl engine::frame::Shell for Shell {
                 {
                     faulted.extend(beam_faulted(check));
                 }
-                tell(refused, &faulted, Vec::new());
+                let next_tokens = if refused.is_none() {
+                    token_reads
+                        .iter()
+                        .filter(|(instance, ..)| !faulted.iter().any(|(_, f, _)| f == instance))
+                        .filter_map(|(instance, count, buf, cell)| {
+                            let lanes = (0..u64::from(*count))
+                                .map(|local| {
+                                    let mut raw = [0u8; 4];
+                                    buf.read(*cell + 4 * local, &mut raw).ok()?;
+                                    Some(vec![u32::from_le_bytes(raw)])
+                                })
+                                .collect::<Option<Vec<_>>>()?;
+                            Some(engine::SettledTokens {
+                                instance: *instance,
+                                lanes,
+                                first_only: true,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // A pass that did not commit put nothing: none of its
+                // instance's cells, and the host's takes ask the engine.
+                let outbound_cells = if refused.is_none() {
+                    outbound_reads
+                        .iter()
+                        .filter(|(instance, ..)| !faulted.iter().any(|(_, f, _)| f == instance))
+                        .filter_map(|(instance, channel, buf, offset, bytes)| {
+                            let mut cell = vec![0u8; *bytes];
+                            buf.read(*offset, &mut cell).ok()?;
+                            Some((*instance, *channel, cell))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                tell(refused, &faulted, next_tokens, outbound_cells);
             }
         })));
         let pending = match pending {
