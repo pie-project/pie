@@ -831,6 +831,19 @@ impl ResidencyPlanner {
         }
     }
 
+    /// The device kv pages the planner counts free and in all, the pages
+    /// its evictions in flight are expected to free, and its waiters: for
+    /// a refusal's diagnosis.
+    pub fn pool_line(&self) -> String {
+        let (free, total) = self.port.device_stats();
+        let expected = self.with_inner(|inner| inner.expected_reclaim());
+        let waiting = self.with_inner(|inner| inner.queue.len());
+        format!(
+            "planner free_pages={free} total_pages={total} evicting_pages={} waiters={waiting}",
+            expected.pages
+        )
+    }
+
     /// The device is short of `pages` with no waiter to plan for (its
     /// governor's target fell under what the pool holds): idle cache yields
     /// for it as it does to a waiter, moved down the tiers its retention

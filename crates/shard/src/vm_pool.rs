@@ -1433,11 +1433,65 @@ impl VmPool {
                 return Ok(slot);
             }
         }
+        self.log_exhausted(meta);
         Err(Error::Exhausted {
             resource: "kv_pages",
             wanted: 1,
             available: 0,
         })
+    }
+
+    /// Says, now and then, how the pool stood when a slot could not be had.
+    fn log_exhausted(&self, meta: ShapeMeta) {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n >= 8 && !n.is_power_of_two() {
+            return;
+        }
+        let limit = self.committed_phys_limit();
+        let free_below = self
+            .free_logical
+            .iter()
+            .filter(|&&l| self.table.physical(l).is_some_and(|p| p < limit))
+            .count();
+        let kv_chunks = self
+            .kv_shape
+            .and_then(|s| self.non_full_chunks.get(&s.id))
+            .map_or(0, BTreeSet::len);
+        let mut by_shape: std::collections::BTreeMap<u32, (u32, u32)> = Default::default();
+        for (&logical, chunk) in &self.open_chunks {
+            let below = self.table.physical(logical).is_some_and(|p| p < limit);
+            let e = by_shape.entry(chunk.shape.0 as u32).or_default();
+            if below { e.0 += 1 } else { e.1 += 1 }
+        }
+        let by_shape = format!("{by_shape:?}");
+        tracing::warn!(
+            target: "shard::vm_pool",
+            refusals = n + 1,
+            by_shape_below_above = %by_shape,
+            guest_used = self.guest_chunks_used(),
+            guest_reserve = self.guest_reserve_chunks(),
+            safe_state = self.safe_state_chunks_capacity(),
+            target_pages = self.target_kv_capacity_pages(),
+            shape = ?meta.id,
+            total_chunks = self.facts.total_chunks,
+            budget_chunks = self.budget_chunks,
+            reserved_top = self.reserved_top_chunks(),
+            rung = self.current_rung_idx,
+            committed_limit = limit,
+            free_logical = self.free_logical.len(),
+            free_below,
+            kv_non_full_chunks = kv_chunks,
+            kv_live = self.kv_live_count,
+            pinned_kv = self.pinned_kv_count,
+            preserve_lru = self.preserve_lru.len(),
+            droppable_lru = self.droppable_lru.len(),
+            records = self.records.len(),
+            lent = self.lent.len(),
+            reserved = self.reserved_chunks.len(),
+            host_free_chunks = self.host_tier.free_chunks.len(),
+            "vm_pool: no device slot"
+        );
     }
 
     fn free_device_slot(&mut self, meta: ShapeMeta, slot_ref: u32) {

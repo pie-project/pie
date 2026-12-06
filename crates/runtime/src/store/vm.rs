@@ -812,6 +812,30 @@ impl VmTracker {
         }
 
         if let Err(err) = engine.apply_vm_batch(mutations) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let said = SAID.fetch_add(1, Ordering::Relaxed);
+            if said < 8 || said.is_power_of_two() {
+                let planner = crate::planner::planners()
+                    .first()
+                    .map(|planner| planner.pool_line())
+                    .unwrap_or_default();
+                tracing::warn!(
+                    target: "runtime::store::vm",
+                    %err,
+                    refusals = said + 1,
+                    alloc_pages = n_alloc,
+                    unpin_pages = n_unpin,
+                    pin_pages = n_pin,
+                    free_pages = n_free,
+                    re_pinned = re_pinned.len(),
+                    ensure_rows = need_ensure.then_some(max_step_rows),
+                    %planner,
+                    shared = %shared_line(),
+                    shard_pinned = self.pinned_pages.load(Ordering::Relaxed),
+                    shard_target = self.target_capacity_pages.load(Ordering::Relaxed),
+                    "vm flush refused"
+                );
+            }
             // Roll back unsent ops, unpinned tracking, and budget state so retries
             // never lose earlier AllocPages/UnpinPages/FreePages or budget updates.
             let mut s = self.state.lock().unwrap();
@@ -966,6 +990,37 @@ pub fn unregister_tracker(engine_idx: usize) {
 #[must_use]
 pub fn tracker(engine_idx: usize) -> Option<Arc<VmTracker>> {
     trackers().read().unwrap().get(&engine_idx).cloned()
+}
+
+/// The runtime's shared pool as it stands, for a refusal's diagnosis.
+fn shared_line() -> String {
+    // Model 0's engine 0: on a multi-engine host the line describes that engine.
+    let Some(stores) = crate::store::registry::try_get(0, 0) else {
+        return String::new();
+    };
+    let Some(shared) = stores.shared.as_ref() else {
+        return String::new();
+    };
+    let shared = shared.lock().unwrap();
+    let room = shared.room();
+    let line = format!(
+        "{room:?} used_state_chunks={} state_chunks_now={} records_available={}",
+        shared.used_state_chunks(),
+        shared.state_chunks_now(),
+        shared.records_available()
+    );
+    drop(shared);
+    let kv = crate::store::registry::with_kv_lock(&stores.kv, "vm-refusal-line", |kv| {
+        format!(
+            " kv pages_out={} available={} reclaimable_cache={} vm_suspended={} live_sets={}",
+            kv.pages_out(),
+            kv.available_pages(),
+            kv.reclaimable_cache_pages(),
+            kv.vm_suspended_total(),
+            kv.live_working_sets()
+        )
+    });
+    line + &kv
 }
 
 pub fn flush_before_fire(
