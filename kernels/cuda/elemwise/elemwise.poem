@@ -443,11 +443,14 @@ def _layernorm_bf16(call, dev):
                 b_f32,
             ],
         )
+    # Past those, a warp a row with the row in its registers, where the row
+    # is whole runs of 256 columns and fits them; a block a row otherwise.
+    warp = w % 256 == 0 and w > 576 and w <= 2048
     return launch(
         source = "elemwise_k2.cu",
-        entry = "pie_layernorm_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_block_for(w), 1, 1],
+        entry = "pie_layernorm_bf16_warp" if warp else "pie_layernorm_bf16",
+        grid = [(call.bucket_rows + 7) // 8 if warp else call.bucket_rows, 1, 1],
+        block = [256 if warp else _block_for(w), 1, 1],
         args = [
             IN("x"),
             IN("weight", offset = False) if has_w else NULL_PTR,
