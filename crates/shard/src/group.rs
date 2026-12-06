@@ -362,11 +362,201 @@ pub struct ShardGroup {
     #[cfg(not(target_arch = "wasm32"))]
     comm_coordinators: Arc<Mutex<Vec<comm::HostCoordinator>>>,
     has_gpu_overlay: bool,
+    /// Held while a step is posted to every shard, so each shard's worker
+    /// runs the steps in the one order: the runtime's and the held steps'
+    /// ([`HeldStep`]) alike.
+    posting: Arc<Mutex<()>>,
+    /// Where the steps held for an earlier step of their frame go
+    /// ([`run_held`]), from the first one held.
+    #[cfg(not(target_arch = "wasm32"))]
+    held: Option<std::sync::mpsc::Sender<Vec<HeldStep>>>,
     next_frame_id: u64,
     #[cfg(not(target_arch = "wasm32"))]
     fires_since_tally: u64,
     #[cfg(not(target_arch = "wasm32"))]
     last_tally_log: std::time::Instant,
+}
+
+/// `sp`'s control with its next tokens filled as the eta's
+/// `ResolveStepControl` would fill them, from the tokens its instances'
+/// settled steps left ([`engine::StepOutcome::next_tokens`]), where every
+/// instance it attaches left them and it carries no inbound cells (which
+/// land before a resolve reads). Each instance's tokens serve one step:
+/// they are taken whether they serve it or not. As step `step` of `frame`,
+/// it waits for an earlier step of the frame still in flight to settle,
+/// whose settling may tell them (an epilogue feeding another program's).
+fn resolve_from_settled(
+    events: &Mutex<GroupEvents>,
+    sp: &StepPacket,
+    frame: FrameId,
+    step: u32,
+) -> Option<StepControl> {
+    let mut g = events.lock().unwrap();
+    let attached: Vec<_> = sp.step.attachments.iter().filter(|a| !a.adapter_only).collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while g.faults.is_empty() && waits_on_frame(&g, sp, frame, step) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let settled = Arc::clone(&g.settled);
+        g = settled.wait_timeout(g, deadline - now).unwrap().0;
+    }
+    let taken: Vec<Option<engine::SettledTokens>> =
+        attached.iter().map(|a| g.next_tokens.remove(&a.instance)).collect();
+    drop(g);
+    if !sp.inbound_cells.is_empty()
+        || taken.iter().any(Option::is_none)
+        || attached
+            .iter()
+            .zip(&taken)
+            .any(|(a, t)| t.as_ref().is_some_and(|t| t.lanes.len() < a.lanes.max(1) as usize))
+    {
+        return None;
+    }
+    let mut control = sp.control.base().clone();
+    for (attachment, tokens) in attached.iter().zip(taken.into_iter().flatten()) {
+        let first = attachment.lane as usize;
+        for (local, lane) in tokens.lanes.iter().enumerate() {
+            let lane_idx = first + local;
+            if lane_idx + 1 >= control.qo_indptr.len() {
+                break;
+            }
+            let start = control.qo_indptr[lane_idx] as usize;
+            let end = (control.qo_indptr[lane_idx + 1] as usize).min(control.tokens.len());
+            if start >= end || lane.is_empty() {
+                continue;
+            }
+            if tokens.first_only {
+                control.tokens[start] = lane[0];
+            } else if lane.len() == end - start {
+                control.tokens[start..end].copy_from_slice(lane);
+            }
+        }
+    }
+    Some(control)
+}
+
+/// Whether step `step` of `frame` lacks tokens an earlier step of its frame,
+/// still in flight, may yet tell.
+fn waits_on_frame(g: &GroupEvents, sp: &StepPacket, frame: FrameId, step: u32) -> bool {
+    sp.step
+        .attachments
+        .iter()
+        .filter(|a| !a.adapter_only)
+        .any(|a| !g.next_tokens.contains_key(&a.instance))
+        && g
+            .in_flight_steps
+            .iter()
+            .any(|(done, _)| done.frame == frame && done.step < step)
+}
+
+/// A step of a frame held back until the step before it settles, which
+/// tells the tokens it reads, every shard's packet of it built.
+#[cfg(not(target_arch = "wasm32"))]
+struct HeldStep {
+    frame: FrameId,
+    step: u32,
+    /// The eta's packet, whose attachments name the tokens its control
+    /// reads; `None` where its control reads none.
+    resolves: Option<StepPacket>,
+    packets: Vec<(u32, FramePacket)>,
+}
+
+/// What [`run_held`] posts with.
+#[cfg(not(target_arch = "wasm32"))]
+struct Holder {
+    events: Arc<Mutex<GroupEvents>>,
+    posting: Arc<Mutex<()>>,
+    posters: BTreeMap<u32, crate::Poster>,
+    members: BTreeMap<u32, (u32, u32)>,
+    eta_id: u32,
+    coords: Arc<Mutex<Vec<comm::HostCoordinator>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Holder {
+    /// The group's failed fire of a held step, as [`ShardGroup::fire_wave_single`]
+    /// fails one: its peers aborted, and every step in flight settled lost.
+    fn fail(&self, shard_id: u32, err: &Error) {
+        let reason = format!("shard {shard_id} fire failed: {err}");
+        for c in self.coords.lock().unwrap().iter() {
+            c.abort(&reason);
+        }
+        let (sink, lost) = {
+            let mut g = self.events.lock().unwrap();
+            if let Some(&(pp_stage, tp_rank)) = self.members.get(&shard_id) {
+                push_bounded(
+                    &mut g.faults,
+                    ShardFaultRecord { shard_id, pp_stage, tp_rank, reason: err.to_string() },
+                );
+            }
+            (g.completion_sink.clone(), std::mem::take(&mut g.in_flight_steps))
+        };
+        if let Some(cb) = sink {
+            let msg = format!("ShardGroup fire failed: {err}");
+            for (done, lanes) in lost {
+                cb(done, engine::StepOutcome::lost(lanes, msg.clone()));
+            }
+        }
+    }
+
+    fn post(&self, held: HeldStep) {
+        if !self.events.lock().unwrap().faults.is_empty() {
+            // The fault settled it lost with the rest in flight.
+            return;
+        }
+        let control = match &held.resolves {
+            None => None,
+            Some(sp) => match resolve_from_settled(&self.events, sp, held.frame, held.step) {
+                Some(control) => Some(control),
+                None => {
+                    let ops = vec![ShardMutation::ResolveStepControl {
+                        step: sp.step.clone(),
+                        control: sp.control.base().clone(),
+                    }];
+                    match self.posters[&self.eta_id].apply(ops) {
+                        Ok(ack) => match ack.results.into_iter().next() {
+                            Some(ApplyResult::StepControl(resolved)) => Some(*resolved),
+                            _ => None,
+                        },
+                        Err(err) => {
+                            self.fail(self.eta_id, &err);
+                            return;
+                        }
+                    }
+                }
+            },
+        };
+        let _posting = self.posting.lock().unwrap();
+        self.events
+            .lock()
+            .unwrap()
+            .split_steps
+            .push_back((held.frame, held.step));
+        for (shard_id, mut packet) in held.packets {
+            if let Some(control) = &control {
+                for sp in &mut packet.steps {
+                    sp.control = ControlPlan::Inline(control.clone());
+                }
+            }
+            if let Err(err) = self.posters[&shard_id].post_noted(packet) {
+                self.fail(shard_id, &err);
+                return;
+            }
+        }
+    }
+}
+
+/// Posts the held steps in the order they come, each once the step before
+/// it in its frame told its tokens.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_held(holder: Holder, steps: std::sync::mpsc::Receiver<Vec<HeldStep>>) {
+    for frame in steps {
+        for held in frame {
+            holder.post(held);
+        }
+    }
 }
 
 impl ShardGroup {
@@ -417,6 +607,9 @@ impl ShardGroup {
             #[cfg(not(target_arch = "wasm32"))]
             comm_coordinators: Arc::new(Mutex::new(Vec::new())),
             has_gpu_overlay: false,
+            posting: Arc::new(Mutex::new(())),
+            #[cfg(not(target_arch = "wasm32"))]
+            held: None,
             next_frame_id: 1,
             #[cfg(not(target_arch = "wasm32"))]
             fires_since_tally: 0,
@@ -668,6 +861,9 @@ impl ShardGroup {
             #[cfg(not(target_arch = "wasm32"))]
             comm_coordinators,
             has_gpu_overlay,
+            posting: Arc::new(Mutex::new(())),
+            #[cfg(not(target_arch = "wasm32"))]
+            held: None,
             next_frame_id: 1,
             #[cfg(not(target_arch = "wasm32"))]
             fires_since_tally: 0,
@@ -984,64 +1180,6 @@ impl ShardGroup {
         Ok(())
     }
 
-    /// `sp`'s control with its next tokens filled as the eta's
-    /// `ResolveStepControl` would fill them, from the tokens its instances'
-    /// settled steps left ([`engine::StepOutcome::next_tokens`]), where every
-    /// instance it attaches left them and it carries no inbound cells (which
-    /// land before a resolve reads). Each instance's tokens serve one step:
-    /// they are taken whether they serve it or not.
-    fn resolve_from_settled(&self, sp: &StepPacket, frame: FrameId) -> Option<StepControl> {
-        let mut g = self.events.lock().unwrap();
-        let attached: Vec<_> = sp.step.attachments.iter().filter(|a| !a.adapter_only).collect();
-        // An earlier step of this frame still in flight may leave the
-        // tokens this one reads (an epilogue feeding another program's):
-        // its settling tells them, sooner than the eta's thread would.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while attached.iter().any(|a| !g.next_tokens.contains_key(&a.instance))
-            && g.in_flight_steps.iter().any(|(done, _)| done.frame == frame)
-        {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let settled = Arc::clone(&g.settled);
-            g = settled.wait_timeout(g, deadline - now).unwrap().0;
-        }
-        let taken: Vec<Option<engine::SettledTokens>> =
-            attached.iter().map(|a| g.next_tokens.remove(&a.instance)).collect();
-        drop(g);
-        if !sp.inbound_cells.is_empty()
-            || taken.iter().any(Option::is_none)
-            || attached
-                .iter()
-                .zip(&taken)
-                .any(|(a, t)| t.as_ref().is_some_and(|t| t.lanes.len() < a.lanes.max(1) as usize))
-        {
-            return None;
-        }
-        let mut control = sp.control.base().clone();
-        for (attachment, tokens) in attached.iter().zip(taken.into_iter().flatten()) {
-            let first = attachment.lane as usize;
-            for (local, lane) in tokens.lanes.iter().enumerate() {
-                let lane_idx = first + local;
-                if lane_idx + 1 >= control.qo_indptr.len() {
-                    break;
-                }
-                let start = control.qo_indptr[lane_idx] as usize;
-                let end = (control.qo_indptr[lane_idx + 1] as usize).min(control.tokens.len());
-                if start >= end || lane.is_empty() {
-                    continue;
-                }
-                if tokens.first_only {
-                    control.tokens[start] = lane[0];
-                } else if lane.len() == end - start {
-                    control.tokens[start..end].copy_from_slice(lane);
-                }
-            }
-        }
-        Some(control)
-    }
-
     pub fn fire_wave(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
         let wave_slot = self.spec.wave_slot_for(cohort);
         packet.wave_slot = wave_slot;
@@ -1067,8 +1205,36 @@ impl ShardGroup {
                 live_tallies: Vec::new(),
             };
             let mut merged_shards: BTreeMap<u32, FrameAck> = BTreeMap::new();
+            // A later step that reads tokens an earlier step of the frame
+            // still in flight leaves is held until that one settles, and
+            // every step after it with it: the runtime meanwhile goes on to
+            // another cohort's frame, which the stages run in between.
+            #[cfg(not(target_arch = "wasm32"))]
+            let holds = self.pipelined();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut held: Vec<HeldStep> = Vec::new();
             for (idx, sp) in packet.steps.into_iter().enumerate() {
                 let step_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+                #[cfg(not(target_arch = "wasm32"))]
+                if holds
+                    && idx > 0
+                    && (!held.is_empty()
+                        || waits_on_frame(&self.events.lock().unwrap(), &sp, frame_id, step_u32))
+                {
+                    held.push(self.hold_step(
+                        FramePacket {
+                            frame_id,
+                            wave_slot,
+                            steps: vec![sp],
+                            barrier: orig_barrier || eta_async,
+                        },
+                        step_u32,
+                    )?);
+                    merged_tail.steps.push(engine::fire::FireTicket::default());
+                    continue;
+                }
+                let posting = Arc::clone(&self.posting);
+                let _posting = posting.lock().unwrap();
                 self.events
                     .lock()
                     .unwrap()
@@ -1109,6 +1275,10 @@ impl ShardGroup {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !held.is_empty() {
+                self.send_held(held)?;
+            }
             return Ok(WaveResult {
                 cohort,
                 wave_slot,
@@ -1116,50 +1286,74 @@ impl ShardGroup {
                 shard_acks: merged_shards,
             });
         }
+        let posting = Arc::clone(&self.posting);
+        let _posting = posting.lock().unwrap();
         self.fire_wave_single(cohort, packet)
     }
 
-    fn fire_wave_single(
-        &mut self,
-        cohort: CohortId,
-        mut packet: FramePacket,
-    ) -> Result<WaveResult> {
-        let (wave_slot, eta_id) = (packet.wave_slot, self.spec.eta_owner().shard_id);
-        {
-            let g = self.events.lock().unwrap();
-            if let Some(f) = g.faults.front() {
-                return Err(Error::Disconnected(format!(
-                    "ShardGroup poisoned by shard {} fault: {}",
-                    f.shard_id, f.reason
-                )));
+    /// `packet`, step `step` of its frame, held: noted in flight on every
+    /// shard and with the group, its packets built.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hold_step(&self, packet: FramePacket, step: u32) -> Result<HeldStep> {
+        let eta = &packet.steps[0];
+        let resolves = (!eta.step.attachments.is_empty()
+            && matches!(eta.control, ControlPlan::Inline(_)))
+        .then(|| eta.clone());
+        let lanes = u32::try_from(eta.step.lanes.len()).unwrap_or(u32::MAX);
+        let packets = self.shard_packets(&packet)?;
+        for (shard_id, packet) in &packets {
+            if let Some(shard) = self.shards.get(shard_id) {
+                shard.note_posted(packet);
             }
         }
-        if self.shards.len() > 1 {
-            let (mut idxs, mut ops) = (Vec::new(), Vec::new());
-            for (idx, sp) in packet.steps.iter_mut().enumerate() {
-                if !sp.step.attachments.is_empty() && matches!(sp.control, ControlPlan::Inline(_)) {
-                    if let Some(resolved) = self.resolve_from_settled(sp, packet.frame_id) {
-                        sp.control = ControlPlan::Inline(resolved);
-                        continue;
-                    }
-                    idxs.push(idx);
-                    ops.push(ShardMutation::ResolveStepControl {
-                        step: sp.step.clone(),
-                        control: sp.control.base().clone(),
-                    });
-                }
-            }
-            if !ops.is_empty()
-                && let Some(eta) = self.shards.get(&eta_id)
-            {
-                for (idx, res) in idxs.into_iter().zip(eta.apply(ops)?.results) {
-                    if let ApplyResult::StepControl(resolved) = res {
-                        packet.steps[idx].control = ControlPlan::Inline(*resolved);
-                    }
-                }
-            }
-        }
+        self.events
+            .lock()
+            .unwrap()
+            .in_flight_steps
+            .push((engine::StepDone { frame: packet.frame_id, step }, lanes));
+        Ok(HeldStep {
+            frame: packet.frame_id,
+            step,
+            resolves,
+            packets,
+        })
+    }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send_held(&mut self, held: Vec<HeldStep>) -> Result<()> {
+        if self.held.is_none() {
+            let holder = Holder {
+                events: Arc::clone(&self.events),
+                posting: Arc::clone(&self.posting),
+                posters: self.shards.iter().map(|(&id, sh)| (id, sh.poster())).collect(),
+                members: self
+                    .spec
+                    .stages
+                    .iter()
+                    .flat_map(|s| &s.members)
+                    .map(|m| (m.shard_id, (m.coord.pp_stage, m.coord.tp_rank)))
+                    .collect(),
+                eta_id: self.spec.eta_owner().shard_id,
+                coords: Arc::clone(&self.comm_coordinators),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("shard-group-held".into())
+                .spawn(move || run_held(holder, rx))
+                .map_err(|err| Error::Device(format!("spawn held-step poster: {err}")))?;
+            self.held = Some(tx);
+        }
+        self.held
+            .as_ref()
+            .and_then(|tx| tx.send(held).ok())
+            .ok_or_else(|| Error::Disconnected("held-step poster exited".into()))
+    }
+
+    /// Each shard's packet of `packet`: a shard short of the eta neither
+    /// attaches instances nor takes inbound cells, and reads lanes in its
+    /// own fact words and shape.
+    fn shard_packets(&self, packet: &FramePacket) -> Result<Vec<(u32, FramePacket)>> {
+        let eta_id = self.spec.eta_owner().shard_id;
         let eta_facts_table = self.facts.get(&eta_id).map(|f| &f.loaded.caps.facts);
         let mut per_shard_packets = Vec::with_capacity(self.shards.len());
         for &shard_id in self.shards.keys() {
@@ -1187,6 +1381,65 @@ impl ShardGroup {
             }
             per_shard_packets.push((shard_id, pkt));
         }
+        Ok(per_shard_packets)
+    }
+
+    fn fire_wave_single(
+        &mut self,
+        cohort: CohortId,
+        mut packet: FramePacket,
+    ) -> Result<WaveResult> {
+        let (wave_slot, eta_id) = (packet.wave_slot, self.spec.eta_owner().shard_id);
+        {
+            let g = self.events.lock().unwrap();
+            if let Some(f) = g.faults.front() {
+                return Err(Error::Disconnected(format!(
+                    "ShardGroup poisoned by shard {} fault: {}",
+                    f.shard_id, f.reason
+                )));
+            }
+        }
+        if self.shards.len() > 1 {
+            let split_step = {
+                let g = self.events.lock().unwrap();
+                g.split_steps
+                    .back()
+                    .filter(|(fid, _)| *fid == packet.frame_id)
+                    .map(|(_, s)| *s)
+            };
+            let single = packet.steps.len() == 1;
+            let (mut idxs, mut ops) = (Vec::new(), Vec::new());
+            for (idx, sp) in packet.steps.iter_mut().enumerate() {
+                if !sp.step.attachments.is_empty() && matches!(sp.control, ControlPlan::Inline(_)) {
+                    let step = match split_step {
+                        Some(step) if single => step,
+                        _ => u32::try_from(idx).unwrap_or(u32::MAX),
+                    };
+                    if let Some(resolved) =
+                        resolve_from_settled(&self.events, sp, packet.frame_id, step)
+                    {
+                        sp.control = ControlPlan::Inline(resolved);
+                        continue;
+                    }
+                    idxs.push(idx);
+                    ops.push(ShardMutation::ResolveStepControl {
+                        step: sp.step.clone(),
+                        control: sp.control.base().clone(),
+                    });
+                }
+            }
+            if !ops.is_empty()
+                && let Some(eta) = self.shards.get(&eta_id)
+            {
+                for (idx, res) in idxs.into_iter().zip(eta.apply(ops)?.results) {
+                    if let ApplyResult::StepControl(resolved) = res {
+                        packet.steps[idx].control = ControlPlan::Inline(*resolved);
+                    }
+                }
+            }
+        }
+
+        let per_shard_packets = self.shard_packets(&packet)?;
 
         let tracked_steps: Vec<(engine::StepDone, u32)> = {
             let mut g = self.events.lock().unwrap();
@@ -1654,6 +1907,8 @@ impl ShardGroup {
             let _ = self.eta_shard().apply(mutations)?;
             return Ok(());
         }
+        let posting = Arc::clone(&self.posting);
+        let _posting = posting.lock().unwrap();
         let mut batch = Vec::new();
         let posted = self.pipelined();
         let flush = |shards: &BTreeMap<u32, Shard>, b: &mut Vec<ShardMutation>| -> Result<()> {

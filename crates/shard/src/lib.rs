@@ -96,7 +96,7 @@ struct EventBridge {
     /// The instances each posted step attaches, until it settles, and how
     /// many such steps each instance has in flight: a take of one waits for
     /// them where the engine tells its cells with its steps.
-    posted: HashMap<(engine::FrameId, u32), Vec<InstanceId>>,
+    posted: HashMap<(engine::FrameId, u32), VecDeque<Vec<InstanceId>>>,
     in_flight: HashMap<InstanceId, u32>,
     /// Whether the engine tells the cells its steps put with them.
     tells_cells: bool,
@@ -105,7 +105,7 @@ struct EventBridge {
 
 /// Independently scheduled execution domain speaking (`Open`, `Apply`, `Fire`, `<- ShardEvent`).
 pub struct Shard {
-    transport: Mutex<Transport>,
+    transport: Arc<Mutex<Transport>>,
     kind_static: &'static str,
     committed_covers: &'static [&'static str],
     facts: Option<ShardFacts>,
@@ -130,6 +130,45 @@ fn intern_kind(kind: &str) -> &'static str {
         .unwrap_or("shard")
 }
 
+/// Posts to a shard from a thread other than its owner's: what the group
+/// holds back until an earlier step of the frame settles.
+#[derive(Clone)]
+pub struct Poster {
+    transport: Arc<Mutex<Transport>>,
+    is_remote: bool,
+}
+
+impl Poster {
+    /// [`Shard::post_fire`] of a packet [`Shard::note_posted`] already noted.
+    pub fn post_noted(&self, packet: FramePacket) -> Result<FrameAck> {
+        let shapes: Vec<_> = if self.is_remote {
+            packet.steps.iter().map(|s| s.step.shape).collect()
+        } else {
+            Vec::new()
+        };
+        let mut transport = self.transport.lock().unwrap();
+        let ack = match &mut *transport {
+            Transport::Local(b) => b.fire(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Loopback(c) => c.fire_async(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.fire_async(packet),
+        }?;
+        if self.is_remote {
+            let live = dispatch_transport!(&*transport, t => t.live());
+            for shape in shapes.into_iter().take(ack.steps.len()) {
+                live.fired(shape);
+            }
+        }
+        Ok(ack)
+    }
+
+    /// Applies `mutations` on the shard, waiting for its answer.
+    pub fn apply(&self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        dispatch_transport!(&mut *self.transport.lock().unwrap(), t => t.apply(mutations))
+    }
+}
+
 impl Shard {
     fn new_with_transport(
         transport: Transport,
@@ -144,7 +183,7 @@ impl Shard {
         #[cfg(target_arch = "wasm32")]
         let is_remote = false;
         Self {
-            transport: Mutex::new(transport),
+            transport: Arc::new(Mutex::new(transport)),
             kind_static,
             committed_covers,
             facts: None,
@@ -299,44 +338,44 @@ impl Shard {
     /// whatever the backend's completion, since it runs on the shard's own
     /// worker. A shard with no worker ([`Shard::posts`] false) fires it here.
     pub fn post_fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
-        let shapes: Vec<_> = if self.is_remote {
-            packet.steps.iter().map(|s| s.step.shape).collect()
-        } else {
-            Vec::new()
-        };
-        {
-            let mut b = self.bridge.lock().unwrap();
-            for (index, sp) in packet.steps.iter().enumerate() {
-                let instances: Vec<InstanceId> = sp
-                    .step
-                    .attachments
-                    .iter()
-                    .filter(|a| !a.adapter_only)
-                    .map(|a| a.instance)
-                    .collect();
-                if instances.is_empty() {
-                    continue;
-                }
-                for &instance in &instances {
-                    *b.in_flight.entry(instance).or_default() += 1;
-                }
-                b.posted.insert((packet.frame_id, u32::try_from(index).unwrap_or(u32::MAX)), instances);
+        self.note_posted(&packet);
+        self.poster().post_noted(packet)
+    }
+
+    /// Notes `packet`'s steps as in flight ahead of posting it, so a take of
+    /// an instance one attaches waits for its telling from now on: a step
+    /// the group holds back until the one before it in its frame settles is
+    /// noted when it is held.
+    pub fn note_posted(&self, packet: &FramePacket) {
+        let mut b = self.bridge.lock().unwrap();
+        for (index, sp) in packet.steps.iter().enumerate() {
+            let instances: Vec<InstanceId> = sp
+                .step
+                .attachments
+                .iter()
+                .filter(|a| !a.adapter_only)
+                .map(|a| a.instance)
+                .collect();
+            if instances.is_empty() {
+                continue;
             }
-        }
-        let ack = match &mut *self.transport.lock().unwrap() {
-            Transport::Local(b) => b.fire(packet),
-            #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(c) => c.fire_async(packet),
-            #[cfg(not(target_arch = "wasm32"))]
-            Transport::Remote(c) => c.fire_async(packet),
-        }?;
-        if self.is_remote {
-            let live = self.live();
-            for shape in shapes.into_iter().take(ack.steps.len()) {
-                live.fired(shape);
+            for &instance in &instances {
+                *b.in_flight.entry(instance).or_default() += 1;
             }
+            b.posted
+                .entry((packet.frame_id, u32::try_from(index).unwrap_or(u32::MAX)))
+                .or_default()
+                .push_back(instances);
         }
-        Ok(ack)
+    }
+
+    /// A handle that posts to this shard from another thread.
+    #[must_use]
+    pub fn poster(&self) -> Poster {
+        Poster {
+            transport: Arc::clone(&self.transport),
+            is_remote: self.is_remote,
+        }
     }
 
     /// Queues `mutations` behind this shard's earlier work without waiting
@@ -456,8 +495,11 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
             }
         }
         if let ShardEvent::StepSettled { done, .. } = &event
-            && let Some(instances) = g.posted.remove(&(done.frame, done.step))
+            && let Some(instances) = g.posted.get_mut(&(done.frame, done.step)).and_then(VecDeque::pop_front)
         {
+            if g.posted.get(&(done.frame, done.step)).is_some_and(VecDeque::is_empty) {
+                g.posted.remove(&(done.frame, done.step));
+            }
             for instance in instances {
                 if let Some(n) = g.in_flight.get_mut(&instance) {
                     *n = n.saturating_sub(1);
