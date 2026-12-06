@@ -42,6 +42,11 @@ impl ToEnd {
         });
     }
 
+    /// What a finished process held at most, as learned.
+    pub(super) fn peak(&self) -> Option<Units> {
+        self.peak
+    }
+
     /// The most lanes the pools hold to their end at once: started together
     /// they reach it together, each holding what a finished one held at
     /// most. `None` until a process has finished. What a policy reads as

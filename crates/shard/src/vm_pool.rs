@@ -230,6 +230,13 @@ pub struct VmPool {
     rs_buf_shape: Option<ShapeMeta>,
     win_buf_shape: Option<ShapeMeta>,
     record_shapes: Vec<ShapeMeta>,
+    /// Where a record's first shape is its windowed layers' ring (one
+    /// window-buffer page a piece) and rings grow on demand: the ring shape
+    /// and the rows a ring piece holds. A record then holds only the ring
+    /// pages its lanes' rows reach (`ring_need`), never past the shape's
+    /// pieces; the engine is handed the record padded to its full pieces
+    /// ([`VmPool::padded`]).
+    ring: Option<(ShapeId, u32)>,
     instance_shape: Option<ShapeMeta>,
     channel_shape: Option<ShapeMeta>,
     adapter_shape: Option<ShapeMeta>,
@@ -334,6 +341,7 @@ impl VmPool {
             rs_buf_shape: None,
             win_buf_shape: None,
             record_shapes: Vec::new(),
+            ring: None,
             instance_shape: None,
             channel_shape: None,
             adapter_shape: None,
@@ -618,6 +626,9 @@ impl VmPool {
             self.adapter_shape,
         ) = (None, None, None, None, None, None);
         self.record_shapes.clear();
+        self.ring = None;
+        let mut ring_shape = None;
+        let mut ring_tokens = 0u32;
 
         for s in &facts.shapes {
             let pieces = match s.kind {
@@ -636,14 +647,36 @@ impl VmPool {
                     self.kv_shape.get_or_insert(meta);
                 }
                 (SlotRole::RsBuffer, _) => self.rs_buf_shape = Some(meta),
-                (SlotRole::WindowBuffer, _) => self.win_buf_shape = Some(meta),
+                (SlotRole::WindowBuffer, kind) => {
+                    if let SlotKind::List { tokens, .. } = kind {
+                        ring_tokens = tokens;
+                    }
+                    self.win_buf_shape = Some(meta)
+                }
                 (SlotRole::Ring | SlotRole::State, SlotKind::Fixed { .. }) => {
+                    if s.role == SlotRole::Ring {
+                        ring_shape.get_or_insert(meta.id);
+                    }
                     self.record_shapes.push(meta)
                 }
                 (SlotRole::Instance, _) => self.instance_shape = Some(meta),
                 (SlotRole::Channel, _) => self.channel_shape = Some(meta),
                 (SlotRole::Adapter, _) => self.adapter_shape = Some(meta),
                 _ => {}
+            }
+        }
+        // A ring piece holds whole window-buffer pages; a ring grows a piece
+        // at a time, by the rows a piece holds.
+        let grows = facts.ring_grows;
+        if let (true, Some(id), Some(buffer)) = (grows, ring_shape, self.win_buf_shape)
+            && ring_tokens > 0
+            && self.record_shapes.first().is_some_and(|m| m.id == id)
+        {
+            let piece = self.shapes_by_id[&id];
+            let per_piece = (piece.slot_bytes / buffer.slot_bytes.max(1)).max(1);
+            let rows = u64::from(ring_tokens) * per_piece;
+            if piece.pieces > 1 {
+                self.ring = Some((id, u32::try_from(rows).unwrap_or(u32::MAX)));
             }
         }
 
@@ -1070,6 +1103,7 @@ impl VmPool {
             act_replay: self.facts.act_replay.clone(),
             rs_compact: self.facts.rs_compact,
             rs_scratch_per_fire: self.facts.rs_scratch_per_fire,
+            ring_grows: self.facts.ring_grows,
             eager_rungs: self.facts.eager_rungs.clone(),
             held_bytes: 0,
             outside_bytes: self.facts.outside_bytes,
@@ -2105,9 +2139,185 @@ impl VmPool {
 
     // --- Logical VM Records ---
 
+    /// The pieces a record of shape `meta` takes: every one, but where its
+    /// ring grows, the `ring` pieces asked for (at least one).
+    fn pieces_of(&self, meta: ShapeMeta, ring: Option<u32>) -> u32 {
+        match (self.ring, ring) {
+            (Some((id, _)), Some(n)) if id == meta.id => n.clamp(1, meta.pieces),
+            _ => meta.pieces,
+        }
+    }
+
+    /// The ring pieces `pieces` holds (`None` where rings do not grow).
+    fn ring_len(&self, pieces: &[(ShapeId, Vec<u32>)]) -> Option<u32> {
+        let (id, _) = self.ring?;
+        pieces
+            .iter()
+            .find(|(shape, _)| *shape == id)
+            .map(|(_, slots)| slots.len() as u32)
+    }
+
+    /// The ring pieces a lane's rows `[0, end)` reach: its ring needs no
+    /// more while they span no more than the ring holds unwrapped.
+    fn ring_need(&self, end: u32) -> Option<u32> {
+        let (id, rows) = self.ring?;
+        let full = self.shapes_by_id.get(&id)?.pieces;
+        Some(end.div_ceil(rows.max(1)).clamp(1, full))
+    }
+
+    /// `pieces` as the engine is handed them: a grown ring padded to its
+    /// shape's pieces by its first piece. A fire reads and writes only the
+    /// ring pages its rows reach ([`Self::grow_step_records`] maps them
+    /// first), so a padding piece is never read nor written.
+    fn padded(&self, pieces: &[(ShapeId, Vec<u32>)]) -> RecordPieces {
+        let Some((id, _)) = self.ring else {
+            return pieces.to_vec();
+        };
+        pieces
+            .iter()
+            .map(|(shape, slots)| {
+                let mut slots = slots.clone();
+                if *shape == id
+                    && let (Some(&first), Some(meta)) =
+                        (slots.first(), self.shapes_by_id.get(shape))
+                {
+                    slots.resize(meta.pieces as usize, first);
+                }
+                (*shape, slots)
+            })
+            .collect()
+    }
+
+    /// Maps the record `id`'s ring to `want` pieces, where it holds fewer.
+    fn grow_record(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        id: u32,
+        want: u32,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        let Some((ring, _)) = self.ring else {
+            return Ok(());
+        };
+        let Some(meta) = self.shapes_by_id.get(&ring).copied() else {
+            return Ok(());
+        };
+        let want = want.min(meta.pieces);
+        let have = match self.records.get(&id) {
+            Some(RecordState::Pinned { pieces }) => self.ring_len(pieces).unwrap_or(meta.pieces),
+            // A fire names only pinned records: translating it says so.
+            _ => return Ok(()),
+        };
+        if have >= want {
+            return Ok(());
+        }
+        // What the growth lacks of free room is taken back from the weight
+        // caches' loan in one give-back, as a record's pieces are.
+        let lacking = (want - have)
+            .saturating_sub(self.slots_free_for(meta))
+            .div_ceil(meta.slots_per_chunk.max(1));
+        if lacking > 0 && !self.lent.is_empty() {
+            self.give_back_lent(engine, lacking, None)?;
+        }
+        let mut added = Vec::with_capacity((want - have) as usize);
+        for _ in have..want {
+            match self.alloc_device_slot(engine, meta, events) {
+                Ok(slot) => added.push(slot),
+                Err(err) => {
+                    for slot in added {
+                        self.free_device_slot(meta, slot);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(RecordState::Pinned { pieces }) = self.records.get_mut(&id)
+            && let Some((_, slots)) = pieces.iter_mut().find(|(shape, _)| *shape == ring)
+        {
+            slots.extend(added);
+        } else {
+            for slot in added {
+                self.free_device_slot(meta, slot);
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps, before `step` is translated, the ring pages each lane's rows
+    /// reach in the records it names: the record it reads, the one it
+    /// writes and those its snapshots land in, all to one length (the
+    /// engine composes a lane's table over its ring as one length, a
+    /// snapshot's ring as long as the lane's).
+    pub fn grow_step_records(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        step: &Step,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        if !self.initialized || self.ring.is_none() {
+            return Ok(());
+        }
+        let mut groups: Vec<(Vec<u32>, u32)> = Vec::new();
+        for lane in &step.lanes {
+            let LaneRecord::Pieces(pieces) = &lane.record else {
+                continue;
+            };
+            if pieces.len() != 1 || pieces[0].1.len() != 1 {
+                continue;
+            }
+            let [run, cow] = pieces[0].1[0];
+            let end = [
+                lane.kv.held.saturating_add(lane.tokens.len() as u32),
+                lane.kv.write_end,
+                lane.positions
+                    .iter()
+                    .max()
+                    .map_or(0, |&p| p.saturating_add(1)),
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+            let Some(need) = self.ring_need(end) else {
+                return Ok(());
+            };
+            let mut ids = vec![run, cow];
+            ids.extend(lane.rs_snapshots.iter().map(|snap| snap.slot));
+            groups.push((ids, need));
+        }
+        // Lanes sharing a record share its length: grown until every group
+        // agrees.
+        for _ in 0..4 {
+            let mut changed = false;
+            for (ids, need) in &groups {
+                let want = ids
+                    .iter()
+                    .filter_map(|id| match self.records.get(id) {
+                        Some(RecordState::Pinned { pieces }) => self.ring_len(pieces),
+                        _ => None,
+                    })
+                    .fold(*need, u32::max);
+                for &id in ids {
+                    let before = match self.records.get(&id) {
+                        Some(RecordState::Pinned { pieces }) => self.ring_len(pieces),
+                        _ => None,
+                    };
+                    if before.is_some_and(|n| n < want) {
+                        self.grow_record(engine, id, want, events)?;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn alloc_record_pieces(
         &mut self,
         engine: &mut dyn DeviceDriver,
+        ring: Option<u32>,
         events: &mut Vec<ShardEvent>,
     ) -> Result<RecordPieces> {
         let shapes = self.record_shapes.clone();
@@ -2116,7 +2326,7 @@ impl VmPool {
         let lacking: u32 = shapes
             .iter()
             .map(|meta| {
-                meta.pieces
+                self.pieces_of(*meta, ring)
                     .saturating_sub(self.slots_free_for(*meta))
                     .div_ceil(meta.slots_per_chunk.max(1))
             })
@@ -2126,8 +2336,9 @@ impl VmPool {
         }
         let mut out = Vec::with_capacity(shapes.len());
         for meta in shapes {
-            let mut slots = Vec::with_capacity(meta.pieces as usize);
-            for _ in 0..meta.pieces {
+            let count = self.pieces_of(meta, ring);
+            let mut slots = Vec::with_capacity(count as usize);
+            for _ in 0..count {
                 match self.alloc_device_slot(engine, meta, events) {
                     Ok(s) => slots.push(s),
                     Err(err) => {
@@ -2192,7 +2403,9 @@ impl VmPool {
             }
             None => {}
         }
-        let pieces = self.alloc_record_pieces(engine, events)?;
+        // A new record's ring holds one piece until a lane's rows reach
+        // past it.
+        let pieces = self.alloc_record_pieces(engine, Some(1), events)?;
         self.records.insert(id, RecordState::Pinned { pieces });
         Ok(())
     }
@@ -2218,7 +2431,8 @@ impl VmPool {
                 )));
             }
         };
-        let dst_pieces = self.alloc_record_pieces(engine, events)?;
+        let ring = self.ring_len(&src_pieces);
+        let dst_pieces = self.alloc_record_pieces(engine, ring, events)?;
         if let Err(err) = self.copy_piece_lists(
             engine,
             src_domain,
@@ -2331,7 +2545,8 @@ impl VmPool {
             }
         };
         for (id, domain, src_pieces) in swapped {
-            match self.alloc_record_pieces(engine, events) {
+            let ring = self.ring_len(&src_pieces);
+            match self.alloc_record_pieces(engine, ring, events) {
                 Ok(dst_pieces) => allocated.push((id, domain, src_pieces, dst_pieces)),
                 Err(err) => {
                     rollback(self, allocated, flipped);
@@ -3536,8 +3751,8 @@ impl VmPool {
                 && pieces[0].1.len() == 1
             {
                 let [run_id, cow_id] = pieces[0].1[0];
-                let run_p = self.resolve_pinned_record(run_id)?;
-                let cow_p = self.resolve_pinned_record(cow_id)?;
+                let run_p = self.padded(self.resolve_pinned_record(run_id)?);
+                let cow_p = self.padded(self.resolve_pinned_record(cow_id)?);
                 *pieces = run_p
                     .iter()
                     .zip(cow_p.iter())
@@ -3555,7 +3770,7 @@ impl VmPool {
             }
             if !self.record_shapes.is_empty() {
                 for snap in &mut lane.rs_snapshots {
-                    let resolved = self.resolve_pinned_record(snap.slot)?;
+                    let resolved = self.padded(self.resolve_pinned_record(snap.slot)?);
                     snap.fixed = resolved.to_vec();
                     snap.pieces = resolved
                         .first()

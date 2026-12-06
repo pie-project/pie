@@ -421,6 +421,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             }
             ShardMutation::ResolveStepControl { mut step, control } => {
                 if self.vm_pool.is_initialized() {
+                    self.run_vm(|vm, d, evs| vm.grow_step_records(d, &step, evs))?;
                     self.vm_pool.translate_step(&mut step)?;
                 }
                 Ok(ApplyResult::StepControl(Box::new(
@@ -536,6 +537,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             let mut steps = frame.steps.clone();
             for step in &mut steps {
                 if self.vm_pool.is_initialized() {
+                    self.run_vm(|vm, d, evs| vm.grow_step_records(d, step, evs))?;
                     self.vm_pool.translate_step(step)?;
                 }
                 if step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
@@ -653,6 +655,7 @@ impl<D: DeviceDriver> ShardCore<D> {
                 }
             }
             if self.vm_pool.is_initialized() {
+                self.run_vm(|vm, d, evs| vm.grow_step_records(d, &sp.step, evs))?;
                 self.vm_pool.translate_step(&mut sp.step)?;
             }
             if sp.step.shape.is_none() && !self.stated_steps.shapes.is_empty() {

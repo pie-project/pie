@@ -610,6 +610,7 @@ impl Layout {
             act_replay: Vec::new(),
             rs_compact: false,
             rs_scratch_per_fire: false,
+            ring_grows: false,
             eager_rungs: Vec::new(),
             held_bytes: 0,
             outside_bytes: 0,

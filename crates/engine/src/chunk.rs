@@ -90,6 +90,13 @@ pub struct ChunkFacts {
     /// ([`crate::fire::scratch_compact`]'s `per_fire`): Metal's.
     #[serde(default)]
     pub rs_scratch_per_fire: bool,
+    /// The engine reads a record's ring by the pages its lanes' rows reach
+    /// alone, ring page `n` of a lane's rows `[0, end)` at its record's
+    /// piece `n` while they span no more than the ring: a record's ring may
+    /// hold only the pieces its lanes' rows reach, the rest padding the
+    /// engine never reads (CUDA's). `false`: every ring piece is mapped.
+    #[serde(default)]
+    pub ring_grows: bool,
     /// The rungs of [`ChunkFacts::act_chunks`] the engine states eager, by
     /// their tokens, ascending; every other rung stated is armed, its
     /// bodies captured before the load returned. Fixed at load: nothing

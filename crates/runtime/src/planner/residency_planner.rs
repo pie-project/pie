@@ -1904,7 +1904,25 @@ impl ResidencyPlanner {
         let (_, rs_total) = self.port.rs_stats();
         let (_, host_total) = self.port.host_stats();
         let (_, rs_host_total) = self.port.rs_host_stats();
-        let lanes = self.with_inner(|inner| inner.to_end.lanes_to_end(kv_total, rs_total));
+        let (lanes, peak) = self.with_inner(|inner| {
+            (
+                inner.to_end.lanes_to_end(kv_total, rs_total),
+                inner.to_end.peak(),
+            )
+        });
+        // Told when it moves, not at every read.
+        static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let now = lanes.unwrap_or(u64::MAX - 1);
+        if TOLD.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+            tracing::debug!(
+                target: "pie::to_end",
+                lanes = ?lanes,
+                kv_total,
+                rs_total = %rs_total,
+                peak = ?peak,
+                "the lanes the pools hold to their end"
+            );
+        }
         (lanes, host_total == 0 && rs_host_total.is_zero())
     }
 
