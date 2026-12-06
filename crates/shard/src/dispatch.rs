@@ -61,6 +61,22 @@ pub(crate) fn encode_sync_fire_reply(
     }
 }
 
+/// Applies posted mutations no one waits on: a failure is the shard's
+/// fault, since the work queued behind them assumed they held.
+pub(crate) fn dispatch_posted_apply<F>(backend: &mut dyn Backend, buf: &[u8], mut emit: F)
+where
+    F: FnMut(ShardEvent),
+{
+    let failed = match rmp_serde::from_slice::<Vec<engine::wire::ShardMutation>>(buf) {
+        Ok(mutations) => backend.apply(mutations).err().map(|err| err.to_string()),
+        Err(err) => Some(format!("posted apply decode failed: {err}")),
+    };
+    if let Some(reason) = failed {
+        tracing::error!(%reason, "a posted apply failed");
+        emit(ShardEvent::Fault(format!("posted apply failed: {reason}")));
+    }
+}
+
 /// Executes an asynchronous pipelined `FramePacket` fire, synthesizing
 /// `StepSettled` faults on backend error and `ShardEvent::Fault` on decode error.
 pub(crate) fn dispatch_async_fire<F>(backend: &mut dyn Backend, buf: &[u8], mut emit: F)
@@ -135,6 +151,7 @@ where
                     wrote: Vec::new(),
                     faulted: faults.clone(),
                     beam_common: Vec::new(),
+                    next_tokens: Vec::new(),
                 },
                 _ => StepOutcome::lost(lanes, reason.clone()),
             };

@@ -275,6 +275,56 @@ impl Shard {
         Ok(ack)
     }
 
+    /// Whether this shard runs posted work on a worker of its own, so
+    /// [`Shard::post_fire`] and [`Shard::post_apply`] return without
+    /// waiting on it.
+    #[must_use]
+    pub fn posts(&self) -> bool {
+        !self.is_local
+    }
+
+    /// Queues `packet` behind this shard's earlier work and returns without
+    /// waiting on it: its steps settle as [`ShardEvent::StepSettled`]s,
+    /// whatever the backend's completion, since it runs on the shard's own
+    /// worker. A shard with no worker ([`Shard::posts`] false) fires it here.
+    pub fn post_fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        let shapes: Vec<_> = if self.is_remote {
+            packet.steps.iter().map(|s| s.step.shape).collect()
+        } else {
+            Vec::new()
+        };
+        let ack = match &mut *self.transport.lock().unwrap() {
+            Transport::Local(b) => b.fire(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Loopback(c) => c.fire_async(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.fire_async(packet),
+        }?;
+        if self.is_remote {
+            let live = self.live();
+            for shape in shapes.into_iter().take(ack.steps.len()) {
+                live.fired(shape);
+            }
+        }
+        Ok(ack)
+    }
+
+    /// Queues `mutations` behind this shard's earlier work without waiting
+    /// on them: a failure is a [`ShardEvent::Fault`]. Channel cells waiting
+    /// to land, or a shard with no worker, apply them here.
+    pub fn post_apply(&self, mutations: Vec<ShardMutation>) -> Result<()> {
+        if !self.pending_inbound.lock().unwrap().is_empty() {
+            return self.apply(mutations).map(|_| ());
+        }
+        match &mut *self.transport.lock().unwrap() {
+            Transport::Local(b) => b.apply(mutations).map(|_| ()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Loopback(c) => c.apply_posted(&mutations),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.apply_posted(&mutations),
+        }
+    }
+
     pub fn fire_pipelined(&mut self, packet: FramePacket) -> Result<FrameAck> {
         let shapes: Vec<_> = if self.is_remote {
             packet.steps.iter().map(|s| s.step.shape).collect()

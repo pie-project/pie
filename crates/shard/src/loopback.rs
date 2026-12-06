@@ -23,7 +23,8 @@ use engine::wire::{
 };
 
 use crate::dispatch::{
-    dispatch_async_fire, dispatch_sync, dispatch_sync_fire, encode_sync_fire_reply,
+    dispatch_async_fire, dispatch_posted_apply, dispatch_sync, dispatch_sync_fire,
+    encode_sync_fire_reply,
 };
 
 enum WorkerMsg {
@@ -33,6 +34,8 @@ enum WorkerMsg {
     SyncFire { buf: Vec<u8> },
     /// Asynchronous FIFO pipelined `Fire` using compact positional MessagePack framing.
     AsyncFire { buf: Vec<u8> },
+    /// Asynchronous FIFO `Apply` no one waits on.
+    PostedApply { buf: Vec<u8> },
 }
 
 pub(crate) struct LoopbackClient {
@@ -144,6 +147,12 @@ impl LoopbackClient {
                             });
                             let _ = recycle_tx.send(buf);
                         }
+                        WorkerMsg::PostedApply { buf } => {
+                            dispatch_posted_apply(backend.as_mut(), &buf, |ev| {
+                                ev_dispatch_worker(ev)
+                            });
+                            let _ = recycle_tx.send(buf);
+                        }
                     }
                 }
             })
@@ -250,6 +259,16 @@ impl LoopbackClient {
             refused: Vec::new(),
             live_tallies: Vec::new(),
         })
+    }
+
+    /// Queues `mutations` behind the work before them, waiting on nothing.
+    pub(crate) fn apply_posted(&mut self, mutations: &[ShardMutation]) -> Result<()> {
+        let mut buf = self.take_buf();
+        rmp_serde::encode::write(&mut buf, mutations)
+            .map_err(|err| Error::Invalid(format!("loopback posted apply encode: {err}")))?;
+        self.tx
+            .send(WorkerMsg::PostedApply { buf })
+            .map_err(|_| Error::Disconnected("loopback shard worker exited".into()))
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<ShardEvent> {

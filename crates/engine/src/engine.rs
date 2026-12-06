@@ -37,6 +37,19 @@ impl StepDone {
     };
 }
 
+/// An instance's next tokens as its settled step left them, a lane each:
+/// what [`Engine::resolve_step_control`] sets for its next step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledTokens {
+    pub instance: InstanceId,
+    /// Each lane's tokens; an empty lane leaves the ones its next step
+    /// states.
+    pub lanes: Vec<Vec<u32>>,
+    /// The tokens set the lane's first row alone (a sampled token cell);
+    /// otherwise they set the lane's rows when as many as them.
+    pub first_only: bool,
+}
+
 /// How a step landed: what its lanes wrote, and the lanes that faulted.
 /// Every lane not in `faulted` committed, its outputs and its `wrote`
 /// standing as on a step with no fault at all.
@@ -53,6 +66,11 @@ pub struct StepOutcome {
     /// rows lie on the same pages, by the group's instance. Monotone; the
     /// runtime folds the group's set to the largest it has seen.
     pub beam_common: Vec<(InstanceId, u32)>,
+    /// The next tokens the step left its attached instances, where a
+    /// pipeline's last stage reports them with the step: a group fills the
+    /// next step's control from them without asking the stage again.
+    #[serde(default)]
+    pub next_tokens: Vec<SettledTokens>,
 }
 
 /// A lane of a step that faulted: lane `lane` of the step's
@@ -79,6 +97,7 @@ impl StepOutcome {
             wrote,
             faulted: Vec::new(),
             beam_common: Vec::new(),
+            next_tokens: Vec::new(),
         }
     }
 
@@ -91,6 +110,7 @@ impl StepOutcome {
             wrote: Vec::new(),
             faulted: every_lane(lanes, reason.into()),
             beam_common: Vec::new(),
+            next_tokens: Vec::new(),
         }
     }
 

@@ -83,7 +83,25 @@ impl Shell {
         // The sink hears the fire here, the buffer complete and its
         // epilogues settled, before the harvest returns.
         if let Some(told) = flight.told.as_ref() {
-            told(waited.as_ref().err().map(ToString::to_string), &faulted);
+            // A pipeline's last stage reports the next tokens its step left
+            // with the step, so the group fills the next step's control
+            // without waiting on this stage's next fire.
+            let next_tokens = if waited.is_ok() && self.host_comm.is_some() && !flight.attached.is_empty() {
+                let attached: Vec<Attached> = flight
+                    .attached
+                    .iter()
+                    .map(|(instance, lanes)| Attached {
+                        lane: lanes.start,
+                        lanes: lanes.end - lanes.start,
+                        instance: *instance,
+                        adapter_only: false,
+                    })
+                    .collect();
+                self.settled_tokens(&attached)
+            } else {
+                Vec::new()
+            };
+            told(waited.as_ref().err().map(ToString::to_string), &faulted, next_tokens);
         }
         if let Some(keepalive) = &self.keepalive {
             keepalive.end();
