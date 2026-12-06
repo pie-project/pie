@@ -187,7 +187,13 @@ pub fn ragged(
                 format!("{padded} work items do not fit the device's i32"),
             )
         })?;
-    let tables = Tables::lay(padded);
+    // The schedule slab is laid ahead by a size-only walk of the fires it
+    // serves, which knows a fire's rows but not how they split into groups;
+    // each group pads its last tile, so the tables are laid for the most
+    // groups those rows can hold (one a row), a bound of the rows alone.
+    // The kernel still schedules `padded` items.
+    let bound = padded_work_items(q.rows, q.rows.max(1), group_size, head_dim).max(padded);
+    let tables = Tables::lay(bound);
     let bytes = usize::try_from(tables.bytes).map_err(|_| {
         refuse(
             OP,
