@@ -1357,6 +1357,29 @@ def _dense_bidirectional(call, dev):
     if q_rows <= 0 or num_segments <= 0:
         return None
     sm_scale = call.attr("sm_scale", 0.0)
+    # A thread a (row, warp) of the kernel below, its answer bit for bit
+    # (`dense_bidirectional_rows`): 32 rows of a head a block, sharing each
+    # key tile. Its accumulators sit in registers: up to 96 columns, in pairs.
+    if head_dim <= 96 and head_dim % 2 == 0:
+        return launch(
+            source = "cuda/attn/dense.cu",
+            entry = "::pie::attn::dense_bidirectional_rows<{}>".format(head_dim),
+            grid = [(q_rows + 31) // 32, num_q_heads, 1],
+            block = [128, 1, 1],
+            smem = 0,
+            args = [
+                IN("q", offset = False),
+                IN("k", offset = False),
+                IN("v", offset = False),
+                OUT("o", offset = False),
+                IN("segments", offset = False),
+                i32_val(num_segments),
+                i32_val(num_q_heads),
+                i32_val(num_kv_heads),
+                i32_val(q_rows),
+                f32_val(sm_scale),
+            ],
+        )
     smem = (head_dim * 5 + 8) * 4
     return launch(
         source = "cuda/attn/dense.cu",

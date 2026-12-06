@@ -4162,8 +4162,14 @@ kernel(
             ],
         );
 
-        // 2. attn.dense — head_dim stamps 64, 128, 256
-        for (hd, stamp) in [(48u32, 64), (128, 128), (192, 256)] {
+        // 2. attn.dense — a thread a row up to 96 columns, the warp-a-row
+        // kernel's stamps 128 and 256 past it
+        for (hd, entry) in [
+            (48u32, "::pie::attn::dense_bidirectional_rows<48>"),
+            (72, "::pie::attn::dense_bidirectional_rows<72>"),
+            (128, "::pie::attn::dense_bidirectional<128, 4>"),
+            (192, "::pie::attn::dense_bidirectional<256, 4>"),
+        ] {
             let mut c = CallSnapshot {
                 symbol: "attn.dense".into(),
                 bucket_rows: 16,
@@ -4178,11 +4184,7 @@ kernel(
             c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
             c.attrs.insert("q_rows".into(), BoundAttr::U32(16));
             c.attrs.insert("num_segments".into(), BoundAttr::U32(2));
-            assert_passes(
-                "attn.dense",
-                &c,
-                &[&format!("::pie::attn::dense_bidirectional<{stamp}, 4>")],
-            );
+            assert_passes("attn.dense", &c, &[entry]);
         }
 
         // 3. attn.voxel — all 6 widths
