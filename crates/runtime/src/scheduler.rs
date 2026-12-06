@@ -251,8 +251,16 @@ pub(crate) async fn read_tier_slots(
     engine_id: usize,
     slots: Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
 ) -> Result<Vec<u8>> {
+    read_slots_at(engine_id, ::engine::MemoryDomain::HostPinned, slots).await
+}
+
+pub(crate) async fn read_slots_at(
+    engine_id: usize,
+    domain: ::engine::MemoryDomain,
+    slots: Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
+) -> Result<Vec<u8>> {
     scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::ReadTier(slots))
+        .host_kv(worker::HostKvOp::ReadTier(domain, slots))
         .await
 }
 
@@ -265,8 +273,17 @@ pub(crate) async fn write_tier_slots(
     slots: Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
     bytes: Vec<u8>,
 ) -> Result<()> {
+    write_slots_at(engine_id, ::engine::MemoryDomain::HostPinned, slots, bytes).await
+}
+
+pub(crate) async fn write_slots_at(
+    engine_id: usize,
+    domain: ::engine::MemoryDomain,
+    slots: Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
+    bytes: Vec<u8>,
+) -> Result<()> {
     scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::WriteTier(slots, bytes))
+        .host_kv(worker::HostKvOp::WriteTier(domain, slots, bytes))
         .await
         .map(drop)
 }

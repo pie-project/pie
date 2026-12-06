@@ -1515,6 +1515,34 @@ impl engine::Tiers for Metal {
         Err(no_host_slots())
     }
 
+    fn read_slots_at(
+        &mut self,
+        domain: engine::MemoryDomain,
+        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> EngineResult<Vec<u8>> {
+        let disk = domain == engine::MemoryDomain::LocalDisk;
+        if !disk && self.caps.as_ref().map(|caps| caps.device.domain) != Some(domain) {
+            return Err(no_host_slots());
+        }
+        self.loaded_mut()?
+            .read_snapshot_slots(disk, slots)
+            .map_err(fault)
+    }
+
+    fn write_slots_at(
+        &mut self,
+        domain: engine::MemoryDomain,
+        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
+        bytes: &[u8],
+    ) -> EngineResult<()> {
+        if self.caps.as_ref().map(|caps| caps.device.domain) != Some(domain) {
+            return Err(no_host_slots());
+        }
+        self.loaded_mut()?
+            .write_snapshot_slots(slots, bytes)
+            .map_err(fault)
+    }
+
     fn copy_kv(&mut self, copy: &KvCopy) -> EngineResult<()> {
         copy.validate()?;
         let device = self.caps.as_ref().map(|caps| caps.device.domain);

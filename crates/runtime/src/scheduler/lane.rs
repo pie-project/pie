@@ -2352,12 +2352,14 @@ impl Lane {
                     HostKvOp::Read(slots) => serve(engine, Engine::peers, "read_host_kv")
                         .and_then(|peers| peers.read(&slots))
                         .map_err(Into::into),
-                    HostKvOp::ReadTier(slots) => serve(engine, Engine::tiers, "read_tier_slots")
-                        .and_then(|tiers| tiers.read(&slots))
-                        .map_err(Into::into),
-                    HostKvOp::WriteTier(slots, bytes) => {
+                    HostKvOp::ReadTier(domain, slots) => {
+                        serve(engine, Engine::tiers, "read_tier_slots")
+                            .and_then(|tiers| tiers.read_slots_at(domain, &slots))
+                            .map_err(Into::into)
+                    }
+                    HostKvOp::WriteTier(domain, slots, bytes) => {
                         serve(engine, Engine::tiers, "write_tier_slots")
-                            .and_then(|tiers| tiers.write(&slots, &bytes))
+                            .and_then(|tiers| tiers.write_slots_at(domain, &slots, &bytes))
                             .map(|()| Vec::new())
                             .map_err(Into::into)
                     }

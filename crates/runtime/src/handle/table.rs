@@ -208,10 +208,7 @@ impl Table {
             #[cfg(not(target_arch = "wasm32"))]
             HandleOp::Save { name, snapshot } => match self.slots.get(&name) {
                 Some(Slot::Parked(held)) => {
-                    held.claim().await.map_err(HandleError::moving)?;
-                    let saved = super::snapshot::save(held, &self.tenant, &snapshot).await;
-                    held.unclaim();
-                    saved
+                    super::snapshot::save(held, &self.tenant, &snapshot).await
                 }
                 Some(Slot::Unborn(_)) => Err(HandleError::invalid(format!(
                     "handle {name} holds nothing yet: a process has not bound it"

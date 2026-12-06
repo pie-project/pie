@@ -818,6 +818,31 @@ pub trait Tiers: Engine {
     /// from the host tier reads them.
     fn write(&mut self, slots: &[(crate::chunk::ShapeId, Vec<u32>)], bytes: &[u8]) -> Result<()>;
 
+    fn read_slots_at(
+        &mut self,
+        domain: crate::MemoryDomain,
+        slots: &[(crate::chunk::ShapeId, Vec<u32>)],
+    ) -> Result<Vec<u8>> {
+        if domain == crate::MemoryDomain::HostPinned {
+            self.read(slots)
+        } else {
+            Err(Error::unsupported(self.kind(), "read_slots_at"))
+        }
+    }
+
+    fn write_slots_at(
+        &mut self,
+        domain: crate::MemoryDomain,
+        slots: &[(crate::chunk::ShapeId, Vec<u32>)],
+        bytes: &[u8],
+    ) -> Result<()> {
+        if domain == crate::MemoryDomain::HostPinned {
+            self.write(slots, bytes)
+        } else {
+            Err(Error::unsupported(self.kind(), "write_slots_at"))
+        }
+    }
+
     fn copy_kv(&mut self, copy: &KvCopy) -> Result<()>;
 
     fn copy_state(&mut self, copy: &StateCopy) -> Result<()> {

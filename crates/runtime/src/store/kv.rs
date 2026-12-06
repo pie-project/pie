@@ -2687,7 +2687,7 @@ impl KvStore {
     }
 
     /// Gives reserved backings back to the pools they came from.
-    fn release_backings(&mut self, backings: Vec<KvPageBacking>) {
+    pub(crate) fn release_backings(&mut self, backings: Vec<KvPageBacking>) {
         let (mut device, mut host, mut disk) = (Vec::new(), Vec::new(), Vec::new());
         for backing in backings {
             match backing {
@@ -2841,9 +2841,8 @@ impl KvStore {
     pub fn import(
         &mut self,
         set: page_table::ExportedSet,
-        slots: Vec<HostKvSlotId>,
+        backings: Vec<KvPageBacking>,
     ) -> Result<WorkingSetId, KvStoreError> {
-        let backings = slots.into_iter().map(KvPageBacking::Swapped).collect();
         let ws = self.table.imported(set, backings)?;
         self.refresh_flat(ws);
         // Its rows came keyed: it shares nothing until a scope it asks.
