@@ -405,8 +405,7 @@ impl Shell {
                 })?;
                 self.pools.write_slot_bytes(*shape, slot, data)?;
                 if *shape == crate::store::layout::FIXED {
-                    let key = self.pools.physical(*shape, slot)?;
-                    self.frozen_ahead.remove(&key);
+                    self.frozen_ahead.remove(&slot);
                 }
                 bytes = rest;
             }
