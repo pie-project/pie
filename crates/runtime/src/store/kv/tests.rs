@@ -944,6 +944,82 @@ fn keys_ahead(store: &KvStore, ws: WorkingSetId, start: u64, tokens: &[u32]) -> 
     store.page_keys(ws, start, &slots, 16).unwrap().unwrap()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn loaded_snapshot_shares_only_with_its_tenant() {
+    use crate::policy::share::{ShareAs, ShareScope, tenant_of};
+    let tokens: Vec<u32> = (1..=32).collect();
+    let tenant = tenant_of("a");
+    let ShareAs::Scope(_, asker) = tenant.clone() else {
+        unreachable!()
+    };
+    let cases = [
+        (Some(tenant.clone()), 32, true, false),
+        (Some(tenant), 32, true, true),
+        (None, 32, false, false),
+        (
+            Some(ShareAs::Scope(ShareScope::Session, asker.clone())),
+            32,
+            false,
+            false,
+        ),
+        (
+            Some(ShareAs::Scope(ShareScope::Group("g".into()), asker)),
+            32,
+            false,
+            false,
+        ),
+        (Some(tenant_of("a")), 1, false, false),
+        (Some(tenant_of("a")), 0, false, false),
+    ];
+    for (scope, rows, shared, resaved) in cases {
+        let mut source = KvStore::new(8, h(1));
+        source.set_domain(h(0));
+        source.set_page_size(16);
+        let ws = source.create_working_set();
+        if let Some(scope) = scope.clone() {
+            source.share(ws, scope).unwrap();
+        }
+        if rows > 0 {
+            commit_opaque(&mut source, ws, (rows as u64).div_ceil(16));
+            let seq = source.log_begin(ws, 0).unwrap();
+            source.log_end(ws, seq, Some((0, &tokens[..rows]))).unwrap();
+            source.fold(ws, rows as u64, false).unwrap();
+        }
+        if resaved {
+            source.private_scope(ws);
+        }
+        let (_, saved) = source.export(ws).unwrap();
+        let mut loaded = KvStore::new_with_swap(8, 8, 0, h(2));
+        loaded.set_domain(h(0));
+        let slots = loaded.alloc_host_slots(saved.pages.len()).unwrap();
+        let ws = loaded
+            .import(
+                saved,
+                slots.into_iter().map(KvPageBacking::Swapped).collect(),
+                "a",
+                ProcessId::nil(),
+            )
+            .unwrap();
+        assert_eq!(loaded.pass_domain(ws).unwrap().1, shared);
+        if !shared && let Some(scope) = scope {
+            let fresh = loaded.create_working_set();
+            loaded.share(fresh, scope).unwrap();
+            let keys = keys_ahead(&loaded, fresh, 0, &tokens);
+            assert!(loaded.cached_run_any_tier(&keys).is_empty());
+        }
+        for name in ["a", "b"] {
+            let fresh = loaded.create_working_set();
+            loaded.share(fresh, tenant_of(name)).unwrap();
+            let keys = keys_ahead(&loaded, fresh, 0, &tokens);
+            assert_eq!(
+                loaded.cached_run_any_tier(&keys).len(),
+                if shared && name == "a" { 2 } else { 0 }
+            );
+        }
+    }
+}
+
 fn keys_from_row_zero_are_hashed_without_the_store() {
     let mut store = KvStore::new(16, h(15));
     let ws = store.create_shared_working_set();
