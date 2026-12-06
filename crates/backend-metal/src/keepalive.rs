@@ -36,8 +36,9 @@ impl KeepAlive {
     /// fire. A device idle past about a second has the driver unwire the
     /// process's whole working set, and the next fire's submit waits in the
     /// kernel to wire it again (seconds for tens of GiB) while every peer of
-    /// a split model waits on it; so while a fire is coming the device is
-    /// never left idle that long. Released, the device may go idle.
+    /// a split model waits on it; so the device is never left idle that
+    /// long. Released, the spin paces itself to one a linger: the load's
+    /// working set stays wired for the next request.
     pub fn hold(&self, held: bool) {
         self.held.store(held, Ordering::Relaxed);
     }
@@ -108,19 +109,16 @@ impl KeepAlive {
                     }
                     let now = epoch.elapsed().as_millis() as u64;
                     let last = last_t.load(Ordering::Relaxed);
-                    if !held_t.load(Ordering::Relaxed) && now.saturating_sub(last) > linger {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                        continue;
-                    }
-                    // A fire's encoding waits on the host as well as the
-                    // device (a peer's hidden state, the routing read back,
-                    // the experts filled from the file), the device idle the
-                    // while: the spin paces itself then rather than stands
-                    // aside, one spin a linger, so a fire waiting past a
-                    // second never finds the working set unwired.
-                    if busy_t.load(Ordering::Relaxed) > 0
-                        && now.saturating_sub(spun_t) < linger
-                    {
+                    // Paced, one spin a linger: while a fire is in flight
+                    // (its encoding waits on the host as well as the device:
+                    // a peer's hidden state, the routing read back, the
+                    // experts filled from the file) and while nothing is
+                    // (the next request's first fire would wait to wire the
+                    // whole working set again). Filling every gap: in the
+                    // linger after a fire and while work is held.
+                    let filling = busy_t.load(Ordering::Relaxed) == 0
+                        && (held_t.load(Ordering::Relaxed) || now.saturating_sub(last) <= linger);
+                    if !filling && now.saturating_sub(spun_t) < linger {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                         continue;
                     }
