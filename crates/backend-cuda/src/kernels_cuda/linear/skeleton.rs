@@ -224,6 +224,13 @@ pub struct Epilogue {
     plain: bool,
     /// The cuBLASLt epilogue that lands what this one does, where one does.
     lt: Option<LtEpilogue>,
+    /// Where the product's one use is its bias added and the sum rounded to
+    /// bf16 (a linear's bias as the program lands it): this body over its
+    /// product rounded ([`Epilogue::rounds`]), and the input the bias is.
+    /// cuBLASLt's bias epilogue lands that rounded sum, and the twin read
+    /// over it with the bias at zero lands what this body does over the
+    /// f32 product, the bias sum's rounding the same.
+    twin: Option<(&'static Epilogue, usize)>,
     /// The window of the tile each result lands, or none: every column.
     windows: Vec<Window>,
     /// The columns of each group the body combines within (a head), 1
@@ -316,6 +323,47 @@ impl LtEpilogue {
             .filter(|lt| lt.biased() == biased)
             .find(|lt| (0..WIDTH).all(|i| landed[i].to_bits() == bf16(lt.of(y[i], b[i])).to_bits()))
     }
+}
+
+/// The input (its index among the region's inputs) that is the bias where
+/// the region's one product (parameter 0) is read by one op alone, its sum
+/// with a vector a column no other op reads, and that sum rounds to bf16 (or
+/// is a result, which lands bf16): the region then reads only
+/// `round_bf16(product + bias)` of them.
+fn bias_then_round(region: &Region, inputs: &[Input]) -> Option<usize> {
+    let n_params = u32::try_from(region.params.len()).ok()?;
+    if n_params != 1 + u32::try_from(inputs.len()).ok()? || region.results.contains(&0) {
+        return None;
+    }
+    let readers: Vec<(u32, &Op)> = region
+        .ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.args().contains(&0))
+        .map(|(i, op)| (n_params + i as u32, op))
+        .collect();
+    let [(sum, op)] = readers.as_slice() else {
+        return None;
+    };
+    let bias = match **op {
+        Op::Binary(Binary::Add, 0, b) | Op::Binary(Binary::Add, b, 0) if b >= 1 && b < n_params => {
+            b
+        }
+        _ => return None,
+    };
+    if inputs.get((bias - 1) as usize) != Some(&Input::Column) {
+        return None;
+    }
+    let bias_reads = region
+        .ops
+        .iter()
+        .filter(|op| op.args().contains(&bias))
+        .count();
+    if bias_reads != 1 || region.results.contains(&bias) {
+        return None;
+    }
+    let rounded = region.rounding(*sum) == Some(Dtype::Bf16) || region.results.contains(sum);
+    rounded.then_some((bias - 1) as usize)
 }
 
 impl PartialEq for Epilogue {
@@ -451,6 +499,20 @@ impl Epilogue {
         } else {
             None
         };
+        let twin = if parts == 1 && !round && !plain && fixed.is_none() && anchored.paged.is_empty() {
+            match bias_then_round(&region, &inputs) {
+                Some(at) => {
+                    let mut rounded = anchored.clone();
+                    rounded.contraction.acc = Some(Dtype::Bf16);
+                    Epilogue::interned_stored(&rounded, stored)
+                        .ok()
+                        .map(|t| (t, at))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let results = region.results.len();
         let stored = stored.to_vec();
         let paged = anchored.paged.clone();
@@ -464,6 +526,7 @@ impl Epilogue {
         );
         Ok(Epilogue {
             lt,
+            twin,
             results,
             region,
             body,
@@ -546,6 +609,13 @@ impl Epilogue {
     #[must_use]
     pub const fn lt(&self) -> Option<LtEpilogue> {
         self.lt
+    }
+
+    /// Its twin over the product rounded after its bias, and the bias's
+    /// input ([`Epilogue::twin`]'s field), where it has one.
+    #[must_use]
+    pub const fn twin(&self) -> Option<(&'static Epilogue, usize)> {
+        self.twin
     }
 
     /// Whether each product rounds to bf16 before the body reads it.
@@ -737,6 +807,9 @@ impl Epilogue {
             }
         }
         self.load(&skeletons, n, k, tuning)?;
+        if let Some((twin, _)) = self.twin {
+            twin.load_leg(n)?;
+        }
         #[cfg(feature = "cuda")]
         if self.leg(n).is_some() && !RowLeg::loaded(self, n) {
             return Err(refuse(
@@ -751,6 +824,9 @@ impl Epilogue {
     /// (or reads them from the disk cache) and loads them on the current
     /// device: an epilogue over a product landed apart runs on them alone.
     pub fn load_leg(&self, n: u32) -> Result<(), Error> {
+        if let Some((twin, _)) = self.twin {
+            twin.load_leg(n)?;
+        }
         #[cfg(feature = "cuda")]
         if !RowLeg::loaded(self, n) {
             return Err(refuse(

@@ -465,6 +465,9 @@ fn unfused(
     n: i32,
     k: i32,
 ) -> Result<bool, Error> {
+    if biased_on_lt(ctx, op, epi, act, w, ins, outs, m, n, k)? {
+        return Ok(true);
+    }
     let Some(leg) = RowLeg::of(epi, n.unsigned_abs()) else {
         return Ok(false);
     };
@@ -528,6 +531,125 @@ fn unfused(
     }
     Ok(true)
 }
+
+/// The unfused leg of an epilogue whose product is read only as its bias
+/// sum rounded to bf16 ([`Epilogue::twin`]): cuBLASLt's bias epilogue lands
+/// that rounded sum, bf16, and the twin's row leg reads it with the bias at
+/// zero, so the f32 products are never stored. False, landing nothing, where
+/// the epilogue has no twin, or cuBLASLt no algorithm for the bias epilogue.
+#[allow(clippy::too_many_arguments)]
+fn biased_on_lt(
+    ctx: &Ctx,
+    op: &'static str,
+    epi: &'static Epilogue,
+    act: u64,
+    w: u64,
+    ins: &[In],
+    outs: &[u64],
+    m: i32,
+    n: i32,
+    k: i32,
+) -> Result<bool, Error> {
+    let Some((twin, bias_at)) = epi.twin() else {
+        return Ok(false);
+    };
+    if epi.parts() != 1 || bias_at >= ins.len() {
+        return Ok(false);
+    }
+    let Some(leg) = RowLeg::of(twin, n.unsigned_abs()) else {
+        return Ok(false);
+    };
+    let tuning = ctx.tuning();
+    let width = n as usize;
+    let row_bytes = width * 2;
+    let budget = ctx
+        .scratch_stream_laid(ANCHOR_PRODUCTS)
+        .map_or(UNFUSED_BYTES, |laid| laid.min(UNFUSED_BYTES));
+    let run = (budget / row_bytes).clamp(1, m as usize);
+    let products = ctx
+        .scratch_stream(op, ANCHOR_PRODUCTS, run * row_bytes)?
+        .addr() as u64;
+    let zero = ctx
+        .scratch_stream_zeroed(op, ANCHOR_ZERO_BIAS, row_bytes)?
+        .addr() as u64;
+    let bias = ins[bias_at].base();
+    let (lt_handle, want) = with_device(|device| {
+        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        (device.lt.handle, device.lt.workspace_bytes)
+    });
+    if lt_handle.is_null() {
+        return Ok(false);
+    }
+    let mut from = 0usize;
+    while from < m as usize {
+        let rows = run.min(m as usize - from);
+        let rows_i = i32::try_from(rows).unwrap_or(i32::MAX);
+        let call = Call {
+            act: act + (from * k as usize * 2) as u64,
+            w,
+            y: products,
+            m: rows_i,
+            n,
+            k,
+        };
+        let Some(plan) = with_device(|device| device.plan_for(call)) else {
+            if from == 0 {
+                return Ok(false);
+            }
+            return Err(refuse(
+                op,
+                format!("cuBLASLt planned no product at M={rows_i} N={n} K={k}"),
+            ));
+        };
+        let (ws, ws_bytes) = lt_workspace(ctx, op, want);
+        let landed = run_lt_epilogue(
+            lt_handle,
+            &plan,
+            ctx.stream(),
+            call,
+            LtEpilogue::Bias,
+            bias,
+            ws,
+            ws_bytes,
+        )
+        .map_err(|why| {
+            refuse(
+                op,
+                format!("cuBLASLt's bias epilogue {why} at M={rows_i} N={n} K={k}"),
+            )
+        })?;
+        if !landed {
+            if from == 0 {
+                return Ok(false);
+            }
+            return Err(refuse(
+                op,
+                format!("cuBLASLt's bias epilogue landed nothing at M={rows_i} N={n} K={k}"),
+            ));
+        }
+        let run_ins: Vec<In> = ins
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                if i == bias_at {
+                    In::column(zero)
+                } else {
+                    input.at_row(from)
+                }
+            })
+            .collect();
+        let run_outs: Vec<u64> = (0..outs.len())
+            .zip(outs)
+            .map(|(r, &out)| out + (from * epi.window(r, n.unsigned_abs()).width as usize * 2) as u64)
+            .collect();
+        leg.fire(twin, ctx, products, &run_ins, &run_outs, None, rows_i.unsigned_abs(), n.unsigned_abs())?;
+        from += rows;
+    }
+    Ok(true)
+}
+
+/// A bias of zeros, one a column: the twin's, its products already biased.
+const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
 
 /// `y = act . w^T` as `epi` reads its products: rounded to bf16, or its f32
 /// sums.
