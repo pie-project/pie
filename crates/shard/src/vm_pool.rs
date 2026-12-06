@@ -1245,10 +1245,28 @@ impl VmPool {
         self.kv_shape.map_or(0, |kv| {
             let chunks = self
                 .kv_chunks_capacity()
-                .saturating_sub(self.non_kv_slack_chunks());
+                .saturating_sub(self.non_kv_slack_chunks() + self.non_kv_headroom_chunks());
             u32::try_from(u64::from(chunks).saturating_mul(u64::from(kv.slots_per_chunk)))
                 .unwrap_or(u32::MAX)
         })
+    }
+
+    /// Chunks the kv target keeps back for slack the non-kv state shapes may
+    /// open later: kv granted against room that slack then takes has no
+    /// slot when its fire lands. Only on a pool that holds such shapes;
+    /// 4 chunks at most, and a pool keeps back one chunk in 64 of its kv
+    /// chunks at most.
+    fn non_kv_headroom_chunks(&self) -> u32 {
+        const HEADROOM: u32 = 4;
+        let holds_non_kv = self.rs_buf_shape.is_some()
+            || self.win_buf_shape.is_some()
+            || !self.record_shapes.is_empty();
+        if !holds_non_kv {
+            return 0;
+        }
+        // A small pool keeps back a share, not the whole headroom: one chunk
+        // in 64 at most.
+        HEADROOM.min(self.kv_chunks_capacity() / 64)
     }
 
     /// Whole chunks' worth of free slots inside the chunks the state shapes
