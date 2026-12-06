@@ -1206,7 +1206,9 @@ impl FireCtx<'_> {
                     self.cache.eager_unbodied(why);
                 }
                 let mut cursor = Cursor::new(&place);
-                crate::run::media_fencing(p.composition.images() > 0);
+                // Every eagerly walked fire is fenced at its region
+                // boundaries, not only the fires that carry media.
+                crate::run::media_fencing(true);
                 let walked = lay_overlay(&run)
                     .and_then(|()| lay_gate(&run))
                     .and_then(|()| {
