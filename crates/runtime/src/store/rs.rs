@@ -2482,6 +2482,23 @@ impl RsStore {
         self.units(held)
     }
 
+    /// The device slots of `working_sets` that a holder outside them shares
+    /// too (a checkpoint, kept or still being taken; another set forked from
+    /// the same state), each once. A write to one copies it to a fresh slot
+    /// that takes its place in the sets: what they hold does not grow by it.
+    pub fn shared_outside(
+        &self,
+        working_sets: impl IntoIterator<Item = RsWorkingSetId>,
+    ) -> RsUnits {
+        let scope: HashSet<RsWorkingSetId> = working_sets.into_iter().collect();
+        let held = self.held_within(&scope);
+        self.units(
+            held.into_iter()
+                .filter(|&(id, within)| !self.is_host(id) && self.ref_count(id) > within)
+                .map(|(id, _)| id),
+        )
+    }
+
     fn is_host(&self, id: RsSlotId) -> bool {
         id.0 >= self.host_slots.base()
     }

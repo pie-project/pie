@@ -1869,7 +1869,18 @@ impl ResidencyPlanner {
     pub fn note_peak(&self, pid: ProcessId, demand: Demand) {
         let (model, engine) = self.port.locus();
         let kv = held_page_count(pid, model, engine) + demand.kv_pages;
-        let rs = super::holdings::held_rs_units(pid, model, engine).add(demand.rs);
+        // A write to state it shares with a holder outside it (a checkpoint
+        // of its prompt) copies that state to a slot of its own, in place of
+        // the shared one: what it holds does not grow by it, and the planner
+        // drops the checkpoint rather than copy where the pool is short.
+        let grows = if demand.rs.is_zero() {
+            demand.rs
+        } else {
+            demand
+                .rs
+                .sub(super::holdings::shared_rs_units(pid, model, engine))
+        };
+        let rs = super::holdings::held_rs_units(pid, model, engine).add(grows);
         if let Some(proc) = self.lock_inner().procs.get_mut(&pid) {
             proc.peak = (
                 proc.peak.0.max(kv),
