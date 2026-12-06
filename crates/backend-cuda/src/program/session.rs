@@ -115,6 +115,52 @@ struct Minted {
     shared_tail: Vec<u32>,
 }
 
+/// Returns the adapter `lora` sink plane channels that NO launched kernel,
+/// port, or input ever reads directly (only the unlaunched `SecondParty`
+/// `lora` sink references them, whose weights are landed into
+/// `SlotRole::Adapter` banks at bind time). Seeding their device rings can
+/// safely be skipped; any plane also read by a launched op (or port/input)
+/// is NOT returned and is seeded normally.
+#[must_use]
+pub fn sink_only_channels(package: &eta_compiler::codegen::launch::LaunchPackage) -> Vec<usize> {
+    let Ok(Some(sink)) = crate::adapter::sink_of(package) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &(_, ch) in &sink.planes {
+        let used_by_port_or_input = package.inputs.contains(&ch)
+            || package.ports.iter().any(|p| !p.is_const && p.channel == ch);
+        if used_by_port_or_input {
+            continue;
+        }
+        let mut read_by_launched = false;
+        for stage_plan in &package.plans {
+            let unlaunched =
+                eta_exec::read_only_unlaunched(stage_plan, super::launch::shell_launches);
+            let mut result_base = 0u32;
+            for op in &stage_plan.ops {
+                if matches!(
+                    op.tag,
+                    eta_ir::op::tags::CHAN_READ | eta_ir::op::tags::CHAN_TAKE
+                ) && op.channel == Some(ch)
+                    && !unlaunched.get(result_base as usize).copied().unwrap_or(false)
+                {
+                    read_by_launched = true;
+                    break;
+                }
+                result_base += u32::from(op.result_count);
+            }
+            if read_by_launched {
+                break;
+            }
+        }
+        if !read_by_launched {
+            out.push(ch as usize);
+        }
+    }
+    out
+}
+
 impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn bind(
@@ -163,16 +209,7 @@ impl Session {
             device: PortMask::NONE,
             mask_on_device: false,
             parents_on_device: false,
-            sink_planes: crate::adapter::sink_of(&plan.package)
-                .ok()
-                .flatten()
-                .map(|sink| {
-                    sink.planes
-                        .iter()
-                        .map(|&(_, channel)| channel as usize)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            sink_planes: sink_only_channels(&plan.package),
         };
         for (channel, wire) in seeds {
             if shadow
@@ -187,6 +224,13 @@ impl Session {
             if let Some(endpoint) = session.rings.endpoint(*channel as usize)
                 && !endpoint.claim_seeding()
             {
+                continue;
+            }
+            if session.sink_planes.contains(&(*channel as usize)) {
+                // Sink-only adapter plane channels carry no native ring buffer in
+                // `Held` (their weights land in `SlotRole::Adapter` via `adapter_of`);
+                // advance the cursor once on first seed so ring tail stays 1.
+                session.advance_tail(*channel as usize);
                 continue;
             }
             if !session.publish(*channel, wire, stream)? {
@@ -340,6 +384,15 @@ impl Session {
         wire: &[u8],
         stream: *mut core::ffi::c_void,
     ) -> Result<bool> {
+        if self.sink_planes.contains(&(channel as usize)) {
+            return Err(Fault::program(
+                "program::session",
+                format!(
+                    "channel {channel} is a sink-only adapter plane with no ring buffer; \
+                     host publish is forbidden"
+                ),
+            ));
+        }
         let shape = self.shape_of(channel)?;
         if self.depth(channel) >= u64::from(shape.capacity) {
             return Ok(false);
@@ -377,6 +430,15 @@ impl Session {
     /// Takes the oldest cell a settled fire put; `None` while the next one is
     /// a prediction of a fire still airborne.
     pub fn take(&mut self, channel: u32) -> Result<Option<Vec<u8>>> {
+        if self.sink_planes.contains(&(channel as usize)) {
+            return Err(Fault::program(
+                "program::session",
+                format!(
+                    "channel {channel} is a sink-only adapter plane with no ring buffer; \
+                     host take is forbidden"
+                ),
+            ));
+        }
         if self.depth(channel) == 0 {
             return Ok(None);
         }
@@ -915,7 +977,8 @@ impl Session {
             }
             let takes = plan.takes_channel(slot, at);
             let puts = plan.puts_channel(slot, at);
-            if !takes && !puts && self.sink_planes.contains(&channel) {
+            if self.sink_planes.contains(&channel) {
+                validate_sink_plane_mint(channel, takes, puts)?;
                 continue;
             }
             let addresses_head = takes || plan.reads_channel(slot, at);
@@ -1015,6 +1078,7 @@ impl Session {
                 .rings
                 .cell_address(channel, 0)
                 .map_err(|why| format!("channel {channel}: {why}"))?;
+            validate_ticket_cells(channel, cells, native_bytes, flags)?;
             tickets.push(Ticket {
                 slot,
                 flags,
@@ -1211,6 +1275,34 @@ fn stages_and_plans_agree(compiled: &Compiled) -> Result<()> {
     )
 }
 
+fn validate_sink_plane_mint(
+    channel: usize,
+    takes: bool,
+    puts: bool,
+) -> std::result::Result<(), String> {
+    if takes || puts {
+        return Err(format!(
+            "channel {channel}: sink-only adapter plane has no device ring storage \
+             and cannot be taken or put by stage ops"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ticket_cells(
+    channel: usize,
+    cells: u64,
+    native_bytes: u32,
+    flags: u32,
+) -> std::result::Result<(), String> {
+    if cells == 0 && (native_bytes != 0 || (flags & Ticket::PUBLISH) != 0) {
+        return Err(format!(
+            "channel {channel}: refusing gate pull/publish ticket targeting null device cell address 0"
+        ));
+    }
+    Ok(())
+}
+
 fn stage_plans_are_parallel(stages: &[(u64, bool)], plans: &[u64]) -> Result<()> {
     if stages.len() != plans.len() {
         return Err(Fault::program(
@@ -1285,5 +1377,27 @@ mod tests {
             text.contains("scratch") || text.contains("descriptors"),
             "and what would go wrong: {text}"
         );
+    }
+
+    #[test]
+    fn sink_plane_mint_and_ticket_cell_zero_guards() {
+        // Pure sink-only plane (no takes, no puts; SinkCall ChanRead is already
+        // verified non-launched by `sink_only_channels`) is skipped cleanly with
+        // zero Tickets emitted.
+        super::validate_sink_plane_mint(0, false, false).unwrap();
+        // Any take or put on a sink-only plane is refused.
+        assert!(super::validate_sink_plane_mint(0, true, false).is_err());
+        assert!(super::validate_sink_plane_mint(0, false, true).is_err());
+
+        // Any gate Ticket attempting a ring copy (native_bytes > 0 or PUBLISH) to cell 0 is refused.
+        let err_pull = super::validate_ticket_cells(0, 0, 64, super::Ticket::CONSUME)
+            .expect_err("pull copy to null cell 0 must fail");
+        assert!(err_pull.contains("null device cell address 0"), "{err_pull}");
+        let err_pub = super::validate_ticket_cells(0, 0, 0, super::Ticket::PUBLISH)
+            .expect_err("publish copy to null cell 0 must fail");
+        assert!(err_pub.contains("null device cell address 0"), "{err_pub}");
+        // Non-zero device cell address is allowed, and metadata-only (0-byte, non-publish) ticket is allowed.
+        super::validate_ticket_cells(0, 0x1000, 64, super::Ticket::CONSUME).unwrap();
+        super::validate_ticket_cells(0, 0, 0, super::Ticket::CONSUME).unwrap();
     }
 }

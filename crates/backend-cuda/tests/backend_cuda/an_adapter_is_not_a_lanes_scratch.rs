@@ -6,7 +6,7 @@ use eta_ir::op::Op;
 use eta_ir::registry::Stage;
 use eta_ir::types::{Dtype, Shape};
 
-use backend_cuda::program::{describe_values, scratch_bytes};
+use backend_cuda::program::{describe_values, scratch_bytes, sink_only_channels};
 
 const LAYERS: u32 = 24;
 const HIDDEN: u32 = 1024;
@@ -86,6 +86,8 @@ fn an_adapter_is_not_a_lanes_scratch_every_case() {
     an_adapter_carrying_prologue_costs_a_lane_a_rounding_error();
     the_planes_describe_as_empty();
     a_plane_a_launched_op_also_reads_is_still_carried();
+    sink_only_channels_skips_seed_only_when_no_launched_op_reads_plane();
+    sink_only_writer_planes_hold_zero_instance_bytes();
 }
 
 fn the_sinks_scratch_does_not_scale_with_layers_rank_hidden() {
@@ -163,4 +165,36 @@ fn a_plane_a_launched_op_also_reads_is_still_carried() {
          this fire really does have to carry — {shared} bytes a lane against \
          {alone} when only the sink reads it, and one plane is {plane}"
     );
+}
+
+fn sink_only_channels_skips_seed_only_when_no_launched_op_reads_plane() {
+    let pure = package(lora_prologue(LAYERS, RANK, HIDDEN, false));
+    assert_eq!(
+        sink_only_channels(&pure),
+        vec![0, 1],
+        "pure lora sink planes A(0) and B(1) have no launched kernel readers"
+    );
+    let shared = package(lora_prologue(LAYERS, RANK, HIDDEN, true));
+    assert_eq!(
+        sink_only_channels(&shared),
+        vec![1],
+        "plane A(0) is also read by launched Neg(0), so only B(1) may skip seed publish"
+    );
+}
+
+fn sink_only_writer_planes_hold_zero_instance_bytes() {
+    let mut c = lora_prologue(28, 16, 3584, false);
+    c.channels[0].host_role = HostRole::Writer;
+    c.channels[1].host_role = HostRole::Writer;
+    let pure = package(c);
+    let sink_planes = sink_only_channels(&pure);
+    assert_eq!(sink_planes, vec![0, 1]);
+    let held = backend_cuda::program::Held::of(&pure.channels, &sink_planes);
+    assert!(
+        held.instance_bytes < 1024,
+        "28x16x3584 sink-only adapter planes must not reserve SlotRole::Instance bytes, got {}",
+        held.instance_bytes
+    );
+    assert_eq!(&held.native_at[..2], &[None, None]);
+    assert_eq!(&held.ring_bytes[..2], &[None, None]);
 }

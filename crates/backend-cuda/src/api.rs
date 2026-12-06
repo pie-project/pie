@@ -517,11 +517,26 @@ fn adapter_of(
     program: engine::program::ProgramId,
     instance: InstanceId,
     seeds: &[(u32, Vec<u8>)],
+    channels: &[ChannelId],
     slots: &[u32],
 ) -> EngineResult<Option<HeldAdapter>> {
     let Some(sink) = shell.program_adapter_sink(program).map_err(fault)? else {
         return Ok(None);
     };
+    let mut pinned_channels: Vec<ChannelId> = sink
+        .planes
+        .iter()
+        .filter_map(|(_, channel)| channels.get(*channel as usize).copied())
+        .collect();
+    pinned_channels.sort_unstable();
+    pinned_channels.dedup();
+    // Fast path: persistent adapter slots are already landed & pointed in table_buf
+    // for this exact channel identity. Skip CPU f32->bf16 `planes_of` and H2D upload.
+    if !slots.is_empty()
+        && let Some(id) = shell.attach_existing_adapter(instance, slots, &pinned_channels)
+    {
+        return Ok(Some(HeldAdapter::Slotted(id)));
+    }
     let seats = shell.bank_seats();
     let site = sink.site().map_err(fault)?;
     let mut built: Vec<(String, Vec<u8>)> = Vec::new();
@@ -544,7 +559,7 @@ fn adapter_of(
     }
     if !slots.is_empty() {
         return shell
-            .land_adapter(instance, slots, built)
+            .land_adapter(instance, slots, built, pinned_channels)
             .map(|id| Some(HeldAdapter::Slotted(id)))
             .map_err(fault);
     }
@@ -1341,7 +1356,14 @@ impl Programs for Cuda {
                 },
             )
             .map_err(fault)?;
-        let landed = adapter_of(shell, binding.program, id, &seeds, &binding.adapter_slots);
+        let landed = adapter_of(
+            shell,
+            binding.program,
+            id,
+            &seeds,
+            &binding.channels,
+            &binding.adapter_slots,
+        );
         let bound = match landed {
             Ok(bound) => bound,
             Err(why) => {
@@ -1376,10 +1398,19 @@ impl Programs for Cuda {
         // runtime holds: it keeps none standing.
         shell.close_program_instance(id).map_err(fault)?;
         // A closed channel this was the last instance on is released now.
+        let mut released_channels = Vec::new();
         for channel in self.attached.remove(&id).unwrap_or_default() {
             if self.closing.contains(&channel) && !self.bound_on(channel) {
                 self.closing.remove(&channel);
                 self.channels.remove(&channel);
+                released_channels.push(channel);
+            }
+        }
+        if !released_channels.is_empty()
+            && let Some(shell) = self.shell.as_mut()
+        {
+            for channel in released_channels {
+                shell.release_channel_landings(channel);
             }
         }
         Ok(0)
@@ -1431,18 +1462,23 @@ impl Channels for Cuda {
         let (cell_bytes, capacity) = cell_of(registration)?;
         let shell = self.loaded_mut()?;
         let stream = shell.stream();
-        let cells = device_only
-            .then(|| {
-                shell
-                    .guest_span(
-                        engine::chunk::SlotRole::Channel,
-                        &registration.slots,
-                        crate::program::Endpoint::cell_span(cell_bytes, capacity),
-                    )
-                    .map(|at| (at, registration.slots.clone()))
-            })
-            .transpose()
-            .map_err(fault)?;
+        let cells = if device_only {
+            let span = crate::program::Endpoint::cell_span(cell_bytes, capacity);
+            if let Some((first, run)) = registration.chunks {
+                let at = shell.guest_chunks(first, run, span).map_err(fault)?;
+                Some((at, Vec::new()))
+            } else {
+                let at = shell
+                    .guest_span(engine::chunk::SlotRole::Channel, &registration.slots, span)
+                    .map_err(fault)?;
+                Some((at, registration.slots.clone()))
+            }
+        } else {
+            None
+        };
+        let seeded_immutable = device_only
+            && registration.seeded
+            && registration.extern_dir.is_none();
         let endpoint = Arc::new(
             crate::program::Endpoint::open(
                 registration.host_role,
@@ -1450,6 +1486,7 @@ impl Channels for Cuda {
                 capacity,
                 cells,
                 stream,
+                seeded_immutable,
             )
             .map_err(fault)?,
         );
@@ -1472,6 +1509,11 @@ impl Channels for Cuda {
     /// rebind of its ring is served, until the last such instance closes
     /// ([`Channels::close`]).
     fn close(&mut self, id: ChannelId) -> EngineResult<()> {
+        if let Some(shell) = self.shell.as_mut() {
+            // Unpin / drop any cached adapter landing backed by `id` immediately,
+            // before `VmPool::release_channel` can free or recycle its slots.
+            shell.release_channel_landings(id);
+        }
         if self.bound_on(id) {
             self.closing.insert(id);
         } else {

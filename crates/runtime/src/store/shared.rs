@@ -1580,7 +1580,8 @@ impl SharedPool {
     }
 
     /// The most records `chunks` empty chunks hold.
-    fn records_fitting(&self, chunks: u32) -> u32 {
+    #[must_use]
+    pub fn records_fitting(&self, chunks: u32) -> u32 {
         if self.fixed.is_empty() {
             return 0;
         }
@@ -1594,6 +1595,56 @@ impl SharedPool {
             }
         }
         u32::try_from(low).unwrap_or(u32::MAX)
+    }
+
+    /// Converts a KV page count reported by `VmPool` (`target_capacity_pages` or
+    /// `swap_kv_pages`) back into whole chunks using the KV list shape's `slots_per_chunk`.
+    #[must_use]
+    pub fn kv_chunks_for_pages(&self, kv_pages: u32) -> u32 {
+        let spc = self
+            .list
+            .and_then(|l| self.pool.shape(l.pool))
+            .map_or(1, |s| s.slots_per_chunk.max(1));
+        kv_pages / spc
+    }
+
+    /// The most slots of `shape` that `chunks` empty chunks hold.
+    #[must_use]
+    pub fn shape_slots_fitting(&self, shape: ShapeId, chunks: u32) -> u32 {
+        let spc = self.pool.shape(shape).map_or(0, |s| s.slots_per_chunk);
+        chunks.saturating_mul(spc)
+    }
+
+    /// Total state chunks currently open across ALL shapes (KV + RS records + RS/window buffers).
+    #[must_use]
+    pub fn used_state_chunks(&self) -> u32 {
+        self.pool.state_chunks()
+    }
+
+    /// Remaining free chunks under a combined VM target (`target_kv_pages` converted
+    /// to chunks) shared across KV and RS pools simultaneously so they cannot overcommit.
+    #[must_use]
+    pub fn vm_combined_free_chunks(&self, target_kv_pages: u32) -> u32 {
+        self.kv_chunks_for_pages(target_kv_pages)
+            .saturating_sub(self.used_state_chunks())
+    }
+
+    /// KV pages available under a combined VM target (`target_kv_pages`), charging
+    /// every chunk currently opened by non-KV shapes (RS records / RS & window buffers)
+    /// against the same `target_kv_pages` budget while preserving sub-chunk precision.
+    #[must_use]
+    pub fn vm_kv_available_pages(&self, kv_shape: ShapeId, target_kv_pages: u32) -> usize {
+        let spc = self
+            .pool
+            .shape(kv_shape)
+            .map_or(1, |s| s.slots_per_chunk.max(1));
+        let demand = self.pool.shape_demand(kv_shape);
+        let kv_out = demand.live.saturating_add(demand.cached);
+        let kv_chunks = self.pool.shape_chunks(kv_shape);
+        let non_kv_chunks = self.pool.state_chunks().saturating_sub(kv_chunks);
+        let non_kv_as_pages = u64::from(non_kv_chunks).saturating_mul(u64::from(spc));
+        let kv_budget = u64::from(target_kv_pages).saturating_sub(non_kv_as_pages);
+        usize::try_from(kv_budget.saturating_sub(kv_out)).unwrap_or(usize::MAX)
     }
 
     /// Chunks one working set takes at `context` tokens: its list slots, its

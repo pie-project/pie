@@ -67,17 +67,25 @@ fn bare_name(name: &str) -> String {
     }
 }
 
+async fn resolve_client_id(ctx: &mut ProcessCtx) -> Option<server::ClientId> {
+    if let Some(cached) = ctx.client_id_fast() {
+        return cached;
+    }
+    process::get_client_id(ctx.id()).await.ok().flatten()
+}
+
 async fn stream_out(ctx: &mut ProcessCtx, bytes: Vec<u8>, name: String) -> Result<()> {
     let process_id = ctx.id();
-    if let Ok(Some(client_id)) = process::get_client_id(process_id).await {
+    if let Some(client_id) = resolve_client_id(ctx).await {
         server::send_file(client_id, process_id, bytes.into(), Some(name))?;
     }
     Ok(())
 }
 
-/// `event` to process `process_id`'s client, if it has one.
-async fn deliver(process_id: process::ProcessId, event: &ProcessEvent, what: &str) {
-    if let Ok(Some(client_id)) = process::get_client_id(process_id).await
+/// `event` to process `ctx`'s client, if it has one.
+async fn deliver(ctx: &mut ProcessCtx, event: &ProcessEvent, what: &str) {
+    let process_id = ctx.id();
+    if let Some(client_id) = resolve_client_id(ctx).await
         && let Err(err) = server::send_event(client_id, process_id, event)
     {
         if server::session_closed(client_id) {
@@ -116,14 +124,14 @@ impl pie::inferlet::session::Host for ProcessCtx {
 
     async fn send(&mut self, message: String) -> Result<()> {
         crate::inferlet::process::gate::residency_gate(self).await?;
-        deliver(self.id(), &ProcessEvent::Message(message), "session.send").await;
+        deliver(self, &ProcessEvent::Message(message), "session.send").await;
         Ok(())
     }
 
     async fn send_file(&mut self, data: Vec<u8>, name: Option<String>) -> Result<()> {
         crate::inferlet::process::gate::residency_gate(self).await?;
         let process_id = self.id();
-        if let Ok(Some(client_id)) = process::get_client_id(process_id).await {
+        if let Some(client_id) = resolve_client_id(self).await {
             let name = name.as_deref().map(bare_name);
             server::send_file(client_id, process_id, data.into(), name)?;
         }

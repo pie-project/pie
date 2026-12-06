@@ -19,6 +19,11 @@ pub(super) struct Deployment {
     /// The classes keyed only for a speculative decoder's fires (plain but
     /// for reading the drafts): armed alone, never beside another class.
     pub(super) drafting: Vec<usize>,
+    /// Pure-adapted classes (`adapter_only`): decode arms at every decode bucket
+    /// (plus mixed plain+adapted decode), while prefill/mixed arm at power-of-two
+    /// octave buckets (`adapted_prefill_buckets`) to keep load-time arming compact.
+    pub(super) adapted: poem_ir::ClassSet,
+    pub(super) adapted_prefill_buckets: Vec<u32>,
     /// The scored classes (plain but for capturing scores): decode arms only at
     /// `scored_decode_buckets` (`[1, decode_top]`) and prefill arms only at
     /// `scored_prefill_buckets` (power-of-four octaves from 64 + top).
@@ -148,6 +153,18 @@ pub(crate) fn scored_prefill_bucket(buckets: &[u32], rows: u32) -> Option<u32> {
         .find(|&b| b >= rows)
 }
 
+/// Octave prefill/mixed rungs armed for pure-adapted classes (`adapter_only`):
+/// power-of-two octaves (`1, 2, 4, 8, ..., top`) so adapted prompts and mixed
+/// steps always hit a captured body without multiplying the full 63-bucket
+/// lattice across adapted classes and `rs_bodies`.
+pub(crate) fn adapted_prefill_buckets(buckets: &[u32]) -> Vec<u32> {
+    engine::load::armed::scored_buckets(buckets)
+}
+
+pub(crate) fn adapted_prefill_bucket(buckets: &[u32], rows: u32) -> Option<u32> {
+    engine::load::armed::scored_bucket(buckets, rows)
+}
+
 pub(super) fn decode_keys(deployment: &Deployment, bucket: u32, into: &mut Targets) {
     if bucket > deployment.decode_top.max(deployment.decode_top_scored) {
         return;
@@ -167,6 +184,30 @@ pub(super) fn decode_keys(deployment: &Deployment, bucket: u32, into: &mut Targe
         into.targets
             .push((bucket, BodySynth::Decode { lanes, class }));
     }
+    // Also arm mixed plain+adapted decode compositions (e.g., c0 + c2) when
+    // both a plain decoder and an adapted decoder exist so heterogeneous
+    // batches replay inside ONE captured CUDA graph.
+    if lanes >= 2 && bucket <= deployment.decode_top {
+        for plain in deployment.decoders.iter().copied().filter(|&c| {
+            !deployment.adapted.contains(c)
+                && !deployment.scored.contains(c)
+                && !deployment.drafting.contains(&c)
+        }) {
+            for adapted in deployment
+                .decoders
+                .iter()
+                .copied()
+                .filter(|&c| deployment.adapted.contains(c))
+            {
+                let mut mix = Vec::with_capacity(lanes as usize);
+                mix.push((plain, 1));
+                for _ in 1..lanes {
+                    mix.push((adapted, 1));
+                }
+                into.targets.push((bucket, BodySynth::Wide { lanes: mix }));
+            }
+        }
+    }
 }
 
 pub(super) fn prefill_keys(deployment: &Deployment, point: u32, into: &mut Targets) {
@@ -174,6 +215,12 @@ pub(super) fn prefill_keys(deployment: &Deployment, point: u32, into: &mut Targe
         if deployment.scored.contains(class)
             && !deployment.scored_prefill_buckets.is_empty()
             && !deployment.scored_prefill_buckets.contains(&point)
+        {
+            continue;
+        }
+        if deployment.adapted.contains(class)
+            && !deployment.adapted_prefill_buckets.is_empty()
+            && !deployment.adapted_prefill_buckets.contains(&point)
         {
             continue;
         }
@@ -206,9 +253,26 @@ pub(super) fn prefill_keys(deployment: &Deployment, point: u32, into: &mut Targe
 }
 
 pub(super) fn mixed_keys(deployment: &Deployment, point: u32, into: &mut Targets) {
-    let alone = |class: &usize| !deployment.drafting.contains(class);
+    // Scored classes were previously inside `deployment.drafting` (when drafting
+    // matched all `!plain` classes); keeping them excluded here preserves that
+    // pre-existing arming behavior now that `drafting` is narrowed to `drafts_only`.
+    let alone = |class: &usize| !deployment.drafting.contains(class) && !deployment.scored.contains(*class);
     for decode in deployment.decoders.iter().copied().filter(alone) {
+        let decode_adapted = deployment.adapted.contains(decode);
         for class in deployment.prefilling.iter().copied().filter(alone) {
+            let class_adapted = deployment.adapted.contains(class);
+            // Pair only same-adapter-state decode+prefill (plain+plain, adapted+adapted)
+            // and restrict adapted mixed steps to octave buckets to avoid 4x Cartesian
+            // arming blowup on hybrid models.
+            if decode_adapted != class_adapted {
+                continue;
+            }
+            if decode_adapted
+                && !deployment.adapted_prefill_buckets.is_empty()
+                && !deployment.adapted_prefill_buckets.contains(&point)
+            {
+                continue;
+            }
             let rows = (point >= 2 && deployment.seats >= 2)
                 .then(|| {
                     Shell::spread(
@@ -270,7 +334,7 @@ pub(super) fn wide_keys(deployment: &Deployment, point: u32, into: &mut Targets)
         .wide
         .iter()
         .copied()
-        .filter(|class| !deployment.drafting.contains(class))
+        .filter(|class| !deployment.drafting.contains(class) && !deployment.scored.contains(*class))
         .collect();
     match wide_lanes(deployment, point, &plain) {
         Some(lanes) => into.targets.push((point, BodySynth::Wide { lanes })),
@@ -570,6 +634,8 @@ impl Shell {
         };
         let decode_top_scored = scored_decode_buckets.last().copied().unwrap_or(decode_top);
         let skip_unarmable_scored = |class: usize| !can_score && scored.contains(class);
+        let adapted = engine::load::armed::adapted_classes(&self.landing);
+        let adapted_prefill_buckets = adapted_prefill_buckets(&self.budget.buckets);
         let deployment = Deployment {
             ceiling,
             decode_top,
@@ -606,6 +672,7 @@ impl Shell {
                 .filter(|class| {
                     textual(*class)
                         && !skip_unarmable_scored(*class)
+                        && !adapted.contains(*class)
                         && !self.landing[*class].is_empty()
                         && self.tiers.plain.contains(*class)
                 })
@@ -614,8 +681,15 @@ impl Shell {
                 .filter(|class| textual(*class) && switched(*class))
                 .collect(),
             drafting: (0..classes)
-                .filter(|class| !self.landing[*class].iter().any(poem_ir::Request::plain))
+                .filter(|class| {
+                    !self.landing[*class].iter().any(poem_ir::Request::plain)
+                        && self.landing[*class]
+                            .iter()
+                            .any(engine::load::armed::drafts_only)
+                })
                 .collect(),
+            adapted,
+            adapted_prefill_buckets,
             scored,
             scored_decode_buckets,
             scored_prefill_buckets,
@@ -667,7 +741,7 @@ impl Shell {
                 }
                 unfireable.extend(found.unfireable);
                 for (bucket, target) in found.targets {
-                    for rs in self.rs_bodies(&target, shape.treatment) {
+                    for rs in self.rs_bodies(bucket, &target, shape.treatment) {
                         targets.push((bucket, target.clone(), Treatment { rs, shape: at }));
                     }
                 }
@@ -720,6 +794,7 @@ impl Shell {
     /// `dispatch::ssm`). A tower's and an idle step's buffer none.
     pub(super) fn rs_bodies(
         &self,
+        bucket: u32,
         target: &BodySynth,
         treatment: engine::Treatment,
     ) -> Vec<record::RsBody> {
@@ -745,6 +820,9 @@ impl Shell {
             bodies.push(record::RsBody::Splits);
         }
         if prompts {
+            if bucket <= self.device.ctx().tuning().ssm_gdn_scan_until() {
+                bodies.push(record::RsBody::ReplaysShort);
+            }
             bodies.push(record::RsBody::Replays);
         }
         bodies
@@ -881,6 +959,8 @@ mod tests {
             decoders: vec![0, 2],
             prefilling: vec![1, 3],
             drafting: vec![2, 3],
+            adapted: poem_ir::ClassSet::default(),
+            adapted_prefill_buckets: Vec::new(),
             scored: poem_ir::ClassSet::of([2usize, 3]),
             scored_decode_buckets: scored_decode.clone(),
             scored_prefill_buckets: scored_prefill.clone(),
@@ -1009,6 +1089,8 @@ mod tests {
             decoders: vec![0],
             prefilling: vec![1],
             drafting: Vec::new(),
+            adapted: poem_ir::ClassSet::default(),
+            adapted_prefill_buckets: Vec::new(),
             scored: poem_ir::ClassSet::default(),
             scored_decode_buckets: Vec::new(),
             scored_prefill_buckets: Vec::new(),
@@ -1085,6 +1167,8 @@ mod tests {
             decoders: vec![16],
             prefilling: vec![0],
             drafting: Vec::new(),
+            adapted: poem_ir::ClassSet::default(),
+            adapted_prefill_buckets: Vec::new(),
             scored: poem_ir::ClassSet::default(),
             scored_decode_buckets: Vec::new(),
             scored_prefill_buckets: Vec::new(),
@@ -1330,6 +1414,8 @@ mod tests {
             decoders: vec![16],
             prefilling: vec![0],
             drafting: Vec::new(),
+            adapted: poem_ir::ClassSet::default(),
+            adapted_prefill_buckets: Vec::new(),
             scored: poem_ir::ClassSet::default(),
             scored_decode_buckets: Vec::new(),
             scored_prefill_buckets: Vec::new(),
@@ -1562,6 +1648,99 @@ mod tests {
         assert_eq!(
             targets[decodes].0, 64,
             "after the decode bodies, the top bucket's compositions"
+        );
+    }
+
+    #[test]
+    fn adapted_classes_arm_compactly_without_wide_or_cross_mixed_blowup() {
+        let buckets = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
+        let adapted_prefill = adapted_prefill_buckets(&buckets);
+        assert_eq!(adapted_prefill, vec![1, 2, 4, 8, 16, 32, 64]);
+
+        let deployment = Deployment {
+            ceiling: 16,
+            decode_top: 16,
+            decode_top_scored: 16,
+            patch_points: Vec::new(),
+            decoders: vec![0, 2],
+            prefilling: vec![1, 3],
+            drafting: Vec::new(),
+            adapted: poem_ir::ClassSet::of([2usize, 3]),
+            adapted_prefill_buckets: adapted_prefill.clone(),
+            scored: poem_ir::ClassSet::default(),
+            scored_decode_buckets: Vec::new(),
+            scored_prefill_buckets: Vec::new(),
+            switched: Vec::new(),
+            media: Vec::new(),
+            wide: vec![0, 1],
+            decoding: poem_ir::ClassSet::of([0usize, 2]),
+            seats: 64,
+            context: 4096,
+            max_lanes: 64,
+            prefill_lanes: 0,
+            patch_fold: 1,
+            idle: false,
+        };
+
+        let mut found = Targets::default();
+        for &bucket in &buckets {
+            decode_keys(&deployment, bucket, &mut found);
+            prefill_keys(&deployment, bucket, &mut found);
+            mixed_keys(&deployment, bucket, &mut found);
+            wide_keys(&deployment, bucket, &mut found);
+        }
+
+        // Adapted decode (c2) arms at every decode bucket up to decode_top.
+        let c2_decode: Vec<u32> = found
+            .targets
+            .iter()
+            .filter_map(|(b, t)| match t {
+                BodySynth::Decode { class: 2, .. } => Some(*b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(c2_decode, vec![1, 2, 3, 4, 6, 8, 12, 16]);
+
+        // Adapted prefill (c3) arms only at power-of-two octave buckets.
+        let c3_prefill: Vec<u32> = found
+            .targets
+            .iter()
+            .filter_map(|(b, t)| match t {
+                BodySynth::Prefill { class: 3, .. } => Some(*b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(c3_prefill, adapted_prefill);
+
+        // Mixed pairs only same-adapter-state (c0+c1 at all >=2, c2+c3 at octaves >=2);
+        // zero cross-adapter mixed (c0+c3 or c2+c1).
+        let c2_c3_mixed: Vec<u32> = found
+            .targets
+            .iter()
+            .filter_map(|(b, t)| match t {
+                BodySynth::Mixed {
+                    decode: 2,
+                    class: 3,
+                    ..
+                } => Some(*b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(c2_c3_mixed, vec![2, 4, 8, 16, 32, 64]);
+        assert!(
+            !found.targets.iter().any(|(_, t)| matches!(
+                t,
+                BodySynth::Mixed {
+                    decode: 0,
+                    class: 3,
+                    ..
+                } | BodySynth::Mixed {
+                    decode: 2,
+                    class: 1,
+                    ..
+                }
+            )),
+            "cross-adapter mixed compositions must not be emitted"
         );
     }
 }

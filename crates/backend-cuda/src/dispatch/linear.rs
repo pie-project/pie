@@ -13,7 +13,14 @@ use crate::run::Run;
 
 impl DispatchLinear for Run<'_> {
     fn dispatch(&mut self, op: &Linear) -> Result<(), KernelError> {
-        self.linear(op).map_err(crate::error::kernel)
+        let mut outputs = Vec::new();
+        op.outputs(&mut outputs);
+        let ran = if outputs.first().is_some_and(|out| self.scaled_shaped(*out)) {
+            self.unseated_mut(|this| this.linear(op))
+        } else {
+            self.linear(op)
+        };
+        ran.map_err(crate::error::kernel)
     }
 }
 

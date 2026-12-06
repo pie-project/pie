@@ -793,7 +793,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             .engine_backend
             .device_facts()
             .is_some_and(|facts| facts.unified_memory);
-        if kv_swap_capable && unified && d.chunks.host_chunks == 0 {
+        let (eff_host_chunks, eff_disk_chunks) = if d.engine_backend.supports_vm_memory() {
+            (
+                d.engine_backend.swap_host_chunks(),
+                d.engine_backend.swap_disk_chunks(),
+            )
+        } else {
+            (d.chunks.host_chunks, d.chunks.disk_chunks)
+        };
+        if kv_swap_capable && unified && eff_host_chunks == 0 {
             // No host tier: on a device whose memory is the host's a move to
             // the host frees nothing, so the engine states none.
             tracing::info!(
@@ -801,23 +809,25 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 planner_pages,
                 lent_chunks,
                 host = "none",
-                disk_chunks = d.chunks.disk_chunks,
+                disk_chunks = eff_disk_chunks,
                 chunk_bytes = d.chunks.chunk_bytes,
                 "kv tiers: no host tier (the device's memory is the host's); suspended kv \
                  goes to the disk"
             );
         } else if kv_swap_capable && crate::store::shared::SharedPool::states_shared(&d.chunks) {
             // A shared pool states its tiers in chunks, not in the page
-            // fields its engine leaves at 0.
+            // fields its engine leaves at 0. In VM mode, physical swap chunks
+            // live in the shard's VmPool (`swap_host_chunks` / `swap_disk_chunks`).
             tracing::info!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
                 lent_chunks,
-                host_chunks = d.chunks.host_chunks,
-                disk_chunks = d.chunks.disk_chunks,
+                host_chunks = eff_host_chunks,
+                disk_chunks = eff_disk_chunks,
+                vm_swap_pages = vm_swap_pages.first().copied().unwrap_or(0),
                 chunk_bytes = d.chunks.chunk_bytes,
                 "kv tiers: suspended kv goes to {}",
-                below_device(d.chunks.host_chunks > 0, d.chunks.disk_chunks > 0)
+                below_device(eff_host_chunks > 0, eff_disk_chunks > 0)
             );
         } else if kv_swap_capable {
             tracing::info!(
@@ -965,12 +975,21 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 .lock()
                 .unwrap()
                 .attach_vm_tracker(std::sync::Arc::clone(tracker));
+            // Lock ordering invariant (deadlock-free proof):
+            //   EngineLane thread (holds NO store locks) -> VmTracker::on_evicted
+            //   -> drops VmTracker::state mutex BEFORE invoking this callback
+            //   -> acquires stores.kv or stores.rs -> may call tracker.note_free (acquires VmTracker::state).
+            // Runtime tasks acquire stores.kv / stores.rs -> VmTracker::state and NEVER
+            // await EngineLane RPCs while holding stores.kv or stores.rs, so no AB-BA cycle exists.
             let kv_ref = std::sync::Arc::clone(&stores.kv);
+            let rs_ref = std::sync::Arc::clone(&stores.rs);
             tracker.set_eviction_handler(std::sync::Arc::new(move |kind, pages| {
                 if kind == ::engine::wire::PageKind::Kv {
                     crate::store::registry::with_kv_lock(&kv_ref, "vm-evict", |kv| {
                         let _ = kv.on_vm_evicted_pages(pages);
                     });
+                } else {
+                    let _ = rs_ref.lock().unwrap().on_vm_evicted(kind, pages);
                 }
             }));
         }

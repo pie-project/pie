@@ -492,7 +492,8 @@ impl PieKernelVtable {
     /// Expected `struct_size` for the current ABI version.
     pub const STRUCT_SIZE: u32 = core::mem::size_of::<Self>() as u32;
 
-    /// Validates `abi_version` and `struct_size` before invoking any callback.
+    /// Validates `abi_version`, `struct_size`, and `name` (non-null, non-empty UTF-8)
+    /// before invoking any callback.
     pub fn validate(&self) -> Result<(), PluginError> {
         if self.abi_version != PIE_KERNEL_ABI_VERSION {
             return Err(PluginError::AbiVersionMismatch {
@@ -506,7 +507,17 @@ impl PieKernelVtable {
                 found: self.struct_size,
             });
         }
-        Ok(())
+        if self.name.is_null() {
+            return Err(PluginError::NullName);
+        }
+        // SAFETY: `PieKernelVtable::name` is required by the C-ABI contract to be
+        // a NUL-terminated static C-string when non-null.
+        let cstr = unsafe { core::ffi::CStr::from_ptr(self.name) };
+        match cstr.to_str() {
+            Ok(s) if !s.is_empty() => Ok(()),
+            Ok(_) => Err(PluginError::EmptyName),
+            Err(_) => Err(PluginError::InvalidNameUtf8),
+        }
     }
 }
 
@@ -579,5 +590,17 @@ mod tests {
             bad_sz.validate(),
             Err(PluginError::StructSizeMismatch { .. })
         ));
+
+        let null_name = PieKernelVtable {
+            name: core::ptr::null(),
+            ..good
+        };
+        assert!(matches!(null_name.validate(), Err(PluginError::NullName)));
+
+        let empty_name = PieKernelVtable {
+            name: c"".as_ptr(),
+            ..good
+        };
+        assert!(matches!(empty_name.validate(), Err(PluginError::EmptyName)));
     }
 }

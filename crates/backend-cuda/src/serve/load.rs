@@ -222,11 +222,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let grouped: &[&str] = if engine.grouped { &crate::GROUPED } else { &[] };
     let mut profile = DeviceProfile::of(&chip, device.device().num_sm, &crate::EXCLUSIVE, grouped);
     let no_kernels = boot.knobs.no_kernels || poem_compiler::kernels::reference_floor_enabled();
-    if no_kernels {
+    if no_kernels && !boot.knobs.disable_synth_regions {
         // `--no-kernels` Reference Floor always keeps `poem-loop` auto-fusion
         // active so pure-math primitives (`cast`, `binary`, `unary`, `reduce`)
         // synthesize automatically with 0 custom `Binding::Pack` covers.
         profile.synth_regions = true;
+    } else if boot.knobs.disable_synth_regions {
+        profile.synth_regions = false;
+        profile.synth_anchors = false;
     }
     let mut catalog = if no_kernels {
         poem_compiler::kernels::empty_catalog()
@@ -820,7 +823,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         patches: boot.patches.clone(),
         voxels: boot.voxels.clone(),
     };
-    let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, &profile)?;
+    let compiled = if boot.knobs.force_identity_order {
+        poem_compiler::compile_axes_with_order(
+            &boot.trace,
+            &budgets,
+            &profile,
+            Some(&poem_compiler::ClassOrder::Identity),
+        )?
+    } else {
+        poem_compiler::compile_axes(&boot.trace, &budgets, &profile)?
+    };
     if boot.knobs.diagnostics.arm_trace {
         let mut streams: std::collections::BTreeMap<u32, Vec<String>> =
             std::collections::BTreeMap::new();
@@ -1215,19 +1227,6 @@ impl Shell {
         let wide = wide_classes(&boot.trace, &compiled);
         let corrected = corrected_classes(&boot.trace, &compiled);
         let landing = landing_requests(&boot.trace.facts, &compiled.classes);
-        let eager_classes = crate::exports::adapted_of(&landing);
-        if !eager_classes.is_empty() {
-            let named: Vec<String> = eager_classes
-                .iter()
-                .map(|class| format!("class {class} (adapter)"))
-                .collect();
-            tracing::info!(
-                classes = named.len(),
-                eager = ?named,
-                "request classes whose lanes carry an attachment run eager, stated at load (no \
-                 body is recorded for them)"
-            );
-        }
         let decoding = decoding_of(&landing);
         // A schedule only decoding classes read sees a row a lane: its
         // partials are sized for the lanes, not the widest fire's rows.
@@ -1240,6 +1239,25 @@ impl Shell {
                 &Exports::of(&boot.trace, &compiled, boot.context, boot.page_size)?.outputs,
             ),
         };
+        // Pure adapted classes (`adapter_only`) live in `tiers.plain` and are
+        // graph-captured alongside plain classes. Only compound adapted classes
+        // outside `tiers.plain` (e.g., adapted+media or adapted+scored) stay eager.
+        let eager_classes = poem_ir::ClassSet::of(
+            crate::exports::adapted_of(&landing)
+                .iter()
+                .filter(|&class| !tiers.plain.contains(class)),
+        );
+        if !eager_classes.is_empty() {
+            let named: Vec<String> = eager_classes
+                .iter()
+                .map(|class| format!("class {class} (compound adapter)"))
+                .collect();
+            tracing::info!(
+                classes = named.len(),
+                eager = ?named,
+                "compound adapted request classes outside plain tiers run eager, stated at load"
+            );
+        }
         let media = media_classes(&boot.trace, &compiled);
         if !media.is_empty() {
             let named: Vec<String> = media
@@ -1761,6 +1779,7 @@ impl Shell {
             active_landings: std::collections::BTreeMap::new(),
             held_landing: std::collections::BTreeMap::new(),
             next_landing: 1,
+            adapter_tick: 0,
             held: vec![0; boot.slots as usize],
             readout_rows,
             readout_rowed,

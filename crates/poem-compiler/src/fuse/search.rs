@@ -260,6 +260,9 @@ impl Uses {
         for (i, node) in trace.nodes.iter().enumerate() {
             ins.clear();
             node.op.inputs(&mut ins);
+            if let Some(extra) = poem_ir::cover::implicit_runtime_input(trace, &node.op) {
+                ins.push(extra);
+            }
             for v in &ins {
                 readers[v.0 as usize].push(i as u32);
             }

@@ -208,6 +208,7 @@ pub async fn run_standalone(
         control,
         format!("tcp://{worker_addr}"),
         (wk_srv, wk_gw),
+        Some(gateway_sessions.clone()),
         Some(format!("ws://{listen_addr}")),
     )
     .await

@@ -42,6 +42,15 @@ impl SlotPool {
         self.held
     }
 
+    /// Chunks currently opened for a single slot shape.
+    pub fn shape_chunks(&self, shape: ShapeId) -> u32 {
+        self.shapes.get(shape as usize).map_or(0, |state| {
+            state
+                .frames
+                .saturating_sub(u32::try_from(state.spare.len()).unwrap_or(u32::MAX))
+        })
+    }
+
     /// Chunks with memory under them for the pool's use: the committed
     /// segments' and, where the span is backed on demand, the activation's
     /// in span segments not committed here (the engine backs its carve).

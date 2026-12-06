@@ -89,8 +89,11 @@ impl IdleBitSet {
 struct VmState {
     /// Causally ordered, adjacently coalesced mutations waiting for flush.
     ops: Vec<ShardMutation>,
-    /// Logical KV pages currently unpinned (`Droppable` or `Preserve`) in the shard's `VmPool`.
+    /// Logical pages/records currently unpinned (`Droppable` or `Preserve`) in the shard's `VmPool`.
     idle_unpinned_kv: IdleBitSet,
+    idle_unpinned_record: IdleBitSet,
+    idle_unpinned_rsbuf: IdleBitSet,
+    idle_unpinned_wbuf: IdleBitSet,
     last_applied_budget: Option<(Option<u64>, f32)>,
     eviction_handler: Option<VmEvictionHandler>,
     debt_handler: Option<VmDebtHandler>,
@@ -100,6 +103,124 @@ struct VmState {
     free_ops: u64,
     ensure_ops: u64,
     flushed_batches: u64,
+}
+
+impl VmState {
+    #[inline]
+    fn idle_set_mut(&mut self, kind: PageKind) -> &mut IdleBitSet {
+        match kind {
+            PageKind::Kv => &mut self.idle_unpinned_kv,
+            PageKind::Record => &mut self.idle_unpinned_record,
+            PageKind::RsBuffer => &mut self.idle_unpinned_rsbuf,
+            PageKind::WindowBuffer => &mut self.idle_unpinned_wbuf,
+        }
+    }
+}
+
+/// Cancels unflushed `AllocPages`/`UnpinPages`/`PinPages` ops for any `(kind, id)`
+/// that is subsequently freed by a `FreePages(kind, id)` in `ops` (unless used as a
+/// `ClonePages` source before the free). Keeps the trailing `FreePages` intact so
+/// any partial allocation that already landed on the shard is still freed safely.
+fn cancel_freed_allocs(ops: &mut Vec<ShardMutation>) {
+    if ops.len() < 2 {
+        return;
+    }
+    let mut freed_after: HashSet<(PageKind, u32)> = HashSet::new();
+    for op in ops.iter_mut().rev() {
+        match op {
+            ShardMutation::FreePages { kind, pages } => {
+                for &id in pages.iter() {
+                    freed_after.insert((*kind, id));
+                }
+            }
+            ShardMutation::AllocPages { kind, pages } => {
+                pages.retain(|&id| !freed_after.contains(&(*kind, id)));
+            }
+            ShardMutation::UnpinPages { kind, pages, .. } => {
+                pages.retain(|&id| !freed_after.contains(&(*kind, id)));
+            }
+            ShardMutation::PinPages { kind, pages } => {
+                pages.retain(|&id| !freed_after.contains(&(*kind, id)));
+            }
+            ShardMutation::ClonePages { kind, pairs } => {
+                for &(src, dst) in pairs.iter() {
+                    freed_after.remove(&(*kind, src));
+                    freed_after.remove(&(*kind, dst));
+                }
+            }
+            _ => {}
+        }
+    }
+    ops.retain(|op| {
+        !matches!(
+            op,
+            ShardMutation::AllocPages { pages, .. }
+                | ShardMutation::UnpinPages { pages, .. }
+                | ShardMutation::PinPages { pages, .. }
+                | ShardMutation::FreePages { pages, .. }
+                if pages.is_empty()
+        )
+    });
+}
+
+/// Splits out `FreePages` and `UnpinPages` for `(kind, id)` entries that do NOT
+/// depend on an earlier `AllocPages`/`ClonePages`/`PinPages` in `ops`, returning
+/// `(reclaim_ops, remaining_ops)`. Reclaim ops are guaranteed never to exhaust
+/// device capacity and can safely run ahead of allocations.
+fn split_independent_reclaim(ops: Vec<ShardMutation>) -> (Vec<ShardMutation>, Vec<ShardMutation>) {
+    let mut created_or_pinned: HashSet<(PageKind, u32)> = HashSet::new();
+    let mut reclaim = Vec::new();
+    let mut rest = Vec::new();
+    for op in ops {
+        match op {
+            ShardMutation::FreePages { kind, pages } => {
+                let (dep, indep): (Vec<u32>, Vec<u32>) = pages
+                    .into_iter()
+                    .partition(|&id| created_or_pinned.contains(&(kind, id)));
+                if !indep.is_empty() {
+                    reclaim.push(ShardMutation::FreePages { kind, pages: indep });
+                }
+                if !dep.is_empty() {
+                    rest.push(ShardMutation::FreePages { kind, pages: dep });
+                }
+            }
+            ShardMutation::UnpinPages { kind, pages, mode } => {
+                let (dep, indep): (Vec<u32>, Vec<u32>) = pages
+                    .into_iter()
+                    .partition(|&id| created_or_pinned.contains(&(kind, id)));
+                if !indep.is_empty() {
+                    reclaim.push(ShardMutation::UnpinPages {
+                        kind,
+                        pages: indep,
+                        mode,
+                    });
+                }
+                if !dep.is_empty() {
+                    rest.push(ShardMutation::UnpinPages {
+                        kind,
+                        pages: dep,
+                        mode,
+                    });
+                }
+            }
+            ShardMutation::AllocPages { kind, ref pages }
+            | ShardMutation::PinPages { kind, ref pages } => {
+                for &id in pages {
+                    created_or_pinned.insert((kind, id));
+                }
+                rest.push(op);
+            }
+            ShardMutation::ClonePages { kind, ref pairs } => {
+                for &(src, dst) in pairs {
+                    created_or_pinned.insert((kind, src));
+                    created_or_pinned.insert((kind, dst));
+                }
+                rest.push(op);
+            }
+            other => rest.push(other),
+        }
+    }
+    (reclaim, rest)
 }
 
 /// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
@@ -194,14 +315,13 @@ impl VmTracker {
         self.unpin_preserve_ops.load(Ordering::Relaxed)
     }
 
-    fn remove_idle_kv(&self, s: &mut VmState, kind: PageKind, ids: &[u32]) {
-        if kind == PageKind::Kv {
-            for &id in ids {
-                s.idle_unpinned_kv.remove(id);
-            }
-            if s.idle_unpinned_kv.is_empty() {
-                self.has_idle_unpinned.store(false, Ordering::Release);
-            }
+    fn remove_idle(&self, s: &mut VmState, kind: PageKind, ids: &[u32]) {
+        let set = s.idle_set_mut(kind);
+        for &id in ids {
+            set.remove(id);
+        }
+        if kind == PageKind::Kv && s.idle_unpinned_kv.is_empty() {
+            self.has_idle_unpinned.store(false, Ordering::Release);
         }
     }
 
@@ -210,7 +330,7 @@ impl VmTracker {
             return;
         }
         let mut s = self.state.lock().unwrap();
-        self.remove_idle_kv(&mut s, kind, ids);
+        self.remove_idle(&mut s, kind, ids);
         match s.ops.last_mut() {
             Some(ShardMutation::AllocPages { kind: k, pages }) if *k == kind => {
                 pages.extend_from_slice(ids);
@@ -228,7 +348,7 @@ impl VmTracker {
             return;
         }
         let mut s = self.state.lock().unwrap();
-        self.remove_idle_kv(&mut s, kind, ids);
+        self.remove_idle(&mut s, kind, ids);
         match s.ops.last_mut() {
             Some(ShardMutation::FreePages { kind: k, pages }) if *k == kind => {
                 pages.extend_from_slice(ids);
@@ -250,9 +370,7 @@ impl VmTracker {
             .iter()
             .copied()
             .filter(|&id| {
-                kind != PageKind::Kv
-                    || s.idle_unpinned_kv.insert(id)
-                    || mode != UnpinMode::Droppable
+                s.idle_set_mut(kind).insert(id) || mode != UnpinMode::Droppable
             })
             .collect();
         if newly_unpinned.is_empty() {
@@ -280,6 +398,108 @@ impl VmTracker {
             self.has_idle_unpinned.store(true, Ordering::Release);
         }
         self.has_pending.store(true, Ordering::Release);
+    }
+
+    /// Re-pins idle droppable logical IDs when adopting a cached checkpoint:
+    /// - If an ID's `UnpinPages(Droppable)` has not yet been flushed to the shard,
+    ///   cancels it in place and clears it from `idle_set` (zero shard RPC).
+    /// - If an ID's unpin was ALREADY flushed to the shard, returns `PinPages` ops
+    ///   that the caller MUST apply synchronously via `pin_vm` before exposing the
+    ///   adopted checkpoint (preventing any race where a shard eviction drops the
+    ///   record before an asynchronous queued pin lands).
+    pub fn try_repin_local_or_build_ops(&self, kind: PageKind, ids: &[u32]) -> Vec<ShardMutation> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut s = self.state.lock().unwrap();
+        let mut unpinned_ids: Vec<u32> = Vec::new();
+        {
+            let set = s.idle_set_mut(kind);
+            for &id in ids {
+                if set.contains(id) {
+                    unpinned_ids.push(id);
+                }
+            }
+        }
+        if unpinned_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut cancelable = IdleBitSet::default();
+        for &id in &unpinned_ids {
+            cancelable.insert(id);
+        }
+        let mut cancelled = IdleBitSet::default();
+        for op in s.ops.iter_mut().rev() {
+            if cancelable.is_empty() {
+                break;
+            }
+            match op {
+                ShardMutation::UnpinPages {
+                    kind: k,
+                    pages,
+                    mode: UnpinMode::Droppable,
+                } if *k == kind => {
+                    pages.retain(|&p| {
+                        if cancelable.remove(p) {
+                            cancelled.insert(p);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                ShardMutation::UnpinPages { kind: k, pages, .. }
+                | ShardMutation::AllocPages { kind: k, pages }
+                | ShardMutation::FreePages { kind: k, pages }
+                | ShardMutation::PinPages { kind: k, pages }
+                    if *k == kind =>
+                {
+                    for &p in pages.iter() {
+                        cancelable.remove(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !cancelled.is_empty() {
+            s.ops.retain(|op| {
+                !matches!(
+                    op,
+                    ShardMutation::UnpinPages {
+                        kind: k,
+                        pages,
+                        mode: UnpinMode::Droppable,
+                    } if *k == kind && pages.is_empty()
+                )
+            });
+            let cancelled_vec: Vec<u32> = unpinned_ids
+                .iter()
+                .copied()
+                .filter(|&p| cancelled.contains(p))
+                .collect();
+            self.remove_idle(&mut s, kind, &cancelled_vec);
+            unpinned_ids.retain(|&p| !cancelled.contains(p));
+        }
+        self.has_pending
+            .store(!s.ops.is_empty(), Ordering::Release);
+        if unpinned_ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![ShardMutation::PinPages {
+                kind,
+                pages: unpinned_ids,
+            }]
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pending_ops_snapshot(&self) -> Vec<ShardMutation> {
+        self.state.lock().unwrap().ops.clone()
+    }
+
+    #[cfg(test)]
+    pub fn clear_pending_for_test(&self) {
+        self.state.lock().unwrap().ops.clear();
     }
 
     /// Cancels not-yet-flushed `AllocPages` ops for temporary grant IDs
@@ -332,24 +552,19 @@ impl VmTracker {
                 _ => 0,
             })
             .sum();
-        let pinned_kv: Vec<u32> = pin_ops
+        let pinned_by_kind: Vec<(PageKind, Vec<u32>)> = pin_ops
             .iter()
             .filter_map(|op| match op {
-                ShardMutation::PinPages {
-                    kind: PageKind::Kv,
-                    pages,
-                } => Some(pages.as_slice()),
+                ShardMutation::PinPages { kind, pages } => Some((*kind, pages.clone())),
                 _ => None,
             })
-            .flatten()
-            .copied()
             .collect();
         engine.apply_vm_batch(pin_ops)?;
         {
             let mut s = self.state.lock().unwrap();
             s.pin_ops += n_pin;
-            if !pinned_kv.is_empty() {
-                self.remove_idle_kv(&mut s, PageKind::Kv, &pinned_kv);
+            for (kind, pages) in pinned_by_kind {
+                self.remove_idle(&mut s, kind, &pages);
             }
             tracing::debug!(
                 target: "runtime::store::vm",
@@ -367,7 +582,7 @@ impl VmTracker {
         }
         let handler = {
             let mut s = self.state.lock().unwrap();
-            self.remove_idle_kv(&mut s, kind, &pages);
+            self.remove_idle(&mut s, kind, &pages);
             s.eviction_handler.clone()
         };
         if let Some(cb) = handler {
@@ -549,24 +764,29 @@ impl VmTracker {
             }
         }
 
+        cancel_freed_allocs(&mut queued_ops);
+        let (reclaim_first, rest_ops) = split_independent_reclaim(queued_ops);
         let mut mutations = Vec::with_capacity(
-            queued_ops.len()
+            reclaim_first.len()
+                + rest_ops.len()
                 + usize::from(!re_pinned.is_empty())
                 + usize::from(need_ensure)
                 + usize::from(budget_update.is_some()),
         );
-        let saved_ops = if !queued_ops.is_empty() {
-            queued_ops.clone()
-        } else {
-            Vec::new()
-        };
-        mutations.extend(queued_ops);
+        // Apply independent frees/unpins first so retries after a failed AllocPages
+        // always reclaim capacity on the shard before any new allocation runs, and
+        // re-pin cache hits ahead of allocations so they cannot be evicted mid-batch.
+        let mut saved_ops = Vec::with_capacity(reclaim_first.len() + rest_ops.len());
+        saved_ops.extend(reclaim_first.iter().cloned());
+        saved_ops.extend(rest_ops.iter().cloned());
+        mutations.extend(reclaim_first);
         if !re_pinned.is_empty() {
             mutations.push(ShardMutation::PinPages {
                 kind: PageKind::Kv,
                 pages: re_pinned.clone(),
             });
         }
+        mutations.extend(rest_ops);
         if need_ensure {
             mutations.push(ShardMutation::EnsureFireTokens(max_step_rows));
         }
@@ -657,15 +877,20 @@ impl VmTracker {
         if !self.has_pending.load(Ordering::Acquire) || !engine.supports_vm_memory() {
             return Ok(0);
         }
-        let ops = {
+        let mut ops = {
             let mut s = self.state.lock().unwrap();
             self.has_pending.store(false, Ordering::Release);
             std::mem::take(&mut s.ops)
         };
-        let count = ops.len();
+        cancel_freed_allocs(&mut ops);
+        let (reclaim, rest) = split_independent_reclaim(ops);
+        let mut ordered = Vec::with_capacity(reclaim.len() + rest.len());
+        ordered.extend(reclaim);
+        ordered.extend(rest);
+        let count = ordered.len();
         if count > 0 {
-            let backup = ops.clone();
-            if let Err(err) = engine.apply_vm_batch(ops) {
+            let backup = ordered.clone();
+            if let Err(err) = engine.apply_vm_batch(ordered) {
                 let mut s = self.state.lock().unwrap();
                 let mut restored = backup;
                 restored.append(&mut s.ops);
@@ -674,6 +899,51 @@ impl VmTracker {
                 return Err(err);
             }
             self.state.lock().unwrap().flushed_batches += 1;
+        }
+        Ok(count)
+    }
+
+    /// Flushes only independent `FreePages` / `UnpinPages` ops (after cancelling
+    /// any dead-on-arrival `AllocPages` followed by `FreePages`), leaving any
+    /// unrelated pending allocations in `s.ops`. Safe to call on the bind path
+    /// (`RegisterChannelsBind`) even after an earlier `AllocPages` failed.
+    pub fn flush_reclaim_ops(&self, engine: &mut ShardGroup) -> Result<usize> {
+        if !self.has_pending.load(Ordering::Acquire) || !engine.supports_vm_memory() {
+            return Ok(0);
+        }
+        let reclaim = {
+            let mut s = self.state.lock().unwrap();
+            let mut ops = std::mem::take(&mut s.ops);
+            cancel_freed_allocs(&mut ops);
+            let (reclaim, rest) = split_independent_reclaim(ops);
+            s.ops = rest;
+            self.has_pending
+                .store(!s.ops.is_empty(), Ordering::Release);
+            reclaim
+        };
+        let count = reclaim.len();
+        if count > 0 {
+            let (mut n_unpin, mut n_free) = (0u64, 0u64);
+            for m in &reclaim {
+                match m {
+                    ShardMutation::UnpinPages { pages, .. } => n_unpin += pages.len() as u64,
+                    ShardMutation::FreePages { pages, .. } => n_free += pages.len() as u64,
+                    _ => {}
+                }
+            }
+            let backup = reclaim.clone();
+            if let Err(err) = engine.apply_vm_batch(reclaim) {
+                let mut s = self.state.lock().unwrap();
+                let mut restored = backup;
+                restored.append(&mut s.ops);
+                s.ops = restored;
+                self.has_pending.store(true, Ordering::Release);
+                return Err(err);
+            }
+            let mut s = self.state.lock().unwrap();
+            s.unpin_ops += n_unpin;
+            s.free_ops += n_free;
+            s.flushed_batches += 1;
         }
         Ok(count)
     }
@@ -713,6 +983,13 @@ pub fn flush_pending_ops(engine_idx: usize, engine: &mut ShardGroup) -> Result<u
         return Ok(0);
     };
     t.flush_pending_ops(engine)
+}
+
+pub fn flush_reclaim_ops(engine_idx: usize, engine: &mut ShardGroup) -> Result<usize> {
+    let Some(t) = tracker(engine_idx) else {
+        return Ok(0);
+    };
+    t.flush_reclaim_ops(engine)
 }
 
 pub fn apply_vm_pins(
@@ -843,6 +1120,8 @@ mod tests {
                 supports_taps: false,
                 supports_vm_memory: true,
                 vm_swap_pages: 0,
+                vm_host_chunks: 0,
+                vm_disk_chunks: 0,
                 shard_layout: None,
             })
         }
@@ -1157,5 +1436,100 @@ mod tests {
             seen.lock().unwrap().is_empty(),
             "fully cancelled prefix hit must emit zero shard mutations"
         );
+    }
+
+    /// Regression: after an AllocPages fails and is pushed back to the head of
+    /// `s.ops`, subsequent `FreePages` from tearing-down requests must NOT be trapped behind the
+    /// failing allocation; `flush_reclaim_ops` cancels dead allocs and flushes frees immediately.
+    #[test]
+    fn flush_reclaim_unblocks_frees_after_failed_alloc() {
+        let _lock = crate::policy::budgets::TEST_LOCK.lock();
+        crate::policy::budgets::withdraw();
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        let empty = FrameSubmission { steps: Vec::new() };
+        tracker.flush_before_fire(&mut engine, &empty).unwrap();
+        seen.lock().unwrap().clear();
+
+        // Simulate a previously failed AllocPages([10, 11]) at head of queue,
+        // plus an unrelated still-live AllocPages([20]), followed by teardown FreePages
+        // for [10, 11] and an older resident page [1].
+        tracker.note_alloc(PageKind::Record, &[10, 11, 20]);
+        tracker.note_free(PageKind::Record, &[10, 11, 1]);
+
+        let flushed = tracker
+            .flush_reclaim_ops(&mut engine)
+            .expect("reclaim flush must succeed without running AllocPages");
+        assert!(flushed >= 1);
+        let ops = seen.lock().unwrap().clone();
+        assert_eq!(
+            ops,
+            vec![ShardMutation::FreePages {
+                kind: PageKind::Record,
+                pages: vec![10, 11, 1],
+            }],
+            "dead allocs 10,11 must be cancelled and frees flushed immediately"
+        );
+        seen.lock().unwrap().clear();
+
+        // The unrelated still-live alloc [20] remains queued for the next fire.
+        tracker.flush_pending_ops(&mut engine).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![ShardMutation::AllocPages {
+                kind: PageKind::Record,
+                pages: vec![20],
+            }]
+        );
+    }
+
+    /// Regression: `try_repin_local_or_build_ops` cancels unflushed
+    /// droppable Record unpins in place and returns synchronous `PinPages` ops (without
+    /// queuing asynchronously) when the unpin was already flushed to the shard.
+    #[test]
+    fn note_repin_cancels_unflushed_and_repins_flushed_records() {
+        let _lock = crate::policy::budgets::TEST_LOCK.lock();
+        crate::policy::budgets::withdraw();
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        let empty = FrameSubmission { steps: Vec::new() };
+        tracker.flush_before_fire(&mut engine, &empty).unwrap();
+        seen.lock().unwrap().clear();
+
+        // Unflushed unpin + immediate local repin => zero shard RPCs and empty sync ops.
+        tracker.note_unpin(PageKind::Record, &[5, 6], UnpinMode::Droppable);
+        let ops_local = tracker.try_repin_local_or_build_ops(PageKind::Record, &[5]);
+        assert!(ops_local.is_empty());
+        tracker.flush_pending_ops(&mut engine).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![ShardMutation::UnpinPages {
+                kind: PageKind::Record,
+                pages: vec![6],
+                mode: UnpinMode::Droppable,
+            }]
+        );
+        seen.lock().unwrap().clear();
+
+        // Record 6 was already flushed as droppable => returns sync PinPages ops and does
+        // NOT leave anything queued in s.ops.
+        let sync_ops = tracker.try_repin_local_or_build_ops(PageKind::Record, &[6]);
+        assert_eq!(
+            sync_ops,
+            vec![ShardMutation::PinPages {
+                kind: PageKind::Record,
+                pages: vec![6],
+            }]
+        );
+        assert!(tracker.pending_ops_snapshot().is_empty());
+
+        // Applying those sync ops against a failing (evicted) shard fails cleanly,
+        // preventing silent adoption of an evicted record.
+        let (mut fail_engine, _, _) = open_mock_vm_group(true);
+        assert!(tracker.apply_vm_pins(&mut fail_engine, sync_ops.clone()).is_err());
+
+        // Applying against a healthy shard succeeds and clears idle tracking.
+        tracker.apply_vm_pins(&mut engine, sync_ops).unwrap();
+        assert!(tracker.try_repin_local_or_build_ops(PageKind::Record, &[6]).is_empty());
     }
 }

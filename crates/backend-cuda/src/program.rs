@@ -26,7 +26,7 @@ pub use launch::{
     ChannelShape, Cursor, Held, Place, Prepared, Rings, describe_values, scratch_bytes,
     scratch_offsets,
 };
-pub use session::{Fired, Launched, Session};
+pub use session::{Fired, Launched, Session, sink_only_channels};
 pub use wave::Wave;
 
 #[derive(Debug)]
@@ -97,7 +97,8 @@ impl Program {
         // A beam group's page lists lie in the instance's per-bind scratch,
         // sized by its bind's depth ([`Plane::pair_room`]), not here: one
         // program binds searches of many depths.
-        let held = Held::of(&self.plan.package.channels);
+        let sink_planes = sink_only_channels(&self.plan.package);
+        let held = Held::of(&self.plan.package.channels, &sink_planes);
         if self.reads_scores() {
             held.with_scores(score_bytes)
         } else {
@@ -2205,6 +2206,7 @@ fn gather_endpoints(
                 capacity,
                 None,
                 stream,
+                false,
             )?))),
         }
     }

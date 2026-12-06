@@ -2295,6 +2295,32 @@ impl<'c> Run<'c> {
         )
     }
 
+    /// Whether `id`'s leading dimension is scaled relative to its axis window
+    /// (`Dim::VoxelsScaled(n, d)` or `Dim::Ragged { num, den, .. }` with `n != d`),
+    /// so the unscaled axis window (`ctx.stage()` / `span.rows` / `span.row_offset`)
+    /// does not match `id`'s row count or offset (`run.tensor(id)` already holds
+    /// the exact scaled slice).
+    pub(crate) fn scaled_shaped(&self, id: ValueId) -> bool {
+        matches!(
+            &self.values[id.0 as usize].ty,
+            Ty::Tensor { shape, .. }
+                if matches!(
+                    shape.first(),
+                    Some(Dim::VoxelsScaled(n, d)) if n != d
+                ) || matches!(
+                    shape.first(),
+                    Some(Dim::Ragged { num, den, .. }) if num != den
+                )
+        )
+    }
+
+    /// Whether `id`'s rows do not align 1:1 with the unscaled axis window
+    /// (`lane_shaped`, `voxel_shaped` or `scaled_shaped`), requiring unwindowed dispatch against
+    /// `run.tensor(id)`'s own pointer and row count.
+    pub(crate) fn unwindowed_shaped(&self, id: ValueId) -> bool {
+        self.lane_shaped(id) || self.voxel_shaped(id) || self.scaled_shaped(id)
+    }
+
     /// Whether attention over query `id` attends one row a lane, as a decode
     /// does: a `Dim::Lanes` query, or a `Dim::Readouts` one in a fire that
     /// reads out at most one row a lane (Gemma 4's shared-KV tail). A lane
@@ -2347,6 +2373,19 @@ impl<'c> Run<'c> {
         };
         self.ctx().disarm_stage();
         let out = launch();
+        if held != 0 {
+            self.ctx().arm_stage(held);
+        }
+        out
+    }
+
+    pub(crate) fn unseated_mut<T>(&mut self, launch: impl FnOnce(&mut Self) -> T) -> T {
+        let held = match self.ctx().stage() {
+            crate::kernels_cuda::ArgValue::Ptr(at) => at,
+            _ => 0,
+        };
+        self.ctx().disarm_stage();
+        let out = launch(self);
         if held != 0 {
             self.ctx().arm_stage(held);
         }

@@ -32,7 +32,8 @@ use page_table::{
     DiskKvSlotId, HostKvSlotId, KeptPath, KvPageBacking, KvPageTable, KvTableError, NodeId,
     PhysicalKvPageId, PublishedPage, ReclaimQuote, TriePageLocation, WorkingSetId,
 };
-use write::{KvPreparedWrite, PageCommit, PreparedTarget};
+pub(crate) use write::PageCommit;
+use write::{KvPreparedWrite, PreparedTarget};
 
 use crate::inferlet::process::ProcessId;
 use crate::policy::retention::{self, Keys};
@@ -336,6 +337,17 @@ pub struct KvStore {
     /// The disk slots whole disk chunks hold for state other than kv
     /// ([`Self::take_disk_chunks`]): a parked guest part's.
     guest_disk_slots: u32,
+    /// Reverse index from resident device page ID -> cache entry keys whose path
+    /// references that page, enabling O(|evicted|) invalidation in `on_vm_evicted_pages`.
+    cache_page_keys: HashMap<u32, Vec<u64>>,
+    /// Forward index from cache entry key -> indexed resident page IDs for O(seq_pages) cleanup.
+    cache_key_pages: HashMap<u64, Vec<u32>>,
+    /// Reverse index from trie NodeId -> cache entry keys whose ancestor path passes
+    /// through that node, used to refresh `cache_page_keys` on `replace_backings`
+    /// (swap-in, swap-out, relocation, compaction).
+    cache_node_keys: HashMap<NodeId, Vec<u64>>,
+    /// Forward index from cache entry key -> indexed ancestor NodeIds.
+    cache_key_nodes: HashMap<u64, Vec<NodeId>>,
 }
 
 /// A persistent disk tier: a copy on disk of sealed pages, by key. A page
@@ -617,6 +629,10 @@ impl KvStore {
             returning: HashSet::new(),
             reclaiming: None,
             guest_disk_slots: 0,
+            cache_page_keys: HashMap::new(),
+            cache_key_pages: HashMap::new(),
+            cache_node_keys: HashMap::new(),
+            cache_key_nodes: HashMap::new(),
         }
     }
 
@@ -1501,6 +1517,7 @@ impl KvStore {
         if self.table.replace_backings(&replacements).is_err() {
             return 0;
         }
+        self.reindex_cache_after_replace(&replacements);
         if let Some(persisted) = &mut self.persisted {
             moves.iter().for_each(|&(_, _, slot)| persisted.back(slot));
         }
@@ -2270,6 +2287,7 @@ impl KvStore {
             self.abort_relocate(txn);
             return Err(error.into());
         }
+        self.reindex_cache_after_replace(&replacements);
         let freed = self
             .table
             .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
@@ -2419,6 +2437,7 @@ impl KvStore {
         if self.table.replace_backings(&replacements).is_err() {
             return;
         }
+        self.reindex_cache_after_replace(&replacements);
         if let Some(persisted) = &mut self.persisted {
             settled
                 .iter()
@@ -2449,6 +2468,7 @@ impl KvStore {
             self.abort_spill(txn);
             return 0;
         }
+        self.reindex_cache_after_replace(&replacements);
         let freed = self
             .table
             .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
@@ -3030,19 +3050,16 @@ impl KvStore {
         if pages.is_empty() || self.cache.is_empty() {
             return 0;
         }
-        let evicted: HashSet<u32> = pages.iter().copied().collect();
-        let keys: Vec<u64> = self
-            .cache
-            .iter()
-            .filter(|(_, entry)| {
-                self.table
-                    .path_holds_any_device_page(entry.path.terminal, &evicted)
-            })
-            .map(|(&key, _)| key)
-            .collect();
-        if keys.is_empty() {
+        let mut key_set: HashSet<u64> = HashSet::new();
+        for &pid in pages {
+            if let Some(ks) = self.cache_page_keys.get(&pid) {
+                key_set.extend(ks.iter().copied());
+            }
+        }
+        if key_set.is_empty() {
             return 0;
         }
+        let keys: Vec<u64> = key_set.into_iter().collect();
         let freed = self.drop_entries(keys, By::Host);
         self.retire_idle();
         freed
@@ -3051,9 +3068,12 @@ impl KvStore {
     pub fn release_working_set(&mut self, ws: WorkingSetId, epoch: u64) {
         // Its fires through `epoch` may still read what its path holds,
         // whatever stays cached of it.
-        if let Ok(Some(terminal)) = self.table.terminal(ws) {
+        let ancestors = if let Ok(Some(terminal)) = self.table.terminal(ws) {
             self.table.stamp_path(terminal, None, epoch);
-        }
+            self.table.ancestor_chain(terminal)
+        } else {
+            Vec::new()
+        };
         let was_suspended = self.vm_suspended.remove(&ws).is_some();
         // Only a set that shares leaves its prefix for others to find (skip if
         // VM-suspended, since its pages hold no active device credits).
@@ -3071,7 +3091,7 @@ impl KvStore {
         // What no fire in flight reads is free now, not at a next fire.
         self.retire_idle();
         if let Some(tracker) = self.pool.vm_tracker().cloned() {
-            let idle = self.table.unused_cache_device_page_ids();
+            let idle = self.table.unused_cache_device_page_ids_along(&ancestors);
             if !idle.is_empty() {
                 tracker.note_unpin(
                     ::engine::wire::PageKind::Kv,
@@ -3384,9 +3404,43 @@ impl KvStore {
         if let Some(owner) = self.table.path_owner(terminal) {
             self.by_owner.entry(owner).or_default().push(id);
         }
+        let nodes = self.table.ancestor_chain(terminal);
+        for &node in &nodes {
+            self.cache_node_keys.entry(node).or_default().push(id);
+        }
+        if !nodes.is_empty() {
+            self.cache_key_nodes.insert(id, nodes);
+        }
+        let pages = self.table.path_resident_device_pages(terminal);
+        for &pid in &pages {
+            self.cache_page_keys.entry(pid).or_default().push(id);
+        }
+        if !pages.is_empty() {
+            self.cache_key_pages.insert(id, pages);
+        }
     }
 
     fn unlist(&mut self, id: u64, terminal: NodeId) {
+        if let Some(nodes) = self.cache_key_nodes.remove(&id) {
+            for node in nodes {
+                if let Some(ks) = self.cache_node_keys.get_mut(&node) {
+                    ks.retain(|&k| k != id);
+                    if ks.is_empty() {
+                        self.cache_node_keys.remove(&node);
+                    }
+                }
+            }
+        }
+        if let Some(pages) = self.cache_key_pages.remove(&id) {
+            for pid in pages {
+                if let Some(ks) = self.cache_page_keys.get_mut(&pid) {
+                    ks.retain(|&k| k != id);
+                    if ks.is_empty() {
+                        self.cache_page_keys.remove(&pid);
+                    }
+                }
+            }
+        }
         let Some(owner) = self.table.path_owner(terminal) else {
             return;
         };
@@ -3394,6 +3448,47 @@ impl KvStore {
             ids.retain(|listed| *listed != id);
             if ids.is_empty() {
                 self.by_owner.remove(&owner);
+            }
+        }
+    }
+
+    /// Refreshes `cache_page_keys` / `cache_key_pages` whenever `replace_backings`
+    /// swaps a page in, swaps a page out, or relocates a resident page ID.
+    fn reindex_cache_after_replace(
+        &mut self,
+        replacements: &[(TriePageLocation, KvPageBacking, KvPageBacking)],
+    ) {
+        if self.cache_node_keys.is_empty() || replacements.is_empty() {
+            return;
+        }
+        let mut affected: HashSet<u64> = HashSet::new();
+        for (loc, old_b, new_b) in replacements {
+            if (matches!(old_b, KvPageBacking::Resident(_))
+                || matches!(new_b, KvPageBacking::Resident(_)))
+                && let Some(ks) = self.cache_node_keys.get(&loc.node)
+            {
+                affected.extend(ks.iter().copied());
+            }
+        }
+        for key in affected {
+            if let Some(old_pages) = self.cache_key_pages.remove(&key) {
+                for pid in old_pages {
+                    if let Some(ks) = self.cache_page_keys.get_mut(&pid) {
+                        ks.retain(|&k| k != key);
+                        if ks.is_empty() {
+                            self.cache_page_keys.remove(&pid);
+                        }
+                    }
+                }
+            }
+            if let Some(terminal) = self.cache.get(&key).map(|e| e.path.terminal) {
+                let pages = self.table.path_resident_device_pages(terminal);
+                for &pid in &pages {
+                    self.cache_page_keys.entry(pid).or_default().push(key);
+                }
+                if !pages.is_empty() {
+                    self.cache_key_pages.insert(key, pages);
+                }
             }
         }
     }
@@ -4480,6 +4575,7 @@ impl KvStore {
             self.abort_suspend(txn);
             return Err(error.into());
         }
+        self.reindex_cache_after_replace(&replacements);
         self.table.set_suspended(&txn.working_sets, true);
         let freed = self.unpin_move(&txn);
         for &ws in &txn.working_sets {
@@ -4696,6 +4792,7 @@ impl KvStore {
             self.abort_restore(txn);
             return Err(error.into());
         }
+        self.reindex_cache_after_replace(&replacements);
         self.table.set_suspended(&txn.working_sets, false);
         let freed = self.unpin_move(&txn);
         for &ws in &txn.working_sets {
@@ -4827,5 +4924,137 @@ impl KvStore {
     #[cfg(test)]
     pub(crate) fn table(&mut self) -> &mut KvPageTable {
         &mut self.table
+    }
+}
+
+#[cfg(test)]
+mod incremental_vm_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Regression: `release_working_set` must unpin newly-idle cached
+    /// pages via the O(depth) `unused_cache_device_page_ids_along` path, and
+    /// `on_vm_evicted_pages` must drop exact affected cache entries via the O(|evicted|)
+    /// reverse index (`cache_page_keys`).
+    #[test]
+    fn incremental_unpin_and_reverse_index_eviction_are_exact() {
+        let mut store = KvStore::new(64, [7u8; 32]);
+        let tracker = Arc::new(crate::store::vm::VmTracker::new(64));
+        store.attach_vm_tracker(Arc::clone(&tracker));
+
+        let mut make_ws = |tok_start: u32| -> (WorkingSetId, u32) {
+            let ws = store.create_shared_working_set();
+            store.reserve(ws, 1).unwrap();
+            let need = store.write_demand(ws, &[0]).unwrap();
+            let mut granted = store.reserve_device_pages(need).unwrap();
+            let prepared = store.prepare_write_reserved(ws, &[0], &mut granted).unwrap();
+            let pid = prepared.targets()[0].dst().0;
+            let seq = store
+                .publish_prepared(
+                    prepared,
+                    &[PageCommit {
+                        token_hashes: Vec::new(),
+                        page_hash: None,
+                    }],
+                )
+                .unwrap();
+            store.settle(seq);
+            let tokens: Vec<u32> = (tok_start..tok_start + 16).collect();
+            let slots = store.slot_hashes(ws, 0, &tokens, 16).unwrap().unwrap();
+            store.seal_rows(ws, 0, &slots, 16).unwrap();
+            store.keep_checkpoint(ws, 1, None);
+            (ws, pid)
+        };
+
+        let (ws1, p1) = make_ws(100);
+        let (ws2, p2) = make_ws(200);
+
+        let anc1 = store.table.ancestor_chain(store.table.terminal(ws1).unwrap().unwrap());
+        store.release_working_set(ws1, 1);
+        let along1 = store.table.unused_cache_device_page_ids_along(&anc1);
+        assert_eq!(along1, vec![p1], "ws1's sealed page became idle");
+
+        // Evicting p1 drops ws1's cache entry via reverse index without touching ws2.
+        store.release_working_set(ws2, 2);
+        assert!(store.cache_page_keys.contains_key(&p1));
+        assert!(store.cache_page_keys.contains_key(&p2));
+        let freed = store.on_vm_evicted_pages(&[p1]);
+        assert!(freed >= 1, "evicting p1 must free ws1's cached page");
+        assert!(!store.cache_page_keys.contains_key(&p1));
+        assert!(
+            store.cache_page_keys.contains_key(&p2),
+            "ws2's unrelated cache entry must remain indexed"
+        );
+    }
+
+    /// Regression: `cache_page_keys` must stay accurate across the real
+    /// `prepare_suspend` -> `commit_suspend` -> `prepare_restore` -> `commit_restore` path.
+    #[test]
+    fn cache_page_keys_stays_exact_after_suspend_and_restore() {
+        let mut store = KvStore::new_with_swap(16, 16, 8, [9u8; 32]);
+        let ws = store.create_shared_working_set();
+        store.reserve(ws, 1).unwrap();
+        let need = store.write_demand(ws, &[0]).unwrap();
+        let mut granted = store.reserve_device_pages(need).unwrap();
+        let prepared = store.prepare_write_reserved(ws, &[0], &mut granted).unwrap();
+        let old_pid = prepared.targets()[0].dst();
+        let seq = store
+            .publish_prepared(
+                prepared,
+                &[PageCommit {
+                    token_hashes: Vec::new(),
+                    page_hash: None,
+                }],
+            )
+            .unwrap();
+        store.settle(seq);
+        let tokens: Vec<u32> = (300..316).collect();
+        let slots = store.slot_hashes(ws, 0, &tokens, 16).unwrap().unwrap();
+        store.seal_rows(ws, 0, &slots, 16).unwrap();
+        store.keep_checkpoint(ws, 1, None);
+        assert!(store.cache_page_keys.contains_key(&old_pid.0));
+
+        // Real suspend path: move resident page out to host tier.
+        let mut set = HashSet::new();
+        set.insert(ws);
+        let suspend_txn = store
+            .prepare_suspend(&set, |_| 0i64)
+            .unwrap()
+            .expect("resident page must suspend");
+        assert_eq!(store.commit_suspend(suspend_txn).unwrap(), 1);
+        assert!(
+            !store.cache_page_keys.contains_key(&old_pid.0),
+            "old device page ID must be removed from cache_page_keys after commit_suspend"
+        );
+
+        // Allocate a distinct new device page (hold old_pid if re-issued first so new_pid != old_pid).
+        let mut grant2 = store.reserve_device_pages(2).unwrap();
+        let new_pid = if grant2[0] == old_pid {
+            let keep = grant2.remove(0);
+            store.pool.release_reserved(vec![keep]);
+            grant2[0]
+        } else {
+            let extra = grant2.pop().unwrap();
+            store.pool.release_reserved(vec![extra]);
+            grant2[0]
+        };
+        assert_ne!(new_pid, old_pid);
+
+        // Real restore path: swap back from host tier onto `new_pid`.
+        let mut restore_grant = vec![new_pid];
+        let restore_txn = store.prepare_restore(&set, &mut restore_grant).unwrap();
+        assert_eq!(store.commit_restore(restore_txn).unwrap(), 1);
+        store.release_working_set(ws, 1);
+
+        assert!(
+            !store.cache_page_keys.contains_key(&old_pid.0),
+            "old page ID must stay absent from cache_page_keys after commit_restore"
+        );
+        assert!(
+            store.cache_page_keys.contains_key(&new_pid.0),
+            "new page ID must be indexed in cache_page_keys after commit_restore"
+        );
+        assert_eq!(store.on_vm_evicted_pages(&[old_pid.0]), 0);
+        assert!(store.on_vm_evicted_pages(&[new_pid.0]) >= 1);
     }
 }

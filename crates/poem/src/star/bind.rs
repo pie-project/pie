@@ -709,7 +709,11 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         }
         conv = match causal.into_option() {
             None => conv,
+            Some("zero") if pad[0] > 0 => conv.causal_pad(pad[0], poem_ir::ops::conv::TimePad::Zero),
             Some("zero") => conv.causal(poem_ir::ops::conv::TimePad::Zero),
+            Some("replicate") if pad[0] > 0 => {
+                conv.causal_pad(pad[0], poem_ir::ops::conv::TimePad::Replicate)
+            }
             Some("replicate") => conv.causal(poem_ir::ops::conv::TimePad::Replicate),
             Some(other) => anyhow::bail!("a causal conv pads with zero or replicate, not {other}"),
         };

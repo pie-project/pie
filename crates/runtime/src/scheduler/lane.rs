@@ -1851,6 +1851,16 @@ impl Lane {
                         };
                     }
                 };
+                // Flush any pending VM frees/unpins before opening channels or binding
+                // an instance so completed/failed requests never leave chunks stranded
+                // in VmTracker::ops while new requests arrive continuously.
+                if let Err(error) = crate::store::vm::flush_reclaim_ops(engine_idx, engine) {
+                    tracing::warn!(
+                        %error,
+                        engine_idx,
+                        "register_channels_bind: flush_reclaim_ops failed"
+                    );
+                }
                 // Fast batched path: when the engine holds every planned channel
                 // and supports programs, open all channels and bind the instance
                 // in a single coalesced `Shard::apply` round-trip.

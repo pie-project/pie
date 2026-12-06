@@ -1177,6 +1177,26 @@ pub(crate) struct SchedulerHandle {
     inner: Arc<SchedulerControl>,
 }
 
+#[cfg(test)]
+impl SchedulerHandle {
+    pub(crate) fn disconnected_for_test() -> Self {
+        let (tx, _rx) = sched_channel();
+        Self {
+            inner: Arc::new(SchedulerControl {
+                tx,
+                active_senders: AtomicUsize::new(0),
+                shutdown_wait: Condvar::new(),
+                shutdown_gate: Mutex::new(()),
+                program_ids: Mutex::new(HashMap::new()),
+                accepting: AtomicBool::new(false),
+                stats: Arc::new(SchedulerStats::default()),
+                device_domain: engine::MemoryDomain::HostPinned,
+                codegen_backend: None,
+            }),
+        }
+    }
+}
+
 pub struct BatchScheduler {
     engine_id: EngineId,
     handle: SchedulerHandle,

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ordered::OrderedPermit;
@@ -54,6 +54,7 @@ pub struct ProcessCtx {
     execution_admitted: bool,
     admission_wait_us: u64,
     residency_flag: Option<Arc<AtomicBool>>,
+    client_id_slot: Option<Arc<AtomicU64>>,
     limits: wasmtime::StoreLimits,
     /// Prompt tokens this process's fires found cached and mapped in.
     cached_tokens: u64,
@@ -270,6 +271,7 @@ impl ProcessCtx {
             execution_admitted: false,
             admission_wait_us: 0,
             residency_flag: None,
+            client_id_slot: super::client_id_slot(id),
             cached_tokens: 0,
             keying: None,
             live: Some(super::teardown::Live::new()),
@@ -311,6 +313,18 @@ impl ProcessCtx {
             Some(flag) => flag.load(Ordering::Acquire),
             None => true,
         }
+    }
+
+    /// Lock-free read of the process's currently attached [`crate::server::ClientId`],
+    /// avoiding a per-token `SERVICES` actor `oneshot` round-trip. Returns `None`
+    /// only when no process service slot is registered (e.g., standalone unit tests).
+    pub(crate) fn client_id_fast(&mut self) -> Option<Option<crate::server::ClientId>> {
+        if self.client_id_slot.is_none() {
+            self.client_id_slot = super::client_id_slot(self.id);
+        }
+        self.client_id_slot
+            .as_ref()
+            .map(|slot| super::decode_client_id(slot.load(Ordering::Acquire)))
     }
 
     pub(crate) fn install_prewarm_permit(&mut self, permit: Option<OrderedPermit>) {

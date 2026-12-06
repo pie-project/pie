@@ -625,6 +625,13 @@ pub(super) fn wire_channels_to_pipeline<C: FireContext>(
     for rep in reps {
         let cres: Resource<Channel> = Resource::new_borrow(rep);
         if let Ok(ch) = ctx.resources().get_mut(&cres) {
+            {
+                let mut cell = ch.cell.lock().unwrap();
+                if cell.is_readonly_seeded_device() {
+                    cell.seal_readonly_seeded();
+                    continue;
+                }
+            }
             match &ch.fires {
                 Some(existing) if !Arc::ptr_eq(existing, pipe_fires) => {
                     return Ok(Err("pipeline: a channel is shared across pipelines \
@@ -638,4 +645,219 @@ pub(super) fn wire_channels_to_pipeline<C: FireContext>(
     }
     ctx.resources().get_mut(fwd)?.fires = Some(pipe_fires.clone());
     Ok(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::channel::{Channel, ChannelCell, ChannelError};
+    use crate::pipeline::fire::shadow::HostShadow;
+    use crate::pipeline::instance::{BoundForwardPass, ForwardPass, Instance};
+    use crate::pipeline::program::Registry;
+    use crate::scheduler::worker::SchedulerHandle;
+    use eta_ir::container::{ChanDType, ChannelDecl, HostRole, TraceContainer};
+    use eta_ir::registry::EngineCaps;
+    use eta_ir::types::{Dtype, Shape};
+    use eta_ir::validate::Budget;
+    use std::num::NonZeroUsize;
+    use std::sync::{Arc, Mutex};
+    use wasmtime::component::{Resource, ResourceTable};
+
+    struct TestCtx {
+        table: ResourceTable,
+        pid: uuid::Uuid,
+    }
+
+    impl FireContext for TestCtx {
+        fn resources(&mut self) -> &mut ResourceTable {
+            &mut self.table
+        }
+        fn process_id(&self) -> uuid::Uuid {
+            self.pid
+        }
+    }
+
+    fn make_bound_pass(channel_reps: Vec<u32>, cells: Vec<Arc<Mutex<ChannelCell>>>) -> ForwardPass {
+        let mut reg = Registry::new(NonZeroUsize::new(4).unwrap());
+        let program = reg
+            .register(
+                TraceContainer::default().encode(),
+                vec![],
+                EngineCaps::default(),
+                Budget {
+                    room_bytes: 64 << 20,
+                    submit: None,
+                },
+                None,
+                None,
+            )
+            .expect("register empty program");
+        let host_shadow = HostShadow::new(&program.bound, program.shadow_plan(), &[]);
+        let mut fwd = ForwardPass::default();
+        fwd.attach_bound(BoundForwardPass {
+            instance: Instance {
+                program,
+                instance_id: 1,
+                seeds: Vec::new(),
+            },
+            bound_instance: crate::engine::BoundInstance::new(
+                &engine::BoundInstance {
+                    id: engine::InstanceId(1),
+                    program: engine::ProgramId(1),
+                    geometry: eta_ir::registry::GeometryClass::Host,
+                    standing_guest_bytes: 0,
+                },
+                0,
+            ),
+            scheduler: SchedulerHandle::disconnected_for_test(),
+            cells,
+            channel_reps,
+            fires: None,
+            lanes: Vec::new(),
+            kv_lanes: Vec::new(),
+            rs_ws: Vec::new(),
+            failed: None,
+            devgeo: None,
+            decode_envelope: None,
+            host_geometry: None,
+            host_shadow,
+            facts: Vec::new(),
+            float: None,
+            closed: true,
+        })
+        .unwrap();
+        fwd
+    }
+
+    #[test]
+    fn wire_channels_to_pipeline_seals_device_only_and_enforces_single_pipeline_for_writer() {
+        let mut ctx = TestCtx {
+            table: ResourceTable::new(),
+            pid: uuid::Uuid::nil(),
+        };
+        let pipe1: PendingFires = Arc::new(PendingFireQueue::new());
+        let pipe2: PendingFires = Arc::new(PendingFireQueue::new());
+
+        // 1. Device-only seeded channel (`HostRole::None, seeded: true`, e.g. adapter plane):
+        //    allowed across two distinct pipelines via `wire_channels_to_pipeline`,
+        //    and permanently sealed against subsequent `put_ref`/`set_ref`.
+        let mut dev_cell = ChannelCell::new(vec![1], Dtype::I32, 1);
+        let dev_decl = ChannelDecl {
+            shape: Shape::vector(1),
+            dtype: ChanDType::Concrete(Dtype::I32),
+            capacity: 1,
+            host_role: HostRole::None,
+            seeded: true,
+        };
+        dev_cell.put_ref(&7i32.to_le_bytes()).unwrap();
+        dev_cell.attach(1, &dev_decl, false, None).unwrap();
+        let dev_arc = Arc::new(Mutex::new(dev_cell));
+        let dev_res = ctx
+            .table
+            .push(Channel {
+                cell: Arc::clone(&dev_arc),
+                fires: None,
+            })
+            .unwrap();
+        let dev_rep = dev_res.rep();
+
+        let fwd_dev_1 = ctx
+            .table
+            .push(make_bound_pass(vec![dev_rep], vec![Arc::clone(&dev_arc)]))
+            .unwrap();
+        let fwd_dev_2 = ctx
+            .table
+            .push(make_bound_pass(vec![dev_rep], vec![Arc::clone(&dev_arc)]))
+            .unwrap();
+
+        assert!(
+            wire_channels_to_pipeline(&mut ctx, &Resource::new_borrow(fwd_dev_1.rep()), &pipe1)
+                .unwrap()
+                .is_ok(),
+            "first pipeline wiring of device-only seeded channel must succeed"
+        );
+        assert!(
+            wire_channels_to_pipeline(&mut ctx, &Resource::new_borrow(fwd_dev_2.rep()), &pipe2)
+                .unwrap()
+                .is_ok(),
+            "second pipeline wiring of device-only seeded channel must succeed"
+        );
+        // Post-wiring put_ref and set_ref must fail (sealed by wire_channels_to_pipeline,
+        // without calling seal_readonly_seeded() directly).
+        assert_eq!(
+            dev_arc.lock().unwrap().put_ref(&9i32.to_le_bytes()).unwrap_err(),
+            ChannelError::WrongRole {
+                role: HostRole::None,
+                op: "put"
+            }
+        );
+        assert_eq!(
+            dev_arc.lock().unwrap().set_ref(&9i32.to_le_bytes()).unwrap_err(),
+            ChannelError::WrongRole {
+                role: HostRole::None,
+                op: "set"
+            }
+        );
+
+        // 2. Value-holding seeded `HostRole::Writer` channel:
+        //    MUST enforce single-pipeline exclusivity AND keep `set()` working!
+        let mut writer_cell = ChannelCell::new(vec![1], Dtype::I32, 1);
+        let writer_decl = ChannelDecl {
+            shape: Shape::vector(1),
+            dtype: ChanDType::Concrete(Dtype::I32),
+            capacity: 1,
+            host_role: HostRole::Writer,
+            seeded: true,
+        };
+        writer_cell.put_ref(&11i32.to_le_bytes()).unwrap();
+        writer_cell.attach(2, &writer_decl, false, None).unwrap();
+        let endpoint = Arc::new(crate::engine::channel::ChannelEndpoint::new(
+            crate::engine::channel::RegisteredChannel::new(0, writer_cell.global_id, 4, 1, 0, 0),
+        ));
+        writer_cell.attach_endpoint(endpoint).unwrap();
+        writer_cell.commit_seed();
+
+        let writer_arc = Arc::new(Mutex::new(writer_cell));
+        let writer_res = ctx
+            .table
+            .push(Channel {
+                cell: Arc::clone(&writer_arc),
+                fires: None,
+            })
+            .unwrap();
+        let writer_rep = writer_res.rep();
+
+        let fwd_w_1 = ctx
+            .table
+            .push(make_bound_pass(vec![writer_rep], vec![Arc::clone(&writer_arc)]))
+            .unwrap();
+        let fwd_w_2 = ctx
+            .table
+            .push(make_bound_pass(vec![writer_rep], vec![Arc::clone(&writer_arc)]))
+            .unwrap();
+
+        assert!(
+            wire_channels_to_pipeline(&mut ctx, &Resource::new_borrow(fwd_w_1.rep()), &pipe1)
+                .unwrap()
+                .is_ok(),
+            "single-pipeline wiring of seeded Writer channel must succeed"
+        );
+        let err = wire_channels_to_pipeline(&mut ctx, &Resource::new_borrow(fwd_w_2.rep()), &pipe2)
+            .unwrap()
+            .expect_err("seeded Writer channel must NOT be shared across pipelines");
+        assert!(
+            err.contains("a channel is shared across pipelines"),
+            "unexpected error: {err}"
+        );
+        // Host `set()` on the single-pipeline seeded Writer channel still works!
+        writer_arc
+            .lock()
+            .unwrap()
+            .set(55i32.to_le_bytes().to_vec())
+            .expect("host set() must still work on single-pipeline seeded Writer channel");
+        assert_eq!(
+            writer_arc.lock().unwrap().front_override(),
+            Some(55i32.to_le_bytes().to_vec())
+        );
+    }
 }

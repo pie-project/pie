@@ -240,7 +240,7 @@ struct KernelTraits {
   template <typename DT>
   static constexpr DT getNegInf() {
     if constexpr (std::is_same<DT, __half>::value) {
-      return std::bit_cast<half>(fp16_ieee_from_fp32_value(-math::inf));
+      return std::bit_cast<half>(fp16_ieee_from_fp32_value(-math::half_inf));
     } else {
       return static_cast<DTypeQKAccum>(-math::inf);
     }

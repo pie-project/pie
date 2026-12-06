@@ -1608,7 +1608,7 @@ impl LoadedPacks {
                 None => None,
             };
 
-            let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+            let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
             let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
             let voxel_shaped = call.outs.iter().flatten().any(|&v| run.voxel_shaped(v));
             let unwindowed = meta.unwindowed || lane_shaped || expert_shaped || voxel_shaped;
@@ -1875,7 +1875,7 @@ impl LoadedPacks {
                 // If the pack declines (e.g. out-of-place alias or lane-shaped
                 // readout), return `Ok(None)` so `backend-cuda` falls back cleanly.
                 if self.registry.get(call.symbol.as_str()).is_some()
-                    && !call.outs.iter().flatten().any(|&v| run.lane_shaped(v))
+                    && !call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v))
                 {
                     let scratch = poem_ir::ScratchSpec::default();
                     if self.dispatch_so_plugin(
@@ -1897,11 +1897,7 @@ impl LoadedPacks {
                 .dispatch_poem_configure(run, cover_id, bid.0 as usize, spec, call, cfg, rows)
                 .map(Some),
             KernelImpl::Launch(plan) => {
-                let lane_shaped = call
-                    .outs
-                    .iter()
-                    .flatten()
-                    .any(|&v| run.lane_shaped(v) || run.voxel_shaped(v));
+                let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
                 let first_out_rows = call
                     .outs
                     .iter()
@@ -2903,7 +2899,7 @@ impl LoadedPacks {
                 }
             }
 
-            let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+            let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
             let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
             let voxel_shaped = call.outs.iter().flatten().any(|&v| run.voxel_shaped(v));
             let unwindowed = lane_shaped || expert_shaped || voxel_shaped;
@@ -4161,11 +4157,7 @@ impl LoadedPacks {
             let slots = self.slots.get(&call.symbol);
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
-            let lane_shaped = call
-                .outs
-                .iter()
-                .flatten()
-                .any(|&v| run.lane_shaped(v) || run.voxel_shaped(v));
+            let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
             let stage_ptr = if lane_shaped {
                 0
             } else {
@@ -4398,9 +4390,13 @@ impl LoadedPacks {
         // `enqueue()` call so consolidated CUDA packs honor every profile knob
         // (e.g. `elemwise.rows_vec`, `pdl`) and staged CUDA Graph window.
         handles.device_props = core::ptr::from_ref(run.ctx()).cast();
-        let device_window_ptr = match run.ctx().stage() {
-            crate::kernels_cuda::ArgValue::Ptr(ptr) => ptr,
-            _ => 0,
+        let device_window_ptr = if call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v)) {
+            0
+        } else {
+            match run.ctx().stage() {
+                crate::kernels_cuda::ArgValue::Ptr(ptr) => ptr,
+                _ => 0,
+            }
         };
         let ctx = PieEnqueueCtx {
             user_handle,
@@ -4538,6 +4534,88 @@ fn verify_plugin_capture_safety(
         let _ = (device, meta, plugin, user_handle, call);
         Ok(())
     }
+}
+
+/// Public entry point to Poem's load-time Layer-2 plugin capture-policing gate
+/// (`verify_plugin_capture_safety`, `cudaStreamCaptureModeGlobal`) using a real
+/// statically linked `PieKernelVtable`.
+pub fn audit_plugin_capture_safety(
+    device: &Context,
+    vtable: pie_kernel_abi::PieKernelVtable,
+) -> Result<()> {
+    let plugin = KernelPlugin::from_static(vtable)
+        .map_err(|e| Fault::Unsupported(format!("plugin ABI validation rejected vtable: {e}")))?;
+    let dev_props = device.device();
+    let sm_major = dev_props.cc_major;
+    let sm_minor = 0u32;
+    let meta = DeviceMeta {
+        ordinal: device.ordinal(),
+        sm_count: dev_props.num_sm,
+        sm_arch: sm_major * 10 + sm_minor,
+        sm_major,
+        sm_minor,
+        max_smem: dev_props.max_smem_per_sm,
+        max_smem_optin: dev_props.max_smem_per_block_optin,
+        launch_ns: None,
+        cached_gbps: None,
+        rows_vec: true,
+        tcgen05: false,
+        warp_block_scale: false,
+        max_cluster: 1,
+    };
+    let call = BoundCall {
+        symbol: plugin.name().to_owned(),
+        alt: 0,
+        ins: Box::new([None]),
+        outs: Box::new([None]),
+        attrs: Box::new([]),
+    };
+    verify_plugin_capture_safety(device, &meta, &plugin, core::ptr::null_mut(), &call)
+}
+
+/// Runs a `PieKernelVtable`'s `enqueue` callback once OUTSIDE CUDA Graph capture
+/// on a dry context (measuring whether a naive non-captured unit test passes).
+pub fn audit_plugin_non_captured_enqueue(
+    device: &Context,
+    vtable: pie_kernel_abi::PieKernelVtable,
+) -> Result<bool> {
+    let plugin = KernelPlugin::from_static(vtable)
+        .map_err(|e| Fault::Unsupported(format!("plugin ABI validation rejected vtable: {e}")))?;
+    let comm = PieCommView::default();
+    let dev_props = device.device();
+    let handles = PieBackendHandles {
+        backend_kind: PieBackendKind::Cuda as u32,
+        device_ordinal: device.ordinal(),
+        sm_arch: dev_props.cc_major * 10,
+        num_sms: dev_props.num_sm,
+        stream: device.stream(),
+        cublaslt_handle: core::ptr::null_mut(),
+        device_props: core::ptr::null(),
+        comm_view: &raw const comm,
+    };
+    let ctx = PieEnqueueCtx {
+        user_handle: core::ptr::null_mut(),
+        ins: core::ptr::null(),
+        n_ins: 0,
+        n_outs: 0,
+        outs: core::ptr::null(),
+        attrs: core::ptr::null(),
+        n_attrs: 0,
+        bucket_rows: 16,
+        live_rows: 16,
+        row_offset: 0,
+        device_window_ptr: 0,
+        ephemeral_scratch_ptr: 0,
+        ephemeral_scratch_bytes: 0,
+        zeroed_scratch_ptr: 0,
+        zeroed_scratch_bytes: 0,
+        device_plan_ptr: 0,
+        device_plan_bytes: 0,
+        handles: &raw const handles,
+    };
+    let rc = unsafe { (plugin.vtable().enqueue)(&ctx) };
+    let _ = device.synchronize();
+    Ok(rc == PieStatus::Ok as i32)
 }
 
 fn select_arm(kimpl: &KernelImpl, rows: u32) -> &KernelImpl {

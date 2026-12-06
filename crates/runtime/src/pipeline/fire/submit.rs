@@ -1192,7 +1192,10 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 let folds = fold.of(0).map_or(0, |count| {
                     u64::from(count).min(full.lanes[0].tokens.len() as u64)
                 });
-                supply(&stores, ws.id, &full, slots, attach, folds, page_size)
+                super::promote::supply_async(
+                    ws.engine, &stores, ws.id, &full, slots, attach, folds, page_size,
+                )
+                .await
             }
             None => Supplied::default(),
         };

@@ -1047,6 +1047,14 @@ impl Shard {
     pub fn swap_pages(&self) -> u32 {
         self.facts.as_ref().map_or(0, |f| f.vm_swap_pages)
     }
+    #[must_use]
+    pub fn swap_host_chunks(&self) -> u32 {
+        self.facts.as_ref().map_or(0, |f| f.vm_host_chunks)
+    }
+    #[must_use]
+    pub fn swap_disk_chunks(&self) -> u32 {
+        self.facts.as_ref().map_or(0, |f| f.vm_disk_chunks)
+    }
     pub fn on_evicted(&mut self, sink: EvictionSink) {
         self.bridge.lock().unwrap().evicted = Some(sink);
     }
@@ -1205,6 +1213,8 @@ mod tests {
                 supports_taps: false,
                 supports_vm_memory: false,
                 vm_swap_pages: 0,
+            vm_host_chunks: 0,
+            vm_disk_chunks: 0,
                 shard_layout: None,
             })
         }

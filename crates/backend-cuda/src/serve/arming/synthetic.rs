@@ -62,6 +62,10 @@ impl Shell {
             .map(|(at, &(class, rows))| {
                 let wants_media = media.get(at).is_some_and(|(images, _)| *images > 0);
                 let request = self.representative(class, rows, wants_media);
+                let is_drafting_only = !self.landing[class].iter().any(poem_ir::Request::plain)
+                    && self.landing[class]
+                        .iter()
+                        .any(engine::load::armed::drafts_only);
                 Synthetic {
                     word: self.trace.facts.word(&request),
                     tokens: vec![0u32; rows as usize],
@@ -69,6 +73,11 @@ impl Shell {
                         .has_custom_mask()
                         .then(|| Masking::Extent(Mask::new(vec![0, rows], u64::from(rows)))),
                     adapter: request.has_adapter().then_some(0),
+                    readout: synthetic_verify_readout(
+                        is_drafting_only,
+                        rows,
+                        self.budget.readouts_per_lane,
+                    ),
                     slot: slot_of((at as u32) % slots),
                     window: Vec::new(),
                     pages: {
@@ -313,7 +322,7 @@ impl Shell {
                 window_fold: None,
                 mask: lane.mask.as_ref(),
                 adapter: lane.adapter,
-                readout: None,
+                readout: lane.readout.as_deref(),
                 rs: RsVerb::Fold,
                 rs_reset: RsReset::Inferred,
                 rs_slot: None,

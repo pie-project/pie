@@ -351,6 +351,10 @@ pub struct ShardFacts {
     pub supports_vm_memory: bool,
     #[serde(default)]
     pub vm_swap_pages: u32,
+    #[serde(default)]
+    pub vm_host_chunks: u32,
+    #[serde(default)]
+    pub vm_disk_chunks: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_layout: Option<state::ShardLayout>,
 }
@@ -897,6 +901,10 @@ pub enum WireError {
         engine: String,
     },
     Invalid(String),
+    NotResident {
+        kind: String,
+        id: u32,
+    },
     Closed {
         what: String,
         id: u64,
@@ -928,6 +936,10 @@ impl From<&Error> for WireError {
                 engine: (*engine).into(),
             },
             Error::Invalid(s) => Self::Invalid(s.clone()),
+            Error::NotResident { kind, id } => Self::NotResident {
+                kind: (*kind).into(),
+                id: *id,
+            },
             Error::Closed { what, id } => Self::Closed {
                 what: (*what).into(),
                 id: *id,
@@ -1032,6 +1044,10 @@ impl WireError {
                 }
             }
             Self::Invalid(s) => Error::Invalid(s),
+            Self::NotResident { kind, id } => Error::NotResident {
+                kind: intern(&["Kv", "RsBuffer", "WindowBuffer", "Record"], &kind, "page"),
+                id,
+            },
             Self::Closed { what, id } => Error::Closed {
                 what: intern(&["instance", "channel", "program"], &what, "handle"),
                 id,

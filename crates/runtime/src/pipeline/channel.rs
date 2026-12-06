@@ -41,6 +41,9 @@ pub struct ChannelCell {
     front_override: Option<Vec<u8>>,
     /// The cells the host has taken.
     taken: u64,
+    /// Sealed against post-seed host `put`/`set` once a read-only seeded
+    /// channel has committed its seed or been shared across pipelines/instances.
+    readonly_sealed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +123,7 @@ impl ChannelCell {
             poisoned: None,
             front_override: None,
             taken: 0,
+            readonly_sealed: false,
         }
     }
 
@@ -255,6 +259,11 @@ impl ChannelCell {
             writes,
             extern_dir: extern_binding.map(|(_, dir)| dir),
         });
+        if self.is_readonly_seeded_device()
+            && (self.taken_seed.is_some() || self.attachments.len() > 1)
+        {
+            self.readonly_sealed = true;
+        }
         Ok(())
     }
 
@@ -265,6 +274,27 @@ impl ChannelCell {
 
     pub fn endpoint(&self) -> Option<Arc<ChannelEndpoint>> {
         self.endpoint.clone()
+    }
+
+    /// Whether this channel is an immutable read-only device-only seeded channel
+    /// (e.g., persistent LoRA weight planes declared `HostRole::None, seeded: true`
+    /// with zero pass writes) that may safely be shared across concurrent
+    /// `Pipeline`s without host-mirror polling or writer races. Value-holding
+    /// `HostRole::Writer` channels are never included so host `set()` /
+    /// `front_override` updates and single-pipeline checks remain intact.
+    pub fn is_readonly_seeded_device(&self) -> bool {
+        self.seeded
+            && self.role == Some(HostRole::None)
+            && !self.attachments.iter().any(|a| a.writes)
+    }
+
+    /// Permanently seals a read-only seeded channel against any post-seed host
+    /// `put` or `set`, preventing cross-pipeline races or stale cached adapter
+    /// landings.
+    pub fn seal_readonly_seeded(&mut self) {
+        if self.is_readonly_seeded_device() {
+            self.readonly_sealed = true;
+        }
     }
 
     /// A fire that will move this device ring counts its moves here; the
@@ -360,6 +390,17 @@ impl ChannelCell {
                 got: native.len(),
             });
         }
+        if self.readonly_sealed
+            || (self.is_readonly_seeded_device() && self.taken_seed.is_some())
+        {
+            return Err(ChannelError::WrongRole {
+                role: self.role.unwrap_or(HostRole::None),
+                op: "put",
+            });
+        }
+        if self.is_readonly_seeded_device() && !self.staged.is_empty() {
+            return Err(ChannelError::SeedAlreadyStaged);
+        }
         match self.role {
             None | Some(HostRole::Writer) => {}
             Some(role) => {
@@ -411,6 +452,12 @@ impl ChannelCell {
         }
         if let Some(reason) = &self.poisoned {
             return Err(ChannelError::Poisoned(reason.clone()));
+        }
+        if self.readonly_sealed || self.role == Some(HostRole::None) {
+            return Err(ChannelError::WrongRole {
+                role: self.role.unwrap_or(HostRole::None),
+                op: "set",
+            });
         }
 
         if let Some(endpoint) = self.endpoint.clone() {
@@ -655,6 +702,9 @@ impl ChannelCell {
     pub fn take_seed(&mut self) -> Result<Vec<u8>, ChannelError> {
         let seed = self.staged.pop_front().ok_or(ChannelError::MissingSeed)?;
         self.taken_seed = Some(seed.clone());
+        if self.is_readonly_seeded_device() {
+            self.readonly_sealed = true;
+        }
         Ok(seed)
     }
 
@@ -668,9 +718,15 @@ impl ChannelCell {
 
     pub fn commit_seed(&mut self) {
         if self.taken_seed.is_some() {
+            if self.is_readonly_seeded_device() {
+                self.readonly_sealed = true;
+            }
             return;
         }
         self.taken_seed = self.staged.pop_front();
+        if self.is_readonly_seeded_device() {
+            self.readonly_sealed = true;
+        }
         if self.role != Some(HostRole::Writer) {
             return;
         }
@@ -1157,5 +1213,89 @@ mod tests {
         let native = vec![1, 0, 0, 1, 1, 0, 1, 0, 1, 1];
         publish_wire(&cell, &pack_bool(&native));
         assert_eq!(cell.lock().unwrap().take().unwrap(), native);
+    }
+
+    #[test]
+    fn only_device_only_seeded_channels_are_readonly_shareable() {
+        // Pure adapter planes declared `seeded: true, host_role: HostRole::None`
+        // with `writes = false` are shareable across pipelines.
+        let mut dev_cell = ChannelCell::new(vec![4], Dtype::F32, 1);
+        let dev_d = decl(Shape::vector(4), Dtype::F32, HostRole::None, true);
+        dev_cell.attach(1, &dev_d, false, None).unwrap();
+        assert!(dev_cell.is_readonly_seeded_device());
+        dev_cell.attach(2, &dev_d, false, None).unwrap();
+        assert!(dev_cell.is_readonly_seeded_device());
+
+        // Value-holding seeded `HostRole::Writer` channels are NOT device-only
+        // shareable (they stay single-pipeline and host-updatable via `set()`).
+        let mut writer_cell = ChannelCell::new(vec![4], Dtype::F32, 1);
+        let writer_d = decl(Shape::vector(4), Dtype::F32, HostRole::Writer, true);
+        writer_cell.attach(1, &writer_d, false, None).unwrap();
+        assert!(!writer_cell.is_readonly_seeded_device());
+
+        // A pass-written or host-reader channel must NOT bypass pipeline wiring.
+        let mut rw_cell = ChannelCell::new(vec![4], Dtype::F32, 1);
+        rw_cell.attach(1, &dev_d, true, None).unwrap();
+        assert!(!rw_cell.is_readonly_seeded_device());
+
+        let mut reader_cell = ChannelCell::new(vec![4], Dtype::F32, 1);
+        let r_d = decl(Shape::vector(4), Dtype::F32, HostRole::Reader, true);
+        reader_cell.attach(1, &r_d, false, None).unwrap();
+        assert!(!reader_cell.is_readonly_seeded_device());
+    }
+
+    #[test]
+    fn readonly_seeded_device_channel_rejects_put_and_set_after_seed() {
+        let mut cell = ChannelCell::new(vec![1], Dtype::I32, 1);
+        let d = decl(Shape::vector(1), Dtype::I32, HostRole::None, true);
+        // Initial pre-bind seed put succeeds.
+        cell.put_ref(&7i32.to_le_bytes()).unwrap();
+        cell.attach(1, &d, false, None).unwrap();
+        assert!(cell.is_readonly_seeded_device());
+        // Even before commit_seed, a second put onto a read-only seeded device channel is rejected.
+        assert_eq!(
+            cell.put_ref(&8i32.to_le_bytes()).unwrap_err(),
+            ChannelError::SeedAlreadyStaged
+        );
+        // After commit_seed, both put_ref and set_ref are permanently rejected.
+        cell.commit_seed();
+        assert_eq!(
+            cell.put_ref(&9i32.to_le_bytes()).unwrap_err(),
+            ChannelError::WrongRole {
+                role: HostRole::None,
+                op: "put"
+            }
+        );
+        assert_eq!(
+            cell.set_ref(&9i32.to_le_bytes()).unwrap_err(),
+            ChannelError::WrongRole {
+                role: HostRole::None,
+                op: "set"
+            }
+        );
+    }
+
+    #[test]
+    fn single_pipeline_seeded_writer_channel_still_allows_set_front_override() {
+        // Value-holding seeded `HostRole::Writer` channel (e.g. a runtime-updated
+        // temperature/control channel) must NOT be sealed and must keep `set()`'s
+        // `front_override` path working after `commit_seed()`.
+        let mut cell = ChannelCell::new(vec![1], Dtype::I32, 1);
+        let d = decl(Shape::vector(1), Dtype::I32, HostRole::Writer, true);
+        cell.put_ref(&7i32.to_le_bytes()).unwrap();
+        cell.attach(1, &d, false, None).unwrap();
+        assert!(!cell.is_readonly_seeded_device());
+
+        let endpoint = Arc::new(crate::engine::channel::ChannelEndpoint::new(
+            crate::engine::channel::RegisteredChannel::new(0, cell.global_id, 4, 1, 0, 0),
+        ));
+        cell.attach_endpoint(endpoint).unwrap();
+        cell.commit_seed();
+
+        // Engine ring has head == tail == 0 and no pending host copies: `set()` takes
+        // the `front_override` path at `channel.rs:488-500`.
+        cell.set(42i32.to_le_bytes().to_vec())
+            .expect("host set() on value-holding seeded Writer channel must succeed");
+        assert_eq!(cell.front_override(), Some(42i32.to_le_bytes().to_vec()));
     }
 }

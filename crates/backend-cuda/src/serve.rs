@@ -192,6 +192,7 @@ pub struct Shell {
     /// Which landing each bound instance holds.
     held_landing: std::collections::BTreeMap<engine::InstanceId, u64>,
     next_landing: u64,
+    adapter_tick: u64,
     held: Vec<u32>,
     readout_rows: crate::device::Buffer,
     /// Token-declared values on a purely readout-rowed path (e.g. MoE inside MTP).
@@ -1047,17 +1048,50 @@ impl Shell {
         Ok(Some(banks))
     }
 
+    /// Fast-path attach when `slots` already hold an active landed adapter
+    /// for the exact same `pinned_channels` identity (avoids re-running CPU
+    /// f32->bf16 `planes_of()` conversion and H2D upload, while rejecting
+    /// reused slots that belong to a different channel identity).
+    pub fn attach_existing_adapter(
+        &mut self,
+        instance: engine::InstanceId,
+        slots: &[u32],
+        pinned_channels: &[engine::ChannelId],
+    ) -> Option<u32> {
+        if pinned_channels.is_empty() {
+            return None;
+        }
+        let &first = slots.first()?;
+        let &key = self.active_landings.get(&first)?;
+        let landing = self.landings.get_mut(&key)?;
+        if !landing_matches(landing, slots, pinned_channels) {
+            return None;
+        }
+        self.adapter_tick = self.adapter_tick.wrapping_add(1);
+        landing.last_used = self.adapter_tick;
+        landing.holders.insert(instance);
+        landing.active_holders.insert(instance);
+        self.held_landing.insert(instance, key);
+        Some(landing.id)
+    }
+
     /// Lands the adapter `instance` carries (`planes`, one per bank) in the
     /// `SlotRole::Adapter` pool slots `slots` (in bank-name order). Keeps a
     /// clean host copy of the planes so reloadable eviction can re-upload
-    /// on unpark without D2H writeback.
+    /// on unpark without D2H writeback. When `pinned_channels` is non-empty,
+    /// the landing stays resident in `slots` across sequential requests until
+    /// one of those backing channels closes (`release_channel_landings`) or
+    /// it is evicted LRU when idle to stay within `ADAPTER_IDS`.
     pub fn land_adapter(
         &mut self,
         instance: engine::InstanceId,
         slots: &[u32],
         mut planes: Vec<(String, Vec<u8>)>,
+        mut pinned_channels: Vec<engine::ChannelId>,
     ) -> Result<u32> {
         planes.sort_by(|a, b| a.0.cmp(&b.0));
+        pinned_channels.sort_unstable();
+        pinned_channels.dedup();
         if slots.len() != planes.len() || slots.is_empty() {
             return Err(Fault::Adapter {
                 bank: planes
@@ -1071,37 +1105,98 @@ impl Shell {
                 ),
             });
         }
-        if let Some(&key) = self.active_landings.get(&slots[0])
-            && let Some(landing) = self.landings.get_mut(&key)
-            && landing.refs == slots
-        {
-            landing.holders.insert(instance);
-            landing.active_holders.insert(instance);
-            self.held_landing.insert(instance, key);
-            return Ok(landing.id);
+        if let Some(id) = self.attach_existing_adapter(instance, slots, &pinned_channels) {
+            return Ok(id);
         }
-        let id = (0..crate::weights::ADAPTER_IDS)
-            .find(|id| !self.landings.values().any(|landing| landing.id == *id))
-            .ok_or(Fault::Ceiling {
-                what: "adapter ids a bank's table holds",
-                need: u64::from(crate::weights::ADAPTER_IDS) + 1,
-                have: u64::from(crate::weights::ADAPTER_IDS),
-            })?;
+        // Check EVERY slot in `slots` for any overlapping active landing (not just
+        // `slots[0]`): evict every idle overlapping landing cleanly, and refuse to
+        // overwrite any slot still held by a live instance.
+        let mut overlapping_keys: Vec<u64> = slots
+            .iter()
+            .filter_map(|slot| self.active_landings.get(slot).copied())
+            .collect();
+        overlapping_keys.sort_unstable();
+        overlapping_keys.dedup();
+        for key in overlapping_keys {
+            if let Some(existing) = self.landings.get(&key) {
+                if !existing.holders.is_empty() {
+                    return Err(Fault::Adapter {
+                        bank: planes
+                            .first()
+                            .map(|(b, _)| b.clone())
+                            .unwrap_or_default(),
+                        why: format!(
+                            "adapter slots {slots:?} overlap live landing {} (id {}, holders {})",
+                            key,
+                            existing.id,
+                            existing.holders.len()
+                        ),
+                    });
+                }
+                self.evict_landing(key);
+            }
+        }
+        let id = match pick_adapter_id_or_lru_victim(&self.landings, crate::weights::ADAPTER_IDS) {
+            AdapterSlotPick::Free(id) => id,
+            AdapterSlotPick::EvictIdle(victim_key) => {
+                self.evict_landing(victim_key);
+                match pick_adapter_id_or_lru_victim(&self.landings, crate::weights::ADAPTER_IDS) {
+                    AdapterSlotPick::Free(id) => id,
+                    _ => {
+                        return Err(Fault::Ceiling {
+                            what: "adapter ids a bank's table holds",
+                            need: u64::from(crate::weights::ADAPTER_IDS) + 1,
+                            have: u64::from(crate::weights::ADAPTER_IDS),
+                        });
+                    }
+                }
+            }
+            AdapterSlotPick::Full => {
+                return Err(Fault::Ceiling {
+                    what: "adapter ids a bank's table holds",
+                    need: u64::from(crate::weights::ADAPTER_IDS) + 1,
+                    have: u64::from(crate::weights::ADAPTER_IDS),
+                });
+            }
+        };
         self.upload_adapter_planes(slots, &planes)?;
+        self.adapter_tick = self.adapter_tick.wrapping_add(1);
         let landing = AdapterLanding {
             id,
             refs: slots.to_vec(),
             planes,
             holders: std::iter::once(instance).collect(),
             active_holders: std::iter::once(instance).collect(),
+            pinned_channels,
+            last_used: self.adapter_tick,
         };
         self.point_landing(&landing)?;
         let key = self.next_landing;
         self.next_landing += 1;
-        self.active_landings.insert(slots[0], key);
+        for &slot in slots {
+            self.active_landings.insert(slot, key);
+        }
         self.landings.insert(key, landing);
         self.held_landing.insert(instance, key);
         Ok(id)
+    }
+
+    fn unindex_landing_slots(&mut self, refs: &[u32], key: u64) {
+        for &slot in refs {
+            if self.active_landings.get(&slot) == Some(&key) {
+                self.active_landings.remove(&slot);
+            }
+        }
+    }
+
+    fn evict_landing(&mut self, key: u64) {
+        if let Some(landing) = self.landings.remove(&key) {
+            self.unindex_landing_slots(&landing.refs, key);
+            let _ = crate::device::ctx::sync(self.device.stream());
+            for (bank, _) in &landing.planes {
+                let _ = self.weights.point_adapter(bank, landing.id, None);
+            }
+        }
     }
 
     fn upload_adapter_planes(&mut self, slots: &[u32], planes: &[(String, Vec<u8>)]) -> Result<()> {
@@ -1148,14 +1243,15 @@ impl Shell {
         };
         landing.active_holders.remove(&instance);
         if landing.active_holders.is_empty() {
-            if let Some(&first) = landing.refs.first()
-                && self.active_landings.get(&first) == Some(&key)
-            {
-                self.active_landings.remove(&first);
-            }
-            landing.refs.clear();
-            for (bank, _) in &landing.planes {
-                let _ = self.weights.point_adapter(bank, landing.id, None);
+            let old_refs = std::mem::take(&mut landing.refs);
+            let planes = landing.planes.clone();
+            let id = landing.id;
+            self.unindex_landing_slots(&old_refs, key);
+            // Synchronize device stream before zeroing table_buf so no in-flight
+            // graph replay dereferences a cleared pointer mid-kernel.
+            let _ = crate::device::ctx::sync(self.device.stream());
+            for (bank, _) in &planes {
+                let _ = self.weights.point_adapter(bank, id, None);
             }
         }
     }
@@ -1184,23 +1280,21 @@ impl Shell {
             .get(&slots[0])
             .and_then(|k| self.landings.get(k))
             .is_some_and(|other| other.refs == slots && !other.active_holders.is_empty());
-        let old_first = landing.refs.first().copied();
+        let old_refs = landing.refs.clone();
         let planes = landing.planes.clone();
         if !already_live {
             self.upload_adapter_planes(slots, &planes)?;
         }
-        if let Some(old_first) = old_first
-            && self.active_landings.get(&old_first) == Some(&key)
-        {
-            self.active_landings.remove(&old_first);
-        }
+        self.unindex_landing_slots(&old_refs, key);
         let Some(landing) = self.landings.get_mut(&key) else {
             return Ok(());
         };
         landing.refs = slots.to_vec();
         landing.active_holders.insert(instance);
         let id = landing.id;
-        self.active_landings.entry(slots[0]).or_insert(key);
+        for &slot in slots {
+            self.active_landings.entry(slot).or_insert(key);
+        }
         for ((bank, _), &slot) in planes.iter().zip(slots) {
             let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
             self.weights.point_adapter(bank, id, Some(addr))?;
@@ -1219,26 +1313,50 @@ impl Shell {
         };
         landing.holders.remove(&instance);
         landing.active_holders.remove(&instance);
-        if landing.holders.is_empty() {
+        if landing.holders.is_empty() && landing.pinned_channels.is_empty() {
             if let Some(landing) = self.landings.remove(&key) {
-                if let Some(&first) = landing.refs.first()
-                    && self.active_landings.get(&first) == Some(&key)
-                {
-                    self.active_landings.remove(&first);
-                }
+                self.unindex_landing_slots(&landing.refs, key);
+                let _ = crate::device::ctx::sync(self.device.stream());
                 for (bank, _) in &landing.planes {
                     let _ = self.weights.point_adapter(bank, landing.id, None);
                 }
             }
-        } else if landing.active_holders.is_empty() {
-            if let Some(&first) = landing.refs.first()
-                && self.active_landings.get(&first) == Some(&key)
-            {
-                self.active_landings.remove(&first);
+        } else if landing.active_holders.is_empty() && landing.pinned_channels.is_empty() {
+            let old_refs = std::mem::take(&mut landing.refs);
+            let planes = landing.planes.clone();
+            let id = landing.id;
+            self.unindex_landing_slots(&old_refs, key);
+            let _ = crate::device::ctx::sync(self.device.stream());
+            for (bank, _) in &planes {
+                let _ = self.weights.point_adapter(bank, id, None);
             }
-            landing.refs.clear();
-            for (bank, _) in &landing.planes {
-                let _ = self.weights.point_adapter(bank, landing.id, None);
+        }
+    }
+
+    /// Releases any channel-pinned adapter landings backed by `channel` once
+    /// no live instances hold them.
+    pub fn release_channel_landings(&mut self, channel: engine::ChannelId) {
+        let to_drop: Vec<u64> = self
+            .landings
+            .iter_mut()
+            .filter_map(|(&key, landing)| {
+                if !landing.pinned_channels.contains(&channel) {
+                    return None;
+                }
+                landing.pinned_channels.clear();
+                landing.holders.is_empty().then_some(key)
+            })
+            .collect();
+        if to_drop.is_empty() {
+            return;
+        }
+        let _ = crate::device::ctx::sync(self.device.stream());
+        for key in to_drop {
+            if let Some(landing) = self.landings.remove(&key) {
+                self.unindex_landing_slots(&landing.refs, key);
+                for (bank, _) in &landing.planes {
+                    let _ = self.weights.point_adapter(bank, landing.id, None);
+                }
             }
         }
     }
@@ -1467,6 +1585,12 @@ impl Shell {
             },
             _ => engine::program::Footprint::default(),
         };
+        let mut adapter_channels: Vec<u32> = self
+            .program_adapter_sink(program)?
+            .map(|sink| sink.planes.iter().map(|(_, ch)| *ch).collect())
+            .unwrap_or_default();
+        adapter_channels.sort_unstable();
+        adapter_channels.dedup();
         Ok(engine::program::ProgramFacts {
             instance: footprint(SlotRole::Instance, held.instance_bytes),
             rings: held
@@ -1486,6 +1610,7 @@ impl Shell {
                 })
                 .collect(),
             adapter,
+            adapter_channels,
         })
     }
 
@@ -1514,6 +1639,11 @@ impl Shell {
         bytes: u64,
     ) -> Result<u64> {
         self.pools.guest_span(role, refs, bytes)
+    }
+
+    /// The device address of a multi-chunk contiguous run `(first, run)` of `bytes`.
+    pub fn guest_chunks(&self, first: u32, run: u32, bytes: u64) -> Result<u64> {
+        self.pools.guest_chunks(first, run, bytes)
     }
 
     /// The device address of slot ref `slot` of `shape`, its chunk seated
@@ -1571,14 +1701,20 @@ impl Shell {
     }
 
     pub fn reap_guests_at(&mut self, site: &'static str) -> Result<()> {
-        reap_guest_fires(
+        let started = (!self.arming && !self.owed.is_empty()).then(std::time::Instant::now);
+        let res = reap_guest_fires(
             &mut self.programs,
             &mut self.owed,
             &self.airborne,
             &mut self.spare_events,
             site,
             Reap::All,
-        )
+        );
+        if let Some(t0) = started {
+            self.live
+                .tally(engine::live::Tally::HostSyncUs, t0.elapsed().as_micros() as u64);
+        }
+        res
     }
 
     /// The compute stream fires run on.
@@ -1800,8 +1936,65 @@ impl Shell {
         Ok(std::mem::take(&mut settled.logits))
     }
 
+    /// Executes one forward step without D2H raw-logit readout (matching on-device
+    /// sampling), returning `(host_prepare_us, total_step_us, graph_bodied)`.
+    pub fn step_timed(&mut self, lanes: &[Seated<'_>]) -> Result<(f64, f64, bool)> {
+        let t0 = std::time::Instant::now();
+        let prepared = FrameShell::prepare(
+            self,
+            StepView {
+                lanes,
+                attachments: &[],
+                media: &[],
+                voxels: &[],
+                shape: None,
+            },
+            None,
+        )?;
+        let bodied = prepared.bodied;
+        let prep_us = t0.elapsed().as_secs_f64() * 1e6;
+        let enqueued = FrameShell::enqueue(self, prepared)?;
+        let _settled = FrameShell::settle(self, enqueued)?;
+        self.device.synchronize()?;
+        let total_us = t0.elapsed().as_secs_f64() * 1e6;
+        Ok((prep_us, total_us, bodied))
+    }
+
+    pub fn step_voxels_timed(
+        &mut self,
+        lanes: &[Seated<'_>],
+        voxels: &[Clips<'_>],
+    ) -> Result<(f64, f64, bool)> {
+        let t0 = std::time::Instant::now();
+        let prepared = FrameShell::prepare(
+            self,
+            StepView {
+                lanes,
+                attachments: &[],
+                media: &[],
+                voxels,
+                shape: None,
+            },
+            None,
+        )?;
+        let bodied = prepared.bodied;
+        let prep_us = t0.elapsed().as_secs_f64() * 1e6;
+        let enqueued = FrameShell::enqueue(self, prepared)?;
+        let _settled = FrameShell::settle(self, enqueued)?;
+        self.device.synchronize()?;
+        let total_us = t0.elapsed().as_secs_f64() * 1e6;
+        Ok((prep_us, total_us, bodied))
+    }
+
     pub fn drain(&mut self) -> Result<()> {
         self.device.synchronize()
+    }
+
+    /// Real live allocator telemetry from the unified two-level VMM slab pool (M3):
+    /// returns `(committed_bytes, backed_bytes, high_water_bytes, activation_bytes, live_ssm_records)`.
+    #[must_use]
+    pub fn slab_telemetry(&self) -> (u64, u64, u64, u64, usize) {
+        self.pools.slab_telemetry()
     }
 
     pub(crate) fn records_bodies(&self) -> bool {
@@ -2005,12 +2198,22 @@ impl Shell {
         }
         // Wait for any previous step's deferred epilogue sampler to finish writing
         // its token into the device ring cell before running prologues and reading.
+        let sync0 = std::time::Instant::now();
         self.device.synchronize()?;
         self.live.tally(engine::live::Tally::HostSync, 1);
+        self.live.tally(
+            engine::live::Tally::HostSyncUs,
+            sync0.elapsed().as_micros() as u64,
+        );
         self.prologue(attachments)?;
         self.skip_next_prologues = true;
+        let sync1 = std::time::Instant::now();
         self.device.synchronize()?;
         self.live.tally(engine::live::Tally::HostSync, 1);
+        self.live.tally(
+            engine::live::Tally::HostSyncUs,
+            sync1.elapsed().as_micros() as u64,
+        );
 
         for attached in attachments {
             if attached.adapter_only {
@@ -2106,4 +2309,117 @@ struct AdapterLanding {
     planes: Vec<(String, Vec<u8>)>,
     holders: std::collections::BTreeSet<engine::InstanceId>,
     active_holders: std::collections::BTreeSet<engine::InstanceId>,
+    pinned_channels: Vec<engine::ChannelId>,
+    last_used: u64,
+}
+
+fn landing_matches(
+    landing: &AdapterLanding,
+    slots: &[u32],
+    pinned_channels: &[engine::ChannelId],
+) -> bool {
+    !pinned_channels.is_empty()
+        && landing.refs == slots
+        && landing.pinned_channels == pinned_channels
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AdapterSlotPick {
+    Free(u32),
+    EvictIdle(u64),
+    Full,
+}
+
+fn pick_adapter_id_or_lru_victim(
+    landings: &std::collections::BTreeMap<u64, AdapterLanding>,
+    limit: u32,
+) -> AdapterSlotPick {
+    if let Some(id) = (0..limit).find(|id| !landings.values().any(|landing| landing.id == *id)) {
+        return AdapterSlotPick::Free(id);
+    }
+    if let Some((&victim_key, _)) = landings
+        .iter()
+        .filter(|(_, landing)| landing.holders.is_empty())
+        .min_by_key(|(_, landing)| landing.last_used)
+    {
+        return AdapterSlotPick::EvictIdle(victim_key);
+    }
+    AdapterSlotPick::Full
+}
+
+#[cfg(test)]
+mod adapter_landing_tests {
+    use super::*;
+
+    fn mk_landing(
+        id: u32,
+        slots: Vec<u32>,
+        channels: Vec<u64>,
+        held: bool,
+        last_used: u64,
+    ) -> AdapterLanding {
+        let mut holders = std::collections::BTreeSet::new();
+        if held {
+            holders.insert(engine::InstanceId(id as u64 + 1));
+        }
+        AdapterLanding {
+            id,
+            refs: slots,
+            planes: Vec::new(),
+            active_holders: holders.clone(),
+            holders,
+            pinned_channels: channels.into_iter().map(engine::ChannelId).collect(),
+            last_used,
+        }
+    }
+
+    #[test]
+    fn fast_path_rejects_reused_slots_with_different_channel_identity() {
+        let landing_a = mk_landing(0, vec![10, 11], vec![100, 101], false, 1);
+        assert!(landing_matches(
+            &landing_a,
+            &[10, 11],
+            &[engine::ChannelId(100), engine::ChannelId(101)]
+        ));
+        // Adapter B given the exact same slots [10, 11] but different channels [200, 201]
+        // MUST NOT match landing A.
+        assert!(!landing_matches(
+            &landing_a,
+            &[10, 11],
+            &[engine::ChannelId(200), engine::ChannelId(201)]
+        ));
+        assert!(!landing_matches(&landing_a, &[10, 11], &[]));
+    }
+
+    #[test]
+    fn lru_eviction_reclaims_oldest_idle_landing_at_adapter_id_ceiling() {
+        let mut landings = std::collections::BTreeMap::new();
+        // Fill all 4 adapter ids: id 0 active (held), id 1 idle (tick 5),
+        // id 2 idle (tick 2, LRU), id 3 idle (tick 8).
+        landings.insert(10, mk_landing(0, vec![0], vec![1], true, 1));
+        landings.insert(11, mk_landing(1, vec![1], vec![2], false, 5));
+        landings.insert(12, mk_landing(2, vec![2], vec![3], false, 2));
+        landings.insert(13, mk_landing(3, vec![3], vec![4], false, 8));
+
+        // Must pick key 12 (oldest idle landing, tick 2), never active key 10 (tick 1).
+        assert_eq!(
+            pick_adapter_id_or_lru_victim(&landings, 4),
+            AdapterSlotPick::EvictIdle(12)
+        );
+        landings.remove(&12);
+        assert_eq!(
+            pick_adapter_id_or_lru_victim(&landings, 4),
+            AdapterSlotPick::Free(2)
+        );
+
+        // If every landing is held by an active instance, returns Full.
+        for landing in landings.values_mut() {
+            landing.holders.insert(engine::InstanceId(999));
+        }
+        landings.insert(14, mk_landing(2, vec![4], vec![5], true, 9));
+        assert_eq!(
+            pick_adapter_id_or_lru_victim(&landings, 4),
+            AdapterSlotPick::Full
+        );
+    }
 }

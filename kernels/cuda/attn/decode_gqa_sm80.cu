@@ -33,7 +33,8 @@ namespace pie::attn {
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kLn2 = 0.69314718055994530942f;
 // FA2's empty state: a chunk with no keys lands this log-sum-exp.
-constexpr float kEmpty = -5e4f;
+// Sentinel lse matching `fa2::math::inf` (`merge.cu` checks `m != -math::inf`).
+constexpr float kEmpty = -1e30f;
 // A masked score: below the running maximum's floor, so it weighs nothing.
 constexpr float kMasked = -3.0e38f;
 
@@ -92,7 +93,7 @@ struct Shape {
     static constexpr int SMEM_BYTES = REGION + (Q_ELEMS + WARPS * P_ELEMS) * 2;
 };
 
-template <int HEAD_DIM, int MT, int WARPS, int STAGES, class S, class KV, bool SWZ>
+template <int HEAD_DIM, int MT, int WARPS, int STAGES, class S, class KV, bool SWZ, bool VERIFY = false>
 __device__ __forceinline__ void decode_body(
     const bf16* __restrict__ q,
     const KV* __restrict__ k_data,
@@ -155,22 +156,44 @@ __device__ __forceinline__ void decode_body(
     const int t = lane & 3;
 
     if (block_valid_mask != nullptr && !block_valid_mask[bx]) return;
-    const int batch = request_indices[bx];
+    const int raw_batch = request_indices[bx];
+    const int batch = VERIFY ? (raw_batch & 0xfffff) : raw_batch;
+    const int q_off = VERIFY ? (raw_batch >> 20) : 0;
     const int kv_tile = kv_tile_indices[bx];
     const int first_page = page_indptr[batch];
     const int pages = page_indptr[batch + 1] - first_page;
-    const int kv_len =
+    const int kv_len_full =
         pages > 0 ? (pages - 1) * static_cast<int>(page_size) + last_page_len[batch] : 0;
+    // The request's mask: matches `fa2/variants.cuh:64-115` (negative `mask_indptr`
+    // states no mask -> `origin = 0x7fffffff`; `mask_origin` bit 31 = `mask_wide`).
+    int origin = 0x7fffffff;
+    bool mask_wide = false;
+    const unsigned char* bits = nullptr;
+    if (mask != nullptr && mask_indptr != nullptr) {
+        const long long at = mask_indptr[batch];
+        if (at >= 0) {
+            if (mask_origin != nullptr) {
+                const u32 word = mask_origin[batch];
+                origin = static_cast<int>(word & 0x7fffffffu);
+                mask_wide = (word >> 31) != 0u;
+            } else {
+                origin = 0;
+                mask_wide = true;
+            }
+            if (origin < kv_len_full) {
+                bits = mask + at;
+            }
+        }
+    }
+    int kv_len = kv_len_full;
+    if constexpr (VERIFY) {
+        if (!mask_wide) {
+            const int q_len = q_indptr[batch + 1] - q_indptr[batch];
+            kv_len = max(kv_len_full - (q_len - 1 - q_off), 0);
+        }
+    }
     int window_start = 0;
     if (window_left >= 0 && kv_len > window_left + 1) window_start = kv_len - window_left - 1;
-    // The request's mask: its keys from `origin` on read their bits, a row
-    // of `kv_len - origin` from byte `mask_indptr[batch]` (`variants.cuh`).
-    int origin = 0x7fffffff;
-    const unsigned char* bits = nullptr;
-    if (mask_origin != nullptr) {
-        origin = static_cast<int>(mask_origin[batch] & 0x7fffffffu);
-        if (origin < kv_len) bits = mask + mask_indptr[batch];
-    }
     const int chunk = partition_kv ? *kv_chunk_size_ptr : kv_len - window_start;
     int chunk_start = window_start + (partition_kv ? kv_tile * chunk : 0);
     int chunk_end = partition_kv ? min(window_start + (kv_tile + 1) * chunk, kv_len) : kv_len;
@@ -186,7 +209,7 @@ __device__ __forceinline__ void decode_body(
     // kernel before (the one landing this token's rows).
     pdl_wait();
     // The group's query rows, zero past the group.
-    const long long q_row = static_cast<long long>(q_indptr[batch]) * q_stride_n;
+    const long long q_row = static_cast<long long>(q_indptr[batch] + q_off) * q_stride_n;
     for (int e = tid; e < 8 * CHUNKS; e += 32 * WARPS) {
         const int i = e / CHUNKS;
         const int c = e % CHUNKS;
@@ -328,10 +351,13 @@ __device__ __forceinline__ void decode_body(
         // rows keys g and g + 8 of each 16.
         float mx0 = -1e30f, mx1 = -1e30f;
         // A tile wholly below the boundary reads no bit.
-        const bool speaks = base + TILE > origin;
+        const bool speaks = bits != nullptr && (base + TILE > origin);
+        const long long mask_row_off = VERIFY && bits != nullptr
+            ? static_cast<long long>(q_off) * static_cast<long long>(kv_len_full - origin)
+            : 0ll;
         auto admits = [&](int k) {
             if (!speaks || k < origin) return true;
-            const int at = k - origin;
+            const long long at = mask_row_off + static_cast<long long>(k - origin);
             return ((bits[at >> 3] >> (at & 7)) & 1) != 0;
         };
         const float s_scale = FP8 ? 1.f : scale;
@@ -466,7 +492,7 @@ __device__ __forceinline__ void decode_body(
     __syncthreads();
     // A partial lands at its work item; an unsplit row where its query row
     // sits (a whole-window plan's requests are the fire's lanes).
-    const long long row_of = partition_kv ? bx : q_indptr[batch];
+    const long long row_of = partition_kv ? bx : (q_indptr[batch] + q_off);
     // Four columns a thread at a time.
     for (int e = tid; e < static_cast<int>(group) * HEAD_DIM / 4; e += 32 * WARPS) {
         const int h = e / (HEAD_DIM / 4);
@@ -517,7 +543,7 @@ __device__ __forceinline__ void decode_body(
     // share of the (head, column) cells, read across the cluster.
     sync_cluster();
     const float* states = reinterpret_cast<const float*>(smem_raw + Sh::SMEM_BYTES);
-    const long long out_row = q_indptr[batch];
+    const long long out_row = q_indptr[batch] + q_off;
     for (int e = rank * 32 * WARPS + tid; e < static_cast<int>(group) * HEAD_DIM;
          e += slices * 32 * WARPS) {
         const int h = e / HEAD_DIM;
@@ -638,7 +664,7 @@ __global__ void __launch_bounds__(32 * WARPS, MIN_CTAS) decode_deep(
         mask, mask_indptr, mask_origin, ranks);
 }
 
-template <int HEAD_DIM, int MT, int WARPS, int STAGES, class S, class KV, bool SWZ>
+template <int HEAD_DIM, int MT, int WARPS, int STAGES, class S, class KV, bool SWZ, bool VERIFY = false>
 __device__ __forceinline__ void pie_decode_gqa_dispatch(
     const bf16* __restrict__ q,
     const KV* __restrict__ k_data,
@@ -686,7 +712,7 @@ __device__ __forceinline__ void pie_decode_gqa_dispatch(
     const u32* mask_origin =
         has_mask != 0u ? reinterpret_cast<const u32*>(meta->mask_origin) : nullptr;
 
-    decode_body<HEAD_DIM, MT, WARPS, STAGES, S, KV, SWZ>(
+    decode_body<HEAD_DIM, MT, WARPS, STAGES, S, KV, SWZ, VERIFY>(
         q, k_data, v_data, reinterpret_cast<const i32*>(meta->kv_page_indices),
         reinterpret_cast<const i32*>(meta->kv_page_indptr),
         reinterpret_cast<const i32*>(meta->kv_last_page_lens), page_size, stride_page, stride_n,
@@ -741,6 +767,60 @@ __global__ void __launch_bounds__(32 * WARPS, MIN_CTAS) pie_decode_gqa_deep_page
     u32 has_mask)
 {
     pie_decode_gqa_dispatch<HEAD_DIM, MT, WARPS, STAGES, S, bf16, true>(
+        q, k_data, v_data, meta, step_plan_slab, scratch, out, lse, sinks, padded_batch_size,
+        num_qo_heads, num_kv_heads, kv_stride_page, window_left, sm_scale, ranks, has_mask);
+}
+
+// Causal multi-row verify entry points (`VERIFY = true`): each work item in
+// `pie_fa2_verify_prepare`'s decode plan packs `lane | (q_off << 20)` in
+// `request_indices`, running the exact same `decode_body` tile geometry and
+// MMA orientation as `w=1` decode (`pie_decode_gqa_paged`) for every verify row.
+template <int HEAD_DIM, int MT, int WARPS, int STAGES, class S, class KV = bf16>
+__global__ void __launch_bounds__(32 * WARPS) pie_decode_gqa_verify_paged(
+    const bf16* __restrict__ q,
+    const KV* __restrict__ k_data,
+    const KV* __restrict__ v_data,
+    const ::pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    void* __restrict__ scratch,
+    bf16* __restrict__ out,
+    float* __restrict__ lse,
+    const S* __restrict__ sinks,
+    u32 padded_batch_size,
+    u32 num_qo_heads,
+    u32 num_kv_heads,
+    u32 kv_stride_page,
+    i32 window_left,
+    float sm_scale,
+    u32 ranks,
+    u32 has_mask)
+{
+    pie_decode_gqa_dispatch<HEAD_DIM, MT, WARPS, STAGES, S, KV, false, true>(
+        q, k_data, v_data, meta, step_plan_slab, scratch, out, lse, sinks, padded_batch_size,
+        num_qo_heads, num_kv_heads, kv_stride_page, window_left, sm_scale, ranks, has_mask);
+}
+
+template <int HEAD_DIM, int MT, int WARPS, int STAGES, int MIN_CTAS, class S>
+__global__ void __launch_bounds__(32 * WARPS, MIN_CTAS) pie_decode_gqa_deep_verify_paged(
+    const bf16* __restrict__ q,
+    const bf16* __restrict__ k_data,
+    const bf16* __restrict__ v_data,
+    const ::pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    void* __restrict__ scratch,
+    bf16* __restrict__ out,
+    float* __restrict__ lse,
+    const S* __restrict__ sinks,
+    u32 padded_batch_size,
+    u32 num_qo_heads,
+    u32 num_kv_heads,
+    u32 kv_stride_page,
+    i32 window_left,
+    float sm_scale,
+    u32 ranks,
+    u32 has_mask)
+{
+    pie_decode_gqa_dispatch<HEAD_DIM, MT, WARPS, STAGES, S, bf16, true, true>(
         q, k_data, v_data, meta, step_plan_slab, scratch, out, lse, sinks, padded_batch_size,
         num_qo_heads, num_kv_heads, kv_stride_page, window_left, sm_scale, ranks, has_mask);
 }

@@ -318,6 +318,16 @@ impl GatewayInbound for InboundServer {
         self.sessions.feed_from(req_id, chunk, from).await
     }
 
+    async fn push_tokens_batch(
+        self,
+        _: tarpc::context::Context,
+        req_id: ReqId,
+        chunks: Vec<Tokens>,
+    ) -> Control {
+        let from = *self.conn.worker_id.lock().unwrap();
+        self.sessions.feed_batch_from(req_id, chunks, from).await
+    }
+
     async fn report(self, _: tarpc::context::Context, worker_id: WorkerId, status: WorkerStatus) {
         tracing::trace!(
             worker = %worker_id,

@@ -1668,8 +1668,85 @@ impl KvPageTable {
         self.device_pages_freed(&self.unused_cache_roots())
     }
 
+    /// Returns the ancestor node chain `[terminal, parent, ...]` up to the root.
+    pub fn ancestor_chain(&self, terminal: NodeId) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(terminal);
+        while let Some(node_id) = cursor {
+            chain.push(node_id);
+            cursor = self.nodes.get(node_id).and_then(|n| n.parent);
+        }
+        chain
+    }
+
+    /// Returns all owned resident device page IDs along `terminal`'s ancestor path.
+    pub fn path_resident_device_pages(&self, terminal: NodeId) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut cursor = Some(terminal);
+        while let Some(node_id) = cursor {
+            let Some(node) = self.nodes.get(node_id) else {
+                break;
+            };
+            if let Pages::Owned { backings, .. } = &node.pages {
+                for b in backings {
+                    if let KvPageBacking::Resident(pid) = b {
+                        out.push(pid.0);
+                    }
+                }
+            }
+            cursor = node.parent;
+        }
+        out
+    }
+
+    /// Incremental version of [`Self::unused_cache_device_page_ids`]: inspects ONLY
+    /// nodes along `ancestors` (collected before releasing a working set), returning
+    /// resident device page IDs held exclusively by idle cache roots (zero live
+    /// working sets or pins). Cost is O(depth + active_working_sets) instead of
+    /// O(total_cache_roots).
+    pub fn unused_cache_device_page_ids_along(&self, ancestors: &[NodeId]) -> Vec<u32> {
+        if ancestors.is_empty() || self.cache_roots.is_empty() {
+            return Vec::new();
+        }
+        let reads = self.live_reads();
+        let mut out = Vec::new();
+        for &node in ancestors {
+            let Some(entry) = self.nodes.get(node) else {
+                continue;
+            };
+            let Pages::Owned { backings, .. } = &entry.pages else {
+                continue;
+            };
+            if self.swap_locations.iter().any(|loc| loc.node == node) {
+                continue;
+            }
+            match reads.get(&node) {
+                None => {
+                    for b in backings {
+                        if let KvPageBacking::Resident(pid) = b {
+                            out.push(pid.0);
+                        }
+                    }
+                }
+                Some(None) => {}
+                Some(Some(live_runs)) => {
+                    let kept: HashSet<u32> = union(live_runs.clone()).into_iter().flatten().collect();
+                    for (idx, b) in backings.iter().enumerate() {
+                        if let KvPageBacking::Resident(pid) = b
+                            && !kept.contains(&(idx as u32))
+                        {
+                            out.push(pid.0);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Returns true if any owned resident page along `terminal`'s trie path
     /// matches a shard-evicted page ID in `evicted`.
+    #[cfg(test)]
     pub fn path_holds_any_device_page(&self, terminal: NodeId, evicted: &HashSet<u32>) -> bool {
         let mut cursor = Some(terminal);
         while let Some(node_id) = cursor {
@@ -1693,6 +1770,7 @@ impl KvPageTable {
     /// Resident device page IDs held exclusively by idle cache roots (zero live
     /// working sets), used by Phase 0b VM `Pin`/`Unpin` to lazily mark cached
     /// prefix pages `Unpinned(Droppable)`.
+    #[cfg(test)]
     pub fn unused_cache_device_page_ids(&self) -> Vec<u32> {
         let roots = self.unused_cache_roots();
         if roots.is_empty() {

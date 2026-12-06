@@ -231,6 +231,12 @@ pub struct ProgramFacts {
     /// correction reads), in `Adapter` slots; none where it lands none.
     #[serde(default)]
     pub adapter: Footprint,
+    /// The dense channel indices of the program's adapter weight planes
+    /// (`sink.planes`), sorted and deduplicated. `VmPool` keys persistent
+    /// shared adapter slot allocations strictly on these channels (never on
+    /// per-step ephemeral seed channels like tokens/indptr/readout).
+    #[serde(default)]
+    pub adapter_channels: Vec<u32>,
 }
 
 /// The lanes an engine lays a guest program's flight of `members` lanes

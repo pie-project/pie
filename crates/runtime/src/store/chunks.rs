@@ -271,6 +271,15 @@ impl<I: PoolId> ShapePool<I> {
         }
     }
 
+    /// The shared pool backing this pool (for either `Shape` or `Records`).
+    #[must_use]
+    pub fn shared_pool(&self) -> Option<&Shared> {
+        match &self.slots {
+            Backing::Shape(shared, _) | Backing::Records(shared) => Some(shared),
+            Backing::Own(_) => None,
+        }
+    }
+
     /// Attaches a Phase 0b logical VM `Pin`/`Unpin` tracker to this pool.
     ///
     /// For shared list/ring shapes (`Backing::Shape`), ref `0` is the reserved
@@ -417,6 +426,49 @@ impl<I: PoolId> ShapePool<I> {
         self.vm.as_ref().map(|(t, _)| t)
     }
 
+    /// Returns the VM `PageKind` attached to this pool, if any.
+    #[must_use]
+    pub fn vm_kind(&self) -> Option<::engine::wire::PageKind> {
+        self.vm.as_ref().map(|(_, k)| *k)
+    }
+
+    /// Converts a VM-relative logical ID back into this pool's slot ID.
+    #[must_use]
+    pub fn slot_for_vm_id(&self, lid: u32) -> I {
+        I::from_index(self.base.saturating_add(lid))
+    }
+
+    /// Marks `ids` as `UnpinMode::Droppable` on the attached VM tracker (idle cache).
+    pub fn vm_unpin_droppable(&self, ids: &[I]) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some((tracker, kind)) = &self.vm else {
+            return;
+        };
+        let lids: Vec<u32> = ids
+            .iter()
+            .map(|id| id.index().saturating_sub(self.base))
+            .collect();
+        tracker.note_unpin(*kind, &lids, ::engine::wire::UnpinMode::Droppable);
+    }
+
+    /// Locally cancels unflushed droppable unpins for `ids`, returning synchronous
+    /// `PinPages` ops for any IDs whose unpin was already flushed to the shard.
+    pub fn vm_repin_or_ops(&self, ids: &[I]) -> Vec<::engine::wire::ShardMutation> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let Some((tracker, kind)) = &self.vm else {
+            return Vec::new();
+        };
+        let lids: Vec<u32> = ids
+            .iter()
+            .map(|id| id.index().saturating_sub(self.base))
+            .collect();
+        tracker.try_repin_local_or_build_ops(*kind, &lids)
+    }
+
     /// `n` ids from the partly filled chunks outside logical chunks
     /// `outside`, opening none ([`super::shared::SharedPool::take_refs_outside`]);
     /// `None` for a pool of no shared shape, or short of them.
@@ -494,7 +546,7 @@ impl<I: PoolId> ShapePool<I> {
     /// The `n` lowest free ids, ascending, or none when fewer than `n`
     /// stand free.
     pub fn try_alloc_n(&mut self, n: usize) -> Option<Vec<I>> {
-        if self.vm_kv_target().is_some() && n > self.available() {
+        if self.vm_target_capacity().is_some() && n > self.available() {
             return None;
         }
         let credits: Vec<u32> = match &mut self.slots {
@@ -622,23 +674,70 @@ impl<I: PoolId> ShapePool<I> {
             .map_or(0, |segment| segment + 1)
     }
 
-    /// Free ids. A VM kv pool frees no more than the shard last stated it
-    /// can hand out ([`Self::capacity`]).
+    /// Free ids. A VM-backed pool enforces a single combined chunk budget across
+    /// KV, RS records, RS buffers, and window buffers matching the shard's last
+    /// stated `target_capacity_pages`, so KV and RS cannot overcommit together.
     pub fn available(&self) -> usize {
         let raw = self.raw_available();
-        match self.vm_kv_target() {
-            Some(target) => raw.saturating_sub(self.raw_capacity().saturating_sub(target) as usize),
-            None => raw,
+        let Some((tracker, kind)) = self.vm.as_ref() else {
+            return raw;
+        };
+        let target_kv = tracker.target_capacity_pages();
+        if target_kv == 0 {
+            return raw;
+        }
+        match (kind, &self.slots) {
+            (::engine::wire::PageKind::Kv, Backing::Shape(shared, shape)) => {
+                let combined_kv = shared.lock().unwrap().vm_kv_available_pages(*shape, target_kv);
+                let by_kv_target =
+                    raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize);
+                raw.min(by_kv_target).min(combined_kv)
+            }
+            (::engine::wire::PageKind::Kv, _) => {
+                raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize)
+            }
+            (::engine::wire::PageKind::Record, Backing::Records(shared)) => {
+                let s = shared.lock().unwrap();
+                let rem_chunks = s.vm_combined_free_chunks(target_kv);
+                raw.min(s.records_fitting(rem_chunks) as usize)
+            }
+            (
+                ::engine::wire::PageKind::RsBuffer | ::engine::wire::PageKind::WindowBuffer,
+                Backing::Shape(shared, shape),
+            ) => {
+                let s = shared.lock().unwrap();
+                let rem_chunks = s.vm_combined_free_chunks(target_kv);
+                let partial = s.pool().partial_free(*shape);
+                let combined = partial.saturating_add(u64::from(s.shape_slots_fitting(*shape, rem_chunks)));
+                raw.min(usize::try_from(combined).unwrap_or(usize::MAX))
+            }
+            _ => raw,
         }
     }
 
-    /// The kv pages the VM shard last stated it can hand out, for a pool
-    /// whose pages the shard backs: guest state and a trimmed budget take
-    /// chunks beside kv, so this falls below the pool's own count.
-    fn vm_kv_target(&self) -> Option<u32> {
-        match &self.vm {
-            Some((tracker, ::engine::wire::PageKind::Kv)) => {
-                Some(tracker.target_capacity_pages()).filter(|&target| target > 0)
+    /// The slots this VM-backed pool can hand out under the shard's last stated
+    /// `target_capacity_pages`: guest state and a trimmed budget take chunks
+    /// beside KV/RS state, so both KV and RS pools must respect the reduced ceiling.
+    fn vm_target_capacity(&self) -> Option<u32> {
+        let (tracker, kind) = self.vm.as_ref()?;
+        let target_kv = tracker.target_capacity_pages();
+        if target_kv == 0 {
+            return None;
+        }
+        match (kind, &self.slots) {
+            (::engine::wire::PageKind::Kv, _) => Some(target_kv),
+            (::engine::wire::PageKind::Record, Backing::Records(shared)) => {
+                let s = shared.lock().unwrap();
+                let chunks = s.kv_chunks_for_pages(target_kv);
+                Some(s.records_fitting(chunks))
+            }
+            (
+                ::engine::wire::PageKind::RsBuffer | ::engine::wire::PageKind::WindowBuffer,
+                Backing::Shape(shared, shape),
+            ) => {
+                let s = shared.lock().unwrap();
+                let chunks = s.kv_chunks_for_pages(target_kv);
+                Some(s.shape_slots_fitting(*shape, chunks))
             }
             _ => None,
         }
@@ -673,7 +772,7 @@ impl<I: PoolId> ShapePool<I> {
     /// rung (a smaller rung's room counts once the rung is lowered).
     pub fn capacity(&self) -> u32 {
         let raw = self.raw_capacity();
-        self.vm_kv_target().map_or(raw, |target| raw.min(target))
+        self.vm_target_capacity().map_or(raw, |target| raw.min(target))
     }
 
     fn raw_capacity(&self) -> u32 {
@@ -1285,6 +1384,98 @@ mod seats_tests {
         assert_eq!(pool.available(), 7);
         assert_eq!(pool.try_alloc_n(7).map(|ids| ids.len()), Some(7));
         assert_eq!(held.len(), 5);
+    }
+
+    /// Regression: VM-backed RS record pool must also respect shard
+    /// `CapacityChanged` (`target_capacity_pages`), preventing runtime RsStore from
+    /// over-allocating beyond the shard's real physical chunk limit.
+    #[test]
+    fn vm_rs_record_pool_respects_shard_target_capacity() {
+        use std::sync::{Arc, Mutex};
+        use crate::store::rs::RsSlotId;
+        use crate::store::shared::SharedPool;
+        use crate::store::vm::VmTracker;
+        use ::engine::chunk::{
+            ChunkFacts, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
+        };
+
+        let facts = ChunkFacts {
+            chunk_bytes: 4096,
+            total_chunks: 11, // 1 null + 10 usable chunks
+            segment_chunks: 11,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                ..SegmentFacts::default()
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![
+                SlotShape {
+                    id: ShapeId(0),
+                    kind: SlotKind::List {
+                        tokens: 16,
+                        rate: 1,
+                        window: None,
+                    },
+                    slot_bytes: 1024,
+                    slots_per_chunk: 4,
+                    sets_per_working_set: 1,
+                    rows: vec![],
+                    pinned: None,
+                    role: SlotRole::State,
+                },
+                SlotShape {
+                    id: ShapeId(1),
+                    kind: SlotKind::Fixed { pieces: 2 },
+                    slot_bytes: 4096,
+                    slots_per_chunk: 1,
+                    sets_per_working_set: 1,
+                    rows: vec![],
+                    pinned: None,
+                    role: SlotRole::State,
+                },
+            ],
+            ..ChunkFacts::default()
+        };
+        let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+        let mut records: super::ShapePool<RsSlotId> = super::ShapePool::records(&shared, 0);
+        let tracker = Arc::new(VmTracker::new(16));
+        records.attach_vm(Arc::clone(&tracker), ::engine::wire::PageKind::Record);
+        assert_eq!((records.capacity(), records.available()), (5, 5));
+
+        // Shard trims/uses 4 chunks => 6 chunks left => 24 KV pages => only 3 records fit.
+        tracker.on_capacity(::engine::CapacityUpdate {
+            target_capacity_pages: 24,
+            pinned_pages: 0,
+            max_fire_tokens: 16,
+            pressure: 0.0,
+            host_room: None,
+        });
+        assert_eq!((records.capacity(), records.available()), (3, 3));
+
+        // Combined KV + RS budget enforcement:
+        // Attach KV to the same SharedPool & VmTracker and allocate 4 chunks (16 KV pages).
+        // Only 2 chunks remain under the 6-chunk combined ceiling => RS must see 1 record
+        // (NOT 3), and after RS takes that 1 record (2 chunks), BOTH KV and RS see 0!
+        let list = shared.lock().unwrap().list().unwrap();
+        let mut kv: super::ShapePool<crate::store::kv::page_table::PhysicalKvPageId> =
+            super::ShapePool::shared(&shared, list);
+        kv.attach_vm(Arc::clone(&tracker), ::engine::wire::PageKind::Kv);
+        let _kv_held = kv.try_alloc_n(16).expect("4 KV chunks fit in 6-chunk ceiling");
+        assert_eq!(
+            records.available(),
+            1,
+            "with 4/6 chunks held by KV, RS must see only 1 2-chunk record remaining"
+        );
+        let _rs_held = records.try_alloc_n(1).expect("1 RS record takes last 2 chunks");
+        assert_eq!(records.available(), 0, "combined 6/6 chunks used => RS=0");
+        assert_eq!(kv.available(), 0, "combined 6/6 chunks used => KV=0");
+        assert!(kv.try_alloc_n(1).is_none());
+        assert!(records.try_alloc_n(1).is_none());
     }
 
     #[test]

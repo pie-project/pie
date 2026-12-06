@@ -1681,6 +1681,30 @@ impl ShardGroup {
             .unwrap_or(0)
     }
 
+    #[must_use]
+    pub fn swap_host_chunks(&self) -> u32 {
+        if self.spec.is_solo() {
+            return self.eta_shard().swap_host_chunks();
+        }
+        self.facts
+            .values()
+            .map(|f| f.vm_host_chunks)
+            .min()
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn swap_disk_chunks(&self) -> u32 {
+        if self.spec.is_solo() {
+            return self.eta_shard().swap_disk_chunks();
+        }
+        self.facts
+            .values()
+            .map(|f| f.vm_disk_chunks)
+            .min()
+            .unwrap_or(0)
+    }
+
     pub fn on_evicted(&mut self, sink: EvictionSink) {
         if self.spec.is_solo() {
             self.eta_shard_mut().on_evicted(sink);
@@ -2246,6 +2270,8 @@ mod tests {
                     supports_taps: false,
                     supports_vm_memory: false,
                     vm_swap_pages: 0,
+                    vm_host_chunks: 0,
+                    vm_disk_chunks: 0,
                     shard_layout: None,
                 })
             }
@@ -2992,6 +3018,8 @@ mod tests {
                     supports_taps: false,
                     supports_vm_memory: false,
                     vm_swap_pages: 0,
+                    vm_host_chunks: 0,
+                    vm_disk_chunks: 0,
                     shard_layout: None,
                 })
             }

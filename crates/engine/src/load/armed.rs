@@ -37,11 +37,17 @@ pub fn media_only(request: &Request) -> bool {
     request.has_media() && request.departures() == usize::from(request.query_len() != 1) + 1
 }
 
+/// Whether only its query length and carrying an adapter set `request` apart.
+#[must_use]
+pub fn adapter_only(request: &Request) -> bool {
+    request.has_adapter() && request.departures() == usize::from(request.query_len() != 1) + 1
+}
+
 /// The classes a lattice names and arms, of `landing` (each class's
 /// requests): a plain request's, a scored one's ([`scores_only`]), a plain
-/// media request's ([`media_only`]), and a drafter's verify's
-/// ([`drafts_only`], where `drafter` says the class writes an output only
-/// drafting classes write).
+/// media request's ([`media_only`]), a pure adapted request's
+/// ([`adapter_only`]), and a drafter's verify's ([`drafts_only`], where
+/// `drafter` says the class writes an output only drafting classes write).
 #[must_use]
 pub fn lattice_classes(landing: &[Vec<Request>], drafter: impl Fn(usize) -> bool) -> ClassSet {
     ClassSet::of((0..landing.len()).filter(|&class| {
@@ -49,7 +55,18 @@ pub fn lattice_classes(landing: &[Vec<Request>], drafter: impl Fn(usize) -> bool
         requests.iter().any(Request::plain)
             || requests.iter().any(scores_only)
             || requests.iter().any(media_only)
+            || requests.iter().any(adapter_only)
             || (requests.iter().any(drafts_only) && drafter(class))
+    }))
+}
+
+/// The pure-adapted classes of `landing`: those a request plain but for
+/// carrying an adapter lands in, excluding plain classes.
+#[must_use]
+pub fn adapted_classes(landing: &[Vec<Request>]) -> ClassSet {
+    ClassSet::of((0..landing.len()).filter(|&class| {
+        let requests = &landing[class];
+        !requests.iter().any(Request::plain) && requests.iter().any(adapter_only)
     }))
 }
 
@@ -158,5 +175,28 @@ mod tests {
             !armed.contains(2),
             "a media lane with an adapter is not plain media"
         );
+    }
+
+    #[test]
+    fn a_pure_adapted_class_is_armed_while_compound_adapted_stays_eager() {
+        let plain_dec = Request::new(1, false);
+        let adapted_dec = Request::new(1, false).adapted(true);
+        let adapted_pre = Request::new(24, false).adapted(true);
+        let adapted_scored = Request::new(1, false).adapted(true).capturing_scores(true);
+        let landing = vec![
+            vec![plain_dec],
+            vec![adapted_dec],
+            vec![adapted_pre],
+            vec![adapted_scored],
+        ];
+        let armed = lattice_classes(&landing, |_| false);
+        assert!(armed.contains(0));
+        assert!(armed.contains(1), "pure adapted decode must be armed");
+        assert!(armed.contains(2), "pure adapted prefill must be armed");
+        assert!(
+            !armed.contains(3),
+            "compound adapted+scored must remain outside plain lattice"
+        );
+        assert_eq!(adapted_classes(&landing), ClassSet::of([1usize, 2usize]));
     }
 }

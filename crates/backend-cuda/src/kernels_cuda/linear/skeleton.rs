@@ -725,8 +725,8 @@ impl Epilogue {
         let mut skeletons = Vec::new();
         for skeleton in Skeleton::ALL {
             let rows: Vec<u32> = match skeleton {
-                Skeleton::Gemv => vec![1],
-                Skeleton::Rows => (1..=ROWS_M).collect(),
+                Skeleton::Gemv => (1..=GEMV_M).collect(),
+                Skeleton::Rows => ((GEMV_M + 1)..=ROWS_M).collect(),
                 // one kernel at every count of rows
                 Skeleton::Skinny => vec![1],
             };
@@ -910,8 +910,8 @@ impl Epilogue {
         let (ni, ki) = (count_of(n)?, count_of(k)?);
         for skeleton in Skeleton::ALL {
             let rows: Vec<u32> = match skeleton {
-                Skeleton::Gemv => vec![1],
-                Skeleton::Rows => (1..=ROWS_M).collect(),
+                Skeleton::Gemv => (1..=GEMV_M).collect(),
+                Skeleton::Rows => ((GEMV_M + 1)..=ROWS_M).collect(),
                 // one kernel at every count of rows
                 Skeleton::Skinny => vec![1],
             };
@@ -1213,7 +1213,8 @@ fn unit(body: &Body) -> Result<Root, Error> {
 /// A contraction skeleton.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Skeleton {
-    /// One row, a warp (or a block split over K) a column.
+    /// 1 to `GEMV_M` rows, a warp (or a block split over K) a column; supports
+    /// multi-part (`P >= 1`) fused epilogues.
     Gemv,
     /// 1 to 16 rows, a block's eight warps streaming weight rows; one dense
     /// bank.
@@ -1235,7 +1236,7 @@ impl Skeleton {
         // A body that combines a head's columns needs the head's lanes side
         // by side: the skinny skeleton's tile alone holds whole heads.
         match self {
-            Skeleton::Gemv => m == 1 && epi.span == 1,
+            Skeleton::Gemv => (1..=GEMV_M as i32).contains(&m) && epi.span == 1,
             Skeleton::Rows => epi.parts == 1 && m <= ROWS_M as i32 && epi.span == 1,
             // a sum across the whole row is the row skeleton's alone (the
             // unfused leg's): a tile hook offers no row reduction
@@ -1267,7 +1268,7 @@ impl Skeleton {
             let (m, n, k) = (count_of(m)?, count_of(n)?, count_of(k)?);
             match self {
                 Skeleton::Gemv => {
-                    Ok(crate::kernels_cuda::linear::gemv::gemv_kernel(epi, n, tuning).0)
+                    Ok(crate::kernels_cuda::linear::gemv::gemv_kernel(epi, m, n, tuning).0)
                 }
                 Skeleton::Rows => {
                     Ok(crate::kernels_cuda::linear::gemv::rows_kernel(epi, m, n, k).0)
@@ -1302,14 +1303,9 @@ impl Skeleton {
         #[cfg(feature = "cuda")]
         {
             match self {
-                Skeleton::Gemv => {
-                    if m != 1 {
-                        return Err(refuse(OP, format!("the gemv serves one row, not {m}")));
-                    }
-                    crate::kernels_cuda::linear::gemv::gemv(
-                        ctx, epi, w, act, ins, outs, paging, n, k,
-                    )
-                }
+                Skeleton::Gemv => crate::kernels_cuda::linear::gemv::gemv(
+                    ctx, epi, w, act, ins, outs, paging, m, n, k,
+                ),
                 Skeleton::Rows => crate::kernels_cuda::linear::gemv::gemm_rows(
                     ctx,
                     epi,
@@ -1553,6 +1549,11 @@ impl RowLeg {
     }
 }
 
+/// The most rows the multi-row gemv skeleton holds (1..=8, covering
+/// speculative verify windows and small-batch decode with full multi-part
+/// epilogue fusion).
+pub const GEMV_M: u32 = 8;
+
 /// The most rows the few-rows skeleton holds.
 pub const ROWS_M: u32 = 16;
 
@@ -1653,5 +1654,222 @@ mod tests {
             bias.planes(&[In::column(64).i32()], &[128], 8, None)
                 .is_err()
         );
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[test]
+    fn multi_row_gemv_matches_reference_for_store_and_multipart_swiglu() {
+        use poem_loop::Unary;
+
+        if !crate::device::ctx::present() {
+            return;
+        }
+        let dev = crate::device::ctx::Context::bind(0, None).expect("bind cuda device");
+        let tuning = dev.ctx().tuning();
+
+        // Two-part SwiGLU epilogue (P = 2): silu(part0) * part1.
+        let swiglu = ruled(
+            Layout::Packed(2),
+            Region {
+                width: RULE_WIDTH,
+                params: vec![Shape::Row, Shape::Row],
+                ops: vec![
+                    Op::Unary(Unary::Neg, 0),    // 2: -p0
+                    Op::Unary(Unary::Exp, 2),    // 3: exp(-p0)
+                    Op::Const(poem_loop::Literal::F32(1.0)), // 4: 1.0
+                    Op::Binary(Binary::Add, 3, 4), // 5: 1 + exp(-p0)
+                    Op::Unary(Unary::Recip, 5),  // 6: sigmoid(p0)
+                    Op::Binary(Binary::Mul, 0, 6), // 7: silu(p0)
+                    Op::Binary(Binary::Mul, 7, 1), // 8: silu(p0) * p1
+                ],
+                results: vec![8],
+                rounds: vec![(8, Dtype::Bf16)],
+            },
+            vec![],
+        );
+        assert_eq!(swiglu.parts(), 2);
+        let store = Epilogue::store();
+
+        assert!(Skeleton::Gemv.covers(swiglu, 2, 256, 128, &tuning));
+        assert!(Skeleton::Gemv.covers(swiglu, GEMV_M as i32, 256, 128, &tuning));
+        assert!(!Skeleton::Gemv.covers(swiglu, GEMV_M as i32 + 1, 256, 128, &tuning));
+
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let lsb = (bits >> 16) & 1;
+            ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+        };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
+        let bf16_bytes = |v: &[u16]| -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        };
+        let bytes_to_bf16 = |b: &[u8]| -> Vec<u16> {
+            b.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+
+        let k: usize = 256;
+        // Test both narrow (split-K) and wide (non-split-K) column counts.
+        let splitk_n = (tuning.gemv_splitk_max_n() as usize).min(64).max(8);
+        let wide_n = tuning.gemv_splitk_max_n() as usize + 128;
+
+        for &n in &[splitk_n, wide_n] {
+            for &m in &[2usize, 3, 4, 5, 8] {
+                let mut act_bf16 = vec![0u16; m * k];
+                for r in 0..m {
+                    for c in 0..k {
+                        let v = (((r * 131 + c * 17 + 7) % 97) as f32 - 48.0) * 0.02;
+                        act_bf16[r * k + c] = f32_to_bf16(v);
+                    }
+                }
+                let mut w_bf16 = vec![0u16; 2 * n * k];
+                for p in 0..2 {
+                    for row in 0..n {
+                        for c in 0..k {
+                            let v = (((p * 313 + row * 29 + c * 11 + 3) % 89) as f32 - 44.0) * 0.02;
+                            w_bf16[(p * n + row) * k + c] = f32_to_bf16(v);
+                        }
+                    }
+                }
+
+                let mut act_buf = crate::device::alloc::Buffer::zeroed(act_bf16.len() * 2).unwrap();
+                let mut w_buf = crate::device::alloc::Buffer::zeroed(w_bf16.len() * 2).unwrap();
+                let out_buf = crate::device::alloc::Buffer::zeroed(m * n * 2).unwrap();
+                act_buf.write(0, &bf16_bytes(&act_bf16)).unwrap();
+                w_buf.write(0, &bf16_bytes(&w_bf16)).unwrap();
+
+                // 1) Plain store (P = 1)
+                Skeleton::Gemv
+                    .fire(
+                        dev.ctx(),
+                        store,
+                        w_buf.ptr(),
+                        act_buf.ptr(),
+                        &[],
+                        &[out_buf.ptr()],
+                        None,
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                    )
+                    .expect("multi-row gemv store");
+                crate::device::ctx::sync(dev.stream()).unwrap();
+                let mut got_bytes = vec![0u8; m * n * 2];
+                out_buf.read(0, &mut got_bytes).unwrap();
+                let got = bytes_to_bf16(&got_bytes);
+                for r in 0..m {
+                    for col in 0..n {
+                        let mut acc = 0.0f32;
+                        for c in 0..k {
+                            acc += bf16_to_f32(w_bf16[col * k + c])
+                                * bf16_to_f32(act_bf16[r * k + c]);
+                        }
+                        let g = bf16_to_f32(got[r * n + col]);
+                        let diff = (g - acc).abs();
+                        assert!(
+                            diff <= acc.abs() * 0.01 + 1e-2,
+                            "store mismatch m={m} n={n} r={r} col={col}: got={g} exp={acc}"
+                        );
+                    }
+                }
+
+                // 2) Multi-part SwiGLU (P = 2)
+                Skeleton::Gemv
+                    .fire(
+                        dev.ctx(),
+                        swiglu,
+                        w_buf.ptr(),
+                        act_buf.ptr(),
+                        &[],
+                        &[out_buf.ptr()],
+                        None,
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                    )
+                    .expect("multi-row gemv swiglu");
+                crate::device::ctx::sync(dev.stream()).unwrap();
+                out_buf.read(0, &mut got_bytes).unwrap();
+                let got = bytes_to_bf16(&got_bytes);
+                for r in 0..m {
+                    for col in 0..n {
+                        let mut p0 = 0.0f32;
+                        let mut p1 = 0.0f32;
+                        for c in 0..k {
+                            let x = bf16_to_f32(act_bf16[r * k + c]);
+                            p0 += bf16_to_f32(w_bf16[col * k + c]) * x;
+                            p1 += bf16_to_f32(w_bf16[(n + col) * k + c]) * x;
+                        }
+                        let p0_r = bf16_to_f32(f32_to_bf16(p0));
+                        let p1_r = bf16_to_f32(f32_to_bf16(p1));
+                        let exp = (p0_r / (1.0 + (-p0_r).exp())) * p1_r;
+                        let g = bf16_to_f32(got[r * n + col]);
+                        let diff = (g - exp).abs();
+                        assert!(
+                            diff <= exp.abs() * 0.015 + 1.5e-2,
+                            "swiglu mismatch m={m} n={n} r={r} col={col}: got={g} exp={exp}"
+                        );
+                    }
+                }
+
+                // 3) verify bit-exact per-row parity against m=1 gemv_skeleton / gemv_splitk_skeleton
+                //    for both P=1 Store and P=2 SwiGLU across narrow (split-K) and wide N.
+                for (tag, epi) in [("store", store), ("swiglu", swiglu)] {
+                    Skeleton::Gemv
+                        .fire(
+                            dev.ctx(),
+                            epi,
+                            w_buf.ptr(),
+                            act_buf.ptr(),
+                            &[],
+                            &[out_buf.ptr()],
+                            None,
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                        )
+                        .expect("multi-row gemv bit-exact check");
+                    crate::device::ctx::sync(dev.stream()).unwrap();
+                    out_buf.read(0, &mut got_bytes).unwrap();
+                    let got_multi = bytes_to_bf16(&got_bytes);
+
+                    let row_out_buf = crate::device::alloc::Buffer::zeroed(n * 2).unwrap();
+                    let mut row_bytes = vec![0u8; n * 2];
+                    for r in 0..m {
+                        let row_act_ptr = act_buf.ptr() + (r * k * 2) as u64;
+                        Skeleton::Gemv
+                            .fire(
+                                dev.ctx(),
+                                epi,
+                                w_buf.ptr(),
+                                row_act_ptr,
+                                &[],
+                                &[row_out_buf.ptr()],
+                                None,
+                                1,
+                                n as i32,
+                                k as i32,
+                            )
+                            .expect("m=1 gemv reference");
+                        crate::device::ctx::sync(dev.stream()).unwrap();
+                        row_out_buf.read(0, &mut row_bytes).unwrap();
+                        let got_single = bytes_to_bf16(&row_bytes);
+                        for col in 0..n {
+                            assert_eq!(
+                                got_multi[r * n + col],
+                                got_single[col],
+                                "gemv_multi not bit-exact with m=1 gemv ({tag} m={m} n={n} r={r} col={col}): \
+                                 multi=0x{:04x} ({}) vs single=0x{:04x} ({})",
+                                got_multi[r * n + col],
+                                bf16_to_f32(got_multi[r * n + col]),
+                                got_single[col],
+                                bf16_to_f32(got_single[col]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

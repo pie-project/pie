@@ -329,11 +329,23 @@ const CELL_ALIGN: u64 = 64;
 
 impl Held {
     #[must_use]
-    pub fn of(channels: &[eta_compiler::codegen::launch::LaunchChannel]) -> Held {
+    pub fn of(
+        channels: &[eta_compiler::codegen::launch::LaunchChannel],
+        sink_planes: &[usize],
+    ) -> Held {
         let mut at = registry_bytes(channels.len()).next_multiple_of(CELL_ALIGN);
         let mut native_at = Vec::with_capacity(channels.len());
         let mut ring_bytes = Vec::with_capacity(channels.len());
-        for declared in channels {
+        for (idx, declared) in channels.iter().enumerate() {
+            // Sink-only adapter plane channels are read exclusively by the host
+            // adapter landing path (`adapter_of` -> `SlotRole::Adapter`) and never
+            // by any launched GPU stage kernel, so they require zero native ring
+            // storage in the instance's `SlotRole::Instance` or `SlotRole::Channel` item.
+            if sink_planes.contains(&idx) {
+                native_at.push(None);
+                ring_bytes.push(None);
+                continue;
+            }
             let shape = ChannelShape::of(declared);
             let bytes = shape.cell_bytes() as u64 * shape.ring();
             if declared.host_role == HostRole::None {
@@ -493,6 +505,7 @@ impl Rings {
             let own = place.rings.get(channel).copied().unwrap_or(0);
             cells.push(match self.held.native_at[channel] {
                 Some(at) => place.instance + at,
+                None if self.held.ring_bytes[channel].is_none() => 0,
                 None if self.shared_slab(channel).is_some() => 0,
                 None if own != 0 => own,
                 None => {
@@ -600,6 +613,14 @@ impl Rings {
 
     pub fn feed_address(&self, channel: usize, sequence: u64) -> Result<u64> {
         let shape = self.shape_of(channel)?;
+        if self.is_unbacked(channel) {
+            return Err(Fault::program(
+                "program::launch",
+                format!(
+                    "channel {channel} is a sink-only plane with no ring buffer; refusing feed read"
+                ),
+            ));
+        }
         if shape.dtype == Dtype::Bool {
             return Err(Fault::program(
                 "program::launch",
@@ -625,6 +646,15 @@ impl Rings {
             .and_then(|endpoint| endpoint.device_cells())
     }
 
+    /// Whether `channel` is a sink-only plane that reserves neither instance
+    /// nor channel ring storage (`cells[channel] == 0`) and therefore forbids
+    /// any host read/write or device ring copy.
+    #[must_use]
+    pub fn is_unbacked(&self, channel: usize) -> bool {
+        self.held.native_at.get(channel).copied().flatten().is_none()
+            && self.held.ring_bytes.get(channel).copied().flatten().is_none()
+    }
+
     pub fn write_cell(
         &mut self,
         channel: usize,
@@ -633,6 +663,14 @@ impl Rings {
         stream: *mut core::ffi::c_void,
     ) -> Result<()> {
         let shape = self.shape_of(channel)?;
+        if self.is_unbacked(channel) {
+            return Err(Fault::program(
+                "program::launch",
+                format!(
+                    "channel {channel} is a sink-only plane with no ring buffer; refusing host write"
+                ),
+            ));
+        }
         if native.len() != shape.cell_bytes() {
             return Err(Fault::program(
                 "program::launch",
@@ -676,11 +714,25 @@ impl Rings {
             return Ok(());
         }
         let at = (sequence % shape.ring()) * shape.cell_bytes() as u64;
+        if self.cells[channel] == 0 {
+            return Err(Fault::program(
+                "program::launch",
+                format!("channel {channel} has null device cell base 0; refusing ring write"),
+            ));
+        }
         crate::device::stage_raw(stream, self.cells[channel] + at, native)
     }
 
     pub fn read_cell(&self, channel: usize, sequence: u64) -> Result<Vec<u8>> {
         let shape = self.shape_of(channel)?;
+        if self.is_unbacked(channel) {
+            return Err(Fault::program(
+                "program::launch",
+                format!(
+                    "channel {channel} is a sink-only plane with no ring buffer; refusing host read"
+                ),
+            ));
+        }
         if let Some(endpoint) = self.endpoint(channel)
             && endpoint.role() == HostRole::None
         {
@@ -690,6 +742,12 @@ impl Rings {
             return wire_to_native(shape.dtype, shape.numel, &endpoint.read_cell(sequence));
         }
         let at = (sequence % shape.ring()) * shape.cell_bytes() as u64;
+        if self.cells[channel] == 0 {
+            return Err(Fault::program(
+                "program::launch",
+                format!("channel {channel} has null device cell base 0; refusing ring read"),
+            ));
+        }
         let mut out = vec![0u8; shape.cell_bytes()];
         crate::device::copy_d2h_on(
             self.stream as *mut core::ffi::c_void,
@@ -2556,5 +2614,63 @@ mod tests {
                 assert_eq!(back, bytes);
             }
         }
+    }
+
+    #[test]
+    fn sink_only_ring_refuses_host_write_read_and_feed() {
+        let channels = vec![
+            eta_compiler::codegen::launch::LaunchChannel {
+                id: 0,
+                shape: vec![4],
+                dtype: eta_ir::container::ChanDType::Concrete(Dtype::F32),
+                capacity: 1,
+                host_role: HostRole::Writer,
+                seeded: true,
+                ..eta_compiler::codegen::launch::LaunchChannel::default()
+            },
+            eta_compiler::codegen::launch::LaunchChannel {
+                id: 1,
+                shape: vec![4],
+                dtype: eta_ir::container::ChanDType::Concrete(Dtype::F32),
+                capacity: 1,
+                host_role: HostRole::Writer,
+                seeded: false,
+                ..eta_compiler::codegen::launch::LaunchChannel::default()
+            },
+        ];
+        let shapes: Vec<ChannelShape> = channels.iter().map(ChannelShape::of).collect();
+        let held = Held::of(&channels, &[0]);
+        let place = Place {
+            instance: 0x1000,
+            rings: vec![0, 0],
+        };
+        let mut rings = Rings {
+            cells: Vec::new(),
+            shapes,
+            endpoints: vec![None, None],
+            held,
+            registry: 0,
+            device: crate::kernels_cuda::runtime::channel::Rings::new(0, 0, 0, 0, 0),
+            stream: 0,
+        };
+        rings.rebase(&place).unwrap();
+        assert!(rings.is_unbacked(0));
+        assert!(!rings.is_unbacked(1));
+        assert_eq!(rings.cell_address(0, 0).unwrap(), 0);
+        assert_ne!(rings.cell_address(1, 0).unwrap(), 0);
+
+        let payload = vec![0u8; 16];
+        let err_w = rings
+            .write_cell(0, 0, &payload, core::ptr::null_mut())
+            .expect_err("sink-only plane must reject write_cell");
+        assert!(format!("{err_w}").contains("sink-only"), "{err_w}");
+        let err_r = rings
+            .read_cell(0, 0)
+            .expect_err("sink-only plane must reject read_cell");
+        assert!(format!("{err_r}").contains("sink-only"), "{err_r}");
+        let err_f = rings
+            .feed_address(0, 0)
+            .expect_err("sink-only plane must reject feed_address");
+        assert!(format!("{err_f}").contains("sink-only"), "{err_f}");
     }
 }

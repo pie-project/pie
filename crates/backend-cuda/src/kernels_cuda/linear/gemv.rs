@@ -8,29 +8,47 @@ use crate::kernels_cuda::linear::skeleton::{Epilogue, In, Paging};
 
 const GEMV: &str = "linear/gemv.cu";
 
-/// The gemv skeleton's kernel for `epi` over `n` columns, and whether it splits
-/// each column's K over a block (`kernel.gemv.splitk_max_n` columns at
-/// most) and its warps a block. `kernel.gemv.bf16`: Blackwell profiles pick
-/// `narrow`.
+/// The gemv skeleton's kernel for `epi` over `m` rows and `n` columns, and
+/// whether it splits each column's K over a block (`kernel.gemv.splitk_max_n`
+/// columns at most) and its warps a block. `kernel.gemv.bf16`: Blackwell
+/// profiles pick `narrow`.
 pub(crate) fn gemv_kernel(
     epi: &Epilogue,
+    m: i32,
     n: i32,
     tuning: &crate::kernels_cuda::tuning::Tuning,
 ) -> (&'static Kernel, bool, u32) {
     let narrow = tuning.gemv_narrow();
-    if n.unsigned_abs() <= tuning.gemv_splitk_max_n() {
-        let (class, warps) = if narrow { ("4, 2", 4) } else { ("8, 1", 8) };
-        (epi.kernel("gemv_splitk_skeleton", class), true, warps)
+    if m == 1 {
+        if n.unsigned_abs() <= tuning.gemv_splitk_max_n() {
+            let (class, warps) = if narrow { ("4, 2", 4) } else { ("8, 1", 8) };
+            (epi.kernel("gemv_splitk_skeleton", class), true, warps)
+        } else {
+            let class = if narrow { "4, 2" } else { "4, 4" };
+            (epi.kernel("gemv_skeleton", class), false, 4)
+        }
+    } else if n.unsigned_abs() <= tuning.gemv_splitk_max_n() {
+        let (warps, unroll) = if narrow { (4, 2) } else { (8, 1) };
+        (
+            epi.kernel("gemv_multi_splitk_skeleton", &format!("{m}, {warps}, {unroll}")),
+            true,
+            warps,
+        )
     } else {
-        let class = if narrow { "4, 2" } else { "4, 4" };
-        (epi.kernel("gemv_skeleton", class), false, 4)
+        let unroll = if narrow || m > 4 { 2 } else { 4 };
+        (
+            epi.kernel("gemv_multi_skeleton", &format!("{m}, 4, {unroll}")),
+            false,
+            4,
+        )
     }
 }
 
-/// `outs = epi(act . weight^T)` for one row on the gemv skeleton: a warp a
-/// column (each part's weight row in turn), or a block a column split over
-/// K up to `kernel.gemv.splitk_max_n` columns; `ins` the epilogue's inputs
-/// and `outs` its results, each `n` wide.
+/// `outs = epi(act . weight^T)` for `1..=GEMV_M` rows on the gemv skeleton:
+/// a warp a column (each part's weight row streamed once across all `m`
+/// activation rows), or a block a column split over K up to
+/// `kernel.gemv.splitk_max_n` columns; `ins` the epilogue's inputs and `outs`
+/// its results, each `m x n`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv(
     ctx: &Ctx,
@@ -40,14 +58,19 @@ pub fn gemv(
     ins: &[In],
     outs: &[u64],
     paging: Option<Paging>,
+    m: i32,
     n: i32,
     k: i32,
 ) -> Result<(), Error> {
     const OP: &str = "linear.gemv";
-    if n <= 0 || k <= 0 || k % 8 != 0 {
+    let most = crate::kernels_cuda::linear::skeleton::GEMV_M as i32;
+    if !(1..=most).contains(&m) || n <= 0 || k <= 0 || k % 8 != 0 {
         return Err(refuse(
             OP,
-            format!("needs n > 0 and k > 0 in whole eights, and was handed n={n}, k={k}"),
+            format!(
+                "needs 1..={most} rows, n > 0 and k > 0 in whole eights, and was handed \
+                 m={m}, n={n}, k={k}"
+            ),
         ));
     }
     for (address, what) in [(weight, "the weight"), (act, "the activation")] {
@@ -62,7 +85,7 @@ pub fn gemv(
     }
     let planes = epi.planes(ins, outs, n.unsigned_abs(), paging)?;
     let tuning = ctx.tuning();
-    let (kernel, split, warps) = gemv_kernel(epi, n, &tuning);
+    let (kernel, split, warps) = gemv_kernel(epi, m, n, &tuning);
     let grid = if split {
         n.unsigned_abs()
     } else {

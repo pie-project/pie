@@ -513,32 +513,19 @@ impl Run<'_> {
                         }
                     }
                 }
-                crate::kernels_cuda::ssm::gated_delta_chunked(
+                let mut y_t = self.tensor(*y);
+                self.gated_delta_chunked_with_tail(
                     self.ctx(),
                     self.ragged_lanes(*qkv),
                     self.tensor(*z),
                     self.tensor(*gates),
-                    &self.recurrent_absolute(*state),
+                    *state,
                     *k_heads,
                     *v_heads,
                     *k_dim,
                     *v_dim,
-                    &mut self.tensor(*y),
+                    &mut y_t,
                 )?;
-                if let Some(tail) = tail {
-                    crate::kernels_cuda::ssm::gated_delta_chunked(
-                        self.ctx(),
-                        self.ragged_lanes(*qkv),
-                        self.tensor(*z),
-                        self.tensor(*gates),
-                        &tail,
-                        *k_heads,
-                        *v_heads,
-                        *k_dim,
-                        *v_dim,
-                        &mut self.tensor(*y),
-                    )?;
-                }
                 self.gated_delta_tail(
                     self.tensor(*qkv),
                     self.tensor(*gates),
@@ -1571,42 +1558,25 @@ impl Run<'_> {
                 out
             }
         };
-        let z_ext = self.rs_extend(op, z, false)?;
+        // `gated_delta_chunked` ignores `z`; avoid launching a dead `rs_ext_gather` per layer.
+        let z_t = self.tensor(z);
         let csr = self.rs_ext_csr(op)?;
         let mut y_ext = self.rs_out(op, y)?;
-        let tail = self.recurrent_tail_absolute(state);
-        crate::kernels_cuda::ssm::gated_delta_chunked(
+        self.gated_delta_chunked_with_tail(
             self.rs_ext_ctx(op)?,
             RaggedTensor {
                 data: qkv_ext,
                 indptr: csr,
             },
-            z_ext,
+            z_t,
             gates_ext,
-            &self.recurrent_absolute(state),
+            state,
             k_heads,
             v_heads,
             k_dim,
             v_dim,
             &mut y_ext,
         )?;
-        if let Some(tail) = tail {
-            crate::kernels_cuda::ssm::gated_delta_chunked(
-                self.rs_ext_ctx(op)?,
-                RaggedTensor {
-                    data: qkv_ext,
-                    indptr: csr,
-                },
-                z_ext,
-                gates_ext,
-                &tail,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                &mut y_ext,
-            )?;
-        }
         self.gated_delta_tail(
             qkv_ext,
             gates_ext,
@@ -1619,6 +1589,56 @@ impl Run<'_> {
         self.rs_land(op, y_ext, y)?;
         self.rs_layer_done();
         Ok(())
+    }
+
+    /// Runs `gated_delta_chunked` for both non-extended verify/replay and
+    /// extended replay paths. Forces `fused_decay = true` (matching
+    /// `gdn_step_carried`'s single-round FP32 state update and reduction order)
+    /// for buffered/verify/replay passes (`rs_planes`, `commit_len`, `begin_at`,
+    /// or short verify rows `<= 8`), leaving long plain prefills untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_delta_chunked_with_tail(
+        &self,
+        ctx: &crate::kernels_cuda::jit::Ctx,
+        qkv: RaggedTensor,
+        z: crate::kernels_cuda::Tensor,
+        gates: crate::kernels_cuda::Tensor,
+        state: ValueId,
+        k_heads: u32,
+        v_heads: u32,
+        k_dim: u32,
+        v_dim: u32,
+        y: &mut crate::kernels_cuda::Tensor,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        let mut pool = self.recurrent_absolute(state);
+        let tail_opt = self.recurrent_tail_absolute(state);
+        let match_carried = self.rs_planes().is_some()
+            || !pool.commit_len.is_absent()
+            || !pool.begin_at.is_absent()
+            || tail_opt.is_some()
+            || y.rows <= 8;
+        if match_carried {
+            pool.fused_decay = true;
+        }
+        let tail = tail_opt.map(|mut t| {
+            if match_carried {
+                t.fused_decay = true;
+            }
+            t
+        });
+        crate::kernels_cuda::ssm::gated_delta_chunked_with_tail(
+            ctx,
+            qkv,
+            z,
+            gates,
+            &pool,
+            tail.as_ref(),
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            y,
+        )
     }
 
     /// A Mamba-2 layer over extended rows: the conv landed `xbc`'s

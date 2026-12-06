@@ -381,9 +381,12 @@ fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
         }
         let (dim, w) = match form(trace, v)? {
             Form::Rows { dim, width } => (Some(dim), width),
-            // a head's weight, every head reading it, is narrower than the
-            // row; a row's own width is its outputs'
-            Form::Shared { .. } | Form::One | Form::Each | Form::Table { .. } => continue,
+            // a head's weight or 1D broadcast intermediate, every head reading
+            // it, is narrower than the row; only inputs may be Shared/One/Table
+            // because a SynthRegion's outputs are always `Out::Rows`.
+            Form::Shared { .. } | Form::One | Form::Table { .. } if !output => continue,
+            Form::Shared { .. } | Form::One | Form::Table { .. } => return None,
+            Form::Each => continue,
         };
         if width.is_some_and(|held| held != w) {
             return None;
@@ -674,8 +677,8 @@ pub(super) fn form(trace: &Trace, v: ValueId) -> Option<Form> {
         return None;
     }
     match (shape.as_slice(), &decl.def) {
-        ([Dim::Const(1)], Def::Weight(_)) => Some(Form::One),
-        ([Dim::Const(width)], Def::Weight(_)) => Some(Form::Shared { width: *width }),
+        ([Dim::Const(1)], _) => Some(Form::One),
+        ([Dim::Const(width)], _) => Some(Form::Shared { width: *width }),
         (_, Def::Weight(_)) => decl
             .ty
             .table_shape()
@@ -920,6 +923,9 @@ impl Escapes {
         for (at, node) in (0u32..).zip(&trace.nodes) {
             ins.clear();
             node.op.inputs(&mut ins);
+            if let Some(extra) = poem_ir::cover::implicit_runtime_input(trace, &node.op) {
+                ins.push(extra);
+            }
             for v in &ins {
                 readers[v.0 as usize].push(at);
             }

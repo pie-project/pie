@@ -651,8 +651,9 @@ pub(crate) fn regions_launching_schedules(
 mod tests {
     use super::*;
 
-    /// The lattice keys the classes a plain request lands in; one only an
-    /// adapted request lands in stays out of it and is stated eager.
+    /// Pure adapted classes (`adapter_only`) are keyed in `plain_of` for CUDA
+    /// graph capture, while compound adapted classes (e.g., adapted + media or
+    /// adapted + scores) stay out of `plain_of` and remain stated eager.
     #[test]
     fn a_class_only_adapted_requests_land_in_is_eager_and_not_keyed() {
         let landing = vec![
@@ -660,12 +661,14 @@ mod tests {
             vec![poem_ir::Request::new(1, false).adapted(true)],
             vec![poem_ir::Request::new(4, false)],
             vec![poem_ir::Request::new(4, false).adapted(true)],
+            vec![poem_ir::Request::new(4, false).adapted(true).with_media(true)],
             Vec::new(),
         ];
         let keyed = plain_of(&landing, &[]);
         assert!(keyed.contains(0) && keyed.contains(2));
-        assert!(!keyed.contains(1) && !keyed.contains(3));
-        assert_eq!(adapted_of(&landing).iter().collect::<Vec<_>>(), vec![1, 3]);
+        assert!(keyed.contains(1) && keyed.contains(3));
+        assert!(!keyed.contains(4));
+        assert_eq!(adapted_of(&landing).iter().collect::<Vec<_>>(), vec![1, 3, 4]);
     }
 
     #[test]

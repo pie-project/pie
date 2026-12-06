@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, anyhow};
 use client::{ClientMessage, ServerMessage};
@@ -15,7 +15,7 @@ use tarpc::serde_transport::tcp;
 #[cfg(unix)]
 use tarpc::serde_transport::unix;
 use tarpc::server::{BaseChannel, Channel};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Notify, mpsc};
 
 /// The room a pushed message's envelope (its request id, the chunk wrapper,
 /// the codec's framing) takes beside its payload in one link frame: a
@@ -77,7 +77,7 @@ pub async fn connect_gateway(addr: &str, worker_id: WorkerId) -> Result<GatewayL
     let alive_task = tokio::spawn(keep_alive(gateway.clone(), worker_id));
     let server = WorkerControlServer {
         worker_id,
-        gateway,
+        gateway: TokenSink::Rpc(gateway),
         sessions: Arc::new(SessionRegistry::default()),
     };
     let serve_task = tokio::spawn(
@@ -96,10 +96,14 @@ pub async fn connect_gateway(addr: &str, worker_id: WorkerId) -> Result<GatewayL
 
 /// Connects to an in-process gateway over `tarpc`'s unbounded memory channels
 /// (zero TCP syscalls, zero MessagePack framing, identical lifecycle).
+/// When `direct_sessions` is supplied (standalone `pie serve`), token delivery
+/// calls `gateway::Sessions::feed_from` directly in-process, bypassing per-frame
+/// `tarpc` RPC spans, timers, and `tokio::spawn` overhead.
 pub async fn connect_inproc_gateway(
     server_half: WorkerControlServerChannel,
     gateway: GatewayInboundClient,
     worker_id: WorkerId,
+    #[cfg(feature = "standalone")] direct_sessions: Option<gateway::session::Sessions>,
 ) -> Result<GatewayLink> {
     gateway
         .register(tarpc::context::current(), worker_id)
@@ -108,9 +112,19 @@ pub async fn connect_inproc_gateway(
     tracing::info!(%worker_id, "worker registered with in-proc gateway");
 
     let alive_task = tokio::spawn(keep_alive(gateway.clone(), worker_id));
+    #[cfg(feature = "standalone")]
+    let sink = match direct_sessions {
+        Some(sessions) => TokenSink::Direct {
+            sessions,
+            worker_id,
+        },
+        None => TokenSink::Rpc(gateway),
+    };
+    #[cfg(not(feature = "standalone"))]
+    let sink = TokenSink::Rpc(gateway);
     let server = WorkerControlServer {
         worker_id,
-        gateway,
+        gateway: sink,
         sessions: Arc::new(SessionRegistry::default()),
     };
     let serve_task = tokio::spawn(
@@ -271,9 +285,68 @@ fn canonical_addr(addr: &str) -> String {
 }
 
 #[derive(Clone)]
+enum TokenSink {
+    Rpc(GatewayInboundClient),
+    #[cfg(feature = "standalone")]
+    Direct {
+        sessions: gateway::session::Sessions,
+        worker_id: WorkerId,
+    },
+}
+
+impl TokenSink {
+    async fn push_one(&self, req_id: ReqId, chunk: Tokens) -> Result<Control, tarpc::client::RpcError> {
+        match self {
+            TokenSink::Rpc(gw) => gw
+                .push_tokens(fabric::gateway::until_link_lost(), req_id, chunk)
+                .await,
+            #[cfg(feature = "standalone")]
+            TokenSink::Direct {
+                sessions,
+                worker_id,
+            } => Ok(sessions.feed_from(req_id, chunk, Some(*worker_id)).await),
+        }
+    }
+
+    async fn push_batch(
+        &self,
+        req_id: ReqId,
+        mut chunks: Vec<Tokens>,
+    ) -> Result<Control, tarpc::client::RpcError> {
+        if chunks.len() == 1 {
+            return self.push_one(req_id, chunks.pop().unwrap()).await;
+        }
+        match self {
+            TokenSink::Rpc(gw) => gw
+                .push_tokens_batch(fabric::gateway::until_link_lost(), req_id, chunks)
+                .await,
+            #[cfg(feature = "standalone")]
+            TokenSink::Direct {
+                sessions,
+                worker_id,
+            } => Ok(sessions
+                .feed_batch_from(req_id, chunks, Some(*worker_id))
+                .await),
+        }
+    }
+
+    async fn started(&self, req_id: ReqId) {
+        match self {
+            TokenSink::Rpc(gw) => {
+                let _ = gw.started(fabric::gateway::until_link_lost(), req_id).await;
+            }
+            #[cfg(feature = "standalone")]
+            TokenSink::Direct { sessions, .. } => {
+                sessions.started(req_id);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct WorkerControlServer {
     worker_id: WorkerId,
-    gateway: GatewayInboundClient,
+    gateway: TokenSink,
     sessions: Arc<SessionRegistry>,
 }
 
@@ -376,15 +449,18 @@ impl WorkerControl for WorkerControlServer {
     }
 
     async fn cancel(self, _: tarpc::context::Context, req_id: ReqId) {
-        let session = self.sessions.active.lock().await.get(&req_id).copied();
+        let session = self.sessions.active.lock().unwrap().get(&req_id).copied();
         if let Some(session) = session
-            && let Some(handle) = self.sessions.sessions.lock().await.get(&session)
+            && let Some(notify) = self
+                .sessions
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&session)
+                .and_then(|handle| handle.cancels.lock().unwrap().get(&req_id).cloned())
         {
-            let notify = handle.cancels.lock().await.get(&req_id).cloned();
-            if let Some(notify) = notify {
-                notify.notify_one();
-                tracing::debug!(%req_id, %session, "reverse cancel signalled");
-            }
+            notify.notify_one();
+            tracing::debug!(%req_id, %session, "reverse cancel signalled");
         }
     }
 
@@ -394,17 +470,17 @@ impl WorkerControl for WorkerControlServer {
         req_id: ReqId,
         executors: Vec<WorkerId>,
     ) {
-        let session = self.sessions.active.lock().await.get(&req_id).copied();
+        let session = self.sessions.active.lock().unwrap().get(&req_id).copied();
         let Some(session) = session else {
             return;
         };
-        let routes = match self.sessions.sessions.lock().await.get(&session) {
+        let routes = match self.sessions.sessions.lock().unwrap().get(&session) {
             Some(handle) => handle.routes.clone(),
             None => return,
         };
         let pid = routes
             .lock()
-            .await
+            .unwrap()
             .by_pid
             .iter()
             .find(|(_, req)| **req == req_id)
@@ -430,7 +506,7 @@ impl WorkerControl for WorkerControlServer {
             .sessions
             .sessions
             .lock()
-            .await
+            .unwrap()
             .remove(&session)
             .is_some()
         {
@@ -470,7 +546,7 @@ impl WorkerControlServer {
         tenant: &TenantId,
         user: &str,
     ) -> Result<mpsc::Sender<Request>> {
-        let mut map = self.sessions.sessions.lock().await;
+        let mut map = self.sessions.sessions.lock().unwrap();
         if let Some(handle) = map.get(&session)
             && !handle.turns.is_closed()
         {
@@ -574,7 +650,7 @@ impl TurnRoutes {
 async fn session_driver(
     session: SessionId,
     client_id: ClientId,
-    gateway: GatewayInboundClient,
+    gateway: TokenSink,
     mut turns: mpsc::Receiver<Request>,
     cancels: Arc<Mutex<HashMap<ReqId, Arc<Notify>>>>,
     routes: Arc<Mutex<TurnRoutes>>,
@@ -598,12 +674,12 @@ async fn session_driver(
         let req_id = req.req_id;
         let corr = corr_id_of(&req.message);
         let binding = ProcBinding::of(&req.message);
-        let inbox = routes.lock().await.open(req_id, corr, &binding);
+        let inbox = routes.lock().unwrap().open(req_id, corr, &binding);
 
         let cancel = Arc::new(Notify::new());
-        cancels.lock().await.insert(req_id, cancel.clone());
+        cancels.lock().unwrap().insert(req_id, cancel.clone());
         if let Some(reg) = registry.upgrade() {
-            reg.active.lock().await.insert(req_id, session);
+            reg.active.lock().unwrap().insert(req_id, session);
         }
 
         let mut message = req.message;
@@ -628,10 +704,10 @@ async fn session_driver(
                 client_id, &gateway, &cancel, req_id, fed, corr, binding, inbox,
             )
             .await;
-            routes.lock().await.close(req_id);
-            cancels.lock().await.remove(&req_id);
+            routes.lock().unwrap().close(req_id);
+            cancels.lock().unwrap().remove(&req_id);
             if let Some(reg) = registry.upgrade() {
-                reg.active.lock().await.remove(&req_id);
+                reg.active.lock().unwrap().remove(&req_id);
             }
             if let TurnEnd::LinkGone = outcome {
                 let _ = link_gone_tx.send(());
@@ -645,7 +721,7 @@ async fn session_driver(
     running.shutdown().await;
     runtime::server::close_session(client_id);
     if let Some(reg) = registry.upgrade() {
-        reg.sessions.lock().await.remove(&session);
+        reg.sessions.lock().unwrap().remove(&session);
     }
     tracing::debug!(%session, "session driver exited");
 }
@@ -666,7 +742,7 @@ async fn message_router(client_id: ClientId, routes: Arc<Mutex<TurnRoutes>>) {
         };
         for msg in msgs {
             let inbox = {
-                let mut routes = routes.lock().await;
+                let mut routes = routes.lock().unwrap();
                 match routes.target(&msg) {
                     Some(req_id) => routes.inboxes.get(&req_id).cloned(),
                     None => {
@@ -709,7 +785,7 @@ fn feed_turn(client_id: ClientId, req_id: ReqId, message: ClientMessage) -> Fed 
 )]
 async fn run_turn(
     client_id: ClientId,
-    gateway: &GatewayInboundClient,
+    gateway: &TokenSink,
     cancel: &Notify,
     req_id: ReqId,
     fed: Fed,
@@ -743,15 +819,18 @@ async fn run_turn(
         armed = true;
     }
 
+    let mut pending_next: Option<ServerMessage> = None;
+
     loop {
-        tokio::select! {
-            fired = async { start.as_mut().expect("armed").await }, if start.is_some() => {
-                start = None;
-                if fired.is_ok() {
-                    let _ = gateway.started(fabric::gateway::until_link_lost(), req_id).await;
-                }
-            }
-            _ = cancel.notified() => {
+        let first = if let Some(msg) = pending_next.take() {
+            // Check cancel before flushing a leftover message from a prior
+            // budget-split batch so cancellation is never delayed by one batch.
+            let cancelled = tokio::select! {
+                biased;
+                _ = cancel.notified() => true,
+                () = std::future::ready(()) => false,
+            };
+            if cancelled {
                 tracing::debug!(%req_id, "turn cancelled");
                 match (&process_id, corr) {
                     (Some(pid), _) => {
@@ -762,43 +841,136 @@ async fn run_turn(
                 }
                 return TurnEnd::Aborted;
             }
-            msg = inbox.recv() => {
-                let Some(msg) = msg else {
-                    return TurnEnd::Aborted;
-                };
-                let msg = within_link(msg, LINK_MAX_FRAME_BYTES - LINK_HEADROOM_BYTES);
-                let terminal = turn_terminal(&msg, corr, proc_launch, &mut process_id);
-                if !armed && let Some(rx) = arm(&process_id) {
-                    start = Some(rx);
-                    armed = true;
+            msg
+        } else {
+            tokio::select! {
+                fired = async { start.as_mut().expect("armed").await }, if start.is_some() => {
+                    start = None;
+                    if fired.is_ok() {
+                        gateway.started(req_id).await;
+                    }
+                    continue;
                 }
-                match gateway.push_tokens(fabric::gateway::until_link_lost(), req_id, Tokens::Chunk(msg)).await {
-                    Ok(Control::Continue) => {}
-                    Ok(Control::Abort) => {
-                        tracing::debug!(%req_id, "gateway piggybacked abort");
-                        if let Some(pid) = &process_id {
+                _ = cancel.notified() => {
+                    tracing::debug!(%req_id, "turn cancelled");
+                    match (&process_id, corr) {
+                        (Some(pid), _) => {
                             let _ = runtime::server::send_client_message(client_id, terminate(pid));
                         }
-                        return TurnEnd::Aborted;
+                        (None, Some(corr)) => runtime::server::forget_frame(client_id, corr),
+                        (None, None) => {}
                     }
-                    Err(e) => {
-                        tracing::warn!(%req_id, error = %e, "push_tokens transport error");
-                        return TurnEnd::LinkGone;
-                    }
+                    return TurnEnd::Aborted;
                 }
-                if terminal {
-                    return push_eos(gateway, req_id).await;
+                msg = inbox.recv() => {
+                    let Some(first) = msg else {
+                        return TurnEnd::Aborted;
+                    };
+                    first
                 }
             }
+        };
+
+        // Drain additional already-queued messages bounded by both count (<= 32)
+        // and total wire byte budget so one RPC can never exceed LINK_MAX_FRAME_BYTES.
+        let budget = LINK_MAX_FRAME_BYTES - LINK_HEADROOM_BYTES;
+        let (drained, overflow) = drain_batch(first, &mut inbox, 32, budget);
+        pending_next = overflow;
+
+        let mut batch = Vec::with_capacity(drained.len() + 1);
+        let mut terminal = false;
+        for msg in drained {
+            let is_term = turn_terminal(&msg, corr, proc_launch, &mut process_id);
+            if !armed && let Some(rx) = arm(&process_id) {
+                start = Some(rx);
+                armed = true;
+            }
+            batch.push(Tokens::Chunk(msg));
+            if is_term {
+                batch.push(Tokens::Eos);
+                terminal = true;
+                pending_next = None;
+                break;
+            }
+        }
+        match gateway.push_batch(req_id, batch).await {
+            Ok(Control::Continue) => {}
+            Ok(Control::Abort) => {
+                tracing::debug!(%req_id, "gateway piggybacked abort");
+                if !terminal && let Some(pid) = &process_id {
+                    let _ = runtime::server::send_client_message(client_id, terminate(pid));
+                }
+                return TurnEnd::Aborted;
+            }
+            Err(e) => {
+                tracing::warn!(%req_id, error = %e, "push_tokens transport error");
+                return TurnEnd::LinkGone;
+            }
+        }
+        if terminal {
+            return TurnEnd::Done;
         }
     }
 }
 
-async fn push_eos(gateway: &GatewayInboundClient, req_id: ReqId) -> TurnEnd {
-    match gateway
-        .push_tokens(fabric::gateway::until_link_lost(), req_id, Tokens::Eos)
-        .await
-    {
+fn estimated_wire_bytes(msg: &ServerMessage) -> usize {
+    const PER_MSG_OVERHEAD: usize = 128;
+    match msg {
+        ServerMessage::Response { result, .. } => PER_MSG_OVERHEAD + result.len(),
+        ServerMessage::ProcessEvent {
+            process_id,
+            event,
+            value,
+        } => PER_MSG_OVERHEAD + process_id.len() + event.len() + value.len(),
+        ServerMessage::File {
+            process_id,
+            file_hash,
+            chunk_data,
+            name,
+            ..
+        } => {
+            PER_MSG_OVERHEAD
+                + process_id.len()
+                + file_hash.len()
+                + chunk_data.len()
+                + name.as_ref().map_or(0, String::len)
+        }
+    }
+}
+
+/// Drains `first` plus any already-queued messages from `inbox` into a batch
+/// capped by both `max_count` and `max_bytes`. Any message whose addition would
+/// exceed `max_bytes` is returned as `Some(overflow)` to lead the next batch.
+fn drain_batch(
+    first: ServerMessage,
+    inbox: &mut mpsc::Receiver<ServerMessage>,
+    max_count: usize,
+    max_bytes: usize,
+) -> (Vec<ServerMessage>, Option<ServerMessage>) {
+    let first = within_link(first, max_bytes);
+    let mut total_bytes = estimated_wire_bytes(&first);
+    let mut batch = Vec::with_capacity(4);
+    batch.push(first);
+    let mut overflow = None;
+
+    while batch.len() < max_count {
+        let Ok(raw) = inbox.try_recv() else {
+            break;
+        };
+        let msg = within_link(raw, max_bytes);
+        let msg_bytes = estimated_wire_bytes(&msg);
+        if total_bytes.saturating_add(msg_bytes) > max_bytes {
+            overflow = Some(msg);
+            break;
+        }
+        total_bytes += msg_bytes;
+        batch.push(msg);
+    }
+    (batch, overflow)
+}
+
+async fn push_eos(gateway: &TokenSink, req_id: ReqId) -> TurnEnd {
+    match gateway.push_one(req_id, Tokens::Eos).await {
         Ok(_) => TurnEnd::Done,
         Err(e) => {
             tracing::warn!(%req_id, error = %e, "push Eos transport error");
@@ -1018,5 +1190,30 @@ mod handle_turn_tests {
         assert_eq!(process, None, "a refusal names no process");
         assert!(!turn_terminal(&reply(true), Some(3), true, &mut process));
         assert_eq!(process.as_deref(), Some("why, or an id"));
+    }
+
+    #[test]
+    fn drain_batch_caps_total_wire_bytes_and_preserves_overflow() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mk = |n: usize| ServerMessage::ProcessEvent {
+            process_id: "p".to_string(),
+            event: "message".to_string(),
+            value: "a".repeat(n),
+        };
+        // Each 600-byte payload has estimated_wire_bytes = 128 + 1 + 7 + 600 = 736 bytes.
+        // Under a 1600-byte budget, at most 2 fit (1472 <= 1600), and the 3rd overflows
+        // cleanly without being lost.
+        tx.try_send(mk(600)).unwrap();
+        tx.try_send(mk(600)).unwrap();
+        tx.try_send(mk(600)).unwrap();
+        let first = rx.try_recv().unwrap();
+        let (batch1, overflow1) = drain_batch(first, &mut rx, 32, 1600);
+        assert_eq!(batch1.len(), 2);
+        let bytes1: usize = batch1.iter().map(estimated_wire_bytes).sum();
+        assert!(bytes1 <= 1600, "batch exceeded wire byte budget: {bytes1}");
+        let overflow1 = overflow1.expect("3rd message must overflow to next batch");
+        let (batch2, overflow2) = drain_batch(overflow1, &mut rx, 32, 1600);
+        assert_eq!(batch2.len(), 1);
+        assert!(overflow2.is_none());
     }
 }

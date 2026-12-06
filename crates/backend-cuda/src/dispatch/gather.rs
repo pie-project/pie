@@ -20,7 +20,15 @@ fn gather_comm_rank(
 
 impl DispatchGather for Run<'_> {
     fn dispatch(&mut self, op: &Gather) -> Result<(), KernelError> {
-        self.gather(op).map_err(crate::error::kernel)
+        use poem_ir::Operands;
+        let mut outputs = Vec::new();
+        op.outputs(&mut outputs);
+        let ran = if outputs.first().is_some_and(|out| self.scaled_shaped(*out)) {
+            self.unseated_mut(|this| this.gather(op))
+        } else {
+            self.gather(op)
+        };
+        ran.map_err(crate::error::kernel)
     }
 }
 

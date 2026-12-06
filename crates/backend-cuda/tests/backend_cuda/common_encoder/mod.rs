@@ -475,6 +475,7 @@ impl Rig {
                 capacity: 2,
                 extern_name: Vec::new(),
                 slots: Vec::new(),
+                chunks: None,
             },
         );
         id

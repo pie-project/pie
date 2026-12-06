@@ -347,14 +347,23 @@ impl Launch {
         };
         // Each frame the session passes on is kept as it goes, so a turn
         // moved while running goes on after exactly what the client has.
-        let (kept, base) = (self.kept.clone(), Arc::clone(&self.input));
-        let resume = Resume(Arc::new(move |value: &str| {
-            let mut kept = kept.lock().unwrap();
-            kept.note(value);
-            let mut input = (*base).clone();
-            input["continuation"] = kept.continuation()?;
-            Some(input.to_string())
-        }));
+        // `note` runs outside the gateway's global `turns` mutex without
+        // cloning/serializing the request; `build` materializes the resumed
+        // input lazily only if the turn actually migrates.
+        let kept_note = self.kept.clone();
+        let kept_build = self.kept.clone();
+        let base = Arc::clone(&self.input);
+        let resume = Resume::lazy(
+            move |value: &str| {
+                kept_note.lock().unwrap().note(value);
+            },
+            move || {
+                let continuation = kept_build.lock().unwrap().continuation()?;
+                let mut input = (*base).clone();
+                input["continuation"] = continuation;
+                Some(input.to_string())
+            },
+        );
         let turn = TurnInput {
             message: ClientMessage::LaunchProcess {
                 corr_id: CORR,
@@ -392,27 +401,38 @@ struct Kept {
     frames: u64,
 }
 
+#[derive(serde::Deserialize)]
+struct ContinuationEnvelope<'a> {
+    #[serde(borrow)]
+    continuation: Option<ContinuationSlice<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ContinuationSlice<'a> {
+    #[serde(borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    tokens: Vec<u64>,
+}
+
 impl Kept {
     /// One frame the client is sent: what its `continuation` covers.
+    /// Deserializes only the `continuation` field (skipping `data` without
+    /// building a `serde_json::Value` tree).
     fn note(&mut self, value: &str) {
         self.frames += 1;
-        let Some(covers) = serde_json::from_str::<Value>(value)
-            .ok()
-            .and_then(|v| v.get("continuation").cloned())
-        else {
+        let Ok(env) = serde_json::from_str::<ContinuationEnvelope<'_>>(value) else {
             return;
         };
-        if let Some(id) = covers.get("id").and_then(Value::as_str) {
-            self.id = Some(id.to_string());
+        let Some(covers) = env.continuation else {
+            return;
+        };
+        if let Some(id) = covers.id
+            && self.id.as_deref() != Some(id.as_ref())
+        {
+            self.id = Some(id.into_owned());
         }
-        self.tokens.extend(
-            covers
-                .get("tokens")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_u64),
-        );
+        self.tokens.extend(covers.tokens);
     }
 
     /// The input's `continuation`, once a frame has named the id.
@@ -595,38 +615,56 @@ fn error_response(value: &str) -> Response {
     error_body(StatusCode::INTERNAL_SERVER_ERROR, value)
 }
 
-/// One `message` value as the client sees it: its `continuation` taken off.
-fn client_frame(value: &str) -> Event {
-    if let Ok(mut v) = serde_json::from_str::<Value>(value)
-        && v.as_object_mut()
-            .and_then(|o| o.remove("continuation"))
-            .is_some()
-    {
-        return frame(&v.to_string());
-    }
-    frame(value)
+#[derive(serde::Deserialize)]
+struct FastSseFrame {
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
 }
 
-/// One `message` value as an SSE frame.
-fn frame(value: &str) -> Event {
-    let Ok(v) = serde_json::from_str::<Value>(value) else {
+/// One `message` value as the client sees it: its `continuation` taken off,
+/// formatted directly as an SSE frame in a single pass.
+fn client_frame(value: &str) -> Event {
+    // Fast path for the common compat SSE envelope `{"event"?: ..., "data": "<str>", "continuation"?: ...}`:
+    // avoids building a `serde_json::Value` map and avoids a second serialize+reparse round-trip.
+    if let Ok(fast) = serde_json::from_str::<FastSseFrame>(value)
+        && let Some(data) = fast.data
+    {
+        let mut event = Event::default();
+        if let Some(name) = fast.event
+            && !name.contains(['\r', '\n'])
+        {
+            event = event.event(name);
+        }
+        return event.data(data);
+    }
+    // Fallback for non-string `data`, missing `data`, or non-object payloads:
+    // strip `continuation` and extract `event`/`data` in one `Value` pass.
+    let Ok(mut v) = serde_json::from_str::<Value>(value) else {
         return Event::default().data(value);
     };
-    let Some(object) = v.as_object() else {
+    let Some(object) = v.as_object_mut() else {
         return Event::default().data(value);
     };
+    let stripped = object.remove("continuation").is_some();
     let mut event = Event::default();
-    // axum splits data across lines but panics on a line break in a name.
     if let Some(name) = object.get("event").and_then(Value::as_str)
         && !name.contains(['\r', '\n'])
     {
         event = event.event(name);
     }
     match object.get("data") {
-        Some(Value::String(s)) => event.data(s),
+        Some(Value::String(s)) => event.data(s.as_str()),
         Some(data) => event.data(data.to_string()),
+        None if stripped => event.data(v.to_string()),
         None => event.data(value),
     }
+}
+
+#[cfg(test)]
+fn frame(value: &str) -> Event {
+    client_frame(value)
 }
 
 /// A streamed reply, frame by frame. If its worker is lost after the client
@@ -990,5 +1028,24 @@ mod tests {
         let mut props = faked();
         state_prompt("/v1/chat/completions", &json!({"messages": []}), &mut props);
         assert!(props.is_empty());
+    }
+
+    #[test]
+    fn kept_note_and_single_pass_client_frame_preserve_semantics() {
+        let mut kept = Kept::default();
+        let msg1 = r#"{"data":"{\"id\":\"cmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}","continuation":{"id":"cmpl-1","tokens":[10,20]}}"#;
+        let msg2 = r#"{"event":"delta","data":"world","continuation":{"id":"cmpl-1","tokens":[30]}}"#;
+        kept.note(msg1);
+        kept.note(msg2);
+        assert_eq!(
+            kept.continuation(),
+            Some(json!({"id": "cmpl-1", "tokens": [10, 20, 30], "frames": 2}))
+        );
+        // Verify fast-path and fallback paths produce valid SSE Events without panicking.
+        let _ = client_frame(msg1);
+        let _ = client_frame(msg2);
+        let _ = client_frame(r#"{"event":"bad\nname","data":{"obj":1},"continuation":{"id":"x","tokens":[]}}"#);
+        let _ = client_frame(r#"{"no_data":true,"continuation":{"id":"x","tokens":[]}}"#);
+        let _ = client_frame("raw plain text");
     }
 }

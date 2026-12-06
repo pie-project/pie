@@ -837,6 +837,43 @@ impl Shell {
                 at = Some(rung);
             }
         }
+        // Pure-adapted prefill and mixed fires arm at power-of-two octave rungs
+        // (`adapted_prefill_buckets`) to keep load-time arming compact; live
+        // pure-adapted non-decode fires pad up to the next octave rung and
+        // replay their recorded body there (all-decode adapted fires stay on
+        // their exact decode bucket with zero padding).
+        if forced.is_none()
+            && !self.budget.buckets.is_empty()
+            && !submitted.is_empty()
+            && submitted.iter().all(|lane| {
+                self.compiled
+                    .classes
+                    .class_of(lane.word)
+                    .is_some_and(|class| {
+                        self.tiers.plain.contains(class)
+                            && !self.landing[class].iter().any(poem_ir::Request::plain)
+                            && self.landing[class]
+                                .iter()
+                                .any(engine::load::armed::adapter_only)
+                    })
+            })
+        {
+            let all_decode = lane_rows.iter().all(|&r| r == 1)
+                && submitted.iter().all(|lane| {
+                    self.compiled
+                        .classes
+                        .class_of(lane.word)
+                        .is_some_and(|class| self.decoding.contains(class))
+                });
+            if !all_decode {
+                let rows = at.unwrap_or_else(|| lane_rows.iter().sum());
+                if let Some(rung) =
+                    super::arming::targets::adapted_prefill_bucket(&self.budget.buckets, rows)
+                {
+                    at = Some(rung);
+                }
+            }
+        }
         let composition = compose_axes_at(&self.compiled, &self.budgets, &submitted, at)?;
         let mut readout_rows: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut readout_first = vec![0u32; lanes.len()];
@@ -2054,8 +2091,28 @@ impl Shell {
             .buffers
             .as_ref()
             .is_some_and(|buffers| rs_replays.iter().any(|&replay| buffers.splits(replay)));
+        let rs_ext_total: u32 = composition
+            .lanes()
+            .iter()
+            .enumerate()
+            .map(|(fire_lane, row)| {
+                let r = if in_run(fire_lane) {
+                    rs_replays[fire_lane]
+                } else {
+                    0
+                };
+                r.saturating_add(row.rows)
+            })
+            .sum();
+        let rs_scan_until = self.device.ctx().tuning().ssm_gdn_scan_until();
         let rs_body = match self.arm_rs {
             armed if arming && armed.buffers() => armed,
+            _ if rs_extends
+                && rs_ext_total <= rs_scan_until
+                && composition.bucket() <= rs_scan_until =>
+            {
+                record::RsBody::ReplaysShort
+            }
             _ if rs_extends => record::RsBody::Replays,
             _ if rs_lands && rs_splits => record::RsBody::Splits,
             _ if rs_lands => record::RsBody::Buffers,
@@ -2447,9 +2504,10 @@ impl Shell {
         // A tapped fire is walked, so the walk can mark where each layer
         // ends on the stream.
         let snapshots_fit = snapshots.rows.len() <= crate::store::rs::SNAPSHOTS as usize;
-        // A fire with an adapted lane is stated eager: it keys no body, and
-        // its key past the plain classes is its bucket alone, which names
-        // another composition's. Likewise, arming only records standalone
+        // Pure-adapted classes (`adapter_only`) live in `tiers.plain` and replay
+        // captured CUDA graph bodies; only compound adapted classes outside
+        // `tiers.plain` (`self.eager_classes`, e.g., adapted+media or adapted+scored)
+        // stay stated eager. Likewise, arming only records standalone
         // 1-lane, 1-image folded plain media compositions in `tower_keys`
         // (subject to `patch_bucket.div_ceil(patch_fold) <= token_bucket` and
         // `images == 1`, since `attn::ragged` bakes image count into its
@@ -2518,7 +2576,10 @@ impl Shell {
                     None if !self.exports.reads_readout_rows() => BodyReads::Rows,
                     _ if !self.landing[class as usize]
                         .iter()
-                        .any(poem_ir::Request::plain) =>
+                        .any(poem_ir::Request::plain)
+                        && self.landing[class as usize]
+                            .iter()
+                            .any(engine::load::armed::drafts_only) =>
                     {
                         BodyReads::Verify
                     }
@@ -2621,7 +2682,7 @@ impl Shell {
                 mrope_positions.resize(carve_rows as usize * MROPE_COORDS, 0);
             }
             if any_adapter {
-                adapter_routes.resize(carve_rows as usize, -1);
+                pad_adapter_routes(&mut adapter_routes, carve_rows as usize);
             }
             for geometry in geometries.iter_mut().chain(&mut device_geometries) {
                 geometry.write_page.resize(carve_rows as usize, -1);
@@ -2683,13 +2744,21 @@ impl Shell {
 
         // A buffering fire's recurrences take its commit lengths and its
         // fold predicate whatever its lanes fold, so one body serves every
-        // fold; its extended run is the widest bucket's, whatever its rows
-        // and whatever its lanes replay, and its decode steps' carried
-        // scratch lies in it.
-        let rs_rows_ext = if rs_body.buffers() {
-            crate::store::rs::Buffers::rows_ext(self.budget.max_tokens)
-        } else {
-            0
+        // fold. Short replays (`RsBody::ReplaysShort`, total extended rows
+        // within `ssm_gdn_scan_until`) bound their extended scratch to that
+        // short ceiling so conv1d/gates/GDN launch small grids and take the
+        // serial scan; wider replays lay the widest bucket's run.
+        let rs_rows_ext = match rs_body {
+            record::RsBody::Folds => 0,
+            record::RsBody::ReplaysShort => self
+                .device
+                .ctx()
+                .tuning()
+                .ssm_gdn_scan_until()
+                .min(crate::store::rs::Buffers::rows_ext(self.budget.max_tokens)),
+            record::RsBody::Buffers | record::RsBody::Splits | record::RsBody::Replays => {
+                crate::store::rs::Buffers::rows_ext(self.budget.max_tokens)
+            }
         };
         let placed = match geometries.as_slice() {
             [table] if !self.pools.windowed_geometry(0) => Some(table),
@@ -2998,6 +3067,15 @@ pub(crate) fn is_stated_eager_group(
         .is_some()
 }
 
+/// Pads an adapted fire's per-row adapter routing table out to `carve_rows`
+/// (the padded bucket width, e.g., power-of-two octave for adapted prefill)
+/// with `-1` so padding rows never apply any adapter correction.
+fn pad_adapter_routes(adapter_routes: &mut Vec<i32>, carve_rows: usize) {
+    if carve_rows > adapter_routes.len() {
+        adapter_routes.resize(carve_rows, -1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3205,5 +3283,24 @@ mod tests {
         ahead.insert(7, 40);
         assert_eq!(fold_held(&mut ahead, 7, Some(48), false), 48);
         assert!(ahead.is_empty());
+    }
+
+    #[test]
+    fn adapted_octave_padding_rows_route_to_minus_one() {
+        // 50 live prompt rows routed to adapter 7, padded up to octave bucket 64.
+        let mut routes = vec![7i32; 50];
+        let padded_bucket = super::super::arming::targets::adapted_prefill_bucket(
+            &[1, 2, 4, 8, 16, 32, 48, 64, 96, 128],
+            50,
+        )
+        .expect("octave bucket holds 50 rows");
+        assert_eq!(padded_bucket, 64);
+        super::pad_adapter_routes(&mut routes, padded_bucket as usize);
+        assert_eq!(routes.len(), 64);
+        assert!(routes[..50].iter().all(|&id| id == 7));
+        assert!(
+            routes[50..].iter().all(|&id| id == -1),
+            "every padding row must route to adapter -1"
+        );
     }
 }

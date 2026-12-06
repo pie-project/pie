@@ -50,6 +50,7 @@ impl Ballot {
             }
         }
     }
+
 }
 
 #[derive(Clone)]
@@ -58,12 +59,32 @@ struct Synthetic {
     tokens: Vec<u32>,
     mask: Option<Masking>,
     adapter: Option<u32>,
+    readout: Option<Vec<u32>>,
     slot: u32,
     pages: Vec<u32>,
     window: Vec<u32>,
     held: Option<u32>,
     media: Option<SyntheticMedia>,
     voxels: Option<SyntheticVoxels>,
+}
+
+/// Multi-row verify readout indices for a synthetic arming lane: drafting
+/// classes (e.g. MTP speculative verification `c8`) run `attn.paged` over
+/// `Dim::Readouts` with multiple readout rows per lane (`readout_indptr =
+/// [0, k+1]`), switching `attends_a_row_a_lane()` / `plan_as_decode` from
+/// decode (`true`) to prefill (`false`). Synthesizing `0..want` during sizing
+/// and arming ensures both `pie_fa2_prefill_paged` is compiled at load and
+/// the captured body's `schedule_shape()` matches live verification.
+pub(super) fn synthetic_verify_readout(
+    is_drafting_only: bool,
+    rows: u32,
+    readouts_per_lane: u32,
+) -> Option<Vec<u32>> {
+    if !is_drafting_only || rows <= 1 {
+        return None;
+    }
+    let want = rows.min(readouts_per_lane.max(1));
+    (want > 1).then(|| (0..want).collect())
 }
 
 /// A synthetic lane's voxel input, where its class reads one: a clip of one
@@ -261,6 +282,7 @@ impl BodySynth {
             } => (vec![(*class, *rows)], vec![(*images, *patches)]),
         }
     }
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,7 +583,17 @@ impl Shell {
         let prefillers: Vec<usize> = (0..classes)
             .filter(|&class| !self.decoding.contains(class) && plain_class(class))
             .collect();
-        if decoders.is_empty() && prefillers.is_empty() {
+        let drafters: Vec<usize> = (0..classes)
+            .filter(|&class| {
+                textual(class)
+                    && self.tiers.plain.contains(class)
+                    && !self.landing[class].iter().any(poem_ir::Request::plain)
+                    && self.landing[class]
+                        .iter()
+                        .any(engine::load::armed::drafts_only)
+            })
+            .collect();
+        if decoders.is_empty() && prefillers.is_empty() && drafters.is_empty() {
             return Ok(());
         }
 
@@ -677,6 +709,37 @@ impl Shell {
                     }
                 }
             }
+            // 2b. Drafting verify classes (e.g. MTP `fact.drafts`): walk
+            //     multi-row verify windows with verify readouts so both primary
+            //     (`pie_fa2_prefill_paged<cta_tile_q=16>`) and built-in fallback
+            //     arms are compiled at load ahead of `serving_from_here()`.
+            if !drafters.is_empty() {
+                let draft_max = shell
+                    .budget
+                    .readouts_per_lane
+                    .clamp(2, 16)
+                    .min(max_rows);
+                let mut draft_lens: Vec<u32> = if full {
+                    (2..=draft_max).collect()
+                } else {
+                    vec![2.min(draft_max), draft_max]
+                };
+                for &b in &shell.budget.buckets {
+                    if b >= 2 && b <= draft_max {
+                        draft_lens.push(b);
+                    }
+                }
+                draft_lens.sort_unstable();
+                draft_lens.dedup();
+                for &class in &drafters {
+                    for &rows in &draft_lens {
+                        dry_walk(shell, &[(class, rows)], false, false)?;
+                        dry_walk(shell, &[(class, rows)], true, false)?;
+                        dry_walk(shell, &[(class, rows)], false, true)?;
+                        dry_walk(shell, &[(class, rows)], true, true)?;
+                    }
+                }
+            }
             // 3. Mixed fires: sweep EVERY decode-side row count (1..=mixed_decode_cap)
             //    and EVERY prefill-side row count (1..=mixed_prefill_cap) across
             //    each stated `(decode, prefill)` class pair, in both primary and
@@ -756,7 +819,8 @@ impl Shell {
             if splits {
                 walk_pass(self, record::RsBody::Splits, false)?;
             }
-            if !prefillers.is_empty() {
+            if !prefillers.is_empty() || !drafters.is_empty() {
+                walk_pass(self, record::RsBody::ReplaysShort, false)?;
                 walk_pass(self, record::RsBody::Replays, false)?;
             }
         }
@@ -1877,6 +1941,7 @@ impl ResolveParams {
             buckets: buckets.to_vec(),
         }
     }
+
 }
 
 /// Pure schedule of `(decode_lanes, prefill_lanes, prefill_rows)` compositions
@@ -2287,5 +2352,18 @@ mod resolve_coverage_tests {
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn drafting_class_synthesizes_multi_row_verify_readouts() {
+        assert_eq!(synthetic_verify_readout(false, 2, 16), None);
+        assert_eq!(synthetic_verify_readout(true, 1, 16), None);
+        assert_eq!(synthetic_verify_readout(true, 2, 1), None);
+        assert_eq!(synthetic_verify_readout(true, 2, 16), Some(vec![0, 1]));
+        assert_eq!(
+            synthetic_verify_readout(true, 8, 4),
+            Some(vec![0, 1, 2, 3])
+        );
     }
 }

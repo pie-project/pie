@@ -40,6 +40,12 @@ pub enum PluginError {
         "PieKernelVtable struct_size mismatch: engine expects {expected} B, plugin reports {found} B"
     )]
     StructSizeMismatch { expected: u32, found: u32 },
+    #[error("PieKernelVtable name pointer is null")]
+    NullName,
+    #[error("PieKernelVtable name is empty")]
+    EmptyName,
+    #[error("PieKernelVtable name is not valid UTF-8")]
+    InvalidNameUtf8,
     #[error(
         "dynamic `.so` plugin loading is unsupported on this target (`wasm32`/non-unix); link statically via rlib"
     )]

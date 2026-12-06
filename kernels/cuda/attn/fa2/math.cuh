@@ -28,7 +28,12 @@ constexpr float log2e = 1.44269504088896340736f;
 
 constexpr float loge2 = 0.693147180559945309417f;
 
-constexpr float inf = 5e4;
+// Float32 softmax sentinel: must exceed raw unscaled Q.K magnitudes (models
+// with large QKV biases / activation outliers such as Qwen2.5-7B reach
+// q.k < -7.5e4 before sm_scale), while remaining finite under
+// `m * sm_scale - m * sm_scale = 0`. Use `half_inf` for FP16 accumulators.
+constexpr float inf = 1e30f;
+constexpr float half_inf = 5e4f;
 
 __forceinline__ __device__ half2 uint32_as_half2(uint32_t x) { return *(half2*)&x; }
 

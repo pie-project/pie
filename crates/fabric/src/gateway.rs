@@ -23,6 +23,8 @@ pub trait GatewayInbound {
 
     async fn push_tokens(req_id: ReqId, chunk: Tokens) -> Control;
 
+    async fn push_tokens_batch(req_id: ReqId, chunks: Vec<Tokens>) -> Control;
+
     async fn report(worker_id: WorkerId, status: WorkerStatus);
 
     async fn redirect(req_id: ReqId);

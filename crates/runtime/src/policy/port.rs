@@ -534,9 +534,25 @@ impl Port {
                 let held = (self.cache.owns)(id);
                 tracing::debug!(target: "pie::plex", %id, held, "exited");
                 if held {
-                    // What it left in the cache outlives it.
+                    // What it left in the cache outlives it: register just this
+                    // process's retained working set in O(1) instead of rescanning
+                    // the entire KV cache on every exit (periodic `put_working_sets`
+                    // on `host.due()` reconciles the full set).
+                    let session = proc.session.clone();
                     self.retained.insert(id, proc.session);
-                    self.put_working_sets();
+                    let tokens = u32::try_from(proc.rows).unwrap_or(u32::MAX);
+                    if tokens > 0 {
+                        self.host.put_working_set(
+                            &id.to_string(),
+                            None,
+                            None,
+                            session,
+                            tokens,
+                            0,
+                            vec![(WORKER.to_string(), WitTier::Device, tokens)],
+                        );
+                        self.put.insert(id);
+                    }
                     self.host.retained(&id.to_string(), WORKER);
                 }
             }

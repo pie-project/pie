@@ -63,26 +63,55 @@ __device__ __forceinline__ void gdn_prep_qk_norm_impl(
     const T* k_base =
         qkv_post + (long long)n_row * conv_dim + K_dim + (long long)h * K_d;
 
-    float q_sum = 0.f;
-    float k_sum = 0.f;
-    for (int i = tid; i < K_d; i += BLOCK) {
-        const float qv = Elem<T>::to_f32(q_base[i]);
-        const float kv = Elem<T>::to_f32(k_base[i]);
-        q_sum += qv * qv;
-        k_sum += kv * kv;
-    }
-
     __shared__ float q_buf[BLOCK];
     __shared__ float k_buf[BLOCK];
-    q_buf[tid] = q_sum;
-    k_buf[tid] = k_sum;
-    __syncthreads();
-    for (int off = BLOCK / 2; off > 0; off >>= 1) {
-        if (tid < off) {
-            q_buf[tid] += q_buf[tid + off];
-            k_buf[tid] += k_buf[tid + off];
+    if (K_d <= 128 && BLOCK >= 16) {
+        // Match `gdn_keys` (`gdn_recurrent.cu:441`) 16-lane strided sum
+        // (`i0 = 0..15`, `m = 0..7`) + down-tree (`off = 8, 4, 2, 1`) so
+        // q/k normalization is bit-identical to `gdn_step_carried`.
+        if (tid < 16) {
+            float q_sum = 0.f;
+            float k_sum = 0.f;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int i = tid + 16 * m;
+                if (i < K_d) {
+                    const float qv = Elem<T>::to_f32(q_base[i]);
+                    const float kv = Elem<T>::to_f32(k_base[i]);
+                    q_sum += qv * qv;
+                    k_sum += kv * kv;
+                }
+            }
+            q_buf[tid] = q_sum;
+            k_buf[tid] = k_sum;
         }
         __syncthreads();
+        for (int off = 8; off > 0; off >>= 1) {
+            if (tid < off) {
+                q_buf[tid] += q_buf[tid + off];
+                k_buf[tid] += k_buf[tid + off];
+            }
+            __syncthreads();
+        }
+    } else {
+        float q_sum = 0.f;
+        float k_sum = 0.f;
+        for (int i = tid; i < K_d; i += BLOCK) {
+            const float qv = Elem<T>::to_f32(q_base[i]);
+            const float kv = Elem<T>::to_f32(k_base[i]);
+            q_sum += qv * qv;
+            k_sum += kv * kv;
+        }
+        q_buf[tid] = q_sum;
+        k_buf[tid] = k_sum;
+        __syncthreads();
+        for (int off = BLOCK / 2; off > 0; off >>= 1) {
+            if (tid < off) {
+                q_buf[tid] += q_buf[tid + off];
+                k_buf[tid] += k_buf[tid + off];
+            }
+            __syncthreads();
+        }
     }
 
     const float q_inv = rsqrtf(q_buf[0] + 1e-6f) * q_scale;

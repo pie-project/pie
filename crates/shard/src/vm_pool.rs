@@ -178,8 +178,25 @@ struct OwnedGuestInstance {
     instance_slots: Vec<u32>,
     ring_slots: Vec<RingSlots>,
     adapter_slots: Vec<u32>,
+    shared_adapter_key: Option<(Vec<ChannelId>, u32)>,
+    shared_adapter_gen: u64,
     scratch: ScratchPlace,
     pair_key: Option<(ProgramId, BindExtents, GeometryClass)>,
+}
+
+#[derive(Debug)]
+struct OwnedSharedAdapter {
+    generation: u64,
+    slots: Vec<u32>,
+    refs: u32,
+}
+
+/// Physical allocation returned by [`VmPool::prepare_channel`]: either a
+/// single-chunk slot run (`slots`) or a multi-chunk contiguous run (`chunks`).
+#[derive(Debug, Default, Clone)]
+pub struct ChannelAlloc {
+    pub slots: Vec<u32>,
+    pub chunks: Option<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -245,9 +262,16 @@ pub struct VmPool {
     last_tick_at: Option<std::time::Instant>,
     current_rung_idx: usize,
     open_chunks: BTreeMap<u32, OpenChunk>,
+    /// Per-shape index of non-full, non-pinned open chunks so `try_alloc_slot_below`
+    /// runs in O(1) instead of linearly scanning all open chunks on every allocation.
+    non_full_chunks: HashMap<ShapeId, BTreeSet<u32>>,
     free_logical: BTreeSet<u32>,
     host_tier: TierPool,
     disk_tier: TierPool,
+    host_swap_out_pages: u64,
+    host_swap_in_pages: u64,
+    host_swap_out_records: u64,
+    host_swap_in_records: u64,
     tick: u64,
     kv_pages: Vec<Option<PageState>>,
     kv_live_count: usize,
@@ -257,16 +281,39 @@ pub struct VmPool {
     preserve_lru: BTreeSet<(u64, PageKind, u32)>,
     records: HashMap<u32, RecordState>,
     guest_channels: HashMap<ChannelId, Vec<u32>>,
+    guest_channel_runs: HashMap<ChannelId, (u32, u32)>,
     guest_instances: HashMap<InstanceId, OwnedGuestInstance>,
     guest_pairs: HashMap<(ProgramId, BindExtents, GeometryClass), OwnedGuestPair>,
+    shared_adapters: HashMap<(Vec<ChannelId>, u32), OwnedSharedAdapter>,
+    /// Closing shared adapter entries that still have `refs > 0`, keyed by
+    /// unique generation so a subsequent insert for the same channel key can
+    /// never overwrite and leak their slots.
+    retiring_adapters: HashMap<u64, OwnedSharedAdapter>,
     program_facts_cache: HashMap<ProgramId, engine::program::ProgramFacts>,
     guest_state_cache: HashMap<(ProgramId, BindExtents, GeometryClass), engine::GuestState>,
     next_pair_gen: u64,
+    next_adapter_gen: u64,
 }
 
 impl Default for VmPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for VmPool {
+    fn drop(&mut self) {
+        if self.initialized {
+            tracing::info!(
+                host_chunks = self.host_tier.total_chunks,
+                disk_chunks = self.disk_tier.total_chunks,
+                host_swap_out_pages = self.host_swap_out_pages,
+                host_swap_in_pages = self.host_swap_in_pages,
+                host_swap_out_records = self.host_swap_out_records,
+                host_swap_in_records = self.host_swap_in_records,
+                "vm_pool shutdown host tier swap summary"
+            );
+        }
     }
 }
 
@@ -311,9 +358,14 @@ impl VmPool {
             last_tick_at: None,
             current_rung_idx: 0,
             open_chunks: BTreeMap::new(),
+            non_full_chunks: HashMap::new(),
             free_logical: BTreeSet::new(),
             host_tier: TierPool::default(),
             disk_tier: TierPool::default(),
+            host_swap_out_pages: 0,
+            host_swap_in_pages: 0,
+            host_swap_out_records: 0,
+            host_swap_in_records: 0,
             tick: 1,
             kv_pages: Vec::new(),
             kv_live_count: 0,
@@ -323,11 +375,15 @@ impl VmPool {
             preserve_lru: BTreeSet::new(),
             records: HashMap::new(),
             guest_channels: HashMap::new(),
+            guest_channel_runs: HashMap::new(),
             guest_instances: HashMap::new(),
             guest_pairs: HashMap::new(),
+            shared_adapters: HashMap::new(),
+            retiring_adapters: HashMap::new(),
             program_facts_cache: HashMap::new(),
             guest_state_cache: HashMap::new(),
             next_pair_gen: 1,
+            next_adapter_gen: 1,
         }
     }
 
@@ -613,6 +669,7 @@ impl VmPool {
         self.current_rung_idx = facts.act_chunks.len().saturating_sub(1);
 
         self.open_chunks.clear();
+        self.non_full_chunks.clear();
         self.lent.clear();
         self.rings.clear();
         self.weight_residency = None;
@@ -621,6 +678,10 @@ impl VmPool {
             .collect();
         self.host_tier = TierPool::new(MemoryDomain::HostPinned, facts.host_chunks);
         self.disk_tier = TierPool::new(MemoryDomain::LocalDisk, facts.disk_chunks);
+        self.host_swap_out_pages = 0;
+        self.host_swap_in_pages = 0;
+        self.host_swap_out_records = 0;
+        self.host_swap_in_records = 0;
         self.kv_pages.clear();
         self.kv_live_count = 0;
         self.pinned_kv_count = 0;
@@ -629,8 +690,10 @@ impl VmPool {
         self.preserve_lru.clear();
         self.records.clear();
         self.guest_channels.clear();
+        self.guest_channel_runs.clear();
         self.guest_instances.clear();
         self.guest_pairs.clear();
+        self.shared_adapters.clear();
         self.program_facts_cache.clear();
         self.guest_state_cache.clear();
         self.reported_kv_target = None;
@@ -944,11 +1007,32 @@ impl VmPool {
             .saturating_mul(spc)
     }
 
+    /// Physical host-tier chunks managed autonomously by this shard's `VmPool`.
+    #[must_use]
+    pub fn host_chunks(&self) -> u32 {
+        if !self.initialized {
+            return 0;
+        }
+        self.facts.host_chunks
+    }
+
+    /// Physical disk-tier chunks managed autonomously by this shard's `VmPool`.
+    #[must_use]
+    pub fn disk_chunks(&self) -> u32 {
+        if !self.initialized {
+            return 0;
+        }
+        self.facts.disk_chunks
+    }
+
     #[must_use]
     pub fn logical_chunk_facts(&self) -> ChunkFacts {
         if !self.initialized {
             return self.facts.clone();
         }
+        // Export capacity with full max-activation-rung headroom reserved so
+        // pinned state handed out at rung 0 can ALWAYS evacuate below the
+        // highest activation rung without returning `Error::Exhausted`.
         let total_chunks = self.kv_chunks_capacity().max(1).saturating_add(1);
         ChunkFacts {
             chunk_bytes: self.facts.chunk_bytes.max(1),
@@ -1006,8 +1090,20 @@ impl VmPool {
             .get(self.current_rung_idx)
             .map_or(0, |&(_, c)| c)
     }
+    fn max_act_chunks(&self) -> u32 {
+        self.facts
+            .act_chunks
+            .iter()
+            .map(|&(_, c)| c)
+            .max()
+            .unwrap_or(0)
+    }
     fn reserved_top_chunks(&self) -> u32 {
         self.current_act_chunks()
+            .max(self.facts.act_span_chunks.unwrap_or(0))
+    }
+    fn max_reserved_top_chunks(&self) -> u32 {
+        self.max_act_chunks()
             .max(self.facts.act_span_chunks.unwrap_or(0))
     }
     #[must_use]
@@ -1066,8 +1162,18 @@ impl VmPool {
             .count() as u32
     }
 
+    /// Usable state chunks guaranteed available even after raising to the
+    /// highest activation rung (pigeonhole invariant for `evacuate_above`).
+    fn safe_state_chunks_capacity(&self) -> u32 {
+        self.facts
+            .total_chunks
+            .min(self.budget_chunks)
+            .saturating_sub(self.max_reserved_top_chunks())
+            .saturating_sub(self.reserved_chunks.len() as u32)
+    }
+
     fn kv_chunks_capacity(&self) -> u32 {
-        self.state_chunks_capacity()
+        self.safe_state_chunks_capacity()
             .saturating_sub(self.guest_chunks_used().max(self.guest_reserve_chunks()))
     }
 
@@ -1159,19 +1265,45 @@ impl VmPool {
         Ok(true)
     }
 
+    fn remove_open_chunk(&mut self, logical: u32) {
+        if let Some(chunk) = self.open_chunks.remove(&logical)
+            && let Some(set) = self.non_full_chunks.get_mut(&chunk.shape)
+        {
+            set.remove(&logical);
+        }
+    }
+
     fn try_alloc_slot_below(&mut self, meta: ShapeMeta, limit: u32) -> Option<u32> {
-        for (&logical, chunk) in &mut self.open_chunks {
-            if chunk.shape == meta.id
-                && chunk.pinned_run.is_none()
-                && self.table.physical(logical).is_some_and(|p| p < limit)
-                && let Some(slot) = chunk.alloc_one(logical)
+        let candidate = self.non_full_chunks.get(&meta.id).and_then(|set| {
+            set.iter().copied().find(|&logical| {
+                self.table.physical(logical).is_some_and(|p| p < limit)
+                    && self
+                        .open_chunks
+                        .get(&logical)
+                        .is_some_and(|c| c.pinned_run.is_none() && !c.free_indices.is_empty())
+            })
+        });
+        if let Some(logical) = candidate
+            && let Some(chunk) = self.open_chunks.get_mut(&logical)
+            && chunk.pinned_run.is_none()
+            && let Some(slot) = chunk.alloc_one(logical)
+        {
+            if chunk.free_indices.is_empty()
+                && let Some(set) = self.non_full_chunks.get_mut(&meta.id)
             {
-                return Some(slot);
+                set.remove(&logical);
             }
+            return Some(slot);
         }
         let logical = self.take_free_logical_below(limit)?;
         let mut chunk = OpenChunk::new(meta.id, meta.slots_per_chunk);
         let slot = chunk.alloc_one(logical).expect("fresh chunk has free slot");
+        if chunk.pinned_run.is_none() && !chunk.free_indices.is_empty() {
+            self.non_full_chunks
+                .entry(meta.id)
+                .or_default()
+                .insert(logical);
+        }
         self.open_chunks.insert(logical, chunk);
         Some(slot)
     }
@@ -1229,12 +1361,24 @@ impl VmPool {
 
     fn free_device_slot(&mut self, meta: ShapeMeta, slot_ref: u32) {
         let logical = slot_ref / meta.slots_per_chunk.max(1);
+        let mut should_remove = false;
+        let mut mark_non_full = None;
         if let Some(chunk) = self.open_chunks.get_mut(&logical) {
             chunk.free_one(slot_ref);
             if chunk.is_empty() && chunk.pinned_run.is_none() {
-                self.open_chunks.remove(&logical);
-                self.free_logical.insert(logical);
+                should_remove = true;
+            } else if chunk.pinned_run.is_none() && !chunk.free_indices.is_empty() {
+                mark_non_full = Some(chunk.shape);
             }
+        }
+        if should_remove {
+            self.remove_open_chunk(logical);
+            self.free_logical.insert(logical);
+        } else if let Some(shape) = mark_non_full {
+            self.non_full_chunks
+                .entry(shape)
+                .or_default()
+                .insert(logical);
         }
     }
 
@@ -1281,6 +1425,7 @@ impl VmPool {
         while let Some(id) = self.oldest_unpinned_record(UnpinMode::Droppable) {
             if let Some(RecordState::UnpinnedResident { pieces, .. }) = self.records.remove(&id) {
                 self.free_record_device_pieces(pieces);
+                Self::push_evicted(events, PageKind::Record, id);
             }
             if satisfied(self) {
                 return Ok(true);
@@ -1314,11 +1459,15 @@ impl VmPool {
         let limit = self.committed_phys_limit();
         let below = |l: u32| self.table.physical(l).is_some_and(|p| p < limit);
         let open: usize = self
-            .open_chunks
-            .iter()
-            .filter(|(l, c)| c.shape == shape.id && c.pinned_run.is_none() && below(**l))
-            .map(|(_, c)| c.free_indices.len())
-            .sum();
+            .non_full_chunks
+            .get(&shape.id)
+            .map_or(0, |set| {
+                set.iter()
+                    .filter(|&&l| below(l))
+                    .filter_map(|l| self.open_chunks.get(l))
+                    .map(|c| c.free_indices.len())
+                    .sum()
+            });
         let free = self.free_logical.iter().filter(|&&l| below(l)).count();
         let to_back = if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             self.state_phys_limit().saturating_sub(limit)
@@ -1334,11 +1483,9 @@ impl VmPool {
     }
 
     fn has_slot_or_chunk_below(&self, shape: ShapeId, limit: u32) -> bool {
-        self.open_chunks.iter().any(|(&l, c)| {
-            c.shape == shape
-                && c.pinned_run.is_none()
-                && !c.free_indices.is_empty()
-                && self.table.physical(l).is_some_and(|p| p < limit)
+        self.non_full_chunks.get(&shape).is_some_and(|set| {
+            set.iter()
+                .any(|&l| self.table.physical(l).is_some_and(|p| p < limit))
         }) || self
             .free_logical
             .iter()
@@ -1424,6 +1571,20 @@ impl VmPool {
             return Err(err);
         }
         self.free_device_slot(shape, device_slot);
+        if matches!(dst, MemoryDomain::HostPinned) {
+            self.host_swap_out_pages += 1;
+            let n = self.host_swap_out_pages;
+            if n == 1 || n.is_multiple_of(64) {
+                tracing::info!(
+                    target: "shard::vm_pool",
+                    host_swap_out_pages = self.host_swap_out_pages,
+                    host_swap_in_pages = self.host_swap_in_pages,
+                    host_swap_out_records = self.host_swap_out_records,
+                    host_swap_in_records = self.host_swap_in_records,
+                    "vm_pool host tier swap_out page"
+                );
+            }
+        }
         self.set_page_state(
             kind,
             id,
@@ -1518,6 +1679,20 @@ impl VmPool {
             return Err(err);
         }
         self.free_record_device_pieces(pieces);
+        if matches!(domain, MemoryDomain::HostPinned) {
+            self.host_swap_out_records += 1;
+            let n = self.host_swap_out_records;
+            if n == 1 || n.is_multiple_of(16) {
+                tracing::info!(
+                    target: "shard::vm_pool",
+                    host_swap_out_pages = self.host_swap_out_pages,
+                    host_swap_in_pages = self.host_swap_in_pages,
+                    host_swap_out_records = self.host_swap_out_records,
+                    host_swap_in_records = self.host_swap_in_records,
+                    "vm_pool host tier swap_out record"
+                );
+            }
+        }
         self.records.insert(
             id,
             RecordState::Swapped {
@@ -1664,9 +1839,15 @@ impl VmPool {
                 Some(PageState::Swapped { .. }) => any_swapped = true,
                 Some(_) => {}
                 None => {
-                    return Err(Error::Invalid(format!(
-                        "PinPages({kind:?}, {lid}): evicted or unallocated"
-                    )));
+                    return Err(Error::NotResident {
+                        kind: match kind {
+                            PageKind::Kv => "Kv",
+                            PageKind::RsBuffer => "RsBuffer",
+                            PageKind::WindowBuffer => "WindowBuffer",
+                            PageKind::Record => "Record",
+                        },
+                        id: lid,
+                    });
                 }
             }
         }
@@ -1749,9 +1930,27 @@ impl VmPool {
             rollback(self, allocated, flipped);
             return Err(err);
         }
+        let mut swapped_in_host = 0u64;
         for (lid, domain, tier_slot, _, device_slot) in allocated {
+            if matches!(domain, MemoryDomain::HostPinned) {
+                swapped_in_host += 1;
+            }
             self.free_tier_slot(domain, shape.slots_per_chunk, tier_slot);
             self.set_page_state(kind, lid, PageState::Pinned { device_slot });
+        }
+        if swapped_in_host > 0 {
+            let prev = self.host_swap_in_pages;
+            self.host_swap_in_pages += swapped_in_host;
+            if prev == 0 || (self.host_swap_in_pages / 64) > (prev / 64) {
+                tracing::info!(
+                    target: "shard::vm_pool",
+                    host_swap_out_pages = self.host_swap_out_pages,
+                    host_swap_in_pages = self.host_swap_in_pages,
+                    host_swap_out_records = self.host_swap_out_records,
+                    host_swap_in_records = self.host_swap_in_records,
+                    "vm_pool host tier swap_in pages"
+                );
+            }
         }
         Ok(())
     }
@@ -2088,9 +2287,7 @@ impl VmPool {
         }
         for &id in records {
             if !self.records.contains_key(&id) {
-                return Err(Error::Invalid(format!(
-                    "PinRecords({id}): evicted or unallocated"
-                )));
+                return Err(Error::NotResident { kind: "Record", id });
             }
         }
         let (mut flipped, mut swapped) = (Vec::new(), Vec::new());
@@ -2149,10 +2346,28 @@ impl VmPool {
             rollback(self, allocated, flipped);
             return Err(err);
         }
+        let mut swapped_in_host = 0u64;
         for (id, domain, src_pieces, dst_pieces) in allocated {
+            if matches!(domain, MemoryDomain::HostPinned) {
+                swapped_in_host += 1;
+            }
             self.free_record_tier_pieces(domain, src_pieces);
             self.records
                 .insert(id, RecordState::Pinned { pieces: dst_pieces });
+        }
+        if swapped_in_host > 0 {
+            let prev = self.host_swap_in_records;
+            self.host_swap_in_records += swapped_in_host;
+            if prev == 0 || (self.host_swap_in_records / 16) > (prev / 16) {
+                tracing::info!(
+                    target: "shard::vm_pool",
+                    host_swap_out_pages = self.host_swap_out_pages,
+                    host_swap_in_pages = self.host_swap_in_pages,
+                    host_swap_out_records = self.host_swap_out_records,
+                    host_swap_in_records = self.host_swap_in_records,
+                    "vm_pool host tier swap_in records"
+                );
+            }
         }
         Ok(())
     }
@@ -2622,14 +2837,27 @@ impl VmPool {
             return Ok(Vec::new());
         }
         let limit = self.committed_phys_limit();
-        for (&logical, chunk) in &mut self.open_chunks {
-            if chunk.shape == meta.id
-                && chunk.pinned_run.is_none()
-                && self.table.physical(logical).is_some_and(|p| p < limit)
-                && let Some(slots) = chunk.alloc_contiguous(logical, count)
-            {
-                return Ok(slots);
+        let mut hit = None;
+        if let Some(set) = self.non_full_chunks.get(&meta.id) {
+            for &logical in set {
+                if self.table.physical(logical).is_some_and(|p| p < limit)
+                    && let Some(chunk) = self.open_chunks.get_mut(&logical)
+                    && chunk.pinned_run.is_none()
+                    && let Some(slots) = chunk.alloc_contiguous(logical, count)
+                {
+                    let became_full = chunk.free_indices.is_empty();
+                    hit = Some((logical, slots, became_full));
+                    break;
+                }
             }
+        }
+        if let Some((logical, slots, became_full)) = hit {
+            if became_full
+                && let Some(set) = self.non_full_chunks.get_mut(&meta.id)
+            {
+                set.remove(&logical);
+            }
+            return Ok(slots);
         }
         let logical = if let Some(l) = self.take_free_logical_below(limit) {
             l
@@ -2642,7 +2870,7 @@ impl VmPool {
                 engine,
                 Some(meta.id),
                 self.committed_phys_limit(),
-                false,
+                true,
                 events,
             )?;
             self.take_free_logical_below(self.committed_phys_limit())
@@ -2659,6 +2887,12 @@ impl VmPool {
                 meta.slots_per_chunk
             ))
         })?;
+        if !chunk.free_indices.is_empty() {
+            self.non_full_chunks
+                .entry(meta.id)
+                .or_default()
+                .insert(logical);
+        }
         self.open_chunks.insert(logical, chunk);
         Ok(slots)
     }
@@ -2778,7 +3012,7 @@ impl VmPool {
                     engine,
                     Some(meta.id),
                     self.committed_phys_limit(),
-                    false,
+                    true,
                     events,
                 )?
             {
@@ -2808,7 +3042,7 @@ impl VmPool {
                     if let Some(start_phys) = self.table.physical(first) {
                         for off in 0..run {
                             if let Some(logical) = self.table.logical(start_phys + off) {
-                                self.open_chunks.remove(&logical);
+                                self.remove_open_chunk(logical);
                                 self.free_logical.insert(logical);
                             }
                         }
@@ -2823,29 +3057,86 @@ impl VmPool {
         engine: &mut dyn DeviceDriver,
         reg: &mut ChannelRegistration,
         events: &mut Vec<ShardEvent>,
-    ) -> Result<Vec<u32>> {
-        if !self.initialized || !reg.slots.is_empty() {
-            return Ok(Vec::new());
+    ) -> Result<ChannelAlloc> {
+        if !self.initialized || !reg.slots.is_empty() || reg.chunks.is_some() {
+            return Ok(ChannelAlloc::default());
         }
         let Some(meta) = self.channel_shape else {
-            return Ok(Vec::new());
+            return Ok(ChannelAlloc::default());
         };
         let Some(facts) = engine.ring_facts(reg)? else {
-            return Ok(Vec::new());
+            return Ok(ChannelAlloc::default());
         };
+        if facts.footprint.contiguous && facts.footprint.slots > meta.slots_per_chunk {
+            let run = facts.footprint.slots.div_ceil(meta.slots_per_chunk.max(1));
+            let first = self.alloc_contiguous_chunk_run(engine, meta, run, events)?;
+            reg.chunks = Some((first, run));
+            return Ok(ChannelAlloc {
+                slots: Vec::new(),
+                chunks: Some((first, run)),
+            });
+        }
         let slots = self.alloc_footprint(engine, meta, facts.footprint, events)?;
         reg.slots = slots.clone();
-        Ok(slots)
+        Ok(ChannelAlloc {
+            slots,
+            chunks: None,
+        })
     }
 
-    pub fn track_channel(&mut self, id: ChannelId, slots: Vec<u32>) {
-        if !slots.is_empty() {
-            self.guest_channels.insert(id, slots);
+    pub fn track_channel(&mut self, id: ChannelId, alloc: ChannelAlloc) {
+        if !alloc.slots.is_empty() {
+            self.guest_channels.insert(id, alloc.slots);
+        }
+        if let Some(run) = alloc.chunks {
+            self.guest_channel_runs.insert(id, run);
         }
     }
     pub fn release_channel(&mut self, id: ChannelId) {
         if let Some(slots) = self.guest_channels.remove(&id) {
             self.release_untracked_channel_slots(slots);
+        }
+        if let Some((first, run)) = self.guest_channel_runs.remove(&id) {
+            self.free_channel_chunk_run(first, run);
+        }
+        // Remove any persistent shared adapter entries backed by `id` from the
+        // live table immediately: free slots now if `refs == 0`, otherwise move
+        // into `retiring_adapters` keyed by generation so a subsequent insert
+        // for the same key can never overwrite and leak live slots.
+        let matching_keys: Vec<(Vec<ChannelId>, u32)> = self
+            .shared_adapters
+            .keys()
+            .filter(|key| key.0.contains(&id))
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            if let Some(removed) = self.shared_adapters.remove(&key) {
+                if removed.refs == 0 {
+                    if let Some(m) = self.adapter_shape {
+                        for s in removed.slots {
+                            self.free_device_slot(m, s);
+                        }
+                    }
+                } else {
+                    self.retiring_adapters.insert(removed.generation, removed);
+                }
+            }
+        }
+    }
+    pub fn release_untracked_channel(&mut self, alloc: ChannelAlloc) {
+        self.release_untracked_channel_slots(alloc.slots);
+        if let Some((first, run)) = alloc.chunks {
+            self.free_channel_chunk_run(first, run);
+        }
+    }
+    fn free_channel_chunk_run(&mut self, first: u32, run: u32) {
+        if let Some(start_phys) = self.table.physical(first) {
+            for off in 0..run {
+                if let Some(logical) = self.table.logical(start_phys + off) {
+                    self.remove_open_chunk(logical);
+                    self.free_logical.insert(logical);
+                }
+            }
         }
     }
     pub fn release_untracked_channel_slots(&mut self, slots: Vec<u32>) {
@@ -2906,7 +3197,10 @@ impl VmPool {
                     if binding
                         .channels
                         .get(ring.channel as usize)
-                        .is_some_and(|id| self.guest_channels.contains_key(id))
+                        .is_some_and(|id| {
+                            self.guest_channels.contains_key(id)
+                                || self.guest_channel_runs.contains_key(id)
+                        })
                     {
                         continue;
                     }
@@ -2925,9 +3219,47 @@ impl VmPool {
                 && pfacts.adapter.slots > 0
                 && let Some(meta) = self.adapter_shape
             {
-                let slots = self.alloc_footprint(engine, meta, pfacts.adapter, events)?;
-                binding.adapter_slots = slots.clone();
-                owned.adapter_slots = slots;
+                // Key persistent shared adapter slots strictly on the program's
+                // adapter weight channels (`pfacts.adapter_channels`), NEVER on
+                // all `binding.seeds` (which also contain ephemeral per-step
+                // token/indptr/readout channels whose close would prematurely
+                // free live adapter slots while the adapter channels stay open).
+                let mut adapter_channels: Vec<ChannelId> = pfacts
+                    .adapter_channels
+                    .iter()
+                    .filter_map(|&ch| binding.channels.get(ch as usize).copied())
+                    .collect();
+                adapter_channels.sort_unstable();
+                adapter_channels.dedup();
+                if !adapter_channels.is_empty() {
+                    let key = (adapter_channels, pfacts.adapter.slots);
+                    let adapter_gen = if let Some(existing) = self.shared_adapters.get_mut(&key) {
+                        existing.refs += 1;
+                        binding.adapter_slots = existing.slots.clone();
+                        existing.generation
+                    } else {
+                        let slots =
+                            self.alloc_footprint(engine, meta, pfacts.adapter, events)?;
+                        binding.adapter_slots = slots.clone();
+                        let generation = self.next_adapter_gen;
+                        self.next_adapter_gen = self.next_adapter_gen.wrapping_add(1).max(1);
+                        self.shared_adapters.insert(
+                            key.clone(),
+                            OwnedSharedAdapter {
+                                generation,
+                                slots,
+                                refs: 1,
+                            },
+                        );
+                        generation
+                    };
+                    owned.shared_adapter_key = Some(key);
+                    owned.shared_adapter_gen = adapter_gen;
+                } else {
+                    let slots = self.alloc_footprint(engine, meta, pfacts.adapter, events)?;
+                    binding.adapter_slots = slots.clone();
+                    owned.adapter_slots = slots;
+                }
             }
             if matches!(binding.scratch, ScratchPlace::None) && gstate.instance_bytes() > 0 {
                 let place = self.alloc_scratch_place(
@@ -3009,6 +3341,24 @@ impl VmPool {
             for s in owned.adapter_slots {
                 self.free_device_slot(m, s);
             }
+        }
+        if owned.shared_adapter_gen != 0
+            && let Some(entry) = self.retiring_adapters.get_mut(&owned.shared_adapter_gen)
+        {
+            entry.refs = entry.refs.saturating_sub(1);
+            if entry.refs == 0
+                && let Some(removed) = self.retiring_adapters.remove(&owned.shared_adapter_gen)
+                && let Some(m) = self.adapter_shape
+            {
+                for s in removed.slots {
+                    self.free_device_slot(m, s);
+                }
+            }
+        } else if let Some(key) = owned.shared_adapter_key
+            && let Some(entry) = self.shared_adapters.get_mut(&key)
+            && entry.generation == owned.shared_adapter_gen
+        {
+            entry.refs = entry.refs.saturating_sub(1);
         }
         self.free_scratch_place(owned.scratch);
         if let Some(key) = owned.pair_key
@@ -4291,5 +4641,523 @@ mod tests {
         assert!(pool.tick_pressure_now(&mut eng, &mut ev).unwrap());
         assert!(pool.budget_chunks <= 5, "{}", pool.budget_chunks);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: logical_chunk_facts() keeps rung-0 capacity
+    /// for small batches, while EnsureFireTokens raising the rung emits CapacityChanged
+    /// Regression: filling 100% of logical_chunk_facts() exported capacity
+    /// with pinned state at rung 0 MUST survive raising to the maximum activation rung
+    /// (evacuate_above always has free chunks below new_limit and never returns Exhausted).
+    #[test]
+    fn pinned_state_filling_exported_capacity_survives_max_rung_raise() {
+        let mk = |id, kind, role| SlotShape {
+            id: ShapeId(id),
+            kind,
+            slot_bytes: 512,
+            slots_per_chunk: 2,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role,
+        };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 20, // 1 null + 19 chunks
+            segment_chunks: 20,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![
+                mk(
+                    0,
+                    SlotKind::List {
+                        tokens: 16,
+                        rate: 1,
+                        window: None,
+                    },
+                    SlotRole::State,
+                ),
+                mk(1, SlotKind::Fixed { pieces: 1 }, SlotRole::State),
+            ],
+            act_chunks: vec![(128, 2), (4096, 10)],
+            ..ChunkFacts::default()
+        };
+        let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(20));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        pool.set_current_rung_idx(0);
+        // Exported capacity reserves max activation rung (10 chunks): 19 - 10 = 9 state chunks (+1 null = 10).
+        let exported_chunks = pool.logical_chunk_facts().total_chunks - 1;
+        assert_eq!(exported_chunks, 9);
+        assert_eq!(pool.target_kv_capacity_pages(), 18);
+
+        // Fill 100% of exported capacity with a mix of PINNED RS records (2 chunks = 4 records)
+        // and PINNED KV pages (7 chunks = 14 pages) -> 9 full state chunks.
+        let mut ev = Vec::new();
+        for rid in 1..=4 {
+            pool.alloc_record(&mut eng, rid, &mut ev).unwrap();
+        }
+        let ids: Vec<u32> = (1..=14).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &ids, &mut ev).unwrap();
+
+        // Now raise to the max rung (4096 tokens, 10 activation chunks): must succeed without Exhausted!
+        let tokens = pool.ensure_fire_tokens(&mut eng, 4096, &mut ev).unwrap();
+        assert_eq!(tokens, 4096);
+        assert_eq!(pool.target_kv_capacity_pages(), 18);
+    }
+
+    /// Regression: --budget-host (`host_chunks > 0`) exposes real host tier
+    /// capacity (`host_chunks() > 0`), swaps out both Preserve KV pages and Preserve RS records
+    /// to HostPinned under pressure, and restores them cleanly on Pin.
+    #[test]
+    fn host_tier_swaps_out_and_restores_record_and_kv_under_budget_host() {
+        let (mut pool, mut eng) = init_pool(3, 4, 0, true);
+        assert_eq!(pool.host_chunks(), 4);
+        assert_eq!(pool.disk_chunks(), 0);
+        assert_eq!(pool.swap_kv_pages(), 8);
+        let mut ev = Vec::new();
+        // Fill 2 usable device chunks: 1 record + 2 KV pages.
+        pool.alloc_record(&mut eng, 10, &mut ev).unwrap();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2], &mut ev).unwrap();
+        // Suspend both as Preserve (eligible for host tier).
+        pool.unpin_records(&mut eng, &[10], UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        pool.unpin_pages(&mut eng, PageKind::Kv, &[1, 2], UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        // Allocate new KV pages to force swap-out of both Preserve KV & Record to HostPinned.
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[3, 4, 5, 6], &mut ev)
+            .unwrap();
+        assert!(matches!(
+            pool.records.get(&10),
+            Some(RecordState::Swapped { domain: MemoryDomain::HostPinned, .. })
+        ));
+        // Free new pages and restore both Record 10 and KV page 1 from HostPinned.
+        pool.free_pages(PageKind::Kv, &[3, 4, 5, 6]).unwrap();
+        pool.pin_records(&mut eng, &[10], &mut ev).unwrap();
+        pool.pin_pages(&mut eng, PageKind::Kv, &[1], &mut ev).unwrap();
+        assert!(matches!(pool.records.get(&10), Some(RecordState::Pinned { .. })));
+    }
+
+    /// Regression: alloc_contiguous_slots must ask reclaim_until for a
+    /// whole chunk (need_whole_chunk = true) when existing open chunks of the same shape
+    /// only have fragmented free slots smaller than `count`.
+    #[test]
+    fn alloc_contiguous_slots_reclaims_whole_chunk_when_open_chunk_is_fragmented() {
+        let mk = |id, kind, spc, role| SlotShape {
+            id: ShapeId(id),
+            kind,
+            slot_bytes: 256,
+            slots_per_chunk: spc,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role,
+        };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 3, // 1 null + 2 usable chunks
+            segment_chunks: 3,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![
+                mk(
+                    0,
+                    SlotKind::List {
+                        tokens: 16,
+                        rate: 1,
+                        window: None,
+                    },
+                    4,
+                    SlotRole::State,
+                ),
+                mk(1, SlotKind::Fixed { pieces: 1 }, 4, SlotRole::Instance),
+            ],
+            ..ChunkFacts::default()
+        };
+        let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(3));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        let mut ev = Vec::new();
+        let inst_meta = pool.instance_shape.unwrap();
+        // Chunk A: open an Instance chunk, take 3 of 4 slots (leaving 1 fragmented free slot).
+        let _s0 = pool.alloc_contiguous_slots(&mut eng, inst_meta, 1, &mut ev).unwrap();
+        let s1 = pool.alloc_contiguous_slots(&mut eng, inst_meta, 1, &mut ev).unwrap();
+        let _s2 = pool.alloc_contiguous_slots(&mut eng, inst_meta, 1, &mut ev).unwrap();
+        let _s3 = pool.alloc_contiguous_slots(&mut eng, inst_meta, 1, &mut ev).unwrap();
+        pool.free_device_slot(inst_meta, s1[0]); // 1 free slot in Chunk A; cannot fit count=2.
+
+        // Chunk B: fill with 2 droppable KV pages (no free logical chunks remain).
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2], &mut ev).unwrap();
+        pool.unpin_pages(&mut eng, PageKind::Kv, &[1, 2], UnpinMode::Droppable, &mut ev)
+            .unwrap();
+
+        // Requesting 2 contiguous Instance slots MUST evict both droppable KV pages to free
+        // Chunk B as a whole chunk, rather than stopping after 1 page and failing Exhausted.
+        let got = pool
+            .alloc_contiguous_slots(&mut eng, inst_meta, 2, &mut ev)
+            .expect("must reclaim whole droppable chunk for contiguous slots");
+        assert_eq!(got.len(), 2);
+    }
+
+    /// Regression: evicting an Unpinned(Droppable) Record must emit
+    /// ShardEvent::EvictedDroppable { kind: PageKind::Record, .. } so runtime drops its checkpoint.
+    #[test]
+    fn reclaim_droppable_record_emits_evicted_droppable_event() {
+        let mk = |id, kind, spc, role| SlotShape {
+            id: ShapeId(id),
+            kind,
+            slot_bytes: 512,
+            slots_per_chunk: spc,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role,
+        };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 2, // 1 null + 1 usable chunk
+            segment_chunks: 2,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![
+                mk(
+                    0,
+                    SlotKind::List {
+                        tokens: 16,
+                        rate: 1,
+                        window: None,
+                    },
+                    2,
+                    SlotRole::State,
+                ),
+                mk(1, SlotKind::Fixed { pieces: 1 }, 1, SlotRole::State),
+            ],
+            ..ChunkFacts::default()
+        };
+        let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(2));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        let mut ev = Vec::new();
+        pool.alloc_record(&mut eng, 77, &mut ev).unwrap();
+        pool.unpin_records(&mut eng, &[77], UnpinMode::Droppable, &mut ev)
+            .unwrap();
+        ev.clear();
+        // Allocating a KV page must evict droppable Record 77 and emit EvictedDroppable(Record).
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[1], &mut ev).unwrap();
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                ShardEvent::EvictedDroppable {
+                    kind: PageKind::Record,
+                    pages,
+                } if pages == &[77]
+            )),
+            "expected EvictedDroppable(Record, [77]), got {ev:?}"
+        );
+    }
+
+    /// Regression: `non_full_chunks` index must stay exact across
+    /// full chunks, partial frees, full-chunk releases, and reallocations so
+    /// `try_alloc_slot_below` / `slots_free_for` never linearly scan all open chunks.
+    #[test]
+    fn non_full_chunks_index_stays_exact_across_alloc_and_free() {
+        let (mut pool, mut eng) = init_pool(64, 0, 0, false);
+        let mut ev = Vec::new();
+        let kv_shape = pool.kv_shape.unwrap().id;
+        // init_pool uses slots_per_chunk=2: fill 50 chunks completely (100 pages) => 0 non-full chunks.
+        let ids: Vec<u32> = (1..=100).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &ids, &mut ev).unwrap();
+        assert_eq!(pool.open_chunks.len(), 50);
+        assert!(
+            pool.non_full_chunks.get(&kv_shape).is_none_or(|s| s.is_empty()),
+            "all 50 chunks are full"
+        );
+        // Free 1 page from chunk #1 => exactly 1 non-full chunk indexed.
+        pool.free_pages(PageKind::Kv, &[1]).unwrap();
+        assert_eq!(pool.non_full_chunks[&kv_shape].len(), 1);
+        // Reallocate 1 page => lands in that exact chunk and empties non_full_chunks.
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[101], &mut ev).unwrap();
+        assert_eq!(pool.open_chunks.len(), 50);
+        assert!(pool.non_full_chunks[&kv_shape].is_empty());
+        // Free both pages of chunk #2 => chunk removed from open_chunks and non_full_chunks.
+        pool.free_pages(PageKind::Kv, &[3, 4]).unwrap();
+        assert_eq!(pool.open_chunks.len(), 49);
+        assert!(pool.non_full_chunks[&kv_shape].is_empty());
+    }
+
+    /// Regression:
+    /// 1) A device channel exceeding `slots_per_chunk` allocates a multi-chunk contiguous run
+    ///    and frees every chunk cleanly on `release_channel` (fixes 7B/9B 6308 > 3139 limit).
+    /// 2) Sequential/concurrent instances binding the same persistent adapter channels reuse
+    ///    the exact same `adapter_slots` without re-allocating, and free them when the backing
+    ///    channel closes.
+    #[test]
+    fn multi_chunk_channel_and_persistent_shared_adapter_slots_reuse_and_release() {
+        let mk = |id, kind, spc, role| SlotShape {
+            id: ShapeId(id),
+            kind,
+            slot_bytes: 512,
+            slots_per_chunk: spc,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role,
+        };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 16,
+            segment_chunks: 16,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![
+                mk(0, SlotKind::List { tokens: 16, rate: 1, window: None }, 2, SlotRole::State),
+                mk(1, SlotKind::List { tokens: 1, rate: 1, window: None }, 2, SlotRole::Channel),
+                mk(2, SlotKind::List { tokens: 1, rate: 1, window: None }, 2, SlotRole::Adapter),
+            ],
+            ..ChunkFacts::default()
+        };
+        let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(16));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        let mut ev = Vec::new();
+
+        // 1) Multi-chunk channel: 5 contiguous slots > slots_per_chunk(2) => 3-chunk run.
+        let ch_meta = pool.channel_shape.unwrap();
+        let first = pool
+            .alloc_contiguous_chunk_run(&mut eng, ch_meta, 3, &mut ev)
+            .unwrap();
+        pool.track_channel(
+            ChannelId(99),
+            ChannelAlloc {
+                slots: Vec::new(),
+                chunks: Some((first, 3)),
+            },
+        );
+        assert_eq!(pool.open_chunks.len(), 3);
+        pool.release_channel(ChannelId(99));
+        assert_eq!(pool.open_chunks.len(), 0, "all 3 channel run chunks must be freed");
+
+        // 2) Shared persistent adapter slots: allocate once for ChannelId(10), reuse across
+        //    instances, keep resident when instance 1 closes, and free only after ChannelId(10) closes.
+        let ad_meta = pool.adapter_shape.unwrap();
+        let key = (vec![ChannelId(10)], 2u32);
+        let slots = pool
+            .alloc_footprint(&mut eng, ad_meta, engine::program::Footprint { slots: 2, bytes: 1024, contiguous: false }, &mut ev)
+            .unwrap();
+        pool.shared_adapters.insert(
+            key.clone(),
+            OwnedSharedAdapter {
+                generation: 1,
+                slots: slots.clone(),
+                refs: 1,
+            },
+        );
+        // Simulate instance 1 closing while ChannelId(10) stays open -> slots remain cached.
+        pool.free_owned_guest_instance(OwnedGuestInstance {
+            shared_adapter_key: Some(key.clone()),
+            shared_adapter_gen: 1,
+            ..Default::default()
+        });
+        assert!(pool.shared_adapters.contains_key(&key));
+        assert_eq!(pool.open_chunks.len(), 1);
+        // Closing ChannelId(10) with refs == 0 immediately frees the cached adapter slots.
+        pool.release_channel(ChannelId(10));
+        assert!(!pool.shared_adapters.contains_key(&key));
+        assert_eq!(pool.open_chunks.len(), 0);
+
+        // 3) Regression: closing a channel while an instance still holds refs > 0
+        //    moves the entry to `retiring_adapters` so a new insert for the same key cannot
+        //    overwrite and leak its slots.
+        let slots_a = pool
+            .alloc_footprint(&mut eng, ad_meta, engine::program::Footprint { slots: 2, bytes: 1024, contiguous: false }, &mut ev)
+            .unwrap();
+        pool.shared_adapters.insert(
+            key.clone(),
+            OwnedSharedAdapter {
+                generation: 2,
+                slots: slots_a,
+                refs: 1,
+            },
+        );
+        // Close ChannelId(10) while instance A still holds gen=2 -> moves to retiring_adapters.
+        pool.release_channel(ChannelId(10));
+        assert!(!pool.shared_adapters.contains_key(&key));
+        assert!(pool.retiring_adapters.contains_key(&2));
+        assert_eq!(pool.open_chunks.len(), 1);
+        // Re-insert same key with gen=3 while gen=2 is still live.
+        let slots_b = pool
+            .alloc_footprint(&mut eng, ad_meta, engine::program::Footprint { slots: 2, bytes: 1024, contiguous: false }, &mut ev)
+            .unwrap();
+        pool.shared_adapters.insert(
+            key.clone(),
+            OwnedSharedAdapter {
+                generation: 3,
+                slots: slots_b,
+                refs: 1,
+            },
+        );
+        assert_eq!(pool.open_chunks.len(), 2);
+        // Closing instance A frees gen=2's slots cleanly without disturbing gen=3.
+        pool.free_owned_guest_instance(OwnedGuestInstance {
+            shared_adapter_key: Some(key.clone()),
+            shared_adapter_gen: 2,
+            ..Default::default()
+        });
+        assert!(!pool.retiring_adapters.contains_key(&2));
+        assert_eq!(pool.open_chunks.len(), 1, "gen=2 slots freed, gen=3 chunk intact");
+        // Clean up gen=3.
+        pool.free_owned_guest_instance(OwnedGuestInstance {
+            shared_adapter_key: Some(key.clone()),
+            shared_adapter_gen: 3,
+            ..Default::default()
+        });
+        pool.release_channel(ChannelId(10));
+        assert_eq!(pool.open_chunks.len(), 0);
+    }
+
+    /// Regression for LoRA parity corruption (`concurrent_mix_adapter_B`):
+    /// `VmPool::prepare_instance` must key `shared_adapters` ONLY on
+    /// `ProgramFacts::adapter_channels`, NOT on ephemeral per-step seeded
+    /// channels (e.g. `c_toks`, `c_indptr`, `c_readout`). Closing an ephemeral
+    /// token channel must NOT free adapter A's slots or hand them to concurrent
+    /// adapter B, and adapter A's next step with a fresh token channel must reuse
+    /// adapter A's exact slots.
+    #[test]
+    fn ephemeral_seed_channel_close_does_not_free_adapter_slots_or_collide_with_concurrent_adapter() {
+        let mk = |id, kind, spc, role| SlotShape {
+            id: ShapeId(id),
+            kind,
+            slot_bytes: 512,
+            slots_per_chunk: spc,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role,
+        };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 16,
+            segment_chunks: 16,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![
+                mk(0, SlotKind::List { tokens: 16, rate: 1, window: None }, 2, SlotRole::State),
+                mk(1, SlotKind::List { tokens: 1, rate: 1, window: None }, 2, SlotRole::Channel),
+                mk(2, SlotKind::List { tokens: 1, rate: 1, window: None }, 2, SlotRole::Adapter),
+            ],
+            ..ChunkFacts::default()
+        };
+        let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(16));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        let prog_id = ProgramId(7);
+        pool.program_facts_cache.insert(
+            prog_id,
+            engine::program::ProgramFacts {
+                instance: engine::program::Footprint::default(),
+                rings: Vec::new(),
+                adapter: engine::program::Footprint {
+                    bytes: 1024,
+                    slots: 2,
+                    contiguous: false,
+                },
+                // Dense channels 0 and 1 are the adapter weight planes; dense channel 2
+                // is an ephemeral per-step seeded token channel.
+                adapter_channels: vec![0, 1],
+            },
+        );
+        pool.guest_state_cache.insert(
+            (
+                prog_id,
+                engine::BindExtents::default(),
+                eta_ir::registry::GeometryClass::default(),
+            ),
+            engine::GuestState::default(),
+        );
+        let mk_binding = |a: u64, b: u64, toks: u64| engine::InstanceBinding {
+            program: prog_id,
+            channels: vec![ChannelId(a), ChannelId(b), ChannelId(toks)],
+            seeds: vec![
+                engine::channel::ChannelSeed { channel: 0, bytes: vec![1] },
+                engine::channel::ChannelSeed { channel: 1, bytes: vec![2] },
+                engine::channel::ChannelSeed { channel: 2, bytes: vec![3] },
+            ],
+            ..engine::InstanceBinding::default()
+        };
+
+        let mut ev = Vec::new();
+        // Step 1 of adapter A (channels 10, 11) with ephemeral token channel 100.
+        let mut bind_a1 = mk_binding(10, 11, 100);
+        let owned_a1 = pool.prepare_instance(&mut eng, &mut bind_a1, &mut ev).unwrap();
+        let slots_a1 = bind_a1.adapter_slots.clone();
+        assert_eq!(slots_a1.len(), 2);
+        pool.track_instance(InstanceId(1), owned_a1);
+
+        // Step 1 finishes: instance 1 closes and ephemeral token channel 100 closes,
+        // while adapter A's weight channels (10, 11) remain open.
+        pool.release_instance(InstanceId(1));
+        pool.release_channel(ChannelId(100));
+
+        // Concurrent adapter B (channels 20, 21) with ephemeral token channel 200.
+        // Adapter B MUST receive slots completely disjoint from adapter A's live slots.
+        let mut bind_b1 = mk_binding(20, 21, 200);
+        let owned_b1 = pool.prepare_instance(&mut eng, &mut bind_b1, &mut ev).unwrap();
+        let slots_b1 = bind_b1.adapter_slots.clone();
+        assert_eq!(slots_b1.len(), 2);
+        assert!(
+            slots_b1.iter().all(|s| !slots_a1.contains(s)),
+            "adapter B slots {slots_b1:?} must not overlap adapter A's persistent slots {slots_a1:?}"
+        );
+        pool.track_instance(InstanceId(2), owned_b1);
+
+        // Step 2 of adapter A with a brand new ephemeral token channel 101 MUST reuse
+        // adapter A's exact persistent slots (zero re-allocation / zero re-upload).
+        let mut bind_a2 = mk_binding(10, 11, 101);
+        let owned_a2 = pool.prepare_instance(&mut eng, &mut bind_a2, &mut ev).unwrap();
+        assert_eq!(bind_a2.adapter_slots, slots_a1);
+        pool.track_instance(InstanceId(3), owned_a2);
+
+        // Clean teardown of instances and adapter channels frees all chunks.
+        pool.release_instance(InstanceId(2));
+        pool.release_instance(InstanceId(3));
+        pool.release_channel(ChannelId(10));
+        pool.release_channel(ChannelId(11));
+        pool.release_channel(ChannelId(20));
+        pool.release_channel(ChannelId(21));
+        assert_eq!(pool.open_chunks.len(), 0);
     }
 }

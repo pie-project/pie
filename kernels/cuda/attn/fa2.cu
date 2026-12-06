@@ -595,6 +595,193 @@ extern "C" __global__ void pie_fa2_decode_prepare(
     pie::pdl_launch();
 }
 
+// Causal multi-row verify planner sharing `PieFa2DecodePlan`'s exact slab
+// layout (`hdr->max_lanes = max_rows`, `hdr->num_seqs = total_rows`). Each
+// live lane `s` with `q_len = qo_indptr[lane+1] - qo_indptr[lane]` expands
+// into `q_len` virtual decode rows packing `lane | (q_off << 20)` into
+// `req_idx` with causal KV length `kv_len - (q_len - 1 - q_off)`, so
+// `pie_decode_gqa_verify_paged` + `pie_fa2_merge_persistent` match `w=1`
+// `pie_decode_gqa_paged` tile-for-tile.
+extern "C" __global__ void pie_fa2_verify_prepare(
+    const pie::PieSeqKvMeta* __restrict__ meta,
+    void* __restrict__ step_plan_slab,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t padded_batch_size,
+    uint32_t max_lanes,
+    uint32_t max_rows,
+    int32_t window_left,
+    uint32_t whole_mode,
+    uint32_t force_split,
+    uint32_t has_mask,
+    uint32_t* __restrict__ prepare_counter) {
+    using namespace pie::attn::fa2;
+    __shared__ uint32_t s_cursor;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane_off = (win != nullptr) ? win->lane_offset : 0u;
+    uint32_t num_seqs = (win != nullptr) ? win->lanes : meta->num_seqs;
+    if (num_seqs > max_lanes) num_seqs = max_lanes;
+    const uint32_t page_size = meta->page_size > 0u ? meta->page_size : 16u;
+    const int32_t* kv_page_indptr = reinterpret_cast<const int32_t*>(meta->kv_page_indptr);
+    const int32_t* kv_last_page_lens = reinterpret_cast<const int32_t*>(meta->kv_last_page_lens);
+    const int32_t* qo_indptr = reinterpret_cast<const int32_t*>(meta->qo_indptr);
+    const int64_t* mask_indptr =
+        (has_mask != 0u && meta->mask_bits != 0u)
+            ? reinterpret_cast<const int64_t*>(meta->mask_indptr)
+            : nullptr;
+    const uint32_t* mask_origin =
+        (has_mask != 0u && meta->mask_bits != 0u)
+            ? reinterpret_cast<const uint32_t*>(meta->mask_origin)
+            : nullptr;
+    auto row_kv_len = [&](uint32_t lane, int32_t kv_full, int32_t q_len, int32_t d) -> int32_t {
+        const bool has_lane_mask = (mask_indptr != nullptr) && (mask_indptr[lane] >= 0);
+        const bool lane_wide = has_lane_mask && (mask_origin == nullptr || ((mask_origin[lane] >> 31) != 0u));
+        return lane_wide ? kv_full : (kv_full - (q_len - 1 - d));
+    };
+    const uint32_t row_off =
+        (win != nullptr) ? win->row_offset
+                         : (num_seqs > 0u ? static_cast<uint32_t>(qo_indptr[lane_off]) : 0u);
+
+    auto* hdr = reinterpret_cast<PieFa2DecodePlan*>(step_plan_slab);
+    int32_t* req_idx = pie_fa2_decode_request_indices(step_plan_slab);
+    int32_t* kvt_idx = pie_fa2_decode_kv_tile_indices(step_plan_slab, padded_batch_size);
+    int32_t* o_indptr = pie_fa2_decode_o_indptr(step_plan_slab, padded_batch_size);
+    bool* bvm = pie_fa2_decode_block_valid_mask(step_plan_slab, padded_batch_size, max_rows);
+
+    if (tid == 0u) {
+        const uint32_t seen_pages =
+            (window_left >= 0) ? ((static_cast<uint32_t>(window_left) + 1u + page_size - 1u) / page_size)
+                               : 0xffffffffu;
+        uint32_t total_rows = 0u;
+        uint32_t max_pages = 1u;
+        for (uint32_t s = 0u; s < num_seqs; ++s) {
+            const uint32_t lane = lane_off + s;
+            const int32_t q_len = qo_indptr[lane + 1u] - qo_indptr[lane];
+            if (q_len <= 0) continue;
+            const int32_t pages = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+            const int32_t kv_full =
+                pages > 0 ? (pages - 1) * static_cast<int32_t>(page_size) + kv_last_page_lens[lane] : 0;
+            for (int32_t d = 0; d < q_len && total_rows < max_rows; ++d) {
+                const int32_t kv_row = row_kv_len(lane, kv_full, q_len, d);
+                uint32_t eff = kv_row > 0
+                    ? static_cast<uint32_t>((kv_row + static_cast<int32_t>(page_size) - 1) / static_cast<int32_t>(page_size))
+                    : 0u;
+                if (eff > seen_pages) eff = seen_pages;
+                if (eff > max_pages) max_pages = eff;
+                ++total_rows;
+            }
+        }
+        if (total_rows == 0u || padded_batch_size == 0u) {
+            o_indptr[0] = 0;
+            s_cursor = 0u;
+            hdr->new_batch_size = 0;
+            hdr->kv_chunk_size_tokens = static_cast<int32_t>(page_size);
+            hdr->partition_kv = 0u;
+            hdr->num_seqs = 0u;
+            hdr->lane_offset = lane_off;
+            hdr->row_offset = row_off;
+            hdr->padded_batch_size = padded_batch_size;
+            hdr->max_lanes = max_rows;
+        } else if (whole_mode != 0u || total_rows >= padded_batch_size) {
+            uint32_t cursor = 0u;
+            o_indptr[0] = 0;
+            for (uint32_t s = 0u; s < num_seqs && cursor < total_rows && cursor < padded_batch_size; ++s) {
+                const uint32_t lane = lane_off + s;
+                const int32_t q_len = qo_indptr[lane + 1u] - qo_indptr[lane];
+                for (int32_t d = 0; d < q_len && cursor < total_rows && cursor < padded_batch_size; ++d) {
+                    req_idx[cursor] = static_cast<int32_t>(lane | (static_cast<uint32_t>(d) << 20));
+                    kvt_idx[cursor] = 0;
+                    ++cursor;
+                    o_indptr[cursor] = static_cast<int32_t>(cursor);
+                }
+            }
+            s_cursor = cursor;
+            hdr->new_batch_size = static_cast<int32_t>(cursor);
+            hdr->kv_chunk_size_tokens = static_cast<int32_t>(max_pages * page_size);
+            hdr->partition_kv = (whole_mode != 0u) ? 0u : ((force_split != 0u) ? 1u : 0u);
+            hdr->num_seqs = cursor;
+            hdr->lane_offset = lane_off;
+            hdr->row_offset = row_off;
+            hdr->padded_batch_size = padded_batch_size;
+            hdr->max_lanes = max_rows;
+        } else {
+            uint32_t lo = 1u;
+            uint32_t hi = max_pages;
+            for (int iter = 0; iter < 24 && lo < hi; ++iter) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                uint32_t sum = 0u;
+                uint32_t row_seen = 0u;
+                for (uint32_t s = 0u; s < num_seqs; ++s) {
+                    const uint32_t lane = lane_off + s;
+                    const int32_t q_len = qo_indptr[lane + 1u] - qo_indptr[lane];
+                    if (q_len <= 0) continue;
+                    const int32_t pages = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+                    const int32_t kv_full =
+                        pages > 0 ? (pages - 1) * static_cast<int32_t>(page_size) + kv_last_page_lens[lane] : 0;
+                    for (int32_t d = 0; d < q_len && row_seen < total_rows; ++d) {
+                        const int32_t kv_row = row_kv_len(lane, kv_full, q_len, d);
+                        uint32_t eff = kv_row > 0
+                            ? static_cast<uint32_t>((kv_row + static_cast<int32_t>(page_size) - 1) / static_cast<int32_t>(page_size))
+                            : 0u;
+                        if (eff > seen_pages) eff = seen_pages;
+                        const uint32_t p = eff > 0u ? eff : 1u;
+                        sum += (p + mid - 1u) / mid;
+                        ++row_seen;
+                    }
+                }
+                if (sum > padded_batch_size) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                }
+            }
+            uint32_t cursor = 0u;
+            uint32_t row_idx = 0u;
+            o_indptr[0] = 0;
+            for (uint32_t s = 0u; s < num_seqs; ++s) {
+                const uint32_t lane = lane_off + s;
+                const int32_t q_len = qo_indptr[lane + 1u] - qo_indptr[lane];
+                if (q_len <= 0) continue;
+                const int32_t pages = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+                const int32_t kv_full =
+                    pages > 0 ? (pages - 1) * static_cast<int32_t>(page_size) + kv_last_page_lens[lane] : 0;
+                for (int32_t d = 0; d < q_len && row_idx < total_rows; ++d) {
+                    const int32_t kv_row = row_kv_len(lane, kv_full, q_len, d);
+                    uint32_t eff = kv_row > 0
+                        ? static_cast<uint32_t>((kv_row + static_cast<int32_t>(page_size) - 1) / static_cast<int32_t>(page_size))
+                        : 0u;
+                    if (eff > seen_pages) eff = seen_pages;
+                    const uint32_t p = eff > 0u ? eff : 1u;
+                    const uint32_t chunks = (p + lo - 1u) / lo;
+                    for (uint32_t t = 0u; t < chunks && cursor < padded_batch_size; ++t) {
+                        req_idx[cursor] = static_cast<int32_t>(lane | (static_cast<uint32_t>(d) << 20));
+                        kvt_idx[cursor] = static_cast<int32_t>(t);
+                        ++cursor;
+                    }
+                    ++row_idx;
+                    o_indptr[row_idx] = static_cast<int32_t>(cursor);
+                }
+            }
+            s_cursor = cursor;
+            hdr->new_batch_size = static_cast<int32_t>(cursor);
+            hdr->kv_chunk_size_tokens = static_cast<int32_t>(lo * page_size);
+            hdr->partition_kv = (force_split != 0u || cursor > total_rows) ? 1u : 0u;
+            hdr->num_seqs = total_rows;
+            hdr->lane_offset = lane_off;
+            hdr->row_offset = row_off;
+            hdr->padded_batch_size = padded_batch_size;
+            hdr->max_lanes = max_rows;
+        }
+        if (prepare_counter != nullptr) atomicAdd(prepare_counter, 1u);
+    }
+    __syncthreads();
+    const uint32_t live = s_cursor;
+    for (uint32_t i = tid; i < padded_batch_size; i += blockDim.x) {
+        bvm[i] = i < live;
+    }
+    pie::pdl_launch();
+}
+
 extern "C" __global__ void pie_fa2_prefill_prepare(
     const pie::PieSeqKvMeta* __restrict__ meta,
     void* __restrict__ step_plan_slab,

@@ -216,7 +216,7 @@ __global__ void gdn_chunked_warp_tiled(
         K_h, V_h, K_d, V_d, write_state, commit_len, write_state_mask, begin_at, win);
 }
 
-template <typename StateT, int BV, int BK_MAX>
+template <typename StateT, int BV, int BK_MAX, bool FP32_STATE = false, bool EVAL_TAIL = false>
 __device__ __forceinline__ void gdn_chunked_fla_impl(
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
@@ -252,17 +252,20 @@ __device__ __forceinline__ void gdn_chunked_fla_impl(
     const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
 
     int t0 = static_cast<int>(qo_indptr[r]);
-    int T  = static_cast<int>(qo_indptr[r + 1]) - t0;
+    int T_full = static_cast<int>(qo_indptr[r + 1]) - t0;
 
     if (begin_at != nullptr) {
         int b = begin_at[rl];
-        if (b > T) b = T;
-        if (b > 0) { t0 += b; T -= b; }
+        if (b > T_full) b = T_full;
+        if (b > 0) { t0 += b; T_full -= b; }
     }
+    int commit_at = T_full;
     if (commit_len != nullptr) {
         const int c = commit_len[rl];
-        if (c < T) T = c;
+        if (c < commit_at) commit_at = c;
+        if (commit_at < 0) commit_at = 0;
     }
+    const int T = EVAL_TAIL ? T_full : commit_at;
     if (T <= 0) return;
 
     const i32* rid = rows.row(rl);
@@ -272,6 +275,152 @@ __device__ __forceinline__ void gdn_chunked_fla_impl(
     extern __shared__ float smem[];
     float* sq = smem;
     float* sk = smem + BK_MAX;
+
+    if constexpr (FP32_STATE) {
+        float f_state[BK_MAX];
+        #pragma unroll
+        for (int k = 0; k < BK_MAX; ++k) {
+            f_state[k] = (k < K_d) ? state_load(state + (long long)k * V_d + v_idx) : 0.f;
+        }
+        Snaps sn = snaps_of(snap, rl);
+        for (int t = 0; t < T; ++t) {
+            const long long bh = (long long)(t0 + t) * V_h + h;
+            const float g_h = __expf(g_log[bh]);
+            const float beta_h = beta[bh];
+
+            const long long bh_qk = (long long)(t0 + t) * K_h + h_k;
+            const float* q_h_t = q_norm + bh_qk * K_d;
+            const float* k_h_t = k_norm + bh_qk * K_d;
+            for (int i = threadIdx.x; i < K_d; i += blockDim.x) {
+                sq[i] = q_h_t[i];
+                sk[i] = k_h_t[i];
+            }
+            if constexpr (BV <= 32) { __syncwarp(); } else { __syncthreads(); }
+
+            // Match `gdn_step_carried`'s exact 16-lane strided accumulation
+            // (`i0 = 0..15`, `m = 0..7`, `k = i0 + 16*m`) and reduction trees:
+            // `gdn_rows_sum` (stride 1, 2, 4, 8 on `i0`) for `xk`/`xq`, and
+            // `0.5f * warp_sum` (stride 8, 4, 2, 1 on `i0`) for `kq`, plus
+            // `gdn_fold_row`'s `g * s + k * delta` update and per-step
+            // `state_round<StateT>` between tokens so `T > 1` verify matches
+            // consecutive `w=1` `gdn_step_carried` steps bit-for-bit.
+            float xk = 0.f;
+            float xq = 0.f;
+            float kq = 0.f;
+            if constexpr (BK_MAX <= 128) {
+                float xk_b[16];
+                float xq_b[16];
+                float kq_b[16];
+                #pragma unroll
+                for (int i0 = 0; i0 < 16; ++i0) {
+                    float a = 0.f, b = 0.f, c = 0.f;
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const int k = i0 + 16 * m;
+                        if (k < K_d) {
+                            a += f_state[k] * sk[k];
+                            b += f_state[k] * sq[k];
+                            c += sk[k] * sq[k];
+                        }
+                    }
+                    xk_b[i0] = a;
+                    xq_b[i0] = b;
+                    kq_b[i0] = c;
+                }
+                #pragma unroll
+                for (int s = 1; s < 16; s <<= 1) {
+                    #pragma unroll
+                    for (int i = 0; i < 16; i += 2 * s) {
+                        xk_b[i] += xk_b[i + s];
+                        xq_b[i] += xq_b[i + s];
+                    }
+                }
+                #pragma unroll
+                for (int s = 8; s >= 1; s >>= 1) {
+                    #pragma unroll
+                    for (int i = 0; i < s; ++i) {
+                        kq_b[i] += kq_b[i + s];
+                    }
+                }
+                xk = xk_b[0];
+                xq = xq_b[0];
+                kq = kq_b[0];
+            } else {
+                #pragma unroll
+                for (int k = 0; k < BK_MAX; ++k) {
+                    if (k >= K_d) break;
+                    xk += f_state[k] * sk[k];
+                    xq += f_state[k] * sq[k];
+                    kq += sk[k] * sq[k];
+                }
+            }
+            const float kv_mem = g_h * xk;
+            const float v_t = v[bh * V_d + v_idx];
+            const float delta = beta_h * (v_t - kv_mem);
+            const float out_v = g_h * xq + kq * delta;
+
+            // When `EVAL_TAIL` is active, committed tokens (`t < commit_at`) fold
+            // into `state` at `t + 1 == commit_at` and leave `f_state` in FP32 so
+            // the first speculative token (`t == commit_at`) sees the exact FP32
+            // carried state (`S_{commit_at-1}_bf16 + delta_{commit_at-1}_fp32`)
+            // that `gdn_step_carried` (`replay >= 1`) computes. For subsequent
+            // speculative tokens (`t >= commit_at` with `t + 1 < T`), rounding
+            // `f_state` before the state update matches consecutive `w=1` steps
+            // where each step starts from BF16-committed state + 1 FP32 carry.
+            const bool round_before_update = EVAL_TAIL && (t >= commit_at) && (t + 1 < T);
+            #pragma unroll
+            for (int k = 0; k < BK_MAX; ++k) {
+                if (k >= K_d) break;
+                const float s_base = round_before_update ? state_round<StateT>(f_state[k]) : f_state[k];
+                f_state[k] = g_h * s_base + sk[k] * delta;
+            }
+            out[((long long)(t0 + t + row0) * V_h + h) * V_d + v_idx] = out_v;
+            if (t < commit_at && sn.e0 < sn.e1 && snap_rows[sn.e0] == t + 1) {
+                if (write_state && row_persists(write_state_mask, rl)) {
+                    StateT* sat = rows.atom<StateT>(
+                        snap_slots + (long long)sn.e0 * rows.pieces, h, (long long)K_d * V_d);
+                    #pragma unroll
+                    for (int k = 0; k < BK_MAX; ++k) {
+                        if (k >= K_d) break;
+                        state_store(sat + (long long)k * V_d + v_idx, f_state[k]);
+                    }
+                }
+                ++sn.e0;
+            }
+            if constexpr (EVAL_TAIL) {
+                if (t + 1 == commit_at && write_state && row_persists(write_state_mask, rl)) {
+                    #pragma unroll
+                    for (int k = 0; k < BK_MAX; ++k) {
+                        if (k >= K_d) break;
+                        state_store(state + (long long)k * V_d + v_idx, f_state[k]);
+                    }
+                }
+                if (t + 1 < commit_at) {
+                    #pragma unroll
+                    for (int k = 0; k < BK_MAX; ++k) {
+                        if (k >= K_d) break;
+                        f_state[k] = state_round<StateT>(f_state[k]);
+                    }
+                }
+            } else if (t + 1 < T) {
+                #pragma unroll
+                for (int k = 0; k < BK_MAX; ++k) {
+                    if (k >= K_d) break;
+                    f_state[k] = state_round<StateT>(f_state[k]);
+                }
+            }
+            if constexpr (BV <= 32) { __syncwarp(); } else { __syncthreads(); }
+        }
+        if constexpr (!EVAL_TAIL) {
+            if (!write_state || !row_persists(write_state_mask, rl)) return;
+            #pragma unroll
+            for (int k = 0; k < BK_MAX; ++k) {
+                if (k >= K_d) break;
+                state_store(state + (long long)k * V_d + v_idx, f_state[k]);
+            }
+        }
+        return;
+    }
 
     __nv_bfloat162 bh_state[BK_MAX / 2];
     #pragma unroll
@@ -374,7 +523,7 @@ __device__ __forceinline__ void gdn_chunked_fla_impl(
     }
 }
 
-template <typename StateT, int BV, int BK_MAX>
+template <typename StateT, int BV, int BK_MAX, bool FP32_STATE = false, bool EVAL_TAIL = false>
 __global__ void gdn_chunked_fla(
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
@@ -395,7 +544,7 @@ __global__ void gdn_chunked_fla(
     const int* __restrict__ snap_slots,
     const u32* __restrict__ win)
 {
-    gdn_chunked_fla_impl<StateT, BV, BK_MAX>(
+    gdn_chunked_fla_impl<StateT, BV, BK_MAX, FP32_STATE, EVAL_TAIL>(
         q_norm, k_norm, v, g_log, beta, rows, qo_indptr, out,
         K_h, V_h, K_d, V_d, write_state, commit_len, write_state_mask, begin_at,
         fused_decay, snap, snap_rows, snap_slots, win);

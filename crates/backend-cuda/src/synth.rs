@@ -493,22 +493,27 @@ fn aliased(ins: &[ValueId], outs: &[ValueId]) -> Option<String> {
     })
 }
 
-/// Whether `decl` is one row every row reads: a weight of rank 1 or `[1, W]`.
+/// Whether `decl` is one row every row reads: a 1D `[W]` or `[1, W]` weight
+/// or constant-shape 1D intermediate (e.g. `weight.cast(dtype.f32)` in
+/// `layernorm` / `rmsnorm_gated`).
 pub(crate) fn shared(decl: &ValueDecl) -> bool {
-    matches!(decl.def, Def::Weight(_))
-        && matches!(
-            &decl.ty,
-            Ty::Tensor { shape, .. }
-                if shape.len() == 1
-                    || matches!(shape.as_slice(), [poem_ir::Dim::Const(1), _])
-        )
+    matches!(
+        &decl.ty,
+        Ty::Tensor { shape, .. }
+            if matches!(
+                shape.as_slice(),
+                [poem_ir::Dim::Const(_)] | [poem_ir::Dim::Const(1), poem_ir::Dim::Const(_)]
+            )
+    )
 }
 
-/// Whether `decl` is one element every row reads: a weight of one element
-/// (a layer's scale).
+/// Whether `decl` is one element every row reads: a `[1]` weight or
+/// constant-shape 1-element intermediate.
 pub(crate) fn one(decl: &ValueDecl) -> bool {
-    matches!(decl.def, Def::Weight(_))
-        && matches!(&decl.ty, Ty::Tensor { shape, .. } if shape.as_slice() == [poem_ir::Dim::Const(1)])
+    matches!(
+        &decl.ty,
+        Ty::Tensor { shape, .. } if shape.as_slice() == [poem_ir::Dim::Const(1)]
+    )
 }
 
 /// How `v` is stored, a weight as its parameter states; `None` for a
@@ -614,6 +619,69 @@ mod tests {
             [[Out::Rows(Dtype::F32)], [Out::Rows(Dtype::Bf16)]],
             "a site landing bf16 must not share the f32 site's kernel, which writes f32 rows \
              twice the bf16 plane's bytes"
+        );
+    }
+
+    #[test]
+    fn one_d_op_intermediate_classifies_as_shared_input() {
+        let weight_cast = ValueDecl {
+            def: Def::Op(0),
+            ty: Ty::Tensor {
+                shape: vec![Dim::Const(u64::from(WIDTH))],
+                dtype: Dtype::F32,
+            },
+        };
+        let trace = Trace {
+            name: "shared_intermediate".into(),
+            platform: Platform::Cuda,
+            params: vec![],
+            caches: vec![],
+            values: vec![row(Dtype::F32), weight_cast, row(Dtype::F32)],
+            nodes: vec![],
+            outputs: vec![],
+            drafter: None,
+            facts: Default::default(),
+            inputs: vec![],
+            covers: vec![Cover {
+                span: 0..1,
+                children: Vec::new(),
+                ins: vec![ValueId(0), ValueId(1)],
+                outs: vec![ValueId(2)],
+                candidates: vec![Realization {
+                    guard: RealizeGuard::Unconditional,
+                    mode: ExecCapability::CaptureSafe,
+                    binding: Binding::SynthRegion(KEY),
+                    may_decline: false,
+                    scratch: Default::default(),
+                    aliases: Vec::new(),
+                    layout_reqs: Vec::new(),
+                    synth: Some(SynthSite {
+                        reads: Vec::new(),
+                        width: WIDTH,
+                        cache: None,
+                    }),
+                    call: None,
+                    cost_us: 1.0,
+                }],
+            }],
+            cover_hints: vec![],
+            banks: vec![],
+            ragged_axes: vec![],
+        };
+        let regions = BTreeMap::from([(
+            KEY,
+            Region {
+                width: WIDTH,
+                params: vec![Shape::Row, Shape::Row],
+                ops: vec![Op::Binary(Binary::Mul, 0, 1)],
+                results: vec![2],
+                rounds: vec![],
+            },
+        )]);
+        let held = variants(&trace, &regions).expect("1D f32 op intermediate is a valid Shared input");
+        assert_eq!(
+            held[0].forms.0,
+            vec![In::Rows(Dtype::F32), In::Shared(Dtype::F32)]
         );
     }
 }

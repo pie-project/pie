@@ -232,6 +232,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
                         channel.capacity,
                         Some((at, slots)),
                         shell.stream(),
+                        false,
                     )
                     .expect("the ring opens"),
                 ))

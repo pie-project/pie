@@ -122,7 +122,7 @@ def seanet_encoder(c):
         x = s.first(x, grid, s_first)[0]
         for blk, down, r in zip(s.blocks, s.downs, enc_ratios):
             x = elu(blk(x, grid))
-            x, grid = down(x, grid, conv([2 * r, 1, 1], [r, 1, 1], [0, 0, 0], causal = "zero"))
+            x, grid = down(x, grid, conv([2 * r, 1, 1], [r, 1, 1], [r, 0, 0], causal = "zero"))
         x = s.last(elu(x), grid, s_last)[0]
         output("features", x, grid = grid)
         return x
@@ -170,7 +170,7 @@ def seanet_decoder(c):
 
 def frame_downsample(c):
     k = 2 * c.down_stride
-    s_down = conv([k, 1, 1], [c.down_stride, 1, 1], [0, 0, 0], causal = "zero")
+    s_down = conv([k, 1, 1], [c.down_stride, 1, 1], [k - c.down_stride, 0, 0], causal = "zero")
     s = struct(
         conv = conv3d(c.hidden, c.hidden, k, dtype.bf16),
     )

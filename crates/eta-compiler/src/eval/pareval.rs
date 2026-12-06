@@ -75,7 +75,11 @@ pub fn fold_stage(
             )));
         }
     }
-    let (demand, known_cache) = demand_set(ops, types.len(), known);
+    if !ops.iter().any(|op| matches!(op, Op::ChanPut { .. })) {
+        return Ok(StageFold::default());
+    }
+    let reachable = stage_reachable_values(ops, types.len());
+    let (demand, known_cache) = demand_set(ops, types.len(), &reachable, known);
     let known = &mut |chan: u32| -> Option<Value> {
         known_cache
             .get(&chan)
@@ -112,6 +116,11 @@ pub fn fold_stage(
 
         match op {
             Op::ChanTake(chan) | Op::ChanRead(chan) => {
+                if !reachable[next_id] {
+                    dense.push(placeholder(types[next_id]));
+                    blocked_at.push(None);
+                    continue;
+                }
                 let slot = match fold.puts.get(chan) {
                     Some(pending) => pending.clone(),
                     None => match known(*chan) {
@@ -208,9 +217,54 @@ pub fn fold_stage(
     Ok(fold)
 }
 
+/// Computes which SSA values in `ops` can transitively reach any `Op::ChanPut`.
+/// Values that only feed `Op::SinkCall` (such as LoRA adapter weight planes) or
+/// dead ops never affect a host-folded channel put and do not need to be fetched
+/// via `known(chan)` or materialized in `HostShadow`.
+pub fn stage_reachable_values(ops: &[Op], values: usize) -> Vec<bool> {
+    let mut first_id: Vec<usize> = Vec::with_capacity(ops.len());
+    let mut cursor = 0usize;
+    for op in ops {
+        first_id.push(cursor);
+        cursor += op.result_count() as usize;
+    }
+    let mut reachable = alloc::vec![false; values.max(cursor)];
+    for (op, &first) in ops.iter().zip(first_id.iter()).rev() {
+        let live = match op {
+            Op::ChanPut { .. } => true,
+            Op::SinkCall { .. } => false,
+            _ => (0..op.result_count() as usize).any(|offset| reachable[first + offset]),
+        };
+        if live {
+            for arg in op.operands() {
+                reachable[arg as usize] = true;
+            }
+        }
+    }
+    reachable
+}
+
+/// Returns the set of channel indices read by `Op::ChanRead` / `Op::ChanTake`
+/// in `ops` whose results transitively reach at least one `Op::ChanPut`.
+pub fn stage_reachable_channels(ops: &[Op], values: usize) -> BTreeSet<u32> {
+    let reachable = stage_reachable_values(ops, values);
+    let mut chans = BTreeSet::new();
+    let mut cursor = 0usize;
+    for op in ops {
+        if let Op::ChanTake(chan) | Op::ChanRead(chan) = *op
+            && reachable.get(cursor).copied().unwrap_or(false)
+        {
+            chans.insert(chan);
+        }
+        cursor += op.result_count() as usize;
+    }
+    chans
+}
+
 fn demand_set(
     ops: &[Op],
     values: usize,
+    reachable: &[bool],
     known: &mut dyn FnMut(u32) -> Option<Value>,
 ) -> (Vec<bool>, BTreeMap<u32, Option<Value>>) {
     let mut cache: BTreeMap<u32, Option<Value>> = BTreeMap::new();
@@ -218,10 +272,15 @@ fn demand_set(
     let mut pending: BTreeMap<u32, bool> = BTreeMap::new();
     let mut first_id: Vec<usize> = Vec::with_capacity(ops.len());
     for op in ops {
-        first_id.push(blocked.len());
+        let first = blocked.len();
+        first_id.push(first);
         let any_blocked = op.operands().iter().any(|&arg| blocked[arg as usize]);
         match op {
             Op::ChanTake(chan) | Op::ChanRead(chan) => {
+                if !reachable[first] {
+                    blocked.push(false);
+                    continue;
+                }
                 let is_blocked = match pending.get(chan) {
                     Some(&pending_blocked) => pending_blocked,
                     None => cache.entry(*chan).or_insert_with(|| known(*chan)).is_none(),
@@ -739,5 +798,72 @@ mod tests {
         let taint = geometry_taint(&bound);
         assert!(taint.device_decided.is_empty());
         assert!(taint.host_derivable());
+    }
+
+    #[test]
+    fn fold_stage_never_fetches_sink_only_channels() {
+        use Op::*;
+        // Case 1: Prologue with ONLY a `lora` SinkCall (zero ChanPuts).
+        let mut trace = TraceContainer {
+            names: vec!["lora".into()],
+            channels: vec![
+                chan(Shape::vector(1), Dtype::I32, 1),
+                chan(Shape::matrix(2, 4), Dtype::F32, 1),
+                chan(Shape::matrix(4, 2), Dtype::F32, 1),
+            ],
+            ports: vec![PortBinding {
+                port: Port::EmbedTokens,
+                source: PortSource::Channel(0),
+            }],
+            stages: vec![StageProgram {
+                stage: Stage::Prologue,
+                ops: vec![
+                    ChanRead(1),
+                    ChanRead(2),
+                    Const(Literal::U32(1)),
+                    SinkCall {
+                        name: 0,
+                        args: vec![0, 1, 2],
+                    },
+                ],
+            }],
+            ..TraceContainer::default()
+        };
+        let caps = EngineCaps {
+            lora: true,
+            attn_page_mask: false,
+        };
+        let bound = eta_ir::validate::bind(trace.clone(), vec![vec![]], caps).unwrap();
+        let mut fetched = Vec::new();
+        let mut known = |c: u32| {
+            fetched.push(c);
+            match c {
+                0 => Some(Value::I32(vec![42])),
+                _ => panic!("sink-only channel {c} must never be fetched by pareval"),
+            }
+        };
+        let ports = eval_descriptor_ports(&bound, &mut known).unwrap();
+        assert_eq!(fetched, vec![0]);
+        assert_eq!(ports.len(), 1);
+
+        // Case 2: Prologue has BOTH a `lora` SinkCall AND an unrelated ChanPut.
+        trace.channels.push(chan(Shape::vector(1), Dtype::I32, 1));
+        trace.stages[0].ops.push(ChanRead(0));
+        trace.stages[0].ops.push(ChanPut { chan: 3, value: 3 });
+        let bound2 = eta_ir::validate::bind(trace, vec![vec![]], caps).unwrap();
+        let mut fetched2 = Vec::new();
+        let mut known2 = |c: u32| {
+            fetched2.push(c);
+            match c {
+                0 => Some(Value::I32(vec![42])),
+                _ => panic!("sink-only channel {c} must never be fetched even with ChanPut"),
+            }
+        };
+        let fold = fold_stage(&bound2, Stage::Prologue, &mut known2).unwrap();
+        assert_eq!(fetched2, vec![0]);
+        assert_eq!(fold.puts.get(&3), Some(&Ok(Value::I32(vec![42]))));
+        assert!(stage_reachable_channels(&bound2.container.stages[0].ops, bound2.stage_types[0].len()).contains(&0));
+        assert!(!stage_reachable_channels(&bound2.container.stages[0].ops, bound2.stage_types[0].len()).contains(&1));
+        assert!(!stage_reachable_channels(&bound2.container.stages[0].ops, bound2.stage_types[0].len()).contains(&2));
     }
 }

@@ -291,6 +291,7 @@ impl ::engine::Programs for FakeEngine {
                 },
             ],
             adapter: self.adapter,
+            adapter_channels: Vec::new(),
         })
     }
 

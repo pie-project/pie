@@ -46,7 +46,10 @@ impl FoldKernel {
         .load()
     }
 }
-pub use gdn_chunk::{gated_delta_chunked, gated_delta_chunked_serial, gdn_lands_snapshots};
+pub use gdn_chunk::{
+    gated_delta_chunked, gated_delta_chunked_serial, gated_delta_chunked_with_tail,
+    gdn_lands_snapshots,
+};
 pub use gdn_prep::gdn_gates;
 pub use gdn_recurrent::{
     GdnGated, carry_split_bytes, gated_delta, gated_delta_carried, gated_delta_fold,

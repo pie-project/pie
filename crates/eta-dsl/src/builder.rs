@@ -171,9 +171,47 @@ impl<'a> Builder<'a> {
             .flat_map(|r| r.sinks.iter().map(move |s| (r.stage, s.clone())))
             .collect();
 
+        // Identify seeded channels whose ONLY program reads feed `"lora"` sink
+        // calls (adapter weight planes created via `Channel::from_shaped` and
+        // passed to `ForwardPass::adapter`). Those planes are immutable device-only
+        // weights (`HostRole::None`), never host-updated via `set()`, whereas any
+        // seeded channel read by a non-sink op or descriptor port remains a
+        // host-updatable `HostRole::Writer`.
+        let mut used_by_lora_sink = alloc::vec![false; channels.len()];
+        let mut used_by_non_lora = alloc::vec![false; channels.len()];
+        for r in &stage_results {
+            let mut value_chan: Vec<Option<usize>> = Vec::new();
+            for op in &r.ops {
+                let src = match *op {
+                    eta_ir::op::Op::ChanRead(ci) => Some(ci as usize),
+                    _ => None,
+                };
+                for _ in 0..op.result_count() {
+                    value_chan.push(src);
+                }
+            }
+            for op in &r.ops {
+                let is_lora_sink = matches!(
+                    op,
+                    eta_ir::op::Op::SinkCall { name, .. }
+                        if names.get(*name as usize).map(String::as_str) == Some("lora")
+                );
+                for v in op.operands() {
+                    if let Some(Some(ci)) = value_chan.get(v as usize) {
+                        if is_lora_sink {
+                            used_by_lora_sink[*ci] = true;
+                        } else {
+                            used_by_non_lora[*ci] = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let channel_decls: Vec<ChannelDecl> = channels
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(ci, c)| {
                 let st = c.borrow();
                 let has_prog_put = !st.prog_puts.is_empty();
                 let has_prog_consume = !st.prog_takes.is_empty() || !st.prog_reads.is_empty();
@@ -187,8 +225,18 @@ impl<'a> Builder<'a> {
                     && !st.seeded
                     && st.seed.is_none()
                     && !st.queued;
-                let seeded_latest_value_writer =
-                    st.seeded && (has_desc_use || !st.prog_reads.is_empty()) && !has_prog_put;
+                let is_lora_sink_only = st.seeded
+                    && !has_host_put
+                    && !host_consumes
+                    && !has_prog_put
+                    && !has_desc_use
+                    && st.prog_takes.is_empty()
+                    && used_by_lora_sink[ci]
+                    && !used_by_non_lora[ci];
+                let seeded_latest_value_writer = st.seeded
+                    && (has_desc_use || !st.prog_reads.is_empty())
+                    && !has_prog_put
+                    && !is_lora_sink_only;
                 let host_role = if (has_host_put || seeded_latest_value_writer) && !has_prog_put {
                     HostRole::Writer
                 } else if (host_consumes && (!st.prog_takes.is_empty() || has_prog_put))
@@ -292,4 +340,59 @@ impl Traced {
 
 fn saturating_rows(numel: u64) -> u32 {
     u32::try_from(numel).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Tensor, intrinsics};
+
+    #[test]
+    fn lora_sink_only_seeded_channels_are_device_only_while_value_channels_stay_writer() {
+        let tok: &'static Channel = Box::leak(Box::new(Channel::from([1i32])));
+        let indptr: &'static Channel = Box::leak(Box::new(Channel::from([0u32, 1])));
+        let a: &'static Channel = Box::leak(Box::new(Channel::from_shaped(
+            [1, 2, 4],
+            alloc::vec![0.0f32; 8],
+        )));
+        let bch: &'static Channel = Box::leak(Box::new(Channel::from_shaped(
+            [1, 4, 2],
+            alloc::vec![0.0f32; 8],
+        )));
+        // A value-holding seeded channel read by a normal stage op (e.g. temperature)
+        // must remain `HostRole::Writer` so the host can update it via `set()`.
+        let temp: &'static Channel = Box::leak(Box::new(Channel::from([1.0f32])));
+        let out: &'static Channel = Box::leak(Box::new(Channel::new([1], crate::dtype::f32)));
+
+        let mut b = Builder::new(16, 16);
+        b.bind_port(Port::EmbedTokens, tok);
+        b.bind_port(Port::EmbedIndptr, indptr);
+        b.stage(Stage::Prologue, move || {
+            intrinsics::kernel::lora(a.read(), bch.read(), Tensor::constant(1u32));
+        });
+        b.stage(Stage::Epilogue, move || {
+            let scaled = &temp.read() + &Tensor::constant([0.0f32]);
+            out.put(scaled);
+        });
+        out.note_host_take();
+        let traced = b.build().expect("trace builds");
+        let decl_of = |ch: &Channel| {
+            let idx = traced
+                .channel_order()
+                .iter()
+                .position(|gid| *gid == ch.gid())
+                .expect("channel declared");
+            &traced.container().channels[idx]
+        };
+
+        assert_eq!(decl_of(a).host_role, HostRole::None);
+        assert!(decl_of(a).seeded);
+        assert_eq!(decl_of(bch).host_role, HostRole::None);
+        assert!(decl_of(bch).seeded);
+
+        assert_eq!(decl_of(temp).host_role, HostRole::Writer);
+        assert!(decl_of(temp).seeded);
+        assert_eq!(decl_of(tok).host_role, HostRole::Writer);
+        assert!(decl_of(tok).seeded);
+    }
 }

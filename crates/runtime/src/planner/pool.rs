@@ -1403,12 +1403,7 @@ impl PoolPort for RegistryPool {
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         if self.vm_swap_pages > 0 {
-            let cap = RsUnits {
-                slots: self.vm_swap_pages,
-                pages: self.vm_swap_pages,
-                wbuf: self.vm_swap_pages,
-            };
-            return (cap, cap);
+            return self.with_rs(|rs| rs.vm_swap_units(self.vm_swap_pages));
         }
         let (free, total, disk) =
             self.with_rs(|rs| (rs.host_available(), rs.host_capacity(), rs.disk_slots()));

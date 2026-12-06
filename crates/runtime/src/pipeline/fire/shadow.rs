@@ -21,9 +21,14 @@ pub enum Phase {
 pub struct ShadowPlan {
     taken_per_pass: BTreeSet<u32>,
     phases: Vec<Phase>,
+    needed_channels: BTreeSet<u32>,
 }
 
 impl ShadowPlan {
+    pub fn needs_channel(&self, chan: u32) -> bool {
+        self.needed_channels.contains(&chan)
+    }
+
     pub fn derive(bound: &BoundTrace) -> ShadowPlan {
         let mut taken_per_pass = BTreeSet::new();
         for program in &bound.container.stages {
@@ -68,14 +73,40 @@ impl ShadowPlan {
             }
             Some(Phase::Fold(stage))
         };
-        let phases = [Stage::Prologue, Stage::Epilogue]
+        let phases: Vec<Phase> = [Stage::Prologue, Stage::Epilogue]
             .into_iter()
             .filter_map(phase_of)
             .collect();
 
+        // Only channels read by descriptor ports or transitively feeding a
+        // `ChanPut` in a host-folded stage (`Prologue` / `Phase::Fold`) are
+        // ever queried on `HostShadow`. Skipping unreachable seeded channels
+        // (e.g. multi-megabyte LoRA weight planes read only by `Op::SinkCall`)
+        // avoids pointless CPU deserialization on every `bind_instance`.
+        let mut needed_channels = BTreeSet::new();
+        for binding in &bound.container.ports {
+            if let PortSource::Channel(chan) = binding.source {
+                needed_channels.insert(chan);
+            }
+        }
+        for (idx, program) in bound.container.stages.iter().enumerate() {
+            let folded = program.stage == Stage::Prologue
+                || phases
+                    .iter()
+                    .any(|p| matches!(p, Phase::Fold(s) if *s == program.stage));
+            if folded {
+                let n_vals = bound.stage_types.get(idx).map_or(0, Vec::len);
+                needed_channels.extend(eta_compiler::eval::pareval::stage_reachable_channels(
+                    &program.ops,
+                    n_vals,
+                ));
+            }
+        }
+
         let plan = ShadowPlan {
             taken_per_pass,
             phases,
+            needed_channels,
         };
         tracing::info!(
             "shadow plan: {} phase(s): {:?}",
@@ -96,6 +127,9 @@ impl HostShadow {
     pub fn new(bound: &BoundTrace, plan: Arc<ShadowPlan>, seeds: &[ChannelSeed]) -> HostShadow {
         let mut queues: BTreeMap<u32, VecDeque<Option<Value>>> = BTreeMap::new();
         for seed in seeds {
+            if !plan.needs_channel(seed.channel) {
+                continue;
+            }
             let dtype = match bound
                 .container
                 .channels
@@ -351,5 +385,77 @@ mod tests {
             Some(Value::Bool(vec![true, false, true, false])),
             "a folded copy must carry the value forward"
         );
+    }
+
+    #[test]
+    fn sink_only_channel_is_skipped_by_shadow_plan() {
+        let mut container = TraceContainer {
+            names: vec!["lora".into()],
+            channels: vec![
+                channel(Shape::vector(1), Dtype::I32),
+                channel(Shape::vector(2), Dtype::U32),
+                channel(Shape::matrix(2, 4), Dtype::F32),
+                channel(Shape::matrix(4, 2), Dtype::F32),
+            ],
+            ports: vec![
+                PortBinding {
+                    port: Port::EmbedTokens,
+                    source: PortSource::Channel(0),
+                },
+                PortBinding {
+                    port: Port::EmbedIndptr,
+                    source: PortSource::Channel(1),
+                },
+            ],
+            stages: vec![StageProgram {
+                stage: Stage::Prologue,
+                ops: vec![
+                    Op::ChanRead(2),
+                    Op::ChanRead(3),
+                    Op::Const(eta_ir::types::Literal::U32(1)),
+                    Op::SinkCall {
+                        name: 0,
+                        args: vec![0, 1, 2],
+                    },
+                ],
+            }],
+            ..TraceContainer::default()
+        };
+        for c in &mut container.channels {
+            c.seeded = true;
+        }
+        let bound = eta_ir::validate::bind(
+            container,
+            vec![vec![]],
+            EngineCaps {
+                lora: true,
+                attn_page_mask: false,
+            },
+        )
+        .expect("valid trace");
+        let plan = Arc::new(ShadowPlan::derive(&bound));
+        assert!(plan.needs_channel(0));
+        assert!(plan.needs_channel(1));
+        assert!(!plan.needs_channel(2), "sink-only plane A not needed by shadow");
+        assert!(!plan.needs_channel(3), "sink-only plane B not needed by shadow");
+
+        let seeds = vec![
+            ChannelSeed {
+                channel: 0,
+                data: 7i32.to_le_bytes().to_vec(),
+            },
+            ChannelSeed {
+                channel: 2,
+                data: vec![0u8; 32],
+            },
+            ChannelSeed {
+                channel: 3,
+                data: vec![0u8; 32],
+            },
+        ];
+        let shadow = HostShadow::new(&bound, plan, &seeds);
+        assert!(shadow.queues.contains_key(&0));
+        assert!(!shadow.queues.contains_key(&2));
+        assert!(!shadow.queues.contains_key(&3));
     }
 }

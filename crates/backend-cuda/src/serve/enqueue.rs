@@ -384,9 +384,12 @@ impl Shell {
             .iter()
             .any(|attached| self.programs.resolves_prologue_put(attached.instance))
         {
+            let sync0 = (!self.arming).then(std::time::Instant::now);
             self.device.synchronize()?;
-            if !self.arming {
+            if let Some(t0) = sync0 {
                 self.live.tally(engine::live::Tally::HostSync, 1);
+                self.live
+                    .tally(engine::live::Tally::HostSyncUs, t0.elapsed().as_micros() as u64);
             }
         }
         // The lanes' commits gate the body on the device; the host waits on none.
@@ -1086,7 +1089,7 @@ impl FireCtx<'_> {
                     replay_spans: tables.replay_spans,
                     page_tokens: buffers.page_tokens(),
                 },
-                extended: p.rs.body == record::RsBody::Replays,
+                extended: p.rs.body.is_extended(),
                 splits: p.rs.body == record::RsBody::Splits,
                 scratch: rs_scratch.as_ref(),
                 folds: folds_ahead.then_some((tables.folds, tables.fold_entries.max(1))),

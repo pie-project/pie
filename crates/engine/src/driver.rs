@@ -410,6 +410,7 @@ pub fn channel_hold_policy_of(eng: &dyn crate::Engine) -> ChannelHoldPolicy {
                 capacity: 1,
                 extern_name: Vec::new(),
                 slots: Vec::new(),
+                chunks: None,
             };
             if ch.holds(&probe) {
                 ChannelHoldPolicy::All

@@ -269,6 +269,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
                 capacity: 2,
                 extern_name: Vec::new(),
                 slots: Vec::new(),
+                chunks: None,
             },
         )
         .expect("the channel registers");

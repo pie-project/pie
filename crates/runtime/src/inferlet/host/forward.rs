@@ -1429,6 +1429,7 @@ impl ProcessCtx {
                         .map(|(name, _)| name.as_bytes().to_vec())
                         .unwrap_or_default(),
                     slots: Vec::new(),
+                    chunks: None,
                 });
             }
             let channel_ids: Vec<::engine::ChannelId> =
@@ -1453,10 +1454,12 @@ impl ProcessCtx {
                     Ok(bytes) => bytes,
                     Err(e) => return Ok(Err(format!("pipeline: channel {dense} seed: {e}"))),
                 };
-                instance_seeds.push(crate::pipeline::instance::ChannelSeed {
-                    channel: dense as u32,
-                    data: bytes.clone(),
-                });
+                if float.is_some() || prog.shadow_plan().needs_channel(dense as u32) {
+                    instance_seeds.push(crate::pipeline::instance::ChannelSeed {
+                        channel: dense as u32,
+                        data: bytes.clone(),
+                    });
+                }
                 let wire = if cell.dtype == eta_ir::types::Dtype::Bool {
                     let mut packed = vec![0u8; bytes.len().div_ceil(8)];
                     crate::pipeline::channel::pack_bool_into(&bytes, &mut packed);

@@ -1264,6 +1264,12 @@ impl RsStore {
                     .get_or_insert_with(|| failure.to_string());
             }
         }
+        if let Some(entry) = self.working_sets.get(ws)
+            && entry.device_folds == 0
+        {
+            let ids: Vec<RsSlotId> = Self::slots(entry).collect();
+            self.unpin_idle_checkpoint_slots(&ids);
+        }
         self.device_folded.notify_waiters();
     }
 
@@ -1327,7 +1333,9 @@ impl RsStore {
             self.device_folded.notify_waiters();
         }
         let ids: Vec<RsSlotId> = Self::slots(&entry).collect();
-        self.decref_all(&ids)
+        let freed = self.decref_all(&ids);
+        self.unpin_idle_checkpoint_slots(&ids);
+        freed
     }
 
     /// The tokens a set's state stands at: the count its state holds.
@@ -1504,6 +1512,97 @@ impl RsStore {
             self.release_working_set(old.snapshot);
         }
         self.cache_holds(key, snapshot, true);
+        if let Some(entry) = self.working_sets.get(snapshot)
+            && entry.device_folds == 0
+        {
+            let ids: Vec<RsSlotId> = Self::slots(entry).collect();
+            self.unpin_idle_checkpoint_slots(&ids);
+        }
+    }
+
+    /// Marks any device slots in `ids` that are now held *exclusively* by settled
+    /// checkpoints (zero live working-set refs, zero in-flight touches, not moving)
+    /// as `UnpinMode::Droppable` on the VM tracker so `VmPool` can reclaim them.
+    fn unpin_idle_checkpoint_slots(&self, ids: &[RsSlotId]) {
+        if ids.is_empty() || !self.is_vm_attached() {
+            return;
+        }
+        let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
+        for &id in ids {
+            if self.is_host(id) || self.moving.contains(&id) {
+                continue;
+            }
+            if self.pending_touch.get(&id.0).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let rc = self.ref_count(id);
+            if rc == 0 || self.pool_of(id).cache_refs(id) != rc {
+                continue;
+            }
+            if self.is_wpage(id) {
+                wpages.push(id);
+            } else if self.is_page(id) {
+                pages.push(id);
+            } else {
+                slots.push(id);
+            }
+        }
+        self.slots.vm_unpin_droppable(&slots);
+        self.pages.vm_unpin_droppable(&pages);
+        self.wpages.vm_unpin_droppable(&wpages);
+    }
+
+    /// Locally cancels unflushed droppable unpins for `ids`, returning synchronous
+    /// `PinPages` ops for any slots whose unpin was already flushed to the shard.
+    fn repin_or_ops_for_slots(&self, ids: &[RsSlotId]) -> Vec<::engine::wire::ShardMutation> {
+        if ids.is_empty() || !self.is_vm_attached() {
+            return Vec::new();
+        }
+        let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
+        for &id in ids {
+            if self.is_host(id) {
+                continue;
+            }
+            if self.is_wpage(id) {
+                wpages.push(id);
+            } else if self.is_page(id) {
+                pages.push(id);
+            } else {
+                slots.push(id);
+            }
+        }
+        let mut ops = self.slots.vm_repin_or_ops(&slots);
+        ops.extend(self.pages.vm_repin_or_ops(&pages));
+        ops.extend(self.wpages.vm_repin_or_ops(&wpages));
+        ops
+    }
+
+    /// Invalidates any idle checkpoints whose snapshot holds a record or buffer page
+    /// autonomously evicted by a shard (`ShardEvent::EvictedDroppable`).
+    pub fn on_vm_evicted(&mut self, kind: ::engine::wire::PageKind, lids: &[u32]) -> usize {
+        if lids.is_empty() || self.checkpoints.is_empty() {
+            return 0;
+        }
+        let mut evicted: HashSet<RsSlotId> = HashSet::with_capacity(lids.len());
+        if self.slots.vm_kind() == Some(kind) {
+            evicted.extend(lids.iter().map(|&lid| self.slots.slot_for_vm_id(lid)));
+        }
+        if self.pages.vm_kind() == Some(kind) {
+            evicted.extend(lids.iter().map(|&lid| self.pages.slot_for_vm_id(lid)));
+        }
+        if self.wpages.vm_kind() == Some(kind) {
+            evicted.extend(lids.iter().map(|&lid| self.wpages.slot_for_vm_id(lid)));
+        }
+        if evicted.is_empty() {
+            return 0;
+        }
+        let dropped = self.drop_checkpoints(|this, snap| {
+            this.working_sets
+                .get(snap)
+                .is_some_and(|e| Self::slots(e).any(|id| evicted.contains(&id)))
+        });
+        self.retire_idle();
+        dropped
     }
 
     /// The checkpoints among `scope` let go (`hold` false) or take again
@@ -1616,8 +1715,21 @@ impl RsStore {
         })
     }
 
-    /// Sharing its slots until a write copies them.
-    pub fn adopt_checkpoint(&mut self, ws: RsWorkingSetId, key: &Hash256) -> Result<bool, RsError> {
+    #[cfg(test)]
+    pub(crate) fn checkpoint_record_id(&self, key: &Hash256) -> Option<u32> {
+        let entry = self.checkpoints.get(key)?;
+        let ws = self.working_sets.get(entry.snapshot)?;
+        Self::slots(ws).next().map(|s| s.0)
+    }
+
+    /// Sharing its slots until a write copies them. Returns `(adopted, pin_ops)`:
+    /// if `pin_ops` is non-empty, the caller MUST synchronously execute `pin_vm`
+    /// on the shard (and call `forget_state(ws)` on failure) before firing on `ws`.
+    pub fn adopt_checkpoint_checked(
+        &mut self,
+        ws: RsWorkingSetId,
+        key: &Hash256,
+    ) -> Result<(bool, Vec<::engine::wire::ShardMutation>), RsError> {
         let fresh = {
             let entry = self.entry(ws)?;
             entry.folded.is_none()
@@ -1630,10 +1742,12 @@ impl RsStore {
             .map(|entry| entry.snapshot)
             .filter(|_| fresh && self.has_checkpoint(key))
         else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
         let from = self.entry(snapshot)?.clone();
-        for id in Self::slots(&from) {
+        let adopted_ids: Vec<RsSlotId> = Self::slots(&from).collect();
+        let pin_ops = self.repin_or_ops_for_slots(&adopted_ids);
+        for &id in &adopted_ids {
             *self.refs.entry(id).or_insert(1) += 1;
         }
         let entry = self.entry_mut(ws)?;
@@ -1646,7 +1760,19 @@ impl RsStore {
         if let Some(entry) = self.checkpoints.get_mut(key) {
             entry.last_use = Instant::now();
         }
-        Ok(true)
+        Ok((true, pin_ops))
+    }
+
+    /// Synchronous checkpoint adoption: refuses reuse if any slot's droppable
+    /// unpin was already flushed to a VM shard (use `adopt_checkpoint_checked`
+    /// + synchronous `pin_vm` on the async serving path).
+    pub fn adopt_checkpoint(&mut self, ws: RsWorkingSetId, key: &Hash256) -> Result<bool, RsError> {
+        let (adopted, pin_ops) = self.adopt_checkpoint_checked(ws, key)?;
+        if adopted && !pin_ops.is_empty() {
+            let _ = self.forget_state(ws);
+            return Ok(false);
+        }
+        Ok(adopted)
     }
 
     pub fn forget_state(&mut self, ws: RsWorkingSetId) -> Result<(), RsError> {
@@ -2613,6 +2739,64 @@ impl RsStore {
         self.host_units(|pool| pool.available() as u32)
     }
 
+    /// Units currently parked in shard-autonomous VM swap (`Unpin(Preserve)`).
+    #[must_use]
+    pub fn vm_suspended_units(&self) -> RsUnits {
+        let slots = u32::try_from(self.slots.vm_suspended_count()).unwrap_or(u32::MAX);
+        let pages = u32::try_from(self.pages.vm_suspended_count()).unwrap_or(u32::MAX);
+        let wbuf = u32::try_from(self.wpages.vm_suspended_count()).unwrap_or(u32::MAX);
+        RsUnits {
+            slots,
+            pages: pages.saturating_add(wbuf),
+            wbuf,
+        }
+    }
+
+    /// Converts shard-autonomous `vm_swap_pages` (reported in KV page units) into
+    /// exact `(free, total)` RS swap units (`slots`, `pages`, `wbuf`), subtracting
+    /// currently VM-suspended RS units so the planner never overestimates RS swap room.
+    #[must_use]
+    pub fn vm_swap_units(&self, swap_kv_pages: u32) -> (RsUnits, RsUnits) {
+        if swap_kv_pages == 0 {
+            return (RsUnits::default(), RsUnits::default());
+        }
+        let shared = self
+            .slots
+            .shared_pool()
+            .or_else(|| self.pages.shared_pool())
+            .or_else(|| self.wpages.shared_pool());
+        let total = if let Some(shared) = shared {
+            let s = shared.lock().unwrap();
+            let swap_chunks = s.kv_chunks_for_pages(swap_kv_pages);
+            let slots = s.records_fitting(swap_chunks);
+            let rs_pages = s
+                .buffer_list()
+                .map_or(0, |l| s.shape_slots_fitting(l.pool, swap_chunks));
+            let wbuf = s
+                .window_buffer()
+                .filter(|_| s.rs_list().is_some())
+                .map_or(0, |l| s.shape_slots_fitting(l.pool, swap_chunks));
+            RsUnits {
+                slots,
+                pages: rs_pages.saturating_add(wbuf),
+                wbuf,
+            }
+        } else {
+            RsUnits {
+                slots: swap_kv_pages,
+                pages: swap_kv_pages,
+                wbuf: swap_kv_pages,
+            }
+        };
+        let used = self.vm_suspended_units();
+        let free = RsUnits {
+            slots: total.slots.saturating_sub(used.slots),
+            pages: total.pages.saturating_sub(used.pages),
+            wbuf: total.wbuf.saturating_sub(used.wbuf),
+        };
+        (free, total)
+    }
+
     pub fn host_capacity(&self) -> RsUnits {
         self.host_units(ShapePool::capacity)
     }
@@ -3010,14 +3194,19 @@ impl RsStore {
         let Some(touch) = self.inflight.remove(&seq) else {
             return;
         };
+        let mut settled: Vec<RsSlotId> = Vec::new();
         for id in touch.writes.iter().chain(&touch.reads) {
             if let Some(count) = self.pending_touch.get_mut(&id.0) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.pending_touch.remove(&id.0);
                     self.last_touch.remove(&id.0);
+                    settled.push(*id);
                 }
             }
+        }
+        if !settled.is_empty() {
+            self.unpin_idle_checkpoint_slots(&settled);
         }
     }
 

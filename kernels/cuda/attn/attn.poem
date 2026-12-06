@@ -601,6 +601,124 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                 )
 
     # -----------------------------------------------------------------------
+    # 1c. SHORT CAUSAL VERIFY VIA DECODE_GQA (bucket_rows <= 8)
+    # Matches `w=1` `pie_decode_gqa_paged` MMA orientation, cluster fold & tile
+    # geometry so speculative verify (`w=2..8`) reproduces greedy `w=1` attention.
+    # -----------------------------------------------------------------------
+    if (not is_decode) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
+        gqa_on = call.tuning("decode_gqa", False)
+        gqa_min_group = max(call.tuning("decode_gqa_min_group", 1), 1)
+        gqa_from_64 = call.tuning("decode_gqa_from_64", 0)
+        gqa_whole_win = call.tuning("decode_gqa_whole_window", 0)
+        gqa_cluster = call.tuning("decode_gqa_cluster", 0)
+        gqa_deep_64 = call.tuning("decode_gqa_deep_64", False)
+        stamps = gqa_on and (gqa_min_group <= group and group <= 8) and (hd in [64, 128, 256])
+        whole = (window_left >= 0) and (window_left < gqa_whole_win) and stamps
+        takes_batch = stamps and (hd != 64 or call.bucket_rows >= gqa_from_64)
+        if whole or takes_batch:
+            swizzle = gqa_deep_64 and (hd == 64)
+            mt = 1
+            warps = 3 if hd == 256 else 4
+            stages = 3 if swizzle else 2
+            ld = hd + 8
+            kv_ld = hd if swizzle else ld
+            tile = 16 * mt
+            staged_b = warps * stages * 2 * tile * kv_ld * 2
+            fold_b = warps * (8 * hd + 16) * 4
+            region_b = staged_b if staged_b > fold_b else fold_b
+            gqa_smem = region_b + (8 * ld + warps * tile * 8) * 2
+            if dev.max_smem_optin >= gqa_smem:
+                per_sm_gqa = max(1, dev.max_smem // (gqa_smem + 1024))
+                gqa_grid = sm_count * per_sm_gqa
+                windowed = (window_left >= 0) and (hd != 64 or whole)
+                max_rows_v = max(call.bucket_rows, 1)
+                ranks = 0
+                if dev.sm_major >= 9 and gqa_cluster > 0 and not windowed and stamps:
+                    pairs_g = max(max_rows_v * kvh, 1)
+                    ranks = min(gqa_cluster, 8)
+                    for _ in range(4):
+                        if ranks > 4 and pairs_g * ranks > 64:
+                            ranks = ranks // 2
+                    for _ in range(4):
+                        if ranks > 1 and pairs_g * ranks > gqa_grid:
+                            ranks = ranks // 2
+                    ranks = max(ranks, 1)
+                eff_ranks = max(ranks, 1)
+                work_smem = gqa_smem + (8 * hd + 8) * 4 if eff_ranks > 1 else gqa_smem
+                if work_smem > dev.max_smem_optin:
+                    eff_ranks = 1
+                    work_smem = gqa_smem
+                use_whole = whole or (eff_ranks > 1)
+                padded_batch = max_rows_v if use_whole else max(max_rows_v, gqa_grid // kvh)
+                whole_mode = 1 if use_whole else 0
+                plan_bytes = _fa2_decode_plan_bytes(padded_batch, max_rows_v)
+                sink_ty = "float" if sink_is_f32 else "::pie::bf16"
+                entry = (
+                    "::pie::attn::pie_decode_gqa_deep_verify_paged<{}, {}, {}, {}, 4, {}>".format(hd, mt, warps, stages, sink_ty)
+                    if swizzle
+                    else "::pie::attn::pie_decode_gqa_verify_paged<{}, {}, {}, {}, {}>".format(hd, mt, warps, stages, sink_ty)
+                )
+                prep = launch(
+                    key = "fa2_ver_w{}_pb{}_mr{}_wh{}_fs0_m{}".format(window_left, padded_batch, max_rows_v, whole_mode, 1 if has_mask else 0),
+                    source = "fa2.cu",
+                    entry = "pie_fa2_verify_prepare",
+                    grid = [1, 1, 1],
+                    block = [256, 1, 1],
+                    plan_bytes = plan_bytes,
+                    args = [
+                        SEQ_KV_META,
+                        STEP_PLAN,
+                        WINDOW,
+                        u32_val(padded_batch),
+                        u32_val(max_lanes),
+                        u32_val(max_rows_v),
+                        i32_val(window_left),
+                        u32_val(whole_mode),
+                        u32_val(0),
+                        u32_val(1 if has_mask else 0),
+                        NULL_PTR,
+                    ],
+                )
+                work = launch(
+                    source = "decode_gqa_sm80.cu",
+                    entry = entry,
+                    grid = [kvh * eff_ranks, padded_batch, 1],
+                    block = [32 * warps, 1, 1],
+                    smem = work_smem,
+                    cluster = eff_ranks if eff_ranks > 1 else 0,
+                    programmatic = pdl,
+                    args = [
+                        IN("q", offset = False),
+                        KV_K(kv_slot),
+                        KV_V(kv_slot),
+                        SEQ_KV_META,
+                        STEP_PLAN,
+                        SCRATCH if not use_whole else NULL_PTR,
+                        out_arg,
+                        lse_arg,
+                        sink_arg,
+                        u32_val(padded_batch),
+                        u32_val(qh),
+                        u32_val(kvh),
+                        u32_val(k_stride),
+                        i32_val(window_left),
+                        sm_scale,
+                        u32_val(eff_ranks),
+                        u32_val(1 if has_mask else 0),
+                    ],
+                )
+                if use_whole:
+                    return plan(step_prepare = prep, passes = [work], scratch_bytes = 0)
+                merge = _build_merge_pass(
+                    call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_batch, max_rows_v, max_rows_v, padded_batch, hd, False
+                )
+                return plan(
+                    step_prepare = prep,
+                    passes = [work, merge],
+                    scratch_bytes = _fa2_scratch_bytes(padded_batch, qh, hd),
+                )
+
+    # -----------------------------------------------------------------------
     # 2. PREFILL PATH (and wide-group decode > 16): SM100a tcgen05, then FA2
     # -----------------------------------------------------------------------
     if fa2_hd_ok:

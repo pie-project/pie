@@ -378,6 +378,193 @@ __global__ void gemv_splitk_skeleton(
     body(f);
 }
 
+// A warp's dot of weight row `row` (K wide) against `kM` activation rows,
+// reading each weight vector once and reusing it across all `kM` rows (L1
+// cached), folded to lane 0.
+template <int kUnroll, int kM>
+__device__ __forceinline__ void gemv_bf16_rows(
+    const bf16* __restrict__ weight,
+    const bf16* __restrict__ act,
+    int row,
+    int K,
+    float out[kM])
+{
+    const float4* w4 =
+        reinterpret_cast<const float4*>(weight + (long long)row * K);
+    const float4* x4 = reinterpret_cast<const float4*>(act);
+    const int vectors = K / 8;
+    float acc[kM];
+#pragma unroll
+    for (int r = 0; r < kM; ++r) acc[r] = 0.f;
+    int i = threadIdx.x;
+    for (; i + 32 * (kUnroll - 1) < vectors; i += 32 * kUnroll) {
+        float4 wv[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            wv[u] = w4[i + 32 * u];
+        }
+#pragma unroll
+        for (int r = 0; r < kM; ++r) {
+            const float4* xr = x4 + (long long)r * vectors;
+#pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                const float4 xv = __ldg(xr + i + 32 * u);
+                const bf16* wb = reinterpret_cast<const bf16*>(&wv[u]);
+                const bf16* xb = reinterpret_cast<const bf16*>(&xv);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[r] += bf16_to_f32(wb[j]) * bf16_to_f32(xb[j]);
+                }
+            }
+        }
+    }
+    for (; i < vectors; i += 32) {
+        const float4 wv = w4[i];
+        const bf16* wb = reinterpret_cast<const bf16*>(&wv);
+#pragma unroll
+        for (int r = 0; r < kM; ++r) {
+            const float4 xv = __ldg(x4 + (long long)r * vectors + i);
+            const bf16* xb = reinterpret_cast<const bf16*>(&xv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[r] += bf16_to_f32(wb[j]) * bf16_to_f32(xb[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kM; ++r) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+        }
+        out[r] = acc[r];
+    }
+}
+
+// A few rows (`kM` in 2..=8, e.g. speculative verify windows or small-batch
+// decode): a warp a column, `kWarps` columns a block, streaming each part's
+// weight row `col + p * N` once across all `kM` activation rows with zero
+// block barriers and full multi-part (`P >= 1`) epilogue fusion.
+template <class Body, int kM, int kWarps, int kUnroll, int P, int IN, int OUT, bool ROUND>
+__global__ void gemv_multi_skeleton(
+    const bf16* __restrict__ weight,
+    const bf16* __restrict__ act,
+    const Epi<IN, OUT> epi,
+    const Body body,
+    int N, int K)
+{
+    static_assert(kM >= 2 && kM <= 8, "gemv_multi_skeleton serves 2..=8 rows");
+    pdl_wait();
+    pdl_launch();
+    const int col = blockIdx.x * kWarps + threadIdx.y;
+    if (col >= N) return;
+    float acc[P][kM];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        gemv_bf16_rows<kUnroll, kM>(weight, act, col + p * N, K, acc[p]);
+    }
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int r = 0; r < kM; ++r) {
+            TileHook<P, 1, IN, OUT, ROUND> f(epi, r, col, N);
+#pragma unroll
+            for (int p = 0; p < P; ++p) f.set(p, 0, acc[p][r]);
+            body(f);
+        }
+    }
+}
+
+// A few rows (`kM` in 2..=8), a block a column split over K across `kWarps`
+// warps: each warp reads each weight vector once across all `kM` activation
+// rows, folds across its lanes, and warp 0 lane 0 sums in warp order and
+// runs the fused multi-part epilogue for every row.
+template <class Body, int kM, int kWarps, int kUnrollP, int P, int IN, int OUT, bool ROUND>
+__global__ void gemv_multi_splitk_skeleton(
+    const bf16* __restrict__ weight,
+    const bf16* __restrict__ act,
+    const Epi<IN, OUT> epi,
+    const Body body,
+    int N, int K)
+{
+    static_assert(kM >= 2 && kM <= 8, "gemv_multi_splitk_skeleton serves 2..=8 rows");
+    pdl_wait();
+    pdl_launch();
+    const int col = blockIdx.x;
+    if (col >= N) return;
+    const int warp = threadIdx.y;
+    const float4* x4 = reinterpret_cast<const float4*>(act);
+    const int vectors = K / 8;
+    constexpr int kU = kUnrollP;
+    const int stride = kWarps * 32;
+    __shared__ float partial[P][kM][kWarps];
+
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const float4* w4 =
+            reinterpret_cast<const float4*>(weight + (long long)(col + p * N) * K);
+        float acc[kM];
+#pragma unroll
+        for (int r = 0; r < kM; ++r) acc[r] = 0.f;
+        int i = warp * 32 + threadIdx.x;
+        for (; i + stride * (kU - 1) < vectors; i += stride * kU) {
+            float4 wv[kU];
+#pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                wv[u] = w4[i + stride * u];
+            }
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+                const float4* xr = x4 + (long long)r * vectors;
+#pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    const float4 xv = __ldg(xr + i + stride * u);
+                    const bf16* wb = reinterpret_cast<const bf16*>(&wv[u]);
+                    const bf16* xb = reinterpret_cast<const bf16*>(&xv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        acc[r] += bf16_to_f32(wb[j]) * bf16_to_f32(xb[j]);
+                    }
+                }
+            }
+        }
+        for (; i < vectors; i += stride) {
+            const float4 wv = w4[i];
+            const bf16* wb = reinterpret_cast<const bf16*>(&wv);
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+                const float4 xv = __ldg(x4 + (long long)r * vectors + i);
+                const bf16* xb = reinterpret_cast<const bf16*>(&xv);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[r] += bf16_to_f32(wb[j]) * bf16_to_f32(xb[j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < kM; ++r) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+            }
+            if (threadIdx.x == 0) partial[p][r][warp] = acc[r];
+        }
+    }
+    __syncthreads();
+    if (warp != 0 || threadIdx.x != 0) return;
+#pragma unroll
+    for (int r = 0; r < kM; ++r) {
+        TileHook<P, 1, IN, OUT, ROUND> f(epi, r, col, N);
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            float total = 0.f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) total += partial[p][r][w];
+            f.set(p, 0, total);
+        }
+        body(f);
+    }
+}
+
 // A few rows (`kM` <= 16, a decode's): each of a block's eight warps
 // streams two weight rows' slice of K, a weight vector of each against
 // every activation row (read through L1, so each activation load serves two

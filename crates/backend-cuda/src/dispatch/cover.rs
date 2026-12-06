@@ -69,7 +69,7 @@ impl Run<'_> {
                     let ran = if cover
                         .outs
                         .first()
-                        .is_some_and(|out| self.lane_shaped(*out) || self.voxel_shaped(*out))
+                        .is_some_and(|out| self.unwindowed_shaped(*out))
                     {
                         self.unseated(|| self.region(&cover.ins, reads, width, key, &cover.outs))
                     } else {
@@ -80,29 +80,47 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 Binding::SynthAnchored(key) if cover.ins.len() >= 2 => {
-                    if self
-                        .anchored_split_rows(nodes, &cover.outs)
-                        .map_err(crate::error::kernel)?
-                    {
-                        return Ok(true);
-                    }
-                    let cache = cand.synth.as_ref().and_then(|s| s.cache);
-                    self.anchored(
-                        cover.ins[0],
-                        cover.ins[1],
-                        &cover.ins[2..],
-                        key,
-                        &cover.outs,
-                        cache,
-                    )
-                    .map_err(crate::error::kernel)?;
+                    let scaled = cover
+                        .outs
+                        .first()
+                        .is_some_and(|out| self.scaled_shaped(*out));
+                    let run_anchored = |this: &mut Self| -> Result<(), crate::kernels_cuda::Error> {
+                        if this.anchored_split_rows(nodes, &cover.outs)? {
+                            return Ok(());
+                        }
+                        let cache = cand.synth.as_ref().and_then(|s| s.cache);
+                        this.anchored(
+                            cover.ins[0],
+                            cover.ins[1],
+                            &cover.ins[2..],
+                            key,
+                            &cover.outs,
+                            cache,
+                        )
+                    };
+                    let ran = if scaled {
+                        self.unseated_mut(run_anchored)
+                    } else {
+                        run_anchored(self)
+                    };
+                    ran.map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 #[cfg(not(feature = "rocm"))]
                 Binding::SynthEpilogue(key) if !cover.ins.is_empty() => {
                     let cache = cand.synth.as_ref().and_then(|s| s.cache);
-                    self.epilogue(cover.ins[0], &cover.ins[1..], key, &cover.outs, cache)
-                        .map_err(crate::error::kernel)?;
+                    let scaled = cover
+                        .outs
+                        .first()
+                        .is_some_and(|out| self.scaled_shaped(*out));
+                    let ran = if scaled {
+                        self.unseated_mut(|this| {
+                            this.epilogue(cover.ins[0], &cover.ins[1..], key, &cover.outs, cache)
+                        })
+                    } else {
+                        self.epilogue(cover.ins[0], &cover.ins[1..], key, &cover.outs, cache)
+                    };
+                    ran.map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 Binding::Pack(_) => {

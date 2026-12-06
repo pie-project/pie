@@ -12,6 +12,12 @@ pub enum Error {
     #[error("invalid submission: {0}")]
     Invalid(String),
 
+    /// A logical VM page or record is no longer resident on the shard (evicted or
+    /// unallocated). Distinct from [`Self::Exhausted`], which indicates physical
+    /// capacity pressure while the shard may still hold the logical entry.
+    #[error("{kind} {id} is not resident (evicted or unallocated)")]
+    NotResident { kind: &'static str, id: u32 },
+
     #[error("{what} {id} is closed")]
     Closed { what: &'static str, id: u64 },
 

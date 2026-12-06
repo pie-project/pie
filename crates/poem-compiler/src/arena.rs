@@ -771,6 +771,47 @@ pub(crate) fn carve_for_classes(
     carve_filtered(trace, budgets, classes, conc, Some(active))
 }
 
+/// Returns `(blind_1d_bytes, shared_2d_bytes)` for evaluating 2D Class Aliasing.
+pub fn carve_blind_vs_shared(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+) -> Result<(u64, u64), Error> {
+    let mut placements = rectangles(trace, budgets, classes)?;
+    fold_in_place(trace, classes, &mut placements)?;
+    fold_merges(trace, &mut placements)?;
+    flatten(&mut placements);
+    fold_dead_pointwise_in_place(trace, conc, &mut placements);
+    flatten(&mut placements);
+    let (mut spans, live_in) = lives(trace, &placements, classes);
+    outlive_the_region(trace, conc, &mut spans);
+    let stacks = stacks(trace, &placements);
+    let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, None);
+    let mut conservative = placements.clone();
+    let mut scratch_blind = cover_scratch_init.clone();
+    let blind = place(
+        &mut conservative,
+        &mut scratch_blind,
+        &spans,
+        &live_in,
+        &stacks,
+        conc,
+        Columns::PerValue,
+    );
+    let mut scratch_shared = cover_scratch_init;
+    let shared = place(
+        &mut placements,
+        &mut scratch_shared,
+        &spans,
+        &live_in,
+        &stacks,
+        conc,
+        Columns::Shared,
+    );
+    Ok((blind, shared))
+}
+
 fn carve_filtered(
     trace: &Trace,
     budgets: &Budgets,
@@ -1424,6 +1465,9 @@ fn lives(
         touched.clear();
         node.op.inputs(&mut touched);
         node.op.outputs(&mut touched);
+        if let Some(extra) = poem_ir::cover::implicit_runtime_input(trace, &node.op) {
+            touched.push(extra);
+        }
         if let Some(cid) = cover_of[at as usize] {
             let span = &trace.covers[cid.0 as usize].span;
             for value in &touched {

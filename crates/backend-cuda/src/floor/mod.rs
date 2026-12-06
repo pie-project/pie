@@ -1004,6 +1004,24 @@ fn launch_1d(
     Ok(())
 }
 
+/// Normalize operand `(rows, cols)` for Layer-0 floor broadcast kernels.
+///
+/// 1D parameter weights `[C]` are stored by `weights::rectangle` as
+/// `(rows = C, width = 1)` and 2D per-group weights `[G, D]` as `(rows = G, width = D)`.
+/// Because `floor_binary_op` / `floor_select_op` always broadcast weight operands across
+/// rows (`r = 0`) and wrap across columns (`c % cols`), flatten any weight operand into
+/// a single row `(1, rows * width)` so `floor_bcast_col` indexes every channel instead
+/// of clamping to column 0.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[inline]
+fn floor_operand_shape(t: crate::kernels_cuda::Tensor, is_weight: bool) -> (u32, u32) {
+    if is_weight {
+        (1, t.rows.saturating_mul(t.width))
+    } else {
+        (t.rows, t.width)
+    }
+}
+
 /// Layer 0 Reference Floor dispatch for any `Elemwise::Binary`.
 pub fn dispatch_binary(
     ctx: &crate::kernels_cuda::Ctx,
@@ -1041,8 +1059,10 @@ pub fn dispatch_binary(
             B::Le => 13,
         };
         let (mut px, mut py, mut pz) = (x.ptr, y.ptr, z.ptr);
-        let (mut xr, mut xc, mut xw) = (x.rows, x.width, u32::from(x_is_weight));
-        let (mut yr, mut yc, mut yw) = (y.rows, y.width, u32::from(y_is_weight));
+        let (mut xr, mut xc) = floor_operand_shape(x, x_is_weight);
+        let mut xw = u32::from(x_is_weight);
+        let (mut yr, mut yc) = floor_operand_shape(y, y_is_weight);
+        let mut yw = u32::from(y_is_weight);
         let (mut zr, mut zc) = (z.rows, z.width);
         let mut params: [*mut core::ffi::c_void; 15] = [
             (&raw mut px).cast(),
@@ -1088,6 +1108,10 @@ pub fn dispatch_binary(
             B::Le => 13,
         };
         let mut dst = z;
+        let (xr, xc) = floor_operand_shape(x, x_is_weight);
+        let (yr, yc) = floor_operand_shape(y, y_is_weight);
+        let x = crate::kernels_cuda::Tensor::new(x.ptr, xr, xc, x.dtype);
+        let y = crate::kernels_cuda::Tensor::new(y.ptr, yr, yc, y.dtype);
         crate::kernels_cuda::elemwise::pointwise::floor_binary(
             ctx,
             x,
@@ -1262,9 +1286,12 @@ pub fn dispatch_select(
             });
         };
         let (mut pc, mut pa, mut pb, mut py) = (cond.ptr, a.ptr, b.ptr, y.ptr);
-        let (mut cr, mut cc, mut cw) = (cond.rows, cond.width, u32::from(c_is_weight));
-        let (mut ar, mut ac, mut aw) = (a.rows, a.width, u32::from(a_is_weight));
-        let (mut br, mut bc, mut bw) = (b.rows, b.width, u32::from(b_is_weight));
+        let (mut cr, mut cc) = floor_operand_shape(cond, c_is_weight);
+        let mut cw = u32::from(c_is_weight);
+        let (mut ar, mut ac) = floor_operand_shape(a, a_is_weight);
+        let mut aw = u32::from(a_is_weight);
+        let (mut br, mut bc) = floor_operand_shape(b, b_is_weight);
+        let mut bw = u32::from(b_is_weight);
         let (mut yr, mut yc) = (y.rows, y.width);
         let mut params: [*mut core::ffi::c_void; 19] = [
             (&raw mut pc).cast(),
@@ -1297,6 +1324,12 @@ pub fn dispatch_select(
     #[cfg(feature = "rocm")]
     {
         let mut dst = y;
+        let (cr, cc) = floor_operand_shape(cond, c_is_weight);
+        let (ar, ac) = floor_operand_shape(a, a_is_weight);
+        let (br, bc) = floor_operand_shape(b, b_is_weight);
+        let cond = crate::kernels_cuda::Tensor::new(cond.ptr, cr, cc, cond.dtype);
+        let a = crate::kernels_cuda::Tensor::new(a.ptr, ar, ac, a.dtype);
+        let b = crate::kernels_cuda::Tensor::new(b.ptr, br, bc, b.dtype);
         crate::kernels_cuda::elemwise::pointwise::floor_select(
             ctx,
             cond,
@@ -2149,5 +2182,153 @@ mod tests {
             "Layer-0 floor op set drift on `{}`: missing={missing:?}, extra={extra:?}",
             crate::KERNEL_TARGET
         );
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[test]
+    fn floor_binary_and_select_broadcast_1d_weights_across_columns() {
+        if !crate::device::ctx::present() {
+            return;
+        }
+        let dev = crate::device::ctx::Context::bind(0, None).expect("bind cuda device");
+        let f32_to_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            b
+        };
+        let bytes_to_f32 = |b: &[u8]| -> Vec<f32> {
+            b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // 1) Full-width 1D weight [8] stored as (rows=8, width=1) by weights::rectangle(&[8]),
+        //    multiplied against a (rows=2, cols=8) activation.
+        let x_host: Vec<f32> = (1..=16).map(|i| i as f32).collect();
+        let w_full_host: Vec<f32> = (1..=8).map(|i| (i * 10) as f32).collect();
+        let w_head_host: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+
+        let mut x_buf = crate::device::alloc::Buffer::zeroed(x_host.len() * 4).unwrap();
+        let mut w_full_buf = crate::device::alloc::Buffer::zeroed(w_full_host.len() * 4).unwrap();
+        let mut w_head_buf = crate::device::alloc::Buffer::zeroed(w_head_host.len() * 4).unwrap();
+        let out_buf = crate::device::alloc::Buffer::zeroed(x_host.len() * 4).unwrap();
+        x_buf.write(0, &f32_to_bytes(&x_host)).unwrap();
+        w_full_buf.write(0, &f32_to_bytes(&w_full_host)).unwrap();
+        w_head_buf.write(0, &f32_to_bytes(&w_head_host)).unwrap();
+
+        let x_t = crate::kernels_cuda::Tensor::new(x_buf.ptr(), 2, 8, dtype::Dtype::F32);
+        // Deliberately shape weights as (rows=C, width=1) matching weights::rectangle(&[C]).
+        let w_full_t = crate::kernels_cuda::Tensor::new(w_full_buf.ptr(), 8, 1, dtype::Dtype::F32);
+        let w_head_t = crate::kernels_cuda::Tensor::new(w_head_buf.ptr(), 4, 1, dtype::Dtype::F32);
+        let out_t = crate::kernels_cuda::Tensor::new(out_buf.ptr(), 2, 8, dtype::Dtype::F32);
+
+        dispatch_binary(
+            dev.ctx(),
+            x_t,
+            false,
+            w_full_t,
+            true,
+            out_t,
+            poem_ir::BinaryOp::Mul,
+        )
+        .expect("dispatch_binary full-width 1D weight");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        let mut got_bytes = vec![0u8; x_host.len() * 4];
+        out_buf.read(0, &mut got_bytes).unwrap();
+        let got = bytes_to_f32(&got_bytes);
+        let expected_full: Vec<f32> = (0..16)
+            .map(|i| x_host[i] * w_full_host[i % 8])
+            .collect();
+        assert_eq!(
+            got, expected_full,
+            "1D [8] weight stored as (8, 1) must broadcast per-channel, not clamp to w[0]"
+        );
+
+        // 2) Per-head 1D weight [4] stored as (rows=4, width=1), tiled across 2 heads of 4 cols.
+        dispatch_binary(
+            dev.ctx(),
+            x_t,
+            false,
+            w_head_t,
+            true,
+            out_t,
+            poem_ir::BinaryOp::Add,
+        )
+        .expect("dispatch_binary per-head 1D weight");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        out_buf.read(0, &mut got_bytes).unwrap();
+        let got_head = bytes_to_f32(&got_bytes);
+        let expected_head: Vec<f32> = (0..16)
+            .map(|i| x_host[i] + w_head_host[i % 4])
+            .collect();
+        assert_eq!(
+            got_head, expected_head,
+            "1D [4] per-head weight stored as (4, 1) must tile across heads via c % 4"
+        );
+
+        // 3) Select with 1D weight branches stored as (rows=8, width=1) and (rows=4, width=1).
+        let cond_host: Vec<f32> = (0..16).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+        let mut cond_buf = crate::device::alloc::Buffer::zeroed(cond_host.len() * 4).unwrap();
+        cond_buf.write(0, &f32_to_bytes(&cond_host)).unwrap();
+        let cond_t = crate::kernels_cuda::Tensor::new(cond_buf.ptr(), 2, 8, dtype::Dtype::F32);
+        dispatch_select(dev.ctx(), cond_t, false, w_full_t, true, w_head_t, true, out_t)
+            .expect("dispatch_select 1D weights");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        out_buf.read(0, &mut got_bytes).unwrap();
+        let got_sel = bytes_to_f32(&got_bytes);
+        let expected_sel: Vec<f32> = (0..16)
+            .map(|i| {
+                if i % 2 == 0 {
+                    w_full_host[i % 8]
+                } else {
+                    w_head_host[i % 4]
+                }
+            })
+            .collect();
+        assert_eq!(got_sel, expected_sel, "dispatch_select must broadcast 1D weights");
+
+        // 4) equal-width ops (Sub, Pow, Max) between two 1D [Const(8)]
+        //    intermediates (rows=1, width=8, is_weight=false) must operate elementwise across
+        //    all 8 columns without collapsing to element 0.
+        let a_1d: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+        let b_1d: Vec<f32> = vec![1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0];
+        let mut a1_buf = crate::device::alloc::Buffer::zeroed(a_1d.len() * 4).unwrap();
+        let mut b1_buf = crate::device::alloc::Buffer::zeroed(b_1d.len() * 4).unwrap();
+        let o1_buf = crate::device::alloc::Buffer::zeroed(a_1d.len() * 4).unwrap();
+        a1_buf.write(0, &f32_to_bytes(&a_1d)).unwrap();
+        b1_buf.write(0, &f32_to_bytes(&b_1d)).unwrap();
+        let a1_t = crate::kernels_cuda::Tensor::new(a1_buf.ptr(), 1, 8, dtype::Dtype::F32);
+        let b1_t = crate::kernels_cuda::Tensor::new(b1_buf.ptr(), 1, 8, dtype::Dtype::F32);
+        let o1_t = crate::kernels_cuda::Tensor::new(o1_buf.ptr(), 1, 8, dtype::Dtype::F32);
+        let mut o1_bytes = vec![0u8; a_1d.len() * 4];
+
+        dispatch_binary(dev.ctx(), a1_t, false, b1_t, false, o1_t, poem_ir::BinaryOp::Sub)
+            .expect("1D Sub");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        o1_buf.read(0, &mut o1_bytes).unwrap();
+        let expected_sub: Vec<f32> = a_1d.iter().zip(&b_1d).map(|(x, y)| x - y).collect();
+        assert_eq!(bytes_to_f32(&o1_bytes), expected_sub, "1D Sub mismatch");
+
+        dispatch_binary(dev.ctx(), a1_t, false, b1_t, false, o1_t, poem_ir::BinaryOp::Pow)
+            .expect("1D Pow");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        o1_buf.read(0, &mut o1_bytes).unwrap();
+        let got_pow = bytes_to_f32(&o1_bytes);
+        for (i, (&g, (&x, &y))) in got_pow.iter().zip(a_1d.iter().zip(&b_1d)).enumerate() {
+            let exp = x.powf(y);
+            assert!(
+                (g - exp).abs() <= exp.abs() * 1e-5 + 1e-4,
+                "1D Pow mismatch at col {i}: got {g}, expected {exp}"
+            );
+        }
+
+        dispatch_binary(dev.ctx(), a1_t, false, b1_t, false, o1_t, poem_ir::BinaryOp::Max)
+            .expect("1D Max");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        o1_buf.read(0, &mut o1_bytes).unwrap();
+        let expected_max: Vec<f32> = a_1d.iter().zip(&b_1d).map(|(x, y)| x.max(*y)).collect();
+        assert_eq!(bytes_to_f32(&o1_bytes), expected_max, "1D Max mismatch");
     }
 }

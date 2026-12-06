@@ -842,6 +842,8 @@ impl Backend for CpuBackend {
             supports_taps: true,
             supports_vm_memory: true,
             vm_swap_pages: 0,
+            vm_host_chunks: 0,
+            vm_disk_chunks: 0,
             shard_layout,
         })
     }

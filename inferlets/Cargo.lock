@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "adapter-bodies"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -350,6 +358,16 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "lora-serve"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "inferlet",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "macro-string"

@@ -36,6 +36,26 @@ const RUN_INTERFACE: &str = "pie:inferlet/run@0.3.0";
 
 static RESTARTABLE: LazyLock<RwLock<HashSet<ProcessId>>> = LazyLock::new(Default::default);
 static RESTART_REQUESTED: LazyLock<RwLock<HashSet<ProcessId>>> = LazyLock::new(Default::default);
+/// Sentinel stored in [`CLIENT_IDS`] when a process has no attached client.
+pub(crate) const NO_CLIENT_ID: u64 = u64::MAX;
+static CLIENT_IDS: LazyLock<RwLock<HashMap<ProcessId, Arc<AtomicU64>>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn client_id_slot(process_id: ProcessId) -> Option<Arc<AtomicU64>> {
+    CLIENT_IDS.read().unwrap().get(&process_id).cloned()
+}
+
+pub(crate) fn decode_client_id(raw: u64) -> Option<ClientId> {
+    if raw == NO_CLIENT_ID {
+        None
+    } else {
+        u32::try_from(raw).ok()
+    }
+}
+
+fn encode_client_id(id: Option<ClientId>) -> u64 {
+    id.map_or(NO_CLIENT_ID, u64::from)
+}
 
 pub(crate) fn declare_restartable(process_id: ProcessId) {
     RESTARTABLE.write().unwrap().insert(process_id);
@@ -935,6 +955,7 @@ struct Process {
     start_time: Instant,
     handle: JoinHandle<()>,
     client_id: Option<ClientId>,
+    client_id_atomic: Arc<AtomicU64>,
     capture_outputs: bool,
     output_buffer: VecDeque<ProcessEvent>,
     result_tx: SharedResultTx,
@@ -985,6 +1006,12 @@ impl Process {
         );
         let handle = crate::rt::spawn(task);
 
+        let client_id_atomic = Arc::new(AtomicU64::new(encode_client_id(client_id)));
+        CLIENT_IDS
+            .write()
+            .unwrap()
+            .insert(process_id, Arc::clone(&client_id_atomic));
+
         Process {
             process_id,
             client_pid,
@@ -995,6 +1022,7 @@ impl Process {
             start_time: Instant::now(),
             handle,
             client_id,
+            client_id_atomic,
             capture_outputs,
             output_buffer: VecDeque::new(),
             result_tx,
@@ -1004,10 +1032,16 @@ impl Process {
         }
     }
 
+    fn set_client_id(&mut self, id: Option<ClientId>) {
+        self.client_id = id;
+        self.client_id_atomic
+            .store(encode_client_id(id), std::sync::atomic::Ordering::Release);
+    }
+
     fn deliver_event(&mut self, event: ProcessEvent) {
         if let Some(client_id) = self.client_id {
             if server::send_event(client_id, self.client_pid, &event).is_err() {
-                self.client_id = None;
+                self.set_client_id(None);
                 self.buffer_event(event);
             }
         } else if self.capture_outputs {
@@ -1028,7 +1062,7 @@ impl Process {
         };
         while let Some(event) = self.output_buffer.pop_front() {
             if server::send_event(client_id, self.client_pid, &event).is_err() {
-                self.client_id = None;
+                self.set_client_id(None);
                 self.output_buffer.push_front(event);
                 break;
             }
@@ -1294,6 +1328,7 @@ impl Process {
 
         let _ = server::inbox::clear(self.process_id.to_string());
         SERVICES.remove(&self.process_id);
+        CLIENT_IDS.write().unwrap().remove(&self.process_id);
         crate::policy::schedule::forget(self.process_id);
 
         if !restarted {
@@ -1323,14 +1358,14 @@ impl ServiceHandler for Process {
                 if self.client_id.is_some() {
                     let _ = response.send(Err(anyhow!("already attached")));
                 } else {
-                    self.client_id = Some(client_id);
+                    self.set_client_id(Some(client_id));
                     self.flush_output_buffer();
                     let _ = response.send(Ok(()));
                 }
             }
 
             Message::DetachClient => {
-                self.client_id = None;
+                self.set_client_id(None);
             }
 
             Message::Terminate {
@@ -1450,6 +1485,7 @@ mod tests {
             start_time: Instant::now(),
             handle: crate::rt::spawn(std::future::pending::<()>()),
             client_id: None,
+            client_id_atomic: Arc::new(AtomicU64::new(NO_CLIENT_ID)),
             capture_outputs: true,
             output_buffer: VecDeque::new(),
             result_tx,

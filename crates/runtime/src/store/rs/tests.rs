@@ -490,3 +490,152 @@ fn a_released_set_has_nothing_left_to_wait_for() {
     store.lock().unwrap().release_working_set(ws);
     assert!(waiting.as_mut().now_or_never().is_some());
 }
+
+/// Regression: idle RS checkpoints must unpin their records as
+/// `UnpinMode::Droppable` on `VmTracker` once no live working set references them,
+/// re-pin on `adopt_checkpoint`, and drop cleanly on `on_vm_evicted`.
+#[test]
+fn rs_checkpoint_unpins_droppable_on_release_and_eviction_drops_checkpoint() {
+    use std::sync::{Arc, Mutex};
+    use ::engine::chunk::{ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape};
+    use ::engine::wire::PageKind;
+    use crate::store::shared::SharedPool;
+    use crate::store::vm::VmTracker;
+
+    let facts = ChunkFacts {
+        chunk_bytes: 1024,
+        total_chunks: 10,
+        segment_chunks: 10,
+        segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+        reserved: vec![ReservedRun { what: Reserved::Null, first: 0, chunks: 1 }],
+        shapes: vec![
+            SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List { tokens: 16, rate: 1, window: None },
+                slot_bytes: 512,
+                slots_per_chunk: 2,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            },
+            SlotShape {
+                id: ShapeId(1),
+                kind: SlotKind::Fixed { pieces: 1 },
+                slot_bytes: 1024,
+                slots_per_chunk: 1,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            },
+        ],
+        ..ChunkFacts::default()
+    };
+    let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let tracker = Arc::new(VmTracker::new(64));
+    let mut s = RsStore::shared(&shared, None);
+    s.attach_vm_tracker(Arc::clone(&tracker));
+
+    let key = [42u8; 32];
+    let ws = s.create_working_set(geom());
+    write_state(&mut s, ws);
+    let slot_id = s.folded_slot(ws).unwrap().unwrap();
+    assert!(s.checkpoint(ws, key, None).unwrap());
+    assert!(s.has_checkpoint(&key));
+
+    // Releasing the live working set leaves only the checkpoint holding `slot_id`:
+    // verify `tracker` ACTUALLY queued `UnpinPages(Record, [slot_id], Droppable)`!
+    s.release_working_set(ws);
+    assert!(s.has_checkpoint(&key));
+    let pending = tracker.pending_ops_snapshot();
+    assert!(
+        pending.iter().any(|op| matches!(
+            op,
+            ::engine::wire::ShardMutation::UnpinPages {
+                kind: PageKind::Record,
+                pages,
+                mode: ::engine::wire::UnpinMode::Droppable,
+            } if pages.contains(&slot_id.0)
+        )),
+        "release_working_set must queue UnpinPages(Record, [{}], Droppable), got {pending:?}",
+        slot_id.0
+    );
+
+    // Adopting while the droppable unpin is still unflushed cancels the unpin locally
+    // (zero sync pin_ops needed) and re-attaches cleanly.
+    let ws_local = s.create_working_set(geom());
+    let (adopted, pin_ops) = s.adopt_checkpoint_checked(ws_local, &key).unwrap();
+    assert!(adopted && pin_ops.is_empty());
+    s.release_working_set(ws_local);
+
+    // Shard eviction must drop the checkpoint cleanly.
+    assert_eq!(s.on_vm_evicted(PageKind::Record, &[slot_id.0]), 1);
+    assert!(
+        !s.has_checkpoint(&key),
+        "evicting a droppable record on the shard must invalidate its RS checkpoint"
+    );
+}
+
+/// Regression: `vm_swap_units` must convert `vm_swap_pages` (KV pages)
+/// into exact RS record units (not raw KV page counts) and subtract suspended RS units.
+#[test]
+fn rs_vm_swap_units_reports_records_not_kv_pages_and_tracks_suspended() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use ::engine::chunk::{ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape};
+    use crate::store::shared::SharedPool;
+    use crate::store::vm::VmTracker;
+
+    // 23 KV pages/chunk, 2 chunks per RS record (like Qwen3.5-9B).
+    let facts = ChunkFacts {
+        chunk_bytes: 13_589_504,
+        total_chunks: 21,
+        segment_chunks: 21,
+        segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+        reserved: vec![ReservedRun { what: Reserved::Null, first: 0, chunks: 1 }],
+        shapes: vec![
+            SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List { tokens: 16, rate: 1, window: None },
+                slot_bytes: 590_848,
+                slots_per_chunk: 23,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            },
+            SlotShape {
+                id: ShapeId(1),
+                kind: SlotKind::Fixed { pieces: 2 },
+                slot_bytes: 13_589_504,
+                slots_per_chunk: 1,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            },
+        ],
+        ..ChunkFacts::default()
+    };
+    let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let tracker = Arc::new(VmTracker::new(64));
+    let mut s = RsStore::shared(&shared, None);
+    s.attach_vm_tracker(Arc::clone(&tracker));
+
+    // 10 swap chunks = 230 swap KV pages => holds 5 RS records (NOT 230!).
+    let (free, total) = s.vm_swap_units(10 * 23);
+    assert_eq!(total.slots, 5);
+    assert_eq!(free.slots, 5);
+
+    // Suspending 1 working set reduces free RS swap slots to 4.
+    let ws = s.create_working_set(geom());
+    write_state(&mut s, ws);
+    let mut set = HashSet::new();
+    set.insert(ws);
+    let freed = s.vm_suspend(&set);
+    assert_eq!(freed.slots, 1);
+    let (free_after, total_after) = s.vm_swap_units(10 * 23);
+    assert_eq!(total_after.slots, 5);
+    assert_eq!(free_after.slots, 4);
+}

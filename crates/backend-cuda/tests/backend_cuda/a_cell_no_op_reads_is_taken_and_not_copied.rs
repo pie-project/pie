@@ -82,7 +82,7 @@ fn a_cell_no_op_reads_is_taken_and_not_copied() {
     let program = plane.register(&context, &registration).expect("registers");
     let stream = context.stream();
     let endpoint = |role, rows: u32| {
-        Arc::new(Endpoint::open(role, 4 * rows, 1, None, stream).expect("the endpoint opens"))
+        Arc::new(Endpoint::open(role, 4 * rows, 1, None, stream, false).expect("the endpoint opens"))
     };
     let endpoints = [
         Some(endpoint(HostRole::Writer, ROWS)),

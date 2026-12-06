@@ -450,9 +450,17 @@ static_assert(sizeof(RsLane) == 20, "RsLane: the Rust `channel::RsLane` mirrors 
 constexpr u32 RS_NONE = 0xffffffffu;
 
 // One row of `row_bytes` (a multiple of 2) from `src` to `dst`, the block's
-// threads striding it in words where both ends allow.
+// threads striding it in 16-byte vectors (or 4-byte words) where alignment allows.
 __device__ __forceinline__ void rs_copy_row(u8* dst, const u8* src, u32 row_bytes)
 {
+    if ((row_bytes & 15u) == 0u &&
+        (reinterpret_cast<usize>(src) & 15u) == 0u &&
+        (reinterpret_cast<usize>(dst) & 15u) == 0u) {
+        const uint4* s = reinterpret_cast<const uint4*>(src);
+        uint4* d = reinterpret_cast<uint4*>(dst);
+        for (u32 q = threadIdx.x; q < (row_bytes >> 4); q += blockDim.x) d[q] = s[q];
+        return;
+    }
     if ((row_bytes & 3u) == 0u &&
         (reinterpret_cast<usize>(src) & 3u) == 0u &&
         (reinterpret_cast<usize>(dst) & 3u) == 0u) {

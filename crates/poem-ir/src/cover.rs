@@ -761,6 +761,21 @@ pub fn is_class_total(cover: &Cover, classes: &ClassTable) -> bool {
     })
 }
 
+/// Implicit runtime input read by `op` beyond its explicit IR operands.
+///
+/// `Ssm::GatedDelta` reads the pre-`gdn_gates` projection `ba` for recurrent-state
+/// rollback carry buffers (`rs.rs` / `gated_delta_carried`), so `ba` must remain
+/// materialized in the Arena and never be elided inside a `SynthAnchored` /
+/// `SynthRegion` cover spanning `matmul -> gdn_gates`.
+#[must_use]
+pub fn implicit_runtime_input(trace: &Trace, op: &crate::Operation) -> Option<ValueId> {
+    if let crate::Operation::Ssm(crate::ops::Ssm::GatedDelta { gates, .. }) = op {
+        crate::gdn_gates_of(trace, *gates).map(|(_, m)| m.ba)
+    } else {
+        None
+    }
+}
+
 /// Single Liveness Law (Poem 3.0 Axiom 1 + Rev 2 `ClassSet`-Total Liveness):
 /// returns a boolean mask indexed by `ValueId` where `true` means the SSA value
 /// takes **0 Arena bytes** because some class-total [`Cover`] strictly contains
@@ -779,6 +794,9 @@ pub fn elided_values(trace: &Trace, classes: &ClassTable) -> Vec<bool> {
     for (j, node) in trace.nodes.iter().enumerate() {
         ins.clear();
         node.op.inputs(&mut ins);
+        if let Some(extra) = implicit_runtime_input(trace, &node.op) {
+            ins.push(extra);
+        }
         for &v in &ins {
             if let Some(list) = readers.get_mut(v.0 as usize) {
                 list.push(j as u32);

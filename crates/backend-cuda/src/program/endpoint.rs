@@ -25,6 +25,7 @@ pub struct Endpoint {
     cells: AtomicU64,
     slots: std::sync::Mutex<Vec<u32>>,
     attachments: AtomicU32,
+    seeded_immutable: bool,
     predicted_head: AtomicU64,
     predicted_tail: AtomicU64,
     seeded: AtomicU32,
@@ -49,6 +50,7 @@ impl Endpoint {
         capacity: u32,
         cells: Option<(u64, Vec<u32>)>,
         stream: *mut core::ffi::c_void,
+        seeded_immutable: bool,
     ) -> Result<Endpoint> {
         let cap1 = capacity.checked_add(1).ok_or_else(|| {
             Fault::program(
@@ -106,6 +108,7 @@ impl Endpoint {
             predicted_head: AtomicU64::new(0),
             predicted_tail: AtomicU64::new(0),
             attachments: AtomicU32::new(0),
+            seeded_immutable: seeded_immutable && matches!(role, HostRole::None),
             seeded: AtomicU32::new(0),
             pooled,
         })
@@ -137,7 +140,12 @@ impl Endpoint {
 
     pub fn attach(&self) -> Result<u32> {
         let taken = self.attachments.fetch_add(1, Ordering::AcqRel) + 1;
-        if taken > MAX_ATTACHMENTS {
+        // Immutable device-only seeded channels (e.g. persistent LoRA weight
+        // planes declared `HostRole::None, seeded: true`) carry no FIFO ring
+        // ordering hazard and may be shared across arbitrary concurrent
+        // pipelines/instances. Host-visible (`Writer`/`Reader`) channels keep
+        // the `MAX_ATTACHMENTS` (8) bound.
+        if !self.seeded_immutable && taken > MAX_ATTACHMENTS {
             self.attachments.fetch_sub(1, Ordering::AcqRel);
             return Err(Fault::program(
                 "program::endpoint",
@@ -351,3 +359,45 @@ impl Drop for Endpoint {
 }
 
 use crate::device::held::pool;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_cap_enforced_for_writer_and_relaxed_only_for_device_only_seeded() {
+        let _ctx = crate::device::Context::bind(0, None).expect("cuda context");
+        let stream = core::ptr::null_mut();
+
+        // A `HostRole::Writer` endpoint keeps the 8-attachment cap even if
+        // `seeded_immutable = true` is passed defensively.
+        let writer = Endpoint::open(HostRole::Writer, 4, 1, None, stream, true)
+            .expect("open writer endpoint");
+        for _ in 0..MAX_ATTACHMENTS {
+            writer.attach().expect("within MAX_ATTACHMENTS");
+        }
+        assert!(
+            writer.attach().is_err(),
+            "HostRole::Writer must enforce MAX_ATTACHMENTS (8)"
+        );
+
+        // A `HostRole::None` seeded endpoint with device cells permits > 8 attachments.
+        let dev_buf = crate::device::Buffer::zeroed(
+            usize::try_from(Endpoint::cell_span(4, 1)).unwrap(),
+        )
+        .expect("dev cells");
+        let dev = Endpoint::open(
+            HostRole::None,
+            4,
+            1,
+            Some((dev_buf.ptr(), vec![0])),
+            stream,
+            true,
+        )
+        .expect("open device-only seeded endpoint");
+        for _ in 0..(MAX_ATTACHMENTS + 4) {
+            dev.attach()
+                .expect("HostRole::None seeded endpoint permits > 8 attachments");
+        }
+    }
+}

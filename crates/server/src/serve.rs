@@ -182,6 +182,16 @@ pub async fn run_with<C: ControlLink>(
     Ok(WorkerHandle { inner: engine })
 }
 
+/// In-process gateway link channels (plus optional direct session feeder in
+/// `standalone` mode to bypass per-token `tarpc` RPC overhead).
+pub struct InprocGateway {
+    pub addr: String,
+    pub server_half: fabric::gateway::WorkerControlServerChannel,
+    pub gw_client: fabric::gateway::GatewayInboundClient,
+    #[cfg(feature = "standalone")]
+    pub direct_sessions: Option<::gateway::session::Sessions>,
+}
+
 pub async fn run_with_inproc<C: ControlLink>(
     cfg: config::Config,
     home: &Path,
@@ -191,14 +201,22 @@ pub async fn run_with_inproc<C: ControlLink>(
         fabric::gateway::WorkerControlServerChannel,
         fabric::gateway::GatewayInboundClient,
     ),
+    #[cfg(feature = "standalone")] direct_sessions: Option<::gateway::session::Sessions>,
     client_edge: Option<String>,
 ) -> Result<WorkerHandle> {
+    let (server_half, gw_client) = inproc;
     let engine = start_runtime_embedded(
         cfg,
         home,
         control,
         vec![gateway_addr.clone()],
-        Some((gateway_addr, inproc)),
+        Some(InprocGateway {
+            addr: gateway_addr,
+            server_half,
+            gw_client,
+            #[cfg(feature = "standalone")]
+            direct_sessions,
+        }),
         client_edge,
     )
     .await?;
@@ -230,13 +248,7 @@ pub async fn start_runtime_embedded<C: ControlLink>(
     home: &Path,
     control: C,
     gateways: Vec<String>,
-    inproc_gateway: Option<(
-        String,
-        (
-            fabric::gateway::WorkerControlServerChannel,
-            fabric::gateway::GatewayInboundClient,
-        ),
-    )>,
+    inproc_gateway: Option<InprocGateway>,
     client_edge: Option<String>,
 ) -> Result<RuntimeHandle> {
     let (model, booted, kv_agent) = boot_decode(&user_cfg, home).await?;
@@ -395,13 +407,7 @@ fn engine_of(cfg: &config::Config) -> String {
 async fn assemble_distributed<C: ControlLink>(
     control: C,
     gateways: &[String],
-    inproc_gateway: Option<(
-        String,
-        (
-            fabric::gateway::WorkerControlServerChannel,
-            fabric::gateway::GatewayInboundClient,
-        ),
-    )>,
+    inproc_gateway: Option<InprocGateway>,
     role: Role,
     model: String,
     engine: String,
@@ -422,11 +428,21 @@ async fn assemble_distributed<C: ControlLink>(
         .context("registering worker with controller")?;
 
     let mut manager = gateway::GatewayLinkManager::new(worker_id, gateways.to_vec());
-    if let Some((gw_addr, (server_half, gw_client))) = inproc_gateway {
-        let link = gateway::connect_inproc_gateway(server_half, gw_client, worker_id)
+    if let Some(inproc) = inproc_gateway {
+        #[cfg(feature = "standalone")]
+        let link = gateway::connect_inproc_gateway(
+            inproc.server_half,
+            inproc.gw_client,
+            worker_id,
+            inproc.direct_sessions,
+        )
+        .await
+        .context("connecting to in-proc gateway")?;
+        #[cfg(not(feature = "standalone"))]
+        let link = gateway::connect_inproc_gateway(inproc.server_half, inproc.gw_client, worker_id)
             .await
             .context("connecting to in-proc gateway")?;
-        manager.insert_inproc(&gw_addr, link);
+        manager.insert_inproc(&inproc.addr, link);
     }
     manager
         .dial_pinned()

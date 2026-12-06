@@ -1429,7 +1429,6 @@ async fn restore(
         if !pin_ops.is_empty()
             && let Err(error) = crate::scheduler::pin_vm(engine, pin_ops).await
         {
-            tracing::warn!(pid = %pid, %error, "planner: vm restore pin failed; requeueing");
             if !resumed_kv.is_empty() {
                 crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-abort", |kv| {
                     kv.vm_abort_restore(&resumed_kv);
@@ -1438,7 +1437,27 @@ async fn restore(
             if let Some((s, p, w)) = resumed_rs {
                 stores.rs.lock().unwrap().vm_abort_restore(&s, &p, &w);
             }
-            planner.requeue_restore(pid);
+            let is_exhausted = error.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<::engine::Error>(),
+                    Some(::engine::Error::Exhausted { .. })
+                )
+            });
+            if is_exhausted {
+                let needed = (resumed_kv.len() as u32).max(1);
+                tracing::warn!(
+                    pid = %pid,
+                    %error,
+                    needed,
+                    "planner: vm restore pin exhausted; preempting victim and backing off"
+                );
+                let _ = planner.preempt_for_pin_debt(needed);
+                crate::scheduler::flush_vm_nonblocking(engine);
+                planner.requeue_restore_after_pin_exhausted(pid);
+            } else {
+                tracing::error!(pid = %pid, %error, "planner: vm restore pin fatal error; faulting restore");
+                planner.restore_faulted(pid, &format!("vm restore pin: {error}"));
+            }
             return;
         }
         if !working_sets.is_empty() {

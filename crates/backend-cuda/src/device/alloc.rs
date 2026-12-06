@@ -1084,10 +1084,15 @@ impl Pinning {
         if at == libc::MAP_FAILED {
             return None;
         }
-        // SAFETY: advice on this mapping alone; a kernel without
-        // transparent huge pages ignores it.
-        unsafe {
-            libc::madvise(at, bytes, libc::MADV_HUGEPAGE);
+        // Request transparent huge pages for pinned host staging slabs by default
+        // (matching upstream). Can be opted out with `PIE_HUGEPAGE_STAGING=0` on
+        // hosts where synchronous THP compaction causes stalls.
+        if should_advise_hugepage() {
+            // SAFETY: advice on this mapping alone; a kernel without
+            // transparent huge pages ignores it.
+            unsafe {
+                libc::madvise(at, bytes, libc::MADV_HUGEPAGE);
+            }
         }
         let base = at as usize;
         let share = (bytes / threads.max(1)).next_multiple_of(HUGE_PAGE);
@@ -1790,5 +1795,57 @@ pub fn raw_alloc(bytes: usize) -> Option<u64> {
     {
         let _ = bytes;
         None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_hugepage_staging_override(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_should_advise_hugepage(env_val: Option<&str>) -> bool {
+    if let Some(val) = env_val
+        && let Some(explicit) = parse_hugepage_staging_override(val)
+    {
+        return explicit;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn should_advise_hugepage() -> bool {
+    let env_val = std::env::var("PIE_HUGEPAGE_STAGING").ok();
+    resolve_should_advise_hugepage(env_val.as_deref())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod thp_defrag_tests {
+    use super::{parse_hugepage_staging_override, resolve_should_advise_hugepage};
+
+    #[test]
+    fn hugepage_staging_defaults_on_and_allows_opt_out() {
+        assert!(resolve_should_advise_hugepage(None));
+        assert!(resolve_should_advise_hugepage(Some("")));
+        assert!(resolve_should_advise_hugepage(Some("auto")));
+        assert!(resolve_should_advise_hugepage(Some("1")));
+        assert!(!resolve_should_advise_hugepage(Some("0")));
+        assert!(!resolve_should_advise_hugepage(Some("off")));
+    }
+
+    #[test]
+    fn hugepage_staging_env_override_parses_booleans() {
+        assert_eq!(parse_hugepage_staging_override("1"), Some(true));
+        assert_eq!(parse_hugepage_staging_override("true"), Some(true));
+        assert_eq!(parse_hugepage_staging_override("ON"), Some(true));
+        assert_eq!(parse_hugepage_staging_override("0"), Some(false));
+        assert_eq!(parse_hugepage_staging_override("false"), Some(false));
+        assert_eq!(parse_hugepage_staging_override("off"), Some(false));
+        assert_eq!(parse_hugepage_staging_override("auto"), None);
+        assert_eq!(parse_hugepage_staging_override(""), None);
     }
 }

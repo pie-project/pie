@@ -116,10 +116,15 @@ pub enum Tally {
     /// readback). Must read 0 when GPU-resident `ControlPlan::Overlay` is
     /// captured in CUDA Graphs.
     HostSync,
+    /// Cumulative host wall time (microseconds) spent blocked in host-device
+    /// synchronization on the fire path (`reap_guests_at`, synchronous prologue,
+    /// or `resolve_step_control`), so `engine_fire_us - host_sync_us` isolates
+    /// pure host submit/prepare overhead from GPU completion wait.
+    HostSyncUs,
 }
 
 impl Tally {
-    pub const ALL: [Tally; 17] = [
+    pub const ALL: [Tally; 18] = [
         Tally::Compiled,
         Tally::Fallback,
         Tally::Unrecorded,
@@ -137,6 +142,7 @@ impl Tally {
         Tally::FilledInFire,
         Tally::LaidAtFirstFire,
         Tally::HostSync,
+        Tally::HostSyncUs,
     ];
 
     /// Its name in the model status.
@@ -160,6 +166,7 @@ impl Tally {
             Tally::FilledInFire => "filled_in_fire",
             Tally::LaidAtFirstFire => "laid_at_first_fire",
             Tally::HostSync => "host_syncs",
+            Tally::HostSyncUs => "host_sync_us",
         }
     }
 }

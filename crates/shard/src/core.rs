@@ -192,6 +192,8 @@ impl<D: DeviceDriver> ShardCore<D> {
             supports_taps: info.supports_taps,
             supports_vm_memory: false,
             vm_swap_pages: 0,
+            vm_host_chunks: 0,
+            vm_disk_chunks: 0,
             shard_layout: None,
         }
     }
@@ -319,19 +321,19 @@ impl<D: DeviceDriver> ShardCore<D> {
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::OpenChannel(mut reg) => {
-                let slots = if self.supports_channels {
+                let alloc = if self.supports_channels {
                     self.run_vm(|vm, drv, evs| vm.prepare_channel(drv, &mut reg, evs))?
                 } else {
-                    Vec::new()
+                    crate::vm_pool::ChannelAlloc::default()
                 };
                 let registered = match self.driver.open_channel(&reg) {
                     Ok(r) => r,
                     Err(e) => {
-                        self.vm_pool.release_untracked_channel_slots(slots);
+                        self.vm_pool.release_untracked_channel(alloc);
                         return Err(e);
                     }
                 };
-                self.vm_pool.track_channel(registered.id, slots);
+                self.vm_pool.track_channel(registered.id, alloc);
                 Ok(ApplyResult::RegisteredChannel(registered))
             }
             ShardMutation::CloseChannel(id) => {
@@ -900,6 +902,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             supports_taps: info.supports_taps,
             supports_vm_memory: vm_active,
             vm_swap_pages: self.vm_pool.swap_kv_pages(),
+            vm_host_chunks: self.vm_pool.host_chunks(),
+            vm_disk_chunks: self.vm_pool.disk_chunks(),
             shard_layout,
         })
     }

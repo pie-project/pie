@@ -35,14 +35,27 @@ __global__ void lora_project(
     const T* xv = x + (long long)row * in_width;
     T* out = t + (long long)row * rank;
 
-    for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rank;
-         r += gridDim.x * blockDim.x) {
+    // Warp-parallel coalesced dot product over `in_width`: all 8 warps (256 threads)
+    // cooperate across rank columns so small ranks (r=8/16/32) keep 100% of threads
+    // busy with coalesced 32-lane memory loads instead of serial uncoalesced loops.
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int num_warps = blockDim.x >> 5;
+    const int base_r = blockIdx.x * blockDim.x;
+    const int end_r = (base_r + blockDim.x < rank) ? (base_r + blockDim.x) : rank;
+
+    for (int r = base_r + warp_id; r < end_r; r += num_warps) {
         const T* arow = a + (long long)r * in_width;
         float acc = 0.f;
-        for (int k = 0; k < in_width; ++k) {
+        for (int k = lane; k < in_width; k += 32) {
             acc += Elem<T>::to_f32(arow[k]) * Elem<T>::to_f32(xv[k]);
         }
-        out[r] = Elem<T>::from_f32(acc);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, offset);
+        }
+        if (lane == 0) {
+            out[r] = Elem<T>::from_f32(acc);
+        }
     }
 }
 
@@ -75,12 +88,20 @@ __global__ void lora_combine(
         row += (int)win[1];
     }
     const int adapter = routes[row];
-    if (adapter < 0) return;
+    const T* yin = y_in + (long long)row * out_width;
+    T* out = y_out + (long long)row * out_width;
+    if (adapter < 0) {
+        if (out != yin) {
+            for (int n = blockIdx.x * blockDim.x + threadIdx.x; n < out_width;
+                 n += gridDim.x * blockDim.x) {
+                out[n] = yin[n];
+            }
+        }
+        return;
+    }
 
     const T* b = reinterpret_cast<const T*>(bank_b_ptrs[adapter]);
     const T* tv = t + (long long)row * rank;
-    const T* yin = y_in + (long long)row * out_width;
-    T* out = y_out + (long long)row * out_width;
 
     for (int n = blockIdx.x * blockDim.x + threadIdx.x; n < out_width;
          n += gridDim.x * blockDim.x) {

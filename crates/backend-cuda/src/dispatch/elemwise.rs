@@ -10,7 +10,7 @@ impl DispatchElemwise for Run<'_> {
         op.outputs(&mut outputs);
         let lanes = outputs
             .first()
-            .is_some_and(|out| self.lane_shaped(*out) || self.voxel_shaped(*out));
+            .is_some_and(|out| self.unwindowed_shaped(*out));
         let res = if lanes {
             let held = match self.ctx().stage() {
                 crate::kernels_cuda::ArgValue::Ptr(at) => at,
@@ -831,25 +831,14 @@ impl Run<'_> {
                     poem_ir::BinaryOp::Mod if same_shape_dtype => {
                         elemwise::pointwise::modulo(self.ctx(), xt, yt, &mut zt)
                     }
-                    _ => {
-                        let x_is_w = matches!(
-                            self.values().get(x.0 as usize).map(|v| &v.def),
-                            Some(poem_ir::Def::Weight(_))
-                        );
-                        let y_is_w = matches!(
-                            self.values().get(y.0 as usize).map(|v| &v.def),
-                            Some(poem_ir::Def::Weight(_))
-                        );
-                        crate::floor::dispatch_binary(
-                            self.ctx(),
-                            xt,
-                            x_is_w,
-                            yt,
-                            y_is_w,
-                            zt,
-                            *binary,
-                        )
-                    }
+                    _ => dispatch_floor_binary_with_decls(
+                        self.ctx(),
+                        self.values(),
+                        (*x, xt),
+                        (*y, yt),
+                        zt,
+                        *binary,
+                    ),
                 }
             }
             Elemwise::Cast { x, y } => {
@@ -946,21 +935,19 @@ impl Run<'_> {
                 }
             }
             Elemwise::Select { cond, a, b, y } => {
-                let is_w = |id: poem_ir::ValueId| {
-                    matches!(
-                        self.values().get(id.0 as usize).map(|v| &v.def),
-                        Some(poem_ir::Def::Weight(_))
-                    )
-                };
+                let cond_t = self.tensor(*cond);
+                let a_t = self.tensor(*a);
+                let b_t = self.tensor(*b);
+                let y_t = self.tensor(*y);
                 crate::floor::dispatch_select(
                     self.ctx(),
-                    self.tensor(*cond),
-                    is_w(*cond),
-                    self.tensor(*a),
-                    is_w(*a),
-                    self.tensor(*b),
-                    is_w(*b),
-                    self.tensor(*y),
+                    cond_t,
+                    is_weight_bcast(self.values(), *cond, cond_t, y_t.width),
+                    a_t,
+                    is_weight_bcast(self.values(), *a, a_t, y_t.width),
+                    b_t,
+                    is_weight_bcast(self.values(), *b, b_t, y_t.width),
+                    y_t,
                 )
             }
             Elemwise::Fill { value, y, .. } => {
@@ -1049,5 +1036,217 @@ impl Run<'_> {
                 }
             }
         }
+    }
+}
+
+/// Decides whether operand `id` (tensor `t`) requires weight-style column
+/// broadcasting (`c % in_cols`) in Layer-0 floor binary/select ops:
+/// - `Def::Weight(_)` always broadcasts (weights are laid out `(rows=C, width=1)`).
+/// - 1D `[Dim::Const(_)]` intermediates (laid out `(rows=1, width=C)` by
+///   `poem_compiler::arena::rect`, e.g. `weight.cast(dtype.f32)` in `rmsnorm_gated`)
+///   only broadcast/tile when their width differs from `out_cols`, so equal-width
+///   ops between two 1D intermediates (`Sub`/`Pow`/`Max`) stay elementwise.
+pub(crate) fn is_weight_bcast(
+    values: &[poem_ir::ValueDecl],
+    id: poem_ir::ValueId,
+    t: Tensor,
+    out_cols: u32,
+) -> bool {
+    let Some(decl) = values.get(id.0 as usize) else {
+        return false;
+    };
+    match &decl.def {
+        poem_ir::Def::Weight(_) => true,
+        _ => {
+            t.rows == 1
+                && t.width > 1
+                && t.width != out_cols
+                && matches!(
+                    &decl.ty,
+                    poem_ir::Ty::Tensor { shape, .. }
+                        if matches!(shape.as_slice(), [poem_ir::Dim::Const(_)])
+                )
+        }
+    }
+}
+
+fn dispatch_floor_binary_with_decls(
+    ctx: &crate::kernels_cuda::Ctx,
+    values: &[poem_ir::ValueDecl],
+    (x_id, xt): (poem_ir::ValueId, Tensor),
+    (y_id, yt): (poem_ir::ValueId, Tensor),
+    zt: Tensor,
+    binary: poem_ir::BinaryOp,
+) -> Result<(), crate::kernels_cuda::Error> {
+    let x_is_w = is_weight_bcast(values, x_id, xt, zt.width);
+    let y_is_w = is_weight_bcast(values, y_id, yt, zt.width);
+    crate::floor::dispatch_binary(ctx, xt, x_is_w, yt, y_is_w, zt, binary)
+}
+
+#[cfg(all(test, feature = "cuda", not(feature = "rocm")))]
+mod tests {
+    use super::*;
+    use poem_ir::{Def, Dim, Dtype, Ty, ValueDecl, ValueId};
+
+    #[test]
+    fn is_weight_bcast_dispatch_path_handles_1d_intermediates_and_per_head_tiling() {
+        if !crate::device::ctx::present() {
+            return;
+        }
+        let dev = crate::device::ctx::Context::bind(0, None).expect("bind cuda device");
+
+        // Value 0: 1D [Const(8)] intermediate (Def::Op, laid out rows=1, width=8)
+        // Value 1: 1D [Const(8)] intermediate (Def::Op, laid out rows=1, width=8)
+        // Value 2: 2D [Tokens, Const(8)] activation (Def::Op, rows=2, width=8)
+        // Value 3: 1D [Const(4)] per-head cast intermediate (Def::Op, rows=1, width=4)
+        // Value 4: 1D [Const(8)] weight (Def::Weight, rows=8, width=1)
+        let values = vec![
+            ValueDecl {
+                ty: Ty::Tensor {
+                    dtype: Dtype::F32,
+                    shape: vec![Dim::Const(8)],
+                },
+                def: Def::Op(0),
+            },
+            ValueDecl {
+                ty: Ty::Tensor {
+                    dtype: Dtype::F32,
+                    shape: vec![Dim::Const(8)],
+                },
+                def: Def::Op(1),
+            },
+            ValueDecl {
+                ty: Ty::Tensor {
+                    dtype: Dtype::F32,
+                    shape: vec![Dim::Tokens, Dim::Const(8)],
+                },
+                def: Def::Op(2),
+            },
+            ValueDecl {
+                ty: Ty::Tensor {
+                    dtype: Dtype::F32,
+                    shape: vec![Dim::Const(4)],
+                },
+                def: Def::Op(3),
+            },
+            ValueDecl {
+                ty: Ty::Tensor {
+                    dtype: Dtype::F32,
+                    shape: vec![Dim::Const(8)],
+                },
+                def: Def::Weight(0),
+            },
+        ];
+
+        let f32_to_bytes = |v: &[f32]| -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        };
+        let bytes_to_f32 = |b: &[u8]| -> Vec<f32> {
+            b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        let a1 = vec![10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+        let b1 = vec![1.0f32, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0];
+        let act = (1..=16).map(|i| i as f32).collect::<Vec<_>>();
+        let w_head = vec![1.5f32, 2.5, 3.5, 4.5];
+        let w_full = vec![10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+
+        let mut a1_buf = crate::device::alloc::Buffer::zeroed(a1.len() * 4).unwrap();
+        let mut b1_buf = crate::device::alloc::Buffer::zeroed(b1.len() * 4).unwrap();
+        let mut act_buf = crate::device::alloc::Buffer::zeroed(act.len() * 4).unwrap();
+        let mut wh_buf = crate::device::alloc::Buffer::zeroed(w_head.len() * 4).unwrap();
+        let mut wf_buf = crate::device::alloc::Buffer::zeroed(w_full.len() * 4).unwrap();
+        let out1_buf = crate::device::alloc::Buffer::zeroed(a1.len() * 4).unwrap();
+        let out2_buf = crate::device::alloc::Buffer::zeroed(act.len() * 4).unwrap();
+        a1_buf.write(0, &f32_to_bytes(&a1)).unwrap();
+        b1_buf.write(0, &f32_to_bytes(&b1)).unwrap();
+        act_buf.write(0, &f32_to_bytes(&act)).unwrap();
+        wh_buf.write(0, &f32_to_bytes(&w_head)).unwrap();
+        wf_buf.write(0, &f32_to_bytes(&w_full)).unwrap();
+
+        let a1_t = Tensor::new(a1_buf.ptr(), 1, 8, Dtype::F32);
+        let b1_t = Tensor::new(b1_buf.ptr(), 1, 8, Dtype::F32);
+        let act_t = Tensor::new(act_buf.ptr(), 2, 8, Dtype::F32);
+        let wh_t = Tensor::new(wh_buf.ptr(), 1, 4, Dtype::F32);
+        let wf_t = Tensor::new(wf_buf.ptr(), 8, 1, Dtype::F32);
+        let out1_t = Tensor::new(out1_buf.ptr(), 1, 8, Dtype::F32);
+        let out2_t = Tensor::new(out2_buf.ptr(), 2, 8, Dtype::F32);
+
+        // 1) Equal-width 1D [Const(8)] intermediates must NOT trigger weight bcast
+        //    (pre-6fb6a350a returned true and collapsed every column to element 0!).
+        assert!(!is_weight_bcast(&values, ValueId(0), a1_t, 8));
+        assert!(!is_weight_bcast(&values, ValueId(1), b1_t, 8));
+        let mut out1_bytes = vec![0u8; 8 * 4];
+        for (op, expected) in [
+            (
+                poem_ir::BinaryOp::Sub,
+                a1.iter().zip(&b1).map(|(x, y)| x - y).collect::<Vec<_>>(),
+            ),
+            (
+                poem_ir::BinaryOp::Pow,
+                a1.iter().zip(&b1).map(|(x, y)| x.powf(*y)).collect::<Vec<_>>(),
+            ),
+            (
+                poem_ir::BinaryOp::Max,
+                a1.iter().zip(&b1).map(|(x, y)| x.max(*y)).collect::<Vec<_>>(),
+            ),
+        ] {
+            dispatch_floor_binary_with_decls(
+                dev.ctx(),
+                &values,
+                (ValueId(0), a1_t),
+                (ValueId(1), b1_t),
+                out1_t,
+                op,
+            )
+            .expect("1D intermediate op through dispatch_floor_binary_with_decls");
+            crate::device::ctx::sync(dev.stream()).unwrap();
+            out1_buf.read(0, &mut out1_bytes).unwrap();
+            let got = bytes_to_f32(&out1_bytes);
+            for (c, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (g - e).abs() <= e.abs() * 1e-5 + 1e-4,
+                    "1D {op:?} col {c} mismatch through real is_weight_bcast dispatch: got={g} exp={e}"
+                );
+            }
+        }
+
+        // 2) Per-head 1D [Const(4)] cast intermediate (rows=1, width=4) against 2D [2, 8]
+        //    MUST trigger weight bcast (rmsnorm_gated per-head tiling).
+        assert!(is_weight_bcast(&values, ValueId(3), wh_t, 8));
+        dispatch_floor_binary_with_decls(
+            dev.ctx(),
+            &values,
+            (ValueId(2), act_t),
+            (ValueId(3), wh_t),
+            out2_t,
+            poem_ir::BinaryOp::Mul,
+        )
+        .expect("per-head 1D cast intermediate tiling");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        let mut out2_bytes = vec![0u8; 16 * 4];
+        out2_buf.read(0, &mut out2_bytes).unwrap();
+        let got_head = bytes_to_f32(&out2_bytes);
+        let exp_head: Vec<f32> = (0..16).map(|i| act[i] * w_head[i % 4]).collect();
+        assert_eq!(got_head, exp_head, "per-head 1D cast intermediate tiling mismatch");
+
+        // 3) True Def::Weight (rows=8, width=1) against 2D [2, 8] MUST trigger weight bcast.
+        assert!(is_weight_bcast(&values, ValueId(4), wf_t, 8));
+        dispatch_floor_binary_with_decls(
+            dev.ctx(),
+            &values,
+            (ValueId(2), act_t),
+            (ValueId(4), wf_t),
+            out2_t,
+            poem_ir::BinaryOp::Add,
+        )
+        .expect("Def::Weight per-channel broadcast");
+        crate::device::ctx::sync(dev.stream()).unwrap();
+        out2_buf.read(0, &mut out2_bytes).unwrap();
+        let got_w = bytes_to_f32(&out2_bytes);
+        let exp_w: Vec<f32> = (0..16).map(|i| act[i] + w_full[i % 8]).collect();
+        assert_eq!(got_w, exp_w, "Def::Weight per-channel broadcast mismatch");
     }
 }
