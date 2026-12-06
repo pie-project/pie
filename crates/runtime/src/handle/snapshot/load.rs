@@ -192,9 +192,10 @@ pub(in crate::handle) async fn load(
         prompt_pages,
         logged,
     };
-    let id =
-        store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| kv.import(exported, slots))
-            .map_err(|error| failed("taking the pages in", error))?;
+    let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
+        kv.import(exported, slots, tenant, holder)
+    })
+    .map_err(|error| failed("taking the pages in", error))?;
     if let Some(grant) = &mut grant {
         grant.lend_kv().clear();
     }

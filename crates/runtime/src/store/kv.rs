@@ -2842,11 +2842,35 @@ impl KvStore {
         &mut self,
         set: page_table::ExportedSet,
         backings: Vec<KvPageBacking>,
+        tenant: &str,
+        holder: ProcessId,
     ) -> Result<WorkingSetId, KvStoreError> {
-        let ws = self.table.imported(set, backings)?;
+        use crate::policy::share::{Asker, SessionId, ShareAs, ShareScope, TenantId, domain_now};
+        let ask = ShareAs::Scope(
+            ShareScope::Tenant,
+            Asker {
+                tenant: TenantId(tenant.into()),
+                session: SessionId::Process(holder),
+            },
+        );
+        let domain = domain_now(&self.domain, &ask);
+        let shared = set.logged.first().is_some_and(|&token| {
+            let first = set.pages.first().and_then(|page| page.token_hashes.first());
+            first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
+        });
+        let ws = self.table.imported(set, backings, shared)?;
         self.refresh_flat(ws);
-        // Its rows came keyed: it shares nothing until a scope it asks.
-        self.private_scope(ws);
+        if shared {
+            self.scopes.insert(
+                ws,
+                SetScope {
+                    domain,
+                    share: Some(ask),
+                },
+            );
+        } else {
+            self.private_scope(ws);
+        }
         Ok(ws)
     }
 

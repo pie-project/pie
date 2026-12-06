@@ -18,7 +18,7 @@ the load reports for them. A policy gets its own runs: `--policy keep-handles
 does not reach: `--host-budget 60MiB --only t_quota,t_close --ctx 512` at a
 116MiB pool sets budget_host so the sets at rest fill it.
 """
-import argparse, asyncio, json, os, re, signal, socket, subprocess, sys, time, traceback
+import argparse, asyncio, json, os, re, signal, socket, subprocess, sys, time, traceback, uuid
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages/python/client/src"))
@@ -242,6 +242,60 @@ async def t_snapshot(c, prog, whole):
         except HandleError as e: check("a bad load is refused", e.code == code, str(e))
     for h in (w, two, one): await h.close()
 
+async def t_snapshot_sharing(c, prog, whole):
+    name = await c.install_program(Path(__file__).with_name("shared_turn.py"))
+    async def draw(ws, tokens, checkpoint=False, share=True):
+        p = await c.run(name, ws=ws, tokens=tokens, checkpoint=checkpoint, share=share)
+        return await p.result()
+
+    # Start and end each draw on a page boundary.
+    prompt = list(range(1000, 1064))
+    tail1 = list(range(2000, 2063))
+    tail2 = list(range(3000, 3063))
+    control = await c.working_set()
+    expected_first = (await draw(control, prompt, share=False))["token"]
+    expected_second = (await draw(control, [expected_first] + tail1))["token"]
+    expected_third = (await draw(control, [expected_second] + tail2))["token"]
+    expected_fourth = (await draw(control, [expected_third]))["token"]
+    await control.close()
+
+    w = await c.working_set()
+    first = (await draw(w, prompt))["token"]
+    check("sharing does not change the first draw", first == expected_first)
+    snapshot = f"shared/{uuid.uuid4()}"
+    await w.save(snapshot)
+    try:
+        await w.close()
+
+        restored = await c.load_snapshot(snapshot)
+        second = (await draw(restored, [first] + tail1))["token"]
+        check("a shared snapshot's first draw matches", second == expected_second)
+        try:
+            third = (await draw(restored, [second] + tail2, checkpoint=True))["token"]
+            check("a shared snapshot accepts a checkpoint", third == expected_third)
+        except RuntimeError as e:
+            check("a shared snapshot accepts a checkpoint", False, str(e))
+            third = expected_third
+        fresh = await c.working_set()
+        resumed = await draw(fresh, prompt + [first] + tail1 + [second] + tail2 + [third])
+        check("a fresh set reuses the loaded checkpoint", resumed["cached"] == 192, str(resumed))
+        check("the resumed recurrent state draws exactly", resumed["token"] == expected_fourth)
+        await restored.close()
+        await fresh.close()
+
+        # Check the first draw separately, after measuring reuse. A fork
+        # before the reuse test can hide a missing index for loaded pages.
+        early = await c.load_snapshot(snapshot)
+        try:
+            claimed = await draw(early, [first] + tail1, checkpoint=True)
+            check("a shared snapshot accepts a checkpoint on its first draw",
+                  claimed["token"] == expected_second)
+        except RuntimeError as e:
+            check("a shared snapshot accepts a checkpoint on its first draw", False, str(e))
+        await early.close()
+    finally:
+        await c.delete_snapshot(snapshot)
+
 async def t_long_snapshot(c, prog, whole):
     # past a sliding window: what a ring retired stays out, what it holds comes back
     long = [1000 + (i * 37) % 3000 for i in range(args.ctx - 80 if args.ctx else 700)]
@@ -440,7 +494,7 @@ async def main():
     srv, c, prog = await start_server(cfg, args.log)
     try:
         whole = await t_resume(c, prog)
-        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_long_snapshot, t_close, t_keep, t_weak):
+        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_sharing, t_long_snapshot, t_close, t_keep, t_weak):
             if args.only and f.__name__ not in args.only.split(","): continue
             if not args.only and f in (t_keep, t_weak): continue
             try: await asyncio.wait_for(f(c, prog, whole), 120)
