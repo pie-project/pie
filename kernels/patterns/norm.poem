@@ -228,6 +228,24 @@ pattern_def(
 )
 
 # ---------------------------------------------------------------------------
+# 6b. fused.layer_scale_add: `y + round(x * ls)`, a per-channel f32 scale
+# (LayerScale) rounded to x's dtype before the residual sum.
+# ---------------------------------------------------------------------------
+def _pat_layer_scale_add(p):
+    x = p.rows("x", W)
+    ls = p.weight("ls", [W])
+    y = p.rows("y", W)
+    p.export("y_out", residual_add((x.cast(dtype.f32) * ls).cast(x.dtype), y))
+
+pattern_def(
+    symbol = "fused.layer_scale_add",
+    patterns = [_pat_layer_scale_add],
+    ins = ["x", "ls", "y"],
+    outs = ["y_out"],
+    priority = 380,
+)
+
+# ---------------------------------------------------------------------------
 # 7. fused.residual_add_rmsnorm
 # ---------------------------------------------------------------------------
 def _pat_residual_add_rmsnorm(plus_one):

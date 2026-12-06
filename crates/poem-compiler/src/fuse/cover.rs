@@ -34,6 +34,7 @@ pub fn is_unconditional_pack_rule(symbol: &str) -> bool {
             | "fused.res_blend"
             | "fused.res_blend_rmsnorm"
             | "fused.residual_add"
+            | "fused.layer_scale_add"
             | "fused.residual_add_rmsnorm"
             | "fused.rmsnorm_residual_add"
             | "fused.glu"

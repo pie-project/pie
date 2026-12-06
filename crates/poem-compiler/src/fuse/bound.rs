@@ -507,6 +507,13 @@ fn try_bind_builtin(
                 vec![BoundAttr::Bool(gated), BoundAttr::Bool(by_lane)],
             )
         }
+        "fused.layer_scale_add" => build(
+            sym,
+            alt,
+            vec![Some(m.value("x")), Some(m.value("ls")), Some(m.value("y"))],
+            vec![Some(m.value("y_out"))],
+            vec![],
+        ),
         "fused.residual_add_rmsnorm" => {
             let rm = find_rmsnorm(nodes.get(4..)?, values)?;
             let plus_one = matches!(rm.weight, NormWeight::PlusOne(_));

@@ -502,7 +502,7 @@ mod tests {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 71, "expected 71 unique symbols");
+        assert_eq!(unique_syms.len(), 72, "expected 72 unique symbols");
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);
@@ -1547,6 +1547,9 @@ mod tests {
                             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
                         call.attrs
                             .insert("kv_max_pages_per_request".into(), BoundAttr::U32(64));
+                    }
+                    "fused.layer_scale_add" => {
+                        set_slot(&mut call, "ls", Dtype::F32, 1, 128);
                     }
                     "fused.index_rope" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 16 * 128);

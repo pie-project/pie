@@ -185,6 +185,38 @@ kernel(
     ],
 )
 
+# 2b. fused.layer_scale_add (bf16 x/y, f32 per-channel scale)
+def _layer_scale_add_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0 or call.dtype("ls") != dtype.f32:
+        return None
+    if w % 8 == 0:
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_layer_scale_add_bf16_v8",
+            grid = [(call.bucket_rows + 7) // 8, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), IN("ls", offset = False), IN("y"), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+        )
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_layer_scale_add_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), IN("ls", offset = False), IN("y"), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+    )
+
+kernel(
+    "fused.layer_scale_add",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _layer_scale_add_bf16),
+    ],
+)
+
 # 3. fused.residual_add_rmsnorm (bf16, standard & plus_one, in-place & out-of-place)
 def _residual_add_rmsnorm_bf16(call, dev):
     w = call.cols("x")

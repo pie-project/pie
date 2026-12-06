@@ -150,6 +150,74 @@ extern "C" __global__ void pie_gated_residual_add_bf16(
 }
 
 // ---------------------------------------------------------------------------
+// 2b. fused.layer_scale_add: y_out = bf16(y + bf16(x * ls)), ls f32 [width].
+// ---------------------------------------------------------------------------
+extern "C" __global__ void pie_layer_scale_add_bf16(
+    const pie::bf16* __restrict__ x,
+    const float* __restrict__ ls,
+    const pie::bf16* __restrict__ y,
+    pie::bf16* __restrict__ y_out,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t live_rows_fallback,
+    uint32_t width
+) {
+    uint32_t live_rows, row_offset;
+    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+    const uint32_t row = blockIdx.x;
+    if (row >= live_rows) return;
+    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float scaled = pie::bf16_to_f32(pie::f32_to_bf16(pie::bf16_to_f32(x[base + c]) * ls[c]));
+        y_out[base + c] = pie::f32_to_bf16(pie::bf16_to_f32(y[base + c]) + scaled);
+    }
+}
+
+// One warp a row, eight channels a lane a step (width % 8 == 0); a scalar
+// walk where a row's base is not 16-byte aligned.
+extern "C" __global__ void pie_layer_scale_add_bf16_v8(
+    const pie::bf16* __restrict__ x,
+    const float* __restrict__ ls,
+    const pie::bf16* __restrict__ y,
+    pie::bf16* __restrict__ y_out,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t live_rows_fallback,
+    uint32_t width
+) {
+    uint32_t live_rows, row_offset;
+    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= live_rows) return;
+    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(x + base) | reinterpret_cast<uintptr_t>(y + base)
+                           | reinterpret_cast<uintptr_t>(y_out + base) | reinterpret_cast<uintptr_t>(ls)) & 15u) == 0;
+    if (!aligned) {
+        for (uint32_t c = lane; c < width; c += 32) {
+            const float scaled = pie::bf16_to_f32(pie::f32_to_bf16(pie::bf16_to_f32(x[base + c]) * ls[c]));
+            y_out[base + c] = pie::f32_to_bf16(pie::bf16_to_f32(y[base + c]) + scaled);
+        }
+        return;
+    }
+    for (uint32_t c = lane * 8; c < width; c += 256) {
+        const uint4 xv = *reinterpret_cast<const uint4*>(x + base + c);
+        const uint4 yv = *reinterpret_cast<const uint4*>(y + base + c);
+        const float4 l0 = *reinterpret_cast<const float4*>(ls + c);
+        const float4 l1 = *reinterpret_cast<const float4*>(ls + c + 4);
+        const pie::bf16* xs = reinterpret_cast<const pie::bf16*>(&xv);
+        const pie::bf16* ys = reinterpret_cast<const pie::bf16*>(&yv);
+        const float lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+        uint4 ov;
+        pie::bf16* os = reinterpret_cast<pie::bf16*>(&ov);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float scaled = pie::bf16_to_f32(pie::f32_to_bf16(pie::bf16_to_f32(xs[k]) * lv[k]));
+            os[k] = pie::f32_to_bf16(pie::bf16_to_f32(ys[k]) + scaled);
+        }
+        *reinterpret_cast<uint4*>(y_out + base + c) = ov;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. fused.residual_add_rmsnorm (bf16, standard & plus_one, bf16/f32 weight)
 // ---------------------------------------------------------------------------
 extern "C" __global__ void pie_residual_add_rmsnorm_bf16(
