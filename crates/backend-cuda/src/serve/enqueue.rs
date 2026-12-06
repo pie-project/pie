@@ -1206,7 +1206,8 @@ impl FireCtx<'_> {
                     self.cache.eager_unbodied(why);
                 }
                 let mut cursor = Cursor::new(&place);
-                lay_overlay(&run)
+                crate::run::media_fencing(p.composition.images() > 0);
+                let walked = lay_overlay(&run)
                     .and_then(|()| lay_gate(&run))
                     .and_then(|()| {
                         walk(
@@ -1218,7 +1219,9 @@ impl FireCtx<'_> {
                             Filter::default(),
                         )
                         .map_err(Fault::from)
-                    })
+                    });
+                crate::run::media_fencing(false);
+                walked
             }
         } else {
             let mut cursor = Cursor::new(&place);

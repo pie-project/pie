@@ -1782,6 +1782,7 @@ impl<'c> Run<'c> {
             ctx.arm_stage(self.live_at());
         }
         let region = self.place.region.get();
+        media_fence(ctx, region);
         ctx.arm_region(region);
         ctx.arm_lane(self.place.lane.get());
         ctx
@@ -3925,4 +3926,31 @@ mod tests {
         assert_eq!(super::readout_span(&indptr, 1, 2, 7), (2, 5));
         assert_eq!(super::readout_span(&indptr, 2, 1, 7), (3, 4));
     }
+}
+
+thread_local! {
+    /// A walked fire that carries media fences its stream at each region
+    /// boundary: the region last fenced, or `None` while no media fire walks.
+    static MEDIA_FENCE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Opens (`true`) or closes (`false`) region fencing for the fire this
+/// thread walks next. A media fire's tower runs eagerly beside the text
+/// layers' kernels; a fence where its regions meet keeps a text kernel from
+/// starting on memory the tower's launches still hold.
+pub(crate) fn media_fencing(on: bool) {
+    MEDIA_FENCE.with(|f| f.set(if on { Some(u32::MAX) } else { None }));
+}
+
+fn media_fence(ctx: &Ctx, region: u32) {
+    MEDIA_FENCE.with(|f| {
+        if let Some(last) = f.get() {
+            if last != region {
+                if last != u32::MAX {
+                    let _ = crate::device::ctx::sync(ctx.stream());
+                }
+                f.set(Some(region));
+            }
+        }
+    });
 }
