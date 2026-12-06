@@ -12,8 +12,8 @@ load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_no_scale")
 load("//pie/codec.poem", read_fused = "fused")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
+TEMPLATE = template("ergo")
+TOKENIZER = tokenizer(markers = [["<ctrl100>", "<eos>"], ["<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"]])
 
 SPECS = [
     spec(
@@ -102,7 +102,9 @@ def ergo_attention(c, is_global, proj, kv):
         q = s.q_norm(s.q(x))
         k = s.k_norm(s.k(x))
         v = s.v(x)
-        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        # Sliding layers turn adjacent pairs; global layers have no positions.
+        if not is_global:
+            q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(interleaved = True), k = k)
         ops.attn.kv_append(k, v, s.kv)
         o = attend(
             q,
@@ -261,8 +263,10 @@ def checkpoints(m):
                 read_mxfp4_bank(reads, f.up, n("feed_forward.up_proj"), n("feed_forward.up_proj_scale"))
                 read_mxfp4_bank(reads, f.down, n("feed_forward.down_proj"), n("feed_forward.down_proj_scale"))
                 reads.read(f.expert_norm, n("feed_forward.expert_output_norm.scale"))
-                reads.read(f.shared_up, n("feed_forward.shared_up_proj"))
-                reads.read(f.shared_down, n("feed_forward.shared_down_proj"))
+                # Stored as [in, out], like the router's kernel.
+                up_name, down_name = n("feed_forward.shared_up_proj"), n("feed_forward.shared_down_proj")
+                reads.read_expr(f.shared_up, src(up_name).permute([c.hidden, c.shared_inter], [1, 0], stored(up_name)))
+                reads.read_expr(f.shared_down, src(down_name).permute([c.shared_inter, c.hidden], [1, 0], stored(down_name)))
                 reads.read(f.shared_norm.w, n("feed_forward.shared_expert_output_norm.scale"))
 
     return [

@@ -15,6 +15,7 @@ pub const FORMATS: &[&str] = &[
     "gemma",
     "deepseek",
     "dots",
+    "ergo",
     "glm",
     "glm47",
     "glm45",
@@ -112,7 +113,7 @@ impl Spec {
             "lines" => &["stop", "bos", "eos"],
             "minimax2" => &["identity"],
             "raw" => &["stop"],
-            "harmony" | "deepseek" | "dots" | "glm" | "glm47" | "glm45" | "kimi" | "kimi3"
+            "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi" | "kimi3"
             | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama" | "qwen3_coder" => {
                 &[]
             }
@@ -164,6 +165,7 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
         "gemma" => Arc::new(crate::gemma::Gemma::try_new(tokenizer, spec.thinking)?),
         "deepseek" => Arc::new(crate::deepseek::DeepSeek::try_new(tokenizer)?),
         "dots" => Arc::new(crate::dots::Dots::try_new(tokenizer)?),
+        "ergo" => Arc::new(crate::ergo::Ergo::try_new(tokenizer)?),
         "glm" => Arc::new(crate::glm::Glm::try_new(tokenizer)?),
         "glm47" => Arc::new(crate::glm::Glm::try_with_style(
             tokenizer,
