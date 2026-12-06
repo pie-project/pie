@@ -680,6 +680,77 @@ __global__ void rope_mrope_blocked(
     }
 }
 
+template <class T>
+__global__ void rope_mrope_split(
+    T* __restrict__ q,
+    T* __restrict__ k,
+    const i32* __restrict__ positions,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    float theta,
+    int s0, int s1, int s2,
+    const u32* __restrict__ win)
+{
+    const int n = blockIdx.x;
+
+    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+
+    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+
+    const int total_heads = num_q_heads + num_kv_heads;
+    const int half = head_dim / 2;
+    const int rope_angles = rotary_dim / 2;
+    const int total = s0 + s1 + s2;
+
+    const int pos[3] = { positions[3 * row + 0],
+                         positions[3 * row + 1],
+                         positions[3 * row + 2] };
+
+    for (int t = threadIdx.x; t < total_heads * half; t += blockDim.x) {
+        const int head_idx = t / half;
+        const int dim_pair = t % half;
+
+        if (dim_pair >= rope_angles) continue;
+        if (dim_pair >= total) continue;
+
+        int axis, within, before, width;
+        if (dim_pair < s0) {
+            axis = 0; within = dim_pair; before = 0; width = s0;
+        } else if (dim_pair < s0 + s1) {
+            axis = 1; within = dim_pair - s0; before = s0; width = s1;
+        } else {
+            axis = 2; within = dim_pair - s0 - s1; before = s0 + s1; width = s2;
+        }
+        if (width <= 0) continue;
+
+        const float freq = powf(theta, -static_cast<float>(within) / static_cast<float>(width));
+        const float ang = static_cast<float>(pos[axis]) * freq;
+        float cos_v, sin_v;
+        __sincosf(ang, &sin_v, &cos_v);
+
+        const int i1 = 2 * before + within;
+        const int i2 = i1 + width;
+        if (head_idx < num_q_heads) {
+            T* qp = q +
+                (static_cast<long long>(row) * num_q_heads + head_idx) * head_dim;
+            const float a = Elem<T>::to_f32(qp[i1]);
+            const float b = Elem<T>::to_f32(qp[i2]);
+            qp[i1] = Elem<T>::from_f32(a * cos_v - b * sin_v);
+            qp[i2] = Elem<T>::from_f32(b * cos_v + a * sin_v);
+        } else {
+            const int kv_h = head_idx - num_q_heads;
+            T* kp = k +
+                (static_cast<long long>(row) * num_kv_heads + kv_h) * head_dim;
+            const float a = Elem<T>::to_f32(kp[i1]);
+            const float b = Elem<T>::to_f32(kp[i2]);
+            kp[i1] = Elem<T>::from_f32(a * cos_v - b * sin_v);
+            kp[i2] = Elem<T>::from_f32(b * cos_v + a * sin_v);
+        }
+    }
+}
+
 // The most pairs a stated table turns: a 512-wide head turned whole.
 constexpr int kRopeTablePairs = 256;
 

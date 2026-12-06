@@ -932,7 +932,7 @@ def _elemwise_rope(call, dev):
             ],
         )
 
-    if mode == "mrope_interleaved" or mode == "mrope_blocked":
+    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split":
         if not has_k or call.dtype("k") != dtype.bf16:
             return None
         k_width = call.cols("k")
@@ -941,7 +941,7 @@ def _elemwise_rope(call, dev):
         rotary_dim = call.attr("rotary_dim", 0)
         if rotary_dim <= 0 or rotary_dim > head_dim:
             return None
-        if call.cols("positions") != 3 or call.rows("positions") != rows:
+        if call.cols("positions") != 3 or call.rows("positions") < rows:
             return None
         s0 = call.attr("s0", 0)
         s1 = call.attr("s1", 0)
@@ -952,7 +952,11 @@ def _elemwise_rope(call, dev):
         entry = (
             "::pie::elemwise::rope_mrope<::pie::bf16>"
             if mode == "mrope_interleaved"
-            else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
+            else (
+                "::pie::elemwise::rope_mrope_split<::pie::bf16>"
+                if mode == "mrope_split"
+                else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
+            )
         )
         return launch(
             source = "cuda/elemwise/rope.cu",

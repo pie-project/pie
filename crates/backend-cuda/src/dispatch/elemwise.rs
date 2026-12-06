@@ -429,12 +429,6 @@ impl Run<'_> {
                     MropeForm::Blocked => elemwise::rope::blocked,
                     MropeForm::Split => elemwise::rope::split,
                 };
-                #[cfg(not(feature = "rocm"))]
-                if matches!(form, MropeForm::Split) {
-                    return Err(crate::kernels_cuda::Error::Unsupported {
-                        op: "elemwise.rope",
-                    });
-                }
                 let k_out_id = k_out.unwrap_or(*k);
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
