@@ -308,7 +308,8 @@ impl Cores {
 /// rows as its tiles pad them) and the bytes it streams at the device's
 /// bandwidth, stretched by the share of its last wave its tiles leave idle.
 /// A leg streams an expert's plane once a slice of the routes the expert
-/// holds (the routes spread over the experts they reach), and every route's
+/// holds (the routes spread over the experts they reach on average,
+/// [`experts_reached`]), and every route's
 /// activation row in and product row out.
 #[cfg(feature = "cuda")]
 #[must_use]
@@ -327,7 +328,7 @@ pub fn price(
     let (routes_f, n_f, k_f) = (f64::from(routes), f64::from(n), f64::from(k));
     let plane = n_f * k_f * 2.0;
     let rows_moved = routes_f * (n_f + k_f) * 2.0;
-    let hit = experts.min(routes).max(1);
+    let hit = experts_reached(routes, experts);
     let per = routes.div_ceil(experts.max(1));
     let wave = |tiles: u64, per_sm: u32| -> f64 {
         let slots = u64::from(cores.sms.max(1)) * u64::from(per_sm.max(1));
@@ -352,6 +353,28 @@ pub fn price(
     let bytes = slices as f64 * plane + rows_moved;
     // The route order, then the select.
     2.0 * roof.launch_ns + (flops / rate).max(bytes / roof.bytes_per_ns) / fill
+}
+
+/// The experts `routes` routes reach of `experts`, as a router spreading them
+/// uniformly reaches them on average (`E (1 - (1 - 1/E)^R)`, rounded up):
+/// the planes a leg that reads an expert once a slice streams. Not every
+/// route a distinct expert: a decode's 8 tokens x top-8 over 128 experts
+/// reach about 51, so a grouped leg reads a fifth fewer planes than the
+/// GEMV's one a route (and a real router, skewed, fewer still).
+#[cfg(feature = "cuda")]
+#[must_use]
+pub fn experts_reached(routes: u32, experts: u32) -> u32 {
+    let most = experts.min(routes).max(1);
+    if experts <= 1 {
+        return most;
+    }
+    let e = f64::from(experts);
+    let missed = (1.0 - 1.0 / e).powf(f64::from(routes));
+    let reached = (e * (1.0 - missed)).ceil();
+    // `reached` lies in [1, experts]; the cast keeps it.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let reached = reached as u32;
+    reached.clamp(1, most)
 }
 
 /// A tiled leg's tile: the routes of one expert a CTA takes (its slice),
