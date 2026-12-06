@@ -1,4 +1,39 @@
 #![allow(unsafe_code)]
+//! The device kept warm: a tiny kernel spun on its own queue so the driver
+//! never finds the process's GPU working set idle.
+//!
+//! On Apple silicon what the GPU reads is system memory the kernel has
+//! wired (pinned) and mapped into the GPU's page tables; a command buffer's
+//! submit wires and maps whatever it reaches that is not
+//! (`IOGPUCommandDescriptor::prepare` -> `IOGPUMemory::prepare_memory_slow`
+//! -> `IOGPUGroupMemory::wire` / `IOGPUMemoryMap::commit_pte`), page by
+//! page: seconds for tens of GiB. The IOGPU driver's wired collector keeps
+//! the GPU's wired memory near a low-water mark (`iogpu.dynamic_lwm`,
+//! `iogpu.wired_lwm_mb`), unwiring and unmapping it
+//! (`IOGPUMemory::evict` -> `IOGPUMemoryMap::release_pte`) two ways, both
+//! seen on a cluster of Macs serving DeepSeek V4.1 (the driver's
+//! `PerformanceStatistics` "In use system memory", `ioreg -c
+//! AGXAccelerator`, falling from 96 GiB to none):
+//!
+//! - a process whose device sits idle past about a second has its whole
+//!   working set unwired, and its next submit waits to wire it all again;
+//! - a submit that must wire memory not yet wired has the scheduler evict
+//!   what is (`IOGPUScheduler::freeToWireSysMemory`), well below the
+//!   working-set limit (a 88 GiB budget under 107.5 GiB did it as a 96 did).
+//!
+//! Either stalls a fire for seconds to a minute with the device idle, and
+//! every peer of a split model waits on it. The spin answers the first: it
+//! runs while a fire is coming and paces itself to one a linger otherwise,
+//! so the device is never idle that long. It cannot answer the second. A
+//! machine that only serves can turn the collector off,
+//! `sudo sysctl iogpu.disable_wired_collector=1` (an undocumented sysctl,
+//! back to 0 at reboot): what is wired then stays wired until the process
+//! frees it or the working-set limit is reached, and the memory is not given
+//! back to the rest of the system meanwhile. Measured on three M5 Max over
+//! Thunderbolt 5 (DeepSeek V4.1-Flash, pipeline and tensor parallel), the
+//! collector off took every fire stalled past 4 s away and the 128-request
+//! throughput from 40-47 to 49 tokens a second, steady over runs.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
