@@ -2850,6 +2850,8 @@ impl Pools {
     /// alone: answers the entries no chunk host address takes.
     fn fill_hosted(&self, fills: &[super::streamed::FileFills]) -> Result<Vec<Unhosted>> {
         const RUN: u64 = 64 << 20;
+        // A piece at least this long is read alone, straight to its place.
+        const DIRECT: u64 = 256 << 10;
         if fills.is_empty() {
             return Ok(Vec::new());
         }
@@ -2859,24 +2861,48 @@ impl Pools {
         // threads), or none where the chunk spans two of the sparse pool's
         // heaps.
         let mut bases: Vec<Option<Option<usize>>> = vec![None; self.layout.total_chunks as usize];
+        // Each entry's first and last byte's chunks: an entry may cross a
+        // chunk's end (ring slots lie back to back).
         for group in fills {
             for run in &group.runs {
-                for to in [run.to, run.to + (run.count - 1) * run.stride] {
-                    let physical = usize::try_from(to / chunk_bytes).unwrap_or(usize::MAX);
-                    if let Some(seen) = bases.get_mut(physical)
-                        && seen.is_none()
-                    {
-                        *seen = Some(
-                            self.pool
-                                .chunk_host(u32::try_from(physical).unwrap_or(u32::MAX))
-                                .ok()
-                                .map(|base| base.as_ptr() as usize),
-                        );
+                for entry in 0..run.count {
+                    let to = run.to + entry * run.stride;
+                    for at in [to, to + run.len.max(1) - 1] {
+                        let physical = usize::try_from(at / chunk_bytes).unwrap_or(usize::MAX);
+                        if let Some(seen) = bases.get_mut(physical)
+                            && seen.is_none()
+                        {
+                            *seen = Some(
+                                self.pool
+                                    .chunk_host(u32::try_from(physical).unwrap_or(u32::MAX))
+                                    .ok()
+                                    .map(|base| base.as_ptr() as usize),
+                            );
+                        }
                     }
                 }
             }
         }
         let bases = &bases;
+        // The host spans `len` bytes at pool byte `to` lie in, a chunk's
+        // piece each; none where a chunk they cross has no host address.
+        let spans = |to: u64, len: usize| -> Option<Vec<(usize, usize)>> {
+            let (mut at, mut left) = (to, len);
+            let mut spans = Vec::with_capacity(2);
+            while left > 0 {
+                let within = usize::try_from(at % chunk_bytes).ok()?;
+                let physical = usize::try_from(at / chunk_bytes).ok()?;
+                let base = bases.get(physical).copied().flatten().flatten()?;
+                let take = left.min(chunk_len.checked_sub(within)?);
+                if take == 0 {
+                    return None;
+                }
+                spans.push((base + within, take));
+                at += take as u64;
+                left -= take;
+            }
+            Some(spans)
+        };
         // One group's entries; those with no host address come back as
         // `(to, bytes)` for the pool to write.
         let fill = |(group, runs): (&super::streamed::FileFills, &[super::streamed::FileRun]),
@@ -2889,6 +2915,28 @@ impl Pools {
                 for entry in 0..run.count {
                     let from = run.from + entry * run.len;
                     let to = run.to + entry * run.stride;
+                    // A piece large enough to read alone (an expert's) is
+                    // read from the file straight into its slot: one copy,
+                    // not one into the window and another out of it.
+                    if group.gap == 0
+                        && run.len >= DIRECT
+                        && !(from >= window && from + run.len <= window + held)
+                        && let Some(spans) = spans(to, len)
+                    {
+                        let mut read = from;
+                        for (host, n) in spans {
+                            // SAFETY: `n` bytes inside a chunk the address
+                            // names, committed (`chunk_host` admitted it),
+                            // which no frame in flight reads; each entry's
+                            // bytes are its own (no other entry of any group
+                            // writes them).
+                            #[allow(unsafe_code)]
+                            let into = unsafe { std::slice::from_raw_parts_mut(host as *mut u8, n) };
+                            group.read_into(read, into)?;
+                            read += n as u64;
+                        }
+                        continue;
+                    }
                     if from < window || from + run.len > window + held {
                         // The window: from here through the runs that
                         // follow on in the file (past at most the
@@ -2909,25 +2957,23 @@ impl Pools {
                     }
                     let start = usize::try_from(from - window).unwrap_or(usize::MAX);
                     let piece = &bytes[start..start + len];
-                    let within = usize::try_from(to % chunk_bytes).unwrap_or(usize::MAX);
-                    let physical = usize::try_from(to / chunk_bytes).unwrap_or(usize::MAX);
-                    match bases.get(physical).copied().flatten().flatten() {
-                        Some(base) if within + len <= chunk_len => {
-                            // SAFETY: `within + len` bytes inside the chunk
-                            // the address names, committed (`chunk_host`
-                            // admitted it), which no frame in flight reads;
-                            // each entry's bytes are its own (no other
-                            // entry of any group writes them).
-                            #[allow(unsafe_code)]
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    piece.as_ptr(),
-                                    (base as *mut u8).add(within),
-                                    len,
-                                );
+                    match spans(to, len) {
+                        Some(spans) => {
+                            let mut done = 0;
+                            for (host, n) in spans {
+                                // SAFETY: as the direct read's.
+                                #[allow(unsafe_code)]
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        piece[done..].as_ptr(),
+                                        host as *mut u8,
+                                        n,
+                                    );
+                                }
+                                done += n;
                             }
                         }
-                        _ => left.push((to, piece.to_vec())),
+                        None => left.push((to, piece.to_vec())),
                     }
                 }
             }
@@ -2940,7 +2986,7 @@ impl Pools {
         // worker; runs that follow on in the file stay in one part, read
         // through as one window. Past `THREADS` parts, a worker takes
         // several in turn.
-        const THREADS: usize = 16;
+        const THREADS: usize = 48;
         let runs: usize = fills.iter().map(|group| group.runs.len()).sum();
         let per_part = runs.div_ceil(THREADS).max(1);
         let parts: Vec<(&super::streamed::FileFills, &[super::streamed::FileRun])> = fills

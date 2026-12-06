@@ -897,6 +897,19 @@ impl FileFills {
                 why: why.to_string(),
             })
     }
+
+    /// `into.len()` bytes at `from`, read from the file into `into`.
+    pub fn read_into(&self, from: u64, into: &mut [u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.file
+            .file()
+            .read_exact_at(into, from)
+            .map_err(|why| Fault::Mapped {
+                step: "read",
+                what: self.file.path().display().to_string(),
+                why: why.to_string(),
+            })
+    }
 }
 
 /// One weight shape's cache: its address tables, its hit counters and
