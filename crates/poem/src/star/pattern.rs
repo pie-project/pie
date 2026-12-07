@@ -1024,6 +1024,7 @@ fn build_generic_launch<'v>(
                 tier: 0,
                 page_strides_slot: None,
                 args: unpack_launch_args(args)?,
+                native: None,
             }]
         }
     };
@@ -1452,6 +1453,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = 0)] zeroed_bytes: i64,
         #[starlark(require = named, default = NoneOr::None)] key: NoneOr<String>,
         #[starlark(require = named, default = 0)] plan_bytes: i64,
+        #[starlark(require = named, default = NoneOr::None)] native: NoneOr<String>,
     ) -> anyhow::Result<LaunchPassValue> {
         let smem_u32 = u32::try_from(if smem > 0 { smem } else { shared_mem_bytes }).unwrap_or(0);
         let cluster_u32 = u32::try_from(cluster)
@@ -1490,6 +1492,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 tier: tier_u8,
                 page_strides_slot: page_strides_slot.into_option(),
                 args: unpack_launch_args(args)?,
+                native: native.into_option(),
             },
             step_key: key.into_option(),
             plan_bytes: u64::try_from(plan_bytes).unwrap_or(0),
@@ -1804,6 +1807,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 tier: 0,
                 page_strides_slot: None,
                 args: unpack_launch_args(args)?,
+                native: None,
             },
             step_key: None,
             plan_bytes: 0,

@@ -1996,7 +1996,7 @@ impl LoadedPacks {
                     };
                     let prep = plan.step_prepare.as_ref().map(|p| &p.pass);
                     let launches = plan.passes.iter().filter_map(|op| match op {
-                        PassOp::Launch(pass) => Some(pass),
+                        PassOp::Launch(pass) if pass.native.is_none() => Some(pass),
                         _ => None,
                     });
                     for pass in prep.into_iter().chain(launches) {
@@ -2056,7 +2056,9 @@ impl LoadedPacks {
                 *cur = (*cur).max(prep.plan_bytes);
             }
             for op in &plan.passes {
-                if let PassOp::Launch(pass) = op {
+                if let PassOp::Launch(pass) = op
+                    && pass.native.is_none()
+                {
                     let rel = join_kernel_source(&cfg.base_dir, &pass.source);
                     let smem = pass.max_dynamic_smem.max(pass.shared_mem_bytes);
                     by_unit
@@ -2582,7 +2584,9 @@ impl LoadedPacks {
             ));
         }
         for pass_op in &plan.passes {
-            if let PassOp::Launch(pass) = pass_op {
+            if let PassOp::Launch(pass) = pass_op
+                && pass.native.is_none()
+            {
                 needed_passes.push((
                     &pass.source,
                     &pass.entry,
@@ -3304,7 +3308,16 @@ impl LoadedPacks {
                     });
                     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
                     let maps_resolve = true;
-                    !patches_struct && maps_resolve
+                    // A native pass: its entry linked, and no pointer a captured
+                    // graph would patch per replay (its launches keep their own).
+                    let native_ok = pass.native.as_deref().is_none_or(|name| {
+                        native_entry_linked(name)
+                            && !(capturing
+                                && !lane_shaped
+                                && !uses_device_window
+                                && pass.args.iter().any(LaunchArg::needs_graph_patch))
+                    });
+                    !patches_struct && maps_resolve && native_ok
                 };
                 if let Some(prep) = &plan.step_prepare
                     && !validate_launch(&prep.pass)
@@ -3893,7 +3906,20 @@ impl LoadedPacks {
         let mod_key = poem_module_key(&rel_path, pass.arch_accelerated);
         let stream = run.ctx().stream();
         let capturing = crate::device::alloc::is_capturing(stream);
-        let func = if let Some(loaded) = self.modules.get(&mod_key)
+        // A native pass (`launch(native = ...)`) has no module: its entry,
+        // linked into the crate, launches its own kernels.
+        let native = match &pass.native {
+            Some(name) => Some(crate::kernels_cuda::attn::native::entry(name).ok_or_else(
+                || KernelError::Backend {
+                    op: "poem_launch",
+                    detail: format!("native entry `{name}` is not in this build"),
+                },
+            )?),
+            None => None,
+        };
+        let func = if native.is_some() {
+            core::ptr::null_mut()
+        } else if let Some(loaded) = self.modules.get(&mod_key)
             && let Some(lf) = loaded.funcs.get(&pass.entry)
         {
             #[cfg(not(feature = "rocm"))]
@@ -3996,6 +4022,35 @@ impl LoadedPacks {
         }
 
         let mut ptrs = pack.as_ptrs();
+
+        if let Some(entry) = native {
+            // Its launches take the pointers as resolved here: a pass whose
+            // pointers a captured graph patches per replay cannot be native.
+            if needs_patch {
+                return Err(KernelError::Backend {
+                    op: "poem_launch",
+                    detail: format!(
+                        "native pass `{}` for `{}` takes a window-offset pointer",
+                        pass.entry, spec.symbol
+                    ),
+                });
+            }
+            let count = u32::try_from(ptrs.len()).unwrap_or(u32::MAX);
+            // SAFETY: `ptrs` points at `pack`'s values, both alive across the
+            // call; the entry reads `count` of them and launches on `stream`.
+            let code = unsafe { entry(ptrs.as_mut_ptr().cast(), count, stream.cast()) };
+            if code != 0 {
+                return Err(KernelError::Backend {
+                    op: "poem_launch",
+                    detail: format!(
+                        "native `{}` for `{}` failed with CUDA error {code}",
+                        pass.native.as_deref().unwrap_or(""),
+                        spec.symbol
+                    ),
+                });
+            }
+            return Ok(());
+        }
 
         #[cfg(not(feature = "rocm"))]
         let before_nodes = if needs_patch {
@@ -4942,6 +4997,11 @@ fn populate_tuning_snapshot(
             ("mxfp4_cvt", t.mxfp4_cvt),
             ("mxfp4_select_lean", t.mxfp4_select_lean),
             ("prefill_tc5", t.prefill_tc5),
+            ("prefill_sm90", t.prefill_sm90),
+            (
+                "prefill_fa3",
+                t.prefill_fa3 && native_entry_linked("fa3_prefill_hd256"),
+            ),
             ("prefill_wide_sliding", t.prefill_wide_sliding),
             ("decode_gqa", t.decode_gqa),
             ("decode_gqa_deep_64", t.decode_gqa_deep_64),
@@ -5016,6 +5076,7 @@ fn populate_tuning_snapshot(
             ("decode_gqa_cluster", t.decode_gqa_cluster),
             ("mla_expanded_from", t.mla_expanded_from),
             ("mla_wgmma_rows", t.mla_wgmma_rows),
+            ("prefill_sm90_rows", t.prefill_sm90_rows),
             ("selected_cluster", t.selected_cluster),
             ("index_split_until", t.index_split_until),
             ("compressed_decode_until", t.compressed_decode_until),
@@ -5691,6 +5752,20 @@ fn plan_requires_cuda_only(plan: &ConcreteLaunchPlan) -> bool {
             PassOp::Launch(p) => pass_requires_cuda_only(p),
             PassOp::BlasGemm(_) | PassOp::MemsetZero(_) => false,
         })
+}
+
+/// Whether this build links the native entry `name` (`launch(native = ...)`).
+#[cfg(feature = "device")]
+fn native_entry_linked(name: &str) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        crate::kernels_cuda::attn::native::entry(name).is_some()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = name;
+        false
+    }
 }
 
 #[cfg(feature = "device")]

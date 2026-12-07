@@ -852,6 +852,27 @@ pub struct GemmAffineMma;
 #[decision(id = "kernel.sdpa.prefill.tc5", flag, default = false, tune = search)]
 pub struct PrefillTc5;
 
+/// Whether a 256-wide causal prefill on Hopper (sm_90) runs the wgmma
+/// kernel (`attn/prefill_sm90.cu`: 128 packed rows a CTA, scores and values
+/// on wgmma); off, FA2 serves it as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "kernel.sdpa.prefill.sm90", flag, default = false, tune = search)]
+pub struct PrefillSm90;
+
+/// The fewest rows a prefill fire runs the Hopper wgmma kernel at
+/// (`kernel.sdpa.prefill.sm90`); fewer keep FA2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "kernel.sdpa.prefill.sm90_rows", constant(range(1..=1_048_576)), default = 1, tune = search)]
+pub struct PrefillSm90Rows(pub u32);
+
+/// Whether a 256-wide causal prefill on Hopper (sm_90) with no mask plane
+/// runs FlashAttention-3's forward kernel (vendored, `vendor/fa3`, linked
+/// where the build found nvcc); a step with a mask keeps
+/// `kernel.sdpa.prefill.sm90`'s kernel or FA2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "kernel.sdpa.prefill.fa3", flag, default = false, tune = search)]
+pub struct PrefillFa3;
+
 /// Whether a sliding 256-wide prefill (Gemma-4's) on the tcgen05 FMHA runs
 /// the 128-key-tile kernel (`tc5_fmha_prefill_wide`) rather than the 64-key
 /// one; a 256-wide prefill without a window runs it either way.
@@ -1038,6 +1059,9 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeGateTc5Until>()
         .add::<MoeNvfp4MmaFrom>()
         .add::<PrefillTc5>()
+        .add::<PrefillSm90>()
+        .add::<PrefillSm90Rows>()
+        .add::<PrefillFa3>()
         .add::<PrefillWideSliding>()
         .add::<DecodeGroupedPrefillFrom>()
         .add::<DecodeGroupedPrefillLse>()
@@ -1345,6 +1369,9 @@ tuning! {
     nvfp4_mma_until: u32 = 0, get MoeNvfp4MmaUntil;
     gate_tc5_until: u32 = 0, get MoeGateTc5Until;
     prefill_tc5: bool = false, on PrefillTc5;
+    prefill_sm90: bool = false, on PrefillSm90;
+    prefill_sm90_rows: u32 = 1, get PrefillSm90Rows;
+    prefill_fa3: bool = false, on PrefillFa3;
     prefill_wide_sliding: bool = false, on PrefillWideSliding;
     decode_grouped_prefill_from: u32 = 0, get DecodeGroupedPrefillFrom;
     decode_grouped_prefill_lse: bool = false, on DecodeGroupedPrefillLse;

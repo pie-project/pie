@@ -646,6 +646,8 @@ mod tests {
                         pool_mma: false,
                         compressed_decode_until: 0,
                         gemm_rows_m: 0,
+                        prefill_sm90: false,
+                        prefill_fa3: false,
                         attn_res_fused_norm: false,
                         mxfp4_mma_from: defaults.mxfp4_mma_from(),
                         mxfp4_mma_until: defaults.mxfp4_mma_until(),

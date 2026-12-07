@@ -385,6 +385,13 @@ pub struct LaunchPass {
     /// Ordered kernel parameter bindings.
     #[serde(default)]
     pub args: Vec<LaunchArg>,
+    /// A host entry linked into the backend that takes the pass's resolved
+    /// parameters (`args`, packed as a kernel launch would pass them) and
+    /// launches its own kernels on the stream; `source` and `entry` then
+    /// name nothing compiled. For a kernel built outside the JIT whose launch
+    /// the host prepares (a vendored library's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<String>,
 }
 
 /// Vendor BLAS GEMM variant selected by [`BlasGemmPass`].

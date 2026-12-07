@@ -1583,6 +1583,7 @@ mod tests {
                 tier: 0,
                 page_strides_slot: None,
                 args,
+                native: None,
             }],
             scratch: ScratchSpec::default(),
         };

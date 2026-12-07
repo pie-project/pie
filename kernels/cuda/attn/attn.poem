@@ -188,6 +188,118 @@ def _build_merge_pass(call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_b
         ],
     )
 
+def _try_prefill_fa3(call, dev, kv_slot, out_slot, lse_slot, hd, qh, kvh, window_left, causal_bool, sm_scale, softcap, max_lanes, k_stride, v_stride):
+    # FlashAttention-3's Hopper forward (vendored, `vendor/fa3`, a native
+    # entry the build links): causal, 256-wide heads, bf16 NHD pages, no
+    # window, softcap, sinks or lse. Where the step may carry a mask plane,
+    # its lanes that read one run on the wgmma kernel beside it
+    # (`prefill_sm90.cu`, those lanes only); FA3 the rest.
+    if not (dev.sm_major == 9 and dev.sm_minor == 0) or not call.tuning("prefill_fa3", False):
+        return None
+    if hd != 256 or softcap != 0.0 or window_left >= 0 or not causal_bool:
+        return None
+    if lse_slot != "" and call.has(lse_slot):
+        return None
+    has_mask = call.attr("has_mask", False)
+    masked = None
+    if has_mask:
+        masked = _try_prefill_sm90(
+            call, dev, kv_slot, out_slot, lse_slot, hd, qh, kvh, qh // kvh, window_left, causal_bool,
+            sm_scale, softcap, max_lanes, k_stride, v_stride, masked_lanes_only = True,
+        )
+        if masked == None:
+            return None
+    if call.attr("kv_fp8", False) or not call.attr("kv_bf16", True):
+        return None
+    if call.attr("hnd_layout", call.attr("kv_layout_hnd", False)) or k_stride != v_stride:
+        return None
+    if call.attr("kv_live_k", 0) not in [0, hd] or call.attr("kv_live_v", 0) not in [0, hd]:
+        return None
+    if call.bucket_rows < call.tuning("prefill_sm90_rows", 1):
+        return None
+    page_size = call.attr("kv_page_size", 16)
+    max_pages = call.attr("kv_max_pages_per_request", 0)
+    pool_pages = call.attr("kv_cells", 0) // page_size if page_size > 0 else 0
+    if page_size <= 0 or max_pages <= 0 or pool_pages <= 0:
+        return None
+    lanes = max(1, min(max_lanes, call.bucket_rows))
+    # `native/fa3_prefill.cu`'s scratch: its scheduler's vectors, the batch's
+    # q offsets, q and key counts, its page table.
+    b4 = (lanes + 3) // 4 * 4
+    scratch = (4 * b4 + 4 + (lanes + 4) // 4 * 4 + 2 * b4 + lanes * max_pages) * 4
+    fa3 = launch(
+        native = "fa3_prefill_hd256",
+        entry = "fa3_prefill_hd256",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [
+            IN("q", offset = False),
+            KV_K(kv_slot),
+            KV_V(kv_slot),
+            SEQ_KV_META,
+            WINDOW,
+            OUT(out_slot, offset = False),
+            SCRATCH,
+            i32_val(qh),
+            i32_val(kvh),
+            i32_val(lanes),
+            i32_val(max_pages),
+            i32_val(page_size),
+            u64_val(k_stride),
+            sm_scale,
+            i32_val(1 if has_mask else 0),
+            i32_val(pool_pages),
+        ],
+    )
+    return plan(passes = [fa3] if masked == None else [fa3, masked], scratch_bytes = scratch)
+
+def _try_prefill_sm90(call, dev, kv_slot, out_slot, lse_slot, hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes, k_stride, v_stride, masked_lanes_only = False):
+    # Hopper wgmma prefill (`prefill_sm90.cu`): 256-wide heads, bf16 NHD
+    # pages, no window, softcap or sinks; a mask plane read as FA2's custom
+    # arm reads it.
+    if not (dev.sm_major == 9 and dev.sm_minor == 0) or not call.tuning("prefill_sm90", False):
+        return None
+    if hd != 256 or softcap != 0.0 or window_left >= 0:
+        return None
+    if call.attr("kv_fp8", False) or not call.attr("kv_bf16", True):
+        return None
+    if call.attr("hnd_layout", call.attr("kv_layout_hnd", False)) or k_stride != v_stride:
+        return None
+    if call.attr("kv_live_k", 0) not in [0, hd] or call.attr("kv_live_v", 0) not in [0, hd]:
+        return None
+    if call.bucket_rows < call.tuning("prefill_sm90_rows", 1):
+        return None
+    eff_reqs = max(1, min(max_lanes, call.bucket_rows))
+    tiles = _cdiv(call.bucket_rows * group, 128) + eff_reqs
+    lse_arg = OUT(lse_slot, offset = False) if (lse_slot != "" and call.has(lse_slot)) else NULL_PTR
+    smem = 1024 + 4 * 128 * 128 + 4 * 4 * 64 * 128 + 2 * 64 * 8 + 16
+    if smem > dev.max_smem_optin:
+        return None
+    return launch(
+        source = "prefill_sm90.cu",
+        entry = "::pie::attn::sm90::prefill_sm90_hd256",
+        grid = [tiles, kvh, 1],
+        block = [256, 1, 1],
+        smem = smem,
+        arch_accelerated = True,
+        args = [
+            IN("q", offset = False),
+            KV_K(kv_slot),
+            KV_V(kv_slot),
+            SEQ_KV_META,
+            WINDOW,
+            OUT(out_slot, offset = False),
+            lse_arg,
+            i32_val(group),
+            i32_val(qh),
+            u64_val(k_stride),
+            sm_scale,
+            i32_val(1 if causal_bool else 0),
+            i32_val(1 if call.attr("has_mask", False) else 0),
+            i32_val(1 if masked_lanes_only else 0),
+        ],
+    )
+
 def _try_prefill_sm100(call, dev, kv_slot, out_slot, sink_slot, lse_slot, hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes):
     if (not dev.tcgen05) or not call.tuning("prefill_tc5", False):
         return None
@@ -729,6 +841,19 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             )
             if tc5_pass != None:
                 return tc5_pass
+            if not has_sinks:
+                fa3_pass = _try_prefill_fa3(
+                    call, dev, kv_slot, out_slot, lse_slot,
+                    hd, qh, kvh, window_left, causal_bool, sm_scale, softcap, max_lanes, k_stride, v_stride,
+                )
+                if fa3_pass != None:
+                    return fa3_pass
+                sm90_pass = _try_prefill_sm90(
+                    call, dev, kv_slot, out_slot, lse_slot,
+                    hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes, k_stride, v_stride,
+                )
+                if sm90_pass != None:
+                    return sm90_pass
 
         lk = call.attr("kv_live_k", 0)
         lv = call.attr("kv_live_v", 0)

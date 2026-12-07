@@ -11,6 +11,8 @@ pub mod kv_envelope;
 
 pub mod merge;
 pub mod mla;
+#[cfg(feature = "cuda")]
+pub mod native;
 
 pub mod plan;
 pub mod qkv_append;

@@ -279,12 +279,148 @@ fn emit_cuda_headers(manifest: &Path, out: &Path) {
     std::fs::write(out.join("headers.rs"), headers_rs).expect("OUT_DIR is writable");
 }
 
+/// FlashAttention-3's Hopper forward (`vendor/fa3`) and its pie entry
+/// (`native/fa3_prefill.cu`), compiled with nvcc for `sm_90a` into a static
+/// library the crate links, the CUDA runtime with it; `cfg(pie_fa3)` says it
+/// is there. Without the `cuda` feature or nvcc, nothing: the arm is off.
+/// The archive is kept in `OUT_DIR` under the hash of its inputs, so a
+/// rebuild of the crate does not recompile it.
+fn build_fa3(manifest: &Path, out: &Path) {
+    println!("cargo::rustc-check-cfg=cfg(pie_fa3)");
+    println!("cargo:rerun-if-env-changed=PIE_NVCC");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_none()
+        || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+    {
+        return;
+    }
+    let cuda_home = std::env::var_os("CUDA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/local/cuda"));
+    let nvcc = std::env::var_os("PIE_NVCC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cuda_home.join("bin/nvcc"));
+    if !nvcc.exists() {
+        println!(
+            "cargo:warning=nvcc not found at {}: the FA3 prefill arm is off",
+            nvcc.display()
+        );
+        return;
+    }
+    let vendor = manifest.join("vendor/fa3");
+    let native = manifest.join("native");
+    println!("cargo:rerun-if-changed={}", vendor.display());
+    println!("cargo:rerun-if-changed={}", native.display());
+    let units = [
+        native.join("fa3_prefill.cu"),
+        vendor.join("hopper/flash_prepare_scheduler.cu"),
+        vendor.join("hopper/instantiations/flash_fwd_hdim256_bf16_paged_sm90.cu"),
+    ];
+    let flags: Vec<String> = [
+        "-O3",
+        "-std=c++17",
+        "--use_fast_math",
+        "--expt-relaxed-constexpr",
+        "-Xcompiler=-fPIC",
+        "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED",
+        "-DCUTLASS_ENABLE_GDC_FOR_SM90",
+        "-DCUTLASS_DEBUG_TRACE_LEVEL=0",
+        "-DNDEBUG",
+        "-DFLASHATTENTION_DISABLE_BACKWARD",
+        "-DFLASHATTENTION_DISABLE_FP8",
+        "-DFLASHATTENTION_DISABLE_SM8x",
+        "-gencode=arch=compute_90a,code=sm_90a",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .chain([
+        format!("-I{}", vendor.join("hopper").display()),
+        format!("-I{}", vendor.join("cutlass/include").display()),
+    ])
+    .collect();
+
+    let mut inputs = Vec::new();
+    files(&vendor, &mut inputs);
+    files(&native, &mut inputs);
+    inputs.sort();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for path in &inputs {
+        eat(path.to_string_lossy().as_bytes());
+        eat(&std::fs::read(path).unwrap_or_default());
+    }
+    for flag in &flags {
+        eat(flag.as_bytes());
+    }
+    eat(nvcc.to_string_lossy().as_bytes());
+    let dir = out.join(format!("fa3-{hash:016x}"));
+    let lib = dir.join("libpie_fa3.a");
+    if !lib.exists() {
+        std::fs::create_dir_all(&dir).expect("OUT_DIR is writable");
+        let jobs: Vec<_> = units
+            .iter()
+            .enumerate()
+            .map(|(i, unit)| {
+                let obj = dir.join(format!("u{i}.o"));
+                let child = std::process::Command::new(&nvcc)
+                    .args(&flags)
+                    .arg("-c")
+                    .arg(unit)
+                    .arg("-o")
+                    .arg(&obj)
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("nvcc starts");
+                (unit, obj, child)
+            })
+            .collect();
+        let mut objs = Vec::new();
+        for (unit, obj, child) in jobs {
+            let done = child.wait_with_output().expect("nvcc runs");
+            assert!(
+                done.status.success(),
+                "nvcc failed on {}:\n{}",
+                unit.display(),
+                String::from_utf8_lossy(&done.stderr)
+            );
+            objs.push(obj);
+        }
+        let partial = dir.join("libpie_fa3.a.part");
+        let _ = std::fs::remove_file(&partial);
+        let status = std::process::Command::new("ar")
+            .arg("crs")
+            .arg(&partial)
+            .args(&objs)
+            .status()
+            .expect("ar runs");
+        assert!(status.success(), "ar failed");
+        std::fs::rename(&partial, &lib).expect("the archive moves into place");
+    }
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static=pie_fa3");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        cuda_home.join("lib64").display()
+    );
+    println!("cargo:rustc-link-lib=static=cudart_static");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-link-lib=dylib=dl");
+    println!("cargo:rustc-link-lib=dylib=rt");
+    println!("cargo:rustc-cfg=pie_fa3");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets it"));
 
     emit_cuda_headers(&manifest, &out);
+    build_fa3(&manifest, &out);
 
     let backend_dir = if std::env::var_os("CARGO_FEATURE_ROCM").is_some() {
         "rocm"

@@ -30,6 +30,12 @@ sdpa.mla_dense_short = true
 # DeepSeek-V4's attention: pool on mma.sync, decode up to 64 in one launch.
 sdpa.pool_mma = true
 sdpa.compressed_decode_until = 64
+# Causal 256-wide prefill on FlashAttention-3's Hopper forward (vendored,
+# linked where the build found nvcc), a masked step on the wgmma kernel
+# (`attn/prefill_sm90.cu`): Qwen3.6-27B's attention ~700 TFLOP/s against
+# FA2's ~275 at 32k keys, outputs exact.
+sdpa.prefill.fa3 = true
+sdpa.prefill.sm90 = true
 # Bf16 products of 2 to 8 rows may time the few-rows kernel.
 gemm.rows_m = 8
 # cuBLAS, not the skinny skeleton (Gemma 4 26B-A4B +4% at one request, +2%
