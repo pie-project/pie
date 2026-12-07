@@ -710,6 +710,15 @@ __global__ void __launch_bounds__(384, 1) moe_select_bf16_wsgemm(
     asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
     const int c_wg = wg - 1;
     const int lt = tid & 127, warp = lt >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    // A slice's last part may hold 64 routes or fewer: the second warpgroup
+    // has none, and only keeps the stages' hand-back in step.
+    if (c_wg * 64 >= count) {
+        for (int kb = 0; kb < steps; ++kb) {
+            wgbf16gemm::bar_wait(full + kb % kStages, (kb / kStages) & 1);
+            if (kb > 0 && lane == 0) wgbf16gemm::bar_arrive(empty + (kb - 1) % kStages);
+        }
+        return;
+    }
     float acc[128];
 #pragma unroll
     for (int i = 0; i < 128; ++i) acc[i] = 0.f;
