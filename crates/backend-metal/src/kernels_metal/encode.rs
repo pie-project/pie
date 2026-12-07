@@ -102,6 +102,12 @@ pub trait Encode {
         })
     }
 
+    /// Whether one more [`Encode::commit_ahead`] would wait on the queue for
+    /// a buffer to finish.
+    fn queue_full(&self) -> bool {
+        false
+    }
+
     /// Commits work encoded so far without waiting for it, going on in a
     /// fresh buffer. Only a live encode can.
     fn commit_ahead(&self) -> Result<(), Error> {

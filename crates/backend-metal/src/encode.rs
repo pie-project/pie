@@ -255,6 +255,10 @@ impl Encode for Sink<'_> {
         })
     }
 
+    fn queue_full(&self) -> bool {
+        !self.dry && self.frame.queue_full()
+    }
+
     #[cfg(target_vendor = "apple")]
     fn commit_ahead(&self) -> Result<(), Error> {
         if self.dry {

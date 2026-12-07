@@ -370,8 +370,6 @@ pub struct Run<'c> {
     /// Routed fills the GPU holds at an await for, oldest first
     /// ([`Run::drain_fills`]).
     pending_fills: std::cell::RefCell<std::collections::VecDeque<PendingFill>>,
-    /// Whether the walk holds a group collective ([`Run::holds_fills`]).
-    group_collectives: std::cell::OnceCell<bool>,
 }
 
 /// A routed bank's fill whose routes the GPU publishes past a fence and
@@ -553,7 +551,6 @@ impl<'c> Run<'c> {
             deferred: std::cell::Cell::new(None),
             regions: None,
             pending_fills: std::cell::RefCell::new(std::collections::VecDeque::new()),
-            group_collectives: std::cell::OnceCell::new(),
         }
     }
 
@@ -727,31 +724,18 @@ impl<'c> Run<'c> {
             .collect()
     }
 
-    /// Whether a routed fill may be held on the GPU ([`PendingFill`]):
-    /// this walk's thread lands its await, so nothing else may land on the
-    /// context's landed word, which only rises — the walk holds no group
-    /// collective (a pipeline's sends and receives land nothing there).
+    /// Whether a routed fill may be held on the GPU ([`PendingFill`]): the
+    /// walk stages host reads. Its await shares the landed word with the
+    /// walk's host-bridged collectives, and stays in order with them: each
+    /// lands only once the GPU reaches its fence, which it reaches only
+    /// past every earlier await.
     pub(crate) fn fills_ahead(&self) -> bool {
         !self.dry && self.holds_fills()
     }
 
     /// [`Run::fills_ahead`] of the live walks a dry one builds for.
     pub(crate) fn holds_fills(&self) -> bool {
-        use poem_ir::{Collective, Operation};
         self.host_staging.is_some()
-            && !*self.group_collectives.get_or_init(|| {
-                self.nodes.iter().any(|node| {
-                    matches!(
-                        node.op,
-                        Operation::Collective(
-                            Collective::AllReduce { .. }
-                                | Collective::AllGather { .. }
-                                | Collective::ReduceScatter { .. }
-                                | Collective::Dispatch { .. }
-                        )
-                    )
-                })
-            })
     }
 
     /// Holds `fill` for [`Run::drain_fills`].

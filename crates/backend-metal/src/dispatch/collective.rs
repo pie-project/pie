@@ -465,6 +465,11 @@ impl Run<'_> {
         if let Some(why) = device.host_service_fault() {
             return Err(fault(format!("an earlier host exchange failed: {why}")));
         }
+        // The buffer this commits would wait on the queue: the fills the GPU
+        // awaits land first.
+        if self.ctx().queue_full() {
+            self.drain_fills(true)?;
+        }
         self.note_host_bridged();
         let regions =
             self.host_staged_regions(&[x_bytes as u64, y_bytes as u64, y_bytes as u64])?;

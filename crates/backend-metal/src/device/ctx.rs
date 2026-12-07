@@ -174,7 +174,9 @@ impl Context {
                     ),
                 });
             }
-            let queue = device.newCommandQueue().ok_or(Fault::Device {
+            let queue = device
+                .newCommandQueueWithMaxCommandBufferCount(QUEUE_DEPTH)
+                .ok_or(Fault::Device {
                 call: "newCommandQueue",
                 why: "the device would not open a command queue".to_string(),
             })?;
@@ -999,6 +1001,33 @@ impl Frame {
         }
     }
 
+    /// Whether opening one more buffer would wait on the queue: it holds
+    /// [`QUEUE_DEPTH`] unfinished buffers at most, and this frame's open one
+    /// and every one it committed that has not finished count. A walk whose
+    /// host must land an await before the GPU finishes them lands its awaits
+    /// first.
+    pub(crate) fn queue_full(&self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            let unfinished = self
+                .flushed
+                .borrow()
+                .iter()
+                .filter(|buffer| {
+                    !matches!(
+                        buffer.status(),
+                        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                    )
+                })
+                .count();
+            unfinished + 2 > QUEUE_DEPTH
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            false
+        }
+    }
+
     /// Commits what is encoded so far and goes on in a fresh buffer without
     /// waiting for any of it: a host-bridged collective's landing is held in
     /// the buffer itself ([`super::host_service`]).
@@ -1086,6 +1115,10 @@ impl Frame {
     }
 }
 
+/// The most unfinished command buffers a context's queue holds: opening one
+/// more waits until one finishes ([`Frame::queue_full`]).
+pub(crate) const QUEUE_DEPTH: usize = 64;
+
 /// Monotonic `MTLSharedEvent` pair for ordering collective staging blits against
 /// GPU compute passes and host/RDMA transport completion without stalling the
 /// entire command queue.
@@ -1134,6 +1167,17 @@ impl Context {
         let value = self.host_landed_value.get().wrapping_add(1);
         self.host_landed_value.set(value);
         Ok((word, at, value))
+    }
+
+    /// The landed word ([`Context::host_landed`]) and the last value
+    /// stored to it, not a new one.
+    pub(crate) fn host_landed_last(&self) -> Result<(&super::alloc::Buffer, u32)> {
+        if self.host_landed.get().is_none() {
+            let word = super::alloc::Buffer::zeroed(self, 64)?;
+            let _ = self.host_landed.set(word);
+        }
+        let word = self.host_landed.get().expect("seated above");
+        Ok((word, self.host_landed_value.get()))
     }
 
     /// The service that runs host-bridged collectives' exchanges, started

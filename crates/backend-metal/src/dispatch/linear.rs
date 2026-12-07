@@ -1783,13 +1783,26 @@ impl Run<'_> {
             return self.hold_routed(OP, param, routes);
         }
         if self.is_dry() && self.holds_fills() {
-            // The await a live walk holds the select behind, built.
+            // The await a live walk holds the select behind, built: on the
+            // landed word at its last value, which every await before it
+            // in the queue has already seen land.
             use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
-            let t = self.tensor(routes)?;
-            let w = crate::kernels_metal::Tensor::new(t.buf, 1, 1, ::dtype::Dtype::U32);
+            let fault = |detail: String| crate::kernels_metal::Error::Backend { op: OP, detail };
+            let device = self
+                .host_staging_device()
+                .ok_or_else(|| fault("no shared staging".to_string()))?;
+            let (word, value) = device.host_landed_last().map_err(|e| fault(e.to_string()))?;
+            let w = crate::kernels_metal::Tensor::new(
+                self.handles()
+                    .bind(word, 0, word.bytes())
+                    .map_err(|e| fault(e.to_string()))?,
+                1,
+                1,
+                ::dtype::Dtype::U32,
+            );
             self.ctx().fire(
                 Fire::at("tp/exchange.metal", "host_await").apply(Grid::of([1, 1, 1], [1, 1, 1])),
-                &[w.arg(), w.arg_mut(), 0u32.arg()],
+                &[w.arg(), w.arg_mut(), value.arg()],
             )?;
         }
         // The layer's other bank over the same routes finds its experts
@@ -1821,7 +1834,7 @@ impl Run<'_> {
         use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
         use ::dtype::Dtype::U32;
         let fault = |detail: String| crate::kernels_metal::Error::Backend { op, detail };
-        self.drain_fills(false)?;
+        self.drain_fills(self.ctx().queue_full())?;
         let t = self.tensor(routes)?;
         let bytes = t.rows as usize * t.width as usize * 4;
         if bytes == 0 || self.seat_once(routes) {
