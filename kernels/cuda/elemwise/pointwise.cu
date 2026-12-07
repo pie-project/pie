@@ -43,6 +43,39 @@ __global__ void residual_add_vec8(bf16* __restrict__ y, const bf16* __restrict__
     reinterpret_cast<float4*>(y)[at] = a;
 }
 
+// `o = x * s[0]`: a row block scaled by one scalar the device holds (a
+// layer's scalar weight), eight bf16 lanes a thread, in f32 as the reference
+// floor computes it.
+template <class TS>
+__global__ void scale_scalar_vec8(const bf16* __restrict__ x, const TS* __restrict__ s,
+                                  bf16* __restrict__ o, usize n8, int width8,
+                                  const u32* __restrict__ win) {
+    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    if (win != nullptr && i >= static_cast<usize>(win[0]) * static_cast<usize>(width8)) return;
+    const usize at = win != nullptr ? i + static_cast<usize>(win[1]) * static_cast<usize>(width8) : i;
+    const float k = Elem<TS>::to_f32(s[0]);
+    float4 a = reinterpret_cast<const float4*>(x)[at];
+    bf16x2* ah = reinterpret_cast<bf16x2*>(&a);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 fa = bf16x2_to_f32(ah[j]);
+        ah[j] = f32_to_bf16x2(fa.x * k, fa.y * k);
+    }
+    reinterpret_cast<float4*>(o)[at] = a;
+}
+
+// `o = x * s[0]` one element a thread, for rows that are not whole 16-byte groups.
+template <class T, class TS>
+__global__ void scale_scalar(const T* __restrict__ x, const TS* __restrict__ s, T* __restrict__ o,
+                             usize n, int width, const u32* __restrict__ win) {
+    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (win != nullptr && i >= static_cast<usize>(win[0]) * static_cast<usize>(width)) return;
+    const usize at = win != nullptr ? i + static_cast<usize>(win[1]) * static_cast<usize>(width) : i;
+    o[at] = Elem<T>::from_f32(Elem<T>::to_f32(x[at]) * Elem<TS>::to_f32(s[0]));
+}
+
 template <class T, class TB = T>
 __device__ __forceinline__ void add_bias_row(
     T* __restrict__ row,

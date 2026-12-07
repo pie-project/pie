@@ -808,6 +808,27 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
+                // A row block times one scalar (a layer's scalar weight):
+                // the vectorized scale, not the reference floor.
+                #[cfg(not(feature = "rocm"))]
+                if *binary == poem_ir::BinaryOp::Mul {
+                    let fits = |a: Tensor, s: Tensor| {
+                        s.elements() == 1
+                            && a.dtype == zt.dtype
+                            && a.rows == zt.rows
+                            && a.width == zt.width
+                    };
+                    let scaled = if fits(xt, yt) {
+                        Some((xt, yt))
+                    } else if fits(yt, xt) {
+                        Some((yt, xt))
+                    } else {
+                        None
+                    };
+                    if let Some((a, s)) = scaled {
+                        return elemwise::pointwise::scale_scalar(self.ctx(), a, s, &mut zt);
+                    }
+                }
                 match binary {
                     #[cfg(feature = "rocm")]
                     poem_ir::BinaryOp::Add if same_shape_dtype => {

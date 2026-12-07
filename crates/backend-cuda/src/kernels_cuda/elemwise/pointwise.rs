@@ -48,6 +48,66 @@ pub fn residual_add(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
     )
 }
 
+/// `o = x * s[0]`: `x` scaled by the one scalar `s` holds (bf16 or f32), as
+/// the reference floor's binary multiply computes it (in f32), on rows of
+/// `o`'s shape and dtype.
+pub fn scale_scalar(ctx: &Ctx, x: Tensor, s: Tensor, o: &mut Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.scale_scalar";
+    let t = dtype_dispatch!(OP, o.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
+    let ts = dtype_dispatch!(OP, s.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
+    if s.elements() != 1 || x.dtype != o.dtype || x.rows < o.rows || x.width != o.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "a scale of {} elements over {} x {} {:?} into {} x {} {:?}",
+                s.elements(),
+                x.rows,
+                x.width,
+                x.dtype,
+                o.rows,
+                o.width,
+                o.dtype
+            ),
+        ));
+    }
+    let (launch, n) = elementwise(OP, *o)?;
+    if o.dtype == Dtype::Bf16 && o.width.is_multiple_of(8) && (o.ptr | x.ptr).is_multiple_of(16) {
+        let lanes = u32::try_from(n / 8).unwrap_or(u32::MAX);
+        return ctx.fire(
+            OP,
+            Fire::at(kernel(
+                POINTWISE,
+                &format!("::pie::elemwise::scale_scalar_vec8<{ts}>"),
+            ))
+            .apply(Launch::flat(lanes, BLOCK)),
+            &[
+                x.arg(),
+                s.arg(),
+                o.arg(),
+                (n / 8).arg(),
+                stated(OP, o.width / 8)?.arg(),
+                ctx.stage(),
+            ],
+        );
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            POINTWISE,
+            &format!("::pie::elemwise::scale_scalar<{t}, {ts}>"),
+        ))
+        .apply(launch),
+        &[
+            x.arg(),
+            s.arg(),
+            o.arg(),
+            n.arg(),
+            stated(OP, o.width)?.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 pub fn add_bias(ctx: &Ctx, bias: Tensor, out: &mut Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.add_bias";
     let t = dtype_dispatch!(OP, out.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
