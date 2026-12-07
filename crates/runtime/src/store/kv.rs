@@ -661,12 +661,20 @@ impl KvStore {
         ws: WorkingSetId,
         ask: crate::policy::share::ShareAs,
     ) -> Result<(), String> {
+        use crate::policy::share::{ShareAs, ShareScope};
         let domain = crate::policy::share::domain_now(&self.domain, &ask);
         let unkeyed = self.unkeyed(ws).map_err(|error| error.to_string())?;
         let Some(entry) = self.scopes.get_mut(&ws) else {
             return Err("share: the working set is gone".to_string());
         };
-        if entry.share.as_ref() == Some(&ask) && entry.domain == domain {
+        let same_tenant_scope = matches!(
+            (&entry.share, &ask),
+            (
+                Some(ShareAs::Scope(ShareScope::Tenant, _)),
+                ShareAs::Scope(ShareScope::Tenant, _)
+            )
+        );
+        if entry.domain == domain && (entry.share.as_ref() == Some(&ask) || same_tenant_scope) {
             return Ok(());
         }
         if !unkeyed {
@@ -2854,6 +2862,7 @@ impl KvStore {
             },
         );
         let domain = domain_now(&self.domain, &ask);
+        // Without a sealed first page there is no tenant key to recognize.
         let shared = set.logged.first().is_some_and(|&token| {
             let first = set.pages.first().and_then(|page| page.token_hashes.first());
             first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
