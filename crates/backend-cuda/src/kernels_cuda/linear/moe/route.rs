@@ -104,12 +104,18 @@ pub(super) fn route_order_sliced(
         count: fan.route_count,
     };
     let kept = KEPT_ORDER.with(|k| k.take());
+    // A select reading the routes' own rows (a down select) takes the order
+    // the select of the same routes before it kept; one reading the tokens'
+    // rows (an up select) lays its own, and keeps it for the down select
+    // after it even where its activation runs apart (an unfused GLU).
     if share == Share::Take
+        && !fan.by_token
         && let Some((was, order)) = kept
         && was == key
     {
         return Ok(order);
     }
+    let keep = share == Share::Keep || (share == Share::Take && fan.by_token);
     let offsets_at = (fan.route_count as usize).next_multiple_of(64);
     // An expert's items are its whole slices and at most one part slice: at
     // decode widths the grid is the routes', not the bank's.
@@ -153,7 +159,7 @@ pub(super) fn route_order_sliced(
         work,
         work_cap,
     };
-    if share == Share::Keep {
+    if keep {
         KEPT_ORDER.with(|k| k.set(Some((key, laid))));
     }
     Ok(laid)
