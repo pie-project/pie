@@ -154,7 +154,9 @@ constexpr constant thread_scope host_scope = static_cast<thread_scope>(__METAL_M
 // not hold the GPU forever: a spinning kernel keeps the process from exiting
 // and its memory wired until the machine restarts. Past `AWAIT_SPINS` turns
 // (~30 s at ~250 ns a turn on M5 Max) the await gives up and marks
-// `landed[1]`, which fails the fire on the host.
+// `landed[1]`, which fails the fire on the host; every await after it then
+// gives up at once, so a dead host frees the GPU in one wait, not one per
+// await still queued.
 constant uint AWAIT_SPINS = 1u << 27;
 
 [[kernel]] void host_await(
@@ -167,7 +169,7 @@ constant uint AWAIT_SPINS = 1u << 27;
     return;
   }
   uint spins = 0;
-  while (int(landed[0] - value) < 0) {
+  while (int(landed[0] - value) < 0 && landed[1] == 0) {
     if (++spins == AWAIT_SPINS) {
       landed[1] = max(value, 1u);
       break;
