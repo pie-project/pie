@@ -3361,6 +3361,29 @@ impl VmPool {
                 break;
             }
         }
+        // Fewer free chunks below than chunks to move, but kv's free slots
+        // below may hold what lies above: a kv chunk above is emptied into
+        // them and moves nowhere, and kv below is packed for the chunks a
+        // shape moved whole still needs ([`Self::relocate_kv_chunk`]).
+        if free_dsts.len() < to_move.len() && self.kv_pages_may_move() {
+            let mut still = Vec::with_capacity(to_move.len());
+            for logical in to_move {
+                if !self.relocate_kv_chunk(engine, logical, new_limit)? {
+                    still.push(logical);
+                }
+            }
+            to_move = still;
+            free_dsts = collect_free_dsts(self);
+            while free_dsts.len() < to_move.len() {
+                if !self.free_chunk_by_packing_kv(engine, new_limit)? {
+                    break;
+                }
+                free_dsts = collect_free_dsts(self);
+            }
+            if to_move.is_empty() {
+                return Ok(());
+            }
+        }
         if free_dsts.len() < to_move.len() {
             return Err(Error::Exhausted {
                 resource: "chunks",
@@ -5465,5 +5488,47 @@ mod tests {
         pool.release_instance(InstanceId(7));
         pool.alloc_record(&mut eng, 1, &mut ev)
             .expect("its instance closed, kv packs");
+    }
+
+    #[test]
+    /// A raise needs the top chunk back and no chunk below is free to take
+    /// it whole, but kv's free slots below hold its pages: they move there
+    /// on the device and the chunk is vacated. Barred from moving pages,
+    /// the raise is refused as before.
+    fn a_chunk_above_a_new_limit_is_emptied_into_kv_slots_below_it() {
+        let (mut pool, mut eng, live) = pool_with_scattered_kv_slots();
+        let top = pool
+            .open_chunks
+            .keys()
+            .filter_map(|&l| pool.table.physical(l))
+            .max()
+            .unwrap();
+        let mut ev = Vec::new();
+        pool.bar_kv_moves(true);
+        assert!(matches!(
+            pool.evacuate_above(&mut eng, top, &mut ev),
+            Err(Error::Exhausted {
+                resource: "chunks",
+                ..
+            })
+        ));
+        pool.bar_kv_moves(false);
+        let pinned = pool.pinned_kv_pages();
+        pool.evacuate_above(&mut eng, top, &mut ev)
+            .expect("the top chunk's pages fit kv's free slots below");
+        assert!(!pool.has_open_chunk_at_or_above(top));
+        assert_eq!(pool.kv_chunks_relocated(), 1);
+        assert_eq!(eng.kv_copies.len(), 1);
+        assert_eq!(pool.pinned_kv_pages(), pinned);
+        let mut slots = slots_of(&pool, &live);
+        assert!(
+            slots
+                .iter()
+                .all(|slot| pool.table.physical(slot / 2).is_some_and(|p| p < top)),
+            "every page lies below the limit: {slots:?}"
+        );
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), live.len(), "no two pages share a slot");
     }
 }
