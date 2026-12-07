@@ -51,7 +51,16 @@ impl BatchScheduler {
                     .filter_map(|request| request.pipeline_id)
                     .any(|pipeline| ahead.holds(pipeline))
             });
-            if behind || crate::store::shared::refusals_pending(engine_id, &batch.chunks) {
+            let short_of_room = batch.room_after.is_some_and(|at| {
+                super::LANDED.load(std::sync::atomic::Ordering::Acquire) <= at
+                    && batch
+                        .held_at
+                        .is_none_or(|held| held.elapsed() < super::ROOM_RETRY)
+            });
+            if behind
+                || short_of_room
+                || crate::store::shared::refusals_pending(engine_id, &batch.chunks)
+            {
                 waiting.push(batch);
             } else {
                 ready.push(batch);
@@ -219,6 +228,8 @@ impl BatchScheduler {
                             solo: repeat,
                             funding: false,
                             later: Vec::new(),
+                            room_after: None,
+                            held_at: None,
                         });
                         progress = true;
                         continue;
@@ -231,6 +242,49 @@ impl BatchScheduler {
                          fails (a runtime bug)"
                     );
                 }
+                // Refused for want of device room with no placement to
+                // move: nothing was read or written, so the fires wait and
+                // go again rather than fail: at a landing or pages given
+                // back (an exit's, an eviction's), or after a short while
+                // whatever moved, so a wake that never came holds nothing
+                // for good.
+                if retired.placement.is_empty() && message.contains("exhausted") {
+                    let restored = batch::restore_lanes(
+                        &mut retired.requests,
+                        std::mem::take(&mut retired.unfired),
+                    );
+                    let mut again = Vec::with_capacity(retired.requests.len());
+                    for (request, back) in retired.requests.into_iter().zip(restored) {
+                        if back {
+                            again.push(request);
+                        } else if !request.completion.is_settled() {
+                            request.completion.reject_unsubmitted(format!(
+                                "direct launch rejected: {message} (its lanes were not handed back)"
+                            ));
+                        }
+                    }
+                    if !again.is_empty() {
+                        tracing::debug!(
+                            engine_id,
+                            lanes = again.len(),
+                            %message,
+                            "scheduler: a fire short of device room waits for room"
+                        );
+                        held.push(HeldForPlacement {
+                            chunks: Vec::new(),
+                            requests: again,
+                            solo: false,
+                            funding: true,
+                            later: Vec::new(),
+                            room_after: Some(
+                                super::LANDED.load(std::sync::atomic::Ordering::Acquire),
+                            ),
+                            held_at: Some(Instant::now()),
+                        });
+                    }
+                    progress = true;
+                    continue;
+                }
                 let message = format!("direct launch rejected: {message}");
                 for request in &retired.requests {
                     request.completion.reject_unsubmitted(message.clone());
@@ -241,6 +295,7 @@ impl BatchScheduler {
             let result = result.expect("accepted batch carries a settled result");
             match result {
                 Ok(()) => {
+                    super::LANDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     for request in &retired.requests {
                         request.completion.mark_native_retired();
                     }

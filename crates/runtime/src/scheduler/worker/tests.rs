@@ -608,6 +608,8 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
         solo: false,
         funding: false,
         later: Vec::new(),
+        room_after: None,
+        held_at: None,
     };
     let mut held = vec![batch(7), batch(8)];
     let mut pending = PendingQueue::default();

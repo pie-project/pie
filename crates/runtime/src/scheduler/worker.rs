@@ -846,6 +846,26 @@ struct HeldForPlacement {
     /// What its fires' pipelines queued behind them, in order: each reads
     /// what they write, so it goes behind them ([`BatchScheduler::hold_behind`]).
     later: Vec<QueuedItem>,
+    /// Refused because the device pool had no page to back it (no
+    /// placement to move): it goes again once a fire in flight has landed
+    /// since ([`LANDED`] past this count), not at once.
+    room_after: Option<u64>,
+    /// When it was held for room: it goes again after [`ROOM_RETRY`]
+    /// whatever moved, so a wake that never came holds nothing for good.
+    held_at: Option<Instant>,
+}
+
+/// How long a fire held for room waits before it goes again unwoken.
+pub(super) const ROOM_RETRY: Duration = Duration::from_millis(50);
+
+/// Fires landed on this process's engines, and device pages given back (a
+/// free or an unpin, an exit's or an eviction's): a fire held for room goes
+/// again once the count has moved past the one it was held at.
+pub(super) static LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Device pages were given back: a fire held for room may fit now.
+pub(crate) fn room_freed() {
+    LANDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 impl HeldForPlacement {
@@ -1516,6 +1536,7 @@ impl BatchScheduler {
                 && in_flight_launches.is_empty()
                 && in_flight_control.is_empty()
                 && replies.is_empty()
+                && held_for_placement.is_empty()
                 && !stopping
             {
                 // Nothing queued or in flight: the batch's ask goes while

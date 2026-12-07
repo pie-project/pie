@@ -347,6 +347,7 @@ impl VmTracker {
         if ids.is_empty() {
             return;
         }
+        crate::scheduler::worker::room_freed();
         let mut s = self.state.lock().unwrap();
         self.remove_idle(&mut s, kind, ids);
         match s.ops.last_mut() {
