@@ -68,6 +68,9 @@ impl IdleCache {
     }
 }
 
+/// How soon a policy holding starts looks again with no event to wake it.
+const RECHECK_NS: Mark = 500_000_000;
+
 /// The holds seat-to-end keeps.
 #[derive(Default)]
 pub struct SeatToEnd {
@@ -141,6 +144,12 @@ impl SeatToEnd {
         let mut room = lanes
             .saturating_sub(running)
             .saturating_sub(self.released.len());
+        // An idle worker lets one go whatever the count says: a bound or a
+        // release that went stale (a lane never handed back) holds no start
+        // for good.
+        if running == 0 && self.released.is_empty() {
+            room = room.max(1);
+        }
         let step = worker.step.unwrap_or(0);
         let mut next_due = None;
         if spread && room > 0 {
@@ -166,8 +175,17 @@ impl SeatToEnd {
         let more = waiting
             .iter()
             .any(|process| !self.released.contains(&process.id));
-        let again =
-            (spread && more && step > 0).then(|| next_due.unwrap_or(now.saturating_add(step)));
+        // While any start is held, look again soon: a lift that waits on an
+        // event that never comes (no exit, no attr change) would hold it for
+        // good.
+        let again = more.then(|| {
+            let recheck = now.saturating_add(RECHECK_NS);
+            match next_due {
+                Some(due) => due.min(recheck),
+                None if spread && step > 0 => now.saturating_add(step).min(recheck),
+                None => recheck,
+            }
+        });
         let mut rows: Vec<(ProcessId, bool)> = processes
             .iter()
             .filter(|process| process.started())
