@@ -368,8 +368,7 @@ async fn snapshot_load_refuses_when_device_room_stays_held() {
 
     let error = result
         .expect("a snapshot load must not wait forever")
-        .err()
-        .expect("the device has no room");
+        .expect_err("the device has no room");
     assert_eq!(error.code, client_api::HandleErrorCode::Quota);
     assert_eq!(
         error.message,
