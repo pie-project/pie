@@ -296,6 +296,52 @@ async def t_snapshot_sharing(c, prog, whole):
     finally:
         await c.delete_snapshot(snapshot)
 
+async def t_snapshot_bytes(c, prog, whole):
+    name = await c.install_program(Path(__file__).with_name("shared_turn.py"))
+    async def draw(ws, tokens, checkpoint=False):
+        return await (await c.run(name, ws=ws, tokens=tokens, share=True,
+                                  checkpoint=checkpoint)).result()
+
+    def saved_bytes(snapshot):
+        root = next((HOME / "snapshots").glob(f"t*/s{snapshot.encode().hex()}"))
+        manifest = json.loads((root / "manifest.json").read_text())
+        pages = [(root / "kv" / str(i)).read_bytes() for i in range(len(manifest["pages"]))]
+        return pages, (root / "state.bin").read_bytes()
+
+    # The same token keys can describe different bytes at different step sizes.
+    prompt = list(range(1000, 1064))
+    prefix = f"bytes/{uuid.uuid4()}"
+    a, b = await c.working_set(), await c.working_set()
+    names, back = [], None
+    async def save(ws, suffix):
+        snapshot = f"{prefix}/{suffix}"
+        result = await ws.save(snapshot); names.append(snapshot)
+        return result
+
+    try:
+        await draw(a, prompt)
+        await save(a, "full")
+        await draw(b, prompt[:32])
+        first = await draw(b, prompt[32:], checkpoint=True)
+        await save(b, "split")
+        before = saved_bytes(names[-1])
+        back = await c.load_snapshot(names[-1])
+        for snapshot in list(names):
+            await c.delete_snapshot(snapshot); names.remove(snapshot)
+        await save(b, "again")
+        after = saved_bytes(names[-1])
+        check("an older snapshot cannot change the bytes saved", before == after)
+        same = await save(b, "same")
+        check("equal page bytes still share disk space", same["bytes"] == len(after[1]))
+        tail = [first["token"]] + list(range(2000, 2063))
+        restored, live = await draw(back, tail), await draw(b, tail)
+        check("split-step snapshot resumes the exact live set", restored["token"] == live["token"],
+              f"live={live} restored={restored}")
+    finally:
+        for h in (a, b, back):
+            if h: await h.close()
+        for snapshot in names: await c.delete_snapshot(snapshot)
+
 async def t_long_snapshot(c, prog, whole):
     # past a sliding window: what a ring retired stays out, what it holds comes back
     long = [1000 + (i * 37) % 3000 for i in range(args.ctx - 80 if args.ctx else 700)]
@@ -494,7 +540,7 @@ async def main():
     srv, c, prog = await start_server(cfg, args.log)
     try:
         whole = await t_resume(c, prog)
-        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_sharing, t_long_snapshot, t_close, t_keep, t_weak):
+        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_sharing, t_snapshot_bytes, t_long_snapshot, t_close, t_keep, t_weak):
             if args.only and f.__name__ not in args.only.split(","): continue
             if not args.only and f in (t_keep, t_weak): continue
             try: await asyncio.wait_for(f(c, prog, whole), 120)

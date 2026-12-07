@@ -3,7 +3,7 @@
 //!
 //! A snapshot is a directory, named for its tenant and its name, that appears
 //! whole by a rename: its manifest, its recurrent state, and a file for each
-//! kv page. Pages live once under `pages/`, by key or by content, and are hard
+//! kv page. Pages live once under `pages/`, by their content, and are hard
 //! linked in, so turns of one conversation share what they share, and the disk
 //! gives its space back with the last link.
 
@@ -441,12 +441,11 @@ fn unlink_unread(shared: &Path, names: &[String]) -> std::io::Result<()> {
 }
 
 /// Each page into `tmp`, linked from `shared` where a page of the same bytes
-/// is there already: the file names, and the bytes written. A sealed page's
-/// key says so without reading it; one a decode wrote has none, so its bytes
-/// are read and hashed. What it puts down under `shared` is named in
-/// `created` as it goes, so a save that fails can take it back. A run that
-/// would pass `budget`, what the pages may take, is refused before it is
-/// written.
+/// is there already: the file names, and the bytes written. A token key names
+/// a prefix, not its exact bytes, so every page is read and hashed.
+/// What it puts down under `shared` is named in `created` as it goes, so a
+/// save that fails can take it back. A run that would pass `budget`, what the
+/// pages may take, is refused before it is written.
 #[allow(clippy::too_many_arguments, reason = "one snapshot's parts")]
 async fn write_pages(
     engine: usize,
@@ -458,14 +457,7 @@ async fn write_pages(
     root: &Path,
     created: &mut Vec<String>,
 ) -> Result<(Vec<String>, u64), HandleError> {
-    let mut files = vec![String::new(); set.pages.len()];
-    let mut wanted = Vec::new();
-    for (at, page) in set.pages.iter().enumerate() {
-        match &page.key {
-            Some(key) if shared.join(hex(key)).exists() => files[at] = hex(key),
-            _ => wanted.push(at),
-        }
-    }
+    let mut files = Vec::with_capacity(set.pages.len());
     let have = {
         let root = root.to_path_buf();
         blocking(move || used(&root)).await?
@@ -481,41 +473,37 @@ async fn write_pages(
         return Err(refuse(have));
     }
     let mut written = 0;
-    for run in wanted.chunks(CHUNK_PAGES) {
-        let backings: Vec<_> = run.iter().map(|&at| set.pages[at].backing).collect();
+    for run in set.pages.chunks(CHUNK_PAGES) {
+        let backings: Vec<_> = run.iter().map(|page| page.backing).collect();
         let bytes = read_pages(engine, stores, &backings).await?;
         let each = bytes.len() / run.len();
-        let named: Vec<(usize, String, Vec<u8>)> = run
-            .iter()
-            .zip(bytes.chunks(each))
-            .map(|(&at, page)| {
-                let name = match &set.pages[at].key {
-                    Some(key) => hex(key),
-                    None => format!("c{}", hex(blake3::hash(page).as_bytes())),
-                };
-                (at, name, page.to_vec())
+        let named: Vec<(String, Vec<u8>)> = bytes
+            .chunks(each)
+            .map(|page| {
+                (
+                    format!("c{}", hex(blake3::hash(page).as_bytes())),
+                    page.to_vec(),
+                )
             })
             .collect();
-        for (at, name, _) in &named {
-            files[*at] = name.clone();
-        }
+        files.extend(named.iter().map(|(name, _)| name.clone()));
         let shared = shared.to_path_buf();
-        let fresh: Vec<(usize, String, Vec<u8>)> = {
+        let fresh: Vec<(String, Vec<u8>)> = {
             let shared = shared.clone();
             blocking(move || {
                 let mut seen = HashSet::new();
                 Ok(named
                     .into_iter()
-                    .filter(|(_, name, _)| seen.insert(name.clone()) && !shared.join(name).exists())
+                    .filter(|(name, _)| seen.insert(name.clone()) && !shared.join(name).exists())
                     .collect())
             })
             .await?
         };
-        let adding: u64 = fresh.iter().map(|(_, _, bytes)| bytes.len() as u64).sum();
+        let adding: u64 = fresh.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         if have + written + adding > budget {
             return Err(refuse(have + written + adding));
         }
-        created.extend(fresh.iter().map(|(_, name, _)| name.clone()));
+        created.extend(fresh.iter().map(|(name, _)| name.clone()));
         written += blocking(move || {
             let fresh: Vec<_> = fresh.iter().collect();
             // A sync is the cost of a save: they run side by side.
@@ -531,7 +519,7 @@ async fn write_pages(
             })?;
             Ok(fresh
                 .iter()
-                .map(|(_, _, bytes)| bytes.len() as u64)
+                .map(|(_, bytes)| bytes.len() as u64)
                 .sum::<u64>())
         })
         .await?;
@@ -547,8 +535,8 @@ async fn write_pages(
     Ok((files, written))
 }
 
-fn write_shared(shared: &Path, pages: &[&(usize, String, Vec<u8>)]) -> std::io::Result<()> {
-    for (_, name, bytes) in pages {
+fn write_shared(shared: &Path, pages: &[&(String, Vec<u8>)]) -> std::io::Result<()> {
+    for (name, bytes) in pages {
         let part = shared.join(format!("part-{name}"));
         let mut file = std::fs::File::create(&part)?;
         file.write_all(bytes)?;
