@@ -499,6 +499,11 @@ impl CohortScheduler {
         let idx = self.cohort_index_for_lane(pipeline);
         self.cohorts[idx].admit_post(pipeline, fire)
     }
+
+    pub(crate) fn unpost(&mut self, pipeline: ProcessId, fire: u64) {
+        let idx = self.cohort_index_for_lane(pipeline);
+        self.cohorts[idx].unpost(pipeline, fire);
+    }
 }
 
 macro_rules! forward_all {

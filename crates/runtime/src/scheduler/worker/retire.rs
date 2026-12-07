@@ -184,6 +184,11 @@ impl BatchScheduler {
                     let mut again = Vec::with_capacity(retired.requests.len());
                     for (request, back) in retired.requests.into_iter().zip(restored) {
                         if back {
+                            // Nothing of it ran: it has not posted, and it
+                            // goes again ahead of what its pipeline queued.
+                            if let Some(pipeline) = request.pipeline_id {
+                                frame_policy.unpost(pipeline, request.logical_fire_id);
+                            }
                             again.push(request);
                         } else if !request.completion.is_settled() {
                             debug_assert!(
@@ -256,6 +261,11 @@ impl BatchScheduler {
                     let mut again = Vec::with_capacity(retired.requests.len());
                     for (request, back) in retired.requests.into_iter().zip(restored) {
                         if back {
+                            // Nothing of it ran: it has not posted, and it
+                            // goes again ahead of what its pipeline queued.
+                            if let Some(pipeline) = request.pipeline_id {
+                                frame_policy.unpost(pipeline, request.logical_fire_id);
+                            }
                             again.push(request);
                         } else if !request.completion.is_settled() {
                             request.completion.reject_unsubmitted(format!(
