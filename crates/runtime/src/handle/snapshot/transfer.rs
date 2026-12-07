@@ -242,10 +242,9 @@ pub(super) async fn read_state(
 }
 
 /// The bytes of a set's state on a shared pool (CONTRACT-BC 22): `held`
-/// records, then `pages` rs list or window slots, each parked in a host tier
-/// slot first where it is on the device (`copy_slots`, shape by shape), then
-/// read there shape by shape (`read_tier_slots`) in [`RsStore::tier_refs`]
-/// order. The host slots it took for the read are given back.
+/// records, then `pages` rs list or window slots, read directly on host-shared
+/// devices (or from disk), otherwise through temporary host slots. The bytes
+/// follow [`RsStore::tier_refs`] order.
 ///
 /// [`RsStore::tier_refs`]: crate::store::rs::RsStore::tier_refs
 async fn read_tier_state(

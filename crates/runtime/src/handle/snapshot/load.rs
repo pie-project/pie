@@ -11,16 +11,21 @@ impl Drop for LoadClaim {
 
 impl LoadClaim {
     async fn reserve(&self, demand: Demand) -> Result<AllocationGrant, HandleError> {
-        loop {
-            match self.0.acquire(self.1, self.1, demand).await {
-                Ok(Acquired::Granted(grant)) => return Ok(grant),
-                Ok(Acquired::Requote) => continue,
-                Ok(Acquired::Yield) => {
-                    return Err(HandleError::quota("snapshot load yielded its device room"));
+        let acquiring = async {
+            loop {
+                match self.0.acquire(self.1, self.1, demand).await {
+                    Ok(Acquired::Granted(grant)) => return Ok(grant),
+                    Ok(Acquired::Requote) => continue,
+                    Ok(Acquired::Yield) => {
+                        return Err(HandleError::quota("snapshot load yielded its device room"));
+                    }
+                    Err(error) => return Err(HandleError::quota(error.to_string())),
                 }
-                Err(error) => return Err(HandleError::quota(error.to_string())),
             }
-        }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), acquiring)
+            .await
+            .map_err(|_| HandleError::quota("snapshot load timed out waiting for device room"))?
     }
 }
 
@@ -40,15 +45,17 @@ pub(in crate::handle) async fn load(
     name: &str,
 ) -> Result<Held, HandleError> {
     let dir = dir_of(tenant, name)?;
-    let _busy = BUSY.lock().await;
+    let busy = BUSY.lock().await;
     let engine = 0;
     let stores = store_registry::get(0, engine);
     if !dir.exists() {
         return Err(no_snapshot(name));
     }
     let d = dir.clone();
-    let manifest: Manifest = blocking(move || {
-        serde_json::from_slice(&std::fs::read(d.join(MANIFEST))?).map_err(std::io::Error::other)
+    let (manifest, manifest_bytes): (Manifest, Vec<u8>) = blocking(move || {
+        let bytes = std::fs::read(d.join(MANIFEST))?;
+        let manifest = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        Ok((manifest, bytes))
     })
     .await?;
     if manifest.version != VERSION {
@@ -74,9 +81,11 @@ pub(in crate::handle) async fn load(
     } else {
         None
     };
-    let mut grant = match &claim {
-        Some(claim) => Some(
-            claim
+    let (_busy, mut grant) = match &claim {
+        Some(claim) => {
+            // Other snapshot operations need not wait for device room.
+            drop(busy);
+            let grant = claim
                 .reserve(Demand {
                     kv_pages: u32::try_from(count)
                         .map_err(|error| failed("snapshot page count", error))?,
@@ -85,9 +94,22 @@ pub(in crate::handle) async fn load(
                         .as_ref()
                         .map_or(RsUnits::default(), state_units),
                 })
-                .await?,
-        ),
-        None => None,
+                .await?;
+            let busy = BUSY.lock().await;
+            if !dir.exists() {
+                return Err(no_snapshot(name));
+            }
+            // The name may have been deleted and saved again while we waited.
+            let d = dir.clone();
+            if blocking(move || std::fs::read(d.join(MANIFEST))).await? != manifest_bytes {
+                return Err(HandleError::new(
+                    client_api::HandleErrorCode::InUse,
+                    format!("snapshot `{name}` changed while waiting for device room"),
+                ));
+            }
+            (busy, Some(grant))
+        }
+        None => (busy, None),
     };
     let slots: Vec<KvPageBacking> = match &mut grant {
         Some(grant) => grant
@@ -310,4 +332,48 @@ async fn load_state(
         *grant.lend_rs() = Default::default();
     }
     Ok(RsWorkingSet::new(0, engine, id, geom))
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn snapshot_load_refuses_when_device_room_stays_held() {
+    use std::{sync::Arc, time::Duration};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = store_registry::register_model_with_swap(16, &[4], &[8], &[0], &[], &[0]);
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(planner::RegistryPool::new(
+        model, 0, false,
+    ))));
+    planner.arm_drain_task();
+    let owner = ProcessId::new_v4();
+    planner.register(owner);
+    planner.note_admitted(owner);
+    let demand = Demand {
+        kv_pages: 4,
+        ..Demand::default()
+    };
+    let held = planner.grant_now(owner, demand).unwrap();
+    let fire = planner.fire_in_flight(owner);
+    let holder = ProcessId::new_v4();
+    planner.register(holder);
+    let claim = LoadClaim(planner.clone(), holder);
+    let result = tokio::time::timeout(Duration::from_secs(7), claim.reserve(demand)).await;
+    let queue_empty = planner.diagnostics().queue.is_empty();
+    drop(claim);
+    let unregistered = !planner.registered(holder);
+    drop(fire);
+    drop(held);
+    let room_returned = planner.grant_now(owner, demand).is_some();
+    planner.unregister(owner);
+
+    let error = result
+        .expect("a snapshot load must not wait forever")
+        .err()
+        .expect("the device has no room");
+    assert_eq!(error.code, client_api::HandleErrorCode::Quota);
+    assert_eq!(
+        error.message,
+        "snapshot load timed out waiting for device room"
+    );
+    assert!(queue_empty && unregistered && room_returned);
 }
