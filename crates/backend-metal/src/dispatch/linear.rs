@@ -1779,6 +1779,19 @@ impl Run<'_> {
         let Some(experts) = fill.experts(param) else {
             return Ok(());
         };
+        if self.fills_ahead() {
+            return self.hold_routed(OP, param, routes);
+        }
+        if self.is_dry() && self.holds_fills() {
+            // The await a live walk holds the select behind, built.
+            use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
+            let t = self.tensor(routes)?;
+            let w = crate::kernels_metal::Tensor::new(t.buf, 1, 1, ::dtype::Dtype::U32);
+            self.ctx().fire(
+                Fire::at("tp/exchange.metal", "host_await").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+                &[w.arg(), w.arg_mut(), 0u32.arg()],
+            )?;
+        }
         // The layer's other bank over the same routes finds its experts
         // seated with the first (a slot holds every bank of its layer).
         let Some(picked) = self.ring_ids(OP, routes)? else {
@@ -1790,6 +1803,73 @@ impl Run<'_> {
         }
         crate::run::seat_routed(fill, param, &named)
             .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
+    }
+
+    /// [`Run::fill_routed`] without leaving the GPU idle: the routes staged
+    /// and published past a fence, an await the select waits behind, and
+    /// what is encoded so far committed; this walk's thread seats the
+    /// experts once the fence is reached ([`Run::drain_fills`]) and encodes
+    /// on meanwhile. The select reads its experts' slots from the bank's
+    /// address table when it runs, after the await.
+    fn hold_routed(
+        &self,
+        op: &'static str,
+        param: usize,
+        routes: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::Tensor;
+        use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
+        use ::dtype::Dtype::U32;
+        let fault = |detail: String| crate::kernels_metal::Error::Backend { op, detail };
+        self.drain_fills(false)?;
+        let t = self.tensor(routes)?;
+        let bytes = t.rows as usize * t.width as usize * 4;
+        if bytes == 0 || self.seat_once(routes) {
+            return Ok(());
+        }
+        let device = self
+            .host_staging_device()
+            .ok_or_else(|| fault("no shared staging".to_string()))?;
+        self.note_host_bridged();
+        let regions = self.host_staged_regions(&[bytes as u64])?;
+        let [(staged, staged_at)] = regions[..] else {
+            return Err(fault("staging regions".to_string()));
+        };
+        crate::kernels_metal::gather::concat_cols(
+            self.ctx(),
+            &[t],
+            Tensor::new(staged, t.rows, t.width, t.dtype),
+        )?;
+        let (fence_buf, fence_at, fence_value) =
+            device.host_fence().map_err(|e| fault(e.to_string()))?;
+        let fence_word = self
+            .handles()
+            .bind(fence_buf, 0, fence_buf.bytes())
+            .map_err(|e| fault(e.to_string()))?;
+        self.fire_host_fence(Tensor::new(staged, 1, 1, U32), bytes, fence_word, fence_value)?;
+        let (landed_buf, landed_at, landed_value) =
+            device.host_landed().map_err(|e| fault(e.to_string()))?;
+        let landed = Tensor::new(
+            self.handles()
+                .bind(landed_buf, 0, landed_buf.bytes())
+                .map_err(|e| fault(e.to_string()))?,
+            1,
+            1,
+            U32,
+        );
+        let ended = self.ctx().watch_open()?;
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_await").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[Tensor::new(fence_word, 1, 1, U32).arg(), landed.arg_mut(), landed_value.arg()],
+        )?;
+        self.hold_fill(crate::run::PendingFill {
+            fence: (fence_at, fence_value),
+            landed: (landed_at, landed_value),
+            routes: (staged_at, bytes),
+            param,
+            ended,
+        });
+        self.ctx().commit_ahead()
     }
 
     /// Seats the rows this fire's `ids` name of ring-filled table `table`

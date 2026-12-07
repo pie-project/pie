@@ -604,6 +604,8 @@ impl Run<'_> {
         t: crate::kernels_metal::Tensor,
         nbytes: usize,
     ) -> Result<(), crate::kernels_metal::Error> {
+        // A held fill's await sits ahead of this read in the queue.
+        self.drain_fills(true)?;
         let Some(device) = self.host_staging_device() else {
             return self.ctx().sync_for_host();
         };
@@ -619,7 +621,7 @@ impl Run<'_> {
 
     /// Fires the host-read fence over `nbytes` of `t`: its words rewritten
     /// system-coherent, then `value` published to the word `word` binds.
-    fn fire_host_fence(
+    pub(super) fn fire_host_fence(
         &self,
         t: crate::kernels_metal::Tensor,
         nbytes: usize,

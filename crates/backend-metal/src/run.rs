@@ -366,6 +366,29 @@ pub struct Run<'c> {
     /// The compiled regions the walk's place indexes, when the encode names
     /// them: a segment launch takes only nodes of the region it runs in.
     regions: Option<&'c [poem_compiler::Region]>,
+
+    /// Routed fills the GPU holds at an await for, oldest first
+    /// ([`Run::drain_fills`]).
+    pending_fills: std::cell::RefCell<std::collections::VecDeque<PendingFill>>,
+    /// Whether the walk holds a group collective ([`Run::holds_fills`]).
+    group_collectives: std::cell::OnceCell<bool>,
+}
+
+/// A routed bank's fill whose routes the GPU publishes past a fence and
+/// whose experts it awaits: this walk's thread seats them once the fence is
+/// reached and lands the await, the walk encoding on meanwhile.
+pub(crate) struct PendingFill {
+    /// The fence word and the value the routes' fence publishes to it.
+    pub fence: (std::ptr::NonNull<u32>, u32),
+    /// The landed word and the value the await spins for.
+    pub landed: (std::ptr::NonNull<u32>, u32),
+    /// The routes' staging and its byte length.
+    pub routes: (crate::device::host_service::HostPtr, usize),
+    /// The routed bank the routes select from.
+    pub param: usize,
+    /// Whether the buffer the fence was encoded in faulted (it runs no
+    /// further, so its await need not land).
+    pub ended: Box<dyn Fn() -> bool + Send>,
 }
 
 /// The values a segment launch landed at `rows` of region `region` ahead of
@@ -529,6 +552,8 @@ impl<'c> Run<'c> {
             landed: std::cell::Cell::new(None),
             deferred: std::cell::Cell::new(None),
             regions: None,
+            pending_fills: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            group_collectives: std::cell::OnceCell::new(),
         }
     }
 
@@ -619,6 +644,7 @@ impl<'c> Run<'c> {
         {
             // A host collective's job may still read the staging it grows
             // out of (`host_staged_regions`): the queue drains first.
+            self.drain_fills(true)?;
             self.ctx().sync_for_host().map_err(|e| {
                 run_fault(format!(
                     "draining before host collective staging grows: {e}"
@@ -671,6 +697,7 @@ impl<'c> Run<'c> {
             .is_none_or(|buf| buf.bytes() < total)
         {
             if staging.slot.borrow().is_some() {
+                self.drain_fills(true)?;
                 self.ctx().sync_for_host().map_err(|e| {
                     run_fault(format!(
                         "draining before host collective staging grows: {e}"
@@ -698,6 +725,113 @@ impl<'c> Run<'c> {
                 Ok((handle, crate::device::host_service::HostPtr(host)))
             })
             .collect()
+    }
+
+    /// Whether a routed fill may be held on the GPU ([`PendingFill`]):
+    /// this walk's thread lands its await, so nothing else may land on the
+    /// context's landed word, which only rises — the walk holds no group
+    /// collective (a pipeline's sends and receives land nothing there).
+    pub(crate) fn fills_ahead(&self) -> bool {
+        !self.dry && self.holds_fills()
+    }
+
+    /// [`Run::fills_ahead`] of the live walks a dry one builds for.
+    pub(crate) fn holds_fills(&self) -> bool {
+        use poem_ir::{Collective, Operation};
+        self.host_staging.is_some()
+            && !*self.group_collectives.get_or_init(|| {
+                self.nodes.iter().any(|node| {
+                    matches!(
+                        node.op,
+                        Operation::Collective(
+                            Collective::AllReduce { .. }
+                                | Collective::AllGather { .. }
+                                | Collective::ReduceScatter { .. }
+                                | Collective::Dispatch { .. }
+                        )
+                    )
+                })
+            })
+    }
+
+    /// Holds `fill` for [`Run::drain_fills`].
+    pub(crate) fn hold_fill(&self, fill: PendingFill) {
+        self.pending_fills.borrow_mut().push_back(fill);
+    }
+
+    /// Seats the experts of every held fill whose fence the GPU has reached,
+    /// in order, landing each one's await; with `wait`, every held fill,
+    /// waiting on each fence. A fill that fails lands all the same (the GPU
+    /// is never left spinning) and refuses the fire.
+    #[allow(unsafe_code)]
+    pub(crate) fn drain_fills(&self, wait: bool) -> Ran<()> {
+        let mut fault = None;
+        loop {
+            let Some(front) = self.pending_fills.borrow_mut().pop_front() else {
+                break;
+            };
+            let reached = || {
+                // SAFETY: the context's live fence word, written by the GPU
+                // only through a system-coherent store.
+                let seen = unsafe { std::ptr::read_volatile(front.fence.0.as_ptr()) };
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                seen.wrapping_sub(front.fence.1) as i32 >= 0
+            };
+            if !reached() {
+                if !wait {
+                    self.pending_fills.borrow_mut().push_front(front);
+                    break;
+                }
+                let since = std::time::Instant::now();
+                let mut spins = 0u32;
+                while !reached() && !(front.ended)() {
+                    spins += 1;
+                    if since.elapsed() < std::time::Duration::from_micros(200) {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(
+                            if spins.is_multiple_of(64) { 200 } else { 20 },
+                        ));
+                    }
+                }
+            }
+            if fault.is_none() && reached() {
+                fault = self.seat_held(&front).err();
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            // SAFETY: the context's live landed word; the GPU reads it only
+            // through a system-coherent load.
+            unsafe { std::ptr::write_volatile(front.landed.0.as_ptr(), front.landed.1) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        fault.map_or(Ok(()), Err)
+    }
+
+    #[allow(unsafe_code)]
+    fn seat_held(&self, held: &PendingFill) -> Ran<()> {
+        const OP: &str = "linear.indexed_matmul";
+        let fault = |detail: String| crate::kernels_metal::Error::Backend { op: OP, detail };
+        let fill = self
+            .expert_fill
+            .ok_or_else(|| fault("a held fill with no expert fill".to_string()))?;
+        let experts = fill
+            .experts(held.param)
+            .ok_or_else(|| fault(format!("param {} streams no routed bank", held.param)))?;
+        // SAFETY: the routes' staging, written by the GPU before its fence
+        // and not again until the await lands.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(held.routes.0.0.as_ptr(), held.routes.1) };
+        let picked: Vec<i32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect();
+        let named = engine::chunk::routed_experts(&picked, experts);
+        if named.is_empty() {
+            return Ok(());
+        }
+        seat_routed(fill, held.param, &named).map_err(fault)
     }
 
     /// The device whose fence word a host read waits on, where this walk

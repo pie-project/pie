@@ -2789,6 +2789,8 @@ impl Shell {
                 &mut Cursor::new(&place),
                 Filter::default(),
             )?;
+            // The fills the GPU still awaits land before the frame commits.
+            run.drain_fills(true)?;
             let ran = host_ran.get();
             if ran > 0 && !dry {
                 let (syncs, fires) = self.host_bridged.get();
