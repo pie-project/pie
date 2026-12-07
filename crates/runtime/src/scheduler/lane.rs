@@ -15,6 +15,10 @@ use crate::store::roles::Pump;
 
 use super::worker::{BindRespond, HostKvOp, PoolOp, PreLaunchCopy, QueuedItem};
 
+/// How a refusal reads where the VM flush found the device short of room
+/// before the frame's first step: its steps came back with it.
+const VM_FLUSH_SHORT: &str = "vm memory flush: ";
+
 pub(super) type LaunchResult = std::result::Result<SubmissionCompletion, LaunchRefusal>;
 
 /// A launch the lane did not fire: why, and, where the engine refused it
@@ -1306,7 +1310,11 @@ impl Lane {
                                     // steps hold their lanes again: they go
                                     // back with the refusal, the fires'
                                     // lanes to fire them again by.
-                                    let unfired = if placement.is_empty() {
+                                    // So do those of a frame the VM
+                                    // flush refused before its first step.
+                                    let unfired = if placement.is_empty()
+                                        && !message.starts_with(VM_FLUSH_SHORT)
+                                    {
                                         Vec::new()
                                     } else {
                                         std::mem::take(&mut frame.steps)
@@ -1323,7 +1331,9 @@ impl Lane {
                         // Refused for where state lies, nothing was read or
                         // written: its fires are fired again once the state
                         // moves, so none of their cells is failed.
-                        if result.as_ref().is_err_and(|refusal| refusal.placement.is_empty()) {
+                        if result.as_ref().is_err_and(|refusal| {
+                            refusal.placement.is_empty() && refusal.unfired.is_empty()
+                        }) {
                             let cells: Vec<_> = frame.terminal_cells().collect();
                             crate::engine::completion::settle(
                                 &cells,
@@ -1567,7 +1577,19 @@ impl Lane {
                 crate::store::vm::flush_before_fire(engine_idx, engine.as_mut(), &submitted)
             {
                 let_go(&reads);
-                return Err(format!("vm memory flush: {error}"));
+                // Refused for room before any step of the frame ran, the
+                // flush put its queue back and the engine read nothing: the
+                // steps go back into `frame`, lanes and all, so their fires
+                // can go again once room is given back. Past a step that
+                // ran, going again would fire the ran steps twice.
+                let error = error.to_string();
+                if at == 0 && error.contains("exhausted") {
+                    for (fire, step) in frame.steps.iter_mut().zip(submitted.steps) {
+                        fire.submission = step;
+                    }
+                    return Err(format!("{VM_FLUSH_SHORT}{error}"));
+                }
+                return Err(format!("vm memory flush failed: {error}"));
             }
             SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
             let submit_result = engine.submit_wave(frame.wave_slot, &submitted);
