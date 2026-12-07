@@ -194,7 +194,7 @@ public class PieClient private constructor(private val transport: PieTransport) 
     }
 
     private fun snapshot(name: String, answer: JsonObject) =
-        Snapshot(name, answer.getValue("tokens").jsonPrimitive.long, answer.getValue("bytes").jsonPrimitive.long)
+        Snapshot(name, answer.getValue("tokens").jsonPrimitive.long, answer.getValue("bytes").jsonPrimitive.long, answer["last_used"]?.jsonPrimitive?.long)
 
     internal fun nextHandle(): Long = synchronized(lock) { ++lastHandle }
 
