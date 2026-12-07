@@ -72,7 +72,7 @@ pub(in crate::handle) async fn load(
     }
     let count = manifest.pages.len();
     let tier = tier_list(&stores);
-    let device = direct_domain(engine);
+    let device = direct_domain(engine, &stores);
     if device.is_some() && tier.is_none() {
         return Err(HandleError::invalid(
             "snapshot load needs a shared device pool",
@@ -265,7 +265,7 @@ async fn load_state(
     }
     let units = state_units(saved);
     let slots = units.slots as usize;
-    let device = direct_domain(engine);
+    let device = direct_domain(engine, &stores);
     let rows = match grant.as_deref_mut() {
         Some(grant) => {
             let grant = grant.lend_rs();

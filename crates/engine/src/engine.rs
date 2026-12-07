@@ -818,6 +818,8 @@ pub trait Tiers: Engine {
     /// from the host tier reads them.
     fn write(&mut self, slots: &[(crate::chunk::ShapeId, Vec<u32>)], bytes: &[u8]) -> Result<()>;
 
+    /// Reads slots in the given domain, in the byte order of [`Tiers::read`].
+    /// The default preserves host reads for engines without direct slot access.
     fn read_slots_at(
         &mut self,
         domain: crate::MemoryDomain,
@@ -830,6 +832,8 @@ pub trait Tiers: Engine {
         }
     }
 
+    /// Writes slots in the given domain, in the byte order of [`Tiers::read`].
+    /// The default preserves host writes for engines without direct slot access.
     fn write_slots_at(
         &mut self,
         domain: crate::MemoryDomain,
