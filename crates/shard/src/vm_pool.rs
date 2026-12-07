@@ -1804,6 +1804,18 @@ impl VmPool {
             return Ok(());
         }
         let shape = self.shape_for_kind(kind)?;
+        // A page already swapped out is brought back as a pin brings it: an
+        // allocation asks for the page pinned, and a batch the runtime sends
+        // again after a later op in it failed repeats allocations that took,
+        // whose pages may have been unpinned and swapped out since.
+        let swapped: Vec<u32> = pages
+            .iter()
+            .copied()
+            .filter(|&lid| matches!(self.page_get(kind, lid), Some(PageState::Swapped { .. })))
+            .collect();
+        if !swapped.is_empty() {
+            self.pin_pages(engine, kind, &swapped, events)?;
+        }
         // State comes before the weight caches' loan: what the request
         // lacks of free room is taken back in one give-back, not a chunk
         // per page.
@@ -4830,6 +4842,47 @@ mod tests {
             pool.clone_pages(&mut eng, PageKind::Kv, &[(999, 41)], &mut ev)
                 .is_err()
         );
+    }
+
+    /// A batch sent again after a later op in it failed repeats its
+    /// allocations; one whose page was unpinned and swapped out meanwhile
+    /// brings the page back pinned instead of refusing it.
+    #[test]
+    fn vm_pool_alloc_pages_again_brings_a_swapped_page_back() {
+        let (mut pool, mut eng) = init_pool(3, 4, 0, false);
+        let mut ev = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[10, 11], &mut ev)
+            .unwrap();
+        pool.unpin_pages(&mut eng, PageKind::Kv, &[10], UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[30, 31, 32], &mut ev)
+            .unwrap();
+        assert!(matches!(
+            pool.page_get(PageKind::Kv, 10),
+            Some(PageState::Swapped { .. })
+        ));
+        // No device slot free: the repeat waits for room, it is not refused
+        // as an invalid submission.
+        assert!(matches!(
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[10], &mut ev),
+            Err(Error::Exhausted { .. })
+        ));
+        assert!(matches!(
+            pool.page_get(PageKind::Kv, 10),
+            Some(PageState::Swapped { .. })
+        ));
+        // With a slot freed, the repeated batch lands: the page is pinned.
+        pool.free_pages(PageKind::Kv, &[31]).unwrap();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[10, 11], &mut ev)
+            .unwrap();
+        assert!(matches!(
+            pool.page_get(PageKind::Kv, 10),
+            Some(PageState::Pinned { .. })
+        ));
+        assert!(matches!(
+            pool.page_get(PageKind::Kv, 11),
+            Some(PageState::Pinned { .. })
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
