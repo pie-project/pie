@@ -1002,6 +1002,10 @@ fn loaded_snapshot_shares_only_with_its_tenant() {
             )
             .unwrap();
         assert_eq!(loaded.pass_domain(ws).unwrap().1, shared);
+        if shared {
+            loaded.share(ws, tenant_of("a")).unwrap();
+            assert!(loaded.share(ws, tenant_of("b")).is_err());
+        }
         if !shared && let Some(scope) = scope {
             let fresh = loaded.create_working_set();
             loaded.share(fresh, scope).unwrap();

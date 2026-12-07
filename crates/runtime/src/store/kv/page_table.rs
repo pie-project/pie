@@ -2313,6 +2313,7 @@ impl KvPageTable {
                 token_hashes,
                 page_hashes,
             },
+            // Loaded pages are indexed locally, not announced to peers.
             published: false,
             exact_anchors: 0,
             path_anchors: 0,
