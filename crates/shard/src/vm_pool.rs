@@ -928,7 +928,13 @@ impl VmPool {
             .chain(order.iter().map(|&(_, l)| l).filter(|l| !past.contains(l)))
             .take(batch as usize)
             .collect();
-        for logical in &taken {
+        self.return_lent(engine, &taken)
+    }
+
+    /// Takes the lent chunks `taken` (logical) back as free, the engine told
+    /// the residency left. Answers whether any came back.
+    fn return_lent(&mut self, engine: &mut dyn DeviceDriver, taken: &[u32]) -> Result<bool> {
+        for logical in taken {
             self.lent.remove(logical);
             self.free_logical.insert(*logical);
         }
@@ -2969,6 +2975,46 @@ impl VmPool {
         Ok(ScratchPlace::Chunks { run, pieces })
     }
 
+    /// Takes back the lent chunks of the `run`-chunk window, within one
+    /// segment below the committed limit, that holds the fewest of them and
+    /// no chunk state holds. Answers whether such a window came free.
+    fn give_back_lent_run(&mut self, engine: &mut dyn DeviceDriver, run: u32) -> Result<bool> {
+        if self.lent.is_empty() || run == 0 {
+            return Ok(false);
+        }
+        let limit = self.committed_phys_limit();
+        let mut best: Option<(usize, u32)> = None;
+        let mut p = 0u32;
+        while p + run <= limit {
+            let seg = p / self.segment_chunks;
+            if seg != (p + run - 1) / self.segment_chunks {
+                p = (seg + 1) * self.segment_chunks;
+                continue;
+            }
+            let mut lent = 0usize;
+            let usable = (p..p + run).all(|phys| match self.table.logical(phys) {
+                Some(l) if self.free_logical.contains(&l) => true,
+                Some(l) if self.lent.contains_key(&l) => {
+                    lent += 1;
+                    true
+                }
+                _ => false,
+            });
+            if usable && lent > 0 && best.is_none_or(|(n, _)| lent < n) {
+                best = Some((lent, p));
+            }
+            p += 1;
+        }
+        let Some((_, start)) = best else {
+            return Ok(false);
+        };
+        let taken: Vec<u32> = (start..start + run)
+            .filter_map(|phys| self.table.logical(phys))
+            .filter(|l| self.lent.contains_key(l))
+            .collect();
+        self.return_lent(engine, &taken)
+    }
+
     fn alloc_contiguous_chunk_run(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -3007,15 +3053,21 @@ impl VmPool {
                 }
                 return Ok(first_logical);
             }
-            if !self.try_commit_more_segments(engine)?
-                && !self.reclaim_until(
-                    engine,
-                    Some(meta.id),
-                    self.committed_phys_limit(),
-                    true,
-                    events,
-                )?
-            {
+            if self.try_commit_more_segments(engine)? {
+                continue;
+            }
+            // A run wants its chunks side by side: take back the lent chunks
+            // of one window whose every other chunk is free.
+            if self.give_back_lent_run(engine, run)? {
+                continue;
+            }
+            if !self.reclaim_until(
+                engine,
+                Some(meta.id),
+                self.committed_phys_limit(),
+                true,
+                events,
+            )? {
                 break;
             }
         }
@@ -4116,6 +4168,37 @@ mod tests {
         assert_eq!(pool.lent.len(), 15);
         // Lent, not reserved: kv still counts them as its room.
         assert_eq!(pool.target_kv_capacity_pages(), kv_before);
+    }
+
+    #[test]
+    fn a_run_takes_back_one_window_of_lent_chunks_side_by_side() {
+        let (mut pool, mut eng) = lending_pool_of(vec![WeightShape {
+            id: ShapeId(10),
+            kind: WeightKind::Expert,
+            slot_bytes: 512,
+            slots_per_chunk: 2,
+            count: 40,
+            floor_slots: 0,
+            name: "routed".into(),
+            seated: None,
+            lendable: 38,
+        }]);
+        pool.boot_weights(&mut eng).unwrap();
+        assert_eq!(pool.lent.len(), 19, "every chunk but the null one is lent");
+        let meta = ShapeMeta {
+            id: ShapeId(0),
+            slots_per_chunk: 2,
+            slot_bytes: 512,
+            pieces: 1,
+        };
+        let mut ev = Vec::new();
+        let first = pool
+            .alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut ev)
+            .unwrap();
+        assert!(ev.is_empty(), "nothing was evicted: {ev:?}");
+        assert_eq!(pool.lent.len(), 17, "only the window's two chunks came back");
+        let phys = pool.table.physical(first).unwrap();
+        assert_eq!(phys % 2, 0, "the run lies in one segment");
     }
 
     #[test]
