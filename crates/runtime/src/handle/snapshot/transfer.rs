@@ -1,15 +1,12 @@
 use super::*;
 
-pub(super) fn direct_domain(engine: usize) -> Option<MemoryDomain> {
-    let domain = scheduler::device_domain(engine);
-    matches!(
-        domain,
-        MemoryDomain::Device {
-            reach: DeviceReach::HostShared,
-            ..
-        }
-    )
-    .then_some(domain)
+pub(super) fn direct_domain(
+    engine: usize,
+    stores: &store_registry::Stores,
+) -> Option<MemoryDomain> {
+    (stores.host.is_none()
+        && (stores.shared.is_some() || stores.kv.lock().host_swap_capacity() == 0))
+        .then(|| scheduler::device_domain(engine))
 }
 
 pub(super) fn page_location(backing: KvPageBacking, device: MemoryDomain) -> (MemoryDomain, u32) {
@@ -122,7 +119,7 @@ pub(super) async fn read_pages(
     backings: &[KvPageBacking],
 ) -> Result<Vec<u8>, HandleError> {
     if let Some(list) = tier_list(stores) {
-        if let Some(device) = direct_domain(engine) {
+        if let Some(device) = direct_domain(engine, stores) {
             let mut bytes = Vec::new();
             for run in
                 backings.chunk_by(|a, b| page_location(*a, device).0 == page_location(*b, device).0)
@@ -242,8 +239,8 @@ pub(super) async fn read_state(
 }
 
 /// The bytes of a set's state on a shared pool (CONTRACT-BC 22): `held`
-/// records, then `pages` rs list or window slots, read directly on host-shared
-/// devices (or from disk), otherwise through temporary host slots. The bytes
+/// records, then `pages` rs list or window slots, read directly without a host
+/// tier (or from disk), otherwise through temporary host slots. The bytes
 /// follow [`RsStore::tier_refs`] order.
 ///
 /// [`RsStore::tier_refs`]: crate::store::rs::RsStore::tier_refs
@@ -253,7 +250,7 @@ async fn read_tier_state(
     held: &[RsSlotId],
     pages: &[RsSlotId],
 ) -> Result<Vec<u8>, HandleError> {
-    if let Some(device) = direct_domain(engine) {
+    if let Some(device) = direct_domain(engine, stores) {
         let runs = {
             let store = stores.rs.lock().unwrap();
             let rows: Vec<_> = held.iter().chain(pages).copied().collect();
@@ -337,4 +334,63 @@ async fn read_tier_state(
     .await;
     stores.rs.lock().unwrap().give_host(scratch);
     read
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_path_depends_on_the_host_tier() {
+    use crate::scheduler::worker::test_lane::TestLane;
+    use crate::store::shared::{SharedPool, Tiers};
+    use ::engine::DeviceReach;
+    use ::engine::chunk::*;
+    use std::sync::{Arc, Mutex};
+
+    let engine = 0;
+    let _lane = TestLane::install(engine);
+    let device = MemoryDomain::Device {
+        ordinal: 0,
+        reach: DeviceReach::Peer,
+    };
+    let kind = SlotKind::List {
+        tokens: 16,
+        rate: 1,
+        window: None,
+    };
+    let mut facts = ChunkFacts {
+        chunk_bytes: 4096,
+        total_chunks: 2,
+        segment_chunks: 2,
+        segments: SegmentFacts {
+            committed: 1,
+            max: 1,
+            growth: Growth::Fixed,
+        },
+        reserved: vec![ReservedRun {
+            what: Reserved::Null,
+            first: 0,
+            chunks: 1,
+        }],
+        shapes: vec![SlotShape {
+            id: ShapeId(0),
+            kind,
+            slot_bytes: 4096,
+            slots_per_chunk: 1,
+            sets_per_working_set: kind.sets_per_working_set(),
+            rows: Vec::new(),
+            pinned: None,
+            role: SlotRole::State,
+        }],
+        ..ChunkFacts::default()
+    };
+    let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 16).unwrap()));
+    let stores = store_registry::shared_stores(&shared, &Tiers::of(&facts).unwrap(), 16, 16);
+    assert_eq!(direct_domain(engine, &stores), Some(device));
+
+    facts.host_chunks = 1;
+    let stores = store_registry::shared_stores(&shared, &Tiers::of(&facts).unwrap(), 16, 16);
+    assert_eq!(direct_domain(engine, &stores), None);
+    let slots = alloc_slots(&stores, 1).unwrap();
+    assert_eq!(stores.kv.lock().host_swap_available(), 0);
+    assert_eq!(direct_domain(engine, &stores), None);
+    free_slots(&stores, slots);
 }

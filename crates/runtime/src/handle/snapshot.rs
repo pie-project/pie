@@ -31,12 +31,12 @@ use crate::store::kv::working_set::KvWorkingSet;
 use crate::store::registry as store_registry;
 use crate::store::rs::working_set::RsWorkingSet;
 use crate::store::rs::{RsExport, RsGeometry, RsSlotId, RsUnits};
-use ::engine::{DeviceReach, MemoryDomain};
+use ::engine::MemoryDomain;
 
 const VERSION: u32 = 2;
 /// Names are file names here, written out in hex.
 pub(crate) const MAX_NAME_BYTES: usize = 100;
-/// Pages read or written at a time, directly on host-shared devices
+/// Pages read or written at a time, directly without a host tier
 /// and through host slots elsewhere.
 const CHUNK_PAGES: usize = 64;
 const SYNCS: usize = 8;
