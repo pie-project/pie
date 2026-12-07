@@ -47,8 +47,7 @@ const KV: &str = "kv";
 const SHARED: &str = "pages";
 
 static STORE: crate::slot::Slot<(PathBuf, u64)> = crate::slot::Slot::new();
-/// One save, load or delete at a time: a page's link count is what says
-/// whether it is still read.
+/// Serialize saves and deletes to preserve the shared pages' link counts.
 static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn configure(dir: PathBuf, budget: u64) {
@@ -108,7 +107,7 @@ mod links {
     }
 
     #[cfg(unix)]
-    pub fn id(_: &Path, meta: &Metadata) -> io::Result<u64> {
+    pub fn id(meta: &Metadata, _: impl FnOnce() -> io::Result<std::fs::File>) -> io::Result<u64> {
         use std::os::unix::fs::MetadataExt;
         Ok(meta.ino())
     }
@@ -124,8 +123,8 @@ mod links {
     }
 
     #[cfg(windows)]
-    pub fn id(path: &Path, _: &Metadata) -> io::Result<u64> {
-        Ok(info(path)?.file_index())
+    pub fn id(_: &Metadata, file: impl FnOnce() -> io::Result<std::fs::File>) -> io::Result<u64> {
+        Ok(winapi_util::file::information(file()?)?.file_index())
     }
 }
 
@@ -265,7 +264,7 @@ fn used(root: &Path) -> std::io::Result<u64> {
             let meta = entry.metadata()?;
             if meta.is_dir() {
                 dirs.push(entry.path());
-            } else if seen.insert(links::id(&entry.path(), &meta)?) {
+            } else if seen.insert(links::id(&meta, || std::fs::File::open(entry.path()))?) {
                 bytes += meta.len();
             }
         }

@@ -45,17 +45,17 @@ pub(in crate::handle) async fn load(
     name: &str,
 ) -> Result<Held, HandleError> {
     let dir = dir_of(tenant, name)?;
-    let busy = BUSY.lock().await;
     let engine = 0;
     let stores = store_registry::get(0, engine);
     if !dir.exists() {
         return Err(no_snapshot(name));
     }
     let d = dir.clone();
-    let (manifest, manifest_bytes): (Manifest, Vec<u8>) = blocking(move || {
-        let bytes = std::fs::read(d.join(MANIFEST))?;
-        let manifest = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-        Ok((manifest, bytes))
+    let (manifest, manifest_bytes, original): (Manifest, String, _) = blocking(move || {
+        let file = std::fs::File::open(d.join(MANIFEST))?;
+        let bytes = std::io::read_to_string(&file)?;
+        let manifest = serde_json::from_str(&bytes).map_err(std::io::Error::other)?;
+        Ok((manifest, bytes, file))
     })
     .await?;
     if manifest.version != VERSION {
@@ -86,10 +86,8 @@ pub(in crate::handle) async fn load(
     } else {
         None
     };
-    let (_busy, mut grant) = match &claim {
+    let mut grant = match &claim {
         Some(claim) => {
-            // Other snapshot operations need not wait for device room.
-            drop(busy);
             let grant = claim
                 .reserve(Demand {
                     kv_pages: u32::try_from(count)
@@ -100,21 +98,9 @@ pub(in crate::handle) async fn load(
                         .map_or(RsUnits::default(), state_units),
                 })
                 .await?;
-            let busy = BUSY.lock().await;
-            if !dir.exists() {
-                return Err(no_snapshot(name));
-            }
-            // The name may have been deleted and saved again while we waited.
-            let d = dir.clone();
-            if blocking(move || std::fs::read(d.join(MANIFEST))).await? != manifest_bytes {
-                return Err(HandleError::new(
-                    client_api::HandleErrorCode::InUse,
-                    format!("snapshot `{name}` changed while waiting for device room"),
-                ));
-            }
-            (busy, Some(grant))
+            Some(grant)
         }
-        None => (busy, None),
+        None => None,
     };
     let slots: Vec<KvPageBacking> = match &mut grant {
         Some(grant) => grant
@@ -175,11 +161,26 @@ pub(in crate::handle) async fn load(
         let hashes = std::fs::read(d.join(TOKENS))?;
         let hashes = token_hashes(&hashes, n)
             .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))?;
-        Ok((hashes, std::fs::read(d.join(STATE))?))
+        let state = std::fs::read(d.join(STATE))?;
+        let current = std::fs::File::open(d.join(MANIFEST))?;
+        let bytes = std::io::read_to_string(&current)?;
+        // The open original cannot have its identity reused. If neither file
+        // has an identity, the bytes are all we can compare.
+        let unchanged = bytes == manifest_bytes
+            && links::id(&original.metadata()?, || Ok(original)).ok()
+                == links::id(&current.metadata()?, || Ok(current)).ok();
+        Ok((hashes, state, unchanged))
     })
     .await
     {
-        Ok(read) => read,
+        Ok((hashes, state, true)) => (hashes, state),
+        Ok(_) => {
+            free(slots);
+            return Err(HandleError::new(
+                client_api::HandleErrorCode::InUse,
+                format!("snapshot `{name}` changed while loading"),
+            ));
+        }
         Err(error) => {
             free(slots);
             return Err(error);
