@@ -334,9 +334,10 @@ impl BatchScheduler {
                 }
                 break;
             }
-            // While a prompt is taken in, one frame ahead: its next piece
-            // rides the frame after the one in flight, not behind a second
-            // frame formed before that piece was submitted.
+            // While a prompt is taken in beside decoding lanes, one frame
+            // ahead: its next piece rides the frame after the one in flight,
+            // not behind a second frame formed before that piece was
+            // submitted.
             let max_depth = if batch::prompt_in() {
                 1
             } else {
