@@ -726,6 +726,14 @@ pub(crate) fn restore_lanes(
               8 bytes instead of 1408. Unboxing would trade one allocation per request \
               for a 1408-byte memcpy on every shuffle and every Vec regrow"
 )]
+/// Whether the last frame formed carried a prompt row (a member decoding
+/// no lane): a prompt is being taken in, piece by piece.
+static PROMPT_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn prompt_in() -> bool {
+    PROMPT_IN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn build_frame_submission(
     waves: Vec<Vec<Box<PendingRequest>>>,
     limits: SchedulerLimits,
@@ -733,6 +741,10 @@ pub(crate) fn build_frame_submission(
     stats: &SchedulerStats,
 ) -> (FrameFire, Vec<Box<PendingRequest>>) {
     let mut step_groups: Vec<Vec<Box<PendingRequest>>> = Vec::new();
+    PROMPT_IN.store(
+        waves.iter().flatten().any(|req| !decodes(req)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     for wave in waves {
         if wave.is_empty() {
             continue;

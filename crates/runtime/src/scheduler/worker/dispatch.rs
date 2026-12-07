@@ -334,8 +334,15 @@ impl BatchScheduler {
                 }
                 break;
             }
-            let max_depth =
-                frame::configured_dispatch_depth().max(frame_policy.wave_depth() as usize);
+            // While a prompt is taken in, one frame ahead: its next piece
+            // rides the frame after the one in flight, not behind a second
+            // frame formed before that piece was submitted.
+            let max_depth = if batch::prompt_in() {
+                1
+            } else {
+                frame::configured_dispatch_depth()
+            }
+            .max(frame_policy.wave_depth() as usize);
             if in_flight_launches.len() >= max_depth {
                 tracing::debug!(
                     "hold depth in_flight={} depth={}",
