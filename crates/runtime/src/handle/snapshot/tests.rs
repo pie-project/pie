@@ -114,3 +114,107 @@ fn token_hashes_read_back_as_they_were_written() {
     assert!(back[1].is_empty());
     assert!(token_hashes(&bytes[..bytes.len() - 5], 2).is_none());
 }
+
+#[test]
+fn snapshot_path_depends_on_the_host_tier() {
+    use super::transfer::free_slots;
+    use crate::scheduler::worker::test_lane::TestLane;
+    use crate::store::shared::{SharedPool, Tiers};
+    use ::engine::DeviceReach;
+    use ::engine::chunk::*;
+    use std::sync::{Arc, Mutex};
+
+    let engine = 0;
+    let _lane = TestLane::install(engine);
+    let device = MemoryDomain::Device {
+        ordinal: 0,
+        reach: DeviceReach::Peer,
+    };
+    let kind = SlotKind::List {
+        tokens: 16,
+        rate: 1,
+        window: None,
+    };
+    let mut facts = ChunkFacts {
+        chunk_bytes: 4096,
+        total_chunks: 2,
+        segment_chunks: 2,
+        segments: SegmentFacts {
+            committed: 1,
+            max: 1,
+            growth: Growth::Fixed,
+        },
+        reserved: vec![ReservedRun {
+            what: Reserved::Null,
+            first: 0,
+            chunks: 1,
+        }],
+        shapes: vec![SlotShape {
+            id: ShapeId(0),
+            kind,
+            slot_bytes: 4096,
+            slots_per_chunk: 1,
+            sets_per_working_set: kind.sets_per_working_set(),
+            rows: Vec::new(),
+            pinned: None,
+            role: SlotRole::State,
+        }],
+        ..ChunkFacts::default()
+    };
+    let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 16).unwrap()));
+    let stores = store_registry::shared_stores(&shared, &Tiers::of(&facts).unwrap(), 16, 16);
+    assert_eq!(direct_domain(engine, &stores), Some(device));
+
+    facts.host_chunks = 1;
+    let stores = store_registry::shared_stores(&shared, &Tiers::of(&facts).unwrap(), 16, 16);
+    assert_eq!(direct_domain(engine, &stores), None);
+    let slots = alloc_slots(&stores, 1).unwrap();
+    assert_eq!(stores.kv.lock().host_swap_available(), 0);
+    assert_eq!(direct_domain(engine, &stores), None);
+    free_slots(&stores, slots);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn snapshot_load_refuses_when_device_room_stays_held() {
+    use std::{sync::Arc, time::Duration};
+
+    use super::load::LoadClaim;
+    use crate::planner::{self, Demand, ResidencyPlanner};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = store_registry::register_model_with_swap(16, &[4], &[8], &[0], &[], &[0]);
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(planner::RegistryPool::new(
+        model, 0, false,
+    ))));
+    planner.arm_drain_task();
+    let owner = ProcessId::new_v4();
+    planner.register(owner);
+    planner.note_admitted(owner);
+    let demand = Demand {
+        kv_pages: 4,
+        ..Demand::default()
+    };
+    let held = planner.grant_now(owner, demand).unwrap();
+    let fire = planner.fire_in_flight(owner);
+    let holder = ProcessId::new_v4();
+    planner.register(holder);
+    let claim = LoadClaim(planner.clone(), holder);
+    let result = tokio::time::timeout(Duration::from_secs(7), claim.reserve(demand)).await;
+    let queue_empty = planner.diagnostics().queue.is_empty();
+    drop(claim);
+    let unregistered = !planner.registered(holder);
+    drop(fire);
+    drop(held);
+    let room_returned = planner.grant_now(owner, demand).is_some();
+    planner.unregister(owner);
+
+    let error = result
+        .expect("a snapshot load must not wait forever")
+        .expect_err("the device has no room");
+    assert_eq!(error.code, client_api::HandleErrorCode::Quota);
+    assert_eq!(
+        error.message,
+        "snapshot load timed out waiting for device room"
+    );
+    assert!(queue_empty && unregistered && room_returned);
+}

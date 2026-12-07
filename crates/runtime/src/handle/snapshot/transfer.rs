@@ -106,7 +106,7 @@ async fn read_tier_pages(
     read
 }
 
-fn free_slots(stores: &store_registry::Stores, slots: Vec<u32>) {
+pub(super) fn free_slots(stores: &store_registry::Stores, slots: Vec<u32>) {
     store_registry::with_kv_lock(&stores.kv, "snapshot-host", |kv| {
         kv.free_host_slots(slots.into_iter().map(HostKvSlotId).collect())
     });
@@ -334,63 +334,4 @@ async fn read_tier_state(
     .await;
     stores.rs.lock().unwrap().give_host(scratch);
     read
-}
-
-#[cfg(test)]
-#[test]
-fn snapshot_path_depends_on_the_host_tier() {
-    use crate::scheduler::worker::test_lane::TestLane;
-    use crate::store::shared::{SharedPool, Tiers};
-    use ::engine::DeviceReach;
-    use ::engine::chunk::*;
-    use std::sync::{Arc, Mutex};
-
-    let engine = 0;
-    let _lane = TestLane::install(engine);
-    let device = MemoryDomain::Device {
-        ordinal: 0,
-        reach: DeviceReach::Peer,
-    };
-    let kind = SlotKind::List {
-        tokens: 16,
-        rate: 1,
-        window: None,
-    };
-    let mut facts = ChunkFacts {
-        chunk_bytes: 4096,
-        total_chunks: 2,
-        segment_chunks: 2,
-        segments: SegmentFacts {
-            committed: 1,
-            max: 1,
-            growth: Growth::Fixed,
-        },
-        reserved: vec![ReservedRun {
-            what: Reserved::Null,
-            first: 0,
-            chunks: 1,
-        }],
-        shapes: vec![SlotShape {
-            id: ShapeId(0),
-            kind,
-            slot_bytes: 4096,
-            slots_per_chunk: 1,
-            sets_per_working_set: kind.sets_per_working_set(),
-            rows: Vec::new(),
-            pinned: None,
-            role: SlotRole::State,
-        }],
-        ..ChunkFacts::default()
-    };
-    let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 16).unwrap()));
-    let stores = store_registry::shared_stores(&shared, &Tiers::of(&facts).unwrap(), 16, 16);
-    assert_eq!(direct_domain(engine, &stores), Some(device));
-
-    facts.host_chunks = 1;
-    let stores = store_registry::shared_stores(&shared, &Tiers::of(&facts).unwrap(), 16, 16);
-    assert_eq!(direct_domain(engine, &stores), None);
-    let slots = alloc_slots(&stores, 1).unwrap();
-    assert_eq!(stores.kv.lock().host_swap_available(), 0);
-    assert_eq!(direct_domain(engine, &stores), None);
-    free_slots(&stores, slots);
 }

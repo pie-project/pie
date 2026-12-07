@@ -1,7 +1,10 @@
 use super::*;
 use crate::planner::{self, Acquired, AllocationGrant, Demand, ResidencyPlanner};
 
-struct LoadClaim(std::sync::Arc<ResidencyPlanner>, ProcessId);
+pub(super) struct LoadClaim(
+    pub(super) std::sync::Arc<ResidencyPlanner>,
+    pub(super) ProcessId,
+);
 
 impl Drop for LoadClaim {
     fn drop(&mut self) {
@@ -10,7 +13,7 @@ impl Drop for LoadClaim {
 }
 
 impl LoadClaim {
-    async fn reserve(&self, demand: Demand) -> Result<AllocationGrant, HandleError> {
+    pub(super) async fn reserve(&self, demand: Demand) -> Result<AllocationGrant, HandleError> {
         let acquiring = async {
             loop {
                 match self.0.acquire(self.1, self.1, demand).await {
@@ -338,47 +341,4 @@ async fn load_state(
         *grant.lend_rs() = Default::default();
     }
     Ok(RsWorkingSet::new(0, engine, id, geom))
-}
-
-#[cfg(test)]
-#[tokio::test(flavor = "current_thread")]
-async fn snapshot_load_refuses_when_device_room_stays_held() {
-    use std::{sync::Arc, time::Duration};
-
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let model = store_registry::register_model_with_swap(16, &[4], &[8], &[0], &[], &[0]);
-    let planner = Arc::new(ResidencyPlanner::new(Arc::new(planner::RegistryPool::new(
-        model, 0, false,
-    ))));
-    planner.arm_drain_task();
-    let owner = ProcessId::new_v4();
-    planner.register(owner);
-    planner.note_admitted(owner);
-    let demand = Demand {
-        kv_pages: 4,
-        ..Demand::default()
-    };
-    let held = planner.grant_now(owner, demand).unwrap();
-    let fire = planner.fire_in_flight(owner);
-    let holder = ProcessId::new_v4();
-    planner.register(holder);
-    let claim = LoadClaim(planner.clone(), holder);
-    let result = tokio::time::timeout(Duration::from_secs(7), claim.reserve(demand)).await;
-    let queue_empty = planner.diagnostics().queue.is_empty();
-    drop(claim);
-    let unregistered = !planner.registered(holder);
-    drop(fire);
-    drop(held);
-    let room_returned = planner.grant_now(owner, demand).is_some();
-    planner.unregister(owner);
-
-    let error = result
-        .expect("a snapshot load must not wait forever")
-        .expect_err("the device has no room");
-    assert_eq!(error.code, client_api::HandleErrorCode::Quota);
-    assert_eq!(
-        error.message,
-        "snapshot load timed out waiting for device room"
-    );
-    assert!(queue_empty && unregistered && room_returned);
 }
