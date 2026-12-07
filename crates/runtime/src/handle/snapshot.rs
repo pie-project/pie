@@ -36,8 +36,8 @@ use ::engine::{DeviceReach, MemoryDomain};
 const VERSION: u32 = 2;
 /// Names are file names here, written out in hex.
 pub(crate) const MAX_NAME_BYTES: usize = 100;
-/// Pages read or written at a time: each passes through host slots of the
-/// tier live moves use.
+/// Pages read or written at a time, directly on host-shared devices
+/// and through host slots elsewhere.
 const CHUNK_PAGES: usize = 64;
 const SYNCS: usize = 8;
 const MANIFEST: &str = "manifest.json";
@@ -314,8 +314,8 @@ fn token_hashes(mut bytes: &[u8], pages: usize) -> Option<Vec<Vec<Option<Hash256
 
 /// Keeps `held` under `name`. It stays as it was.
 pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value, HandleError> {
-    let _busy = BUSY.lock().await;
     held.claim().await.map_err(HandleError::moving)?;
+    let _busy = BUSY.lock().await;
     let result = save_claimed(held, tenant, name).await;
     held.unclaim();
     result
