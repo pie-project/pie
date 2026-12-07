@@ -283,6 +283,56 @@ pub fn select_bf16_tiled(
     if hopper_wgmma() && !table.streams() && per >= BF16_WSGEMM_FROM && (0..=6).contains(&code) {
         let order = route_order_sliced(ctx, op, routes, &fan, experts, 128, true, share)?;
         let cols = if glu.is_some() { 128 } else { 256 };
+        // The weight rows by TMA where the bank (or the table's window) maps:
+        // the same grid, epilogue and output (`kernel.moe.select_bf16_tma`;
+        // off, the copy-fed kernel below takes them).
+        if ctx.tuning().moe_select_bf16_tma()
+            && let Ok((map_base, map_rows)) =
+                super::select_fp8::map_window(op, table, bank, experts * bank_rows, 2 * x.width)
+        {
+            use crate::kernels_cuda::linear::gemm_sm100::{Map, encode};
+            use cudarc::driver::sys as dr;
+            let map_w = encode(Map {
+                ptr: map_base,
+                ty: dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+                dims: [x.width, map_rows, 0],
+                strides: [2 * u64::from(x.width), 0],
+                boxes: [64, 128, 1],
+                swizzle: dr::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+            })?;
+            ctx.fire(
+                op,
+                Fire::at(kernel(
+                    SELECT_SM90,
+                    &format!("::pie::linear::moe_select_bf16_wstma<{WS_STAGES}, {code}>"),
+                ))
+                .apply(
+                    Launch::grid([order.work_cap, y.width.div_ceil(cols), 1], [384, 1, 1])
+                        .smem(WS_STAGES * 49152 + 1024 + 128),
+                ),
+                &[
+                    ArgValue::of(&map_w),
+                    x.arg(),
+                    ArgValue::Ptr(order.order),
+                    ArgValue::Ptr(order.offsets),
+                    ArgValue::Ptr(order.work),
+                    ArgValue::Ptr(bank),
+                    ArgValue::Ptr(0),
+                    y.arg(),
+                    act_div.arg(),
+                    n.arg(),
+                    k.arg(),
+                    stated(op, experts)?.arg(),
+                    inter.arg(),
+                    limit.arg(),
+                    alpha.arg(),
+                    ArgValue::Ptr(table.at()),
+                    ArgValue::Ptr(map_base),
+                    ArgValue::Ptr(u64::from(map_rows) * 2 * u64::from(x.width)),
+                ],
+            )?;
+            return Ok(true);
+        }
         ctx.fire(
             op,
             Fire::at(kernel(

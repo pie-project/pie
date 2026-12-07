@@ -1020,6 +1020,211 @@ __device__ __forceinline__ void tma(void* dst, unsigned long long* bar, const Tm
 
 }
 
+/// `moe_select_bf16_wsgemm` with its weight rows landed by TMA (`map_w`: the
+/// bank's bf16 rows, `k` wide, 64-element by 128-row boxes, 128B-swizzled,
+/// over the bank or a table's window `window_bytes` long; a plane outside it
+/// copied as the copy-fed kernel copies it) and the gathered route rows
+/// tracked by the stage's mbarrier (cp.async arrivals), so no producer thread
+/// waits on its own copies. Same grid, shared memory, epilogue and output as
+/// `moe_select_bf16_wsgemm`.
+template <int kStages, int kGlu>
+__global__ void __launch_bounds__(384, 1) moe_select_bf16_wstma(
+    const __grid_constant__ wgfp8tma::TmaMap map_w, const bf16* __restrict__ act, const i32* __restrict__ order, const i32* __restrict__ offsets,
+    const i32* __restrict__ work, const bf16* __restrict__ weight, const bf16* __restrict__ bias,
+    bf16* __restrict__ out, int act_div, int n, int k, int num_experts, int inter, float limit,
+    float galpha, const u64* __restrict__ expert_table, u64 window, u64 window_bytes) {
+    // A GLU's gate and up rows side by side; relu^2 (6) is no GLU, its rows as they are.
+    constexpr bool kGated = kGlu != 0 && kGlu != 6;
+    constexpr int kSlice = 128;
+    constexpr int kA = kSlice * 128;   // 128 routes x 64 bf16
+    constexpr int kB = 256 * 128;      // 256 weight rows x 64 bf16
+    constexpr int kStage = kA + kB;
+
+    if (static_cast<int>(blockIdx.x) >= offsets[num_experts + 1]) return;
+    const int item = work[blockIdx.x];
+    const int expert = item >> 16;
+    const int begin = offsets[expert] + (item & 0xFFFF) * kSlice;
+    const int count = min(offsets[expert + 1] - begin, kSlice);
+    if (count <= 0) return;
+
+    extern __shared__ uint4 wstma_smem[];
+    const unsigned base = static_cast<unsigned>(__cvta_generic_to_shared(wstma_smem));
+    u8* ring = reinterpret_cast<u8*>(wstma_smem) + ((1024u - (base & 1023u)) & 1023u);
+    unsigned long long* full = reinterpret_cast<unsigned long long*>(ring + kStages * kStage);
+    unsigned long long* empty = full + kStages;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wg = tid >> 7;
+    const int steps = k >> 6;
+    // The CTA's first output column: 128 GLU columns, or 256 rows.
+    const int col0 = static_cast<int>(blockIdx.y) * (kGated ? 128 : 256);
+    if (tid == 0) {
+        for (int s = 0; s < kStages; ++s) {
+            // The producer's 128 threads' route-row copies and the weight boxes' bytes.
+            wgbf16gemm::bar_init(full + s, 129);
+            wgbf16gemm::bar_init(empty + s, 8);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    __syncthreads();
+
+    if (wg == 0) {
+        // The producer: its rows of each stage, gathered.
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+        // The expert's first row in the map: its table entry past the window,
+        // or `expert n` in the bank. An entry outside the window (a plane
+        // still read where it lies) has its rows copied as the copy-fed
+        // kernel copies them.
+        const bf16* w_e = expert_plane(weight, static_cast<long long>(n) * k, expert_table, 1, 0, expert);
+        const u64 w_at = reinterpret_cast<u64>(w_e);
+        const u64 w_bytes = 2ull * static_cast<u64>(n) * static_cast<u64>(k);
+        const bool by_tma = expert_table == nullptr ||
+            (w_at >= window && w_at - window + w_bytes <= window_bytes && (w_at - window) % (2ull * k) == 0);
+        const int wrow = static_cast<int>(expert_row(expert_table, 1, 0, expert, n, window, 2ll * k));
+        const bf16* bsrc[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int r = (tid + 128 * j) >> 3;
+            const int row = kGated ? (r < 128 ? col0 + r : inter + col0 + (r - 128)) : col0 + r;
+            const int clamp = kGated ? (r < 128 ? min(row, inter - 1) : min(row, 2 * inter - 1)) : min(row, n - 1);
+            bsrc[j] = w_e + static_cast<long long>(clamp) * k;
+        }
+        // The CTA's two 128-row weight boxes: a GLU's gate rows and their up
+        // rows, else 256 consecutive rows. Rows past the plane read what lies
+        // there; their columns are never stored.
+        const int b0 = wrow + col0;
+        const int b1 = kGated ? wrow + inter + col0 : wrow + col0 + 128;
+        const bf16* asrc[8];
+        int alive[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = (tid + 128 * j) >> 3;
+            alive[j] = r < count;
+            asrc[j] = act + static_cast<long long>(alive[j] ? order[begin + r] / act_div : 0) * k;
+        }
+        for (int kb = 0; kb < steps; ++kb) {
+            const int s = kb % kStages;
+            if (kb >= kStages) wgbf16gemm::bar_wait(empty + s, ((kb / kStages) - 1) & 1);
+            u8* st = ring + s * kStage;
+            const int k0 = kb * 64;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int u = tid + 128 * j, r = u >> 3, q = u & 7;
+                const unsigned at = wgfp8tma::saddr(st + r * 128 + ((q ^ (r & 7)) << 4));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(at),
+                             "l"(asrc[j] + k0 + q * 8), "r"(alive[j] ? 16 : 0));
+            }
+            if (!by_tma) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int u = tid + 128 * j, r = u >> 3, q = u & 7;
+                    const unsigned at = wgfp8tma::saddr(st + kA + r * 128 + ((q ^ (r & 7)) << 4));
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(at), "l"(bsrc[j] + k0 + q * 8));
+                }
+            }
+            wgfp8tma::landed(full + s);
+            if (tid == 0) {
+                if (by_tma) {
+                    wgfp8tma::expect(full + s, kB);
+                    wgfp8tma::tma(st + kA, full + s, &map_w, k0, b0);
+                    wgfp8tma::tma(st + kA + 16384, full + s, &map_w, k0, b1);
+                } else {
+                    wgbf16gemm::bar_arrive(full + s);
+                }
+            }
+        }
+        return;
+    }
+
+    // The consumers: warpgroup `c` takes routes 64 c .. 64 c + 63.
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+    const int c_wg = wg - 1;
+    const int lt = tid & 127, warp = lt >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    // A slice's last part may hold 64 routes or fewer: the second warpgroup
+    // has none, and only keeps the stages' hand-back in step.
+    if (c_wg * 64 >= count) {
+        for (int kb = 0; kb < steps; ++kb) {
+            wgbf16gemm::bar_wait(full + kb % kStages, (kb / kStages) & 1);
+            if (kb > 0 && lane == 0) wgbf16gemm::bar_arrive(empty + (kb - 1) % kStages);
+        }
+        return;
+    }
+    float acc[128];
+#pragma unroll
+    for (int i = 0; i < 128; ++i) acc[i] = 0.f;
+    for (int kb = 0; kb < steps; ++kb) {
+        const int s = kb % kStages;
+        wgbf16gemm::bar_wait(full + s, (kb / kStages) & 1);
+        // The cp.async route rows, seen by the MMAs' async proxy.
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        const u8* st = ring + s * kStage;
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            wgbf16gemm::mma(acc, wgfp8::desc(st + c_wg * 64 * 128 + kk * 32), wgfp8::desc(st + kA + kk * 32));
+        }
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+        // The stage before is read: hand it back.
+        if (kb > 0 && lane == 0) wgbf16gemm::bar_arrive(empty + (kb - 1) % kStages);
+    }
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+
+    // An expert's bias (a GLU's gate rows, then its up rows), where it has one.
+    const bf16* b_e = bias != nullptr ? bias + static_cast<long long>(expert) * n : nullptr;
+    // acc[4 j + q]: route row 16 warp + g (+ 8 for q >= 2) of the
+    // warpgroup's 64, column 8 j + 2 c (+ 1 for odd q) of the 256.
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = c_wg * 64 + 16 * warp + g + 8 * h;
+        if (r >= count) continue;
+        const long long route = order[begin + r];
+        if constexpr (kGated) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int col = col0 + 8 * j + 2 * c;
+                if (col >= inter) continue;
+                float bg0 = 0.f, bg1 = 0.f, bu0 = 0.f, bu1 = 0.f;
+                if (b_e != nullptr) {
+                    bg0 = bf16_to_f32(b_e[col]);
+                    bu0 = bf16_to_f32(b_e[inter + col]);
+                    if (col + 1 < inter) {
+                        bg1 = bf16_to_f32(b_e[col + 1]);
+                        bu1 = bf16_to_f32(b_e[inter + col + 1]);
+                    }
+                }
+                const float o0 = act::glu<kGlu>(acc[4 * j + 2 * h] + bg0, acc[4 * (j + 16) + 2 * h] + bu0, limit, galpha);
+                const float o1 = act::glu<kGlu>(acc[4 * j + 2 * h + 1] + bg1, acc[4 * (j + 16) + 2 * h + 1] + bu1, limit, galpha);
+                bf16* o = out + route * inter + col;
+                if (col + 1 < inter) {
+                    *reinterpret_cast<unsigned*>(o) = pack_bf16x2(o0, o1);
+                } else {
+                    o[0] = f32_to_bf16(o0);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const int col = col0 + 8 * j + 2 * c;
+                if (col >= n) continue;
+                const float b0 = b_e != nullptr ? bf16_to_f32(b_e[col]) : 0.f;
+                const float b1 = b_e != nullptr && col + 1 < n ? bf16_to_f32(b_e[col + 1]) : 0.f;
+                bf16* o = out + route * n + col;
+                float v0 = acc[4 * j + 2 * h] + b0, v1 = acc[4 * j + 2 * h + 1] + b1;
+                if constexpr (kGlu == 6) {
+                    v0 = fmaxf(v0, 0.f) * fmaxf(v0, 0.f);
+                    v1 = fmaxf(v1, 0.f) * fmaxf(v1, 0.f);
+                }
+                if (col + 1 < n) {
+                    *reinterpret_cast<unsigned*>(o) = pack_bf16x2(v0, v1);
+                } else {
+                    o[0] = f32_to_bf16(v0);
+                }
+            }
+        }
+    }
+}
+
 template <int kR>
 __global__ void __launch_bounds__(128) moe_select_fp8a8_wgtma(
     const __grid_constant__ wgfp8tma::TmaMap map_w, const u8* __restrict__ xq,

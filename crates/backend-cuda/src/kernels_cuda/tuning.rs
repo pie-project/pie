@@ -148,6 +148,13 @@ pub struct MoeEvenWavesFrom(pub u32);
 #[decision(id = "kernel.moe.routes_sized", flag, default = false, tune = search)]
 pub struct MoeRoutesSized;
 
+/// Whether a prefill's bf16 select on Hopper lands its weight rows by TMA
+/// (`moe_select_bf16_wstma`) rather than by its producer's copies
+/// (`moe_select_bf16_wsgemm`): the same grid, epilogue and output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "kernel.moe.select_bf16_tma", flag, default = true, tune = search)]
+pub struct MoeSelectBf16Tma;
+
 /// The most tokens a routed MLP's normed gather (Muse Spark's routes, each
 /// normed under its scale before the weighted sum) takes with eight routes in
 /// flight a round rather than two: a decode's few row blocks leave the
@@ -1044,6 +1051,7 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeW4a4FusedLayout>()
         .add::<MoeEvenWavesFrom>()
         .add::<MoeRoutesSized>()
+        .add::<MoeSelectBf16Tma>()
         .add::<MoeGatherAheadUntil>()
         .add::<AttnQkvRowsFrom>()
         .add::<SsmKdaStepFused>()
@@ -1354,6 +1362,7 @@ tuning! {
     moe_w4a4_fused_layout: bool = false, on MoeW4a4FusedLayout;
     moe_even_waves_from: u32 = 0, get MoeEvenWavesFrom;
     moe_routes_sized: bool = false, on MoeRoutesSized;
+    moe_select_bf16_tma: bool = true, on MoeSelectBf16Tma;
     moe_gather_ahead_until: u32 = 0, get MoeGatherAheadUntil;
     qkv_rows_from: u32 = 64, get AttnQkvRowsFrom;
     ssm_kda_step_fused: bool = false, on SsmKdaStepFused;
