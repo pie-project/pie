@@ -73,6 +73,11 @@ pub(in crate::handle) async fn load(
     let count = manifest.pages.len();
     let tier = tier_list(&stores);
     let device = direct_domain(engine);
+    if device.is_some() && tier.is_none() {
+        return Err(HandleError::invalid(
+            "snapshot load needs a shared device pool",
+        ));
+    }
     let claim = if device.is_some() {
         let planner = planner::planner_for(0, engine)
             .ok_or_else(|| HandleError::invalid("no device planner for snapshot load"))?;
