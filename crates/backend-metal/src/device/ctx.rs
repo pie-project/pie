@@ -1155,6 +1155,21 @@ impl Context {
         self.host_service
             .get()
             .and_then(super::host_service::HostService::fault)
+            .or_else(|| self.await_gave_up())
+    }
+
+    /// An await on the landed word that gave up on a host half that never
+    /// landed (`host_await` marks the word's second slot with its value).
+    #[allow(unsafe_code)]
+    fn await_gave_up(&self) -> Option<String> {
+        let word = self.host_landed.get()?;
+        let at = word.host_span(4, 4).ok()?.cast::<u32>();
+        // SAFETY: the context's live landed word; the GPU writes its second
+        // slot only through a system-coherent store.
+        let value = unsafe { std::ptr::read_volatile(at.as_ptr()) };
+        (value != 0).then(|| {
+            format!("the GPU gave up awaiting landing {value}: its host half never landed")
+        })
     }
 
     /// Allocates a monotonic `MTLSharedEvent` for collective staging sync on

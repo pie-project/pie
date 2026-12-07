@@ -149,6 +149,14 @@ constexpr constant thread_scope host_scope = static_cast<thread_scope>(__METAL_M
 // system-coherent pointer in under a microsecond. The buffer is never ended
 // for the host: the work after this runs the moment the host's half lands.
 // `after` orders it behind the publish its host half answers.
+//
+// A host half that never lands (its process killed, a lost exchange) must
+// not hold the GPU forever: a spinning kernel keeps the process from exiting
+// and its memory wired until the machine restarts. Past `AWAIT_SPINS` turns
+// (~30 s at ~250 ns a turn on M5 Max) the await gives up and marks
+// `landed[1]`, which fails the fire on the host.
+constant uint AWAIT_SPINS = 1u << 27;
+
 [[kernel]] void host_await(
     const device uint* after [[buffer(0)]],
     volatile coherent(system) device uint* landed [[buffer(1)]],
@@ -158,7 +166,12 @@ constexpr constant thread_scope host_scope = static_cast<thread_scope>(__METAL_M
   if (i != 0) {
     return;
   }
+  uint spins = 0;
   while (int(landed[0] - value) < 0) {
+    if (++spins == AWAIT_SPINS) {
+      landed[1] = max(value, 1u);
+      break;
+    }
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
   }
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
