@@ -415,12 +415,13 @@ impl Port {
                     .get(client::props::MAX_TOKENS)
                     .and_then(|v| v.as_u64())
                     .and_then(|v| u32::try_from(v).ok());
+                let prompt_tokens = arrival_prompt_tokens(&arrival.props);
                 host.arrived(
                     &id.to_string(),
                     session.clone(),
                     Some(arrival.tenant),
                     Some(WORKER.to_string()),
-                    None,
+                    prompt_tokens,
                     max_tokens,
                     hints(&arrival.props),
                     0,
@@ -720,6 +721,12 @@ impl Port {
             "pie/starts-spread",
             Some(Value::Boolean(spread)),
         );
+        let state = crate::planner::lane_state_pages().saturating_mul(page);
+        self.host.attr(
+            Subject::Worker(WORKER.to_string()),
+            "pie/lane-state-tokens",
+            Some(Value::Int(i64::try_from(state).unwrap_or(i64::MAX))),
+        );
         self.host.put_worker(
             WORKER,
             false,
@@ -877,6 +884,18 @@ impl Port {
 
 /// A port with no stores behind it, for tests that run a built-in policy
 /// over reports and read what it committed from the installed tables.
+
+/// A request's prompt length as its props state it before the inferlet
+/// runs: its token ids counted, else its text at about four bytes a token.
+fn arrival_prompt_tokens(props: &Props) -> Option<u32> {
+    if let Some(ids) = client::props::prompt_tokens(props) {
+        return u32::try_from(ids.len()).ok();
+    }
+    [client::props::RAW_PROMPT, client::props::PROMPT]
+        .iter()
+        .find_map(|name| props.get(*name).and_then(|v| v.as_str()))
+        .map(|text| (text.len() as f64 * client::props::TOKENS_PER_BYTE).ceil() as u32)
+}
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;

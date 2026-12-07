@@ -1942,6 +1942,20 @@ impl ResidencyPlanner {
         (lanes, host_total == 0 && rs_host_total.is_zero())
     }
 
+    /// The device pages one lane's state takes beside its kv in a shared
+    /// pool (a record), 0 where the pool keeps none: what a policy adds to
+    /// a request's own tokens while no lane has finished to learn from.
+    pub fn lane_state_pages(&self) -> u64 {
+        let (_, rs_total) = self.port.rs_stats();
+        if rs_total.slots == 0 {
+            return 0;
+        }
+        u64::from(self.port.rs_as_pages(RsUnits {
+            slots: 1,
+            ..RsUnits::default()
+        }))
+    }
+
     /// Queues the restore of a parked `pid` because a message for it is on
     /// its way. It stays idle until it reads the message, so a process
     /// restored early remains the first victim and never pins pages.
