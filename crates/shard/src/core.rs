@@ -303,6 +303,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                         return Err(e);
                     }
                 };
+                if binding.geometry == eta_ir::registry::GeometryClass::DeviceGeometry {
+                    self.vm_pool.note_device_geometry(bound.id);
+                }
                 self.vm_pool.track_instance(bound.id, guard);
                 Ok(ApplyResult::BoundInstance(bound))
             }
@@ -750,6 +753,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             .verify(&engine::wire::ShardHandshake::default())?;
         self.install_sinks();
         self.multi_shard = plan.coord.pp_size > 1 || plan.coord.tp_size > 1;
+        self.vm_pool.bar_kv_moves(self.multi_shard);
         plan.request.residency.device.budget =
             self.own_budget(plan.request.residency.device.budget);
         if let Some(ckpt) = &self.checkpoint_override {

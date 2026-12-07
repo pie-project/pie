@@ -2,7 +2,7 @@
 //! Phase 0b / Rev 7 §2.4 logical VM `Pin`/`Unpin` contract and shard-local
 //! OS-pressure memory governor over any [`DeviceDriver`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::chunk::{
@@ -283,6 +283,17 @@ pub struct VmPool {
     kv_pages: Vec<Option<PageState>>,
     kv_live_count: usize,
     pinned_kv_count: u32,
+    /// Kv pages stay in the slots they were given ([`Self::bar_kv_moves`]).
+    kv_moves_barred: bool,
+    /// Instances bound whose programs compute their geometry on the device:
+    /// each keeps page lists there, by device slot, across fires.
+    device_geometry: HashSet<InstanceId>,
+    /// A step's records are growing: the steps of its frame before it are
+    /// translated already, to the slots their pages had.
+    growing_records: bool,
+    /// Kv chunks emptied into the others' free slots
+    /// ([`Self::relocate_kv_chunk`]).
+    kv_chunks_relocated: u64,
     pages: HashMap<(PageKind, u32), PageState>,
     droppable_lru: BTreeSet<(u64, PageKind, u32)>,
     preserve_lru: BTreeSet<(u64, PageKind, u32)>,
@@ -378,6 +389,10 @@ impl VmPool {
             kv_pages: Vec::new(),
             kv_live_count: 0,
             pinned_kv_count: 0,
+            kv_moves_barred: false,
+            device_geometry: HashSet::new(),
+            growing_records: false,
+            kv_chunks_relocated: 0,
             pages: HashMap::new(),
             droppable_lru: BTreeSet::new(),
             preserve_lru: BTreeSet::new(),
@@ -1389,6 +1404,196 @@ impl VmPool {
         Some(slot)
     }
 
+    /// Kv pages stay in the slots they were given: a pool one of several
+    /// shards (a stage's or a rank's), whose steps are resolved to device
+    /// slots before the fire that carries them.
+    pub fn bar_kv_moves(&mut self, barred: bool) {
+        self.kv_moves_barred = barred;
+    }
+
+    /// `id` is bound to a program that computes its geometry on the device.
+    pub fn note_device_geometry(&mut self, id: InstanceId) {
+        self.device_geometry.insert(id);
+    }
+
+    /// Kv chunks emptied into the others' free slots so far.
+    #[must_use]
+    pub fn kv_chunks_relocated(&self) -> u64 {
+        self.kv_chunks_relocated
+    }
+
+    /// Whether a live kv page may be moved to another device slot now. Only
+    /// the pool holds a page's slot (a fire's tables are translated as it
+    /// is submitted, [`Self::translate_step`]), but for: another shard of
+    /// its group, a program that keeps page lists on the device, and the
+    /// steps of the frame being translated.
+    fn kv_pages_may_move(&self) -> bool {
+        self.supports_tiers
+            && !self.kv_moves_barred
+            && !self.growing_records
+            && self.device_geometry.is_empty()
+    }
+
+    /// Empties kv chunk `victim` into free slots of the other kv chunks
+    /// below `limit`, on the device, and gives the chunk back: its live
+    /// pages, pinned ones too, keep their ids and what they hold, at new
+    /// slots. The copy is ordered on the engine's stream behind every fire
+    /// submitted and ahead of every later one, so a fire in flight reads
+    /// and writes the old slots and the next one the new. `false`, with
+    /// nothing moved, where the others have not the room.
+    fn relocate_kv_chunk(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        victim: u32,
+        limit: u32,
+    ) -> Result<bool> {
+        let Some(kv) = self.kv_shape else {
+            return Ok(false);
+        };
+        let spc = kv.slots_per_chunk.max(1);
+        let Some(live) = self
+            .open_chunks
+            .get(&victim)
+            .filter(|chunk| chunk.shape == kv.id && chunk.pinned_run.is_none())
+            .map(|chunk| chunk.slots_per_chunk as usize - chunk.free_indices.len())
+        else {
+            return Ok(false);
+        };
+        let moved: Vec<(u32, PageState, u32)> = self
+            .kv_pages
+            .iter()
+            .enumerate()
+            .filter_map(|(id, state)| {
+                let state = (*state)?;
+                let slot = match state {
+                    PageState::Pinned { device_slot }
+                    | PageState::UnpinnedResident { device_slot, .. } => device_slot,
+                    PageState::Swapped { .. } => return None,
+                };
+                (slot / spc == victim).then_some((id as u32, state, slot))
+            })
+            .collect();
+        // Every live slot of it is a kv page the pool knows: one that is
+        // not (a slot taken and not yet stated) stays where it is.
+        if moved.len() != live {
+            return Ok(false);
+        }
+        let room: usize = self.non_full_chunks.get(&kv.id).map_or(0, |set| {
+            set.iter()
+                .filter(|&&l| l != victim && self.table.physical(l).is_some_and(|p| p < limit))
+                .filter_map(|l| self.open_chunks.get(l))
+                .map(|chunk| chunk.free_indices.len())
+                .sum()
+        });
+        if room < live {
+            return Ok(false);
+        }
+        // Out of the chunks a slot is taken from, so none of its own is.
+        let listed = self
+            .non_full_chunks
+            .get_mut(&kv.id)
+            .is_some_and(|set| set.remove(&victim));
+        let mut taken = Vec::with_capacity(live);
+        for _ in 0..live {
+            match self.try_alloc_slot_below(kv, limit) {
+                Some(slot) => taken.push(slot),
+                None => break,
+            }
+        }
+        let copied = if taken.len() == live && live > 0 {
+            engine.copy_kv(&engine::KvCopy {
+                src: self.device_domain,
+                dst: self.device_domain,
+                src_page_ids: moved.iter().map(|&(_, _, slot)| slot).collect(),
+                dst_page_ids: taken.clone(),
+                moves: Vec::new(),
+                windowed: Vec::new(),
+            })
+        } else {
+            Ok(())
+        };
+        if taken.len() != live || copied.is_err() {
+            for slot in taken {
+                self.free_device_slot(kv, slot);
+            }
+            if listed {
+                self.non_full_chunks
+                    .entry(kv.id)
+                    .or_default()
+                    .insert(victim);
+            }
+            return copied.map(|()| false);
+        }
+        for (&(id, state, _), &slot) in moved.iter().zip(&taken) {
+            // Its mode and tick stand, so its place in the eviction order
+            // does too.
+            let state = match state {
+                PageState::Pinned { .. } => PageState::Pinned { device_slot: slot },
+                PageState::UnpinnedResident { mode, tick, .. } => PageState::UnpinnedResident {
+                    device_slot: slot,
+                    mode,
+                    tick,
+                },
+                swapped @ PageState::Swapped { .. } => swapped,
+            };
+            self.page_put(PageKind::Kv, id, state);
+        }
+        for &(_, _, slot) in &moved {
+            self.free_device_slot(kv, slot);
+        }
+        self.kv_chunks_relocated += 1;
+        if self.kv_chunks_relocated <= 8 || self.kv_chunks_relocated.is_power_of_two() {
+            tracing::info!(
+                target: "shard::vm_pool",
+                chunk = victim,
+                pages = live,
+                relocated = self.kv_chunks_relocated,
+                "vm_pool: a kv chunk emptied into the others' free slots"
+            );
+        }
+        Ok(true)
+    }
+
+    /// Frees one whole chunk below `limit` where kv's free slots lie
+    /// scattered over its chunks: the emptiest kv chunk is emptied into the
+    /// others ([`Self::relocate_kv_chunk`]). The runtime counts kv pages as
+    /// if packed, so room it grants a shape that takes whole chunks (a
+    /// state record) is there only once kv is packed.
+    fn free_chunk_by_packing_kv(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        limit: u32,
+    ) -> Result<bool> {
+        if !self.kv_pages_may_move() {
+            return Ok(false);
+        }
+        let Some(kv) = self.kv_shape else {
+            return Ok(false);
+        };
+        let mut victims: Vec<(usize, u32)> = self
+            .non_full_chunks
+            .get(&kv.id)
+            .into_iter()
+            .flatten()
+            .filter(|&&l| self.table.physical(l).is_some_and(|p| p < limit))
+            .filter_map(|&l| {
+                let chunk = self.open_chunks.get(&l)?;
+                chunk
+                    .pinned_run
+                    .is_none()
+                    .then_some((chunk.free_indices.len(), l))
+            })
+            .collect();
+        // The emptiest first: the fewest pages to move.
+        victims.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, victim) in victims.into_iter().take(4) {
+            if self.relocate_kv_chunk(engine, victim, limit)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn alloc_device_slot(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -1411,6 +1616,14 @@ impl VmPool {
             false,
             events,
         )? && let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit())
+        {
+            return Ok(slot);
+        }
+        // No chunk is free, but kv's free slots may add up to one: a shape
+        // that is not kv takes a chunk kv is packed out of.
+        if self.kv_shape.is_some_and(|kv| kv.id != meta.id)
+            && self.free_chunk_by_packing_kv(engine, self.committed_phys_limit())?
+            && let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit())
         {
             return Ok(slot);
         }
@@ -2356,6 +2569,19 @@ impl VmPool {
     /// engine composes a lane's table over its ring as one length, a
     /// snapshot's ring as long as the lane's).
     pub fn grow_step_records(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        step: &Step,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        // No kv page moves for it: the frame's earlier steps are translated.
+        self.growing_records = true;
+        let grown = self.grow_step_records_held(engine, step, events);
+        self.growing_records = false;
+        grown
+    }
+
+    fn grow_step_records_held(
         &mut self,
         engine: &mut dyn DeviceDriver,
         step: &Step,
@@ -3693,6 +3919,7 @@ impl VmPool {
         }
     }
     pub fn release_instance(&mut self, id: InstanceId) {
+        self.device_geometry.remove(&id);
         if let Some(owned) = self.guest_instances.remove(&id) {
             self.free_owned_guest_instance(owned);
         }
@@ -3984,6 +4211,8 @@ mod tests {
     struct MockPoolEngine {
         table: ChunkTable,
         fail_copy: bool,
+        fail_kv_copy: bool,
+        kv_copies: Vec<KvCopy>,
         rungs: Vec<(u32, u32)>,
         residencies: Vec<WeightResidency>,
         released_to: Vec<u32>,
@@ -3993,6 +4222,8 @@ mod tests {
             Self {
                 table: ChunkTable::identity(n),
                 fail_copy: false,
+                fail_kv_copy: false,
+                kv_copies: Vec::new(),
                 rungs: Vec::new(),
                 residencies: Vec::new(),
                 released_to: Vec::new(),
@@ -4034,7 +4265,11 @@ mod tests {
                 Ok(())
             }
         }
-        fn copy_kv(&mut self, _: &KvCopy) -> Result<()> {
+        fn copy_kv(&mut self, copy: &KvCopy) -> Result<()> {
+            if self.fail_kv_copy {
+                return Err(Error::Device("injected".into()));
+            }
+            self.kv_copies.push(copy.clone());
             Ok(())
         }
         fn settle_copies(&mut self) -> Result<()> {
@@ -5089,4 +5324,146 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A pool whose every chunk kv holds, two of them half empty: kv pages
+    /// `0..8` in four chunks, pages 1 and 3 freed.
+    fn pool_with_scattered_kv_slots() -> (VmPool, MockPoolEngine, Vec<u32>) {
+        let (mut pool, mut eng) = init_pool(6, 0, 0, true);
+        let mut ev = Vec::new();
+        // Kv pages until no chunk is free and none has a free slot.
+        let mut pages = Vec::new();
+        for page in 0..64 {
+            if pool.free_logical.is_empty() && pool.non_full_chunks.values().all(BTreeSet::is_empty)
+            {
+                break;
+            }
+            if pool
+                .alloc_pages(&mut eng, PageKind::Kv, &[page], &mut ev)
+                .is_err()
+            {
+                break;
+            }
+            pages.push(page);
+        }
+        assert!(pages.len() >= 6, "kv took {} pages", pages.len());
+        assert!(pool.free_logical.is_empty(), "kv holds every chunk");
+        // One page out of each of two chunks: two free slots, no free chunk.
+        let slots = slots_of(&pool, &pages);
+        let first = pages[0];
+        let other = pages
+            .iter()
+            .zip(&slots)
+            .find(|&(_, &slot)| slot / 2 != slots[0] / 2)
+            .map(|(&page, _)| page)
+            .expect("a page in another chunk");
+        pool.free_pages(PageKind::Kv, &[first, other]).unwrap();
+        assert!(
+            pool.free_logical.is_empty(),
+            "two chunks half empty, none free"
+        );
+        pages.retain(|&page| page != first && page != other);
+        (pool, eng, pages)
+    }
+
+    fn slots_of(pool: &VmPool, pages: &[u32]) -> Vec<u32> {
+        pages
+            .iter()
+            .map(|&page| match pool.page_get(PageKind::Kv, page) {
+                Some(PageState::Pinned { device_slot })
+                | Some(PageState::UnpinnedResident { device_slot, .. }) => device_slot,
+                state => panic!("page {page} is {state:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    /// The runtime counts kv pages as if packed, so a state record it was
+    /// granted room for finds kv's free slots scattered over chunks and no
+    /// chunk free. The pool packs kv: the emptiest chunk's pinned page moves
+    /// to another chunk's free slot, on the device, and the record takes the
+    /// chunk. Every page keeps its id and its pin.
+    fn a_record_short_of_a_chunk_takes_one_kv_is_packed_out_of() {
+        let (mut pool, mut eng, live) = pool_with_scattered_kv_slots();
+        let before = slots_of(&pool, &live);
+        let pinned = pool.pinned_kv_pages();
+        let mut ev = Vec::new();
+        pool.alloc_record(&mut eng, 1, &mut ev)
+            .expect("kv's two free slots make the record's chunk");
+        assert_eq!(pool.kv_chunks_relocated(), 1);
+        assert_eq!(pool.pinned_kv_pages(), pinned, "no page lost its pin");
+        let after = slots_of(&pool, &live);
+        let mut unique = after.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), live.len(), "no two pages share a slot");
+        // One page moved, and the copy the engine was sent is that move.
+        let moved: Vec<(u32, u32)> = before
+            .iter()
+            .zip(&after)
+            .filter(|(old, new)| old != new)
+            .map(|(&old, &new)| (old, new))
+            .collect();
+        assert_eq!(moved.len(), 1, "{before:?} -> {after:?}");
+        assert_eq!(eng.kv_copies.len(), 1);
+        assert_eq!(eng.kv_copies[0].src_page_ids, vec![moved[0].0]);
+        assert_eq!(eng.kv_copies[0].dst_page_ids, vec![moved[0].1]);
+        // The record's chunk is none a kv page lies in.
+        let record_chunk = moved[0].0 / 2;
+        assert!(after.iter().all(|slot| slot / 2 != record_chunk));
+        assert_eq!(
+            pool.open_chunks.get(&record_chunk).map(|chunk| chunk.shape),
+            Some(ShapeId(2))
+        );
+        for &page in &live {
+            pool.resolve_pinned_page(PageKind::Kv, page)
+                .expect("every page still fires");
+        }
+        // Kv is packed now: the next record has no room, and says so.
+        assert!(pool.alloc_record(&mut eng, 2, &mut ev).is_err());
+        assert_eq!(pool.kv_chunks_relocated(), 1);
+    }
+
+    #[test]
+    /// A copy the engine refuses moves nothing: every page is where it was,
+    /// the slots taken for the move are free again, and the move goes
+    /// through once the engine takes it.
+    fn a_kv_chunk_whose_copy_fails_keeps_its_pages_where_they_were() {
+        let (mut pool, mut eng, live) = pool_with_scattered_kv_slots();
+        let before = slots_of(&pool, &live);
+        let mut ev = Vec::new();
+        eng.fail_kv_copy = true;
+        assert!(pool.alloc_record(&mut eng, 1, &mut ev).is_err());
+        assert_eq!(slots_of(&pool, &live), before);
+        assert_eq!(pool.kv_chunks_relocated(), 0);
+        assert!(pool.free_logical.is_empty());
+        let free: usize = pool
+            .open_chunks
+            .values()
+            .map(|chunk| chunk.free_indices.len())
+            .sum();
+        assert_eq!(free, 2, "the two free slots are free again");
+        eng.fail_kv_copy = false;
+        pool.alloc_record(&mut eng, 1, &mut ev)
+            .expect("the move goes through");
+        assert_eq!(pool.kv_chunks_relocated(), 1);
+    }
+
+    #[test]
+    /// No kv page moves where a slot may be held outside the pool: another
+    /// shard of the group, or a program that keeps page lists on the
+    /// device. The record is refused, as before.
+    fn no_kv_page_moves_where_its_slot_is_held_outside_the_pool() {
+        let (mut pool, mut eng, live) = pool_with_scattered_kv_slots();
+        let before = slots_of(&pool, &live);
+        let mut ev = Vec::new();
+        pool.bar_kv_moves(true);
+        assert!(pool.alloc_record(&mut eng, 1, &mut ev).is_err());
+        pool.bar_kv_moves(false);
+        pool.note_device_geometry(InstanceId(7));
+        assert!(pool.alloc_record(&mut eng, 1, &mut ev).is_err());
+        assert_eq!(slots_of(&pool, &live), before);
+        assert!(eng.kv_copies.is_empty());
+        pool.release_instance(InstanceId(7));
+        pool.alloc_record(&mut eng, 1, &mut ev)
+            .expect("its instance closed, kv packs");
+    }
 }
