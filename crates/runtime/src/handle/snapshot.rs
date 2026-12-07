@@ -8,7 +8,7 @@
 //! gives its space back with the last link.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -462,11 +462,14 @@ async fn write_pages(
         blocking(move || used(&root)).await?
     };
     let refuse = |total: u64| {
-        HandleError::quota(format!(
-            "snapshots would pass the budget by {} bytes; delete one, or raise \
+        HandleError::new(
+            client_api::HandleErrorCode::SnapshotBudget,
+            format!(
+                "snapshots would pass the budget by {} bytes; delete one, or raise \
              `[runtime] snapshot_budget`",
-            total - budget
-        ))
+                total - budget
+            ),
+        )
     };
     if have > budget {
         return Err(refuse(have));
@@ -684,13 +687,29 @@ pub(super) async fn list(tenant: &str, prefix: &str) -> Result<Value, HandleErro
             if !name.starts_with(&prefix) {
                 continue;
             }
-            let Ok(text) = std::fs::read(entry.path().join(MANIFEST)) else {
+            let Ok(mut file) = std::fs::File::open(entry.path().join(MANIFEST)) else {
                 continue;
             };
+            let mut text = Vec::new();
+            if file.read_to_end(&mut text).is_err() {
+                continue;
+            }
             let Ok(manifest) = serde_json::from_slice::<Manifest>(&text) else {
                 continue;
             };
-            out.push(json!({ "name": name, "tokens": manifest.tokens, "bytes": manifest.bytes }));
+            let Ok(modified) = file.metadata().and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            let last_used = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            out.push(json!({
+                "name": name,
+                "tokens": manifest.tokens,
+                "bytes": manifest.bytes,
+                "last_used": last_used,
+            }));
         }
         out.sort_by_key(|snapshot| snapshot["name"].to_string());
         Ok(out)

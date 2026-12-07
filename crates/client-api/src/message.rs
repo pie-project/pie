@@ -32,6 +32,8 @@ pub enum HandleErrorCode {
     Dead,
     /// A session or worker limit: closing a handle makes room.
     Quota,
+    /// The snapshot store has no budget left for this save.
+    SnapshotBudget,
     /// The name is taken, or the handle is in a process.
     InUse,
     /// The request could never work, whatever the session held.
@@ -46,6 +48,7 @@ impl HandleErrorCode {
             HandleErrorCode::Unknown => "unknown",
             HandleErrorCode::Dead => "dead",
             HandleErrorCode::Quota => "quota",
+            HandleErrorCode::SnapshotBudget => "snapshot_budget",
             HandleErrorCode::InUse => "in_use",
             HandleErrorCode::Invalid => "invalid",
         }

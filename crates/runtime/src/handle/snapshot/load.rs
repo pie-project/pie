@@ -55,7 +55,11 @@ pub(in crate::handle) async fn load(
     }
     let d = dir.clone();
     let (manifest, manifest_bytes, original): (Manifest, String, _) = blocking(move || {
-        let file = std::fs::File::open(d.join(MANIFEST))?;
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(d.join(MANIFEST))
+            .or_else(|_| std::fs::File::open(d.join(MANIFEST)))?;
         let bytes = std::io::read_to_string(&file)?;
         let manifest = serde_json::from_str(&bytes).map_err(std::io::Error::other)?;
         Ok((manifest, bytes, file))
@@ -160,7 +164,7 @@ pub(in crate::handle) async fn load(
         return Err(error);
     }
     let (d, n) = (dir.clone(), count);
-    let (hashes, state_bytes) = match blocking(move || {
+    let (hashes, state_bytes, original) = match blocking(move || {
         let hashes = std::fs::read(d.join(TOKENS))?;
         let hashes = token_hashes(&hashes, n)
             .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))?;
@@ -170,13 +174,13 @@ pub(in crate::handle) async fn load(
         // The open original cannot have its identity reused. If neither file
         // has an identity, the bytes are all we can compare.
         let unchanged = bytes == manifest_bytes
-            && links::id(&original.metadata()?, || Ok(original)).ok()
+            && links::id(&original.metadata()?, || original.try_clone()).ok()
                 == links::id(&current.metadata()?, || Ok(current)).ok();
-        Ok((hashes, state, unchanged))
+        Ok((hashes, state, unchanged, original))
     })
     .await
     {
-        Ok((hashes, state, true)) => (hashes, state),
+        Ok((hashes, state, true, original)) => (hashes, state, original),
         Ok(_) => {
             free(slots);
             return Err(HandleError::new(
@@ -242,7 +246,12 @@ pub(in crate::handle) async fn load(
         spans: cursor.spans,
         ..Cursor::default()
     };
-    Ok(Held::park(holder, kv, rs, cursor))
+    let held = Held::park(holder, kv, rs, cursor);
+    if let Err(error) = blocking(move || original.set_modified(std::time::SystemTime::now())).await
+    {
+        tracing::warn!(%error, "snapshot: could not update last use");
+    }
+    Ok(held)
 }
 
 async fn load_state(

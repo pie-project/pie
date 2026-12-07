@@ -35,6 +35,8 @@ a.add_argument("--budget-device", default=""); a.add_argument("--log", required=
 a.add_argument("--only", default=""); a.add_argument("--policy", default="")
 a.add_argument("--host-budget", default="")
 args = a.parse_args()
+if "t_snapshot_budget" in args.only.split(",") and args.only != "t_snapshot_budget":
+    a.error("t_snapshot_budget must run alone under its tiny budget")
 PROMPT = list(range(1000, 1060))
 results = []
 def check(name, cond, detail=""):
@@ -224,7 +226,11 @@ async def t_snapshot(c, prog, whole):
     second = await run(c, prog, w, [first[-1]], 8, drawn=12)
     await w.save("s/two")
     expected = await run(c, prog, w, [second[-1]], 12, drawn=20)
+    before = (await c.list_snapshots("s/two"))[0].get("last_used", 0)
+    await asyncio.sleep(0.02)
     two = await c.load_snapshot("s/two"); st = await two.stat()
+    after = (await c.list_snapshots("s/two"))[0].get("last_used", 0)
+    check("a load advances last use", after > before > 0, f"{before} -> {after}")
     check("a load is parked in its engine tier", st["state"] == "parked" and st["resident"] == METAL, str(st))
     rest = await run(c, prog, two, [second[-1]], 12, drawn=20)
     check("a loaded set resumes exactly", rest == expected)
@@ -241,6 +247,14 @@ async def t_snapshot(c, prog, whole):
         try: await c.load_snapshot(bad); check("a bad load is refused", False)
         except HandleError as e: check("a bad load is refused", e.code == code, str(e))
     for h in (w, two, one): await h.close()
+
+async def t_snapshot_budget(c, prog, whole):
+    w = await c.working_set(); await run(c, prog, w, PROMPT, 2)
+    try: await w.save("budget/one"); check("snapshot budget refuses with its own code", False)
+    except HandleError as e: check("snapshot budget refuses with its own code", e.code == "snapshot_budget", str(e))
+    check("a refused save leaves no snapshot", await c.list_snapshots("budget/") == [])
+    check("a refused save leaves the handle usable", len(await run(c, prog, w, [1], 2)) == 2)
+    await w.close()
 
 async def t_snapshot_sharing(c, prog, whole):
     name = await c.install_program(Path(__file__).with_name("shared_turn.py"))
@@ -536,12 +550,14 @@ async def main():
     if args.host_budget: t = t.replace('# budget_host           = "32GiB"', f'budget_host = "{args.host_budget}"')
     if args.policy: t = t.replace('# worker_policy            = "default"', f'worker_policy = "{args.policy}"')
     if args.ctx: t = re.sub(r'^# max_context\s*=.*$', f"max_context = {args.ctx}", t, flags=re.M)
+    if args.only == "t_snapshot_budget": t = t.replace('# snapshot_budget          = "64GiB"', 'snapshot_budget = "4KiB"')
     cfg.write_text(t)
     srv, c, prog = await start_server(cfg, args.log)
     try:
         whole = await t_resume(c, prog)
-        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_sharing, t_snapshot_bytes, t_long_snapshot, t_close, t_keep, t_weak):
+        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_budget, t_snapshot_sharing, t_snapshot_bytes, t_long_snapshot, t_close, t_keep, t_weak):
             if args.only and f.__name__ not in args.only.split(","): continue
+            if f == t_snapshot_budget and args.only != "t_snapshot_budget": continue
             if not args.only and f in (t_keep, t_weak): continue
             try: await asyncio.wait_for(f(c, prog, whole), 120)
             except Exception as e:
