@@ -143,6 +143,19 @@ constexpr constant thread_scope host_scope = static_cast<thread_scope>(__METAL_M
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
 }
 
+// `n` words of `src` staged in `dst` for the host, stored through a
+// system-coherent pointer: `host_coherent` over a copy, in one launch.
+[[kernel]] void host_stage(
+    const device uint* src [[buffer(0)]],
+    volatile coherent(system) device uint* dst [[buffer(1)]],
+    const constant uint& n [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+  if (i < n) {
+    dst[i] = src[i];
+  }
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+}
+
 // The GPU's half of a host-bridged collective's landing (MLX fast synch's
 // wait): one thread spins until the host stores `value` (or later, wrapping)
 // to `landed`, a running kernel seeing the host's store through the
@@ -245,6 +258,38 @@ constant uint AWAIT_SPINS = 1u << 27;
     const device uint* landed [[buffer(3)]],
     uint i [[thread_position_in_grid]]) {
   (void)landed;
+  if (i < n) {
+    dst[i] = src[i];
+  }
+}
+
+// `host_await` and `host_take` in one launch, `dst` the result's own place:
+// each threadgroup's first thread waits on the landing as `host_await` does
+// (giving up on the same `landed[1]`), and its threadgroup then takes its
+// words of `src` through the system-coherent pointer. No threadgroup reads
+// a word before the host's store of it lands.
+[[kernel]] void host_await_take(
+    const device uint* after [[buffer(0)]],
+    volatile coherent(system) device uint* landed [[buffer(1)]],
+    const constant uint& value [[buffer(2)]],
+    volatile coherent(system) const device uint* src [[buffer(3)]],
+    device uint* dst [[buffer(4)]],
+    const constant uint& n [[buffer(5)]],
+    uint i [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]) {
+  (void)after;
+  if (lid == 0) {
+    uint spins = 0;
+    while (int(landed[0] - value) < 0 && landed[1] == 0) {
+      if (++spins == AWAIT_SPINS) {
+        landed[1] = max(value, 1u);
+        break;
+      }
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+  }
+  threadgroup_barrier(mem_flags::mem_device);
   if (i < n) {
     dst[i] = src[i];
   }
