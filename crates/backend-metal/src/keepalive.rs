@@ -43,10 +43,22 @@ use crate::error::Result;
 pub struct KeepAlive {
     last: Arc<AtomicU64>,
     busy: Arc<AtomicU64>,
+    waiting: Arc<AtomicU64>,
     held: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     epoch: std::time::Instant,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A wait on a peer the spin fills ([`KeepAlive::peer_wait`]).
+pub struct PeerWait<'a>(&'a AtomicU64);
+
+impl Drop for PeerWait<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
 }
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -86,6 +98,17 @@ impl KeepAlive {
         self.busy.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A fire's encoding waiting on a peer (a pipeline stage on the hidden
+    /// state the stage before hands on), the device idle meanwhile: the spin
+    /// fills the wait, so the clocks a device idling some milliseconds lets
+    /// fall are up when the fire's work comes (DeepSeek V4.1's second stage,
+    /// idle ~6 ms a token: its first buffer started ~0.4 ms after its commit
+    /// idle, ~0.15 ms spinning). Over when the guard drops.
+    pub fn peer_wait(&self) -> PeerWait<'_> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        PeerWait(&self.waiting)
+    }
+
     pub fn end(&self) {
         let _ = self
             .busy
@@ -103,6 +126,7 @@ impl KeepAlive {
         let epoch = std::time::Instant::now();
         let last = Arc::new(AtomicU64::new(u64::MAX / 2));
         let busy = Arc::new(AtomicU64::new(0));
+        let waiting = Arc::new(AtomicU64::new(0));
         let held = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let queue = device
@@ -122,11 +146,12 @@ impl KeepAlive {
         let sink = crate::device::Buffer::zeroed(device, 256)?;
         let iters: u32 = crate::diag::on().keepalive_iters.unwrap_or(DEFAULT_ITERS);
         let linger = LINGER_MS;
-        let (last_t, stop_t, busy_t, held_t) = (
+        let (last_t, stop_t, busy_t, held_t, waiting_t) = (
             Arc::clone(&last),
             Arc::clone(&stop),
             Arc::clone(&busy),
             Arc::clone(&held),
+            Arc::clone(&waiting),
         );
         let carry = Carry {
             queue,
@@ -150,9 +175,12 @@ impl KeepAlive {
                     // experts filled from the file) and while nothing is
                     // (the next request's first fire would wait to wire the
                     // whole working set again). Filling every gap: in the
-                    // linger after a fire and while work is held.
-                    let filling = busy_t.load(Ordering::Relaxed) == 0
-                        && (held_t.load(Ordering::Relaxed) || now.saturating_sub(last) <= linger);
+                    // linger after a fire, while work is held, and while a
+                    // fire waits on a peer with nothing of it on the device.
+                    let filling = waiting_t.load(Ordering::Relaxed) > 0
+                        || (busy_t.load(Ordering::Relaxed) == 0
+                            && (held_t.load(Ordering::Relaxed)
+                                || now.saturating_sub(last) <= linger));
                     if !filling && now.saturating_sub(spun_t) < linger {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                         continue;
@@ -205,6 +233,7 @@ impl KeepAlive {
         Ok(KeepAlive {
             last,
             busy,
+            waiting,
             held,
             stop,
             epoch,

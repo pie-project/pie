@@ -2512,6 +2512,10 @@ impl Shell {
         }
         let mut recvs: Vec<(HostP2pTarget, Vec<u8>)> = Vec::new();
         let mut total_bytes: u64 = 0;
+        let waiting = self
+            .keepalive
+            .as_ref()
+            .map(crate::keepalive::KeepAlive::peer_wait);
         for s in self.collect_host_p2p(p, true)? {
             let raw = hc.recv_bytes(s.comm, s.tag).map_err(|e| Fault::Device {
                 call: "collective.recv",
@@ -2534,6 +2538,7 @@ impl Shell {
             total_bytes = total_bytes.saturating_add(raw.len() as u64);
             recvs.push((s.target, raw));
         }
+        drop(waiting);
         if recvs.is_empty() {
             return Ok(());
         }
