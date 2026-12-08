@@ -4,11 +4,13 @@ use eta_compiler::codegen::hip::HIP_GENERATED_EMITTER_VERSION;
 use eta_compiler::codegen::metal::METAL_M1_EMITTER_VERSION;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::codegen::wgsl::{WGSL_STEP_EMITTER_VERSION, step_calls, step_module};
+use eta_compiler::plan::compile_bound;
+use eta_ir::{op::Op, types::Shape};
 
 const PINNED: &[(&str, u16, u64)] = &[
     ("cuda", 91, 0x74b3_421c_412c_2832),
     ("hip", 51, 0x8893_b738_f804_fae0),
-    ("metal", 82, 0xefbc_e74f_7bf6_be5c),
+    ("metal", 83, 0x2921_92c3_c3e8_448d),
 ];
 
 /// The stepwise WGSL emitter's version and the fingerprint of what it
@@ -26,11 +28,22 @@ fn wgsl_fingerprint() -> u64 {
 }
 
 fn fingerprint(backend: Backend) -> u64 {
-    let stages: Vec<_> = corpus_stages()
+    let mut stages: Vec<_> = corpus_stages()
         .into_iter()
         .chain(extended_stages())
         .map(|stage| stage.plan)
         .collect();
+    for (name, mut trace, host) in crate::msl_corpus::extended_traces() {
+        if backend == Backend::Metal && name == "extended_hierarchical" {
+            trace.channels[0].shape = Shape::vector(1024);
+            trace.channels[1].shape = Shape::vector(128);
+            let shape = Shape::matrix(128, 8);
+            let view = Op::Reshape { value: 0, shape };
+            let put = Op::ChanPut { chan: 1, value: 2 };
+            trace.stages[0].ops = vec![Op::ChanTake(0), view, Op::ReduceSum(1), put];
+            stages.extend(compile_bound(&host.bind(trace).unwrap()));
+        }
+    }
     let mut bytes = Vec::new();
     for kernel in emit_program(backend, &stages, &corpus_bound()) {
         bytes.extend_from_slice(&(kernel.kind as u32).to_le_bytes());

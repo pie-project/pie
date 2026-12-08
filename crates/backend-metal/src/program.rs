@@ -2415,6 +2415,8 @@ mod tests {
         );
     }
 
+    mod scratch;
+
     fn slots_for(
         pools: &crate::store::Pools,
         facts: &engine::ProgramFacts,
