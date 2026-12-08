@@ -179,27 +179,32 @@ constant uint AWAIT_SPINS = 1u << 27;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
 }
 
-// A routed select's await on its fill (backend-metal `hold_routed`): the
-// host seats the experts `routes` name once the GPU publishes them, and lands
+// A ring-filled read's await on its fill (backend-metal `hold_fill_on`): the
+// host seats the atoms `ids` name once the GPU publishes them, and lands
 // `landed[2]` (the fills' own word: the host lands them in encode order, apart
-// from the collectives' `landed[0]`). Where the bank's address table already
-// names a slot for every piece of every expert the routes name, the select
-// reads nothing the fill changes, and the await runs on without it; the host
-// still seats them (an expert seated is only marked read). A table entry no
-// slot holds names `vacant` (the ring's zero slot); a route outside
-// `[0, experts)` reads no piece (a rank's band drops it). Every evicting fill
-// lands before the GPU passes its await, so no entry read here changes under
-// it. Gives up as `host_await` does, on the same `landed[1]`.
+// from the collectives' `landed[0]`). An id names atom `(id - first) / per`
+// (a routed select's expert: `first` 0, `per` 1; a table's row: its band's
+// first row, its rows a block), read as `pieces` table entries. Where the
+// address table already names a slot for every piece of every atom the ids
+// name, the read touches nothing the fill changes, and the await runs on
+// without it; the host still seats them (an atom seated is only marked
+// read). A table entry no slot holds names `vacant` (the ring's zero slot);
+// an id past `[first, first + bound)` reads no piece (a rank's band drops
+// it). Every evicting fill lands before the GPU passes its await, so no
+// entry read here changes under it. Gives up as `host_await` does, on the
+// same `landed[1]`.
 [[kernel]] void host_await_seated(
     const device uint* after [[buffer(0)]],
     volatile coherent(system) device uint* landed [[buffer(1)]],
     const constant uint& value [[buffer(2)]],
-    const device int* routes [[buffer(3)]],
+    const device int* ids [[buffer(3)]],
     const constant uint& n [[buffer(4)]],
     volatile coherent(system) const device ulong* table [[buffer(5)]],
     const constant uint& pieces [[buffer(6)]],
-    const constant uint& experts [[buffer(7)]],
+    const constant uint& bound [[buffer(7)]],
     const constant ulong& vacant [[buffer(8)]],
+    const constant int& first [[buffer(9)]],
+    const constant uint& per [[buffer(10)]],
     uint i [[thread_position_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
   (void)after;
@@ -209,9 +214,9 @@ constant uint AWAIT_SPINS = 1u << 27;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint k = i; k < n * pieces; k += threads) {
-    const int route = routes[k / pieces];
-    if (route >= 0 && uint(route) < experts &&
-        table[uint(route) * pieces + k % pieces] == vacant) {
+    const long id = long(ids[k / pieces]) - long(first);
+    if (id >= 0 && ulong(id) < ulong(bound) &&
+        table[(uint(id) / per) * pieces + k % pieces] == vacant) {
       atomic_store_explicit(&missing, 1u, memory_order_relaxed);
     }
   }

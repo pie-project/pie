@@ -1780,29 +1780,12 @@ impl Run<'_> {
             return Ok(());
         };
         if self.fills_ahead() {
-            return self.hold_routed(OP, bank, param, experts, routes);
+            let seated = self.routed_seated(OP, bank, param, experts)?;
+            return self.hold_fill_on(OP, routes, param, crate::run::Held::Routed, seated);
         }
         if self.is_dry() && self.holds_fills() {
-            // The await a live walk holds the select behind, built: on the
-            // landed word at its last value, which every await before it
-            // in the queue has already seen land.
-            let fault = |detail: String| crate::kernels_metal::Error::Backend { op: OP, detail };
-            let device = self
-                .host_staging_device()
-                .ok_or_else(|| fault("no shared staging".to_string()))?;
-            let (word, value) = device
-                .host_filled_last()
-                .map_err(|e| fault(e.to_string()))?;
-            let w = crate::kernels_metal::Tensor::new(
-                self.handles()
-                    .bind(word, 0, word.bytes())
-                    .map_err(|e| fault(e.to_string()))?,
-                1,
-                1,
-                ::dtype::Dtype::U32,
-            );
-            let t = self.tensor(routes)?;
-            self.fire_fill_await(OP, bank, param, experts, t, w, w, value)?;
+            let seated = self.routed_seated(OP, bank, param, experts)?;
+            self.fire_fill_await_dry(OP, routes, seated)?;
         }
         // The layer's other bank over the same routes finds its experts
         // seated with the first (a slot holds every bank of its layer).
@@ -1817,19 +1800,89 @@ impl Run<'_> {
             .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
     }
 
-    /// [`Run::fill_routed`] without leaving the GPU idle: the routes staged
-    /// and published past a fence, an await the select waits behind, and
-    /// what is encoded so far committed; this walk's thread seats the
-    /// experts once the fence is reached ([`Run::drain_fills`]) and encodes
-    /// on meanwhile. The select reads its experts' slots from the bank's
-    /// address table when it runs, after the await.
-    fn hold_routed(
+    /// The await a dry walk builds where a live one holds a fill
+    /// ([`Run::hold_fill_on`]): on the landed word at its last value, which
+    /// every await before it in the queue has already seen land.
+    fn fire_fill_await_dry(
+        &self,
+        op: &'static str,
+        ids: poem_ir::ValueId,
+        seated: Seated,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        let fault = |detail: String| crate::kernels_metal::Error::Backend { op, detail };
+        let device = self
+            .host_staging_device()
+            .ok_or_else(|| fault("no shared staging".to_string()))?;
+        let (word, value) = device
+            .host_filled_last()
+            .map_err(|e| fault(e.to_string()))?;
+        let w = crate::kernels_metal::Tensor::new(
+            self.handles()
+                .bind(word, 0, word.bytes())
+                .map_err(|e| fault(e.to_string()))?,
+            1,
+            1,
+            ::dtype::Dtype::U32,
+        );
+        let t = self.tensor(ids)?;
+        self.fire_fill_await(seated, t, w, w, value)
+    }
+
+    /// The address table routed bank `bank` (param `param`, of `experts`
+    /// experts) is read through, as its held fill's await checks it.
+    fn routed_seated(
         &self,
         op: &'static str,
         bank: poem_ir::ValueId,
         param: usize,
         experts: u32,
+    ) -> Result<Seated, crate::kernels_metal::Error> {
+        let fault = |detail: String| crate::kernels_metal::Error::Backend { op, detail };
+        let (table, pieces) = self
+            .bank_table(bank)
+            .map(|table| (table.codes, table.pieces))
+            .or_else(|| {
+                self.expert_table(bank)
+                    .map(|table| (table.at, table.pieces))
+            })
+            .ok_or_else(|| {
+                fault(format!(
+                    "param {param} is filled by a ring and read through no address table"
+                ))
+            })?;
+        Ok(Seated {
+            table,
+            pieces: pieces.max(1),
+            bound: experts,
+            first: 0,
+            per: 1,
+            vacant: self.vacant(op, param)?,
+        })
+    }
+
+    /// The vacant address of ring-filled param `param`'s table.
+    fn vacant(&self, op: &'static str, param: usize) -> Result<u64, crate::kernels_metal::Error> {
+        self.expert_fill()
+            .and_then(|fill| fill.vacant(param))
+            .ok_or_else(|| crate::kernels_metal::Error::Backend {
+                op,
+                detail: format!("param {param}'s ring names no vacant address"),
+            })
+    }
+
+    /// A ring-filled read without leaving the GPU idle for its fill: the
+    /// ids staged and published past a fence, an await the read waits
+    /// behind, and what is encoded so far committed; this walk's thread
+    /// seats the atoms once the fence is reached ([`Run::drain_fills`]) and
+    /// encodes on meanwhile. The read finds its atoms' slots in its address
+    /// table when it runs, after the await.
+    fn hold_fill_on(
+        &self,
+        op: &'static str,
         routes: poem_ir::ValueId,
+        param: usize,
+        held: crate::run::Held,
+        seated: Seated,
     ) -> Result<(), crate::kernels_metal::Error> {
         use crate::kernels_metal::Tensor;
         use ::dtype::Dtype::U32;
@@ -1872,10 +1925,7 @@ impl Run<'_> {
         );
         let ended = self.ctx().watch_open()?;
         self.fire_fill_await(
-            op,
-            bank,
-            param,
-            experts,
+            seated,
             t,
             Tensor::new(fence_word, 1, 1, U32),
             landed,
@@ -1886,47 +1936,34 @@ impl Run<'_> {
             landed: (landed_at, landed_value),
             routes: (staged_at, bytes),
             param,
+            held,
             ended,
         });
         self.ctx().commit_ahead()
     }
 
-    /// The await a routed select is held behind ([`Run::hold_routed`]),
+    /// The await a ring-filled read is held behind ([`Run::hold_fill_on`]),
     /// ordered after `after`: on the fills' landed word (`landed`'s third)
-    /// reaching `value`, unless bank `bank`'s address table names a slot
-    /// for every piece of every expert `routes` name.
-    #[allow(clippy::too_many_arguments)]
+    /// reaching `value`, unless `seated`'s address table names a slot for
+    /// every piece of every atom `ids` name.
     fn fire_fill_await(
         &self,
-        op: &'static str,
-        bank: poem_ir::ValueId,
-        param: usize,
-        experts: u32,
-        routes: crate::kernels_metal::Tensor,
+        seated: Seated,
+        ids: crate::kernels_metal::Tensor,
         after: crate::kernels_metal::Tensor,
         landed: crate::kernels_metal::Tensor,
         value: u32,
     ) -> Result<(), crate::kernels_metal::Error> {
         use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
-        let fault = |detail: String| crate::kernels_metal::Error::Backend { op, detail };
-        let vacant = self
-            .expert_fill()
-            .and_then(|fill| fill.vacant(param))
-            .ok_or_else(|| fault(format!("param {param}'s ring names no vacant address")))?;
-        let (table, pieces) = self
-            .bank_table(bank)
-            .map(|table| (table.codes, table.pieces))
-            .or_else(|| {
-                self.expert_table(bank)
-                    .map(|table| (table.at, table.pieces))
-            })
-            .ok_or_else(|| {
-                fault(format!(
-                    "param {param} is filled by a ring and read through no address table"
-                ))
-            })?;
-        let pieces = pieces.max(1);
-        let n = routes.rows.saturating_mul(routes.width);
+        let Seated {
+            table,
+            pieces,
+            bound,
+            first,
+            per,
+            vacant,
+        } = seated;
+        let n = ids.rows.saturating_mul(ids.width);
         let threads = 256.min(n.saturating_mul(pieces)).max(1);
         self.ctx().fire(
             Fire::at("tp/exchange.metal", "host_await_seated")
@@ -1935,12 +1972,14 @@ impl Run<'_> {
                 after.arg(),
                 landed.arg_mut(),
                 value.arg(),
-                routes.arg(),
+                ids.arg(),
                 n.arg(),
                 table.arg(),
                 pieces.arg(),
-                experts.arg(),
+                bound.arg(),
                 vacant.arg(),
+                first.arg(),
+                per.arg(),
             ],
         )
     }
@@ -1966,14 +2005,34 @@ impl Run<'_> {
         let Some(rows) = fill.rows(param) else {
             return Ok(());
         };
-        let Some(picked) = self.ring_ids(OP, ids)? else {
-            return Ok(());
-        };
         let start = crate::kernels_metal::gather::band_start(
             u32::try_from(rows).unwrap_or(u32::MAX),
             vocab,
             self.tp_rank(),
         );
+        // Held as a routed select's fill is, where the table is read
+        // through its row table and its band's first row is an id.
+        let seated = match (self.row_table(table), i32::try_from(start)) {
+            (Some(at), Ok(first)) if self.holds_fills() => Some(Seated {
+                table: at.at,
+                pieces: 1,
+                bound: u32::try_from(rows).unwrap_or(u32::MAX),
+                first,
+                per: at.block_rows.max(1),
+                vacant: self.vacant(OP, param)?,
+            }),
+            _ => None,
+        };
+        if let Some(seated) = seated {
+            let first = seated.first;
+            if self.fills_ahead() {
+                return self.hold_fill_on(OP, ids, param, crate::run::Held::Rows { first }, seated);
+            }
+            self.fire_fill_await_dry(OP, ids, seated)?;
+        }
+        let Some(picked) = self.ring_ids(OP, ids)? else {
+            return Ok(());
+        };
         let picked: Vec<i32> = match i32::try_from(start) {
             Ok(0) => picked,
             Ok(start) => picked.iter().map(|id| id.saturating_sub(start)).collect(),
@@ -1983,4 +2042,18 @@ impl Run<'_> {
         fill.fill_rows(param, &picked)
             .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
     }
+}
+
+/// The address table a held fill's await reads ([`Run::fire_fill_await`]):
+/// an id names atom `(id - first) / per`, read as `pieces` entries of
+/// `table`, of `bound` ids past `first`; an entry no slot holds names
+/// `vacant`.
+#[derive(Clone, Copy)]
+struct Seated {
+    table: crate::kernels_metal::Tensor,
+    pieces: u32,
+    bound: u32,
+    first: i32,
+    per: u32,
+    vacant: u64,
 }

@@ -408,21 +408,32 @@ pub struct Run<'c> {
     pending_fills: std::cell::RefCell<std::collections::VecDeque<PendingFill>>,
 }
 
-/// A routed bank's fill whose routes the GPU publishes past a fence and
-/// whose experts it awaits: this walk's thread seats them once the fence is
+/// A ring-filled read's fill whose ids the GPU publishes past a fence and
+/// whose atoms it awaits: this walk's thread seats them once the fence is
 /// reached and lands the await, the walk encoding on meanwhile.
 pub(crate) struct PendingFill {
     /// The fence word and the value the routes' fence publishes to it.
     pub fence: (std::ptr::NonNull<u32>, u32),
     /// The landed word and the value the await spins for.
     pub landed: (std::ptr::NonNull<u32>, u32),
-    /// The routes' staging and its byte length.
+    /// The ids' staging and its byte length.
     pub routes: (crate::device::host_service::HostPtr, usize),
-    /// The routed bank the routes select from.
+    /// The ring-filled param the ids read.
     pub param: usize,
+    /// What the ids name of it.
+    pub held: Held,
     /// Whether the buffer the fence was encoded in faulted (it runs no
     /// further, so its await need not land).
     pub ended: Box<dyn Fn() -> bool + Send>,
+}
+
+/// What a held fill's ids name of its param.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// A routed bank's experts: the routes of its select.
+    Routed,
+    /// A table's rows: ids of its gather, read past its band's `first` row.
+    Rows { first: i32 },
 }
 
 /// The values a segment launch landed at `rows` of region `region` ahead of
@@ -848,16 +859,16 @@ impl<'c> Run<'c> {
 
     #[allow(unsafe_code)]
     fn seat_held(&self, held: &PendingFill) -> Ran<()> {
-        const OP: &str = "linear.indexed_matmul";
-        let fault = |detail: String| crate::kernels_metal::Error::Backend { op: OP, detail };
+        let op = match held.held {
+            Held::Routed => "linear.indexed_matmul",
+            Held::Rows { .. } => "gather.embed",
+        };
+        let fault = |detail: String| crate::kernels_metal::Error::Backend { op, detail };
         let fill = self
             .expert_fill
             .ok_or_else(|| fault("a held fill with no expert fill".to_string()))?;
-        let experts = fill
-            .experts(held.param)
-            .ok_or_else(|| fault(format!("param {} streams no routed bank", held.param)))?;
-        // SAFETY: the routes' staging, written by the GPU before its fence
-        // and not again until the await lands.
+        // SAFETY: the ids' staging, written by the GPU before its fence and
+        // not again until the await lands.
         let bytes =
             unsafe { std::slice::from_raw_parts(held.routes.0.0.as_ptr(), held.routes.1) };
         let picked: Vec<i32> = bytes
@@ -866,6 +877,13 @@ impl<'c> Run<'c> {
             .iter()
             .map(|b| i32::from_le_bytes(*b))
             .collect();
+        if let Held::Rows { first } = held.held {
+            let picked: Vec<i32> = picked.iter().map(|id| id.saturating_sub(first)).collect();
+            return fill.fill_rows(held.param, &picked).map_err(fault);
+        }
+        let experts = fill
+            .experts(held.param)
+            .ok_or_else(|| fault(format!("param {} streams no routed bank", held.param)))?;
         let named = engine::chunk::routed_experts(&picked, experts);
         if named.is_empty() {
             return Ok(());
