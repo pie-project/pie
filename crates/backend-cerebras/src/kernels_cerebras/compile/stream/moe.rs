@@ -35,6 +35,18 @@ pub enum Kind {
     Input = 5,
     /// The gate moved to the rows (E, f32).
     GateRows = 6,
+    /// Not a route's: a grouped binary's narrow operand spread over its groups (the output's
+    /// width, f32; [`super::unit::grouped`]).
+    Broad = 7,
+}
+
+/// A grouped binary's result on the rows, before it moves to the columns (a query's).
+pub const GROUPED_ROWS: u32 = 6;
+
+/// The synthetic value `kind` (raw) at `node` (a concatenation's placed part `kind`).
+#[must_use]
+pub fn synth_raw(node: u32, kind: u32) -> ValueId {
+    ValueId(SYNTH | (node * KINDS) | kind)
 }
 
 /// The synthetic value of `kind` of the route at `node`.
@@ -50,6 +62,10 @@ pub enum Act {
     GeluTanh,
     /// relu(x)², over the up alone (no gate).
     Relu2,
+    /// No activation: a lone head, the route's one pick selecting one bank's expert, its select
+    /// the layer (csm's codebook heads). Its input tiled over the experts and gated, the bank
+    /// the down projection's `[E, N, H]` (its `inter` the input's width).
+    Head,
 }
 
 /// A routed layer's nodes and widths.
@@ -144,6 +160,42 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
         _ => unreachable!(),
     };
     let (x, b1, y1) = select(s1);
+    // a lone head: no other select of the route, no combine of this one
+    let others = nodes
+        .iter()
+        .any(|&n| n > s1 && plain(&trace.nodes[n as usize].op, *routes));
+    let combined = nodes.iter().any(|&n| {
+        matches!(&trace.nodes[n as usize].op,
+            Operation::Linear(Linear::WeightedSum { routed, .. }) if *routed == y1)
+    });
+    if !others && !combined {
+        // (one pick of a softmax: its weight exactly one, so the gated sum is the select)
+        if *top_k != 1 || !matches!(score, RouteScore::Softmax) || scale.is_some() {
+            return Err(refuse(&format!(
+                "selects one bank by {top_k} picks of {score:?}: one pick of a softmax alone"
+            )));
+        }
+        let h = width(trace, x);
+        return Ok(Group {
+            route: node,
+            nodes: vec![node, s1],
+            logits: *logits,
+            bias: *bias,
+            scale: *scale,
+            experts: *experts,
+            top_k: *top_k,
+            score: *score,
+            x,
+            hidden: h,
+            gate: None,
+            up: (b1, 0, 0),
+            down: b1,
+            inter: h,
+            act: Act::Head,
+            y: y1,
+            dtype: dtype(trace, y1),
+        });
+    }
     // the experts' activation over their gate | up rows (one bank, its halves), or over a gate
     // and an up selected apart (a bank each), or a non-gated relu^2 over the up alone
     let relu2_seq = || -> Option<(Vec<u32>, ValueId)> {
@@ -282,6 +334,27 @@ pub fn ty(trace: &Trace, v: ValueId) -> Option<(u32, Dtype)> {
     }
     let raw = v.0 & !SYNTH;
     let (node, kind) = (raw / KINDS, raw % KINDS);
+    // (a concatenation's placed parts: its width, f32)
+    if let Some(n) = trace.nodes.get(node as usize)
+        && let Operation::Gather(poem_ir::Gather::ConcatCols { y, .. }) = &n.op
+    {
+        let poem_ir::Ty::Tensor { shape, .. } = &trace.values[y.0 as usize].ty else {
+            return None;
+        };
+        let Some(poem_ir::Dim::Const(w)) = shape.last() else {
+            return None;
+        };
+        return Some((*w as u32, Dtype::F32));
+    }
+    if kind == GROUPED_ROWS
+        && let Some((_, _, w)) = super::unit::grouped(trace, node)
+    {
+        return Some((w, Dtype::F32));
+    }
+    if kind == Kind::Broad as u32 {
+        let (_, _, w) = super::unit::grouped(trace, node)?;
+        return Some((w, Dtype::F32));
+    }
     // (a Mamba-2's own: super::mamba)
     if let Some(t) = super::mamba::ty(trace, node, kind) {
         return Some(t);
@@ -451,6 +524,8 @@ pub fn activation(g: &Group, narrow: Dtype) -> R<Chain> {
             let r = b.push(Op::Binary(Binary::Max, up, zero));
             b.push(Op::Binary(Binary::Mul, r, r))
         }
+        // a lone head's input, tiled over the experts (its ups), as it is
+        Act::Head => up,
     };
     let act = if gated {
         b.push(Op::Binary(Binary::Mul, a, up))

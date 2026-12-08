@@ -40,6 +40,13 @@ pub fn plan(s: &Shape, pr: &Preset) -> R<Plan> {
     };
     let scores = per(s.attn.kv_heads, "KV heads")?;
     split(s.attn.head_dim, scores, "an attention head")?;
+    // (a column's rotated dims lie in pairs side by side: two or more a column)
+    if s.rope.rotary_dims > 0 && !(s.attn.head_dim / scores).is_multiple_of(2) {
+        return Err(format!(
+            "snake: an attention head's {} dims over {scores} columns leave a RoPE pair split",
+            s.attn.head_dim
+        ));
+    }
     let (gdn, onorm) = match s.gdn {
         Some(g) => {
             let (gdn, onorm) = (

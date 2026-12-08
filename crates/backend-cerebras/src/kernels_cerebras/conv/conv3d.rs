@@ -17,7 +17,8 @@ fn price(p: &TileProgram, i: usize) -> f64 {
     let TOp::Conv {
         x,
         y,
-        k,
+        kh,
+        kw,
         cin,
         cout,
         bias,
@@ -28,7 +29,7 @@ fn price(p: &TileProgram, i: usize) -> f64 {
     };
     let l = p.lay_of(*y);
     let px = f64::from(l.px());
-    let taps = f64::from(k * k);
+    let taps = f64::from(kh * kw);
     let (cin_, cout_) = (f64::from(*cin), f64::from(*cout));
     let weights = taps * cin_ * cout_;
     let kb = f64::from(p.kb[i].max(1));
@@ -39,14 +40,16 @@ fn price(p: &TileProgram, i: usize) -> f64 {
     // the input staged a chunk of kc channels at a time, its halo exchanged
     let kc = f64::from(p.kc[i].max(1));
     let chunks = cin_ / kc;
-    let stage = if *k == 3 {
+    let stage = if kh * kw > 1 {
         let (th, tw) = (f64::from(lx.th), f64::from(lx.tw));
-        let fill = (th + 2.0) * (tw + 2.0) * kc * tuning::get().stream_dsd_elem;
+        let (rh, rw) = p.ops[i].halo();
+        let (eh, ew) = (f64::from(2 * rh), f64::from(2 * rw));
+        let fill = (th + eh) * (tw + ew) * kc * tuning::get().stream_dsd_elem;
         // two 16-bit values a wavelet
         let ew = 4.0 * (th * kc / 2.0 * tuning::get().tiled_word + th * tuning::get().tiled_call)
             + 4.0 * f64::from(1u32 << lx.lsx) * tuning::get().tiled_hop;
         let ns = 4.0
-            * ((tw + 2.0) * kc / 2.0 * tuning::get().tiled_word + tuning::get().tiled_call)
+            * ((tw + ew) * kc / 2.0 * tuning::get().tiled_word + tuning::get().tiled_call)
             + 4.0 * f64::from(1u32 << lx.lsy) * tuning::get().tiled_hop;
         chunks * (fill + ew + ns)
     } else {

@@ -932,6 +932,7 @@ pub fn emit(p: &GemmProgram) -> R<Emitted> {
             }
             // what the host reads back: the PE's rows of each value out
             let mut parts: Vec<(u32, u32, u32)> = Vec::new();
+            let out_parts = p.l.out_parts();
             for op in &p.l.ops {
                 let GOp::Out {
                     v,
@@ -947,7 +948,9 @@ pub fn emit(p: &GemmProgram) -> R<Emitted> {
                 }
                 let (lo, hi) = piece(x, p.c, *width);
                 if hi > lo {
-                    parts.push((v.0, from + lo, hi - lo));
+                    // (a part of a concatenation read out alone: into its columns of it)
+                    let (b, off) = out_parts.get(&v.0).copied().unwrap_or((v.0, 0));
+                    parts.push((b, off + from + lo, hi - lo));
                 }
             }
             if !parts.is_empty() {

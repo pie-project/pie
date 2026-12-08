@@ -11,12 +11,26 @@ use crate::kernels_cerebras::compile::floor::Coord;
 use crate::kernels_cerebras::compile::floorplan::stream::KvColumn;
 use crate::kernels_cerebras::compile::stream::build::Program;
 use crate::kernels_cerebras::compile::stream::place::KvSched;
-use crate::kernels_cerebras::compile::stream::unit::{Joint, Lowering, Side, Step, side_of};
+use crate::kernels_cerebras::compile::stream::unit::{
+    Cols, Joint, KvRole, Lowering, Reader, Side, Step, side_of,
+};
 use crate::kernels_cerebras::kernel::{
     Column, ColumnAsk, GemmForm, Kernel, LineAlong, R, Source, UnitKernel,
 };
 use crate::kernels_cerebras::tuning;
 use poem_ir::{Attn, Operation};
+
+/// Whether one of `nodes` makes `v` (its own class's: a value no side holds yet is then the
+/// unit's to make, not another class's).
+fn made_here(r: &Reader, nodes: &[u32], v: poem_ir::ValueId) -> bool {
+    use poem_ir::Operands;
+    let mut outs = Vec::new();
+    nodes.iter().any(|&n| {
+        outs.clear();
+        r.trace.nodes[n as usize].op.outputs(&mut outs);
+        outs.iter().any(|o| r.cols(*o).base == v)
+    })
+}
 
 /// Attention on a K / V column.
 pub struct Attention;
@@ -78,6 +92,7 @@ impl UnitKernel for Attention {
             joint,
             skip,
             appended,
+            kv,
             ..
         } = cx;
         let r = *r;
@@ -92,17 +107,43 @@ impl UnitKernel for Attention {
                 kv_heads,
                 sm_scale,
                 o,
+                mask,
                 ..
             }) => {
+                let bias = match mask {
+                    poem_ir::RaggedMask::RelativeBias { table, max_len } => Some((*table, *max_len)),
+                    _ => None,
+                };
                 let (q, k, v) = (r.cols(*q), r.cols(*k), r.cols(*v));
-                for c in [q, k, v] {
-                    if side_of(sides, c) != Some(Side::Col) {
-                        return Err(refuse(
-                            at,
-                            "attn.ragged reads a q / k / v not at the column roots".into(),
-                        ));
-                    }
+                // a cross-attention's side: another class's rows give its keys and values (its
+                // memory: they store them alone), or its queries (they query alone)
+                let at_col = |c: Cols| side_of(sides, c) == Some(Side::Col);
+                let elsewhere = |c: Cols| side_of(sides, c).is_none() && !made_here(r, nodes, c.base);
+                let role = if [q, k, v].into_iter().all(at_col) {
+                    KvRole::Both
+                } else if at_col(q) && elsewhere(k) && elsewhere(v) {
+                    KvRole::Queries
+                } else if elsewhere(q) && at_col(k) && at_col(v) {
+                    KvRole::Keys
+                } else {
+                    let c = [q, k, v].into_iter().find(|c| !at_col(*c)).unwrap_or(q);
+                    return Err(refuse(
+                        at,
+                        format!(
+                            "attn.ragged reads a q / k / v not at the column roots (value \
+                             %{} at {:?})",
+                            c.base.0,
+                            side_of(sides, c)
+                        ),
+                    ));
+                };
+                if role != KvRole::Both && **kv != KvRole::Both && **kv != role {
+                    return Err(refuse(at, "a unit both querying and keyed in two cross-attentions".into()));
                 }
+                if bias.is_some() && role != KvRole::Both {
+                    return Err(refuse(at, "a cross-attention under a relative bias".into()));
+                }
+                **kv = role;
                 **joint = Some(Joint {
                     q_heads: q.width / head_dim,
                     kv_heads: *kv_heads,
@@ -113,13 +154,21 @@ impl UnitKernel for Attention {
                     state: None,
                     sink: None,
                     kv_rep: 1,
+                    bias,
                 });
-                steps.push(Step::Store { q, k, v });
-                sides.insert(*o, Side::Col);
-                steps.push(Step::Attend {
-                    out: *o,
-                    round: r.round(*o),
-                });
+                // (a side's absent parts the present ones: the column takes zeros for them)
+                match role {
+                    KvRole::Both => steps.push(Step::Store { q, k, v }),
+                    KvRole::Queries => steps.push(Step::Store { q, k: q, v: q }),
+                    KvRole::Keys => steps.push(Step::Store { q: k, k, v }),
+                }
+                if role != KvRole::Keys {
+                    sides.insert(*o, Side::Col);
+                    steps.push(Step::Attend {
+                        out: *o,
+                        round: r.round(*o),
+                    });
+                }
             }
             // the step's keys and values into the pages its prefill reads: stored with the
             // row's query when the prefill comes
@@ -199,6 +248,7 @@ impl UnitKernel for Attention {
                     state: None,
                     sink,
                     kv_rep: 1,
+                    bias: None,
                 });
                 steps.push(Step::Store { q, k, v });
                 sides.insert(*o, Side::Col);
@@ -285,6 +335,7 @@ pub const UNSTATED: Joint = Joint {
     state: None,
     sink: None,
     kv_rep: 1,
+    bias: None,
 };
 
 impl Column for Attention {
@@ -472,6 +523,19 @@ fn kv_pe_file(p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {
             ks.stores.len()
         ));
     }
+    // a relative bias: each PE its heads' table over the column's rows' distances
+    let rb = match kv_joint(p, ks).bias {
+        Some((_, max_len)) => {
+            if paged.is_some() || ne * pya > max_len {
+                return Err(format!(
+                    "K / V column {k}: a relative bias over {} rows (a table of {max_len})",
+                    ne * pya
+                ));
+            }
+            format!(", .RB = true, .RBW = {}", 2 * ne * pya - 1)
+        }
+        None => String::new(),
+    };
     let name = format!("kp_{k}.csl");
     let mut t = String::new();
     let _ = writeln!(
@@ -486,7 +550,7 @@ fn kv_pe_file(p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {
     t.push_str("const red = @import_module(\"ops/schain.csl\", .{ .fab = fab, .IN1 = q_r, .OUT = q_s });\n");
     let _ = writeln!(
         t,
-        "const att = @import_module(\"ops/satt.csl\", .{{ .fab = fab, .math = math, .red = red, .YM = q_am, .Qh = {qh}, .Dc = {dc}, .NE = {ne}, .PYA = {}, .SC = {sc:?}, .PMAX = {pmax}, .QH = true{}{} }});",
+        "const att = @import_module(\"ops/satt.csl\", .{{ .fab = fab, .math = math, .red = red, .YM = q_am, .Qh = {qh}, .Dc = {dc}, .NE = {ne}, .PYA = {}, .SC = {sc:?}, .PMAX = {pmax}, .QH = true{}{}{rb} }});",
         pya,
         match paged {
             Some(g) => format!(
@@ -504,7 +568,11 @@ fn kv_pe_file(p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {
                 None => ", .CAUSAL = true".to_string(),
             }
         } else {
-            String::new()
+            match kv_joint(p, ks).window {
+                // an encoder's window: the rows within half of it, either side
+                Some(w) => format!(", .BWIN = {}", w / 2),
+                _ => String::new(),
+            }
         }
     );
     let mut body = String::from("  stamp(0);\n");
@@ -519,16 +587,20 @@ fn kv_pe_file(p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {
         );
     } else {
         body.push_str("  att.init(@as(u16, pcfg[0]));\n  red.role = @as(u16, pcfg[1]);\n");
-        for &(_, rows, p0) in &ks.stores {
+        // (a cross-attention: its queries' rows keep their q alone, unattended)
+        for &(u, rows, p0) in &ks.stores {
+            let f = if ks.roles.get(u) == Some(&KvRole::Queries) { "store_qo" } else { "store_q" };
             let _ = writeln!(
                 body,
-                "  {{ var t: u16 = 0; while (t < {rows}) : (t += 1) {{ att.store_q({p0} + t); }} }}"
+                "  {{ var t: u16 = 0; while (t < {rows}) : (t += 1) {{ att.{f}({p0} + t); }} }}"
             );
         }
-        let _ = writeln!(
-            body,
-            "  {{ var t: u16 = 0; while (t < {total}) : (t += 1) {{ att.query_q(t); }} }}"
-        );
+        for (&(_, rows), &p0) in ks.queries.iter().zip(&ks.query_at) {
+            let _ = writeln!(
+                body,
+                "  {{ var t: u16 = 0; while (t < {rows}) : (t += 1) {{ att.query_q({p0} + t); }} }}"
+            );
+        }
     }
     body.push_str("  stamp(1);\n  sys_mod.unblock_cmd_stream();\n");
     let _ = write!(t, "task go() void {{\n{body}}}\n");
@@ -536,6 +608,12 @@ fn kv_pe_file(p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {
     if paged.is_some() {
         t.push_str("  @export_symbol(rowp_p, \"rowp\");\n  @export_symbol(ptab_p, \"ptab\");\n");
     }
+    if !rb.is_empty() {
+        t.push_str("  @export_symbol(rtab_p, \"rtab\");\n");
+    }
     t.push_str("}\n");
+    if !rb.is_empty() {
+        t = t.replacen("task go()", "var rtab_p: [*]f32 = &att.rtab;\ntask go()", 1);
+    }
     Ok((name, t))
 }

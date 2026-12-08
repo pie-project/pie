@@ -163,6 +163,82 @@ impl Ops {
         self.push(Op::Fma(x, cos, add))
     }
 
+    /// A rotation over position axes in a ladder (LTX-2's): the row's rotated pairs, head after
+    /// head, numbered in turn, the first `pad` unturned; pair `s` past them turned by axis
+    /// `s % axes` at rung `s / axes`, at `pos · theta^(rung / (ladder - 1))`. A head's pairs are
+    /// its halves of its first `rotary` columns; the columns past them are `x`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn rotate_ladder(
+        &mut self,
+        x: ValueId,
+        head_dim: u32,
+        rotary: u32,
+        ladder: u32,
+        pad: u32,
+        axes: &[(f32, ValueId)],
+    ) -> ValueId {
+        let col = self.push(Op::Column);
+        let hd = self.u32(head_dim);
+        let i = self.bin(Binary::Rem, col, hd);
+        let base = self.bin(Binary::Sub, col, i);
+        let head = self.bin(Binary::Div, base, hd);
+        let half = self.u32(rotary / 2);
+        let first = self.bin(Binary::Lt, i, half);
+        let back = self.bin(Binary::Sub, i, half);
+        let j = self.push(Op::Select(first, i, back));
+        let hh = self.bin(Binary::Mul, head, half);
+        let idx = self.bin(Binary::Add, hh, j);
+        let p = self.u32(pad);
+        let on = self.bin(Binary::Ge, idx, p);
+        let top = self.bin(Binary::Max, idx, p);
+        let slot = self.bin(Binary::Sub, top, p);
+        let na = self.u32(u32::try_from(axes.len()).unwrap_or(1));
+        let axis = self.bin(Binary::Rem, slot, na);
+        let rest = self.bin(Binary::Sub, slot, axis);
+        let rung = self.bin(Binary::Div, rest, na);
+        let rung = self.push(Op::Cast(rung, Elem::F32));
+        let step = self.f32(if ladder > 1 { 1.0 / (ladder - 1) as f32 } else { 0.0 });
+        let e = self.bin(Binary::Mul, rung, step);
+        let mut angle = None;
+        for (k, &(theta, pos)) in axes.iter().enumerate().rev() {
+            let t = self.f32(theta);
+            let freq = self.bin(Binary::Pow, t, e);
+            let a = self.bin(Binary::Mul, pos, freq);
+            angle = Some(match angle {
+                None => a,
+                Some(later) => {
+                    let kk = self.u32(u32::try_from(k).unwrap_or(0));
+                    let is = self.bin(Binary::Eq, axis, kk);
+                    self.push(Op::Select(is, a, later))
+                }
+            });
+        }
+        let zero = self.f32(0.0);
+        let angle = angle.unwrap_or(zero);
+        let angle = self.push(Op::Select(on, angle, zero));
+        let cos = self.push(Op::Unary(Unary::Cos, angle));
+        let sin = self.push(Op::Unary(Unary::Sin, angle));
+        let up = self.bin(Binary::Add, col, half);
+        let down = self.bin(Binary::Sub, col, half);
+        let mut mate = self.push(Op::Select(first, up, down));
+        let within = (rotary < head_dim).then(|| {
+            let r = self.u32(rotary);
+            self.bin(Binary::Lt, i, r)
+        });
+        if let Some(w) = within {
+            mate = self.push(Op::Select(w, mate, col));
+        }
+        let b = self.push(Op::Peer(x, mate));
+        let bs = self.bin(Binary::Mul, b, sin);
+        let nbs = self.push(Op::Unary(Unary::Neg, bs));
+        let add = self.push(Op::Select(first, nbs, bs));
+        let turned = self.push(Op::Fma(x, cos, add));
+        match within {
+            Some(w) => self.push(Op::Select(w, turned, x)),
+            None => turned,
+        }
+    }
+
     /// [`Ops::rotate_axes`] with the pairs a head's halves make: `split`, each axis's `dim`
     /// columns its own halves; else NeoX's, the axes' angles in turn over the rotated half.
     /// The columns past `rotary` are `x`.

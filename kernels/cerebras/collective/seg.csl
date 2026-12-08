@@ -52,3 +52,23 @@ inline fn all_reduce(d: mem1d_dsd, n: u16) void {
   }
   qmode(0);
 }
+
+// The all-reduce's maximum of d (n words) over the segment, in place: the sum's chain and roles,
+// each add a max (a row's max over its roots; a min the max of its negation).
+inline fn all_reduce_max(d: mem1d_dsd, n: u16) void {
+  qmode(2);
+  if (role == 4) {
+    @fmaxs(d, d, fab.fin(YM, n));
+    @fmaxs(d, d, fab.fin(XM, n));
+    @fmovs(fab.fout(AO, n), d);
+  } else if (role == 6) {
+    @fmaxs(d, d, fab.fin(YM, n));
+    @fmovs(fab.fout(AO, n), d);
+  } else {
+    const A = .{ .async = true, .ut_id = UT };
+    if (role == 0) { @fmovs(fab.fout(AO, n), d, A); }
+    else { @fmaxs(fab.fout(AO, n), fab.fin(YM, n), d, A); }
+    @fmovs(d, fab.fin(XM, n));
+  }
+  qmode(0);
+}

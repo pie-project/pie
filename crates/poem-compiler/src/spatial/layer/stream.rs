@@ -86,6 +86,9 @@ pub struct StreamProgram {
     pub bodies: Vec<LayerBody>,
     /// The stages the rows flow through, in order: entry, each layer (and between stacks), exit.
     pub stages: Vec<StageProgram>,
+    /// Each class's trace nodes at each stage, in trace order: a side of several classes runs
+    /// its first class's ([`StageProgram::nodes`]), the others' theirs, node for node.
+    pub runs: Vec<Vec<Vec<u32>>>,
 }
 
 impl StreamProgram {
@@ -306,10 +309,60 @@ pub fn lower_with(
         return Err(format!("{name}: a stream step of no rows"));
     }
     let nodes = trace.nodes.len();
-    let per: Vec<Vec<bool>> = classes
+    let mut per: Vec<Vec<bool>> = classes
         .iter()
         .map(|c| trace.nodes.iter().map(|n| n.guard.holds(c.word)).collect())
         .collect();
+    // a class runs only what its own rows read on to: a node its guard holds for whose results
+    // no node the class runs reads (a norm's weight cast an encoder-decoder's memory rows pass
+    // by, a text encoder's bias table another reading's) is another's alone; attention, nodes
+    // of no result, the trace's outputs and a merge's arms stay
+    {
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); trace.values.len()];
+        let mut ins = Vec::new();
+        for (at, n) in trace.nodes.iter().enumerate() {
+            ins.clear();
+            n.op.inputs(&mut ins);
+            for v in &ins {
+                if let Some(r) = readers.get_mut(v.0 as usize) {
+                    r.push(at);
+                }
+            }
+        }
+        let mut kept = vec![false; trace.values.len()];
+        for o in &trace.outputs {
+            if let Some(k) = kept.get_mut(o.value.0 as usize) {
+                *k = true;
+            }
+        }
+        for d in &trace.values {
+            if let Def::Merge(arms) = &d.def {
+                for (a, _) in arms {
+                    if let Some(k) = kept.get_mut(a.0 as usize) {
+                        *k = true;
+                    }
+                }
+            }
+        }
+        let mut outs = Vec::new();
+        for run in &mut per {
+            for at in (0..nodes).rev() {
+                if !run[at] {
+                    continue;
+                }
+                outs.clear();
+                trace.nodes[at].op.outputs(&mut outs);
+                // (an attention the class's rows give keys to is its, whoever reads the output)
+                let live = outs.is_empty()
+                    || matches!(trace.nodes[at].op, Operation::Attn(_))
+                    || outs.iter().any(|v| {
+                        kept.get(v.0 as usize).copied().unwrap_or(true)
+                            || readers.get(v.0 as usize).is_some_and(|r| r.iter().any(|&m| run[m]))
+                    });
+                run[at] = live;
+            }
+        }
+    }
     let mut any: Vec<bool> = (0..nodes).map(|at| per.iter().any(|r| r[at])).collect();
     // (a cast of a checkpoint vector no node the step runs reads: another reading's)
     {
@@ -343,7 +396,7 @@ pub fn lower_with(
     let partitioned = super::super::partition::partition(trace, &any);
     let block_indices: Vec<Option<u32>> =
         partitioned.iter().map(|b| b.map(|id| id.index)).collect();
-    let stage_of: Vec<Option<Stage>> = partitioned
+    let mut stage_of: Vec<Option<Stage>> = partitioned
         .iter()
         .map(|b| {
             b.map(|id| Stage::Layer {
@@ -354,6 +407,81 @@ pub fn lower_with(
         .collect();
     let first = stage_of.iter().position(Option::is_some);
     let last = stage_of.iter().rposition(Option::is_some);
+    // a class's rows that only feed layers' attention (an encoder-decoder's memory: its cross
+    // keys and values) project where they are attended: a layerless node inside the layers whose
+    // readers are one layer's, its classes running nothing else there but attention and row
+    // permutations, runs in that layer; one whose readers are several layers' (every layer's
+    // projections joined into one product) runs in none, each layer's unit making its own part
+    let mut dissolved = vec![false; nodes];
+    if let (Some(f), Some(l)) = (first, last) {
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); nodes];
+        let mut ins = Vec::new();
+        for at in 0..nodes {
+            if !any[at] {
+                continue;
+            }
+            ins.clear();
+            trace.nodes[at].op.inputs(&mut ins);
+            for v in &ins {
+                if let Some(Def::Op(m)) = trace.values.get(v.0 as usize).map(|d| &d.def) {
+                    readers[*m as usize].push(at);
+                }
+            }
+        }
+        let mut adopted = vec![false; nodes];
+        let mut reach: Vec<Vec<Stage>> = vec![Vec::new(); nodes];
+        for at in (f..=l).rev() {
+            if !any[at] || stage_of[at].is_some() || readers[at].is_empty() {
+                continue;
+            }
+            let mut stages: Vec<Stage> = Vec::new();
+            let mut ok = true;
+            for &r in &readers[at] {
+                match stage_of[r] {
+                    Some(s @ Stage::Layer { .. }) if !dissolved[r] => {
+                        if !stages.contains(&s) {
+                            stages.push(s);
+                        }
+                    }
+                    _ if dissolved[r] => {
+                        for s in &reach[r] {
+                            if !stages.contains(s) {
+                                stages.push(*s);
+                            }
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || stages.is_empty() {
+                continue;
+            }
+            let only_mixing = stages.iter().all(|&s| {
+                (0..per.len()).filter(|&c| per[c][at]).all(|c| {
+                    (0..nodes).all(|n| {
+                        stage_of[n] != Some(s)
+                            || !per[c][n]
+                            || adopted[n]
+                            || matches!(trace.nodes[n].op, Operation::Attn(_))
+                            || permutes(&trace.nodes[n].op)
+                    })
+                })
+            });
+            if !only_mixing {
+                continue;
+            }
+            if let [s] = stages[..] {
+                stage_of[at] = Some(s);
+                adopted[at] = true;
+            } else {
+                dissolved[at] = true;
+                reach[at] = stages;
+            }
+        }
+    }
     // (a step of no layers, a classifier's head or a codec's projection: its exit alone, after
     // a layer before its first node)
     let layerless = first.is_none();
@@ -503,7 +631,7 @@ pub fn lower_with(
         if let Some(Stage::Layer { stack, .. }) = stage_of[at] {
             after = stack;
         }
-        if !any[at] || host[at].is_some() || lane[at] {
+        if !any[at] || host[at].is_some() || lane[at] || dissolved[at] {
             continue;
         }
         let s = match stage_of[at] {
@@ -574,6 +702,7 @@ pub fn lower_with(
             nodes: Vec::new(),
         })
         .collect();
+    let runs = run.clone();
     for (c, class_bodies) in read.into_iter().enumerate() {
         for (i, b) in class_bodies.into_iter().enumerate() {
             if b.phases.is_empty() {
@@ -628,6 +757,7 @@ pub fn lower_with(
         lane_nodes,
         bodies,
         stages,
+        runs,
     })
 }
 
@@ -641,8 +771,10 @@ pub fn decode_classes(trace: &Trace, rows: u32) -> Vec<RowClass> {
     }]
 }
 
-/// The row classes of a diffusion poem's `reading` step: `context` and `latents` by its `stream`
-/// switch, each `rows` rows; one class where no `stream` value changes the reading.
+/// The row classes of a poem's `reading` step by its `stream` switch, each `rows` rows: every
+/// value the switch declares (a diffusion poem's `context` and `latents`, an encoder-decoder's
+/// `tokens` and `memory`), in declared order, that runs nodes no earlier value runs alike; one
+/// class where no `stream` value changes the reading.
 #[must_use]
 pub fn classes(trace: &Trace, reading: &str, rows: u32) -> Vec<RowClass> {
     let request = |stream: Option<&str>| {
@@ -652,31 +784,49 @@ pub fn classes(trace: &Trace, reading: &str, rows: u32) -> Vec<RowClass> {
             None => r,
         }
     };
-    let streams: Vec<&str> = ["context", "latents"]
-        .into_iter()
-        .filter(|v| {
-            trace.facts.table.iter().any(|f| {
-                matches!(f, poem_ir::Fact::Switch { name, value } if name == "stream" && value == v)
-            }) || trace
-                .facts
-                .declared("stream")
-                .is_some_and(|d| d.values.iter().any(|x| x == v))
-        })
-        .collect();
+    let mut streams: Vec<String> = trace
+        .facts
+        .declared("stream")
+        .map(|d| d.values.clone())
+        .unwrap_or_default();
+    for f in &trace.facts.table {
+        if let poem_ir::Fact::Switch { name, value } = f
+            && name == "stream"
+            && !streams.contains(value)
+        {
+            streams.push(value.clone());
+        }
+    }
+    // (a diffusion poem's context before its latents, as its steps have always run them)
+    if let (Some(c), Some(l)) = (
+        streams.iter().position(|v| v == "context"),
+        streams.iter().position(|v| v == "latents"),
+    ) && l < c
+    {
+        streams.swap(c, l);
+    }
     let runs = |s: Option<&str>| -> Vec<bool> {
         let w = trace.facts.word(&request(s));
         trace.nodes.iter().map(|n| n.guard.holds(w)).collect()
     };
     let alone = runs(None);
-    if streams.is_empty() || streams.iter().all(|s| runs(Some(s)) == alone) {
+    let mut seen: Vec<Vec<bool>> = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    for v in &streams {
+        let r = runs(Some(v));
+        if !seen.contains(&r) {
+            seen.push(r);
+            kept.push(v);
+        }
+    }
+    if kept.len() < 2 && seen.iter().all(|r| *r == alone) {
         return vec![RowClass {
             name: reading.to_string(),
             word: trace.facts.word(&request(None)),
             rows,
         }];
     }
-    streams
-        .into_iter()
+    kept.into_iter()
         .map(|s| RowClass {
             name: s.to_string(),
             word: trace.facts.word(&request(Some(s))),

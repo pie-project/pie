@@ -59,6 +59,7 @@ fn snake(plan: &Plan) -> R<KernelCopies> {
                 ("gnw", true),
                 ("qkw", true),
                 ("rot", true),
+                ("qb", true),
             ],
             cy_optional: true,
         }),

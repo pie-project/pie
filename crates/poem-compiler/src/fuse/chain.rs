@@ -368,6 +368,10 @@ fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
         .map(|read| read.value)
         .collect::<Vec<_>>();
     ins.retain(|v| !parted.contains(v));
+    // (a fill of one column: its `like` gives its rows alone, not its width)
+    if matches!(op, Operation::Elemwise(Elemwise::Fill { width: 1, .. })) {
+        ins.clear();
+    }
     let mut rows: Option<Rows> = None;
     let mut width: Option<u64> = None;
     let is_reduce = matches!(op, Operation::Elemwise(Elemwise::Reduce { .. }));
@@ -396,6 +400,29 @@ fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
                 Some(held) if output && held.dim != dim => return None,
                 _ => rows = Some(Rows { dim, width: w }),
             }
+        }
+    }
+    // (an op of one value a row alone, a score head's: rows one wide)
+    if rows.is_none() && width.is_none() {
+        let mut outs = Vec::new();
+        op.outputs(&mut outs);
+        let each = |v: &ValueId| match &trace.values[v.0 as usize].ty {
+            Ty::Tensor { shape, .. } => match shape.as_slice() {
+                [dim] | [dim, Dim::Const(1)] if !matches!(dim, Dim::Const(_)) => Some(dim.clone()),
+                _ => None,
+            },
+            Ty::Struct(_) => None,
+        };
+        // (not the positions' own scalars, a position's temperature: its readers' each-row
+        // scalars, read where they are)
+        if !is_reduce
+            && !outs.is_empty()
+            && outs.iter().all(|v| matches!(form(trace, *v), Some(Form::Each)))
+            && ins_of(op).iter().all(|v| matches!(form(trace, *v), Some(Form::Each | Form::One)))
+            && !ins_of(op).iter().any(|v| of_runtime(trace, *v, 64))
+            && let Some(dim) = each(&outs[0])
+        {
+            return Some(Rows { dim, width: 1 });
         }
     }
     // A weight is the row's width, or one head's of it.
@@ -592,8 +619,31 @@ pub(super) fn joins_narrow(trace: &Trace, node: u32, row: Rows) -> bool {
 /// Whether `node` is a pure generator (`Fill` / `Iota`) whose `like` input is
 /// already referenced or computed by `run`, so it can ride inside the chain
 /// as an inline `Op::Const` / `Op::Column` with zero extra memory traffic.
+/// Whether `v` is made from the tokens' positions (a resident each-row scalar the column roots
+/// take, no row a root holds), through ops of one value a row, within `depth` ops.
+fn of_runtime(trace: &Trace, v: ValueId, depth: u32) -> bool {
+    match trace.values.get(v.0 as usize).map(|d| &d.def) {
+        Some(Def::Input(poem_ir::RuntimeInput::Positions)) => true,
+        Some(Def::Input(_)) => false,
+        Some(Def::Op(n)) if depth > 0 => {
+            let mut ins = Vec::new();
+            trace.nodes[*n as usize].op.inputs(&mut ins);
+            ins.iter().any(|&i| {
+                matches!(form(trace, i), Some(Form::Each)) && of_runtime(trace, i, depth - 1)
+            })
+        }
+        _ => false,
+    }
+}
+
 fn joins_generator(trace: &Trace, run: &[u32], node: u32) -> bool {
     let like = match &trace.nodes[node as usize].op {
+        // (a fill of one column: a constant each row, whatever it is shaped like)
+        Operation::Elemwise(Elemwise::Fill { width: 1, y, .. })
+            if matches!(form(trace, *y), Some(Form::Each)) =>
+        {
+            return true;
+        }
         Operation::Elemwise(Elemwise::Fill { like, .. } | Elemwise::Iota { like, .. }) => *like,
         _ => return false,
     };
@@ -737,7 +787,7 @@ fn lowers_explicitly(op: &Operation) -> bool {
     matches!(
         op,
         Operation::Elemwise(Elemwise::RopeAxes {
-            form: RopeForm::Interleaved | RopeForm::Split | RopeForm::Neox,
+            form: RopeForm::Interleaved | RopeForm::Split | RopeForm::Neox | RopeForm::SplitLadder,
             ..
         }) | Operation::Elemwise(Elemwise::Rope {
             turn: Turn::Full { .. } | Turn::Partial { .. } | Turn::Last { .. } | Turn::Yarn { .. },
@@ -1036,10 +1086,16 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
     let (qs, ks) = (lineage(q, q_out), lineage(k, k_out));
     if run
         .iter()
-        .any(|n| *n != node && qs.contains(n) == ks.contains(n))
+        .any(|n| *n != node && qs.contains(n) && ks.contains(n))
     {
         return None;
     }
+    // (what is of neither side, a v's own norm beside them: a region of its own)
+    let rest: Vec<u32> = run
+        .iter()
+        .copied()
+        .filter(|n| *n != node && !qs.contains(n) && !ks.contains(n))
+        .collect();
     let half = |x: ValueId, out: ValueId, nodes: &[u32]| -> Option<Chain> {
         let mut t = trace.clone();
         t.nodes[node as usize].op = Operation::Elemwise(Elemwise::Rope {
@@ -1055,7 +1111,13 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
         });
         lower_with(&t, nodes, &escapes, true)
     };
-    Some(vec![half(q, q_out, &qs)?, half(k, k_out, &ks)?])
+    let mut out = Vec::new();
+    if !rest.is_empty() {
+        out.push(lower_with(trace, &rest, &escapes, true)?);
+    }
+    out.push(half(q, q_out, &qs)?);
+    out.push(half(k, k_out, &ks)?);
+    Some(out)
 }
 
 fn outs_of(op: &Operation) -> Vec<ValueId> {
@@ -1190,11 +1252,13 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
         .collect();
     // Every escaping output must be a full-width row plane (a scalar or
     // head-narrow result cannot be written through a full-width `Out::Rows`).
+    // (rows one wide: a value a row is that row whole)
+    let ones = row.width == 1;
     if outs.iter().any(|out| {
         !matches!(
             form(trace, out.value),
             Some(Form::Rows { width: w, .. }) if w == row.width
-        )
+        ) && !(ones && matches!(form(trace, out.value), Some(Form::Each)))
     }) {
         return None;
     }
@@ -1223,6 +1287,7 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
         .map(|input| {
             Some(match form(trace, input.value)? {
                 Form::One => Shape::Scalar,
+                Form::Each if ones && input.by.is_none() && input.from == 0 => Shape::Row,
                 Form::Each if input.by.is_none() && input.from == 0 => Shape::Scalar,
                 // a row's element: one of its positions
                 Form::Rows { .. } if input.each => Shape::Scalar,
@@ -1647,6 +1712,47 @@ impl Builder {
                 let out =
                     self.b
                         .rotate_axes_halves(self.get(*x)?, *head_dim, &axes, split, *rotary_dim);
+                self.set(*x_out, out);
+            }
+            // LTX-2's ladder: the row's pairs, head after head, handed to the axes in turn
+            Elemwise::RopeAxes {
+                x,
+                positions,
+                dims,
+                thetas,
+                form: RopeForm::SplitLadder,
+                rotary_dim,
+                head_dim,
+                x_out,
+            } => {
+                let n = dims.iter().take_while(|d| **d != 0).count();
+                if *head_dim == 0 || !self.width.is_multiple_of(*head_dim) {
+                    return None;
+                }
+                let row = (self.width / *head_dim) * *rotary_dim;
+                let span: u32 = dims[..n].iter().sum();
+                if n == 0
+                    || *rotary_dim == 0
+                    || *rotary_dim > *head_dim
+                    || !rotary_dim.is_multiple_of(2)
+                    || dims[..n].iter().any(|d| *d != dims[0] || d % 2 != 0)
+                    || span > row
+                    || !(row - span).is_multiple_of(2)
+                {
+                    return None;
+                }
+                let mut axes = Vec::new();
+                for (axis, &theta) in (0u32..).zip(thetas.iter()).take(n) {
+                    axes.push((theta, self.part(*positions, axis)?));
+                }
+                let out = self.b.rotate_ladder(
+                    self.get(*x)?,
+                    *head_dim,
+                    *rotary_dim,
+                    dims[0] / 2,
+                    (row - span) / 2,
+                    &axes,
+                );
                 self.set(*x_out, out);
             }
             _ => return None,

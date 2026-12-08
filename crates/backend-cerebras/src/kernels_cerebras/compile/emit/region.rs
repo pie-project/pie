@@ -33,6 +33,8 @@ pub struct Place {
     /// The rotation tables' digits: positions below `2^(lv bits)`.
     pub rope_lv: u32,
     pub rope_bits: u32,
+    /// Its rotations' positions may not be whole (`srope.csl`'s FRAC).
+    pub rope_frac: bool,
     /// A head may be wider than the chunk (cut over whole chunks of consecutive roots): its sums
     /// all-reduced over those roots (`seg.head_reduce`). Otherwise such a head is refused.
     pub straddle: bool,
@@ -225,6 +227,10 @@ struct RopeUse {
     sources: Vec<ValueId>,
 }
 
+/// The static row of ones over a row's columns (zero in a root's padding): a row's max or min
+/// over several roots passes its padding over.
+const VALID: ValueId = ValueId::MAX - 7;
+
 /// Prints `region` for a root at `place`.
 pub fn print(region: &Region, place: &Place) -> R<Printed> {
     let types = region.types().map_err(|e| Refused(e.to_string()))?;
@@ -328,7 +334,12 @@ pub fn print(region: &Region, place: &Place) -> R<Printed> {
     let mut results = Vec::new();
     for (k, &r) in region.results.iter().enumerate() {
         let name = format!("out{k}");
-        let src = p.row_of(r)?;
+        // (a region one column wide: a scalar result its row's one element)
+        let src = if region.width == 1 && p.is_scalar_text(r) {
+            p.operand(r)?
+        } else {
+            p.row_of(r)?
+        };
         let _ = writeln!(p.body, "  @fmovs(OUT{k}, {src});");
         results.push(name);
     }
@@ -566,24 +577,46 @@ impl Printer<'_> {
                 }
                 e
             }
-            // a row's maximum or minimum: a scalar loop over the chunk, at one root
+            // a row's maximum or minimum: a scalar loop over the chunk; over several roots, its
+            // padding columns passed over (a static table of the row's columns) and the roots'
+            // parts all-reduced by their maximum (a minimum's negated)
             Op::Reduce(r @ (Reduce::Max | Reduce::Min), a) => {
-                if self.place.roots > 1 {
-                    return refuse(format!(
-                        "op {k}: a row's {r:?} over {} roots",
-                        self.place.roots
-                    ));
-                }
                 let x = self.elem_of(a)?;
                 let (init, cmp) = if r == Reduce::Max {
                     ("-3.4e38", ">")
                 } else {
                     ("3.4e38", "<")
                 };
+                let guard = if self.place.roots > 1 {
+                    if self.place.columns.is_some() {
+                        return refuse(format!(
+                            "op {k}: a row's {r:?} over {} roots of moved columns",
+                            self.place.roots
+                        ));
+                    }
+                    let w = self.region.width as usize;
+                    self.host.entry(VALID).or_insert_with(|| vec![1.0; w]);
+                    let t = self.table(VALID, false);
+                    format!("T_{t}_a[i] != 0.0 and ")
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     self.body,
-                    "  {name} = {init}; {{ var i: u16 = 0; while (i < C) : (i += 1) {{ if ({x} {cmp} {name}) {{ {name} = {x}; }} }} }}"
+                    "  {name} = {init}; {{ var i: u16 = 0; while (i < C) : (i += 1) {{ if ({guard}{x} {cmp} {name}) {{ {name} = {x}; }} }} }}"
                 );
+                if self.place.roots > 1 {
+                    self.all_reduces += 1;
+                    let (to, from) = if r == Reduce::Max {
+                        (name.clone(), "sred[0]".to_string())
+                    } else {
+                        (format!("-{name}"), "-sred[0]".to_string())
+                    };
+                    let _ = writeln!(
+                        self.body,
+                        "  sred[0] = {to};\n  seg.all_reduce_max(SRED, 1);\n  {name} = {from};"
+                    );
+                }
                 self.vals.insert(v, Val::Scal(name));
                 return Ok(());
             }
@@ -1275,7 +1308,12 @@ impl Printer<'_> {
                     }
                     return t;
                 }
-                let mut t = vec![0f32; lv as usize * rb * 2 * ns];
+                // (FRAC: the frequencies after the digit tables, for a position they do not hold)
+                let fb = lv as usize * rb * 2 * ns;
+                let mut t = vec![0f32; fb + if self.place.rope_frac { ns } else { 0 }];
+                if self.place.rope_frac {
+                    t[fb..fb + fs.len()].copy_from_slice(fs);
+                }
                 for l in 0..lv as usize {
                     for d in 0..rb {
                         let scale =
@@ -1315,9 +1353,15 @@ impl Printer<'_> {
         let mut code = String::new();
         for (i, &s) in sources.iter().enumerate() {
             let p = self.operand(s)?;
+            // (positions that may not be whole: each as its f32)
+            let call = if self.place.rope_frac {
+                format!("rp.tablesf(@as(f32, {p}), b, b, n)")
+            } else {
+                format!("rp.tables(@as(u32, {p}), b, b, n)")
+            };
             let _ = writeln!(
                 code,
-                "  {{ const n = @as(u16, T_rng_a[{}]); if (n > 0) {{ const b = @as(u16, T_rng_a[{}]); rp.tables(@as(u32, {p}), b, b, n); }} }}",
+                "  {{ const n = @as(u16, T_rng_a[{}]); if (n > 0) {{ const b = @as(u16, T_rng_a[{}]); {call}; }} }}",
                 2 * i + 1,
                 2 * i
             );
@@ -1426,10 +1470,14 @@ impl Printer<'_> {
                 self.place.rope_lv,
                 self.place.rope_bits,
                 r.sources,
-                if self.place.rope_bits == 0 {
-                    format!(", .DIRECT = true, .STEP = {ROPE_ANCHOR}")
-                } else {
-                    String::new()
+                match (self.place.rope_bits, self.place.rope_frac) {
+                    (0, false) => format!(", .DIRECT = true, .STEP = {ROPE_ANCHOR}"),
+                    (0, true) => ", .DIRECT = true, .FRAC = true".to_string(),
+                    (b, true) => format!(
+                        ", .FRAC = true, .PTOP = {:?}",
+                        2f64.powi((b * self.place.rope_lv).min(126) as i32) as f32
+                    ),
+                    (_, false) => String::new(),
                 }
             );
             if !self.tables.iter().any(|t| t.name == "slot") {

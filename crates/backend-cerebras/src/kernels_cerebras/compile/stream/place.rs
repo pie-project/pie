@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use poem_ir::ValueId;
 use serde::Serialize;
 
-use super::unit::{Cols, Reader, Side, Step, Unit};
+use super::unit::{Cols, KvRole, Reader, Side, Step, Unit};
 
 type R<T> = Result<T, String>;
 
@@ -27,7 +27,7 @@ pub const MAX_REST: u32 = 512;
 pub const ROOT_BUDGET: u32 = 6_144;
 
 /// Columns `[from, from + len)` of `base`, held at one root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Slice {
     pub base: u32,
     pub from: u32,
@@ -128,7 +128,17 @@ impl Layout {
     /// Words of `c` at root `r`.
     #[must_use]
     pub fn words(&self, r: u32, c: Cols) -> u32 {
-        self.parts(r, c).iter().map(|(_, s)| s.len).sum()
+        // ([`Layout::parts`]' lengths, nothing collected)
+        let (clo, chi) = (c.from, c.from.saturating_add(c.width));
+        self.cols[r as usize]
+            .iter()
+            .filter(|s| s.base == c.base.0)
+            .map(|s| {
+                let lo = s.from.max(clo);
+                let hi = (s.from + s.len).min(chi);
+                hi.saturating_sub(lo)
+            })
+            .sum()
     }
 
     /// Where `region` over `cands` runs ([`Layout::region_at`]), a region whose row reduces
@@ -312,11 +322,16 @@ impl Layout {
                 };
             }
         }
+        // (over the most rest roots that divide it: a chunk each, the last roots idle for it)
         let rest = self.px() - self.heads;
+        let roots = (1..=rest)
+            .rev()
+            .find(|r| width.is_multiple_of(*r))
+            .unwrap_or(rest);
         RegionAt {
             first: self.heads,
-            roots: rest,
-            chunk: width / rest.max(1),
+            roots,
+            chunk: width / roots.max(1),
             reps: 1,
             per: 1,
         }
@@ -393,20 +408,66 @@ pub fn row_params(r: &Reader, chain: &poem_compiler::fuse::chain::Chain) -> Vec<
         .collect()
 }
 
-fn push(cols: &mut [Vec<Slice>], r: usize, s: Slice) {
-    if !cols[r].contains(&s) {
+/// A word-at-a-time multiply-rotate hash ([`push`]'s set: small integer keys, no adversary).
+#[derive(Default, Clone, Copy)]
+struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type Seen = std::collections::HashSet<(usize, Slice), std::hash::BuildHasherDefault<Fx>>;
+
+fn push(
+    cols: &mut [Vec<Slice>],
+    seen: &mut Seen,
+    r: usize,
+    s: Slice,
+) {
+    // (`seen`: every (root, slice) `cols` holds)
+    if seen.insert((r, s)) {
         cols[r].push(s);
     }
 }
 
-/// The columns of `c` no root holds yet, in order.
-fn uncovered(cols: &[Vec<Slice>], c: Cols) -> Vec<u32> {
+/// `held`'s (from, len) spans sorted and merged where they touch or overlap.
+fn coalesce(held: &mut Vec<(u32, u32)>) {
+    held.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(held.len());
+    for &(from, len) in held.iter() {
+        match out.last_mut() {
+            Some((f, l)) if from <= *f + *l => *l = (*l).max(from + len - *f),
+            _ => out.push((from, len)),
+        }
+    }
+    *held = out;
+}
+
+/// The columns of `c` no root holds yet, in order (`by`: each base's held (from, len)).
+fn uncovered(by: &BTreeMap<u32, Vec<(u32, u32)>>, c: Cols) -> Vec<u32> {
     let (lo, hi) = (c.from, c.from + c.width);
-    let mut held: Vec<(u32, u32)> = cols
+    let mut held: Vec<(u32, u32)> = by
+        .get(&c.base.0)
+        .map_or(&[][..], |v| &v[..])
         .iter()
-        .flatten()
-        .filter(|s| s.base == c.base.0 && s.from < hi && lo < s.from + s.len)
-        .map(|s| (s.from.max(lo), (s.from + s.len).min(hi)))
+        .filter(|&&(from, len)| from < hi && lo < from + len)
+        .map(|&(from, len)| (from.max(lo), (from + len).min(hi)))
         .collect();
     held.sort_unstable();
     let mut left = Vec::new();
@@ -434,6 +495,7 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
         .unwrap_or(0);
     let n = (heads + rest) as usize;
     let mut cols: Vec<Vec<Slice>> = vec![Vec::new(); n];
+    let mut seen = Seen::default();
     if let Some(j) = u.joint.filter(|_| heads > 0) {
         let (qw, d, dv, ow) = (
             j.q_heads / j.kv_heads * j.head_dim,
@@ -447,27 +509,33 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                 Step::Store { q, k, v } => {
                     for h in 0..heads {
                         let (qh, kh, vh) = (j.q_head(h), j.k_head(h), j.v_head(h));
-                        push(
-                            &mut cols,
-                            h as usize,
-                            Slice::of(q.base, q.from + qh * qw, qw),
-                        );
-                        push(&mut cols, h as usize, Slice::of(k.base, k.from + kh * d, d));
-                        push(
-                            &mut cols,
-                            h as usize,
-                            Slice::of(v.base, v.from + vh * dv, dv),
-                        );
+                        if u.kv != KvRole::Keys {
+                            push(
+                                &mut cols,
+                                &mut seen,
+                                h as usize,
+                                Slice::of(q.base, q.from + qh * qw, qw),
+                            );
+                        }
+                        if u.kv != KvRole::Queries {
+                            push(&mut cols, &mut seen, h as usize, Slice::of(k.base, k.from + kh * d, d));
+                            push(
+                                &mut cols,
+                                &mut seen,
+                                h as usize,
+                                Slice::of(v.base, v.from + vh * dv, dv),
+                            );
+                        }
                         // what else its column takes a head (a recurrence's beta and decay
                         // logits)
                         for (c, from, width) in col.head_parts(&j, h) {
-                            push(&mut cols, h as usize, Slice::of(c.base, from, width));
+                            push(&mut cols, &mut seen, h as usize, Slice::of(c.base, from, width));
                         }
                     }
                 }
                 Step::Attend { out, .. } => {
                     for h in 0..heads {
-                        push(&mut cols, h as usize, Slice::of(*out, h * ow, ow));
+                        push(&mut cols, &mut seen, h as usize, Slice::of(*out, h * ow, ow));
                     }
                 }
                 _ => {}
@@ -496,13 +564,16 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
     let mut order: Vec<usize> = Vec::new();
     let mut later: Vec<usize> = Vec::new();
     for (i, chain) in col_chains.iter().enumerate() {
-        let read_later = col_chains[i + 1..]
-            .iter()
-            .any(|c| c.ins.iter().any(|x| chain.outs.iter().any(|o| o.value == x.value)));
+        let read_later = col_chains[i + 1..].iter().any(|c| {
+            c.ins
+                .iter()
+                .any(|x| chain.outs.iter().any(|o| o.value == x.value))
+        });
         let unplaced = region_cols(r, chain).iter().all(|c| {
-            !cols.iter().flatten().any(|s| {
-                s.base == c.base.0 && s.from < c.from + c.width && c.from < s.from + s.len
-            })
+            !cols
+                .iter()
+                .flatten()
+                .any(|s| s.base == c.base.0 && s.from < c.from + c.width && c.from < s.from + s.len)
         });
         if read_later && unplaced && region_span(r, chain) == chain.region.width {
             later.push(i);
@@ -511,9 +582,11 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
         }
     }
     order.extend(later.into_iter().rev());
+    // (one layout the regions are placed into, not a copy a region)
+    let mut placed = lay(std::mem::take(&mut cols));
     for chain in order.into_iter().map(|i| col_chains[i]) {
         let w = chain.region.width;
-        let at = lay(cols.clone()).region_of(Side::Col, &chain.region, &region_cols(r, chain));
+        let at = placed.region_of(Side::Col, &chain.region, &region_cols(r, chain));
         if at.roots == 0 || (at.reps == 1 && at.chunk != w && !w.is_multiple_of(at.roots)) {
             return None;
         }
@@ -522,19 +595,28 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
             let (root, ci) = ((at.first + i) as usize, at.chunk_of(i));
             for (_, c) in row_params(r, chain) {
                 push(
-                    &mut cols,
+                    &mut placed.cols,
+                    &mut seen,
                     root,
                     Slice::of(c.base, c.from + ci * cover, cover),
                 );
             }
             for o in &chain.outs {
-                push(&mut cols, root, Slice::of(o.value, ci * cover, cover));
+                push(&mut placed.cols, &mut seen, root, Slice::of(o.value, ci * cover, cover));
             }
         }
     }
+    cols = placed.cols;
     // what is left: each value's uncovered columns over the rest, evenly
-    let spread = |cols: &mut Vec<Vec<Slice>>, c: Cols| -> Option<()> {
-        let left = uncovered(cols, c);
+    let mut by: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    for s in cols.iter().flatten() {
+        by.entry(s.base).or_default().push((s.from, s.len));
+    }
+    for v in by.values_mut() {
+        coalesce(v);
+    }
+    let spread = |cols: &mut Vec<Vec<Slice>>, by: &mut BTreeMap<u32, Vec<(u32, u32)>>, c: Cols| -> Option<()> {
+        let left = uncovered(by, c);
         if left.is_empty() {
             return Some(());
         }
@@ -552,14 +634,15 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                 while b < part.len() && part[b] == part[b - 1] + 1 {
                     b += 1;
                 }
-                push(
-                    cols,
-                    heads as usize + i,
-                    Slice::of(c.base, part[a], (b - a) as u32),
-                );
+                // (columns no root holds: no slice there already)
+                cols[heads as usize + i].push(Slice::of(c.base, part[a], (b - a) as u32));
                 a = b;
             }
         }
+        // (every column of `c` held now)
+        let held = by.entry(c.base.0).or_default();
+        held.push((c.from, c.width));
+        coalesce(held);
         Some(())
     };
     for s in &u.steps {
@@ -568,7 +651,7 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                 from: Side::Col,
                 input,
                 ..
-            } => spread(&mut cols, *input)?,
+            } => spread(&mut cols, &mut by, *input)?,
             Step::Matvec {
                 from: Side::Row,
                 output,
@@ -576,6 +659,7 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                 ..
             } => spread(
                 &mut cols,
+                &mut by,
                 Cols {
                     base: *output,
                     from: 0,
@@ -586,7 +670,7 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                 value,
                 side: Side::Col,
                 ..
-            } => spread(&mut cols, *value)?,
+            } => spread(&mut cols, &mut by, *value)?,
             _ => {}
         }
     }
@@ -910,6 +994,7 @@ fn region_halves(chain: &poem_compiler::fuse::chain::Chain, at: &RegionAt) -> Ar
         round16: true,
         rope_lv: 1,
         rope_bits: 0,
+        rope_frac: false,
         straddle: true,
         columns: None,
         dup: at.per.max(1),
@@ -971,7 +1056,8 @@ fn layout_fewest(r: &Reader, u: &Unit, py: u32, tile: u32, spill: bool, from: u3
     let mut printed: BTreeMap<(usize, u32, u32), Arrays> = BTreeMap::new();
     let mut over_root: Option<(u32, u32, u32)> = None;
     // the most rest roots' worst tile: its root, its words, its matvecs' (step: words)
-    let mut over_tile: Option<OverTile> = None;
+    // (the last such count alone: its worst root found when no count fits)
+    let mut over_rest: Option<u32> = None;
     for rest in from..=MAX_REST {
         let Some(l) = layout_with(r, u, py, rest) else {
             continue;
@@ -979,14 +1065,12 @@ fn layout_fewest(r: &Reader, u: &Unit, py: u32, tile: u32, spill: bool, from: u3
         if l.px() == 0 {
             continue;
         }
-        if !(0..l.px()).all(|c| tile_words(u, &l, c) < tile && !weight_over(u, &l, c)) {
-            let worst = (0..l.px())
-                .max_by_key(|&c| tile_words(u, &l, c))
-                .unwrap_or(0);
-            let steps = (u.steps.iter().enumerate())
-                .filter_map(|(i, s)| tile_dims(s, &l, worst).map(|(a, b)| (i, a * b)))
-                .collect();
-            over_tile = Some((rest, worst, tile_words(u, &l, worst), steps));
+        // (the rest roots first: the head roots' tiles fit, above, at any count)
+        if !(l.heads..l.px())
+            .chain(0..l.heads)
+            .all(|c| tile_words(u, &l, c) < tile && !weight_over(u, &l, c))
+        {
+            over_rest = Some(rest);
             continue;
         }
         if spill && !stored(&l) {
@@ -1011,6 +1095,16 @@ fn layout_fewest(r: &Reader, u: &Unit, py: u32, tile: u32, spill: bool, from: u3
             short = Some((h, held_words(u, &l, worst) - h));
         }
     }
+    let over_tile: Option<OverTile> = over_rest.and_then(|rest| {
+        let l = layout_with(r, u, py, rest)?;
+        let worst = (0..l.px())
+            .max_by_key(|&c| tile_words(u, &l, c))
+            .unwrap_or(0);
+        let steps = (u.steps.iter().enumerate())
+            .filter_map(|(i, s)| tile_dims(s, &l, worst).map(|(a, b)| (i, a * b)))
+            .collect();
+        Some((rest, worst, tile_words(u, &l, worst), steps))
+    });
     Err(match short {
         Some((h, o)) => held_refusal(u, "column", h, o),
         None if over_root.is_some() => {
@@ -1044,6 +1138,8 @@ fn layout_fewest(r: &Reader, u: &Unit, py: u32, tile: u32, spill: bool, from: u3
 pub struct Block {
     pub class: usize,
     pub n: u32,
+    /// The unit that sent it last (the path's index; its row outputs are the row's words).
+    pub src: usize,
 }
 
 /// What a unit's CX roots do with a run of rows, in order.
@@ -1054,10 +1150,11 @@ pub enum Seg {
     Early { t0: u32, n: u32, host: bool },
     /// Its own rows after the barrier.
     Late { t0: u32, n: u32 },
-    /// Another unit's rows, on.
-    Fwd { n: u32 },
+    /// Another unit's rows, on (`src`: the unit that sent them, whose row outputs are their
+    /// words; the path's index in the schedule, the program's after).
+    Fwd { n: u32, src: usize },
     /// Rows no later unit runs, dropped.
-    Drop { n: u32 },
+    Drop { n: u32, src: usize },
 }
 
 /// One unit's place in the row stream.
@@ -1078,10 +1175,14 @@ pub struct UnitSched {
 pub struct KvSched {
     /// The block's units (by path index), the first on the path first.
     pub units: Vec<usize>,
+    /// What each of `units` gives the column (a cross-attention's keys alone, or queries).
+    pub roles: Vec<KvRole>,
     /// (unit index into `units`, rows, first p).
     pub stores: Vec<(usize, u32, u32)>,
-    /// (unit index into `units`, rows).
+    /// (unit index into `units`, rows): the units that query (a keys-alone unit's rows do not).
     pub queries: Vec<(usize, u32)>,
+    /// Each query run's first p.
+    pub query_at: Vec<u32>,
 }
 
 /// The stream's order through the path units (each: its classes, its rows from the host, a
@@ -1091,6 +1192,7 @@ pub fn schedule(
     units: &[(Vec<usize>, bool, bool, bool)],
     class_rows: &[u32],
     blocks: &[Vec<usize>],
+    roles: &[KvRole],
 ) -> R<(Vec<UnitSched>, Vec<KvSched>)> {
     let mut stream: Vec<Block> = Vec::new();
     let mut out = Vec::new();
@@ -1113,9 +1215,17 @@ pub fn schedule(
                 rows.extend((0..n).map(|k| (c, k)));
                 t += n;
                 if *barrier {
-                    own.push(Block { class: c, n });
+                    own.push(Block {
+                        class: c,
+                        n,
+                        src: i,
+                    });
                 } else if !*keep {
-                    next.push(Block { class: c, n });
+                    next.push(Block {
+                        class: c,
+                        n,
+                        src: i,
+                    });
                 }
             }
         }
@@ -1129,15 +1239,15 @@ pub fn schedule(
                 rows.extend((0..b.n).map(|k| (b.class, k)));
                 t += b.n;
                 if *barrier {
-                    own.push(*b);
+                    own.push(Block { src: i, ..*b });
                 } else if !*keep {
-                    next.push(*b);
+                    next.push(Block { src: i, ..*b });
                 }
             } else if later(b.class) {
-                segs.push(Seg::Fwd { n: b.n });
+                segs.push(Seg::Fwd { n: b.n, src: b.src });
                 next.push(*b);
             } else {
-                segs.push(Seg::Drop { n: b.n });
+                segs.push(Seg::Drop { n: b.n, src: b.src });
             }
         }
         if *barrier {
@@ -1170,11 +1280,27 @@ pub fn schedule(
         let mut base = BTreeMap::new();
         let mut p = 0;
         let mut queries = Vec::new();
+        let mut query_at = Vec::new();
+        let role = |u: usize| roles.get(u).copied().unwrap_or_default();
         for (k, &u) in blk.iter().enumerate() {
             base.insert(u, p);
             let n = out[u].rows.len() as u32;
-            queries.push((k, n));
+            if role(u) != KvRole::Keys {
+                queries.push((k, n));
+                query_at.push(p);
+            }
             p += n;
+        }
+        let crossed = blk.iter().any(|&u| role(u) != KvRole::Both);
+        if crossed
+            && (!blk.iter().any(|&u| role(u) == KvRole::Keys)
+                || !blk.iter().any(|&u| role(u) == KvRole::Queries)
+                || blk.iter().any(|&u| role(u) == KvRole::Both))
+        {
+            return Err(format!(
+                "a cross-attention's block of {:?}: keys alone and queries alone, each one unit's",
+                blk.iter().map(|&u| role(u)).collect::<Vec<_>>()
+            ));
         }
         // stores: in the order rows reach the block's first unit
         let first = blk[0];
@@ -1188,7 +1314,7 @@ pub fn schedule(
             for s in &out[first].segs {
                 match s {
                     Seg::Early { n, .. } => v.push((usize::MAX, *n)),
-                    Seg::Fwd { n } => {
+                    Seg::Fwd { n, .. } => {
                         v.push((fwd_classes[fi], *n));
                         fi += 1;
                     }
@@ -1209,10 +1335,25 @@ pub fn schedule(
             stores.push((k, n, base[&u] + *t));
             *t += n;
         }
+        // a unit of the block whose rows never pass its first (a cross-attention's memory, the
+        // host's rows its own): its stores first, nothing before them its to wait for
+        let mut early = Vec::new();
+        for (k, &u) in blk.iter().enumerate() {
+            let n = out[u].rows.len() as u32;
+            if !t_of.contains_key(&u) && n > 0 {
+                early.push((k, n, base[&u]));
+            }
+        }
+        if !early.is_empty() {
+            early.extend(stores);
+            stores = early;
+        }
         kv.push(KvSched {
             units: blk.clone(),
+            roles: blk.iter().map(|&u| role(u)).collect(),
             stores,
             queries,
+            query_at,
         });
     }
     Ok((out, kv))
@@ -1252,6 +1393,7 @@ fn schedule_blocks(
                 let b = Block {
                     class: c,
                     n: class_rows[c],
+                    src: i,
                 };
                 if *barrier {
                     own.push(b);

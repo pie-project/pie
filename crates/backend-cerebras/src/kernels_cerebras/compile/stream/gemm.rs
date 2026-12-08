@@ -198,6 +198,16 @@ pub struct Lowering {
 }
 
 impl Lowering {
+    /// The values read back as parts of a concatenation read out alone
+    /// ([`super::unit::concat_out`]), by their slots: the concatenation and the part's offset.
+    #[must_use]
+    pub fn out_parts(&self) -> BTreeMap<u32, (u32, u32)> {
+        super::unit::concat_out(&self.trace)
+            .into_iter()
+            .map(|(x, (y, off))| (self.alias.get(&x).unwrap_or(&x).0, (y.0, off)))
+            .collect()
+    }
+
     /// A request's rows (every class's).
     #[must_use]
     pub fn request_rows(&self) -> u32 {
@@ -442,6 +452,7 @@ impl Lw<'_> {
                 node,
                 input,
                 weight,
+                view,
                 output,
                 k,
                 n,
@@ -450,6 +461,15 @@ impl Lw<'_> {
                 ..
             } => {
                 let x = self.canon(input.base);
+                if matches!(
+                    view,
+                    super::unit::View::Padded { .. } | super::unit::View::Unpadded { .. }
+                ) || (weight.0 == super::host::UNIT && *view != super::unit::View::Plain)
+                {
+                    return Err(format!(
+                        "node {node}: a constant view's matvec (a head regroup) streams no weight"
+                    ));
+                }
                 if weight.0 == super::host::UNIT {
                     // an identity matvec moves a value across a unit: here it is where it is
                     let y = unmoved(*output);
@@ -581,6 +601,24 @@ pub fn lower(trace: &Trace, o: &Options, class_rows: &[(String, u32)]) -> R<Lowe
                 prologue: units[g].0.classes.is_empty(),
             })
             .collect();
+        if group
+            .iter()
+            .any(|&g| units[g].0.kv != super::unit::KvRole::Both)
+        {
+            return Err(refuse(
+                trace,
+                "a cross-attention: the GEMM regime's attention stores every row's q, k and v",
+            ));
+        }
+        if group
+            .iter()
+            .any(|&g| units[g].0.joint.is_some_and(|j| j.bias.is_some()))
+        {
+            return Err(refuse(
+                trace,
+                "a relative bias: the GEMM regime's attention adds none",
+            ));
+        }
         for (gi, &g) in group.iter().enumerate() {
             let u = &units[g].0;
             for s in &u.steps[..u.split] {
@@ -1047,6 +1085,7 @@ pub(crate) fn laid(l: &Lowering, c: u32, r: u32, kbm: u32) -> Result<GemmProgram
             round16: l.round16,
             rope_lv: lv.max(1),
             rope_bits: 3,
+            rope_frac: false,
             straddle: true,
             columns,
             dup: 1,
@@ -1885,9 +1924,14 @@ pub fn compile_program(
         }
     }
     let mut outs: BTreeMap<u32, u32> = BTreeMap::new();
+    let out_parts = p.l.out_parts();
     for op in &p.l.ops {
         if let GOp::Out { v, from, width, .. } = op {
-            let w = outs.entry(v.0).or_default();
+            let (v, from) = match out_parts.get(&v.0) {
+                Some(&(y, off)) => (y, off + from),
+                None => (v.0, *from),
+            };
+            let w = outs.entry(v).or_default();
             *w = (*w).max(from + width);
         }
     }
@@ -1985,6 +2029,7 @@ mod tests {
                 round16: false,
                 rope_lv: 4,
                 rope_bits: 3,
+                rope_frac: false,
                 straddle: false,
                 columns: None,
                 dup: 1,

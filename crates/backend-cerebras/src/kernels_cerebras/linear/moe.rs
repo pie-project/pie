@@ -60,9 +60,28 @@ impl UnitKernel for Moe {
                 skip.extend(g.nodes[2..].iter().copied());
                 routed.insert(g.nodes[1], g);
             }
-            Operation::Linear(Linear::IndexedMatmul { .. }) if routed.contains_key(&at) => {
+            Operation::Linear(Linear::IndexedMatmul { routes, .. })
+                if routed.contains_key(&at)
+                    || orphan(trace, nodes, *routes).is_some() =>
+            {
                 use crate::kernels_cerebras::compile::stream::moe::{Kind, synth};
-                let g = routed.remove(&at).unwrap_or_else(|| unreachable!());
+                use crate::kernels_cerebras::compile::stream::moe::Act;
+                let g = match routed.remove(&at) {
+                    Some(g) => g,
+                    // (a route another unit holds, its logits this one's: its group read here)
+                    None => {
+                        let p = orphan(trace, nodes, *routes).unwrap_or_else(|| unreachable!());
+                        let mut with: Vec<u32> = vec![p];
+                        with.extend(nodes.iter().copied());
+                        let g = crate::kernels_cerebras::compile::stream::moe::group(trace, p, &with)
+                            .map_err(|e| refuse(at, e))?;
+                        if g.nodes[1] != at {
+                            return Err(refuse(at, "a select before its route's first".into()));
+                        }
+                        skip.extend(g.nodes[2..].iter().copied());
+                        g
+                    }
+                };
                 let at = g.route;
                 let l = r.cols(g.logits);
                 let gs = side_of(sides, l).ok_or_else(|| {
@@ -150,13 +169,34 @@ impl UnitKernel for Moe {
                     r.round(g.x),
                 );
                 let narrow = r.dtype(synth(at, Kind::Gates)).unwrap_or(Dtype::Bf16);
-                // (a non-gated activation's experts: their ups alone)
-                let banks: Vec<(Kind, (ValueId, u32, u32))> = g
-                    .gate
-                    .map(|gt| (Kind::Gates, gt))
-                    .into_iter()
-                    .chain([(Kind::Ups, g.up)])
-                    .collect();
+                // (a non-gated activation's experts: their ups alone; a lone head's: none, its
+                // input tiled over the experts in their place, a matvec of constant ones)
+                let banks: Vec<(Kind, (ValueId, u32, u32))> = if g.act == Act::Head {
+                    steps.push(Step::Matvec {
+                        node: at,
+                        from: rows,
+                        input: xin,
+                        weight: ValueId(crate::kernels_cerebras::compile::stream::host::UNIT),
+                        view: View::Regroup {
+                            ostride: h,
+                            istride: 0,
+                            len: h,
+                        },
+                        output: synth(at, Kind::Ups),
+                        k: h,
+                        n: ei,
+                        x32: r.dtype(g.x) == Some(Dtype::F32),
+                        round: true,
+                    });
+                    sides.insert(synth(at, Kind::Ups), o);
+                    Vec::new()
+                } else {
+                    g.gate
+                        .map(|gt| (Kind::Gates, gt))
+                        .into_iter()
+                        .chain([(Kind::Ups, g.up)])
+                        .collect()
+                };
                 for (kind, (bank, stride, off)) in banks {
                     steps.push(Step::Matvec {
                         node: at,
@@ -195,7 +235,11 @@ impl UnitKernel for Moe {
                     view: View::Blocks { block: g.inter },
                     output: g.y,
                     k: ei,
-                    n: h,
+                    n: if g.act == Act::Head {
+                        r.width(g.y)
+                    } else {
+                        h
+                    },
                     x32: false,
                     round: r.round(g.y),
                 });
@@ -205,4 +249,13 @@ impl UnitKernel for Moe {
         }
         Ok(true)
     }
+}
+
+/// The route of `routes` where no node of `nodes` makes it (a route the partition left in
+/// another unit, or in none).
+fn orphan(trace: &poem_ir::Trace, nodes: &[u32], routes: ValueId) -> Option<u32> {
+    let p = trace.nodes.iter().position(|n| {
+        matches!(&n.op, Operation::Linear(Linear::MoeRoute { routes: r, .. }) if *r == routes)
+    })? as u32;
+    (!nodes.contains(&p)).then_some(p)
 }
