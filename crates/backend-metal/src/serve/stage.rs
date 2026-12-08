@@ -2763,6 +2763,7 @@ impl Shell {
                 &self.handles,
                 &self.trace.values,
                 &self.trace.nodes,
+                &self.readers,
                 self.weights.table(),
                 &p.slots,
                 &p.caches,

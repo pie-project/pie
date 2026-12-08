@@ -190,6 +190,35 @@ pub enum StructSlot {
     Mla(MlaPlan),
 }
 
+/// Per value of a trace, the nodes that read it, in trace order: a fact of
+/// the trace alone, made once for every fire that walks it.
+pub struct Readers(Vec<Vec<u32>>);
+
+impl Readers {
+    #[must_use]
+    pub fn new(values: &[ValueDecl], nodes: &[Node]) -> Self {
+        use poem_ir::Operands as _;
+        let mut readers = vec![Vec::new(); values.len()];
+        let mut inputs = Vec::new();
+        for (at, node) in nodes.iter().enumerate() {
+            inputs.clear();
+            node.op.inputs(&mut inputs);
+            inputs.sort_unstable_by_key(|v| v.0);
+            inputs.dedup();
+            for input in &inputs {
+                if let Some(list) = readers.get_mut(input.0 as usize) {
+                    list.push(at as u32);
+                }
+            }
+        }
+        Self(readers)
+    }
+
+    fn of(&self, value: ValueId) -> &[u32] {
+        self.0.get(value.0 as usize).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// The shell's shared staging for host-bridged collectives (see
 /// [`Run::host_staged`]).
 #[derive(Clone, Copy)]
@@ -355,8 +384,8 @@ pub struct Run<'c> {
     /// (or to the gated add, where its shared expert rides along).
     tiles: std::cell::Cell<Option<Tiled>>,
 
-    /// Per value, the nodes that read it, made on first ask.
-    readers: std::cell::OnceCell<Vec<Vec<u32>>>,
+    /// Per value, the nodes that read it.
+    readers: &'c Readers,
 
     /// The register tile's input table the precast room holds, if one does.
     table: std::cell::Cell<Option<Laid>>,
@@ -533,6 +562,7 @@ impl<'c> Run<'c> {
         handles: &'c Handles,
         values: &'c [ValueDecl],
         nodes: &'c [Node],
+        readers: &'c Readers,
         weights: &'c WeightTable,
         arena: &'c SlotTable,
         caches: &'c CacheTable,
@@ -569,7 +599,7 @@ impl<'c> Run<'c> {
             tuning,
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
-            readers: std::cell::OnceCell::new(),
+            readers,
             table: std::cell::Cell::new(None),
             landed: std::cell::Cell::new(None),
             deferred: std::cell::Cell::new(None),
@@ -884,25 +914,8 @@ impl<'c> Run<'c> {
     }
 
     /// The nodes that read `value`, in trace order.
-    pub(crate) fn readers_of(&self, value: ValueId) -> &[u32] {
-        use poem_ir::Operands as _;
-        let readers = self.readers.get_or_init(|| {
-            let mut readers = vec![Vec::new(); self.values.len()];
-            let mut inputs = Vec::new();
-            for (at, node) in self.nodes.iter().enumerate() {
-                inputs.clear();
-                node.op.inputs(&mut inputs);
-                inputs.sort_unstable_by_key(|v| v.0);
-                inputs.dedup();
-                for input in &inputs {
-                    if let Some(list) = readers.get_mut(input.0 as usize) {
-                        list.push(at as u32);
-                    }
-                }
-            }
-            readers
-        });
-        readers.get(value.0 as usize).map_or(&[], Vec::as_slice)
+    pub(crate) fn readers_of(&self, value: ValueId) -> &'c [u32] {
+        self.readers.of(value)
     }
 
     /// When a projection of `value` may run on the register tile (a 4-bit,

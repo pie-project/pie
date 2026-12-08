@@ -345,6 +345,8 @@ pub struct Shell {
     pipelines: Pipelines,
     handles: Handles,
     trace: Trace,
+    /// Per value of `trace`, the nodes that read it.
+    readers: crate::run::Readers,
     compiled: CompiledModel,
     budgets: Budgets,
     /// The Neural Engine's share of the dense MLPs, when this load has one.
@@ -2279,6 +2281,7 @@ impl PreparedLoad<'_> {
                 pipelines
             },
             handles,
+            readers: crate::run::Readers::new(&boot.trace.values, &boot.trace.nodes),
             trace: boot.trace,
             compiled,
             budgets,
