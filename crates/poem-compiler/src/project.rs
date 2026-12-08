@@ -328,6 +328,7 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         total = distinct.len() as u32;
     }
 
+    let total_from_blocks = total > 0;
     // Fallback ONLY for synthetic mixer-free traces (no Attn/Ssm ops -> 0
     // recovered blocks). Never guess on real models when `partition_trunk`
     // recovers a non-zero count that mismatches `expected_layers`.
@@ -442,7 +443,22 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
             &mut layers,
         );
     }
-    for cover in &trace.covers {
+    // Where no residual block is recovered (DeepSeek-V4's hyper-connected
+    // streams fold through mixes, not a skip add) the layers above follow
+    // the weights read, which split what runs as one kernel: a single-pass
+    // mHC pre-mix reads the previous sublayer's gate weights. There a trace
+    // whose covers are matched per stage after the cut has the platform's
+    // matched here, so no fused kernel straddles a cut.
+    let matched;
+    let covers = if total_from_blocks || !trace.covers.is_empty() {
+        &trace.covers
+    } else {
+        let catalog = crate::kernels::load_catalog(platform_target(trace.platform));
+        matched =
+            crate::fuse::select::annotate_specs(trace.clone(), &catalog, &BTreeMap::new()).covers;
+        &matched
+    };
+    for cover in covers {
         assign_atomic_span(
             cover.span.start as usize,
             cover.span.end as usize,
