@@ -476,56 +476,19 @@ impl Run<'_> {
         let [(send, send_at), (recv, recv_at), (out, _)] = regions[..] else {
             return Err(fault("staging regions".to_string()));
         };
-        // Whole words stage and land as words: the copy into the staging and
-        // its coherent rewrite one launch, the await, take and placing of the
-        // result another.
-        let words = (x_bytes.is_multiple_of(4) && y_bytes.is_multiple_of(4)).then(|| {
-            (
-                u32::try_from(x_bytes / 4).unwrap_or(u32::MAX),
-                u32::try_from(y_bytes / 4).unwrap_or(u32::MAX),
-            )
-        });
-        if let Some((sent, _)) = words.filter(|&(sent, _)| sent > 0) {
-            self.ctx().fire(
-                Fire::at("tp/exchange.metal", "host_stage")
-                    .apply(Grid::of([sent, 1, 1], [256.min(sent), 1, 1])),
-                &[
-                    Tensor::new(x.buf, 1, sent, U32).arg(),
-                    Tensor::new(send, 1, sent, U32).arg_mut(),
-                    sent.arg(),
-                ],
-            )?;
-        } else {
-            crate::kernels_metal::gather::concat_cols(
-                self.ctx(),
-                &[x],
-                Tensor::new(send, x.rows, x.width, x.dtype),
-            )?;
-        }
         let (fence_buf, fence_at, fence_value) =
             device.host_fence().map_err(|e| fault(e.to_string()))?;
         let fence_word = self
             .handles()
             .bind(fence_buf, 0, fence_buf.bytes())
             .map_err(|e| fault(e.to_string()))?;
-        if words.is_some_and(|(sent, _)| sent > 0) {
-            let w = Tensor::new(fence_word, 1, 1, U32);
-            self.ctx().fire(
-                Fire::at("tp/exchange.metal", "host_fence").apply(Grid::of([1, 1, 1], [1, 1, 1])),
-                &[
-                    Tensor::new(send, 1, 1, U32).arg(),
-                    w.arg_mut(),
-                    fence_value.arg(),
-                ],
-            )?;
-        } else {
-            self.fire_host_fence(
-                Tensor::new(send, 1, 1, U32),
-                x_bytes.next_multiple_of(4),
-                fence_word,
-                fence_value,
-            )?;
-        }
+        self.stage_and_fence(
+            x,
+            Tensor::new(send, x.rows, x.width, x.dtype),
+            x_bytes,
+            fence_word,
+            fence_value,
+        )?;
         let (landed_buf, landed_at, landed_value) =
             device.host_landed().map_err(|e| fault(e.to_string()))?;
         let landed = Tensor::new(
@@ -553,7 +516,9 @@ impl Run<'_> {
                 work,
             });
         let fenced = Tensor::new(fence_word, 1, 1, U32);
-        if let Some((_, taken)) = words.filter(|&(_, taken)| taken > 0) {
+        // A result of whole words is awaited, taken and placed in one launch.
+        let taken = u32::try_from(y_bytes / 4).unwrap_or(u32::MAX);
+        if y_bytes.is_multiple_of(4) && taken > 0 {
             self.ctx().fire(
                 Fire::at("tp/exchange.metal", "host_await_take")
                     .apply(Grid::of([taken, 1, 1], [256.min(taken), 1, 1])),
@@ -612,10 +577,7 @@ impl Run<'_> {
             Fire::at("tp/exchange.metal", "host_take").apply(Grid::of([1, 1, 1], [1, 1, 1])),
             &[w.arg(), w.arg_mut(), 1u32.arg(), w.arg()],
         )?;
-        self.ctx().fire(
-            Fire::at("tp/exchange.metal", "host_stage").apply(Grid::of([1, 1, 1], [1, 1, 1])),
-            &[w.arg(), w.arg_mut(), 1u32.arg()],
-        )?;
+        self.stage_and_fence_dry(w)?;
         self.ctx().fire(
             Fire::at("tp/exchange.metal", "host_await_take").apply(Grid::of([1, 1, 1], [1, 1, 1])),
             &[
@@ -685,6 +647,63 @@ impl Run<'_> {
         let word = self.handles().bind(word, 0, word.bytes()).map_err(fault)?;
         self.fire_host_fence(t, nbytes, word, value)?;
         self.ctx().sync_for_host_until(at, value)
+    }
+
+    /// Stages `x` (`bytes` of it) in the host staging `staged` and publishes
+    /// `value` to the word `word` binds past it: whole words copied through a
+    /// coherent store in one launch, else placed and then rewritten coherent.
+    pub(super) fn stage_and_fence(
+        &self,
+        x: crate::kernels_metal::Tensor,
+        staged: crate::kernels_metal::Tensor,
+        bytes: usize,
+        word: u32,
+        value: u32,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::Tensor;
+        use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
+        use ::dtype::Dtype::U32;
+        let words = u32::try_from(bytes / 4).unwrap_or(u32::MAX);
+        if !bytes.is_multiple_of(4) || words == 0 {
+            crate::kernels_metal::gather::concat_cols(self.ctx(), &[x], staged)?;
+            return self.fire_host_fence(
+                Tensor::new(staged.buf, 1, 1, U32),
+                bytes.next_multiple_of(4),
+                word,
+                value,
+            );
+        }
+        let to = Tensor::new(staged.buf, 1, words, U32);
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_stage")
+                .apply(Grid::of([words, 1, 1], [256.min(words), 1, 1])),
+            &[
+                Tensor::new(x.buf, 1, words, U32).arg(),
+                to.arg_mut(),
+                words.arg(),
+            ],
+        )?;
+        let w = Tensor::new(word, 1, 1, U32);
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_fence").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[to.arg(), w.arg_mut(), value.arg()],
+        )
+    }
+
+    /// A dry walk's [`Self::stage_and_fence`]: its launches over the word `w`.
+    pub(super) fn stage_and_fence_dry(
+        &self,
+        w: crate::kernels_metal::Tensor,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_stage").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[w.arg(), w.arg_mut(), 1u32.arg()],
+        )?;
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_fence").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[w.arg(), w.arg_mut(), 0u32.arg()],
+        )
     }
 
     /// Fires the host-read fence over `nbytes` of `t`: its words rewritten

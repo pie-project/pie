@@ -1825,6 +1825,7 @@ impl Run<'_> {
             ::dtype::Dtype::U32,
         );
         let t = self.tensor(ids)?;
+        self.stage_and_fence_dry(w)?;
         self.fire_fill_await(seated, t, w, w, value)
     }
 
@@ -1901,18 +1902,19 @@ impl Run<'_> {
         let [(staged, staged_at)] = regions[..] else {
             return Err(fault("staging regions".to_string()));
         };
-        crate::kernels_metal::gather::concat_cols(
-            self.ctx(),
-            &[t],
-            Tensor::new(staged, t.rows, t.width, t.dtype),
-        )?;
         let (fence_buf, fence_at, fence_value) =
             device.host_fence().map_err(|e| fault(e.to_string()))?;
         let fence_word = self
             .handles()
             .bind(fence_buf, 0, fence_buf.bytes())
             .map_err(|e| fault(e.to_string()))?;
-        self.fire_host_fence(Tensor::new(staged, 1, 1, U32), bytes, fence_word, fence_value)?;
+        self.stage_and_fence(
+            t,
+            Tensor::new(staged, t.rows, t.width, t.dtype),
+            bytes,
+            fence_word,
+            fence_value,
+        )?;
         let (landed_buf, landed_at, landed_value) =
             device.host_filled().map_err(|e| fault(e.to_string()))?;
         let landed = Tensor::new(
