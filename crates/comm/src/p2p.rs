@@ -1117,7 +1117,10 @@ impl P2pMesh {
         let next_link = self.link_for(next)?;
         let prev_link = self.link_for(prev)?;
 
-        if buf.len() < w || buf.len() * 4 < RING_SMALL_BYTES {
+        // Two ranks send each other the same bytes either way, and the
+        // compact exchange does it in one step where the reduce-scatter and
+        // all-gather take two: at W = 2 it is never the slower.
+        if w == 2 || buf.len() < w || buf.len() * 4 < RING_SMALL_BYTES {
             // Compact ring exchange: circulate every rank's full buffer around the ring
             // (W-1 hops), then reduce in canonical rank order 0..W for bitwise identity.
             let mut by_rank: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
