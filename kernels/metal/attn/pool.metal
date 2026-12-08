@@ -285,6 +285,8 @@ instantiate_index_block_mean_paged(bfloat16, bfloat)
 constant int POOL_ATTN_BLOCK = 128;
 
 constant int POOL_HEAD_MAX = 512;
+// `pool_lse_selected_paged`'s threadgroup: eight simdgroups over the keys.
+constant int POOL_SELECTED_BLOCK = 256;
 
 [[kernel]] void pool_lse_paged(
     const device bfloat* q            [[buffer(0)]],
@@ -439,13 +441,20 @@ constant int POOL_HEAD_MAX = 512;
     uint3 lid      [[thread_position_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group[[simdgroup_index_in_threadgroup]]) {
+  // Each simdgroup walks every eighth selected key, its lanes splitting the
+  // head's dims, with an online softmax; the eight merge at the end. A key
+  // costs a simd reduction, not three threadgroup barriers in series.
+  constexpr int GROUPS = POOL_SELECTED_BLOCK / 32;
+  constexpr int DIMS_PER_LANE = POOL_HEAD_MAX / 32;
   const int qi = int(tgpos.y);
   const int q_head = int(tgpos.z);
   const int tid = int(lid.x);
 
   threadgroup float q_smem[POOL_HEAD_MAX];
-  threadgroup float partials[4];
-  threadgroup float bcast[1];
+  threadgroup float group_max[GROUPS];
+  threadgroup float group_z[GROUPS];
+  threadgroup float group_acc[GROUPS][POOL_HEAD_MAX];
+  threadgroup int first_gap[1];
 
   const int req = req_of_token[qi];
   const int qpos = positions[qi];
@@ -454,16 +463,17 @@ constant int POOL_HEAD_MAX = 512;
 
   const device bfloat* q_row =
       q + (size_t(qi) * size_t(num_q_heads) + size_t(q_head)) * size_t(head_dim);
-  for (int d = tid; d < head_dim; d += POOL_ATTN_BLOCK) {
+  for (int d = tid; d < head_dim; d += POOL_SELECTED_BLOCK) {
     q_smem[d] = float(q_row[d]);
   }
+  if (tid == 0) first_gap[0] = top_k;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   device bfloat* o_row =
       o + (size_t(qi) * size_t(num_q_heads) + size_t(q_head)) * size_t(head_dim);
 
   if (num_visible <= 0) {
-    for (int d = tid; d < head_dim; d += POOL_ATTN_BLOCK) {
+    for (int d = tid; d < head_dim; d += POOL_SELECTED_BLOCK) {
       o_row[d] = bfloat(0.0f);
     }
     if (tid == 0) {
@@ -472,38 +482,79 @@ constant int POOL_HEAD_MAX = 512;
     return;
   }
 
-  float local_max = -INFINITY;
+  // The selection ends at its first negative id: nothing past it is read.
+  for (int n = tid; n < top_k; n += POOL_SELECTED_BLOCK) {
+    if (srow[n] < 0) {
+      atomic_fetch_min_explicit((threadgroup atomic_int*)first_gap, n, memory_order_relaxed);
+      break;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int ids = first_gap[0];
 
-  for (int n = tid; n < top_k; n += POOL_ATTN_BLOCK) {
-    const int c = srow[n];
-    if (c < 0) break;
-    if (c >= num_visible) continue;
-    const device bfloat* k_row =
-        pie_kv_plane(comp_kv_pages, k_offset) +
-        pool_paged_cell(page_indices, page_indptr, req, (c + 1) * ratio - head_dim / pitch,
-                        page_size, k_page_stride / sizeof(bfloat), size_t(pitch), sizeof(bfloat));
-    float dot = 0.0f;
-    for (int d = 0; d < head_dim; ++d) {
-      dot += q_smem[d] * float(k_row[d]);
+  float m = -INFINITY;
+  float z = 0.0f;
+  float acc[DIMS_PER_LANE];
+  for (int i = 0; i < DIMS_PER_LANE; ++i) acc[i] = 0.0f;
+
+  // Two keys an iteration: their loads and reductions overlap.
+  const device bfloat* plane = pie_kv_plane(comp_kv_pages, k_offset);
+  const size_t page_elems = k_page_stride / sizeof(bfloat);
+  for (int n = int(simd_group); n < ids; n += 2 * GROUPS) {
+    const int c0 = srow[n];
+    const int n1 = n + GROUPS;
+    const int c1 = n1 < ids ? srow[n1] : num_visible;
+    const bool use0 = c0 < num_visible;
+    const bool use1 = c1 < num_visible;
+    if (!use0 && !use1) continue;
+    const device bfloat* k0 = plane + pool_paged_cell(page_indices, page_indptr, req,
+        (use0 ? c0 + 1 : c1 + 1) * ratio - head_dim / pitch, page_size, page_elems,
+        size_t(pitch), sizeof(bfloat));
+    const device bfloat* k1 = plane + pool_paged_cell(page_indices, page_indptr, req,
+        (use1 ? c1 + 1 : c0 + 1) * ratio - head_dim / pitch, page_size, page_elems,
+        size_t(pitch), sizeof(bfloat));
+    float kv0[DIMS_PER_LANE];
+    float kv1[DIMS_PER_LANE];
+    float dot0 = 0.0f;
+    float dot1 = 0.0f;
+    for (int i = 0; i < DIMS_PER_LANE; ++i) {
+      const int d = int(simd_lane) + 32 * i;
+      const bool in = d < head_dim;
+      kv0[i] = in ? float(k0[d]) : 0.0f;
+      kv1[i] = in ? float(k1[d]) : 0.0f;
+      const float qd = in ? q_smem[d] : 0.0f;
+      dot0 += qd * kv0[i];
+      dot1 += qd * kv1[i];
     }
-    local_max = max(local_max, dot * scale);
-  }
-  {
-    float m = simd_max(local_max);
-    if (simd_lane == 0) partials[simd_group] = m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group == 0) {
-      float v = (simd_lane < 4) ? partials[simd_lane] : -INFINITY;
-      v = simd_max(v);
-      if (simd_lane == 0) bcast[0] = v;
+    const float s0 = use0 ? simd_sum(dot0) * scale : -INFINITY;
+    const float s1 = use1 ? simd_sum(dot1) * scale : -INFINITY;
+    const float top = max(s0, s1);
+    if (top > m) {
+      const float rescale = precise::exp(m - top);
+      z *= rescale;
+      for (int i = 0; i < DIMS_PER_LANE; ++i) acc[i] *= rescale;
+      m = top;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float w0 = use0 ? precise::exp(s0 - m) : 0.0f;
+    const float w1 = use1 ? precise::exp(s1 - m) : 0.0f;
+    z += w0 + w1;
+    for (int i = 0; i < DIMS_PER_LANE; ++i) acc[i] += w0 * kv0[i] + w1 * kv1[i];
   }
-  const float row_max = bcast[0];
+
+  if (simd_lane == 0) {
+    group_max[simd_group] = m;
+    group_z[simd_group] = z;
+  }
+  for (int i = 0; i < DIMS_PER_LANE; ++i) {
+    const int d = int(simd_lane) + 32 * i;
+    if (d < head_dim) group_acc[simd_group][d] = acc[i];
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  float row_max = -INFINITY;
+  for (int g = 0; g < GROUPS; ++g) row_max = max(row_max, group_max[g]);
   if (!isfinite(row_max)) {
-    for (int d = tid; d < head_dim; d += POOL_ATTN_BLOCK) {
+    for (int d = tid; d < head_dim; d += POOL_SELECTED_BLOCK) {
       o_row[d] = bfloat(0.0f);
     }
     if (tid == 0) {
@@ -511,54 +562,22 @@ constant int POOL_HEAD_MAX = 512;
     }
     return;
   }
-
-  const int dims_per_thread = (head_dim + POOL_ATTN_BLOCK - 1) / POOL_ATTN_BLOCK;
-  float acc[8] = {0};
-  float local_z = 0.0f;
-
-  for (int n = 0; n < top_k; ++n) {
-    const int c = srow[n];
-    if (c < 0) break;
-    if (c >= num_visible) continue;
-    const device bfloat* k_row =
-        pie_kv_plane(comp_kv_pages, k_offset) +
-        pool_paged_cell(page_indices, page_indptr, req, (c + 1) * ratio - head_dim / pitch,
-                        page_size, k_page_stride / sizeof(bfloat), size_t(pitch), sizeof(bfloat));
-    float dot = 0.0f;
-    for (int d = tid; d < head_dim; d += POOL_ATTN_BLOCK) {
-      dot += q_smem[d] * float(k_row[d]);
-    }
-    float s = simd_sum(dot);
-    if (simd_lane == 0) partials[simd_group] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group == 0) {
-      float v = (simd_lane < 4) ? partials[simd_lane] : 0.0f;
-      v = simd_sum(v);
-      if (simd_lane == 0) bcast[0] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float w = precise::exp(bcast[0] * scale - row_max);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    local_z += w;
-    for (int i = 0; i < dims_per_thread; ++i) {
-      const int d = tid + i * POOL_ATTN_BLOCK;
-      if (d < head_dim) {
-        acc[i] += w * float(k_row[d]);
-      }
-    }
+  float weight[GROUPS];
+  float total = 0.0f;
+  for (int g = 0; g < GROUPS; ++g) {
+    weight[g] = isfinite(group_max[g]) ? precise::exp(group_max[g] - row_max) : 0.0f;
+    total += group_z[g] * weight[g];
   }
-
-  const float inv_z = local_z > 0.0f ? 1.0f / local_z : 0.0f;
+  const float inv_z = total > 0.0f ? 1.0f / total : 0.0f;
   if (tid == 0) {
     const float kLog2e = 1.44269504088896340736f;
     lse_out[qi * num_q_heads + q_head] =
-        local_z > 0.0f ? ((precise::log(local_z) + row_max) * kLog2e) : -INFINITY;
+        total > 0.0f ? ((precise::log(total) + row_max) * kLog2e) : -INFINITY;
   }
-  for (int i = 0; i < dims_per_thread; ++i) {
-    const int d = tid + i * POOL_ATTN_BLOCK;
-    if (d < head_dim) {
-      o_row[d] = bfloat(acc[i] * inv_z);
-    }
+  for (int d = tid; d < head_dim; d += POOL_SELECTED_BLOCK) {
+    float sum = 0.0f;
+    for (int g = 0; g < GROUPS; ++g) sum += group_acc[g][d] * weight[g];
+    o_row[d] = bfloat(sum * inv_z);
   }
 }
 

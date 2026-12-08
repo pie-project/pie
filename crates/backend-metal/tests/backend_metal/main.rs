@@ -89,6 +89,7 @@ mod the_register_routed_mlp_answers_the_per_route_path;
 mod the_register_rows_match_affine_dots;
 mod the_relative_attention_answers_its_host_reference;
 mod the_rotated_packed_kv_serves;
+mod the_selected_pool_attention_matches_fp64;
 mod the_selector_reads_out_the_reference_walk;
 mod the_served_logits_answer_the_cpu_oracle;
 mod the_shifted_hc_pre_mix_is_its_kernels;

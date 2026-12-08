@@ -3014,6 +3014,8 @@ pub mod pool {
     }
 
     const ATTN_BLOCK: u32 = 128;
+    /// `pool_lse_selected_paged`'s threadgroup (`POOL_SELECTED_BLOCK`).
+    const SELECTED_BLOCK: u32 = 256;
 
     const POOL_HEAD_MAX: u32 = 512;
 
@@ -3513,8 +3515,8 @@ pub mod pool {
         }
         ctx.fire(
             Fire::at(FILE, "pool_lse_selected_paged").apply(Grid::of(
-                [ATTN_BLOCK, rows, num_q_heads],
-                [ATTN_BLOCK, 1, 1],
+                [SELECTED_BLOCK, rows, num_q_heads],
+                [SELECTED_BLOCK, 1, 1],
             )),
             &[
                 q.arg(),
