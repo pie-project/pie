@@ -428,12 +428,45 @@ impl Shell {
                 }
             }
         }
+        // A load with a tower also walks fires that carry one image.
+        let fold = self.patch_fold.max(1);
+        let side = (1..=fold).find(|s| s * s == fold).unwrap_or(1);
+        let row_bytes = self.patch_seat.map_or(0, |seat| seat.row_bytes as usize);
+        let mut pictures: Vec<(u32, u32)> = Vec::new();
+        if let Some(seat) = self.patch_seat {
+            let most = u32::try_from(seat.rows).unwrap_or(u32::MAX) / fold * fold;
+            let fits = rungs
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .min(self.budgets.tokens.max_tokens)
+                .min(context);
+            let mut counts: Vec<u32> = bands
+                .iter()
+                .copied()
+                .chain([fold, most])
+                .map(|n| n.div_ceil(fold) * fold)
+                .filter(|&n| n >= fold && n <= most)
+                .collect();
+            counts.sort_unstable();
+            counts.dedup();
+            for patches in counts {
+                let rows = patches / fold;
+                if rows > fits {
+                    continue;
+                }
+                if let Some(rung) = rungs.iter().copied().find(|&r| r >= rows) {
+                    pictures.push((rung, patches));
+                }
+            }
+        }
         // The rows one fire reads logits for at most: a tier past it is no
         // step's.
         let readouts = u32::try_from(poem_compiler::arena::readouts_ceiling(&self.budgets.tokens))
             .unwrap_or(u32::MAX)
             .max(1);
         let _ = kernels_metal::linear::gemm::record_shapes(true);
+        let mut shapes = Vec::new();
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, form, verb) in plan {
@@ -491,10 +524,82 @@ impl Shell {
                 })?;
                 fires += 1;
             }
+            // The text fires' matmul shapes.
+            shapes = kernels_metal::linear::gemm::record_shapes(true);
+            for (rung, patches) in &pictures {
+                let (rung, patches) = (*rung, *patches);
+                if self.rung != rung {
+                    self.set_rung(self.rung, rung)?;
+                }
+                let rows = patches / fold;
+                let form = facts.word(&poem::Request::new(rows, false).with_media(true));
+                let tokens = vec![0u32; rows as usize];
+                let payload = vec![0u8; patches as usize * row_bytes];
+                let routes: Vec<i32> = (0..patches)
+                    .map(|at| {
+                        if at < rows {
+                            at as i32
+                        } else {
+                            PATCH_ROUTE_DROP
+                        }
+                    })
+                    .collect();
+                let positions = vec![0i32; 3 * patches as usize];
+                let grids = [1, side as i32, (patches / side) as i32];
+                let token_positions = if self.states_mrope {
+                    vec![0i32; 3 * rows as usize]
+                } else {
+                    Vec::new()
+                };
+                let image = [crate::serve::Media {
+                    lane: 0,
+                    rows: &[patches],
+                    patches: &payload,
+                    routes: &routes,
+                    positions: &positions,
+                    grids: &grids,
+                    token_positions: &token_positions,
+                }];
+                let lane = [Seated {
+                    replay_stated: None,
+                    held: Some(0),
+                    rs: &verbs[0].0,
+                    refs: true,
+                    pages: &kv_pages,
+                    record: (!record.is_empty()).then_some(&record[..]),
+                    windows: &windows,
+                    ..Seated::of(Lane {
+                        slot: 0,
+                        word: form,
+                        tokens: &tokens,
+                    })
+                }];
+                let fired = pooled(|| -> Result<()> {
+                    let prepared = FrameShell::prepare(
+                        self,
+                        StepView {
+                            lanes: &lane,
+                            attachments: &[],
+                            media: &image,
+                            clips: &[],
+                            done: None,
+                        },
+                        None,
+                    )?;
+                    drop(self.walk(&prepared, Form::DryShared)?);
+                    if self.ane.as_ref().is_some_and(|ane| ane.shares(rows)) {
+                        drop(self.walk(&prepared, Form::DryAlone)?);
+                    }
+                    Ok(())
+                });
+                self.frozen_ahead.clear();
+                fired?;
+                fires += 1;
+            }
             Ok(fires)
         })();
         self.warming = false;
-        let shapes = kernels_metal::linear::gemm::record_shapes(false);
+        let pictured = kernels_metal::linear::gemm::record_shapes(false);
         let fires = walked?;
         // What the walk mapped goes back, and the rung stands where it
         // stood, its staged regions zeroed as the load laid them.
@@ -503,6 +608,22 @@ impl Shell {
         } else {
             self.rehost(self.arena.current());
         }
+        // Build the plain kernels the image fires' shapes route to at every row count.
+        for &(columns, contraction, f32_out, most) in &pictured {
+            for rows in 1..=most {
+                let entry = kernels_metal::linear::gemm::route(
+                    &self.tuning,
+                    rows,
+                    columns,
+                    contraction,
+                    f32_out,
+                );
+                if let Some(fire) = kernels_metal::linear::gemm::kernel(&entry) {
+                    self.pipelines.warm(&self.device, fire)?;
+                }
+            }
+        }
+        shapes.extend(pictured);
         // Every dense matmul kernel a fire's rows can reach is built: each
         // shape the walk dispatched, at every row count up to the most it
         // dispatched it at, routes (gemm::route under this load's tuning)

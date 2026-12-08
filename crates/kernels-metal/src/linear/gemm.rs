@@ -145,6 +145,23 @@ pub fn route(tuning: &Tuning, rows: u32, columns: u32, contraction: u32, f32_out
     }
 }
 
+/// The fire that builds `entry`, or `None` for an MPP tile.
+#[must_use]
+pub fn kernel(entry: &str) -> Option<Fire> {
+    [
+        TILE_ENTRY,
+        NARROW_ENTRY,
+        VECTOR_ENTRY,
+        KSPLIT_ENTRY,
+        KSPLIT_F32_ENTRY,
+    ]
+    .into_iter()
+    .chain(ROWS_ENTRY)
+    .chain(KSPLIT_ROWS_ENTRY)
+    .find(|known| *known == entry)
+    .map(|known| Fire::at(FILE, known))
+}
+
 thread_local! {
     /// The shapes [`act_x_wt`] dispatched on this thread since
     /// [`record_shapes`] started recording, `(columns, contraction, f32
