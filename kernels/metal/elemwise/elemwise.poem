@@ -1868,18 +1868,33 @@ def _metal_hc_shifted(call, dev, folds):
         return None
     if folds and (call.cols("x") != hidden or call.cols("folded") != wide):
         return None
+    # The fold is its own launch (`hc_fold`'s): every projection threadgroup
+    # reads the folded streams, which it would otherwise fold again.
+    tg = min(256, hidden)
+    fold = launch(
+        source = "hc.metal",
+        entry = "hc_fold_bfloat16",
+        grid = [(hidden + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [
+            IN("x"),
+            IN("residual"),
+            IN("post_in"),
+            IN("comb_in"),
+            OUT("folded"),
+            i32_val(rows),
+            i32_val(fan),
+            i32_val(hidden),
+        ],
+    )
     project = launch(
         source = "hc.metal",
-        entry = "hc_fold_norm_project_bfloat16" if folds else "hc_norm_project_bfloat16",
+        entry = "hc_norm_project_bfloat16",
         grid = [rows * mix_hc, 1, 1],
         block = [256, 1, 1],
         args = [
-            IN("x"),
-            IN(streams_slot),
-            IN("post_in"),
-            IN("comb_in"),
+            OUT("folded") if folds else IN("streams"),
             IN("plane", offset = False),
-            OUT("folded"),
             OUT("mixes"),
             i32_val(fan),
             i32_val(hidden),
@@ -1916,7 +1931,7 @@ def _metal_hc_shifted(call, dev, folds):
             call.attr("norm_eps", 1e-6),
         ],
     )
-    return plan(passes = [project, gates])
+    return plan(passes = [fold, project, gates] if folds else [project, gates])
 
 def _metal_hc_fold_pre_shifted(call, dev):
     return _metal_hc_shifted(call, dev, True)

@@ -286,9 +286,9 @@ pub struct Fold {
 }
 
 /// `fused.hc_fold_pre_shifted`'s (with `fold`) or `fused.hc_pre_shifted`'s
-/// first launch: the streams' unscaled RMS norm projected through `plane`
-/// into `mixes`, a threadgroup a row's mix, in the reduction orders of
-/// [`fold`], [`rmsnorm_f32`] and [`project`].
+/// first launches: the fold ([`fold`], its own launch), then the streams'
+/// unscaled RMS norm projected through `plane` into `mixes`, a threadgroup a
+/// row's mix, in the reduction orders of [`rmsnorm_f32`] and [`project`].
 pub fn fold_norm_project(
     ctx: &Ctx<'_>,
     fold: Option<Fold>,
@@ -299,17 +299,13 @@ pub fn fold_norm_project(
     mixes: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "fused.hc_pre_shifted";
-    let entry = dtype_dispatch!(OP, streams.dtype, { Bf16 => if fold.is_some() {
-        "hc_fold_norm_project_bfloat16"
-    } else {
-        "hc_norm_project_bfloat16"
-    } });
+    let entry = dtype_dispatch!(OP, streams.dtype, { Bf16 => "hc_norm_project_bfloat16" });
     let wide = nonzero(OP, "the stream row", streams.width)?;
     if stream_count != PRE_STREAMS || !wide.is_multiple_of(stream_count) {
         return Err(refuse(
             OP,
             format!(
-                "a {wide}-wide row of {stream_count} streams; the kernel folds \
+                "a {wide}-wide row of {stream_count} streams; the kernel norms \
                  {PRE_STREAMS} whole streams"
             ),
         ));
@@ -330,23 +326,18 @@ pub fn fold_norm_project(
         .checked_mul(mix_hc)
         .and_then(|groups| groups.checked_mul(BLOCK))
         .ok_or_else(|| refuse(OP, format!("the grid will not launch: {rows} rows")))?;
-    let (x, post_mix, comb_mix, folded) = match fold {
-        Some(f) => (f.x, f.post_mix, f.comb_mix, f.folded),
-        None => (streams, streams, streams, streams),
+    let streams = match fold {
+        Some(f) => {
+            self::fold(ctx, f.x, streams, f.post_mix, f.comb_mix, f.folded)?;
+            f.folded
+        }
+        None => streams,
     };
     ctx.fire(
         Fire::at(FILE, entry).apply(Grid::of([lanes, 1, 1], [BLOCK, 1, 1])),
         &[
-            x.arg(),
             streams.arg(),
-            post_mix.arg(),
-            comb_mix.arg(),
             plane.arg(),
-            if fold.is_some() {
-                folded.arg_mut()
-            } else {
-                folded.arg()
-            },
             mixes.arg_mut(),
             stated(OP, stream_count)?.arg(),
             stated(OP, wide / stream_count)?.arg(),

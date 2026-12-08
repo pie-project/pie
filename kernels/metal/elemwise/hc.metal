@@ -422,15 +422,16 @@ instantiate_hc_fold(bfloat16, bfloat)
 
 // ---------------------------------------------------------------------------
 // Single-Pass mHC pre-mix (`fused.hc_fold_pre_shifted`, `fused.hc_pre_shifted`)
-// in two launches, each the arithmetic of the kernels it replaces, in their
-// order: `hc_fold` -> `hc_rmsnorm_f32` -> `hc_project`, then `hc_gates` (the
+// in two launches after the fold (`hc_fold`, its own launch: every
+// threadgroup below reads the folded streams, which one launch would fold
+// again in each), each the arithmetic of the kernels it replaces, in their
+// order: `hc_rmsnorm_f32` -> `hc_project`, then `hc_gates` (the
 // streams' own mixes: post and combine) -> `hc_gates` (the previous mixes:
 // the pre-mixed row) -> `rms_single_row`.
 // ---------------------------------------------------------------------------
 
 // The streams' count the fused pre-mix serves (DeepSeek-V4.1's), at compile
-// time: every per-element loop unrolls and the fold's coefficients index
-// threadgroup memory, not a spilled array.
+// time: every per-element loop unrolls.
 constant constexpr int HC_PRE_M = 4;
 // The elements a lane loads ahead of summing them: its loads in flight
 // together, its sums still one after another in `hc_rmsnorm_f32`'s and
@@ -444,43 +445,19 @@ constant constexpr int HC_PRE_SPAN = 20;
 // registers (a 5120-wide row at 256 threads).
 constant constexpr int HC_PRE_GROUPS = 5;
 
-// The `d`th element of row `n`'s streams: the fold of the sublayer output `x`
-// into `residual` as `hc_fold` lands it (rounded to `T`; `coef` the combine
-// gate, then the post gate), or the stream element as it stands.
-template <typename T, bool FOLD>
-METAL_FUNC float hc_stream_at(
-    const device T* x_n, const device T* res_n, threadgroup const float* coef,
-    uint H, uint d) {
-  if (!FOLD) return float(res_n[d]);
-  const uint j = d / H;
-  const uint h = d - j * H;
-  const float x_h = float(x_n[h]);
-  float r[HC_PRE_M];
-#pragma unroll
-  for (int i = 0; i < HC_PRE_M; ++i) r[i] = float(res_n[size_t(i) * size_t(H) + size_t(h)]);
-  float acc = coef[HC_PRE_M * HC_PRE_M + j] * x_h;
-#pragma unroll
-  for (int i = 0; i < HC_PRE_M; ++i) acc += coef[i * HC_PRE_M + int(j)] * r[i];
-  return float(T(acc));
-}
-
-// One threadgroup a (row, mix): the row's streams (folded first under FOLD,
-// threadgroup `o == 0` landing them), their unscaled f32 RMS norm, and the
-// norm's dot with the projection's `o`th row. Every reduction runs in the
-// order `hc_rmsnorm_f32` and `hc_project` run it at BLOCK threads.
-template <typename T, int BLOCK, bool FOLD>
-[[kernel]] void hc_fold_norm_project(
-    const device T* x            [[buffer(0)]],
-    const device T* residual     [[buffer(1)]],
-    const device float* post_in  [[buffer(2)]],
-    const device float* comb_in  [[buffer(3)]],
-    const device float* plane    [[buffer(4)]],
-    device T* folded             [[buffer(5)]],
-    device float* mixes          [[buffer(6)]],
-    const constant int& M        [[buffer(7)]],
-    const constant int& H        [[buffer(8)]],
-    const constant int& mix_hc   [[buffer(9)]],
-    const constant float& eps    [[buffer(10)]],
+// One threadgroup a (row, mix): the row's streams, their unscaled f32 RMS
+// norm, and the norm's dot with the projection's `o`th row. Every reduction
+// runs in the order `hc_rmsnorm_f32` and `hc_project` run it at BLOCK
+// threads.
+template <typename T, int BLOCK>
+[[kernel]] void hc_norm_project(
+    const device T* streams      [[buffer(0)]],
+    const device float* plane    [[buffer(1)]],
+    device float* mixes          [[buffer(2)]],
+    const constant int& M        [[buffer(3)]],
+    const constant int& H        [[buffer(4)]],
+    const constant int& mix_hc   [[buffer(5)]],
+    const constant float& eps    [[buffer(6)]],
     uint gid        [[threadgroup_position_in_grid]],
     uint lid        [[thread_position_in_threadgroup]],
     uint simd_lane  [[thread_index_in_simdgroup]],
@@ -488,52 +465,25 @@ template <typename T, int BLOCK, bool FOLD>
   if (M != HC_PRE_M) return;
   threadgroup float partials[32];
   threadgroup float inv_rms[1];
-  threadgroup float coef[HC_PRE_M * HC_PRE_M + HC_PRE_M];
 
   const int o = int(gid) % mix_hc;
   const int n = int(gid) / mix_hc;
   const uint width = uint(H);
   const uint dim = uint(HC_PRE_M) * width;
-  const device T* x_n = FOLD ? x + size_t(n) * size_t(H) : x;
-  const device T* res_n = residual + size_t(n) * size_t(dim);
-  if (FOLD && lid < uint(HC_PRE_M * HC_PRE_M + HC_PRE_M)) {
-    coef[lid] = lid < uint(HC_PRE_M * HC_PRE_M)
-        ? comb_in[size_t(n) * size_t(HC_PRE_M * HC_PRE_M) + lid]
-        : post_in[size_t(n) * size_t(HC_PRE_M) + lid - uint(HC_PRE_M * HC_PRE_M)];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const device T* res_n = streams + size_t(n) * size_t(dim);
   constexpr uint STRIDE = uint(BLOCK) * uint(HC_PRE_BATCH);
   const device float* w = plane + size_t(o) * size_t(dim);
-  device T* out_n = folded + size_t(n) * size_t(dim);
-  const bool lands = FOLD && o == 0;
 
   if (width == uint(BLOCK) * uint(HC_PRE_SPAN)) {
     // A lane's elements (`d = lid + BLOCK * k`, in that order) are its
-    // HC_PRE_SPAN positions in each stream, stream by stream: folded once
-    // into registers, from one load of `x` and of each stream a position,
-    // and held for both sums.
+    // HC_PRE_SPAN positions in each stream, stream by stream: loaded once
+    // into registers and held for both sums.
     float v[HC_PRE_M][HC_PRE_SPAN];
 #pragma unroll
     for (int k = 0; k < HC_PRE_SPAN; ++k) {
-      {
-        const uint h = lid + uint(k) * uint(BLOCK);
-        if (FOLD) {
-          const float x_h = float(x_n[h]);
-          float r[HC_PRE_M];
+      const uint h = lid + uint(k) * uint(BLOCK);
 #pragma unroll
-          for (int i = 0; i < HC_PRE_M; ++i) r[i] = float(res_n[size_t(i) * size_t(width) + h]);
-#pragma unroll
-          for (int j = 0; j < HC_PRE_M; ++j) {
-            float acc = coef[HC_PRE_M * HC_PRE_M + j] * x_h;
-#pragma unroll
-            for (int i = 0; i < HC_PRE_M; ++i) acc += coef[i * HC_PRE_M + j] * r[i];
-            v[j][k] = float(T(acc));
-          }
-        } else {
-#pragma unroll
-          for (int j = 0; j < HC_PRE_M; ++j) v[j][k] = float(res_n[size_t(j) * size_t(width) + h]);
-        }
-      }
+      for (int j = 0; j < HC_PRE_M; ++j) v[j][k] = float(res_n[size_t(j) * size_t(width) + h]);
     }
     float local = 0.0f;
 #pragma unroll
@@ -565,12 +515,8 @@ template <typename T, int BLOCK, bool FOLD>
       }
 #pragma unroll
       for (int k = 0; k < HC_PRE_SPAN; ++k) {
-        {
-          const uint d = uint(j) * width + lid + uint(k) * uint(BLOCK);
-          if (lands) out_n[d] = T(v[j][k]);
-          const float normed = v[j][k] * s;
-          dot = fma(normed, wv[k], dot);
-        }
+        const float normed = v[j][k] * s;
+        dot = fma(normed, wv[k], dot);
       }
     }
     dot = simd_sum(dot);
@@ -592,7 +538,7 @@ template <typename T, int BLOCK, bool FOLD>
 #pragma unroll
     for (int b = 0; b < HC_PRE_BATCH; ++b) {
       const uint d = at + uint(b) * uint(BLOCK);
-      v[b] = d < dim ? hc_stream_at<T, FOLD>(x_n, res_n, coef, width, d) : 0.0f;
+      v[b] = d < dim ? float(res_n[d]) : 0.0f;
     }
 #pragma unroll
     for (int b = 0; b < HC_PRE_BATCH; ++b) {
@@ -618,14 +564,13 @@ template <typename T, int BLOCK, bool FOLD>
 #pragma unroll
     for (int b = 0; b < HC_PRE_BATCH; ++b) {
       const uint d = at + uint(b) * uint(BLOCK);
-      v[b] = d < dim ? hc_stream_at<T, FOLD>(x_n, res_n, coef, width, d) : 0.0f;
+      v[b] = d < dim ? float(res_n[d]) : 0.0f;
       wv[b] = d < dim ? w[d] : 0.0f;
     }
 #pragma unroll
     for (int b = 0; b < HC_PRE_BATCH; ++b) {
       const uint d = at + uint(b) * uint(BLOCK);
       if (d < dim) {
-        if (lands) out_n[d] = T(v[b]);
         const float normed = v[b] * s;
         dot += normed * wv[b];
       }
@@ -643,23 +588,14 @@ template <typename T, int BLOCK, bool FOLD>
   }
 }
 
-#define instantiate_hc_fold_norm_project(name, itype, block)          \
-  template [[host_name("hc_fold_norm_project_" #name)]]              \
-  [[kernel]] void hc_fold_norm_project<itype, block, true>(          \
-      const device itype*, const device itype*, const device float*, \
-      const device float*, const device float*, device itype*,       \
-      device float*, const constant int&, const constant int&,       \
-      const constant int&, const constant float&,                    \
-      uint, uint, uint, uint);                                        \
+#define instantiate_hc_norm_project(name, itype, block)               \
   template [[host_name("hc_norm_project_" #name)]]                   \
-  [[kernel]] void hc_fold_norm_project<itype, block, false>(         \
-      const device itype*, const device itype*, const device float*, \
-      const device float*, const device float*, device itype*,       \
-      device float*, const constant int&, const constant int&,       \
-      const constant int&, const constant float&,                    \
-      uint, uint, uint, uint);
+  [[kernel]] void hc_norm_project<itype, block>(                     \
+      const device itype*, const device float*, device float*,       \
+      const constant int&, const constant int&, const constant int&, \
+      const constant float&, uint, uint, uint, uint);
 
-instantiate_hc_fold_norm_project(bfloat16, bfloat, 256)
+instantiate_hc_norm_project(bfloat16, bfloat, 256)
 
 
 // The pre-mixed row's `N_READS` elements from `h0`: `hc_gates`' sum over the
