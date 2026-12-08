@@ -555,6 +555,18 @@ impl<'r, 't> Walk<'r, 't> {
             Held::Partial(sums(helds))
         } else if helds.iter().all(|h| *h == Held::Whole) {
             Held::Whole
+        } else if helds.iter().all(|h| match h {
+            Held::Whole => true,
+            Held::Split(origins) => origins
+                .iter()
+                .all(|o| self.reading.logits.contains(&o.param)),
+            _ => false,
+        }) {
+            // A vocab-split head's logits beside whole arms (DSpark's biased
+            // logits merged with the plain ones): the shard pass gathers the
+            // logits arm (`reconcile_merge`), as it does where an op wants
+            // them whole, so the head stays split.
+            Held::Whole
         } else {
             self.reject(&shares(helds))
         }

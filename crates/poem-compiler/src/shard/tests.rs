@@ -772,3 +772,37 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
         );
     }
 }
+
+/// DSpark merges its Markov-biased logits with the plain ones: the head
+/// stays cut by its vocabulary, and the logits are gathered once, before
+/// the merge and the bias read them whole.
+#[test]
+fn a_dspark_head_is_cut_by_its_vocabulary() {
+    use super::infer::Experts;
+    use crate::project::{MeshPlan, project_all_stages};
+    const ROW: &str = "dsv41-flash-mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
+    let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
+    let whole = dep
+        .package
+        .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
+        .expect("traces");
+    let split = project_all_stages(
+        &whole,
+        &MeshPlan::new(1, 2, 1).with_experts_per_stage(vec![Experts::Cut]),
+    )
+    .expect("projects")
+    .remove(0)
+    .trace;
+    let head = (split.params.iter())
+        .find(|p| p.name == "head")
+        .expect("the head");
+    assert!(
+        matches!(head.shard, poem_ir::Split::Cut { axis: 0, .. }),
+        "the head is cut by its vocabulary: {:?}",
+        head.shard
+    );
+    let gathers = (split.nodes.iter())
+        .filter(|node| poem_ir::Operands::name(&node.op) == "collective.all_gather")
+        .count();
+    assert_eq!(gathers, 1, "the logits, once");
+}
