@@ -388,6 +388,22 @@ impl HostBridge {
         }
     }
 
+    /// [`HostBridge::all_reduce_f32`] over values every one of which is exact
+    /// in `wire`, sent as `wire` where the exchange carries them as they are
+    /// ([`crate::p2p::P2pMesh::all_reduce_exact`]); the sum is the same.
+    pub fn all_reduce_exact(
+        &self,
+        comm: CommId,
+        op: ReduceOp,
+        buf: &mut [f32],
+        wire: poem_ir::Dtype,
+    ) -> CommResult<()> {
+        match self.connect_or_get(comm)?.1 {
+            BridgeChannel::Star(client) => client.all_reduce_f32(comm, op, buf),
+            BridgeChannel::P2p(mesh) => mesh.all_reduce_exact(comm, op, buf, wire),
+        }
+    }
+
     pub fn all_gather_bytes(&self, comm: CommId, send: &[u8], recv: &mut [u8]) -> CommResult<()> {
         match self.connect_or_get(comm)?.1 {
             BridgeChannel::Star(client) => client.all_gather_bytes(comm, send, recv),

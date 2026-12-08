@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use poem_ir::CommId;
+use poem_ir::{CommId, Dtype};
 use serde::{Deserialize, Serialize};
 
 use crate::tb_rdma::{self, DeviceBudgetRegistry, TbRdmaOptions, VerbsDriver};
@@ -478,6 +478,30 @@ pub struct P2pMesh {
 }
 
 impl P2pMesh {
+    /// [`CollectiveBackend::all_reduce_f32`] over values every one of which
+    /// is exact in `wire` (a tensor held in it, widened): the exchanges that
+    /// carry them as they are send them as `wire`, and the sum, taken in f32
+    /// in rank order as ever, is the same to the bit. Partial sums (the
+    /// reduce-scatter's) are not, and go as f32.
+    pub fn all_reduce_exact(
+        &self,
+        comm: CommId,
+        op: ReduceOp,
+        buf: &mut [f32],
+        wire: Dtype,
+    ) -> CommResult<()> {
+        if comm != self.comm_id {
+            return Err(CommError::UnknownChannel(comm));
+        }
+        if self.world_size <= 1 || buf.is_empty() {
+            return Ok(());
+        }
+        match &self.topology {
+            CommTopology::Ring { .. } => self.all_reduce_ring(op, buf, wire),
+            _ => self.all_reduce_full_mesh(op, buf, wire),
+        }
+    }
+
     /// Fails every link of this mesh at once (see [`LinkTransport::abort`]):
     /// called when this rank faults out of a step, so peers mid-collective
     /// with it error out instead of waiting on a healthy link. Idempotent.
@@ -991,12 +1015,13 @@ impl P2pMesh {
         }
     }
 
-    fn all_reduce_full_mesh(&self, op: ReduceOp, buf: &mut [f32]) -> CommResult<()> {
+    fn all_reduce_full_mesh(&self, op: ReduceOp, buf: &mut [f32], wire: Dtype) -> CommResult<()> {
         let w = self.world_size as usize;
         let bytes_len = buf.len() * 4;
         if bytes_len <= FULL_MESH_SMALL_BYTES || buf.len() < w {
             // 1-hop Direct All-to-All Reduce (lowest latency for decode b=1).
-            let my_bytes = f32_to_bytes(buf);
+            let my_bytes = to_wire(wire, buf)?;
+            let bytes_len = my_bytes.len();
             let mut peer_bufs: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
             std::thread::scope(|scope| -> CommResult<()> {
                 let handles: Vec<_> = self
@@ -1027,7 +1052,7 @@ impl P2pMesh {
                 if r == self.local_rank {
                     apply_reduce_slice(&mut acc, buf, op, &mut first);
                 } else if let Some(raw) = peer_bufs.get(&r) {
-                    let vals = bytes_to_f32(raw);
+                    let vals = from_wire(wire, raw)?;
                     apply_reduce_slice(&mut acc, &vals, op, &mut first);
                 }
             }
@@ -1111,7 +1136,7 @@ impl P2pMesh {
         Ok(())
     }
 
-    fn all_reduce_ring(&self, op: ReduceOp, buf: &mut [f32]) -> CommResult<()> {
+    fn all_reduce_ring(&self, op: ReduceOp, buf: &mut [f32], wire: Dtype) -> CommResult<()> {
         let w = self.ring_order.len();
         let (pos, next, prev) = self.ring_neighbors()?;
         let next_link = self.link_for(next)?;
@@ -1125,13 +1150,13 @@ impl P2pMesh {
             // (W-1 hops), then reduce in canonical rank order 0..W for bitwise identity.
             let mut by_rank: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
             by_rank.insert(self.local_rank, buf.to_vec());
-            let mut cur_send = f32_to_bytes(buf);
+            let mut cur_send = to_wire(wire, buf)?;
             let mut cur_recv = vec![0u8; cur_send.len()];
             for step in 0..(w - 1) {
                 let tag = TAG_ALLREDUCE.wrapping_add(step as u32);
                 ring_step_exchange(next_link, prev_link, tag, &cur_send, &mut cur_recv)?;
                 let origin_rank = self.ring_order[(pos + w - 1 - step) % w];
-                by_rank.insert(origin_rank, bytes_to_f32(&cur_recv));
+                by_rank.insert(origin_rank, from_wire(wire, &cur_recv)?);
                 std::mem::swap(&mut cur_send, &mut cur_recv);
             }
             let mut acc = vec![0.0f32; buf.len()];
@@ -1217,6 +1242,26 @@ fn f32_to_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
+/// `vals` as `wire` sends them: every value exact in `wire` (an all-reduce of
+/// a tensor held in it), so narrowing loses nothing.
+fn to_wire(wire: Dtype, vals: &[f32]) -> CommResult<Vec<u8>> {
+    if wire == Dtype::F32 {
+        return Ok(f32_to_bytes(vals));
+    }
+    let elem = if wire == Dtype::Bf16 { 2 } else { 4 };
+    let mut out = vec![0u8; vals.len() * elem];
+    crate::encode_f32_to_bytes(wire, vals, &mut out)?;
+    Ok(out)
+}
+
+/// The values a peer sent as `wire` ([`to_wire`]).
+fn from_wire(wire: Dtype, raw: &[u8]) -> CommResult<Vec<f32>> {
+    if wire == Dtype::F32 {
+        return Ok(bytes_to_f32(raw));
+    }
+    crate::decode_bytes_to_f32(wire, raw)
+}
+
 fn bytes_to_f32(raw: &[u8]) -> Vec<f32> {
     raw.as_chunks::<4>()
         .0
@@ -1266,16 +1311,7 @@ impl CollectiveBackend for P2pMesh {
     }
 
     fn all_reduce_f32(&self, comm: CommId, op: ReduceOp, buf: &mut [f32]) -> CommResult<()> {
-        if comm != self.comm_id {
-            return Err(CommError::UnknownChannel(comm));
-        }
-        if self.world_size <= 1 || buf.is_empty() {
-            return Ok(());
-        }
-        match &self.topology {
-            CommTopology::Ring { .. } => self.all_reduce_ring(op, buf),
-            _ => self.all_reduce_full_mesh(op, buf),
-        }
+        self.all_reduce_exact(comm, op, buf, Dtype::F32)
     }
 
     fn all_gather_bytes(&self, comm: CommId, send: &[u8], recv: &mut [u8]) -> CommResult<()> {
@@ -1582,6 +1618,63 @@ mod tests {
                     "{topo:?}: rank {r} took {after:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn exact_allreduce_sends_bf16_and_sums_as_f32() {
+        let comm = CommId(0);
+        let topologies = [
+            CommTopology::FullMesh,
+            CommTopology::Ring {
+                order: vec![0, 1, 2],
+            },
+        ];
+        for topology in topologies {
+            let cfgs = build_mesh_cfgs(comm, 3, topology, 1, CommAuth::None);
+            let meshes: Vec<P2pMesh> = std::thread::scope(|s| {
+                let hs: Vec<_> = cfgs
+                    .iter()
+                    .map(|c| s.spawn(move || P2pMesh::connect(c, None).unwrap()))
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            // Values exact in bf16 whose f32 sum is not.
+            let rank_vals = |r: usize| -> Vec<f32> {
+                (0..300)
+                    .map(|i| {
+                        f32::from_bits(
+                            (0x3f80_0000u32 + ((i * 131 + r * 977) as u32 % 0x7f) * 0x1_0000)
+                                & 0xffff_0000,
+                        )
+                    })
+                    .collect()
+            };
+            let run = |wire: Dtype| -> Vec<Vec<f32>> {
+                std::thread::scope(|s| {
+                    let hs: Vec<_> = meshes
+                        .iter()
+                        .enumerate()
+                        .map(|(r, m)| {
+                            s.spawn(move || {
+                                let mut buf = rank_vals(r);
+                                m.all_reduce_exact(comm, ReduceOp::Sum, &mut buf, wire)
+                                    .unwrap();
+                                buf
+                            })
+                        })
+                        .collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                })
+            };
+            let wide = run(Dtype::F32);
+            let narrow = run(Dtype::Bf16);
+            let bits = |v: &Vec<Vec<f32>>| -> Vec<Vec<u32>> {
+                v.iter()
+                    .map(|r| r.iter().map(|x| x.to_bits()).collect())
+                    .collect()
+            };
+            assert_eq!(bits(&wide), bits(&narrow));
         }
     }
 

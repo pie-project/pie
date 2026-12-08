@@ -248,7 +248,7 @@ impl Run<'_> {
                             Box::new(move |input, output| {
                                 let mut vals = comm::decode_bytes_to_f32(dtype, input)
                                     .map_err(|e| e.to_string())?;
-                                hc.all_reduce_f32(comm, comm::ReduceOp::Sum, &mut vals)
+                                hc.all_reduce_exact(comm, comm::ReduceOp::Sum, &mut vals, dtype)
                                     .map_err(|e| format!("collective.all_reduce: {e}"))?;
                                 comm::encode_f32_to_bytes(dtype, &vals, output)
                                     .map_err(|e| e.to_string())
@@ -262,7 +262,7 @@ impl Run<'_> {
                             detail: e.to_string(),
                         }
                     })?;
-                    hc.all_reduce_f32(*comm, comm::ReduceOp::Sum, &mut vals)
+                    hc.all_reduce_exact(*comm, comm::ReduceOp::Sum, &mut vals, t.dtype)
                         .map_err(|e| crate::kernels_metal::Error::Backend {
                             op: "collective.all_reduce",
                             detail: e.to_string(),
