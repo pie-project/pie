@@ -1914,17 +1914,31 @@ impl Ring {
         // atoms the sweep reads soonest, where evicting the least recently
         // read would evict each atom just before its next read; and of atoms
         // due alike, the ones the routes name most.
+        // No held atom is worth less than an empty slot, so the walk stops
+        // once it has an empty slot for every missing atom: a ring warmed
+        // from the file, or one larger than its reads, is not walked whole
+        // for each commit.
         let count = self.holder.len();
         let mut free: Vec<(f64, usize, usize)> = Vec::new();
         let mut oldest = u64::MAX;
+        let mut empty = 0;
         for k in 0..count {
+            if empty == missing.len() {
+                break;
+            }
             let slot = (self.next + k) % count;
             let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);
             if kept.contains(&slot32) || !self.live[slot] {
                 continue;
             }
             if self.used[slot] <= landed {
-                let worth = self.holder[slot].map_or(-1.0, |atom| self.worth(atom, seq));
+                let worth = match self.holder[slot] {
+                    Some(atom) => self.worth(atom, seq),
+                    None => {
+                        empty += 1;
+                        -1.0
+                    }
+                };
                 free.push((worth, k, slot));
             } else {
                 oldest = oldest.min(self.used[slot]);

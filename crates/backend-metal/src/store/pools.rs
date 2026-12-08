@@ -2516,14 +2516,20 @@ impl Pools {
     /// reads it, and the rings' eviction weighs it as one read once.
     /// Answers the atoms seated.
     pub fn ring_warm(&self) -> Result<usize> {
-        // Atoms a seat: enough for the fill's reads to run side by side.
+        // Atoms a seat: enough for the fill's reads to run side by side,
+        // and at least a fill's read window of bytes, so a table's small
+        // row blocks are not seated a few hundred at a time.
         const BATCH: usize = 256;
+        const WINDOW: u64 = 64 << 20;
         let mut seated = 0;
         for cache in &self.weight_caches {
             let Some(param) = cache.shape.planes.first().map(|plane| plane.param) else {
                 continue;
             };
-            for atoms in cache.ring_vacant().chunks(BATCH) {
+            let per = usize::try_from(WINDOW / cache.shape.slot_bytes.max(1))
+                .unwrap_or(usize::MAX)
+                .max(BATCH);
+            for atoms in cache.ring_vacant().chunks(per) {
                 let landed = self.commit_seq();
                 let seq = self.next_commit_seq();
                 self.ring_seat(param, atoms, seq, landed)?;
