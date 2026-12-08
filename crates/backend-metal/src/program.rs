@@ -2417,6 +2417,85 @@ mod tests {
 
     mod scratch;
 
+    #[test]
+    fn a_wide_grouped_bind_keeps_each_lanes_own_cells() {
+        use eta_compiler::codegen::program::{Backend, emit_program};
+        use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
+        use eta_ir::op::Op;
+        use eta_ir::types::{Dtype, Literal, Shape};
+        const ADDITIONS: u32 = 192;
+        let context = Context::bind().expect("a Metal device");
+        let pools = Pools::guests_over(&context, 4 << 20, 12, 2).expect("a segmented pool");
+        let mut plane = Plane::new();
+        plane.set_flight(512, 1, 1);
+        // The 512-lane bind needs shared tables to fit in one segment.
+        let mut ops = vec![Op::Const(Literal::I32(1)), Op::ChanTake(0)];
+        ops.extend((1..=ADDITIONS).map(|value| Op::Add(value, 0)));
+        ops.push(Op::ChanPut {
+            chan: 1,
+            value: 1 + ADDITIONS,
+        });
+        let cell = |host_role, seeded| ChannelDecl {
+            shape: Shape::vector(1),
+            dtype: ChanDType::Concrete(Dtype::I32),
+            capacity: 2,
+            host_role,
+            seeded,
+        };
+        let container = TraceContainer {
+            channels: vec![cell(HostRole::Writer, true), cell(HostRole::Reader, false)],
+            stages: vec![StageProgram {
+                stage: Attach::Epilogue,
+                ops,
+            }],
+            ..Default::default()
+        };
+        let bound = eta_ir::validate::bind(container, vec![vec![]], Default::default()).unwrap();
+        let stages = eta_compiler::plan::compile_bound(&bound);
+        let registration = ProgramRegistration {
+            program_hash: bound.hash,
+            emitted_kernels: emit_program(Backend::Metal, &stages, &bound),
+            emitter_version: Backend::Metal.emitter_version(),
+            launch: eta_compiler::codegen::launch::build(&bound, &stages),
+            ..Default::default()
+        };
+        let program = plane.register(&context, &registration).unwrap();
+        let regions = &plane.program(program).unwrap().compiled.stages[0].regions;
+        // At least one region must read the shared tables during grouped dispatch.
+        assert!(regions.iter().any(|r| r.form != compile::Form::Fused));
+        let facts = plane.facts(program, &pools).expect("the program's facts");
+        let members = [0, 1].map(|lane| {
+            let (instance, rings) = slots_for(&pools, &facts, lane);
+            let ids = [1, 2].map(|id| ChannelId(id + 2 * u64::from(lane)));
+            plane
+                .bind_placed(
+                    &context,
+                    program,
+                    &[(0, lane.to_le_bytes().to_vec())],
+                    Extents::default(),
+                    GeometryClass::Host,
+                    PortMask::NONE,
+                    &ids,
+                    session::Pooled {
+                        pools: &pools,
+                        instance: &instance,
+                        rings: &rings,
+                    },
+                )
+                .expect("the wide grouped program fits one segment per run")
+        });
+        let mut frame = context.frame().expect("a Metal frame");
+        plane
+            .stage_batched(&mut frame, &members, 0)
+            .expect("both lanes stage");
+        frame.commit().expect("both lanes run");
+        for (id, want) in members.into_iter().zip([ADDITIONS, ADDITIONS + 1]) {
+            assert_eq!(plane.settle_launched(id).unwrap(), Fired::Committed);
+            let got = plane.instance_mut(id).unwrap().take(1).unwrap();
+            assert_eq!(got.as_deref(), Some(want.to_le_bytes().as_slice()));
+        }
+    }
+
     fn slots_for(
         pools: &crate::store::Pools,
         facts: &engine::ProgramFacts,
