@@ -938,6 +938,14 @@ impl TbRdmaChannel {
         self.slots().saturating_sub(outstanding)
     }
 
+    /// Whether a `len`-byte payload posts without waiting on the peer to read:
+    /// its chunks and those of one earlier message the peer may not have
+    /// read yet fit the peer's receive slots, past the credit reserve.
+    fn posts_unread(&self, len: usize) -> bool {
+        let chunks = len.div_ceil(self.max_chunk_payload()).max(1) as u64;
+        2 * chunks + self.data_credit_floor() <= self.slots()
+    }
+
     /// Data keeps one credit in reserve for a credit update when there are enough slots.
     fn data_credit_floor(&self) -> u64 {
         if self.num_slots >= 4 { 2 } else { 1 }
@@ -1534,6 +1542,15 @@ impl LinkTransport for TbRdmaTrunkLink {
     }
 
     fn exchange_fixed(&self, tag: u32, send: &[u8], recv: &mut [u8]) -> CommResult<()> {
+        // A send that posts without the peer reading needs no thread of its
+        // own: post it, then read, as the peer does. Starting a thread for
+        // it put the thread's start-up on the exchange's path.
+        if (self.trunks.len() <= 1 || send.len() < MULTI_TRUNK_THRESHOLD)
+            && self.trunks[0].posts_unread(send.len())
+        {
+            self.trunks[0].send_payload(tag, send)?;
+            return self.recv_fixed(tag, recv);
+        }
         std::thread::scope(|scope| {
             let s_handle = scope.spawn(|| self.send_fixed(tag, send));
             let r_res = self.recv_fixed(tag, recv);
@@ -2536,6 +2553,50 @@ mod tests {
         for b in &bcasts {
             assert_eq!(b, &payload);
         }
+    }
+
+    #[test]
+    fn back_to_back_small_exchanges_post_inline_and_land_in_order() {
+        let fabric = MockUcFabric::new();
+        let budget = Arc::new(DeviceBudgetRegistry::default());
+        let opts = TbRdmaOptions {
+            slot_bytes: 32 * 1024,
+            num_slots: 6,
+            ..Default::default()
+        };
+        let (a, b) = connect_mock_pair(&fabric, &budget, "ex_a", "ex_b", opts);
+        let link_a = TbRdmaTrunkLink::new(vec![a]).unwrap();
+        let link_b = TbRdmaTrunkLink::new(vec![b]).unwrap();
+        assert!(link_a.trunks[0].posts_unread(16 * 1024));
+        let payload = |side: u8, round: usize| -> Vec<u8> {
+            (0..16 * 1024)
+                .map(|i| (i * 7 + round * 13 + usize::from(side)) as u8)
+                .collect()
+        };
+        const ROUNDS: usize = 200;
+        std::thread::scope(|s| {
+            let ra = s.spawn(|| {
+                for round in 0..ROUNDS {
+                    let mut got = vec![0u8; 16 * 1024];
+                    link_a
+                        .exchange_fixed(900, &payload(0, round), &mut got)
+                        .unwrap();
+                    assert_eq!(got, payload(1, round), "a, round {round}");
+                }
+            });
+            // One side runs a round ahead of the other's reads now and then.
+            for round in 0..ROUNDS {
+                if round % 17 == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mut got = vec![0u8; 16 * 1024];
+                link_b
+                    .exchange_fixed(900, &payload(1, round), &mut got)
+                    .unwrap();
+                assert_eq!(got, payload(0, round), "b, round {round}");
+            }
+            ra.join().unwrap();
+        });
     }
 
     #[test]
