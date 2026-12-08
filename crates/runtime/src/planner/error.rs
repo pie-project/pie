@@ -138,6 +138,7 @@ impl PlannerError {
         match self {
             PlannerError::AdmissionRefused { .. } => Some(ADMISSION_REFUSED),
             PlannerError::TiersFull { .. } => Some(TIERS_FULL),
+            PlannerError::Starved { .. } => Some(STARVED),
             _ => None,
         }
     }
@@ -160,6 +161,8 @@ impl PlannerError {
 pub const ADMISSION_REFUSED: &str = "admission_refused";
 /// [`PlannerError::code`] of a wedge failure: every tier full.
 pub const TIERS_FULL: &str = "tiers_full";
+/// [`PlannerError::code`] of a starved allocation.
+pub const STARVED: &str = "starved";
 
 impl std::fmt::Display for PlannerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -194,13 +197,13 @@ impl std::fmt::Display for PlannerError {
                 // The pages were never what it lacked: say the state.
                 Some((need, free, total)) => write!(
                     f,
-                    "state pool starved: {need} asked, {free} free of {total}, {}, and no \
+                    "[{STARVED}] state pool starved: {need} asked, {free} free of {total}, {}, and no \
                      fire in flight anywhere to complete and free state",
                     cause.describe(),
                 ),
                 None => write!(
                     f,
-                    "KV pool starved: {need} pages asked, {free} free of {total}, {}, and no \
+                    "[{STARVED}] KV pool starved: {need} pages asked, {free} free of {total}, {}, and no \
                      fire in flight anywhere to complete and free pages",
                     cause.describe(),
                 ),

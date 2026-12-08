@@ -287,6 +287,7 @@ fn overflow(message: &str) -> Option<Response> {
 const CODED: &[(&str, &str)] = &[
     ("[admission_refused]", "admission_refused"),
     ("[tiers_full]", "tiers_full"),
+    ("[starved]", "starved"),
 ];
 
 /// A failure the runtime coded, with its code in the error body.
@@ -830,6 +831,10 @@ mod tests {
             (
                 "[admission_refused] fire: acquire 9 pages: [admission_refused] refused at admission",
                 "admission_refused",
+            ),
+            (
+                "[starved] fire: acquire 1 pages: [starved] KV pool starved: 1 pages asked, 0 free of 8",
+                "starved",
             ),
         ] {
             let response = error_response(message);
