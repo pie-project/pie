@@ -2683,6 +2683,15 @@ impl Shell {
         self.pools.weight_residency(&mut frame, residency)?;
         frame.commit()?;
         self.pools.restage_weights()?;
+        // The rings' slots seated ahead, the queue drained above: the
+        // first fires read them, not the file.
+        let warmed = self.pools.ring_warm()?;
+        if warmed > 0 {
+            tracing::info!(
+                atoms = warmed,
+                "the rings' empty slots seated from the serving file"
+            );
+        }
         Shell::hold_weight_hosts(
             &self.device,
             &self.handles,

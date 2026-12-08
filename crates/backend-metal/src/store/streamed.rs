@@ -1514,6 +1514,39 @@ impl Cache {
         self.ring.is_some()
     }
 
+    /// The atoms no slot holds, as many as the ring has empty slots, for a
+    /// load to seat ahead of the commits that will name them: the atoms of
+    /// each plane's range (a layer's experts, a table's row blocks) in turn,
+    /// one of each range a round, so every range is held alike. Empty where
+    /// no slot is empty.
+    #[must_use]
+    pub fn ring_vacant(&self) -> Vec<u32> {
+        let Some(ring) = &self.ring else {
+            return Vec::new();
+        };
+        let ring = ring.ring.borrow();
+        let mut room = ring.empty_slots() as usize;
+        let mut ranges: Vec<(u32, u32)> = (self.shape.planes.iter())
+            .map(|plane| (plane.atom, plane.entries))
+            .collect();
+        ranges.sort_unstable();
+        ranges.dedup();
+        let longest = ranges.iter().map(|&(_, n)| n).max().unwrap_or(0);
+        let mut vacant = Vec::with_capacity(room);
+        for k in 0..longest {
+            for &(first, entries) in &ranges {
+                if room == 0 {
+                    return vacant;
+                }
+                if k < entries && ring.slot_of(first + k).is_none() {
+                    vacant.push(first + k);
+                    room -= 1;
+                }
+            }
+        }
+        vacant
+    }
+
     /// Seats `atoms` for commit `seq` ([`Ring::seat`]), rewrites the address
     /// table entries of each atom seated or evicted, and answers the slots
     /// to fill from the serving file before the commit reads them.
@@ -1783,6 +1816,15 @@ impl Ring {
         }
     }
 
+    /// The slots that may hold an atom and hold none.
+    #[must_use]
+    pub fn empty_slots(&self) -> u32 {
+        let empty = (self.holder.iter().zip(&self.live))
+            .filter(|(held, live)| held.is_none() && **live)
+            .count();
+        u32::try_from(empty).unwrap_or(u32::MAX)
+    }
+
     /// The atom `slot` holds, if any.
     #[must_use]
     pub fn holder(&self, slot: u32) -> Option<u32> {
@@ -1970,6 +2012,21 @@ impl Ring {
 #[cfg(test)]
 mod ring {
     use super::{Ring, RingShort};
+
+    /// A slot is empty until an atom is seated in it, and a retired slot is
+    /// no room at all.
+    #[test]
+    fn the_empty_slots_are_the_live_ones_no_atom_holds() {
+        let mut ring = Ring::new(4, 8);
+        assert_eq!(ring.empty_slots(), 4);
+        ring.seat(&[1, 5], 1, 0).expect("two fit");
+        assert_eq!(ring.empty_slots(), 2);
+        let held = (0..4)
+            .find(|&slot| ring.holder(slot).is_none())
+            .expect("one empty");
+        ring.retire(held);
+        assert_eq!(ring.empty_slots(), 1);
+    }
 
     /// A fire's layers read in turn, each naming its atoms, more of them
     /// than the ring holds: least-recently-read eviction evicts each atom

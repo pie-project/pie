@@ -2509,6 +2509,30 @@ impl Pools {
         })
     }
 
+    /// Seats atoms in every ring-filled cache's empty slots, from the
+    /// serving file: a slot the budget gave a ring holds nothing until a
+    /// commit names an atom, and every first read of an atom would wait on
+    /// the file. No atom is evicted; a commit that names one seated here
+    /// reads it, and the rings' eviction weighs it as one read once.
+    /// Answers the atoms seated.
+    pub fn ring_warm(&self) -> Result<usize> {
+        // Atoms a seat: enough for the fill's reads to run side by side.
+        const BATCH: usize = 256;
+        let mut seated = 0;
+        for cache in &self.weight_caches {
+            let Some(param) = cache.shape.planes.first().map(|plane| plane.param) else {
+                continue;
+            };
+            for atoms in cache.ring_vacant().chunks(BATCH) {
+                let landed = self.commit_seq();
+                let seq = self.next_commit_seq();
+                self.ring_seat(param, atoms, seq, landed)?;
+                seated += atoms.len();
+            }
+        }
+        Ok(seated)
+    }
+
     /// The table `param` (any of its planes) is, where a cache streams it by
     /// its rows.
     #[must_use]
