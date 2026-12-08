@@ -179,6 +179,57 @@ constant uint AWAIT_SPINS = 1u << 27;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
 }
 
+// A routed select's await on its fill (backend-metal `hold_routed`): the
+// host seats the experts `routes` name once the GPU publishes them, and lands
+// `landed[2]` (the fills' own word: the host lands them in encode order, apart
+// from the collectives' `landed[0]`). Where the bank's address table already
+// names a slot for every piece of every expert the routes name, the select
+// reads nothing the fill changes, and the await runs on without it; the host
+// still seats them (an expert seated is only marked read). A table entry no
+// slot holds names `vacant` (the ring's zero slot); a route outside
+// `[0, experts)` reads no piece (a rank's band drops it). Every evicting fill
+// lands before the GPU passes its await, so no entry read here changes under
+// it. Gives up as `host_await` does, on the same `landed[1]`.
+[[kernel]] void host_await_seated(
+    const device uint* after [[buffer(0)]],
+    volatile coherent(system) device uint* landed [[buffer(1)]],
+    const constant uint& value [[buffer(2)]],
+    const device int* routes [[buffer(3)]],
+    const constant uint& n [[buffer(4)]],
+    volatile coherent(system) const device ulong* table [[buffer(5)]],
+    const constant uint& pieces [[buffer(6)]],
+    const constant uint& experts [[buffer(7)]],
+    const constant ulong& vacant [[buffer(8)]],
+    uint i [[thread_position_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]]) {
+  (void)after;
+  threadgroup atomic_uint missing;
+  if (i == 0) {
+    atomic_store_explicit(&missing, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint k = i; k < n * pieces; k += threads) {
+    const int route = routes[k / pieces];
+    if (route >= 0 && uint(route) < experts &&
+        table[uint(route) * pieces + k % pieces] == vacant) {
+      atomic_store_explicit(&missing, 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (i != 0 || atomic_load_explicit(&missing, memory_order_relaxed) == 0) {
+    return;
+  }
+  uint spins = 0;
+  while (int(landed[2] - value) < 0 && landed[1] == 0) {
+    if (++spins == AWAIT_SPINS) {
+      landed[1] = max(value, 1u);
+      break;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+  }
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
+}
+
 // `n` words the host wrote to `src` into `dst`, read through a
 // system-coherent pointer: no line an earlier exchange left in a GPU cache is
 // read in place of the host's bytes. `landed` orders it behind the await.

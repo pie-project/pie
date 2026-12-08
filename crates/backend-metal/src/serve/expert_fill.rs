@@ -69,6 +69,10 @@ impl crate::run::ExpertFill for PoolFill<'_> {
         }
     }
 
+    fn vacant(&self, param: usize) -> Option<u64> {
+        self.pools.ring_vacant_at(param)
+    }
+
     fn unseated(&self, param: usize, experts: &[i32]) -> Option<i32> {
         let bank = self.pools.routed_bank(param)?;
         let atoms = atoms_of(bank.first_atom, bank.pieces, experts);

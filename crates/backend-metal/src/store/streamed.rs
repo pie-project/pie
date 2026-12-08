@@ -1636,6 +1636,19 @@ impl Cache {
             .and_then(|ring| ring.ring.borrow().first_unseated(atoms))
     }
 
+    /// The address an atom no slot holds names in `param`'s table: the
+    /// zero slot's, at the plane's offset (a ring-filled cache's only).
+    #[must_use]
+    pub fn vacant_at(&self, param: usize) -> Option<u64> {
+        let ring = self.ring.as_ref()?;
+        let plane = self
+            .shape
+            .planes
+            .iter()
+            .find(|plane| plane.param == param)?;
+        Some(ring.gpu + u64::from(ring.floor) * self.shape.slot_bytes + plane.at)
+    }
+
     /// Whether every atom is named a slot.
     #[must_use]
     pub fn whole(&self) -> bool {

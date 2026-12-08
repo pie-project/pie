@@ -129,6 +129,9 @@ pub struct Context {
     /// the value it last handed out ([`Context::host_landed`]).
     host_landed: std::cell::OnceCell<super::alloc::Buffer>,
     host_landed_value: std::cell::Cell<u32>,
+    /// The last value a routed fill's landing was given
+    /// ([`Context::host_filled`]).
+    host_filled_value: std::cell::Cell<u32>,
     /// The thread that runs host-bridged collectives' exchanges
     /// ([`super::host_service`]), started on first use.
     host_service: std::cell::OnceCell<super::host_service::HostService>,
@@ -146,6 +149,11 @@ pub struct Context {
 // SAFETY: `MTLDevice` and `MTLCommandQueue` are documented thread-safe.
 // `Send` only lets the boot thread hand the bound context to the lane thread.
 unsafe impl Send for Context {}
+
+/// The byte of the landed word's buffer routed fills land at
+/// ([`Context::host_filled`]): past the collectives' word and the slot an
+/// await that gives up marks.
+pub(crate) const FILLED: u64 = 8;
 
 impl std::fmt::Debug for Context {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -217,6 +225,7 @@ impl Context {
                 host_fence_value: std::cell::Cell::new(0),
                 host_landed: std::cell::OnceCell::new(),
                 host_landed_value: std::cell::Cell::new(0),
+                host_filled_value: std::cell::Cell::new(0),
                 host_service: std::cell::OnceCell::new(),
                 indirect: RefCell::new(Vec::new()),
                 empty: std::cell::OnceCell::new(),
@@ -1187,6 +1196,29 @@ impl Context {
         }
         let word = self.host_landed.get().expect("seated above");
         Ok((word, self.host_landed_value.get()))
+    }
+
+    /// The landed word's buffer ([`Context::host_landed`]), the host
+    /// address of its third word, where routed fills land (this walk's
+    /// thread seats them, in the order they were encoded, apart from the
+    /// collectives the service lands: an await that finds its experts
+    /// seated runs on before its fill lands, so the two count apart and
+    /// neither word ever falls back), and the next value to store there.
+    pub(crate) fn host_filled(
+        &self,
+    ) -> Result<(&super::alloc::Buffer, std::ptr::NonNull<u32>, u32)> {
+        let (word, _) = self.host_landed_last()?;
+        let at = word.host_span(FILLED, 4)?.cast::<u32>();
+        let value = self.host_filled_value.get().wrapping_add(1);
+        self.host_filled_value.set(value);
+        Ok((word, at, value))
+    }
+
+    /// The landed word's buffer and the last value a routed fill's landing
+    /// was given ([`Context::host_filled`]), not a new one.
+    pub(crate) fn host_filled_last(&self) -> Result<(&super::alloc::Buffer, u32)> {
+        let (word, _) = self.host_landed_last()?;
+        Ok((word, self.host_filled_value.get()))
     }
 
     /// The service that runs host-bridged collectives' exchanges, started

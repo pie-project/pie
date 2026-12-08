@@ -2608,6 +2608,13 @@ impl Pools {
         }
     }
 
+    /// The address an atom of `param` no ring slot holds reads through its
+    /// table, where a ring fills the shape it is streamed in.
+    #[must_use]
+    pub fn ring_vacant_at(&self, param: usize) -> Option<u64> {
+        self.cache_of(param)?.vacant_at(param)
+    }
+
     /// The first of `atoms` the ring-filled shape `param` is streamed in
     /// holds in no slot.
     #[must_use]
