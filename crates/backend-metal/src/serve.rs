@@ -3857,6 +3857,7 @@ impl engine::frame::Shell for Shell {
         let post_sends = self.encode_host_comm_post(&mut frame, &prepared)?;
         #[cfg(target_vendor = "apple")]
         let tp_probe = self.tp.as_ref().map(crate::tp::TpGroup::probe);
+        let host_probe = self.device.host_probe();
         let pending = frame.commit_async(Some(Box::new(move |refused: Option<String>| {
             counts.leave();
             // A step that ran past a poisoned TP group read slots no peer
@@ -3864,6 +3865,9 @@ impl engine::frame::Shell for Shell {
             #[cfg(target_vendor = "apple")]
             let refused =
                 refused.or_else(|| tp_probe.as_ref().and_then(crate::tp::PoisonProbe::poisoned));
+            // A step that awaited a host half that failed or never landed
+            // read staging no exchange wrote: refused, as its harvest is.
+            let refused = refused.or_else(|| host_probe.as_ref().and_then(|p| p.fault()));
             if let Some((tell, checks)) = in_handler.as_ref() {
                 // Each pass's verdict, told where a pass staged after it reads
                 // it (a failed frame commits none of them).

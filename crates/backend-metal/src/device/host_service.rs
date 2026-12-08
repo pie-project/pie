@@ -97,6 +97,39 @@ impl HostService {
     pub(crate) fn fault(&self) -> Option<String> {
         self.fault.lock().unwrap().clone()
     }
+
+    /// [`HostService::fault`], read from another thread.
+    pub(crate) fn fault_cell(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.fault)
+    }
+}
+
+/// The host half's verdict on the fires that awaited it, read where a
+/// fire completes (its completion handler): a failed exchange, or an await
+/// that gave up on a landing.
+pub(crate) struct HostProbe {
+    fault: Option<Arc<Mutex<Option<String>>>>,
+    gave_up: Option<HostPtr>,
+}
+
+impl HostProbe {
+    pub(crate) fn new(fault: Option<Arc<Mutex<Option<String>>>>, gave_up: Option<HostPtr>) -> Self {
+        Self { fault, gave_up }
+    }
+
+    /// Why a fire that awaited the host half is refused, if it is.
+    pub fn fault(&self) -> Option<String> {
+        if let Some(why) = self.fault.as_ref().and_then(|f| f.lock().unwrap().clone()) {
+            return Some(why);
+        }
+        let word = self.gave_up?;
+        // SAFETY: the context's live landed word's second slot, written by
+        // the GPU only through a system-coherent store.
+        let value = unsafe { std::ptr::read_volatile(word.0.as_ptr().cast::<u32>()) };
+        (value != 0).then(|| {
+            format!("the GPU gave up awaiting landing {value}: its host half never landed")
+        })
+    }
 }
 
 fn run(job: Job, fault: &Mutex<Option<String>>) {
@@ -151,9 +184,14 @@ fn run(job: Job, fault: &Mutex<Option<String>>) {
 /// Stores the job's value to the landed word, after every write of its
 /// result.
 fn land((word, value): (HostPtr, u32)) {
+    land_word(word.0.cast::<u32>(), value);
+}
+
+/// Stores `value` to the landed word, after every write before it.
+pub(crate) fn land_word(word: NonNull<u32>, value: u32) {
     fence(Ordering::Release);
     // SAFETY: the context's live landed word; the GPU reads it only through
     // a system-coherent load.
-    unsafe { std::ptr::write_volatile(word.0.as_ptr().cast::<u32>(), value) };
+    unsafe { std::ptr::write_volatile(word.as_ptr(), value) };
     fence(Ordering::SeqCst);
 }

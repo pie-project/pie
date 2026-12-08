@@ -597,6 +597,7 @@ impl Context {
                 committed: RefCell::new(Vec::new()),
                 flushed: RefCell::new(Vec::new()),
                 gate: RefCell::new(None),
+                fenced: std::cell::Cell::new(false),
                 signalled: None,
             })
         }
@@ -640,6 +641,11 @@ pub struct Frame {
     /// ([`crate::tp::Gate::seal`]) once the peers published, not directly.
     #[cfg(target_vendor = "apple")]
     gate: RefCell<Option<std::sync::Arc<crate::tp::Gate>>>,
+    /// Whether the open buffer holds a fence a host waiter watches
+    /// ([`Frame::watch_open`]): it must reach the GPU even if the frame is
+    /// dropped, or the waiter never sees the fence.
+    #[cfg(target_vendor = "apple")]
+    fenced: std::cell::Cell<bool>,
     /// The shared event and value [`Frame::signal_comm_event`] last had the
     /// open buffer signal: the frame's landing, where nothing is encoded
     /// after it ([`Pending`]).
@@ -725,6 +731,7 @@ impl Frame {
         *self.buffer.borrow_mut() = tail;
         *self.encoder.borrow_mut() = Some(encoder);
         self.flushed.borrow_mut().push(head);
+        self.fenced.set(false);
         Ok(true)
     }
 
@@ -778,6 +785,7 @@ impl Frame {
         *self.buffer.borrow_mut() = tail;
         *self.encoder.borrow_mut() = Some(encoder);
         *self.gate.borrow_mut() = Some(group.gate(seq));
+        self.fenced.set(false);
         Ok(())
     }
 
@@ -990,6 +998,7 @@ impl Frame {
             // from any thread.
             unsafe impl Send for Watched {}
             let watched = Watched(self.buffer.borrow().clone());
+            self.fenced.set(true);
             Ok(Box::new(move || {
                 let watched = &watched;
                 matches!(watched.0.status(), MTLCommandBufferStatus::Error)
@@ -1204,16 +1213,29 @@ impl Context {
 
     /// An await on the landed word that gave up on a host half that never
     /// landed (`host_await` marks the word's second slot with its value).
-    #[allow(unsafe_code)]
     fn await_gave_up(&self) -> Option<String> {
+        super::host_service::HostProbe::new(None, self.gave_up_slot()).fault()
+    }
+
+    /// The landed word's second slot, where an await that gave up marks
+    /// its value; none before the word is made.
+    fn gave_up_slot(&self) -> Option<super::host_service::HostPtr> {
         let word = self.host_landed.get()?;
-        let at = word.host_span(4, 4).ok()?.cast::<u32>();
-        // SAFETY: the context's live landed word; the GPU writes its second
-        // slot only through a system-coherent store.
-        let value = unsafe { std::ptr::read_volatile(at.as_ptr()) };
-        (value != 0).then(|| {
-            format!("the GPU gave up awaiting landing {value}: its host half never landed")
-        })
+        let at = word.host_span(4, 4).ok()?;
+        Some(super::host_service::HostPtr(at.cast::<u8>()))
+    }
+
+    /// The host half's verdict ([`Context::host_service_fault`]) for a
+    /// fire's completion handler to read off the lane thread; none where
+    /// nothing awaits a host half.
+    pub(crate) fn host_probe(&self) -> Option<super::host_service::HostProbe> {
+        let fault = self
+            .host_service
+            .get()
+            .map(super::host_service::HostService::fault_cell);
+        let gave_up = self.gave_up_slot();
+        (fault.is_some() || gave_up.is_some())
+            .then(|| super::host_service::HostProbe::new(fault, gave_up))
     }
 
     /// Allocates a monotonic `MTLSharedEvent` for collective staging sync on
@@ -1506,6 +1528,19 @@ impl Drop for Frame {
             // no one.
             if let Some(gate) = self.gate.get_mut().take() {
                 gate.seal(self.buffer.get_mut().clone());
+            } else if self.fenced.get() {
+                // A fence a host waiter watches (a host-bridged collective's,
+                // a held fill's) in a buffer never committed would hold the
+                // waiter, and every job queued behind it, forever: the
+                // buffer is committed all the same, and what it runs is the
+                // refused step's, read by no one.
+                let buffer = self.buffer.get_mut();
+                if matches!(
+                    buffer.status(),
+                    MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued
+                ) {
+                    buffer.commit();
+                }
             }
         }
     }

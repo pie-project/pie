@@ -501,6 +501,23 @@ pub(crate) enum TiledFold {
     Sorted(Tensor, Tensor, u32),
 }
 
+/// A walk that failed past a held fill (an error between its hold and the
+/// frame's drain) lands it all the same, unseated: the fire is refused, and
+/// the GPU must not be left spinning on an await only this walk lands. As
+/// the drain does, each lands once the GPU reached its fence, past every
+/// earlier await, so no await of a frame still in flight passes early.
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        if self.pending_fills.get_mut().is_empty() {
+            return;
+        }
+        // A fence still in the open buffer reaches the GPU only once it is
+        // committed.
+        let _ = self.ctx().commit_ahead();
+        let _ = self.land_fills(true, false);
+    }
+}
+
 impl<'c> Run<'c> {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -747,8 +764,13 @@ impl<'c> Run<'c> {
     /// in order, landing each one's await; with `wait`, every held fill,
     /// waiting on each fence. A fill that fails lands all the same (the GPU
     /// is never left spinning) and refuses the fire.
-    #[allow(unsafe_code)]
     pub(crate) fn drain_fills(&self, wait: bool) -> Ran<()> {
+        self.land_fills(wait, true)
+    }
+
+    /// [`Run::drain_fills`], seating each fill's experts with `seat`.
+    #[allow(unsafe_code)]
+    fn land_fills(&self, wait: bool, seat: bool) -> Ran<()> {
         let mut fault = None;
         loop {
             let Some(front) = self.pending_fills.borrow_mut().pop_front() else {
@@ -779,14 +801,10 @@ impl<'c> Run<'c> {
                     }
                 }
             }
-            if fault.is_none() && reached() {
+            if seat && fault.is_none() && reached() {
                 fault = self.seat_held(&front).err();
             }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            // SAFETY: the context's live landed word; the GPU reads it only
-            // through a system-coherent load.
-            unsafe { std::ptr::write_volatile(front.landed.0.as_ptr(), front.landed.1) };
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            crate::device::host_service::land_word(front.landed.0, front.landed.1);
         }
         fault.map_or(Ok(()), Err)
     }
