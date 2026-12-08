@@ -27,7 +27,6 @@
 use std::ptr::NonNull;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
 
 /// A host address the service reads or writes; the device buffer it lies in
 /// outlives every job encoded over it (the shell's staging and the
@@ -116,8 +115,9 @@ fn run(job: Job, fault: &Mutex<Option<String>>) {
         fence(Ordering::Acquire);
         seen.wrapping_sub(value) as i32 >= 0
     };
-    let since = Instant::now();
-    let mut spins = 0u32;
+    // A queued job is a fence the GPU is walking toward (the fire that
+    // encoded it is in flight), so the wait is spun, not slept: a sleep's
+    // wake-up landed on every collective's path.
     while !reached() {
         if ended() {
             // The buffer ran past where the fence was (it faulted): the
@@ -128,16 +128,7 @@ fn run(job: Job, fault: &Mutex<Option<String>>) {
             }
             break;
         }
-        spins += 1;
-        if since.elapsed() < Duration::from_micros(200) {
-            std::hint::spin_loop();
-        } else {
-            std::thread::sleep(Duration::from_micros(if spins.is_multiple_of(64) {
-                200
-            } else {
-                20
-            }));
-        }
+        std::hint::spin_loop();
     }
     let failed = fault.lock().unwrap().is_some();
     if !failed {
