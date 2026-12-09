@@ -4,8 +4,14 @@
 //! manifests launch them, answers what the `backend-cpu` oracle answers over
 //! the same seeded planes: a prompt, then a fixed script teacher-forced (each
 //! step's prefix served whole from a reopened slot, never its own argmax), the
-//! same top token at every step and every token's log probability within a
-//! bf16 forward's distance of the oracle's.
+//! exact forward's top token at every step, and a distribution as near the
+//! exact forward's as the oracle's own bf16 forward is.
+//!
+//! The yardstick is the exact (f32) forward, not the bf16 one: two bf16
+//! forwards that round in different places stray from each other about as
+//! far as each strays from the exact one, so no fixed distance between them
+//! tells a kernel that rounds once from one that rounds twice. Their distance
+//! from the exact forward does.
 
 use std::collections::HashMap;
 
@@ -18,15 +24,24 @@ const CONTEXT: u32 = 1024;
 const PAGE: u32 = 16;
 const PROMPT: u32 = 24;
 const STEPS: u32 = 8;
-/// The widest a bf16 forward's log probability of any token may stray from
-/// the f32 oracle's (it strays 0.0005 here).
-const LOGPROB: f32 = 0.02;
+/// How much further from the exact forward, in KL over the script, the
+/// served distributions may be than the oracle's bf16 ones (1.05 here; an rms
+/// row rounded twice made it 1.25).
+const KL_OVER_BF16: f64 = 1.15;
 
 fn log_softmax(logits: &[f32]) -> Vec<f32> {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = logits.iter().map(|&v| f64::from(v - max).exp()).sum();
     let log_sum = sum.ln() as f32 + max;
     logits.iter().map(|&v| v - log_sum).collect()
+}
+
+/// KL(p ‖ q) of two log distributions, `p` the exact forward's.
+fn kl(p: &[f32], q: &[f32]) -> f64 {
+    p.iter()
+        .zip(q)
+        .map(|(&lp, &lq)| f64::from(lp.exp()) * f64::from(lp - lq))
+        .sum()
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -77,18 +92,36 @@ fn answers_the_oracle(model: &str, layers: u32) {
     let script: Vec<u32> = (0..STEPS).map(|at| (5 + at * 53) % 997).collect();
 
     let planes = floats(&fixture.trace);
-    let mut oracle = backend_cpu::Forward::new(fixture.trace.clone(), None, &|name, count| {
-        let plane = planes
-            .get(name)
-            .unwrap_or_else(|| panic!("the oracle reads `{name}`, which is not seeded"));
-        assert_eq!(plane.len(), count, "`{name}`");
-        plane.clone()
-    })
-    .expect("the oracle reads every op of the trace")
-    .at_context(CONTEXT, PAGE);
+    let forward = || {
+        backend_cpu::Forward::new(fixture.trace.clone(), None, &|name, count| {
+            let plane = planes
+                .get(name)
+                .unwrap_or_else(|| panic!("the oracle reads `{name}`, which is not seeded"));
+            assert_eq!(plane.len(), count, "`{name}`");
+            plane.clone()
+        })
+        .expect("the oracle reads every op of the trace")
+        .at_context(CONTEXT, PAGE)
+    };
+    let mut oracle = forward();
+    let mut exact = forward().exact();
+    let logits = |forward: &mut backend_cpu::Forward, tokens: &[u32], rows: usize| {
+        let backend_cpu::forward::Values::F32(all) = forward
+            .step(tokens, 0, word(tokens.len() as u32))
+            .expect("the oracle reads the prefix")
+            .into_iter()
+            .find(|o| o.name == "logits")
+            .expect("the oracle's logits")
+            .values
+        else {
+            panic!("the oracle's logits are floats");
+        };
+        all[all.len() - rows..].to_vec()
+    };
 
     let mut shell = load_with(&fixture, CONTEXT);
     let mut faults = Vec::new();
+    let (mut served_kl, mut bf16_kl) = (0.0f64, 0.0f64);
     for step in 0..=STEPS as usize {
         if step > 0 {
             tokens.push(script[step - 1]);
@@ -102,37 +135,31 @@ fn answers_the_oracle(model: &str, layers: u32) {
             }])
             .expect("the prefix fires")
             .remove(0);
-        let backend_cpu::forward::Values::F32(all) = oracle
-            .step(&tokens, 0, word(tokens.len() as u32))
-            .expect("the oracle reads the prefix")
-            .into_iter()
-            .find(|o| o.name == "logits")
-            .expect("the oracle's logits")
-            .values
-        else {
-            panic!("the oracle's logits are floats");
-        };
-        let want = &all[all.len() - got.len()..];
-        let (top, oracle_top) = (argmax(&got), argmax(want));
-        let (got, want) = (log_softmax(&got), log_softmax(want));
-        let worst = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        eprintln!(
-            "{model} step {step}: top {top} (oracle {oracle_top}), max |Δlogprob| {worst:.4}"
+        let bf16 = logits(&mut oracle, &tokens, got.len());
+        let truth = logits(&mut exact, &tokens, got.len());
+        let (top, want) = (argmax(&got), argmax(&truth));
+        let truth = log_softmax(&truth);
+        let (served, bf16) = (
+            kl(&truth, &log_softmax(&got)),
+            kl(&truth, &log_softmax(&bf16)),
         );
-        if top != oracle_top {
+        eprintln!(
+            "{model} step {step}: top {top} (exact {want}), KL {served:.2e} (bf16 {bf16:.2e})"
+        );
+        if top != want {
             faults.push(format!(
-                "{model} step {step}: the served top token {top} is not the oracle's {oracle_top}"
+                "{model} step {step}: the served top token {top} is not the exact forward's {want}"
             ));
         }
-        if worst > LOGPROB {
-            faults.push(format!(
-                "{model} step {step}: a token's log probability strays {worst} from the oracle's"
-            ));
-        }
+        served_kl += served;
+        bf16_kl += bf16;
+    }
+    if served_kl > KL_OVER_BF16 * bf16_kl {
+        faults.push(format!(
+            "{model}: the served distributions stray {served_kl:.3e} (KL over the script) from \
+             the exact forward's, {:.2}x the oracle's bf16 forward's {bf16_kl:.3e}",
+            served_kl / bf16_kl
+        ));
     }
     assert!(faults.is_empty(), "{faults:#?}");
 }
