@@ -19,7 +19,7 @@ pub struct Split {
 }
 
 /// One dense MLP the compiler fused, with its weights as Q4 banks.
-pub struct Mlp<B = Bank> {
+pub struct Mlp {
     /// The MLP's index among the fused ones, in trace order; the weight
     /// sets alternate by its parity.
     pub layer: u32,
@@ -27,58 +27,27 @@ pub struct Mlp<B = Bank> {
     pub key: poem_ir::ValueId,
     /// The op's `down` weight value, also owned by this MLP split.
     pub down_key: poem_ir::ValueId,
-    pub gate_up: B,
-    pub down: B,
+    pub gate_up: Bank,
+    pub down: Bank,
     pub intermediate: u32,
-}
-
-/// What site discovery reads of a bank: the codes plane's rows, width and
-/// dtype, and its quantization. A load reads it off its bound banks; a
-/// prepare, off the artifact's metadata (`weights::bank_facts`).
-pub(crate) trait Quant: Copy {
-    fn facts(&self) -> crate::weights::BankFacts;
-}
-
-impl Quant for Bank {
-    fn facts(&self) -> crate::weights::BankFacts {
-        crate::weights::BankFacts {
-            rows: self.codes.rows,
-            width: self.codes.width,
-            dtype: self.codes.dtype,
-            bits: self.bits,
-            group: self.group,
-        }
-    }
-}
-
-impl Quant for crate::weights::BankFacts {
-    fn facts(&self) -> crate::weights::BankFacts {
-        *self
-    }
-}
-
-/// A load's banks by param, as its weight table holds them.
-pub(crate) fn table_banks(
-    weights: &crate::weights::Weights,
-) -> impl Fn(usize) -> Option<Bank> + '_ {
-    |at| match weights.table().0.get(at).copied().flatten() {
-        Some(crate::run::WeightRow::Planes(bank)) => Some(bank),
-        _ => None,
-    }
 }
 
 /// The affine 4-bit bank in groups of 64 behind `id`, which is what the
 /// hand-off kernels dequantize, if that is what `id` is.
-fn q4_bank<B: Quant>(
+fn q4_bank(
     trace: &poem_ir::Trace,
-    banks: &impl Fn(usize) -> Option<B>,
+    weights: &crate::weights::Weights,
     id: poem_ir::ValueId,
-) -> Option<B> {
+) -> Option<Bank> {
     match trace.values[id.0 as usize].def {
-        poem_ir::Def::Weight(at) => banks(at as usize).filter(|bank| {
-            let facts = bank.facts();
-            facts.bits == 4 && facts.group == 64 && facts.dtype == Dtype::U4g64
-        }),
+        poem_ir::Def::Weight(at) => match weights.table().0.get(at as usize).copied().flatten() {
+            Some(crate::run::WeightRow::Planes(bank))
+                if bank.bits == 4 && bank.group == 64 && bank.codes.dtype == Dtype::U4g64 =>
+            {
+                Some(bank)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -140,8 +109,8 @@ pub(crate) fn mlp_weight_keys(
 
 /// Every dense SwiGLU MLP whose weights are affine 4-bit planes in groups
 /// of 64.
-pub fn mlps<B: Quant>(trace: &poem_ir::Trace, banks: &impl Fn(usize) -> Option<B>) -> Vec<Mlp<B>> {
-    let bank = |id| q4_bank(trace, banks, id);
+pub fn mlps(trace: &poem_ir::Trace, weights: &crate::weights::Weights) -> Vec<Mlp> {
+    let bank = |id| q4_bank(trace, weights, id);
     mlp_weight_keys(trace)
         .into_iter()
         .enumerate()
@@ -171,27 +140,27 @@ pub(crate) fn is_claimed_by_mlp(
 }
 
 /// A plain projection the Neural Engine may take trailing columns of.
-pub struct Projection<B = Bank> {
+pub struct Projection {
     /// The projection's index among those of its shape, in trace order.
     pub layer: u32,
     /// The op's weight value, which is how a dispatch names it.
     pub key: poem_ir::ValueId,
-    pub bank: B,
+    pub bank: Bank,
 }
 
 /// Every `linear.matmul` over an affine 4-bit bank of at least `min_columns`
 /// columns (`kernel.ane.min_columns`) not already claimed by `mlps`, grouped by
 /// `(contraction, columns)` and numbered within the group.
 #[cfg(target_vendor = "apple")]
-pub fn projections<B: Quant>(
+pub fn projections(
     trace: &poem_ir::Trace,
-    banks: &impl Fn(usize) -> Option<B>,
+    weights: &crate::weights::Weights,
     min_columns: u32,
-    mlps: &[Mlp<B>],
-) -> Vec<((u32, u32), Vec<Projection<B>>)> {
+    mlps: &[Mlp],
+) -> Vec<((u32, u32), Vec<Projection>)> {
     let claimed: Vec<(poem_ir::ValueId, poem_ir::ValueId)> =
         mlps.iter().map(|m| (m.key, m.down_key)).collect();
-    let mut groups: Vec<((u32, u32), Vec<Projection<B>>)> = Vec::new();
+    let mut groups: Vec<((u32, u32), Vec<Projection>)> = Vec::new();
     for node in &trace.nodes {
         let poem_ir::Operation::Linear(poem_ir::Linear::Matmul {
             w,
@@ -208,10 +177,10 @@ pub fn projections<B: Quant>(
         if is_claimed_by_mlp(*w, &claimed) {
             continue;
         }
-        let Some(bank) = q4_bank(trace, banks, *w) else {
+        let Some(bank) = q4_bank(trace, weights, *w) else {
             continue;
         };
-        let (k, n) = (bank.facts().width, bank.facts().rows);
+        let (k, n) = (bank.codes.width, bank.codes.rows);
         if n < min_columns
             || !n.is_multiple_of(crate::kernels_metal::ane::ffn::UNIT)
             || crate::kernels_metal::ane::mil::segment_of(k).is_none()

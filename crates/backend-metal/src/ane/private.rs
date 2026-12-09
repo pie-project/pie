@@ -157,36 +157,6 @@ fn mlp_units(intermediate: u32, split: AneMlp) -> u32 {
     }
 }
 
-/// The MLP site's program shape: the first split MLP's, as the profile
-/// divides its intermediate channels; `None` where no program fits it.
-fn mlp_shape<B: banks::Quant>(mlps: &[Mlp<B>], split: AneMlp) -> Option<Shape> {
-    let first = mlps.first()?;
-    let (hidden, intermediate) = (first.gate_up.facts().width, first.intermediate);
-    Shape::new(hidden, intermediate, mlp_units(intermediate, split)).ok()
-}
-
-/// A projection site's program shape, the Neural Engine taking `percent`
-/// of its columns; `None` where no program fits it.
-fn projection_shape((k, n): (u32, u32), percent: u32) -> Option<linear::Shape> {
-    linear::Shape::new(k, n, share(n / ffn::UNIT, percent)).ok()
-}
-
-/// The projections' share of their columns under the profile.
-fn projection_percent(split: AneProjections) -> u32 {
-    match split {
-        AneProjections::Share { percent } => percent,
-        AneProjections::Gpu => 0,
-    }
-}
-
-/// Where a load under the engine cache `cache` keeps its compiled programs.
-fn programs(cache: Option<&std::path::Path>) -> std::path::PathBuf {
-    crate::kernels_metal::ane::cache_directory(&cache.map_or_else(
-        || std::env::temp_dir().join("pie-cache"),
-        std::path::Path::to_path_buf,
-    ))
-}
-
 fn fault(why: String) -> Fault {
     Fault::Device { call: "ane", why }
 }
@@ -207,7 +177,7 @@ fn mlp_site(
     keys: &mut BTreeMap<u32, Key>,
 ) -> Result<Option<MlpSite>> {
     let (hidden, intermediate) = (mlps[0].gate_up.codes.width, mlps[0].intermediate);
-    let Some(shape) = mlp_shape(mlps, split) else {
+    let Ok(shape) = Shape::new(hidden, intermediate, mlp_units(intermediate, split)) else {
         return Ok(None);
     };
     let memory = Arc::new(Memory::new(&shape).map_err(fault)?);
@@ -309,7 +279,7 @@ fn projection_site(
     keep: &mut banks::Keep,
     keys: &mut BTreeMap<u32, Key>,
 ) -> Result<Option<ProjectionSite>> {
-    let Some(shape) = projection_shape((k, n), percent) else {
+    let Ok(shape) = linear::Shape::new(k, n, share(n / ffn::UNIT, percent)) else {
         return Ok(None);
     };
     let memory = Arc::new(linear::Memory::new(&shape).map_err(fault)?);
@@ -450,62 +420,6 @@ impl Job {
     }
 }
 
-/// A compiled slot's answer, its program dropped.
-fn settled<T>(slot: &Compiled<T>) -> std::result::Result<(), String> {
-    match slot.get() {
-        Some(Ok(_)) => Ok(()),
-        Some(Err(why)) => Err(why.clone()),
-        None => Err("a program was never compiled".to_string()),
-    }
-}
-
-/// Compiles the programs [`load`] would for `mlps` and `projections` under
-/// the same splits, into the same directory under `cache`, and binds no
-/// GPU memory: each program over surfaces of its own shape, compiled by the
-/// same [`Job`], one at a time. The count of programs, every one compiled
-/// or found compiled; the first that does not compile, as the load would
-/// refuse it.
-pub fn prepare<B: banks::Quant>(
-    mlps: &[Mlp<B>],
-    projections: &[((u32, u32), Vec<banks::Projection<B>>)],
-    mlp_split: AneMlp,
-    projection_split: AneProjections,
-    cache: Option<&std::path::Path>,
-) -> std::result::Result<usize, String> {
-    let mut jobs = Vec::new();
-    let mut mlp = None;
-    if !mlps.is_empty()
-        && let Some(shape) = mlp_shape(mlps, mlp_split)
-    {
-        let memory = Arc::new(Memory::new(&shape)?);
-        let slot: Compiled<Ffn> = Arc::new(OnceLock::new());
-        mlp = Some(slot.clone());
-        jobs.push(Job::Mlp(slot, memory, shape));
-    }
-    let percent = projection_percent(projection_split);
-    let mut linears = Vec::new();
-    for (shape, _) in projections {
-        if let Some(shape) = projection_shape(*shape, percent) {
-            let memory = Arc::new(linear::Memory::new(&shape)?);
-            let slot: Compiled<linear::Linear> = Arc::new(OnceLock::new());
-            linears.push(slot.clone());
-            jobs.push(Job::Linear(slot, memory, shape));
-        }
-    }
-    let count = jobs.len();
-    let cache = programs(cache);
-    for job in jobs {
-        job.run(&cache);
-    }
-    if let Some(slot) = &mlp {
-        settled(slot)?;
-    }
-    for slot in &linears {
-        settled(slot)?;
-    }
-    Ok(count)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn load(
     device: &Context,
@@ -542,7 +456,10 @@ pub fn load(
         )?
     };
     let mut sites = Vec::new();
-    let percent = projection_percent(projection_split);
+    let percent = match projection_split {
+        AneProjections::Share { percent } => percent,
+        AneProjections::Gpu => 0,
+    };
     for (shape, group) in projections {
         let index = sites.len();
         if let Some(site) = projection_site(
@@ -598,7 +515,10 @@ pub fn load(
             site.shape.clone(),
         ));
     }
-    let cache = programs(cache);
+    let cache = crate::kernels_metal::ane::cache_directory(&cache.map_or_else(
+        || std::env::temp_dir().join("pie-cache"),
+        std::path::Path::to_path_buf,
+    ));
     std::thread::Builder::new()
         .name("pie-ane-compile".into())
         .spawn(move || {
