@@ -1051,6 +1051,9 @@ fn place_weights(
         .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
         .collect();
     weights.open_unclaimed(device, &handles, &boot.trace, &claimed, false)?;
+    // The banks' tables are laid with the pool; their handles are minted
+    // here, among the ones every fire keeps.
+    weights.mint_banks(device, &handles)?;
     handles.seal();
     Ok(Placed {
         handles,

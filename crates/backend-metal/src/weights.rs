@@ -335,6 +335,31 @@ impl Weights {
             + self.banks.len() as u64 * crate::arena::room(u64::from(ADAPTER_IDS) * 8)
     }
 
+    /// Mints each registered bank's handle, a row of no bytes until
+    /// [`Weights::lay_banks`] points it at the bank's table: minted before
+    /// the load seals its handles, it outlives every fire's rewind.
+    pub fn mint_banks(&mut self, device: &Context, handles: &Handles) -> Result<()> {
+        if self.banks.is_empty() {
+            return Ok(());
+        }
+        let unlaid = Buffer::zeroed(device, 0)?;
+        for bank in self.banks.values() {
+            let Some(idx) = bank.bank_idx else {
+                continue;
+            };
+            if self.table.2.len() <= idx {
+                self.table.2.resize(idx + 1, None);
+            }
+            self.table.2[idx] = Some(Tensor::new(
+                handles.bind(&unlaid, 0, 0)?,
+                u32::try_from(bank.rows).unwrap_or(u32::MAX),
+                u32::try_from(bank.cols).unwrap_or(u32::MAX),
+                bank.dtype,
+            ));
+        }
+        Ok(())
+    }
+
     /// Lays the zero plane and each bank's address table in one region
     /// `table` hands out of the pool's tables run, every id pointing at the
     /// zero plane, and points each bank's handle at its table.
@@ -357,20 +382,12 @@ impl Weights {
         let mut entries: Vec<(u64, u64)> = Vec::new();
         for bank in self.banks.values_mut() {
             if let Some(idx) = bank.bank_idx {
-                let handle = handles.bind(
-                    region.view(),
-                    region.at(table_at),
-                    u64::from(ADAPTER_IDS) * 8,
-                )?;
-                if self.table.2.len() <= idx {
-                    self.table.2.resize(idx + 1, None);
-                }
-                self.table.2[idx] = Some(Tensor::new(
-                    handle,
-                    u32::try_from(bank.rows).unwrap_or(u32::MAX),
-                    u32::try_from(bank.cols).unwrap_or(u32::MAX),
-                    bank.dtype,
-                ));
+                let Some(Some(minted)) = self.table.2.get(idx).copied() else {
+                    return Err(Fault::Unbound {
+                        what: format!("bank {idx}'s handle, which the load did not mint"),
+                    });
+                };
+                handles.rebind_at(minted.buf, region.view(), region.at(table_at))?;
             } else if let Some(param) = bank.param {
                 let Some(Some(WeightRow::Dense(plane))) = self.table.0.get(param).copied() else {
                     return Err(Fault::Unbound {
