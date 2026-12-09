@@ -1,6 +1,486 @@
 # ROCm Elementwise Kernel Manifest (`kernels/rocm/elemwise/elemwise.poem`).
 # Full Tier-1 `configure(call, dev)` coverage for AMD HIP (CDNA wavefront-64 & RDNA wavefront-32).
 
+load("//lib/attn.poem", "merge_lse")
+load(
+    "//lib/elemwise.poem",
+    "add_bias",
+    "clamp",
+    "clamp_learned",
+    "gate_sigmoid_mul",
+    "gate_sigmoid_mul_heads",
+    "gated_residual_add",
+    "modulate",
+    "ple_gate",
+    "residual_add",
+    "snake",
+)
+load("//lib/hyper.poem", "hc_inject", "hc_mix", "hc_rmsnorm_f32")
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add", "relu2")
+load(
+    "//lib/norm.poem",
+    "layernorm",
+    "layernorm_no_scale",
+    "rmsnorm",
+    "rmsnorm_gated",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+    "standardize",
+)
+
+W = 64
+
+def _norm(p, x, wname, plus_one):
+    w = p.weight(wname, [W])
+    eps = p.any_f32()
+    if plus_one:
+        return rmsnorm_plus_one(x, w, eps)
+    return rmsnorm(x, w, eps)
+
+def _pat_rmsnorm(kind):
+    def trace(p):
+        x = p.rows("x", W)
+        eps = p.f32("eps")
+        if kind == "plus_one_row":
+            y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
+        elif kind == "plus_one_head":
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+        elif kind == "scaled_row":
+            y = rmsnorm(x, p.weight("weight", [W]), eps)
+        elif kind == "scaled_head":
+            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+        else:
+            y = rmsnorm_no_scale(x, p.u32("d"), eps)
+        p.export("y", y)
+    return trace
+
+def _pat_rmsnorm_bare_row(p):
+    x = p.rows("x", W)
+    xf = x.cast(dtype.f32)
+    ss = (xf * xf).sum_row()
+    y = (xf * (ss * fill_like(ss, p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
+    p.export("y", y)
+
+def _pat_rmsnorm_gated(weighted, act):
+    def trace(p):
+        p.free("value")
+        p.free("axis")
+        x = p.rows("x", W)
+        gate = p.rows("gate", W)
+        w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
+        y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
+        p.export("y", y)
+    return trace
+
+def _pat_layernorm(weighted):
+    def trace(p):
+        p.free("value")
+        x = p.rows("x", W)
+        if weighted:
+            y = layernorm(x, p.weight("weight", [W]), p.weight("bias", [W]), 1e-5)
+        else:
+            y = layernorm_no_scale(x, 1e-5)
+        p.export("y", y)
+    return trace
+
+def _pat_res_add_gated_lane(p):
+    r_in = p.rows("y", W)
+    g = p.tensor("g", ["lanes", W], dtype.f32)
+    x = p.rows("x", W)
+    lanes = p.indices("lane_of_row")
+    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+
+def _pat_res_add_gated_row(p):
+    r_in = p.rows("y", W)
+    g = p.rows("g", W)
+    x = p.rows("x", W)
+    p.export("y_out", gated_residual_add(r_in, g, x, None))
+
+def _pat_res_add_plain(p):
+    x = p.rows("x", W)
+    y = p.rows("y", W)
+    p.export("y_out", residual_add(x, y))
+
+def _pat_residual_add_rmsnorm(plus_one):
+    def trace(p):
+        p.free("value")
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+    return trace
+
+def _pat_add_bias(p):
+    y_out = add_bias(p.weight("bias", [W]), p.rows("out", W))
+    p.export("y_out", y_out)
+
+def _pat_clamp_fixed(p):
+    x = p.rows("x", W)
+    y = clamp(x, p.f32("lo"), p.f32("hi"))
+    p.export("y", y)
+
+def _pat_clamp_learned(p):
+    x = p.rows("x", W)
+    y = clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
+    p.export("y", y)
+
+def _pat_standardize(p):
+    x = p.rows("x", W)
+    y = standardize(x, p.weight("bias", [W]), p.weight("scale", [W]))
+    p.export("y", y)
+
+def _pat_snake(p):
+    x = p.rows("x", W)
+    y = snake(x, p.weight("alpha", [W]), p.weight("beta", [W]))
+    p.export("y", y)
+
+def _pat_ple_gate(p):
+    p.free("axis")
+    p.free("width")
+    p.free("value")
+    key = p.rows("key", 4 * W)
+    query = p.rows("query", 4 * W)
+    value = p.rows("value", W)
+    y = ple_gate(key, query, value, 4)
+    p.export("y", y)
+
+def _pat_gate_sigmoid_plain(p):
+    x = p.rows("x", W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul(x, gate))
+
+def _pat_gate_sigmoid_heads(p):
+    p.free("value")
+    x = p.rows("x", 4 * W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul_heads(x, gate, 4, 1.0))
+
+def _pat_modulate(form, slices, by_lane):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        x = p.rows("x", W)
+        m_width = slices * W
+        if by_lane:
+            m = p.tensor("m", ["lanes", m_width], dtype.f32)
+            lanes = p.indices("lane_of_row")
+        else:
+            m = p.rows("m", m_width)
+            lanes = None
+        y = modulate(x, m, lanes, form)
+        p.export("y", y)
+    return trace
+
+_MOD_ALTS = []
+for _form, _slices in [("scale_shift", 2), ("scale", 1), ("tanh_gate", 1)]:
+    for _by_lane in [True, False]:
+        _MOD_ALTS.append(_pat_modulate(_form, _slices, _by_lane))
+
+def _pat_softcap(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        scaled = ops.elemwise.scale(p.f32("inv_cap"), x)
+        p.name("scaled", scaled)
+        t = ops.elemwise.tanh(scaled)
+        p.name("tanh", t)
+        y_out = ops.elemwise.scale(p.f32("cap"), t)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_relu2(p):
+    x = p.rows("x", W)
+    p.export("y", relu2(x))
+
+def _pat_hc_rmsnorm_f32(p):
+    p.free("value")
+    y = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    p.export("y", y)
+
+def _pat_hc_mix(p):
+    p.free("axis")
+    p.free("value")
+    gates = p.rows("gates", 4 * W)
+    normed = p.rows("normed", 4 * W)
+    y = hc_mix(gates, normed, 4)
+    p.export("y", y)
+
+def _pat_hc_inject(p):
+    p.free("width")
+    p.free("value")
+    o = p.rows("o", W)
+    gates = p.rows("gates", 4)
+    hyper = p.rows("hyper", 4 * W)
+    y = hc_inject(o, gates, 4, hyper)
+    p.export("y", y)
+
+def _pat_glu(act, act_kind, packed, weighted, limit):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        if packed:
+            if weighted:
+                x = p.tensor("packed", ["tokens2", 2 * W], dtype.bf16)
+            else:
+                x = p.rows("packed", 2 * W)
+            up = None
+            inter = W
+        else:
+            x = p.rows("gate", W)
+            up = p.rows("up", W)
+            inter = None
+        w = p.tensor("weights", ["tokens", 2], dtype.f32) if weighted else None
+        y = glu(x, act, inter, up, w, limit)
+        p.export("y", y)
+    return trace
+
+_GLU_ACTS = [
+    ("swiglu", gating.swiglu()),
+    ("swiglu_alpha", gating.swiglu_alpha(1.702)),
+    ("geglu_tanh", gating.geglu_tanh()),
+    ("situ_cap", gating.situ(2.0, up_cap = 10.0)),
+    ("situ", gating.situ(2.0, up_cap = None)),
+]
+
+_GLU_ALTS = []
+for _weighted in [True, False]:
+    for _packed in [True, False]:
+        for _limit in [7.0, None]:
+            for _kind, _act in _GLU_ACTS:
+                if _limit != None and _kind not in ["swiglu", "swiglu_alpha"]:
+                    continue
+                if _weighted and not _packed:
+                    continue
+                _GLU_ALTS.append(_pat_glu(_act, _kind, _packed, _weighted, _limit))
+
+def _pat_moe_sigmoid_gate_add(gate_w):
+    def trace(p):
+        y = moe_sigmoid_gate_add(
+            p.rows("routed", W), p.rows("shared", W), p.rows("gate", gate_w)
+        )
+        p.export("y", y)
+    return trace
+
+def _pat_norm_rope_first(p):
+    p.free("value")
+    positions = p.indices("positions")
+    d = p.u32("head_dim")
+    y = rmsnorm_per_head(p.rows("x", W), p.weight("weight", [W]), d, 1e-5)
+    p.name("y", y)
+    q_out = ops.elemwise.rope(
+        y, positions, d, p.f32("theta"), rotary.partial(p.u32("rotary_dim"), span = p.u32("span"))
+    )
+    p.export("q_out", q_out)
+
+def _pat_merge_lse(p):
+    p.free("value")
+    o1 = p.rows("o1", 4 * W)
+    lse1 = p.tensor("lse1", ["tokens", 4], dtype.f32)
+    o2 = p.rows("o2", 4 * W)
+    lse2 = p.tensor("lse2", ["tokens", 4], dtype.f32)
+    o, lse = merge_lse(o1, lse1, o2, lse2, 4, W)
+    p.export("o", o)
+    p.export("lse", lse)
+
+pattern_def(
+    symbol = "fused.rmsnorm",
+    patterns = [
+        _pat_rmsnorm("plus_one_row"),
+        _pat_rmsnorm("plus_one_head"),
+        _pat_rmsnorm("scaled_row"),
+        _pat_rmsnorm("scaled_head"),
+        _pat_rmsnorm("bare_head"),
+        _pat_rmsnorm_bare_row,
+    ],
+    ins = ["x", "weight"],
+    outs = ["y"],
+    attrs = ["plus_one", "eps", "axis", "head_dim"],
+    priority = 20,
+)
+
+pattern_def(
+    symbol = "fused.residual_add",
+    patterns = [_pat_res_add_gated_lane, _pat_res_add_gated_row, _pat_res_add_plain],
+    ins = ["x", "y", "g", "lane_of_row"],
+    outs = ["y_out"],
+    attrs = ["gated", "by_lane"],
+    priority = 370,
+)
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm",
+    patterns = [_pat_residual_add_rmsnorm(False), _pat_residual_add_rmsnorm(True)],
+    ins = ["x", "y", "weight"],
+    outs = ["y_out", "out"],
+    attrs = ["plus_one", "eps"],
+    priority = 380,
+)
+
+pattern_def(
+    symbol = "fused.softcap",
+    patterns = [_pat_softcap(False), _pat_softcap(True)],
+    ins = ["x"],
+    outs = ["y_out"],
+    attrs = ["cap"],
+    priority = 530,
+)
+
+pattern_def(
+    symbol = "fused.relu2",
+    patterns = [_pat_relu2],
+    ins = ["x"],
+    outs = ["y"],
+    priority = 70,
+)
+
+pattern_def(
+    symbol = "fused.clamp",
+    patterns = [_pat_clamp_fixed, _pat_clamp_learned],
+    ins = ["x", "lo", "hi"],
+    outs = ["y"],
+    attrs = ["lo", "hi"],
+    priority = 480,
+)
+
+pattern_def(
+    symbol = "fused.add_bias",
+    patterns = [_pat_add_bias],
+    ins = ["out", "bias"],
+    outs = ["y_out"],
+    priority = 430,
+)
+
+pattern_def(
+    symbol = "fused.layernorm",
+    patterns = [_pat_layernorm(True), _pat_layernorm(False)],
+    ins = ["x", "weight", "bias"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 130,
+)
+
+pattern_def(
+    symbol = "fused.rmsnorm_gated",
+    patterns = [
+        _pat_rmsnorm_gated(True, "silu"),
+        _pat_rmsnorm_gated(True, "sigmoid"),
+        _pat_rmsnorm_gated(False, "silu"),
+        _pat_rmsnorm_gated(False, "sigmoid"),
+    ],
+    ins = ["x", "gate", "weight"],
+    outs = ["y"],
+    attrs = ["eps", "head_dim", "act"],
+    priority = 120,
+)
+
+pattern_def(
+    symbol = "fused.gate_sigmoid_mul",
+    patterns = [_pat_gate_sigmoid_plain, _pat_gate_sigmoid_heads],
+    ins = ["x", "gate"],
+    outs = ["y"],
+    attrs = ["per_head", "scale"],
+    priority = 90,
+)
+
+pattern_def(
+    symbol = "fused.standardize",
+    patterns = [_pat_standardize],
+    ins = ["x", "bias", "scale"],
+    outs = ["y"],
+    priority = 470,
+)
+
+pattern_def(
+    symbol = "fused.snake",
+    patterns = [_pat_snake],
+    ins = ["x", "alpha", "beta"],
+    outs = ["y"],
+    priority = 460,
+)
+
+pattern_def(
+    symbol = "fused.moe_sigmoid_gate_add",
+    patterns = [_pat_moe_sigmoid_gate_add(1), _pat_moe_sigmoid_gate_add(W)],
+    ins = ["routed", "shared", "gate"],
+    outs = ["y"],
+    attrs = ["scalar_gate"],
+    priority = 65,
+)
+
+pattern_def(
+    symbol = "fused.merge_lse",
+    patterns = [_pat_merge_lse],
+    ins = ["o1", "lse1", "o2", "lse2"],
+    outs = ["o", "lse"],
+    attrs = ["heads", "head_dim"],
+    priority = 150,
+)
+
+pattern_def(
+    symbol = "fused.glu",
+    patterns = _GLU_ALTS,
+    ins = ["packed", "gate", "up", "weights"],
+    outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter"],
+    priority = 550,
+)
+
+pattern_def(
+    symbol = "fused.hc_rmsnorm_f32",
+    patterns = [_pat_hc_rmsnorm_f32],
+    ins = ["streams"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 180,
+)
+
+pattern_def(
+    symbol = "fused.hc_mix",
+    patterns = [_pat_hc_mix],
+    ins = ["gates", "normed"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 500,
+)
+
+pattern_def(
+    symbol = "fused.hc_inject",
+    patterns = [_pat_hc_inject],
+    ins = ["o", "gates", "hyper"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 490,
+)
+
+pattern_def(
+    symbol = "fused.ple_gate",
+    patterns = [_pat_ple_gate],
+    ins = ["key", "query", "value"],
+    outs = ["y"],
+    attrs = ["streams", "hidden"],
+    priority = 450,
+)
+
+pattern_def(
+    symbol = "fused.modulate",
+    patterns = _MOD_ALTS,
+    ins = ["x", "m", "lane_of_row"],
+    outs = ["y"],
+    attrs = ["form", "by_lane"],
+    priority = 55,
+)
+
+pattern_def(
+    symbol = "fused.norm_rope",
+    form = "first",
+    patterns = [_pat_norm_rope_first],
+    ins = ["x", "positions", "weight"],
+    outs = ["q_out"],
+    priority = 360,
+)
+
 def _hip_block(width):
     return 64 if width <= 64 else (128 if width <= 128 else 256)
 

@@ -1,6 +1,5 @@
 # Manifold hyper-connections (mHC) primitives: multi-stream residual mixing,
-# folding, collapse, and injection — expressed purely over 1:1 IR primitives
-# and shared with `kernels/patterns/hc.star`.
+# folding, collapse, and injection — expressed purely over 1:1 IR primitives.
 
 def hc_expand(x, streams):
     """Repeats `x` across `streams` concatenated residual streams."""

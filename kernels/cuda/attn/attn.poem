@@ -3,6 +3,266 @@
 # (with cluster + PDL), `prefill_sm100` (SM100a tcgen05 + TMA), and `merge.cu`
 # split-KV folding for `attn.paged` and `fused.lse_sink`, plus MLA (`mla_k3.cu`).
 
+load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "merge_lse", "sink")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head")
+
+W = 64
+
+def _pat_qkv(norms, rope):
+    def trace(p):
+        packed = p.rows("packed", 3 * W)
+        positions = p.indices("positions")
+        d = p.u32("d")
+        p.require("packed", req(dtype = dtype.bf16))
+        if rope == 4:
+            q, k, v = ops.gather.split_qkv_padded(
+                packed, p.u32("q_heads"), p.u32("kv_heads"), p.u32("qk"), p.u32("vw"), d
+            )
+        else:
+            q, k, v = ops.gather.split_qkv(packed, p.u32("q_width"), p.u32("kv_width"))
+            p.name("k_split", k)
+            p.require("k_split", req(cols_mod_attr = "d"))
+        if rope >= 3:
+            v = ops.elemwise.scale(p.f32("v_scale"), v)
+            rotary_dim = p.u32("rotary")
+            theta = p.f32("theta")
+            span = p.u32("span")
+            q, k = ops.elemwise.rope(
+                q, positions, d, theta, rotary.partial(rotary_dim, span = span), k = k
+            )
+            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+            p.export("q", q)
+            return
+        eps = p.f32("eps")
+        if norms == "weighted_v":
+            q = rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
+            k = rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
+            v = rmsnorm_no_scale(v, d, eps)
+        elif norms == "weighted":
+            q = rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
+            k = rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
+        else:
+            q = rmsnorm_no_scale(q, d, eps)
+            k = rmsnorm_no_scale(k, d, eps)
+        if rope == 1:
+            q, k = ops.elemwise.rope(q, positions, d, p.f32("theta"), rotary.full(interleaved = False), k = k)
+        elif rope == 2:
+            rotary_dim = p.u32("rotary")
+            span = p.u32("span")
+            p.require_half("span", "d")
+            q, k = ops.elemwise.rope(
+                q, positions, d, p.f32("theta"), rotary.partial(rotary_dim, span = span), k = k
+            )
+        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+        p.export("q", q)
+    return trace
+
+_QKV_ALTS = [
+    _pat_qkv("weighted_v", 2),
+    _pat_qkv("weighted_v", 1),
+    _pat_qkv("bare", 1),
+    _pat_qkv("bare", 0),
+    _pat_qkv("bare", 3),
+    _pat_qkv("bare", 4),
+    _pat_qkv("weighted", 2),
+    _pat_qkv("weighted", 1),
+]
+
+def _pat_index_layernorm_rope(p):
+    p.free("value")
+    p.free("width")
+    k = p.rows("k", W)
+    positions = p.indices("positions")
+    y = index_layernorm_rope(
+        k, positions, p.weight("weight", [W]), 1e-5, p.weight("bias", [W]), 32, 10000.0
+    )
+    p.export("k_out", y)
+
+def _pat_index_rope(p):
+    p.free("value")
+    p.free("width")
+    q = p.rows("q", 4 * W)
+    positions = p.indices("positions")
+    y = index_rope(q, positions, 4, W, 32, 10000.0)
+    p.export("q_out", y)
+
+def _pat_pool_attention(selected, rotated, floored):
+    def trace(p):
+        q = p.rows("q", W)
+        plan = p.attn_plan("plan")
+        cache = p.cache("cache")
+        d = p.u32("d")
+        sm_scale = p.f32("sm_scale")
+        p.free("window")
+        p.free("value")
+        floor = p.indices("floor") if floored else None
+        o, lse = ops.attn.paged(
+            q, plan, cache, None, d, p.u32("kv_heads"), sm_scale,
+            lse = True, causal = True, floor = floor,
+        )
+        p.name("o", o)
+        p.name("lse", lse)
+        positions = p.indices("positions")
+        requests = p.indices("requests")
+        entries = p.cache("entries")
+        ratio = p.u32("ratio")
+        heads = p.u32("heads")
+        if selected:
+            po, plse = ops.attn.pool_lse(
+                q, positions, requests, entries, ratio, heads, d, sm_scale,
+                p.rows("selection", W), p.u32("top_k"),
+            )
+        else:
+            po, plse = ops.attn.pool_lse(
+                q, positions, requests, entries, ratio, heads, d, sm_scale, None, None
+            )
+        p.name("po", po)
+        p.name("plse", plse)
+        mo, mlse = merge_lse(o, lse, po, plse, heads, d)
+        p.name("mo", mo)
+        p.name("mlse", mlse)
+        out = sink(mo, mlse, p.weight("sink", [1]), d)
+        if rotated:
+            p.free("interleaved")
+            p.free("inverse")
+            p.free("yarn")
+            p.name("o_out", out)
+            turned = ops.elemwise.rope(
+                out, positions, d, p.f32("theta"), rotary.last(p.u32("rotary_dim"))
+            )
+            p.export("o_rot", turned)
+        else:
+            p.export("o_out", out)
+    return trace
+
+def _pat_lse_sink(masked):
+    def trace(p):
+        q = p.rows("q", W)
+        cache = p.cache("cache")
+        d = p.u32("d")
+        p.free("window")
+        mask = p.tensor("mask", ["tokens"], dtype.u8) if masked else None
+        plan = p.attn_plan("plan")
+        o, lse = ops.attn.paged(
+            q, plan, cache, None, d, p.u32("kv_heads"), p.f32("sm_scale"),
+            lse = True, mask = mask, causal = True,
+        )
+        p.name("o", o)
+        p.name("lse", lse)
+        out = sink(o, lse, p.weight("sink", [1]), d)
+        p.export("o_out", out)
+    return trace
+
+def _pat_mla_latents(p):
+    p.free("width")
+    p.free("widths")
+    p.free("value")
+    kv_c_raw, k_pe = ops.gather.split_cols(p.rows("kv_a", 2 * W), W)
+    p.name("kv_c_raw", kv_c_raw)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    p.export("kv_c", kv_c)
+    p.export("k_pe", k_pe)
+
+pattern_def(
+    symbol = "fused.lse_sink",
+    patterns = [_pat_lse_sink(False), _pat_lse_sink(True)],
+    ins = ["q", "plan", "cache", "sink", "mask"],
+    outs = ["o_out"],
+    attrs = ["head_dim", "kv_heads", "sm_scale", "window"],
+    priority = 10,
+)
+
+pattern_def(
+    symbol = "fused.mla_latents",
+    patterns = [_pat_mla_latents],
+    ins = ["kv_a", "weight"],
+    outs = ["kv_c", "k_pe"],
+    attrs = ["kv_lora_rank", "eps"],
+    priority = 510,
+)
+
+pattern_def(
+    symbol = "fused.index_rope",
+    patterns = [_pat_index_rope],
+    ins = ["q", "positions"],
+    outs = ["q_out"],
+    priority = 100,
+)
+
+pattern_def(
+    symbol = "fused.index_layernorm_rope",
+    patterns = [_pat_index_layernorm_rope],
+    ins = ["k", "positions", "weight", "bias"],
+    outs = ["k_out"],
+    priority = 140,
+)
+
+pattern_def(
+    symbol = "fused.qkv_fused_qknorm_rope_vnorm_write",
+    patterns = _QKV_ALTS,
+    ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
+    outs = ["q"],
+    attrs = [
+        "form",
+        "head_dim",
+        "q_width",
+        "kv_width",
+        "q_heads",
+        "kv_heads",
+        "qk",
+        "vw",
+        "eps",
+        "v_scale",
+        "rope_kind",
+        "rotary",
+        "span",
+        "theta",
+    ],
+    priority = 640,
+)
+
+pattern_def(
+    symbol = "fused.qkv_fused_qknorm_rope_vnorm_write",
+    form = "padded",
+    patterns = _QKV_ALTS[4:6],
+    ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
+    outs = ["q"],
+    attrs = [
+        "form",
+        "head_dim",
+        "q_width",
+        "kv_width",
+        "q_heads",
+        "kv_heads",
+        "qk",
+        "vw",
+        "eps",
+        "v_scale",
+        "rope_kind",
+        "rotary",
+        "span",
+        "theta",
+    ],
+    priority = 630,
+)
+
+pattern_def(
+    symbol = "fused.pool_attention",
+    patterns = [
+        _pat_pool_attention(True, True, False),
+        _pat_pool_attention(False, True, False),
+        _pat_pool_attention(True, False, False),
+        _pat_pool_attention(False, False, False),
+        _pat_pool_attention(True, True, True),
+        _pat_pool_attention(False, True, True),
+        _pat_pool_attention(True, False, True),
+        _pat_pool_attention(False, False, True),
+    ],
+    ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],
+    outs = ["o_rot", "o_out"],
+    priority = 250,
+)
+
 def _align16(n):
     return ((n + 15) // 16) * 16
 

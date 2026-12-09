@@ -17,7 +17,7 @@ pub mod watchdog;
 pub use pressure::{ProcessTreeSnapshot, read_host_memory, read_process_tree_rss_bytes};
 #[cfg(unix)]
 pub use supervisor::serve_unix;
-pub use supervisor::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp};
+pub use supervisor::{ModelLauncher, NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp};
 pub use watchdog::{
     WATCH_PARENT_PID_ENV, install_parent_death_watchdog, install_parent_death_watchdog_from_env,
 };

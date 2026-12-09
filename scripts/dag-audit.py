@@ -55,11 +55,14 @@ TIERS = {
     "shard": 3,
     # Tier 4: single-model replica runtime
     "runtime": 4,
-    # Tier 5: role hosts & CLI binary
+    # Tier 5: role hosts & artifact management libraries
     "node": 5,
     "pool": 5,
     "server": 5,
-    "pie": 5,
+    "artifact": 5,
+    # Tier 6: top-level pure binary crates (no library reverse-edges permitted)
+    "pie": 6,
+    "pie-dev": 6,
 }
 
 

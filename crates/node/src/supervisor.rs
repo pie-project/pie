@@ -6,7 +6,6 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,22 +32,39 @@ use crate::pressure::{
     ProcessTreeSnapshot, read_host_memory_with_snapshot, read_process_tree_rss_bytes,
 };
 
+/// Builds the child OS [`Command`] spawned to serve one [`LaunchModelRequest`]
+/// on the given `listen_addr` (`host:port`).
+///
+/// Injected by the host binary so `crates/node` remains decoupled from any CLI
+/// binary name or subcommand flag grammar.
+pub type ModelLauncher = Arc<dyn Fn(&LaunchModelRequest, &str) -> Command + Send + Sync>;
+
 /// Configuration for [`NodeSupervisor`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SupervisorConfig {
     pub node_id: NodeId,
     pub hostname: String,
-    /// Path to the `pie` binary spawned for managed model runtimes.
-    pub pie_bin: PathBuf,
+    /// Callback producing the child runtime command for a managed model.
+    pub launcher: ModelLauncher,
     /// Maximum time to wait for a newly spawned model to bind its HTTP port.
     pub startup_timeout: Duration,
     /// Graceful drain timeout after `SIGTERM` before escalating to `SIGKILL`.
     pub shutdown_grace: Duration,
 }
 
+impl std::fmt::Debug for SupervisorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SupervisorConfig")
+            .field("node_id", &self.node_id)
+            .field("hostname", &self.hostname)
+            .field("startup_timeout", &self.startup_timeout)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SupervisorConfig {
-    pub fn default_local() -> Self {
-        let pie_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pie"));
+    pub fn with_launcher(launcher: ModelLauncher) -> Self {
         let hostname = std::fs::read_to_string("/etc/hostname")
             .ok()
             .map(|s| s.trim().to_string())
@@ -57,7 +73,7 @@ impl SupervisorConfig {
         Self {
             node_id: NodeId(1),
             hostname,
-            pie_bin,
+            launcher,
             startup_timeout: Duration::from_secs(180),
             shutdown_grace: Duration::from_secs(5),
         }
@@ -170,7 +186,7 @@ impl NodeSupervisor {
             return Err("model instance `--name` must not be empty".into());
         }
         validate_yield_ratio(req.yield_ratio)?;
-        let (pie_bin, startup_timeout) = {
+        let (launcher, startup_timeout) = {
             let mut guard = self.inner.lock().unwrap();
             reap_exited_locked(&mut guard);
             if guard.models.contains_key(&name) {
@@ -179,7 +195,10 @@ impl NodeSupervisor {
                 ));
             }
             guard.models.insert(name.clone(), ModelSlot::Starting);
-            (guard.config.pie_bin.clone(), guard.config.startup_timeout)
+            (
+                Arc::clone(&guard.config.launcher),
+                guard.config.startup_timeout,
+            )
         };
         let reservation = StartingGuard {
             inner: Arc::clone(&self.inner),
@@ -192,38 +211,7 @@ impl NodeSupervisor {
                 .map_err(|e| format!("allocate loopback port for `{name}`: {e}"))?,
         };
 
-        let mut cmd = Command::new(&pie_bin);
-        cmd.args([
-            "serve",
-            &req.source,
-            "--listen",
-            &listen_addr,
-            "--engine",
-            &req.engine,
-        ]);
-        for dev in &req.devices {
-            cmd.args(["--device", dev]);
-        }
-        for (flag, val) in [
-            ("--dp", req.dp),
-            ("--ep", req.ep),
-            ("--pp", req.pp),
-            ("--tp", req.tp),
-        ] {
-            if val > 1 {
-                cmd.arg(flag).arg(val.to_string());
-            }
-        }
-        if let Some(bytes) = req.budget_device_bytes {
-            cmd.arg("--budget-device").arg(bytes.to_string());
-        }
-        cmd.arg("--yield").arg(format!("{:.4}", req.yield_ratio));
-        if let Some(max_ctx) = req.max_context {
-            cmd.arg("--max-context").arg(max_ctx.to_string());
-        }
-        if req.no_measure {
-            cmd.arg("--no-measure");
-        }
+        let mut cmd = launcher(&req, &listen_addr);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -236,7 +224,7 @@ impl NodeSupervisor {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("spawn `{}` for `{name}`: {e}", pie_bin.display()))?;
+            .map_err(|e| format!("spawn runtime for `{name}`: {e}"))?;
         let pid = child.id().unwrap_or(0);
         crate::watchdog::adopt_child(pid);
 
@@ -777,11 +765,15 @@ impl NodeLink {
 mod tests {
     use super::*;
 
+    fn test_config() -> SupervisorConfig {
+        SupervisorConfig::with_launcher(Arc::new(|_req, _listen| Command::new("false")))
+    }
+
     /// The `Node` RPC over TCP: the transport `pie node` serves on every
     /// platform without Unix sockets (Windows).
     #[tokio::test]
     async fn supervisor_ps_and_tcp_rpc_roundtrip() {
-        let sup = NodeSupervisor::new(SupervisorConfig::default_local());
+        let sup = NodeSupervisor::new(test_config());
         let cancel = CancellationToken::new();
         let (bound, task) = serve_tcp("127.0.0.1:0", sup.clone(), cancel.clone())
             .await
@@ -804,7 +796,7 @@ mod tests {
     async fn supervisor_ps_and_unix_rpc_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("node.sock");
-        let sup = NodeSupervisor::new(SupervisorConfig::default_local());
+        let sup = NodeSupervisor::new(test_config());
         let cancel = CancellationToken::new();
         let task = serve_unix(&sock, sup.clone(), cancel.clone())
             .await
@@ -827,7 +819,7 @@ mod tests {
     async fn serve_unix_refuses_to_unlink_live_daemon_socket() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("live.sock");
-        let sup = NodeSupervisor::new(SupervisorConfig::default_local());
+        let sup = NodeSupervisor::new(test_config());
         let cancel = CancellationToken::new();
         let task = serve_unix(&sock, sup.clone(), cancel.clone())
             .await
@@ -844,7 +836,7 @@ mod tests {
 
     #[tokio::test]
     async fn up_impl_rejects_concurrent_launch_while_starting() {
-        let sup = NodeSupervisor::new(SupervisorConfig::default_local());
+        let sup = NodeSupervisor::new(test_config());
         {
             let mut guard = sup.inner.lock().unwrap();
             guard.models.insert("dup".into(), ModelSlot::Starting);

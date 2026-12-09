@@ -129,17 +129,15 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
     let _ = std::fs::remove_dir_all(&dir);
     let _scratch = Scratch(dir.clone());
     let kernels_dir = dir.join("kernels");
-    std::fs::create_dir_all(kernels_dir.join("patterns")).expect("mkdir patterns");
     std::fs::create_dir_all(kernels_dir.join("cuda")).expect("mkdir cuda");
     std::fs::write(
-        kernels_dir.join("patterns/custom_res_norm.poem"),
-        USER_PATTERN_STAR,
+        kernels_dir.join("cuda/optim.poem"),
+        format!("{USER_PATTERN_STAR}\n{USER_OPTIM_STAR}"),
     )
-    .expect("write pattern poem");
-    std::fs::write(kernels_dir.join("cuda/optim.poem"), USER_OPTIM_STAR).expect("write optim poem");
+    .expect("write co-located user overlay poem");
 
-    // 1. Overlay user `.star` drop-ins onto the built-in static catalog (zero Rust rebuild).
-    let mut patterns = poem_compiler::kernels::builtin_patterns().to_vec();
+    // 1. Overlay user `.poem` drop-ins onto the built-in static catalog (zero Rust rebuild).
+    let mut patterns = poem_compiler::kernels::builtin_patterns("cuda").to_vec();
     let mut specs = poem_compiler::kernels::builtin_specs("cuda").to_vec();
     poem_compiler::kernels::try_overlay_user_dir(&kernels_dir, "cuda", &mut patterns, &mut specs)
         .expect("overlay user .star dir");

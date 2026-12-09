@@ -1,10 +1,11 @@
 //! Compile-time static `.poem` kernel catalog + native `$PIE_HOME/kernels/` overlay (v6).
 //!
-//! Built-in `kernels/patterns/*.poem` and `kernels/<backend>/**/*.poem` are
-//! evaluated at `cargo build` time by `build.rs` and linked directly into the
-//! binary with zero `.star`, zero `.piepack`, and zero Starlark runtime on `wasm32`.
-//! On native targets, user drop-ins under `$PIE_HOME/kernels/` are parsed once
-//! at startup and overlaid on top (restart-only activation; no file-watcher).
+//! Each backend's `kernels/<backend>/**/*.poem` manifests (both `pattern_def`
+//! fusion rules and `kernel`/`optim` specs) are evaluated at `cargo build` time
+//! by `build.rs` and linked directly into the binary with zero `.star`, zero
+//! `.piepack`, and zero Starlark runtime on `wasm32`.
+//! On native targets, user drop-ins under `$PIE_HOME/kernels/<target>/` are
+//! parsed once at startup and overlaid on top (restart-only activation; no file-watcher).
 
 #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 use std::collections::BTreeMap;
@@ -18,9 +19,29 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/builtin_kernels.rs"));
 }
 
-static PATTERNS: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_BYTES)
-        .expect("built-in kernel patterns table is well-formed")
+static PATTERNS_CUDA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_CUDA_BYTES).expect("cuda patterns")
+});
+static PATTERNS_ROCM: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_ROCM_BYTES).expect("rocm patterns")
+});
+static PATTERNS_METAL: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_METAL_BYTES).expect("metal patterns")
+});
+static PATTERNS_VULKAN: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_VULKAN_BYTES).expect("vulkan patterns")
+});
+static PATTERNS_WGPU: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_WGPU_BYTES).expect("wgpu patterns")
+});
+static PATTERNS_CEREBRAS: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_CEREBRAS_BYTES).expect("cerebras patterns")
+});
+static PATTERNS_XLA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_XLA_BYTES).expect("xla patterns")
+});
+static PATTERNS_RETIRED: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_RETIRED_BYTES).expect("retired patterns")
 });
 
 static SPECS_CUDA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
@@ -72,10 +93,42 @@ pub fn read_user_kernel_source(rel_path: &str) -> Option<String> {
     }
 }
 
-/// All built-in algebraic [`PatternSpec`]s compiled from `kernels/patterns/*.poem`.
+/// All built-in algebraic [`PatternSpec`]s for `target` (`"cuda"`, `"rocm"`,
+/// `"metal"`, `"vulkan"`, `"wgpu"`, `"cerebras"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
-pub fn builtin_patterns() -> &'static [PatternSpec] {
-    &PATTERNS
+pub fn builtin_patterns(target: &str) -> &'static [PatternSpec] {
+    match target {
+        "cuda" => &PATTERNS_CUDA,
+        "rocm" => &PATTERNS_ROCM,
+        "metal" => &PATTERNS_METAL,
+        "vulkan" | "gpu" => &PATTERNS_VULKAN,
+        "wgpu" => &PATTERNS_WGPU,
+        "cerebras" => &PATTERNS_CEREBRAS,
+        "xla" => &PATTERNS_XLA,
+        _ => &[],
+    }
+}
+
+/// Union of every backend's [`builtin_patterns`] plus retired compiler-test
+/// pattern fixtures, deduplicated by `(symbol, form)`. Used by compiler-level
+/// tests and `all_catalog()`.
+#[must_use]
+pub fn all_builtin_patterns() -> Vec<PatternSpec> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
+        for p in builtin_patterns(target) {
+            if seen.insert((p.symbol.clone(), p.form.clone())) {
+                out.push(p.clone());
+            }
+        }
+    }
+    for p in PATTERNS_RETIRED.iter() {
+        if seen.insert((p.symbol.clone(), p.form.clone())) {
+            out.push(p.clone());
+        }
+    }
+    out
 }
 
 /// All built-in [`KernelSpec`]s for `target` (`"cuda"`, `"rocm"`, `"metal"`,
@@ -98,7 +151,10 @@ pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
 /// (no disk I/O, zero Starlark runtime).
 #[must_use]
 pub fn builtin_catalog(target: &str) -> CompiledCatalog {
-    CompiledCatalog::compile(builtin_patterns().to_vec(), builtin_specs(target).to_vec())
+    CompiledCatalog::compile(
+        builtin_patterns(target).to_vec(),
+        builtin_specs(target).to_vec(),
+    )
 }
 
 /// Returns `true` when the `--no-kernels` Reference Floor mode is active via
@@ -140,7 +196,7 @@ pub fn load_catalog(target: &str) -> CompiledCatalog {
     }
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     {
-        let mut patterns = builtin_patterns().to_vec();
+        let mut patterns = builtin_patterns(target).to_vec();
         let mut specs = builtin_specs(target).to_vec();
         if let Some(pie_home) = std::env::var_os("PIE_HOME") {
             let root = std::path::PathBuf::from(pie_home).join("kernels");
@@ -154,8 +210,9 @@ pub fn load_catalog(target: &str) -> CompiledCatalog {
 /// compiler-level tests and tools, replacing `fuse::rules::all()`).
 #[must_use]
 pub fn all_catalog() -> CompiledCatalog {
-    let mut specs = Vec::with_capacity(builtin_patterns().len());
-    for pat in builtin_patterns() {
+    let all_pats = all_builtin_patterns();
+    let mut specs = Vec::with_capacity(all_pats.len());
+    for pat in &all_pats {
         let mut spec = KernelSpec::builtin("all", pat.symbol.clone(), pat.form.clone());
         spec.priority = pat.priority;
         spec.unconditional = crate::fuse::cover::is_unconditional_pack_rule(&pat.symbol);
@@ -178,7 +235,7 @@ pub fn all_catalog() -> CompiledCatalog {
         }
         specs.push(spec);
     }
-    CompiledCatalog::compile(builtin_patterns().to_vec(), specs)
+    CompiledCatalog::compile(all_pats, specs)
 }
 
 /// Builds a [`CompiledCatalog`] activating only the named cover `symbols`
@@ -244,9 +301,9 @@ pub fn catalog_consensus_digest(target: &str, specs: &[KernelSpec]) -> [u8; 32] 
     *hasher.finalize().as_bytes()
 }
 
-/// Overlays user drop-in `.poem` manifests from `dir` (`patterns/*.poem` and
-/// `<target>/**/*.poem`) onto `(patterns, specs)` — user entries supersede
-/// built-ins on matching `(symbol, form)`.
+/// Overlays user drop-in `.poem` manifests from `dir` (`<target>/**/*.poem`)
+/// onto `(patterns, specs)` — user entries supersede built-ins on matching
+/// `(symbol, form)`.
 ///
 /// Atomic fallback: if any user drop-in fails to parse or resolve, `(patterns,
 /// specs)` are left completely untouched at the clean built-in catalog.
@@ -296,39 +353,7 @@ pub fn try_overlay_user_dir(
         .map(|(i, s)| ((s.symbol.clone(), s.form.clone()), i))
         .collect();
 
-    // 1. User patterns under `<dir>/patterns/*.poem`.
-    let pat_dir = dir.join("patterns");
-    if pat_dir.is_dir() {
-        let mut files: Vec<_> = std::fs::read_dir(&pat_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("poem"))
-            .collect();
-        files.sort();
-        for path in files {
-            let src =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let fname = path.file_name().unwrap().to_string_lossy();
-            let user_pats = poem::star::pattern::eval_pattern_source(
-                &fname,
-                &src,
-                generated::BUILTIN_MODEL_LIBS,
-            )
-            .map_err(|e| format!("{}: {e:#}", path.display()))?;
-            for p in user_pats {
-                let key = (p.symbol.clone(), p.form.clone());
-                if let Some(&idx) = pat_idx.get(&key) {
-                    patterns[idx] = p;
-                } else {
-                    pat_idx.insert(key, patterns.len());
-                    patterns.push(p);
-                }
-            }
-        }
-    }
-
-    // 2. User manifests under `<dir>/<target>/**/*.poem`.
+    // User manifests under `<dir>/<target>/**/*.poem` (co-located `pattern_def`s + specs).
     fn walk_poem(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(root) else {
             return;
@@ -357,9 +382,18 @@ pub fn try_overlay_user_dir(
         let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let fname = path.to_string_lossy();
         let base_dir = path.parent().unwrap_or(dir);
-        let user_specs =
-            poem::star::pattern::eval_manifest_source(&fname, &src, generated::BUILTIN_MODEL_LIBS)
+        let (user_pats, user_specs) =
+            poem::star::pattern::eval_backend_source(&fname, &src, generated::BUILTIN_MODEL_LIBS)
                 .map_err(|e| format!("{}: {e:#}", path.display()))?;
+        for p in user_pats {
+            let key = (p.symbol.clone(), p.form.clone());
+            if let Some(&idx) = pat_idx.get(&key) {
+                patterns[idx] = p;
+            } else {
+                pat_idx.insert(key, patterns.len());
+                patterns.push(p);
+            }
+        }
         for mut s in user_specs {
             if s.target != canonical_target && s.target != target && s.target != "any" {
                 continue;
@@ -399,7 +433,17 @@ fn resolve_path(base_dir: &std::path::Path, rel: &str) -> std::path::PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
     } else {
-        base_dir.join(p)
+        let direct = base_dir.join(p);
+        if direct.is_file() {
+            return direct;
+        }
+        if let Some(parent) = base_dir.parent() {
+            let sibling = parent.join(p);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        direct
     }
 }
 
@@ -499,10 +543,16 @@ mod tests {
 
     #[test]
     fn builtin_catalog_loads_all_70_symbols_and_all_backends_with_zero_star_files() {
-        let pats = builtin_patterns();
+        let pats = all_builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
         assert_eq!(unique_syms.len(), 72, "expected 72 unique symbols");
+        for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
+            assert!(
+                !builtin_patterns(target).is_empty(),
+                "[{target}] must have its own per-backend builtin_patterns"
+            );
+        }
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);
@@ -552,6 +602,19 @@ mod tests {
             count_star(&root),
             0,
             "zero .star files allowed under kernels/"
+        );
+
+        let mut top_dirs: Vec<String> = std::fs::read_dir(&root)
+            .expect("read kernels/")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        top_dirs.sort();
+        assert_eq!(
+            top_dirs,
+            vec!["cerebras", "cuda", "metal", "rocm", "vulkan", "wgpu", "xla"],
+            "kernels/ must contain ONLY per-backend directories (no patterns/ or include/)"
         );
     }
 
@@ -2218,8 +2281,16 @@ mod tests {
                     spec.symbol
                 );
                 let resolve_rel = |base: &str, rel: &str| -> String {
-                    if rel.starts_with("cuda/") || rel.starts_with("rocm/") {
+                    if rel.starts_with("cuda/")
+                        || rel.starts_with("rocm/")
+                        || rel.starts_with("vulkan/")
+                        || rel.starts_with("wgpu/")
+                    {
                         return rel.to_owned();
+                    }
+                    let target_rel = format!("{target}/{rel}");
+                    if builtin_kernel_source(&target_rel).is_some() {
+                        return target_rel;
                     }
                     let mut parts: Vec<&str> = base
                         .split('/')
@@ -3141,7 +3212,7 @@ mod tests {
             pass: &LaunchPass,
         ) {
             let kernels_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
-            let slang_root = kernels_root.join("include/slang_common");
+            let slang_root = kernels_root.join(target);
             let slang_file = kernels_root.join(full_rel);
             let slang_src = std::fs::read_to_string(&slang_file).unwrap_or_else(|e| {
                 panic!(
@@ -3304,7 +3375,7 @@ kernel(
         std::fs::write(rank1_dir.join("override.poem"), overlay_poem).unwrap();
         std::fs::write(rank1_dir.join("custom_softcap.cu"), "// rank 0 v1\n").unwrap();
 
-        let mut p0 = builtin_patterns().to_vec();
+        let mut p0 = builtin_patterns("cuda").to_vec();
         let mut s0 = builtin_specs("cuda").to_vec();
         try_overlay_user_dir(&tmp.join("rank0"), "cuda", &mut p0, &mut s0).expect("rank0 overlay");
         let d0 = catalog_consensus_digest("cuda", &s0);
@@ -3313,7 +3384,7 @@ kernel(
             "overlay must change consensus digest vs built-in"
         );
 
-        let mut p1 = builtin_patterns().to_vec();
+        let mut p1 = builtin_patterns("cuda").to_vec();
         let mut s1 = builtin_specs("cuda").to_vec();
         try_overlay_user_dir(&tmp.join("rank1"), "cuda", &mut p1, &mut s1).expect("rank1 overlay");
         assert_eq!(
@@ -3324,7 +3395,7 @@ kernel(
 
         // Mutate ONLY the `.cu` file on Rank 1 -> consensus MUST diverge!
         std::fs::write(rank1_dir.join("custom_softcap.cu"), "// rank 1 DRIFT v2\n").unwrap();
-        let mut p1_drift = builtin_patterns().to_vec();
+        let mut p1_drift = builtin_patterns("cuda").to_vec();
         let mut s1_drift = builtin_specs("cuda").to_vec();
         try_overlay_user_dir(&tmp.join("rank1"), "cuda", &mut p1_drift, &mut s1_drift)
             .expect("rank1 drifted overlay");
@@ -3344,13 +3415,13 @@ kernel(
             "def broken(:\n    return ???\n",
         )
         .unwrap();
-        let mut p_err = builtin_patterns().to_vec();
+        let mut p_err = builtin_patterns("cuda").to_vec();
         let mut s_err = builtin_specs("cuda").to_vec();
         assert!(
             try_overlay_user_dir(&tmp.join("broken"), "cuda", &mut p_err, &mut s_err).is_err(),
             "broken overlay must fail try_overlay_user_dir"
         );
-        let mut p_fb = builtin_patterns().to_vec();
+        let mut p_fb = builtin_patterns("cuda").to_vec();
         let mut s_fb = builtin_specs("cuda").to_vec();
         overlay_user_dir(&tmp.join("broken"), "cuda", &mut p_fb, &mut s_fb);
         assert_eq!(

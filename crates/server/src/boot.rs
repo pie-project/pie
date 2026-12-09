@@ -201,27 +201,29 @@ pub(crate) fn load_model_engines(
                 continue;
             }
             #[cfg(feature = "net")]
-            let staged = cluster_topo
-                .as_ref()
-                .is_some_and(crate::topology::ClusterTopology::staged);
-            if (pp_degree > 1 || staged) && !effective_pp_shards.is_empty() {
-                group_engines.push(crate::backend::create_gpu_pp_shard_group(
-                    &embedded_base_opts,
-                    &snapshot_dir,
-                    home,
-                    group_idx,
-                    &effective_pp_shards,
-                    &stage_cut,
-                    e.pp_topology,
-                    cluster_topo.as_ref(),
-                    e.auth_token_file.as_deref(),
-                    u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
-                    residency,
-                    e.max_context,
-                    e.measure,
-                    &m.overrides()?,
-                )?);
-                continue;
+            {
+                let staged = cluster_topo
+                    .as_ref()
+                    .is_some_and(crate::topology::ClusterTopology::staged);
+                if (pp_degree > 1 || staged) && !effective_pp_shards.is_empty() {
+                    group_engines.push(crate::backend::create_gpu_pp_shard_group(
+                        &embedded_base_opts,
+                        &snapshot_dir,
+                        home,
+                        group_idx,
+                        &effective_pp_shards,
+                        &stage_cut,
+                        e.pp_topology,
+                        cluster_topo.as_ref(),
+                        e.auth_token_file.as_deref(),
+                        u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
+                        residency,
+                        e.max_context,
+                        e.measure,
+                        &m.overrides()?,
+                    )?);
+                    continue;
+                }
             }
             #[cfg(feature = "net")]
             if tp_degree > 1 && !effective_tp_shards.is_empty() {

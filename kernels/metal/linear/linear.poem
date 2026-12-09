@@ -3,6 +3,117 @@
 
 # The rows a call runs over: a routed value (an expert select's k rows a
 # token) holds `fan` rows a token.
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "moe_bias_sum", "moe_sigmoid_gate_add")
+
+W = 64
+
+def _pat_matmul_softcap(p):
+    y = ops.linear.lm_head(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    scaled = ops.elemwise.scale(p.f32("inv_cap"), y)
+    p.name("scaled", scaled)
+    t = ops.elemwise.tanh(scaled)
+    p.name("tanh", t)
+    y_out = ops.elemwise.scale(p.f32("cap"), t)
+    p.export("y_out", y_out)
+
+def _pat_matmul_bias(p):
+    y = ops.linear.matmul(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    y_out = add_bias(p.weight("bias", [W]), y)
+    p.export("y_out", y_out)
+
+def _pat_lora_shrink_expand(scaled, residual, flip_add):
+    def trace(p):
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        bank_a = p.adapter_weight("bank_a", [W, W])
+        bank_b = p.adapter_weight("bank_b", [W, W])
+        h = ops.linear.matmul(x, bank_a)
+        p.name("h", h)
+        delta = ops.linear.matmul(h, bank_b)
+        p.name("delta", delta)
+        if scaled:
+            delta = ops.elemwise.scale(p.f32("scaling"), delta)
+            p.name("scaled", delta)
+        if residual:
+            y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)
+        else:
+            y_out = ops.elemwise.add(y, delta) if flip_add else ops.elemwise.add(delta, y)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_moe_sigmoid_gate_add(gate_w):
+    def trace(p):
+        y = moe_sigmoid_gate_add(
+            p.rows("routed", W), p.rows("shared", W), p.rows("gate", gate_w)
+        )
+        p.export("y", y)
+    return trace
+
+def _pat_moe_bias_sum(p):
+    p.free("vocab")
+    x = p.rows("x", W)
+    bias = p.weight("bias", [W, W])
+    routes = p.tensor("routes", ["tokens", W], dtype.i32)
+    weights = p.tensor("weights", ["tokens", W], dtype.f32)
+    p.export("y", moe_bias_sum(x, bias, routes, weights))
+
+pattern_def(
+    symbol = "fused.matmul_bias",
+    patterns = [_pat_matmul_bias],
+    ins = ["act", "w", "bias"],
+    outs = ["y_out"],
+    attrs = ["quant"],
+    priority = 440,
+)
+
+pattern_def(
+    symbol = "fused.matmul_softcap",
+    patterns = [_pat_matmul_softcap],
+    ins = ["act", "w"],
+    outs = ["y_out"],
+    attrs = ["cap", "quant"],
+    priority = 540,
+)
+
+pattern_def(
+    symbol = "fused.moe_sigmoid_gate_add",
+    patterns = [_pat_moe_sigmoid_gate_add(1), _pat_moe_sigmoid_gate_add(W)],
+    ins = ["routed", "shared", "gate"],
+    outs = ["y"],
+    attrs = ["scalar_gate"],
+    priority = 65,
+)
+
+pattern_def(
+    symbol = "fused.moe_bias_sum",
+    patterns = [_pat_moe_bias_sum],
+    ins = ["x", "bias", "routes", "weights"],
+    outs = ["y"],
+    priority = 50,
+)
+
+pattern_def(
+    symbol = "fused.lora_shrink_expand",
+    patterns = [
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = True),
+    ],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    priority = 620,
+)
+
 def _rows(call):
     return call.bucket_rows * call.fan
 

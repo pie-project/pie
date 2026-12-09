@@ -608,9 +608,7 @@ fn closure(regions: &[Region], touches: &Touches) -> Ordered {
                     after[a][first_w] = start_mask & end_mask;
                 } else {
                     after[a][first_w] = start_mask;
-                    for w in (first_w + 1)..last_w {
-                        after[a][w] = !0u64;
-                    }
+                    after[a][(first_w + 1)..last_w].fill(!0u64);
                     after[a][last_w] = end_mask;
                 }
             }

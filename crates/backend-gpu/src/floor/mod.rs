@@ -1,7 +1,7 @@
 //! Layer 0: Engine-owned Vulkan / WebGPU Reference Floor (`--no-kernels`).
 //!
 //! Portable non-optimized Slang reference shaders obeying the strict WebGPU
-//! 8-storage-buffer binding budget and `kernels/include/slang_common/pie_layout.slang`.
+//! 8-storage-buffer binding budget and `kernels/{vulkan,wgpu}/pie_layout.slang`.
 
 /// Unified portable Slang Reference Floor source shared by `backend-vulkan` and
 /// `backend-wgpu` under `--no-kernels`.

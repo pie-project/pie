@@ -3,6 +3,244 @@
 
 # Query rows (bucket rows times the GQA group) below which a prefill declines
 # the KV-unsplit MFMA prefill for the built-in split prefill.
+
+load("//lib/attn.poem", "sink")
+load(
+    "//lib/norm.poem",
+    "rmsnorm",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+)
+
+W = 64
+
+def _pat_qkv(norms, rope):
+    def trace(p):
+        packed = p.rows("packed", 3 * W)
+        positions = p.indices("positions")
+        d = p.u32("d")
+        p.require("packed", req(dtype = dtype.bf16))
+        if rope == 4:
+            q, k, v = ops.gather.split_qkv_padded(
+                packed, p.u32("q_heads"), p.u32("kv_heads"), p.u32("qk"), p.u32("vw"), d
+            )
+        else:
+            q, k, v = ops.gather.split_qkv(packed, p.u32("q_width"), p.u32("kv_width"))
+            p.name("k_split", k)
+            p.require("k_split", req(cols_mod_attr = "d"))
+        if rope >= 3:
+            v = ops.elemwise.scale(p.f32("v_scale"), v)
+            rotary_dim = p.u32("rotary")
+            theta = p.f32("theta")
+            span = p.u32("span")
+            q, k = ops.elemwise.rope(
+                q, positions, d, theta, rotary.partial(rotary_dim, span = span), k = k
+            )
+            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+            p.export("q", q)
+            return
+        eps = p.f32("eps")
+        if norms == "weighted_v":
+            q = rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
+            k = rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
+            v = rmsnorm_no_scale(v, d, eps)
+        elif norms == "weighted":
+            q = rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
+            k = rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
+        else:
+            q = rmsnorm_no_scale(q, d, eps)
+            k = rmsnorm_no_scale(k, d, eps)
+        if rope == 1:
+            q, k = ops.elemwise.rope(q, positions, d, p.f32("theta"), rotary.full(interleaved = False), k = k)
+        elif rope == 2:
+            rotary_dim = p.u32("rotary")
+            span = p.u32("span")
+            p.require_half("span", "d")
+            q, k = ops.elemwise.rope(
+                q, positions, d, p.f32("theta"), rotary.partial(rotary_dim, span = span), k = k
+            )
+        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+        p.export("q", q)
+    return trace
+
+_QKV_ALTS = [
+    _pat_qkv("weighted_v", 2),
+    _pat_qkv("weighted_v", 1),
+    _pat_qkv("bare", 1),
+    _pat_qkv("bare", 0),
+    _pat_qkv("bare", 3),
+    _pat_qkv("bare", 4),
+    _pat_qkv("weighted", 2),
+    _pat_qkv("weighted", 1),
+]
+
+def _pat_q_gate(written):
+    def trace(p):
+        p.free("value")
+        d = p.u32("d")
+        qg = p.rows("qg", 2 * W)
+        if not written:
+            p.require("qg", req(dtype = dtype.bf16))
+        q, gate = ops.gather.split_q_gate(qg, d)
+        if written:
+            p.export("q", q)
+        else:
+            p.name("q", q)
+        p.export("gate", gate)
+        qn = rmsnorm_per_head_plus_one(q, p.weight("q_norm", [1]), d, 1e-5)
+        p.name("qn", qn)
+        kn = rmsnorm_per_head_plus_one(p.rows("k", W), p.weight("k_norm", [1]), d, 1e-5)
+        p.name("kn", kn)
+        q_out, k_out = ops.elemwise.rope(
+            qn,
+            p.indices("positions"),
+            d,
+            p.f32("theta"),
+            rotary.partial(p.u32("rotary"), span = p.u32("span")),
+            k = kn,
+        )
+        p.export("q_out", q_out)
+        p.name("k_out", k_out)
+        ops.attn.kv_append(
+            k_out, p.rows("v", W), p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1)
+        )
+    return trace
+
+def _pat_q_gate_mrope(written):
+    def trace(p):
+        p.free("value")
+        d = p.u32("d")
+        qg = p.rows("qg", 2 * W)
+        if not written:
+            p.require("qg", req(dtype = dtype.bf16))
+        q, gate = ops.gather.split_q_gate(qg, d)
+        if written:
+            p.export("q", q)
+        else:
+            p.name("q", q)
+        p.export("gate", gate)
+        qn = rmsnorm_per_head_plus_one(q, p.weight("q_norm", [1]), d, 1e-5)
+        p.name("qn", qn)
+        kn = rmsnorm_per_head_plus_one(p.rows("k", W), p.weight("k_norm", [1]), d, 1e-5)
+        p.name("kn", kn)
+        q_out, k_out = ops.elemwise.rope(
+            qn,
+            p.tensor("positions", ["tokens", 3], dtype.i32),
+            d,
+            p.f32("theta"),
+            rotary.mrope([p.u32("s0"), p.u32("s1"), p.u32("s2")], "interleaved", p.u32("rotary")),
+            k = kn,
+        )
+        p.export("q_out", q_out)
+        p.name("k_out", k_out)
+        ops.attn.kv_append(
+            k_out, p.rows("v", W), p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1)
+        )
+    return trace
+
+def _pat_sink(p):
+    o = p.rows("o", 4 * W)
+    lse = p.tensor("lse", ["tokens", 4], dtype.f32)
+    p.export("y", sink(o, lse, p.weight("sink", [4]), W))
+
+def _pat_mla_latents(p):
+    p.free("width")
+    p.free("widths")
+    p.free("value")
+    kv_c_raw, k_pe = ops.gather.split_cols(p.rows("kv_a", 2 * W), W)
+    p.name("kv_c_raw", kv_c_raw)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    p.export("kv_c", kv_c)
+    p.export("k_pe", k_pe)
+
+pattern_def(
+    symbol = "fused.mla_latents",
+    patterns = [_pat_mla_latents],
+    ins = ["kv_a", "weight"],
+    outs = ["kv_c", "k_pe"],
+    attrs = ["kv_lora_rank", "eps"],
+    priority = 510,
+)
+
+pattern_def(
+    symbol = "fused.qkv_fused_qknorm_rope_vnorm_write",
+    patterns = _QKV_ALTS,
+    ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
+    outs = ["q"],
+    attrs = [
+        "form",
+        "head_dim",
+        "q_width",
+        "kv_width",
+        "q_heads",
+        "kv_heads",
+        "qk",
+        "vw",
+        "eps",
+        "v_scale",
+        "rope_kind",
+        "rotary",
+        "span",
+        "theta",
+    ],
+    priority = 640,
+)
+
+pattern_def(
+    symbol = "fused.qkv_fused_qknorm_rope_vnorm_write",
+    form = "padded",
+    patterns = _QKV_ALTS[4:6],
+    ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
+    outs = ["q"],
+    attrs = [
+        "form",
+        "head_dim",
+        "q_width",
+        "kv_width",
+        "q_heads",
+        "kv_heads",
+        "qk",
+        "vw",
+        "eps",
+        "v_scale",
+        "rope_kind",
+        "rotary",
+        "span",
+        "theta",
+    ],
+    priority = 630,
+)
+
+pattern_def(
+    symbol = "fused.q_gate_norm_rope_append",
+    form = "written",
+    patterns = [_pat_q_gate(True), _pat_q_gate_mrope(True)],
+    ins = ["qg", "k", "v", "q_norm", "k_norm", "positions", "cache", "write_page", "write_offset"],
+    outs = ["q", "gate", "q_out"],
+    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta", "mrope", "s1", "s2"],
+    priority = 330,
+)
+
+pattern_def(
+    symbol = "fused.q_gate_norm_rope_append",
+    form = "unwritten",
+    patterns = [_pat_q_gate(False), _pat_q_gate_mrope(False)],
+    ins = ["qg", "k", "v", "q_norm", "k_norm", "positions", "cache", "write_page", "write_offset"],
+    outs = ["q", "gate", "q_out"],
+    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta", "mrope", "s1", "s2"],
+    priority = 260,
+)
+
+pattern_def(
+    symbol = "fused.sink",
+    patterns = [_pat_sink],
+    ins = ["o", "lse", "sink"],
+    outs = ["y"],
+    attrs = ["head_dim"],
+    priority = 20,
+)
+
 _ROCM_PREFILL_SPLIT_ROWS = 256
 
 def _rocm_paged_attn(call, dev):

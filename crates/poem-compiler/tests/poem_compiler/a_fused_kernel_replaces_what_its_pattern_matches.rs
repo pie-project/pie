@@ -1050,7 +1050,7 @@ fn deepseeks_compressor_lands_its_state_write_too() {
 
 #[test]
 fn every_rule_states_its_pattern_with_widths_it_can_hold() {
-    assert!(!poem_compiler::kernels::builtin_patterns().is_empty());
+    assert!(!poem_compiler::kernels::all_builtin_patterns().is_empty());
 }
 
 #[test]

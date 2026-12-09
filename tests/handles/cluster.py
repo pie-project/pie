@@ -77,15 +77,15 @@ async def alive(c, h):
 
 async def main():
     ctl, gw, gw_w = port(), port(), port()
-    procs = {"controller": spawn("controller", [BIN / "pie-controller", "--metrics-listen", f"127.0.0.1:{port()}", "--listen", f"127.0.0.1:{ctl}"])}
+    procs = {"controller": spawn("controller", [BIN / "pie", "--metrics-listen", f"127.0.0.1:{port()}", "controller", "--listen", f"127.0.0.1:{ctl}"])}
     await asyncio.sleep(1)
-    procs["gateway"] = spawn("gateway", [BIN / "pie-gateway", "--metrics-listen", f"127.0.0.1:{port()}", "--listen", f"127.0.0.1:{gw}",
+    procs["gateway"] = spawn("gateway", [BIN / "pie", "--metrics-listen", f"127.0.0.1:{port()}", "gateway", "--listen", f"127.0.0.1:{gw}",
                                          "--worker-listen", f"127.0.0.1:{gw_w}", "--controller", f"127.0.0.1:{ctl}"])
     await asyncio.sleep(1)
     workers = {}
     for i in range(2):
         cfg = worker_config(i, f"127.0.0.1:{ctl}", f"127.0.0.1:{gw_w}", f"127.0.0.1:{port()}")
-        workers[i] = spawn(f"worker{i}", [BIN / "pie-worker", "--metrics-listen", f"127.0.0.1:{port()}"], cfg)
+        workers[i] = spawn(f"worker{i}", [BIN / "pie", "--metrics-listen", f"127.0.0.1:{port()}", "serve"], cfg)
         await asyncio.sleep(25)  # one at a time: each sizes itself by what the device has free
     try:
         uri = f"ws://127.0.0.1:{gw}"

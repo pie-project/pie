@@ -1,6 +1,8 @@
 //! The device-profile registries this build carries, one per backend it
 //! hosts: what `pie profile` and doctor read.
 
+pub mod session;
+
 use std::path::Path;
 
 use profile::{Facts, Profile, Registry, Report, Shelf};
@@ -910,7 +912,7 @@ pub fn teacher_forced_logits(
             measure,
             dump_logits,
         );
-        Err("`pie debug logits` requires building `pie` with `--features cuda` or `--features rocm`".into())
+        Err("`pie-dev logits` requires building `pie-dev` with `--features cuda` or `--features rocm`".into())
     }
 }
 

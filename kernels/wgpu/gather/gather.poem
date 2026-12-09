@@ -32,7 +32,7 @@ def _wgpu_gather_rows(call, dev):
     if pitch <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
@@ -71,7 +71,7 @@ def _wgpu_gather_slice(call, dev):
     start_w = offset // 2
     slice_w = width // 2
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_select_words",
         grid = [(slice_w + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -114,7 +114,7 @@ def _wgpu_split_heads(call, dev):
         packed_w = x_width // 2
         q_w = left_width // 2
         return launch(
-            source = "../../include/slang_common/gather/rows.slang",
+            source = "gather/rows.slang",
             entry = "gather_rows_split_q_gate_words",
             grid = [(head_w + 255) // 256, heads, rows],
             block = [256, 1, 1],
@@ -125,7 +125,7 @@ def _wgpu_split_heads(call, dev):
         return None
     lanes = (total + 1) // 2
     return launch(
-        source = "../../include/slang_common/attn/mla.slang",
+        source = "attn/mla.slang",
         entry = "attn_mla_split_q_b_bf16",
         grid = [(lanes + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -163,7 +163,7 @@ def _wgpu_pool_rows(call, dev):
         return None
     pitch = width // 2
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_pool_bf16",
         grid = [(pitch + 255) // 256, out_rows, 1],
         block = [256, 1, 1],
@@ -204,7 +204,7 @@ def _wgpu_merge_rows(call, dev):
     if total <= 0 or total > 2147483647:
         return None
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_copy_words",
         grid = [(total + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -238,7 +238,7 @@ def _wgpu_scatter_live_rows(call, dev):
     if pitch <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_scatter_live_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
@@ -282,7 +282,7 @@ def _wgpu_pixels(call, dev):
         return None
     words = y_width // 2
     return launch(
-        source = "../../include/slang_common/gather/pixels.slang",
+        source = "gather/pixels.slang",
         entry = "gather_pixels_bf16",
         grid = [(words + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -335,7 +335,7 @@ def _wgpu_embed(call, dev):
             return None
         words = y_width // 2
         return launch(
-            source = "../../include/slang_common/gather/embed.slang",
+            source = "gather/embed.slang",
             entry = "gather_embed_weighted_bf16",
             grid = [(words + 255) // 256, y_rows, 1],
             block = [256, 1, 1],
@@ -363,7 +363,7 @@ def _wgpu_embed(call, dev):
             return None
         words = row_width // 2
         return launch(
-            source = "../../include/slang_common/gather/embed.slang",
+            source = "gather/embed.slang",
             entry = "gather_embed_affine_bf16_gs_{}_b_{}".format(group, bits),
             grid = [(words + 255) // 256, slices, 1],
             block = [256, 1, 1],
@@ -395,7 +395,7 @@ def _wgpu_embed(call, dev):
         return None
     words = row_width // 2
     return launch(
-        source = "../../include/slang_common/gather/embed.slang",
+        source = "gather/embed.slang",
         entry = entry,
         grid = [(words + 255) // 256, slices, 1],
         block = [256, 1, 1],
@@ -439,7 +439,7 @@ def _wgpu_split_cols(call, dev):
         qw = w0 // 2
         kvw = w1 // 2
         return launch(
-            source = "../../include/slang_common/gather/rows.slang",
+            source = "gather/rows.slang",
             entry = "gather_rows_split_qkv_words",
             grid = [(qw + 2 * kvw + 255) // 256, rows, 1],
             block = [256, 1, 1],
@@ -456,7 +456,7 @@ def _wgpu_split_cols(call, dev):
     if lw <= 0 or rw <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_split_words",
         grid = [(lw + rw + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -494,7 +494,7 @@ def _wgpu_grid_taps(call, dev):
     if call.cols("positions") != 3 or call.cols("grids") != 3 or call.cols("ids") != taps or call.cols("weights") != taps:
         return None
     return launch(
-        source = "../../include/slang_common/gather/pixels.slang",
+        source = "gather/pixels.slang",
         entry = "gather_pixels_grid_taps",
         grid = [(rows + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -536,7 +536,7 @@ def _wgpu_pack_rows(call, dev):
     if pitch <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
@@ -572,7 +572,7 @@ def _wgpu_unpack_rows(call, dev):
     if pitch <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/gather/rows.slang",
+        source = "gather/rows.slang",
         entry = "gather_rows_scatter_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
@@ -607,7 +607,7 @@ def _wgpu_group_first(call, dev):
     if y_rows <= 0 or y_w <= 0 or call.cols("x") != y_w or csr_rows <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/conv/cells.slang",
+        source = "conv/cells.slang",
         entry = "conv_cells_group_first",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],
@@ -637,7 +637,7 @@ def _wgpu_group_rows(call, dev):
     if y_rows <= 0 or csr_rows <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/conv/cells.slang",
+        source = "conv/cells.slang",
         entry = "conv_cells_group_rows",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],

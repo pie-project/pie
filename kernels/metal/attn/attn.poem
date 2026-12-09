@@ -3,6 +3,117 @@
 
 # The rows a call runs over: a routed value (an expert select's k rows a
 # token) holds `fan` rows a token.
+
+load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "sink")
+load("//lib/norm.poem", "rmsnorm")
+
+W = 64
+
+def _pat_index_layernorm_rope(p):
+    p.free("value")
+    p.free("width")
+    k = p.rows("k", W)
+    positions = p.indices("positions")
+    y = index_layernorm_rope(
+        k, positions, p.weight("weight", [W]), 1e-5, p.weight("bias", [W]), 32, 10000.0
+    )
+    p.export("k_out", y)
+
+def _pat_index_rope(p):
+    p.free("value")
+    p.free("width")
+    q = p.rows("q", 4 * W)
+    positions = p.indices("positions")
+    y = index_rope(q, positions, 4, W, 32, 10000.0)
+    p.export("q_out", y)
+
+def _pat_sink(p):
+    o = p.rows("o", 4 * W)
+    lse = p.tensor("lse", ["tokens", 4], dtype.f32)
+    p.export("y", sink(o, lse, p.weight("sink", [4]), W))
+
+def _pat_sink_rows(p):
+    o = p.rows("o", 4 * W)
+    lse = p.tensor("lse", ["tokens", 4], dtype.f32)
+    p.export("y", ops.attn.sink_rows(o, lse, p.tensor("sink", ["tokens", 4], dtype.bf16), W))
+
+def _pat_mla_latents(p):
+    p.free("width")
+    p.free("widths")
+    p.free("value")
+    kv_c_raw, k_pe = ops.gather.split_cols(p.rows("kv_a", 2 * W), W)
+    p.name("kv_c_raw", kv_c_raw)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    p.export("kv_c", kv_c)
+    p.export("k_pe", k_pe)
+
+def _pat_mla_latents_rope(p):
+    p.free("width")
+    p.free("widths")
+    p.free("value")
+    p.free("span")
+    kv_c_raw, k_pe_raw = ops.gather.split_cols(p.rows("kv_a", 2 * W), W)
+    p.name("kv_c_raw", kv_c_raw)
+    p.name("k_pe_raw", k_pe_raw)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    d = p.u32("rope_dim")
+    k_pe = ops.elemwise.rope(
+        k_pe_raw, p.indices("positions"), d, p.f32("theta"), rotary.partial(d, span = W // 2)
+    )
+    p.export("kv_c", kv_c)
+    p.export("k_pe", k_pe)
+
+pattern_def(
+    symbol = "fused.mla_latents",
+    patterns = [_pat_mla_latents],
+    ins = ["kv_a", "weight"],
+    outs = ["kv_c", "k_pe"],
+    attrs = ["kv_lora_rank", "eps"],
+    priority = 510,
+)
+
+pattern_def(
+    symbol = "fused.mla_latents_rope",
+    patterns = [_pat_mla_latents_rope],
+    ins = ["kv_a", "weight", "positions"],
+    outs = ["kv_c", "k_pe"],
+    priority = 520,
+)
+
+pattern_def(
+    symbol = "fused.index_rope",
+    patterns = [_pat_index_rope],
+    ins = ["q", "positions"],
+    outs = ["q_out"],
+    priority = 100,
+)
+
+pattern_def(
+    symbol = "fused.index_layernorm_rope",
+    patterns = [_pat_index_layernorm_rope],
+    ins = ["k", "positions", "weight", "bias"],
+    outs = ["k_out"],
+    priority = 140,
+)
+
+pattern_def(
+    symbol = "fused.sink",
+    patterns = [_pat_sink],
+    ins = ["o", "lse", "sink"],
+    outs = ["y"],
+    attrs = ["head_dim"],
+    priority = 20,
+)
+
+pattern_def(
+    symbol = "fused.sink_rows",
+    patterns = [_pat_sink_rows],
+    ins = ["o", "lse", "sink"],
+    outs = ["y"],
+    attrs = ["head_dim"],
+    priority = 20,
+)
+
 def _rows(call):
     return call.bucket_rows * call.fan
 

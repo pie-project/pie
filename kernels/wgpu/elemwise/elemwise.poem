@@ -2,6 +2,599 @@
 # Strictly enforces WebGPU's 8-storage-buffer binding budget (`dev.max_storage_buffers`)
 # and <= 16 KB workgroup shared memory cap, aligned 1:1 with compiled Slang entrypoints.
 
+load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "merge_lse")
+load(
+    "//lib/elemwise.poem",
+    "add_bias",
+    "clamp",
+    "clamp_learned",
+    "gate_sigmoid_mul",
+    "gate_sigmoid_mul_heads",
+    "gated_residual_add",
+    "modulate",
+    "ple_gate",
+    "res_blend",
+    "residual_add",
+    "snake",
+)
+load(
+    "//lib/hyper.poem",
+    "hc_collapse",
+    "hc_fold",
+    "hc_gates",
+    "hc_gates_independent",
+    "hc_inject",
+    "hc_mix",
+    "hc_rmsnorm_f32",
+)
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load(
+    "//lib/norm.poem",
+    "layernorm",
+    "layernorm_no_scale",
+    "rmsnorm",
+    "rmsnorm_gated",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+    "standardize",
+)
+
+W = 64
+
+def _pat_rmsnorm(kind):
+    def trace(p):
+        x = p.rows("x", W)
+        eps = p.f32("eps")
+        if kind == "plus_one_row":
+            y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
+        elif kind == "plus_one_head":
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+        elif kind == "scaled_row":
+            y = rmsnorm(x, p.weight("weight", [W]), eps)
+        elif kind == "scaled_head":
+            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+        else:
+            y = rmsnorm_no_scale(x, p.u32("d"), eps)
+        p.export("y", y)
+    return trace
+
+def _pat_rmsnorm_bare_row(p):
+    x = p.rows("x", W)
+    xf = x.cast(dtype.f32)
+    ss = (xf * xf).sum_row()
+    y = (xf * (ss * fill_like(ss, p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
+    p.export("y", y)
+
+def _pat_rmsnorm_gated(weighted, act):
+    def trace(p):
+        p.free("value")
+        p.free("axis")
+        x = p.rows("x", W)
+        gate = p.rows("gate", W)
+        w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
+        y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
+        p.export("y", y)
+    return trace
+
+def _pat_layernorm(weighted):
+    def trace(p):
+        p.free("value")
+        x = p.rows("x", W)
+        if weighted:
+            y = layernorm(x, p.weight("weight", [W]), p.weight("bias", [W]), 1e-5)
+        else:
+            y = layernorm_no_scale(x, 1e-5)
+        p.export("y", y)
+    return trace
+
+_BLOCK_NAMES = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11"]
+
+def _pat_res_blend(k, with_norm):
+    def trace(p):
+        p.free("value")
+        prefix = p.rows("prefix", W)
+        blocks = [p.rows(name, W) for name in _BLOCK_NAMES[:k]]
+        h = res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W]))
+        if with_norm:
+            p.name("h", h)
+            y = rmsnorm(h, p.weight("weight", [W]), 1e-5)
+            p.export("y", y)
+        else:
+            p.export("y", h)
+    return trace
+
+def _pat_res_add_gated_lane(p):
+    r_in = p.rows("y", W)
+    g = p.tensor("g", ["lanes", W], dtype.f32)
+    x = p.rows("x", W)
+    lanes = p.indices("lane_of_row")
+    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+
+def _pat_res_add_gated_row(p):
+    r_in = p.rows("y", W)
+    g = p.rows("g", W)
+    x = p.rows("x", W)
+    p.export("y_out", gated_residual_add(r_in, g, x, None))
+
+def _pat_res_add_plain(p):
+    x = p.rows("x", W)
+    y = p.rows("y", W)
+    p.export("y_out", residual_add(x, y))
+
+def _pat_add_bias(p):
+    y_out = add_bias(p.weight("bias", [W]), p.rows("out", W))
+    p.export("y_out", y_out)
+
+def _pat_clamp_fixed(p):
+    x = p.rows("x", W)
+    y = clamp(x, p.f32("lo"), p.f32("hi"))
+    p.export("y", y)
+
+def _pat_clamp_learned(p):
+    x = p.rows("x", W)
+    y = clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
+    p.export("y", y)
+
+def _pat_standardize(p):
+    x = p.rows("x", W)
+    y = standardize(x, p.weight("bias", [W]), p.weight("scale", [W]))
+    p.export("y", y)
+
+def _pat_snake(p):
+    x = p.rows("x", W)
+    y = snake(x, p.weight("alpha", [W]), p.weight("beta", [W]))
+    p.export("y", y)
+
+def _pat_ple_gate(p):
+    p.free("axis")
+    p.free("width")
+    p.free("value")
+    key = p.rows("key", 4 * W)
+    query = p.rows("query", 4 * W)
+    value = p.rows("value", W)
+    y = ple_gate(key, query, value, 4)
+    p.export("y", y)
+
+def _pat_gate_sigmoid_plain(p):
+    x = p.rows("x", W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul(x, gate))
+
+def _pat_gate_sigmoid_heads(p):
+    p.free("value")
+    x = p.rows("x", 4 * W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul_heads(x, gate, 4, 1.0))
+
+def _pat_modulate(form, slices, by_lane):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        x = p.rows("x", W)
+        m_width = slices * W
+        if by_lane:
+            m = p.tensor("m", ["lanes", m_width], dtype.f32)
+            lanes = p.indices("lane_of_row")
+        else:
+            m = p.rows("m", m_width)
+            lanes = None
+        y = modulate(x, m, lanes, form)
+        p.export("y", y)
+    return trace
+
+_MOD_ALTS = []
+for _form, _slices in [("scale_shift", 2), ("scale", 1), ("tanh_gate", 1)]:
+    for _by_lane in [True, False]:
+        _MOD_ALTS.append(_pat_modulate(_form, _slices, _by_lane))
+
+def _pat_softcap(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        scaled = ops.elemwise.scale(p.f32("inv_cap"), x)
+        p.name("scaled", scaled)
+        t = ops.elemwise.tanh(scaled)
+        p.name("tanh", t)
+        y_out = ops.elemwise.scale(p.f32("cap"), t)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_mul_scalar(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        p.export("y", ops.elemwise.scale(p.f32("s"), x))
+    return trace
+
+def _pat_silu_scaled(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        p.export("y", ops.elemwise.silu_scaled(p.f32("s"), x))
+    return trace
+
+def _pat_hc_gates_combined(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    mixes = p.tensor("mixes", ["tokens", 24], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    x, post, comb = hc_gates(
+        mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.export("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+
+def _pat_hc_gates_independent(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    mixes = p.tensor("mixes", ["tokens", 8], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    x, post, comb = hc_gates_independent(
+        mixes, streams, p.weight("scale", [2]), p.weight("base", [8]), 4, 1e-6, 2.0
+    )
+    p.export("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+
+def _pat_hc_rmsnorm_f32(p):
+    p.free("value")
+    y = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    p.export("y", y)
+
+def _pat_hc_collapse(p):
+    p.free("axis")
+    p.free("value")
+    mixes = p.tensor("mixes", ["tokens", 4], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    y = hc_collapse(
+        mixes, streams, p.weight("scale", [1]), p.weight("base", [4]), 4, p.f32("hc_eps")
+    )
+    p.export("y", y)
+
+def _pat_hc_fold(p):
+    p.free("value")
+    p.free("width")
+    y = hc_fold(
+        p.rows("x", W),
+        p.rows("streams", 4 * W),
+        p.rows("post_mix", 4),
+        p.rows("comb_mix", 16),
+    )
+    p.export("y", y)
+
+def _pat_hc_mix(p):
+    p.free("axis")
+    p.free("value")
+    gates = p.rows("gates", 4 * W)
+    normed = p.rows("normed", 4 * W)
+    y = hc_mix(gates, normed, 4)
+    p.export("y", y)
+
+def _pat_hc_inject(p):
+    p.free("width")
+    p.free("value")
+    o = p.rows("o", W)
+    gates = p.rows("gates", 4)
+    hyper = p.rows("hyper", 4 * W)
+    y = hc_inject(o, gates, 4, hyper)
+    p.export("y", y)
+
+def _pat_glu(act, act_kind, packed, weighted, limit):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        if packed:
+            if weighted:
+                x = p.tensor("packed", ["tokens2", 2 * W], dtype.bf16)
+            else:
+                x = p.rows("packed", 2 * W)
+            up = None
+            inter = W
+        else:
+            x = p.rows("gate", W)
+            up = p.rows("up", W)
+            inter = None
+        w = p.tensor("weights", ["tokens", 2], dtype.f32) if weighted else None
+        y = glu(x, act, inter, up, w, limit)
+        p.export("y", y)
+    return trace
+
+_GLU_ACTS = [
+    ("swiglu", gating.swiglu()),
+    ("swiglu_alpha", gating.swiglu_alpha(1.702)),
+    ("geglu_tanh", gating.geglu_tanh()),
+    ("situ_cap", gating.situ(2.0, up_cap = 10.0)),
+    ("situ", gating.situ(2.0, up_cap = None)),
+]
+
+_GLU_ALTS = []
+for _weighted in [True, False]:
+    for _packed in [True, False]:
+        for _limit in [7.0, None]:
+            for _kind, _act in _GLU_ACTS:
+                if _limit != None and _kind not in ["swiglu", "swiglu_alpha"]:
+                    continue
+                if _weighted and not _packed:
+                    continue
+                _GLU_ALTS.append(_pat_glu(_act, _kind, _packed, _weighted, _limit))
+
+def _pat_moe_sigmoid_gate_add(gate_w):
+    def trace(p):
+        y = moe_sigmoid_gate_add(
+            p.rows("routed", W), p.rows("shared", W), p.rows("gate", gate_w)
+        )
+        p.export("y", y)
+    return trace
+
+def _pat_index_layernorm_rope(p):
+    p.free("value")
+    p.free("width")
+    k = p.rows("k", W)
+    positions = p.indices("positions")
+    y = index_layernorm_rope(
+        k, positions, p.weight("weight", [W]), 1e-5, p.weight("bias", [W]), 32, 10000.0
+    )
+    p.export("k_out", y)
+
+def _pat_index_rope(p):
+    p.free("value")
+    p.free("width")
+    q = p.rows("q", 4 * W)
+    positions = p.indices("positions")
+    y = index_rope(q, positions, 4, W, 32, 10000.0)
+    p.export("q_out", y)
+
+def _pat_merge_lse(p):
+    p.free("value")
+    o1 = p.rows("o1", 4 * W)
+    lse1 = p.tensor("lse1", ["tokens", 4], dtype.f32)
+    o2 = p.rows("o2", 4 * W)
+    lse2 = p.tensor("lse2", ["tokens", 4], dtype.f32)
+    o, lse = merge_lse(o1, lse1, o2, lse2, 4, W)
+    p.export("o", o)
+    p.export("lse", lse)
+
+pattern_def(
+    symbol = "fused.rmsnorm",
+    patterns = [
+        _pat_rmsnorm("plus_one_row"),
+        _pat_rmsnorm("plus_one_head"),
+        _pat_rmsnorm("scaled_row"),
+        _pat_rmsnorm("scaled_head"),
+        _pat_rmsnorm("bare_head"),
+        _pat_rmsnorm_bare_row,
+    ],
+    ins = ["x", "weight"],
+    outs = ["y"],
+    attrs = ["plus_one", "eps", "axis", "head_dim"],
+    priority = 20,
+)
+
+pattern_def(
+    symbol = "fused.residual_add",
+    patterns = [_pat_res_add_gated_lane, _pat_res_add_gated_row, _pat_res_add_plain],
+    ins = ["x", "y", "g", "lane_of_row"],
+    outs = ["y_out"],
+    attrs = ["gated", "by_lane"],
+    priority = 370,
+)
+
+pattern_def(
+    symbol = "fused.softcap",
+    patterns = [_pat_softcap(False), _pat_softcap(True)],
+    ins = ["x"],
+    outs = ["y_out"],
+    attrs = ["cap"],
+    priority = 530,
+)
+
+pattern_def(
+    symbol = "fused.mul_scalar",
+    patterns = [_pat_mul_scalar(False), _pat_mul_scalar(True)],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 40,
+)
+
+pattern_def(
+    symbol = "fused.silu_scaled",
+    patterns = [_pat_silu_scaled(False), _pat_silu_scaled(True)],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 45,
+)
+
+pattern_def(
+    symbol = "fused.clamp",
+    patterns = [_pat_clamp_fixed, _pat_clamp_learned],
+    ins = ["x", "lo", "hi"],
+    outs = ["y"],
+    attrs = ["lo", "hi"],
+    priority = 480,
+)
+
+pattern_def(
+    symbol = "fused.add_bias",
+    patterns = [_pat_add_bias],
+    ins = ["out", "bias"],
+    outs = ["y_out"],
+    priority = 430,
+)
+
+pattern_def(
+    symbol = "fused.layernorm",
+    patterns = [_pat_layernorm(True), _pat_layernorm(False)],
+    ins = ["x", "weight", "bias"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 130,
+)
+
+pattern_def(
+    symbol = "fused.rmsnorm_gated",
+    patterns = [
+        _pat_rmsnorm_gated(True, "silu"),
+        _pat_rmsnorm_gated(True, "sigmoid"),
+        _pat_rmsnorm_gated(False, "silu"),
+        _pat_rmsnorm_gated(False, "sigmoid"),
+    ],
+    ins = ["x", "gate", "weight"],
+    outs = ["y"],
+    attrs = ["eps", "head_dim", "act"],
+    priority = 120,
+)
+
+pattern_def(
+    symbol = "fused.gate_sigmoid_mul",
+    patterns = [_pat_gate_sigmoid_plain, _pat_gate_sigmoid_heads],
+    ins = ["x", "gate"],
+    outs = ["y"],
+    attrs = ["per_head", "scale"],
+    priority = 90,
+)
+
+pattern_def(
+    symbol = "fused.glu",
+    patterns = _GLU_ALTS,
+    ins = ["packed", "gate", "up", "weights"],
+    outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter"],
+    priority = 550,
+)
+
+pattern_def(
+    symbol = "fused.standardize",
+    patterns = [_pat_standardize],
+    ins = ["x", "bias", "scale"],
+    outs = ["y"],
+    priority = 470,
+)
+
+pattern_def(
+    symbol = "fused.snake",
+    patterns = [_pat_snake],
+    ins = ["x", "alpha", "beta"],
+    outs = ["y"],
+    priority = 460,
+)
+
+pattern_def(
+    symbol = "fused.moe_sigmoid_gate_add",
+    patterns = [_pat_moe_sigmoid_gate_add(1), _pat_moe_sigmoid_gate_add(W)],
+    ins = ["routed", "shared", "gate"],
+    outs = ["y"],
+    attrs = ["scalar_gate"],
+    priority = 65,
+)
+
+pattern_def(
+    symbol = "fused.merge_lse",
+    patterns = [_pat_merge_lse],
+    ins = ["o1", "lse1", "o2", "lse2"],
+    outs = ["o", "lse"],
+    attrs = ["heads", "head_dim"],
+    priority = 150,
+)
+
+pattern_def(
+    symbol = "fused.hc_rmsnorm_f32",
+    patterns = [_pat_hc_rmsnorm_f32],
+    ins = ["streams"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 180,
+)
+
+pattern_def(
+    symbol = "fused.hc_mix",
+    patterns = [_pat_hc_mix],
+    ins = ["gates", "normed"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 500,
+)
+
+pattern_def(
+    symbol = "fused.hc_inject",
+    patterns = [_pat_hc_inject],
+    ins = ["o", "gates", "hyper"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 490,
+)
+
+pattern_def(
+    symbol = "fused.ple_gate",
+    patterns = [_pat_ple_gate],
+    ins = ["key", "query", "value"],
+    outs = ["y"],
+    attrs = ["streams", "hidden"],
+    priority = 450,
+)
+
+pattern_def(
+    symbol = "fused.modulate",
+    patterns = _MOD_ALTS,
+    ins = ["x", "m", "lane_of_row"],
+    outs = ["y"],
+    attrs = ["form", "by_lane"],
+    priority = 55,
+)
+
+pattern_def(
+    symbol = "fused.hc_collapse",
+    patterns = [_pat_hc_collapse],
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["y"],
+    priority = 170,
+)
+
+pattern_def(
+    symbol = "fused.hc_fold",
+    patterns = [_pat_hc_fold],
+    ins = ["x", "streams", "post_mix", "comb_mix"],
+    outs = ["y"],
+    priority = 160,
+)
+
+pattern_def(
+    symbol = "fused.hc_gates",
+    patterns = [_pat_hc_gates_combined, _pat_hc_gates_independent],
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["x", "post", "comb"],
+    priority = 190,
+)
+
+pattern_def(
+    symbol = "fused.res_blend",
+    patterns = [_pat_res_blend(k, False) for k in range(len(_BLOCK_NAMES) + 1)],
+    ins = ["prefix", "norm", "proj"] + _BLOCK_NAMES,
+    attrs = ["eps", "blocks"],
+    outs = ["y"],
+    priority = 30,
+)
+
+pattern_def(
+    symbol = "fused.index_rope",
+    patterns = [_pat_index_rope],
+    ins = ["q", "positions"],
+    outs = ["q_out"],
+    priority = 100,
+)
+
+pattern_def(
+    symbol = "fused.index_layernorm_rope",
+    patterns = [_pat_index_layernorm_rope],
+    ins = ["k", "positions", "weight", "bias"],
+    outs = ["k_out"],
+    priority = 140,
+)
+
 WGPU_MAX_WORKGROUP_MEM = 16384
 
 def _wgpu_ok(dev, bufs, smem):
@@ -22,7 +615,7 @@ def _wgpu_rmsnorm_bf16(call, dev):
         if not _wgpu_ok(dev, 2, 1024):
             return None
         return launch(
-            source = "../../include/slang_common/elemwise/norm.slang",
+            source = "elemwise/norm.slang",
             entry = "elemwise_norm_rms_unscaled_bf16",
             grid = [call.bucket_rows * heads, 1, 1],
             block = [256, 1, 1],
@@ -33,7 +626,7 @@ def _wgpu_rmsnorm_bf16(call, dev):
         return None
     if axis_kind == "grouped":
         return launch(
-            source = "../../include/slang_common/elemwise/norm.slang",
+            source = "elemwise/norm.slang",
             entry = "elemwise_norm_rms_grouped_bf16",
             grid = [call.bucket_rows * heads, 1, 1],
             block = [256, 1, 1],
@@ -41,7 +634,7 @@ def _wgpu_rmsnorm_bf16(call, dev):
             args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads, WINDOW],
         )
     return launch(
-        source = "../../include/slang_common/elemwise/norm.slang",
+        source = "elemwise/norm.slang",
         entry = "elemwise_norm_rms_bf16",
         grid = [call.bucket_rows * heads, 1, 1],
         block = [256, 1, 1],
@@ -67,7 +660,7 @@ def _wgpu_residual_add_bf16(call, dev):
             return None
         has_lanes = call.has("lane_of_row")
         return launch(
-            source = "../../include/slang_common/elemwise/modulate.slang",
+            source = "elemwise/modulate.slang",
             entry = "elemwise_modulate_gated_residual_add_bf16",
             grid = [((w // 2) + 255) // 256, rows, 1],
             block = [256, 1, 1],
@@ -87,7 +680,7 @@ def _wgpu_residual_add_bf16(call, dev):
     if lanes > 65535 * 256:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_residual_add_bf16",
         grid = [(lanes + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -115,7 +708,7 @@ def _wgpu_softcap_bf16(call, dev):
     fold = (groups + 65534) // 65535
     row_groups = (groups + fold - 1) // fold
     return launch(
-        source = "../../include/slang_common/attn/merge.slang",
+        source = "attn/merge.slang",
         entry = "attn_merge_softcap_bf16",
         grid = [row_groups, fold, 1],
         block = [256, 1, 1],
@@ -143,7 +736,7 @@ def _wgpu_stated_scalar(call, dev, entry):
         return None
     n = rows * w
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = entry,
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
@@ -199,7 +792,7 @@ def _wgpu_clamp_bf16(call, dev):
         if not _wgpu_ok(dev, 1, 0):
             return None
         return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
+            source = "elemwise/pointwise.slang",
             entry = "elemwise_pointwise_clamp_bf16",
             grid = [(lanes + 255) // 256, 1, 1],
             block = [256, 1, 1],
@@ -209,7 +802,7 @@ def _wgpu_clamp_bf16(call, dev):
         if not _wgpu_ok(dev, 3, 0):
             return None
         return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
+            source = "elemwise/pointwise.slang",
             entry = "elemwise_pointwise_clamp_learned_bf16",
             grid = [(lanes + 255) // 256, 1, 1],
             block = [256, 1, 1],
@@ -234,7 +827,7 @@ def _wgpu_add_bias_bf16(call, dev):
     if w <= 0 or rows <= 0 or w % 2 != 0 or call.dtype("bias") != dtype.bf16:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_add_bias_bf16",
         grid = [((w // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -259,7 +852,7 @@ def _wgpu_layernorm_bf16(call, dev):
         if not _wgpu_ok(dev, 4, 1024) or call.dtype("weight") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
             return None
         return launch(
-            source = "../../include/slang_common/elemwise/norm.slang",
+            source = "elemwise/norm.slang",
             entry = "elemwise_norm_layernorm_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [256, 1, 1],
@@ -270,7 +863,7 @@ def _wgpu_layernorm_bf16(call, dev):
         if not _wgpu_ok(dev, 2, 1024):
             return None
         return launch(
-            source = "../../include/slang_common/elemwise/norm.slang",
+            source = "elemwise/norm.slang",
             entry = "elemwise_norm_layernorm_unscaled_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [256, 1, 1],
@@ -299,7 +892,7 @@ def _wgpu_rmsnorm_gated_bf16(call, dev):
     heads = w // vd
     entry = "elemwise_norm_gated_rms_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "elemwise_norm_gated_rms_bf16"
     return launch(
-        source = "../../include/slang_common/elemwise/norm.slang",
+        source = "elemwise/norm.slang",
         entry = entry,
         grid = [call.bucket_rows * heads, 1, 1],
         block = [256, 1, 1],
@@ -327,7 +920,7 @@ def _wgpu_gate_sigmoid_mul_bf16(call, dev):
     if lanes > 65535 * 256:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_sigmoid_mul_bf16",
         grid = [(lanes + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -355,7 +948,7 @@ def _wgpu_glu_bf16(call, dev):
         if not _wgpu_ok(dev, 2, 0):
             return None
         return launch(
-            source = "../../include/slang_common/linear/glu.slang",
+            source = "linear/glu.slang",
             entry = "linear_glu_swiglu_bf16",
             grid = [((inter // 2) + 255) // 256, rows, 1],
             block = [256, 1, 1],
@@ -365,7 +958,7 @@ def _wgpu_glu_bf16(call, dev):
         if not _wgpu_ok(dev, 2, 0):
             return None
         return launch(
-            source = "../../include/slang_common/linear/glu.slang",
+            source = "linear/glu.slang",
             entry = "linear_glu_situ_bf16",
             grid = [((inter // 2) + 255) // 256, rows, 1],
             block = [256, 1, 1],
@@ -376,7 +969,7 @@ def _wgpu_glu_bf16(call, dev):
             return None
         n = rows * inter
         return launch(
-            source = "../../include/slang_common/linear/glu.slang",
+            source = "linear/glu.slang",
             entry = "linear_glu_geglu_tanh_bf16",
             grid = [(((n + 1) // 2) + 255) // 256, 1, 1],
             block = [256, 1, 1],
@@ -400,7 +993,7 @@ def _wgpu_standardize_bf16(call, dev):
     if w <= 0 or rows <= 0 or w % 2 != 0:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/norm.slang",
+        source = "elemwise/norm.slang",
         entry = "elemwise_norm_standardize_bf16",
         grid = [((w // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -428,7 +1021,7 @@ def _wgpu_snake_bf16(call, dev):
     if lanes > 65535 * 256:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_snake_bf16",
         grid = [(lanes + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -453,7 +1046,7 @@ def _wgpu_moe_sigmoid_gate_add_bf16(call, dev):
         return None
     words = (w * rows + 1) // 2
     return launch(
-        source = "../../include/slang_common/linear/moe/combine.slang",
+        source = "linear/moe/combine.slang",
         entry = "linear_moe_combine_sigmoid_gate_add_bf16",
         grid = [(words + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -476,7 +1069,7 @@ def _wgpu_merge_lse_bf16(call, dev):
     if heads <= 0 or hd <= 0 or hd % 2 != 0 or not call.has("lse"):
         return None
     return launch(
-        source = "../../include/slang_common/attn/merge.slang",
+        source = "attn/merge.slang",
         entry = "attn_merge_lse_bf16",
         grid = [((hd // 2) + 255) // 256, heads, call.bucket_rows],
         block = [256, 1, 1],
@@ -498,7 +1091,7 @@ def _wgpu_hc_rmsnorm_f32(call, dev):
     if w <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/hc.slang",
+        source = "elemwise/hc.slang",
         entry = "elemwise_hc_rmsnorm_f32_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
@@ -526,7 +1119,7 @@ def _wgpu_hc_mix_bf16(call, dev):
     if h % 2 != 0:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/hc.slang",
+        source = "elemwise/hc.slang",
         entry = "elemwise_hc_mix_bf16",
         grid = [((h // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -550,7 +1143,7 @@ def _wgpu_hc_inject_bf16(call, dev):
     if streams <= 0 or hidden <= 0 or hidden % 2 != 0 or rows <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/hc.slang",
+        source = "elemwise/hc.slang",
         entry = "elemwise_hc_inject_bf16",
         grid = [((hidden // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -574,7 +1167,7 @@ def _wgpu_ple_gate_bf16(call, dev):
     if streams <= 0 or hidden <= 0 or hidden % 2 != 0:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/hc.slang",
+        source = "elemwise/hc.slang",
         entry = "elemwise_hc_ple_gate_bf16",
         grid = [call.bucket_rows * streams, 1, 1],
         block = [256, 1, 1],
@@ -602,7 +1195,7 @@ def _wgpu_modulate_bf16(call, dev):
     form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
     m_width = (2 if form == 0 else 1) * w
     return launch(
-        source = "../../include/slang_common/elemwise/modulate.slang",
+        source = "elemwise/modulate.slang",
         entry = "elemwise_modulate_bf16",
         grid = [((w // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -638,7 +1231,7 @@ def _wgpu_hc_collapse_bf16(call, dev):
     if call.dtype("mixes") != dtype.f32 or call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/hc.slang",
+        source = "elemwise/hc.slang",
         entry = "elemwise_hc_collapse_bf16",
         grid = [rows, 1, 1],
         block = [256, 1, 1],
@@ -677,7 +1270,7 @@ def _wgpu_hc_fold_bf16(call, dev):
     if call.dtype("post_mix") != dtype.f32 or call.dtype("comb_mix") != dtype.f32:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/hc.slang",
+        source = "elemwise/hc.slang",
         entry = "elemwise_hc_fold_bf16",
         grid = [((hidden // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -713,7 +1306,7 @@ def _wgpu_hc_gates_bf16(call, dev):
     if call.dtype("mixes") != dtype.f32 or call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/hc.slang",
+        source = "elemwise/hc.slang",
         entry = "elemwise_hc_gates_bf16",
         grid = [rows, 1, 1],
         block = [256, 1, 1],
@@ -753,7 +1346,7 @@ def _wgpu_res_blend_bf16(call, dev):
     if hidden <= 0 or hidden % 2 != 0 or rows <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/norm.slang",
+        source = "elemwise/norm.slang",
         entry = "elemwise_norm_res_blend_bf16",
         grid = [rows, 1, 1],
         block = [256, 1, 1],
@@ -789,7 +1382,7 @@ def _wgpu_index_rope_bf16(call, dev):
     if heads <= 0 or head_dim <= 0 or rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256 or rows <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/attn/index.slang",
+        source = "attn/index.slang",
         entry = "attn_index_q_rope_bf16",
         grid = [(heads + 31) // 32, rows, 1],
         block = [32, 1, 1],
@@ -821,7 +1414,7 @@ def _wgpu_index_layernorm_rope_bf16(call, dev):
     if head_dim <= 0 or head_dim % 2 != 0 or rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256 or rows <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/attn/index.slang",
+        source = "attn/index.slang",
         entry = "attn_index_knorm_rope_bf16",
         grid = [rows, 1, 1],
         block = [256, 1, 1],
@@ -914,7 +1507,7 @@ def _wgpu_elemwise_unary(call, dev):
         if not _wgpu_ok(dev, 1, 0):
             return None
         return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
+            source = "elemwise/pointwise.slang",
             entry = "elemwise_pointwise_silu_scaled_{}".format(suf),
             grid = g,
             block = [256, 1, 1],
@@ -923,7 +1516,7 @@ def _wgpu_elemwise_unary(call, dev):
     if not _wgpu_ok(dev, 2, 0):
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_unary_op_{}".format(suf),
         grid = g,
         block = [256, 1, 1],
@@ -970,7 +1563,7 @@ def _wgpu_elemwise_binary(call, dev):
     same = call.attr("same", False)
     if xt == zt and yt == zt and xr == rows and xw == width and yr == rows and yw == width and op in ("add", "mul", "div", "mod"):
         return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
+            source = "elemwise/pointwise.slang",
             entry = "elemwise_pointwise_{}_{}".format(op, zt),
             grid = g,
             block = [256, 1, 1],
@@ -980,7 +1573,7 @@ def _wgpu_elemwise_binary(call, dev):
     y_is_w = 1 if call.attr("y_is_weight", False) else 0
     flags = x_is_w | (y_is_w << 1) | ((1 if same else 0) << 2)
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_binary_broadcast_{}_{}_{}".format(xt, yt, zt),
         grid = g,
         block = [256, 1, 1],
@@ -1032,7 +1625,7 @@ def _wgpu_elemwise_cast(call, dev):
         else:
             return None
         return launch(
-            source = "../../include/slang_common/gather/rows.slang",
+            source = "gather/rows.slang",
             entry = "gather_rows_place_words",
             grid = [(words + 255) // 256, rows, 1],
             block = [256, 1, 1],
@@ -1051,7 +1644,7 @@ def _wgpu_elemwise_cast(call, dev):
     else:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = entry,
         grid = g,
         block = [256, 1, 1],
@@ -1090,7 +1683,7 @@ def _wgpu_elemwise_select(call, dev):
     b_eq_a = call.attr("b_eq_a", False)
     flags = (1 if a_eq_c else 0) | ((1 if b_eq_c else 0) << 1) | ((1 if b_eq_a else 0) << 2)
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_select_{}_{}".format(ct, ot),
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
@@ -1149,7 +1742,7 @@ def _wgpu_elemwise_reduce(call, dev):
     grid_x = out_n if out_n < 65535 else 65535
     grid_y = (out_n + grid_x - 1) // grid_x
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_reduce_{}".format(xt),
         grid = [grid_x, grid_y, 1],
         block = [256, 1, 1],
@@ -1193,7 +1786,7 @@ def _wgpu_elemwise_fill(call, dev):
         return None
     n = rows * width
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_fill_{}".format(yt),
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
@@ -1223,7 +1816,7 @@ def _wgpu_elemwise_iota(call, dev):
         return None
     n = rows * width
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_iota_f32",
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
@@ -1256,7 +1849,7 @@ def _wgpu_elemwise_peer(call, dev):
         return None
     n = rows * out_w
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
+        source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_peer_{}".format(xt),
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
@@ -1325,14 +1918,14 @@ def _wgpu_elemwise_rope(call, dev):
         gx = (lanes_x + 63) // 64
         return plan(passes = [
             launch(
-                source = "../../include/slang_common/elemwise/rope.slang",
+                source = "elemwise/rope.slang",
                 entry = "elemwise_rope_neox_bf16",
                 grid = [gx, q_heads, q_rows],
                 block = [64, 1, 1],
                 args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(pairs), i32_val(pairs), i32_val(q_heads), 0, 0],
             ),
             launch(
-                source = "../../include/slang_common/elemwise/rope.slang",
+                source = "elemwise/rope.slang",
                 entry = "elemwise_rope_neox_bf16",
                 grid = [gx, k_heads, q_rows],
                 block = [64, 1, 1],
@@ -1347,7 +1940,7 @@ def _wgpu_elemwise_rope(call, dev):
         lanes_x = pairs // 2
         gx = (lanes_x + 63) // 64
         p_q = launch(
-            source = "../../include/slang_common/elemwise/rope.slang",
+            source = "elemwise/rope.slang",
             entry = "elemwise_rope_neox_bf16",
             grid = [gx, q_heads, q_rows],
             block = [64, 1, 1],
@@ -1358,7 +1951,7 @@ def _wgpu_elemwise_rope(call, dev):
         return plan(passes = [
             p_q,
             launch(
-                source = "../../include/slang_common/elemwise/rope.slang",
+                source = "elemwise/rope.slang",
                 entry = "elemwise_rope_neox_bf16",
                 grid = [gx, k_heads, q_rows],
                 block = [64, 1, 1],
@@ -1373,7 +1966,7 @@ def _wgpu_elemwise_rope(call, dev):
         lanes_x = pairs // 2
         gx = (lanes_x + 63) // 64
         return launch(
-            source = "../../include/slang_common/elemwise/rope.slang",
+            source = "elemwise/rope.slang",
             entry = "elemwise_rope_tail_bf16",
             grid = [gx, q_heads, q_rows],
             block = [64, 1, 1],
@@ -1403,14 +1996,14 @@ def _wgpu_elemwise_rope(call, dev):
         intl = i32_val(1 if interleaved else 0)
         return plan(passes = [
             launch(
-                source = "../../include/slang_common/elemwise/rope.slang",
+                source = "elemwise/rope.slang",
                 entry = "elemwise_rope_yarn_bf16",
                 grid = [gx, q_heads, q_rows],
                 block = [64, 1, 1],
                 args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), factor, low_dim, high_dim, attn_factor, intl, i32_val(pairs), i32_val(q_heads), 0, 0],
             ),
             launch(
-                source = "../../include/slang_common/elemwise/rope.slang",
+                source = "elemwise/rope.slang",
                 entry = "elemwise_rope_yarn_bf16",
                 grid = [gx, k_heads, q_rows],
                 block = [64, 1, 1],
@@ -1439,14 +2032,14 @@ def _wgpu_elemwise_rope(call, dev):
         gx = (pairs + 63) // 64
         return plan(passes = [
             launch(
-                source = "../../include/slang_common/elemwise/rope.slang",
+                source = "elemwise/rope.slang",
                 entry = entry,
                 grid = [gx, q_heads, q_rows],
                 block = [64, 1, 1],
                 args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(s0), i32_val(s1), i32_val(s2), i32_val(q_heads), i32_val(pairs), 0, 0],
             ),
             launch(
-                source = "../../include/slang_common/elemwise/rope.slang",
+                source = "elemwise/rope.slang",
                 entry = entry,
                 grid = [gx, k_heads, q_rows],
                 block = [64, 1, 1],
@@ -1526,7 +2119,7 @@ def _wgpu_elemwise_rope_axes(call, dev):
     if lanes <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/elemwise/rope.slang",
+        source = "elemwise/rope.slang",
         entry = entry,
         grid = [(lanes + 255) // 256, rows, 1],
         block = [256, 1, 1],

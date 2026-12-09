@@ -4693,6 +4693,8 @@ pub fn audit_plugin_non_captured_enqueue(
         device_plan_bytes: 0,
         handles: &raw const handles,
     };
+    // SAFETY: `ctx`, `ins`, `outs`, `attrs`, and `handles` remain valid on the
+    // stack for the duration of the synchronous `enqueue` vtable call.
     let rc = unsafe { (plugin.vtable().enqueue)(&ctx) };
     let _ = device.synchronize();
     Ok(rc == PieStatus::Ok as i32)
