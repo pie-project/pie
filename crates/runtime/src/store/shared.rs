@@ -1990,30 +1990,6 @@ impl SharedPool {
             .collect()
     }
 
-    /// The slot ref a snapshot of record `id` is named by in
-    /// [`::engine::fire::RsSnapshot::slot`]: its first fixed shape's first
-    /// piece.
-    #[must_use]
-    pub fn snapshot_ref(&self, id: u32) -> u32 {
-        self.record_refs(id)
-            .first()
-            .and_then(|(_, refs)| refs.first().copied())
-            .unwrap_or(0)
-    }
-
-    /// Every piece of record `id`'s first fixed shape, in piece order, for
-    /// [`::engine::fire::RsSnapshot::pieces`] (CONTRACT-BC 16); empty where
-    /// the record is one piece, which [`Self::snapshot_ref`] names alone.
-    #[must_use]
-    pub fn snapshot_pieces(&self, id: u32) -> Vec<u32> {
-        self.record_refs(id)
-            .into_iter()
-            .next()
-            .map(|(_, refs)| refs)
-            .filter(|refs| refs.len() > 1)
-            .unwrap_or_default()
-    }
-
     // ---- rungs ----
 
     /// Carries out `evacuation` (planned by [`Self::plan_raise`], copied by

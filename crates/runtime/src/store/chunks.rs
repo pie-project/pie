@@ -423,6 +423,15 @@ impl<I: PoolId> ShapePool<I> {
         self.vm.as_ref().map(|(_, k)| *k)
     }
 
+    /// The VM-relative logical id of this pool's slot `id`, as the shards'
+    /// `VmPool` names it ([`Self::slot_for_vm_id`]'s inverse); `None` where
+    /// no VM tracker is attached.
+    #[must_use]
+    pub fn vm_lid(&self, id: I) -> Option<u32> {
+        self.vm.as_ref()?;
+        Some(u32::try_from(id.index()).ok()?.checked_sub(self.base)?)
+    }
+
     /// Converts a VM-relative logical ID back into this pool's slot ID.
     #[must_use]
     pub fn slot_for_vm_id(&self, lid: u32) -> I {

@@ -1207,6 +1207,37 @@ impl RsStore {
 
     /// A set of its own on host rows, as `export` said one stood.
     #[cfg(not(target_arch = "wasm32"))]
+    /// The shards' logical ids of `set`'s record (its folded slot), its rs
+    /// list pages and its window-buffer pages, kind by kind; `None` where no
+    /// VM tracker is attached.
+    #[must_use]
+    pub fn vm_units(&self, set: &RsExport) -> Option<Vec<(::engine::wire::PageKind, Vec<u32>)>> {
+        use ::engine::wire::PageKind;
+        self.slots.vm_kind()?;
+        let record = set
+            .folded
+            .iter()
+            .map(|&id| self.slots.vm_lid(id))
+            .collect::<Option<Vec<_>>>()?;
+        let pages = set
+            .buffer
+            .iter()
+            .flatten()
+            .map(|&id| self.pages.vm_lid(id))
+            .collect::<Option<Vec<_>>>()?;
+        let wpages = set
+            .wbuffer
+            .iter()
+            .flatten()
+            .map(|&id| self.wpages.vm_lid(id))
+            .collect::<Option<Vec<_>>>()?;
+        Some(vec![
+            (PageKind::Record, record),
+            (PageKind::RsBuffer, pages),
+            (PageKind::WindowBuffer, wpages),
+        ])
+    }
+
     pub fn import(&mut self, geom: RsGeometry, set: RsExport) -> RsWorkingSetId {
         self.working_sets.insert(RsEntry {
             geom,

@@ -57,7 +57,7 @@ client.listSnapshots("s42/")
 client.deleteSnapshot("s42/turn7")
 ```
 
-A refusal throws `PieException.HandleFailed`, whose `code` is a `HandleErrorCode`: `UNKNOWN`, `DEAD`, `QUOTA`, `IN_USE`, or `INVALID`, or null when the server named none. Props merge for the worker policy to read while the handle rests; sent while a process has it, they land with it.
+A refusal throws `PieException.HandleFailed`, whose `code` is a `HandleErrorCode`: `UNKNOWN`, `DEAD`, `QUOTA`, `SNAPSHOT_BUDGET`, `IN_USE`, or `INVALID`, or null when the server named none. Props merge for the worker policy to read while the handle rests; sent while a process has it, they land with it.
 
 ## Build
 

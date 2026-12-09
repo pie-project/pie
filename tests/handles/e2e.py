@@ -18,7 +18,7 @@ the load reports for them. A policy gets its own runs: `--policy keep-handles
 does not reach: `--host-budget 60MiB --only t_quota,t_close --ctx 512` at a
 116MiB pool sets budget_host so the sets at rest fill it.
 """
-import argparse, asyncio, json, os, re, signal, socket, subprocess, sys, time, traceback
+import argparse, asyncio, json, os, re, signal, socket, subprocess, sys, time, traceback, uuid
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages/python/client/src"))
@@ -35,6 +35,8 @@ a.add_argument("--budget-device", default=""); a.add_argument("--log", required=
 a.add_argument("--only", default=""); a.add_argument("--policy", default="")
 a.add_argument("--host-budget", default="")
 args = a.parse_args()
+if "t_snapshot_budget" in args.only.split(",") and args.only != "t_snapshot_budget":
+    a.error("t_snapshot_budget must run alone under its tiny budget")
 PROMPT = list(range(1000, 1060))
 results = []
 def check(name, cond, detail=""):
@@ -214,8 +216,14 @@ async def t_snapshot(c, prog, whole):
     saved = await w.save("s/one"); check("a save says what it kept", saved["tokens"] == (await w.stat())["tokens"], str(saved))
     second = await run(c, prog, w, [first[-1]], 8, drawn=12)
     await w.save("s/two")
+    before = (await c.list_snapshots("s/two"))[0].get("last_used") or 0
+    await asyncio.sleep(0.02)
     two = await c.load_snapshot("s/two"); st = await two.stat()
-    check("a load comes off the device", st["state"] == "parked" and not st["resident"], str(st))
+    after = (await c.list_snapshots("s/two"))[0].get("last_used") or 0
+    check("a load advances last use", after > before > 0, f"{before} -> {after}")
+    # Where it lands is the engine's: a host tier's load waits off the device,
+    # a VM pool's lands where its shards wrote it, theirs to swap.
+    check("a load is parked", st["state"] == "parked", str(st))
     rest = await run(c, prog, two, [second[-1]], 12, drawn=20)
     check("a loaded set resumes exactly", first + second + rest == whole)
     one = await c.load_snapshot("s/one"); r = await run(c, prog, one, [first[-1]], 20, drawn=12)
@@ -231,6 +239,119 @@ async def t_snapshot(c, prog, whole):
         try: await c.load_snapshot(bad); check("a bad load is refused", False)
         except HandleError as e: check("a bad load is refused", e.code == code, str(e))
     for h in (w, two, one): await h.close()
+
+async def t_snapshot_sharing(c, prog, whole):
+    name = await c.install_program(Path(__file__).with_name("shared_turn.py"))
+    async def draw(ws, tokens, checkpoint=False, share=True):
+        p = await c.run(name, ws=ws, tokens=tokens, checkpoint=checkpoint, share=share)
+        return await p.result()
+
+    # Start and end each draw on a page boundary.
+    prompt = list(range(1000, 1064))
+    tail1 = list(range(2000, 2063))
+    tail2 = list(range(3000, 3063))
+    control = await c.working_set()
+    expected_first = (await draw(control, prompt, share=False))["token"]
+    expected_second = (await draw(control, [expected_first] + tail1))["token"]
+    expected_third = (await draw(control, [expected_second] + tail2))["token"]
+    expected_fourth = (await draw(control, [expected_third]))["token"]
+    await control.close()
+
+    w = await c.working_set()
+    first = (await draw(w, prompt))["token"]
+    check("sharing does not change the first draw", first == expected_first)
+    snapshot = f"shared/{uuid.uuid4()}"
+    await w.save(snapshot)
+    try:
+        await w.close()
+
+        restored = await c.load_snapshot(snapshot)
+        second = (await draw(restored, [first] + tail1))["token"]
+        check("a shared snapshot's first draw matches", second == expected_second)
+        try:
+            third = (await draw(restored, [second] + tail2, checkpoint=True))["token"]
+            check("a shared snapshot accepts a checkpoint", third == expected_third)
+        except RuntimeError as e:
+            check("a shared snapshot accepts a checkpoint", False, str(e))
+            third = expected_third
+        fresh = await c.working_set()
+        resumed = await draw(fresh, prompt + [first] + tail1 + [second] + tail2 + [third])
+        check("a fresh set reuses the loaded checkpoint", resumed["cached"] == 192, str(resumed))
+        check("the resumed recurrent state draws exactly", resumed["token"] == expected_fourth)
+        await restored.close()
+        await fresh.close()
+
+        # Check the first draw separately, after measuring reuse. A fork
+        # before the reuse test can hide a missing index for loaded pages.
+        early = await c.load_snapshot(snapshot)
+        try:
+            claimed = await draw(early, [first] + tail1, checkpoint=True)
+            check("a shared snapshot accepts a checkpoint on its first draw",
+                  claimed["token"] == expected_second)
+        except RuntimeError as e:
+            check("a shared snapshot accepts a checkpoint on its first draw", False, str(e))
+        await early.close()
+    finally:
+        await c.delete_snapshot(snapshot)
+
+async def t_snapshot_bytes(c, prog, whole):
+    name = await c.install_program(Path(__file__).with_name("shared_turn.py"))
+    async def draw(ws, tokens, checkpoint=False):
+        return await (await c.run(name, ws=ws, tokens=tokens, share=True,
+                                  checkpoint=checkpoint)).result()
+
+    def saved_bytes(snapshot):
+        root = next((HOME / "snapshots").glob(f"t*/s{snapshot.encode().hex()}"))
+        manifest = json.loads((root / "manifest.json").read_text())
+        if manifest.get("shards"):
+            # The shards keep the bytes: each share's units, in the order kept.
+            shares = root.parent.parent / "shards" / root.parent.name / "shares" / manifest["shards"]["id"]
+            return [sorted((p.name, p.read_bytes()) for p in d.iterdir() if p.name != "index")
+                    for d in sorted(shares.iterdir())], b""
+        pages = [(root / "kv" / str(i)).read_bytes() for i in range(len(manifest["pages"]))]
+        return pages, (root / "state.bin").read_bytes()
+
+    # The same token keys can describe different bytes at different step sizes.
+    prompt = list(range(1000, 1064))
+    prefix = f"bytes/{uuid.uuid4()}"
+    a, b = await c.working_set(), await c.working_set()
+    names, back = [], None
+    async def save(ws, suffix):
+        snapshot = f"{prefix}/{suffix}"
+        result = await ws.save(snapshot); names.append(snapshot)
+        return result
+
+    try:
+        await draw(a, prompt)
+        await save(a, "full")
+        await draw(b, prompt[:32])
+        first = await draw(b, prompt[32:], checkpoint=True)
+        await save(b, "split")
+        before = saved_bytes(names[-1])
+        back = await c.load_snapshot(names[-1])
+        for snapshot in list(names):
+            await c.delete_snapshot(snapshot); names.remove(snapshot)
+        await save(b, "again")
+        after = saved_bytes(names[-1])
+        check("an older snapshot cannot change the bytes saved", before == after)
+        same = await save(b, "same")
+        check("equal page bytes still share disk space", same["bytes"] == len(after[1]))
+        tail = [first["token"]] + list(range(2000, 2063))
+        restored, live = await draw(back, tail), await draw(b, tail)
+        check("split-step snapshot resumes the exact live set", restored["token"] == live["token"],
+              f"live={live} restored={restored}")
+    finally:
+        for h in (a, b, back):
+            if h: await h.close()
+        for snapshot in names: await c.delete_snapshot(snapshot)
+
+async def t_snapshot_budget(c, prog, whole):
+    w = await c.working_set(); await run(c, prog, w, PROMPT, 2)
+    try: await w.save("budget/one"); check("snapshot budget refuses with its own code", False)
+    except HandleError as e: check("snapshot budget refuses with its own code", e.code == "snapshot_budget", str(e))
+    check("a refused save leaves no snapshot", await c.list_snapshots("budget/") == [])
+    check("a refused save leaves the handle usable", len(await run(c, prog, w, [1], 2)) == 2)
+    await w.close()
 
 async def t_long_snapshot(c, prog, whole):
     # past a sliding window: what a ring retired stays out, what it holds comes back
@@ -388,8 +509,50 @@ async def t_close(c, prog, whole):
     check("closing a session frees what it held", again == made and made > 0, f"{made} then {again}")
 
 URI = [None]
+def stop_server(srv):
+    if srv.poll() is None:
+        os.killpg(srv.pid, signal.SIGTERM)
+        try: srv.wait(20)
+        except subprocess.TimeoutExpired:
+            os.killpg(srv.pid, signal.SIGKILL); srv.wait()
+
+async def start_server(cfg, log_path):
+    with open(log_path, "w") as log:
+        srv = subprocess.Popen([str(PIE), "--config", str(cfg), "serve"], stdout=log, stderr=subprocess.STDOUT,
+                               env=dict(os.environ, PIE_HOME=str(HOME), RUST_BACKTRACE="1"), start_new_session=True)
+    try:
+        for _ in range(300):
+            if srv.poll() is not None: raise RuntimeError(f"server exited; see {log_path}")
+            try:
+                c = PieClient(URI[0]); await c.connect()
+                break
+            except Exception: await asyncio.sleep(1)
+        else: raise TimeoutError(f"server did not start; see {log_path}")
+        return srv, c, await c.install_program(EX / "working_set_handles.wasm")
+    except BaseException:
+        stop_server(srv)
+        raise
+
+async def t_restart_snapshot(c, prog, srv, cfg):
+    """A snapshot outlives its server: kept, the server stopped and started
+    again, loaded, it resumes as the set it was."""
+    w = await c.working_set()
+    prompt = [1000 + (i * 37) % 3000 for i in range(min(2048, args.ctx - 80) if args.ctx else 2048)]
+    first = await run(c, prog, w, prompt, 12)
+    await w.save("restart/one")
+    expected = await run(c, prog, w, [first[-1]], 20, drawn=12)
+    await w.close(); await c.close()
+    stop_server(srv)
+    srv, c, prog = await start_server(cfg, Path(args.log).with_suffix(".restart.log"))
+    back = await c.load_snapshot("restart/one")
+    actual = await run(c, prog, back, [first[-1]], 20, drawn=12)
+    check("restart resumes exactly", actual == expected, f"expected={expected} actual={actual}")
+    await back.close(); await c.delete_snapshot("restart/one")
+    return srv, c
+
 async def main():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+    URI[0] = f"ws://127.0.0.1:{port}"
     cfg = Path(args.log).with_suffix(".toml")
     t = (HOME / "config.toml").read_text()
     t = re.sub(r'^source = "[^"]*"', f'source = "{args.model}"', t, flags=re.M)
@@ -398,30 +561,27 @@ async def main():
     if args.host_budget: t = t.replace('# budget_host           = "32GiB"', f'budget_host = "{args.host_budget}"')
     if args.policy: t = t.replace('# worker_policy            = "default"', f'worker_policy = "{args.policy}"')
     if args.ctx: t = t.replace("# max_context     = 32768", f"max_context = {args.ctx}\n#")
+    if args.only == "t_snapshot_budget":
+        t = re.sub(r"^\[runtime\]$", '[runtime]\nsnapshot_budget = "4KiB"', t, count=1, flags=re.M) \
+            if re.search(r"^\[runtime\]$", t, flags=re.M) else t + '\n[runtime]\nsnapshot_budget = "4KiB"\n'
     cfg.write_text(t)
-    log = open(args.log, "w")
-    srv = subprocess.Popen([str(PIE), "--config", str(cfg), "serve"], stdout=log, stderr=subprocess.STDOUT,
-                           env=dict(os.environ, PIE_HOME=str(HOME), RUST_BACKTRACE="1"), start_new_session=True)
+    srv, c, prog = await start_server(cfg, args.log)
     try:
-        c = None
-        for _ in range(300):
-            if srv.poll() is not None: raise SystemExit(f"server exited; see {args.log}")
-            try:
-                URI[0] = f"ws://127.0.0.1:{port}"; c = PieClient(URI[0]); await c.connect(); break
-            except Exception: c = None; await asyncio.sleep(1)
-        prog = await c.install_program(EX / "working_set_handles.wasm")
         whole = await t_resume(c, prog)
-        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_long_snapshot, t_close, t_keep, t_weak):
+        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_budget, t_snapshot_sharing, t_snapshot_bytes, t_long_snapshot, t_close, t_keep, t_weak):
             if args.only and f.__name__ not in args.only.split(","): continue
+            if f == t_snapshot_budget and args.only != "t_snapshot_budget": continue
             if not args.only and f in (t_keep, t_weak): continue
             try: await asyncio.wait_for(f(c, prog, whole), 120)
             except Exception as e:
                 check(f.__name__, False, repr(e)[:300]); traceback.print_exc()
+        if not args.only or "t_restart_snapshot" in args.only.split(","):
+            try: srv, c = await t_restart_snapshot(c, prog, srv, cfg)
+            except Exception as e:
+                check("t_restart_snapshot", False, repr(e)[:300]); traceback.print_exc()
         await c.close()
     finally:
-        if srv.poll() is None:
-            os.killpg(srv.pid, signal.SIGTERM)
-            try: srv.wait(20)
-            except subprocess.TimeoutExpired: os.killpg(srv.pid, signal.SIGKILL)
+        stop_server(srv)
     print(f"{sum(results)}/{len(results)} passed")
+    if not all(results): raise SystemExit(1)
 asyncio.run(main())

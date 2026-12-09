@@ -127,12 +127,6 @@ fn fire(snapshots: bool) -> Option<Landed> {
             .zip(&records)
             .map(|(&row, record)| RsSnapshot {
                 row,
-                slot: record[0].1[0],
-                pieces: if record[0].1.len() > 1 {
-                    record[0].1.clone()
-                } else {
-                    Vec::new()
-                },
                 fixed: record.clone(),
             })
             .collect();

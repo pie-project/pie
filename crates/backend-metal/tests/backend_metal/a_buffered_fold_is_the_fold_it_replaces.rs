@@ -214,6 +214,8 @@ fn spread(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+mod fixed_record_cursor;
+
 const LOGIT_FLOOR: f32 = 0.05;
 
 /// Each state plane `(name, bytes, dtype)` the record lays end to end.

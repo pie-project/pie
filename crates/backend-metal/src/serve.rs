@@ -330,7 +330,7 @@ pub struct Shell {
     /// The load's pipeline walk is running ([`Shell::warm_pipelines`]): a
     /// seat-addressed fire backs only what the walk backed for it.
     warming: bool,
-    /// Per record (its first slot ref), the slot its last fold froze it
+    /// Per record (its first fixed slot ref), the slot its last fold froze it
     /// through where the runtime's stated `folded` may not know it yet: a
     /// device-counted fold is learned at settle, and a fire staged before
     /// that states the length before it. A fire replays from the larger;
@@ -388,6 +388,9 @@ pub struct Shell {
     /// encoded after its forward in its own frame.
     #[allow(clippy::type_complexity)]
     window_folds: Vec<(usize, Vec<(u64, u64, u32, u32)>)>,
+    /// Interior ring copies, encoded after the forward and before live folds.
+    #[allow(clippy::type_complexity)]
+    window_snapshots: Vec<(usize, Vec<(u64, u64, u32, u32)>)>,
     /// The boundary pages' fills from their ring pages, `(window table,
     /// (from, to) bytes, first row, rows)`: encoded before this fire's
     /// forward.
@@ -1087,14 +1090,16 @@ fn rs_rooms(
 /// past what its ring keeps for its queries lie in window-slot pages at the
 /// range's very top, whole chunks every rung's carve holds, so the page grid
 /// runs from each chunk's start. As many as the widest rung's rows take, two
-/// boundary pages a lane that takes any (only a lane of more than
-/// `R - W + 1` rows does), an arm each; and a chunk past them for the
-/// scratch page a fold-less lane names. None on a load without a ring.
+/// boundary pages per lane that takes any, an arm each; and a chunk past
+/// them for the scratch page a fold-less lane names. On a load that can
+/// snapshot, even a fire of short lanes can stage pages for every lane.
+/// None on a load without a ring.
 fn own_row_chunks(
     rows: &crate::store::Rows,
     rungs: &[(u32, poem_compiler::ArenaMap)],
     max_lanes: u32,
     arms: u64,
+    snapshots: bool,
 ) -> u32 {
     match (&rows.ring, rows.windows.first()) {
         (Some(_), Some(window)) if window.bytes > 0 => {
@@ -1102,7 +1107,11 @@ fn own_row_chunks(
             let per_chunk = (rows.chunk_bytes / window.bytes).max(1);
             let widest = u64::from(rungs.last().map_or(0, |(tokens, _)| *tokens));
             let ring = crate::chunks::MetalRing::rows(window.rows, page);
-            let past = u64::from(ring.saturating_sub(window.rows)) + 2;
+            let past = if snapshots {
+                1
+            } else {
+                u64::from(ring.saturating_sub(window.rows)) + 2
+            };
             let lanes = (widest / past).min(u64::from(max_lanes));
             let pages = (widest.div_ceil(u64::from(page)) + 2 * lanes) * arms;
             u32::try_from(pages.div_ceil(per_chunk) + 1).unwrap_or(u32::MAX)
@@ -1733,7 +1742,13 @@ impl PreparedLoad<'_> {
             )
             .with_streamable(weights.filed_bytes())
         };
-        let own_chunks = own_row_chunks(&rows, &rungs, boot.budget.max_lanes, arms as u64);
+        let own_chunks = own_row_chunks(
+            &rows,
+            &rungs,
+            boot.budget.max_lanes,
+            arms as u64,
+            crate::rs::snapshots(&boot.trace) > 0,
+        );
         if crate::diag::on().tier_trace && own_chunks > 0 {
             eprintln!("residency: windowed own-row pages take the range's top {own_chunks} chunks");
         }
@@ -2357,6 +2372,7 @@ impl PreparedLoad<'_> {
             inflight: VecDeque::new(),
             grafted: None,
             window_folds: Vec::new(),
+            window_snapshots: Vec::new(),
             window_fills: Vec::new(),
             own_used: 0,
             ring_shared: std::collections::HashSet::new(),
@@ -2965,7 +2981,6 @@ impl Shell {
             return Ok(());
         }
         let mut frame = self.device.frame()?;
-        self.pools.copy_state(&mut frame, state)?;
         if !rings.is_empty() {
             // A ring piece is one chunk's run of window slots (the slot refs
             // `windowed_pages` reads it by): copied slot by slot, of the
@@ -2984,6 +2999,7 @@ impl Shell {
                 self.pools.copy_window_slots(&mut frame, k, &copies)?;
             }
         }
+        self.copy_fixed_slots(&mut frame, state)?;
         self.grafted = Some(frame.commit_async(None)?);
         Ok(())
     }
@@ -3502,6 +3518,8 @@ pub struct Prepared<'a> {
     /// The fresh state records its lanes begin, zeroed at the head of its
     /// command buffer.
     zeroed: Vec<Vec<u32>>,
+    /// The record key for each state generated at a snapshot row.
+    snapshot_records: Vec<u32>,
     /// What the fire reports where it settles: each port-placed reporting
     /// lane's written end.
     ends: Vec<engine::KvWrites>,
@@ -3923,6 +3941,16 @@ impl engine::frame::Shell for Shell {
         } else {
             Vec::new()
         };
+        // Capture the interior rings while the forward's source pages
+        // still hold those rows, then fold the live rings for the next fire.
+        let snapshots = std::mem::take(&mut self.window_snapshots);
+        for (k, copies) in &snapshots {
+            self.pools.fold_window_rows(&mut frame, *k, copies)?;
+        }
+        #[cfg(target_vendor = "apple")]
+        if !snapshots.is_empty() {
+            frame.next_pass()?;
+        }
         // The windowed lanes' folds, after the forward that read their rows:
         // queue order lands them before any later fire reads the rings.
         let folds = std::mem::take(&mut self.window_folds);
@@ -4031,6 +4059,11 @@ impl engine::frame::Shell for Shell {
             return Err(fault);
         }
 
+        // The runtime already knows each snapshot's boundary. Its kernels
+        // generate state at that row, so no earlier occupant's fold follows it.
+        for key in prepared.snapshot_records {
+            self.frozen_ahead.remove(&key);
+        }
         self.handles.rewind();
 
         Ok(Enqueued {

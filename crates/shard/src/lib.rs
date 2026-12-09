@@ -10,6 +10,8 @@ pub mod group;
 pub mod loopback;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod snapshot_store;
 pub mod vm_pool;
 
 use std::collections::{HashMap, VecDeque};

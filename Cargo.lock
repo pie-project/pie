@@ -5756,6 +5756,7 @@ dependencies = [
 name = "shard"
 version = "0.6.0"
 dependencies = [
+ "blake3",
  "checkpoint",
  "comm",
  "engine",

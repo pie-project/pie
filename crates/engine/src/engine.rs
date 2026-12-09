@@ -929,6 +929,25 @@ pub trait Tiers: Engine {
     /// from the host tier reads them.
     fn write(&mut self, slots: &[(crate::chunk::ShapeId, Vec<u32>)], bytes: &[u8]) -> Result<()>;
 
+    /// The bytes of each device slot `(shape, slot ref)` whole, one entry a
+    /// slot, once every fire before has landed: a snapshot's share of this
+    /// engine ([`crate::driver::DeviceDriver::read_slots`]).
+    fn read_slots(&mut self, slots: &[(crate::chunk::ShapeId, u32)]) -> Result<Vec<Vec<u8>>> {
+        let _ = slots;
+        Err(Error::unsupported(self.kind(), "read_slots"))
+    }
+
+    /// Writes `bytes[i]` over device slot `slots[i]` whole
+    /// ([`crate::driver::DeviceDriver::write_slots`]).
+    fn write_slots(
+        &mut self,
+        slots: &[(crate::chunk::ShapeId, u32)],
+        bytes: &[Vec<u8>],
+    ) -> Result<()> {
+        let _ = (slots, bytes);
+        Err(Error::unsupported(self.kind(), "write_slots"))
+    }
+
     fn copy_kv(&mut self, copy: &KvCopy) -> Result<()>;
 
     fn copy_state(&mut self, copy: &StateCopy) -> Result<()> {

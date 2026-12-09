@@ -86,5 +86,5 @@ public class Pcm internal constructor(client: PieClient, name: Long) : Media(cli
     override suspend fun fork(): Pcm = Pcm(client, forked())
 }
 
-/** A working set kept by [WorkingSet.save]. */
-public data class Snapshot(public val name: String, public val tokens: Long, public val bytes: Long)
+/** A working set kept by [WorkingSet.save]. [lastUsed] is Unix milliseconds, when listed. */
+public data class Snapshot(public val name: String, public val tokens: Long, public val bytes: Long, public val lastUsed: Long? = null)

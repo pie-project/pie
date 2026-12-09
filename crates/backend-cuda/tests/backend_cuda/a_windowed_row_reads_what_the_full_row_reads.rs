@@ -238,7 +238,7 @@ fn decoded(
     from: Option<bool>,
 ) -> (Vec<f32>, backend_cuda::serve::RingSeen) {
     use backend_cuda::serve::Seated;
-    use engine::fire::{Readout, RsSnapshot};
+    use engine::fire::Readout;
     let deployment = poem_compiler::catalog::deployment(DEPLOYMENT).expect("the mini");
     let contract = contract_for(trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
@@ -278,12 +278,7 @@ fn decoded(
             ..lane(chunk.len())
         }));
     }
-    let snaps = [RsSnapshot {
-        row: rows,
-        slot: 1,
-        pieces: Vec::new(),
-        fixed: Vec::new(),
-    }];
+    let snaps = [(rows, 1)];
     let last = if from.is_some() {
         last
     } else {

@@ -268,7 +268,7 @@ export function withUpgradePath(serverUri) {
     return url.toString();
 }
 
-const HANDLE_CODES = ["unknown", "dead", "quota", "in_use", "invalid"];
+const HANDLE_CODES = ["unknown", "dead", "quota", "snapshot_budget", "in_use", "invalid"];
 
 /** The code a refusal's text starts with, if it is one. */
 function refusalCode(message) {
@@ -278,7 +278,7 @@ function refusalCode(message) {
 
 /**
  * A handle op or launch was refused. `code` says how: `unknown`, `dead`,
- * `quota`, `in_use` or `invalid`.
+ * `quota`, `snapshot_budget`, `in_use` or `invalid`.
  */
 export class HandleError extends Error {
     constructor(message, code = null) {
@@ -801,7 +801,7 @@ export class PieClient {
         await this._handleOp({ op: "delete_snapshot", snapshot });
     }
 
-    /** Each snapshot under `prefix`: its name, tokens and bytes. */
+    /** Each snapshot under `prefix`: its name, tokens, bytes and `last_used` (Unix milliseconds). */
     async listSnapshots(prefix = "") {
         return (await this._handleOp({ op: "list_snapshots", prefix })).snapshots;
     }

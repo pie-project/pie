@@ -2611,7 +2611,7 @@ impl VmPool {
                 return Ok(());
             };
             let mut ids = vec![run, cow];
-            ids.extend(lane.rs_snapshots.iter().map(|snap| snap.slot));
+            ids.extend(lane.rs_snapshots.iter().filter_map(logical_snapshot));
             groups.push((ids, need));
         }
         // Lanes sharing a record share its length: grown until every group
@@ -4121,18 +4121,94 @@ impl VmPool {
             }
             if !self.record_shapes.is_empty() {
                 for snap in &mut lane.rs_snapshots {
-                    let resolved = self.padded(self.resolve_pinned_record(snap.slot)?);
-                    snap.fixed = resolved.to_vec();
-                    snap.pieces = resolved
-                        .first()
-                        .map(|(_, refs)| refs.clone())
-                        .filter(|refs| refs.len() > 1)
-                        .unwrap_or_default();
-                    snap.slot = resolved
-                        .first()
-                        .and_then(|(_, refs)| refs.first().copied())
-                        .unwrap_or(0);
+                    if let Some(id) = logical_snapshot(snap) {
+                        snap.fixed = self.padded(self.resolve_pinned_record(id)?).to_vec();
+                    }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The device slots of each unit of `slots` (a page, or a whole
+    /// record's pieces), pinned for the caller's read or write: each unit
+    /// not pinned already is pinned here (from a swapped tier where it lies
+    /// there) and named back, for [`Self::release_units`] to unpin and no
+    /// other. A unit a fire holds pinned stays as that fire left it.
+    #[allow(clippy::type_complexity, reason = "units, and what was pinned")]
+    pub fn pin_units(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        slots: &[(PageKind, Vec<u32>)],
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<(Vec<Vec<(ShapeId, u32)>>, Vec<(PageKind, Vec<u32>)>)> {
+        if !self.initialized {
+            return Err(Error::Invalid(
+                "a snapshot's slots on a shard whose pool is not the VM's".into(),
+            ));
+        }
+        let mut pinned = Vec::new();
+        for (kind, lids) in slots {
+            let fresh: Vec<u32> = lids
+                .iter()
+                .copied()
+                .filter(|&lid| match kind {
+                    PageKind::Record => {
+                        !matches!(self.records.get(&lid), Some(RecordState::Pinned { .. }))
+                    }
+                    kind => !matches!(self.page_get(*kind, lid), Some(PageState::Pinned { .. })),
+                })
+                .collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            let done = match kind {
+                PageKind::Record => self.pin_records(engine, &fresh, events),
+                kind => self.pin_pages(engine, *kind, &fresh, events),
+            };
+            if let Err(error) = done {
+                let _ = self.release_units(engine, &pinned, events);
+                return Err(error);
+            }
+            pinned.push((*kind, fresh));
+        }
+        let units = slots
+            .iter()
+            .flat_map(|(kind, lids)| lids.iter().map(move |&lid| (*kind, lid)))
+            .map(|(kind, lid)| match kind {
+                PageKind::Record => Ok(self
+                    .resolve_pinned_record(lid)?
+                    .iter()
+                    .flat_map(|(shape, refs)| refs.iter().map(move |&slot| (*shape, slot)))
+                    .collect()),
+                kind => Ok(vec![(
+                    self.shape_for_kind(kind)?.id,
+                    self.resolve_pinned_page(kind, lid)?,
+                )]),
+            })
+            .collect::<Result<Vec<_>>>();
+        match units {
+            Ok(units) => Ok((units, pinned)),
+            Err(error) => {
+                let _ = self.release_units(engine, &pinned, events);
+                Err(error)
+            }
+        }
+    }
+
+    /// Unpins what [`Self::pin_units`] pinned, its bytes kept.
+    pub fn release_units(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        pinned: &[(PageKind, Vec<u32>)],
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        for (kind, lids) in pinned {
+            match kind {
+                PageKind::Record => {
+                    self.unpin_records(engine, lids, UnpinMode::Preserve, events)?;
+                }
+                kind => self.unpin_pages(engine, *kind, lids, UnpinMode::Preserve, events)?,
             }
         }
         Ok(())
@@ -4205,6 +4281,16 @@ fn split_lend(spare: u32, wants: &[(u32, u128)]) -> Vec<u32> {
         open.retain(|k| !capped.contains(k));
     }
     given
+}
+
+/// The logical record a snapshot names the runtime's way under the shard's
+/// VmPool: one id under the sentinel shape (`ShapeId(u32::MAX)`), as a
+/// lane's [`LaneRecord`] names its `[run, cow]`.
+fn logical_snapshot(snap: &engine::fire::RsSnapshot) -> Option<u32> {
+    match snap.fixed.as_slice() {
+        [(engine::chunk::ShapeId(u32::MAX), ids)] => ids.first().copied(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -4647,9 +4733,7 @@ mod tests {
                 record: LaneRecord::Pieces(vec![(ShapeId(u32::MAX), vec![[7, 8]])]),
                 rs_snapshots: vec![engine::fire::RsSnapshot {
                     row: 0,
-                    slot: 8,
-                    pieces: Vec::new(),
-                    fixed: Vec::new(),
+                    fixed: vec![(ShapeId(u32::MAX), vec![8])],
                 }],
                 ..Lane::default()
             }],
@@ -4663,8 +4747,6 @@ mod tests {
         );
         assert_eq!(lane.slot_copies[0].1, vec![[phys_10, phys_11]]);
         assert_eq!(lane.rs_snapshots[0].fixed, rec_8);
-        assert_eq!(lane.rs_snapshots[0].pieces, rec_8[0].1);
-        assert_eq!(lane.rs_snapshots[0].slot, rec_8[0].1[0]);
     }
 
     /// A pool of 20 chunks of 1 KiB, segments of 2: a kv list of 2 slots a

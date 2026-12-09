@@ -9,7 +9,7 @@
 use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::chunk::{ChunkTable, Evacuation, SlotCopy, WeightResidency};
+use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency};
 use crate::engine::{CompletionSink, HostRoom, TapGroups, TapSink};
 use crate::error::{Error, Result};
 use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
@@ -170,6 +170,19 @@ pub trait DeviceDriver: Send {
 
     fn read_device_kv_bytes(&mut self, _phys_pages: &[u32]) -> Result<Vec<u8>> {
         Err(Error::unsupported(self.kind(), "read_device_kv_bytes"))
+    }
+
+    /// The bytes of each device slot `(shape, slot ref)`, whole, one entry
+    /// a slot, once every fire before has landed.
+    fn read_slots(&mut self, _slots: &[(ShapeId, u32)]) -> Result<Vec<Vec<u8>>> {
+        Err(Error::unsupported(self.kind(), "read_slots"))
+    }
+
+    /// Writes `bytes[i]` over device slot `slots[i]` whole, before any later
+    /// fire reads it. A fixed record written so starts from the fold the
+    /// runtime states for it, none the engine counted ahead.
+    fn write_slots(&mut self, _slots: &[(ShapeId, u32)], _bytes: &[Vec<u8>]) -> Result<()> {
+        Err(Error::unsupported(self.kind(), "write_slots"))
     }
 
     fn write_device_kv_bytes(&mut self, _phys_pages: &[u32], _bytes: &[u8]) -> Result<()> {
@@ -339,6 +352,12 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn read_device_kv_bytes(&mut self, phys_pages: &[u32]) -> Result<Vec<u8>> {
         (**self).read_device_kv_bytes(phys_pages)
+    }
+    fn read_slots(&mut self, slots: &[(ShapeId, u32)]) -> Result<Vec<Vec<u8>>> {
+        (**self).read_slots(slots)
+    }
+    fn write_slots(&mut self, slots: &[(ShapeId, u32)], bytes: &[Vec<u8>]) -> Result<()> {
+        (**self).write_slots(slots, bytes)
     }
     fn write_device_kv_bytes(&mut self, phys_pages: &[u32], bytes: &[u8]) -> Result<()> {
         (**self).write_device_kv_bytes(phys_pages, bytes)
@@ -612,6 +631,25 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::weights(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "weights"))?
                     .set_residency(residency)
+            }
+            fn read_slots(
+                &mut self,
+                slots: &[($crate::chunk::ShapeId, u32)],
+            ) -> $crate::Result<Vec<Vec<u8>>> {
+                let k = $crate::Engine::kind(self);
+                $crate::Engine::tiers(self)
+                    .ok_or_else(|| $crate::Error::unsupported(k, "read_slots"))?
+                    .read_slots(slots)
+            }
+            fn write_slots(
+                &mut self,
+                slots: &[($crate::chunk::ShapeId, u32)],
+                bytes: &[Vec<u8>],
+            ) -> $crate::Result<()> {
+                let k = $crate::Engine::kind(self);
+                $crate::Engine::tiers(self)
+                    .ok_or_else(|| $crate::Error::unsupported(k, "write_slots"))?
+                    .write_slots(slots, bytes)
             }
             fn read_device_kv_bytes(&mut self, phys_pages: &[u32]) -> $crate::Result<Vec<u8>> {
                 let k = $crate::Engine::kind(self);

@@ -280,6 +280,54 @@ pub(crate) async fn write_host_kv(engine_id: usize, slots: Vec<u32>, bytes: Vec<
         .map(drop)
 }
 
+/// Each shard keeps its share of a snapshot's units in its own store under
+/// space `space`: each shard's `(digest, bytes, fresh)`, in id order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn save_slots(
+    engine_id: usize,
+    space: String,
+    snapshot: String,
+    slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
+) -> Result<Vec<([u8; 32], u64, u64)>> {
+    let answer = scheduler_handle(engine_id)?
+        .host_kv(worker::HostKvOp::SaveSlots {
+            space,
+            snapshot,
+            slots,
+        })
+        .await?;
+    Ok(serde_json::from_slice(&answer)?)
+}
+
+/// Each shard writes its kept share of a snapshot into fresh logical ids.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn load_slots(
+    engine_id: usize,
+    space: String,
+    snapshot: String,
+    slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
+    digests: Vec<[u8; 32]>,
+) -> Result<()> {
+    scheduler_handle(engine_id)?
+        .host_kv(worker::HostKvOp::LoadSlots {
+            space,
+            snapshot,
+            slots,
+            digests,
+        })
+        .await
+        .map(drop)
+}
+
+/// Each shard gives back its share of a snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn drop_slots(engine_id: usize, space: String, snapshot: String) -> Result<()> {
+    scheduler_handle(engine_id)?
+        .host_kv(worker::HostKvOp::DropSlots { space, snapshot })
+        .await
+        .map(drop)
+}
+
 /// Exports resident KV (+ hybrid) pages directly from the shard(s) to a TCP `pie pool`
 /// without routing raw KV bytes through the Runtime process.
 pub(crate) async fn export_kv_to_pool(

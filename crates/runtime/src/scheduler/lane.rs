@@ -2137,6 +2137,29 @@ impl Lane {
                         .map(|transferred| serde_json::to_vec(&transferred).unwrap_or_default())
                         .map_err(Into::into),
                     HostKvOp::Layout => Ok(Vec::new()),
+                    // The ids a snapshot names reach the shards first: a
+                    // load's fresh ones were only noted here.
+                    HostKvOp::SaveSlots {
+                        space,
+                        snapshot,
+                        slots,
+                    } => crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                        .and_then(|_| engine.save_slots(&space, &snapshot, &slots))
+                        .map(|saved| serde_json::to_vec(&saved).unwrap_or_default())
+                        .map_err(Into::into),
+                    HostKvOp::LoadSlots {
+                        space,
+                        snapshot,
+                        slots,
+                        digests,
+                    } => crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                        .and_then(|_| engine.load_slots(&space, &snapshot, &slots, &digests))
+                        .map(|()| Vec::new())
+                        .map_err(Into::into),
+                    HostKvOp::DropSlots { space, snapshot } => engine
+                        .drop_slots(&space, &snapshot)
+                        .map(|()| Vec::new())
+                        .map_err(Into::into),
                 });
                 let _ = response.send(result);
                 LaneCommit::None
