@@ -3944,13 +3944,13 @@ pub(crate) fn media_fencing(on: bool) {
 
 fn media_fence(ctx: &Ctx, region: u32) {
     MEDIA_FENCE.with(|f| {
-        if let Some(last) = f.get() {
-            if last != region {
-                if last != u32::MAX {
-                    let _ = crate::device::ctx::sync(ctx.stream());
-                }
-                f.set(Some(region));
+        if let Some(last) = f.get()
+            && last != region
+        {
+            if last != u32::MAX {
+                let _ = crate::device::ctx::sync(ctx.stream());
             }
+            f.set(Some(region));
         }
     });
 }

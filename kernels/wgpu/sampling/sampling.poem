@@ -20,7 +20,7 @@ def _wgpu_argmax(call, dev):
         return None
     entry = "sampling_argmax_bf16" if call.dtype("x") == dtype.bf16 else "sampling_argmax_f32"
     return launch(
-        source = "../../include/slang_common/sampling/argmax.slang",
+        source = "sampling/argmax.slang",
         entry = entry,
         grid = [1, rows, 1],
         block = [256, 1, 1],

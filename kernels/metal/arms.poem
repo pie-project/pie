@@ -12,6 +12,29 @@
 # `plugins::tests::the_rust_arm_declarations_are_the_pinned_list`, so it only
 # shrinks deliberately.
 
+load("//lib/mlp.poem", "gating", "glu")
+
+W = 64
+
+def _pat_matmul_swiglu_matmul(p):
+    p.free("width")
+    p.free("widths")
+    packed = ops.linear.matmul(p.rows("act", W), p.weight("gate_up", [2 * W, W]))
+    p.name("packed", packed)
+    h = glu(packed, gating.swiglu(), W, None, None, None)
+    p.name("h", h)
+    y = ops.linear.matmul(h, p.weight("down", [W, W]))
+    p.export("y", y)
+
+pattern_def(
+    symbol = "fused.matmul_swiglu_matmul",
+    patterns = [_pat_matmul_swiglu_matmul],
+    ins = ["act", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["y"],
+    attrs = ["intermediate", "gu_quant", "dn_quant"],
+    priority = 600,
+)
+
 def _metal_arm(call, dev):
     return None
 

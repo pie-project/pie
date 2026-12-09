@@ -35,6 +35,7 @@ const TIERS: [(&str, &str); 3] = [
     ("coopmat", "PIE_COOPMAT"),
 ];
 
+#[derive(Clone)]
 struct Variant {
     name: String,
     file: PathBuf,
@@ -92,30 +93,64 @@ impl Target {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../../kernels/include/slang_common");
+    println!("cargo:rerun-if-changed=../../kernels/vulkan");
+    println!("cargo:rerun-if-changed=../../kernels/wgpu");
     println!("cargo:rerun-if-env-changed=PIE_SLANGC");
 
     let root = manifest_dir();
-    let kernels = root.join("../../kernels/include/slang_common");
+    let vulkan_kernels = root.join("../../kernels/vulkan");
+    let wgpu_kernels = root.join("../../kernels/wgpu");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let variants = collect(&kernels);
+    let vulkan_variants = collect(&vulkan_kernels);
+    let wgpu_variants = collect(&wgpu_kernels);
     assert!(
-        !variants.is_empty(),
+        !vulkan_variants.is_empty(),
         "no `// pie:instantiate` line under {}",
-        kernels.display()
+        vulkan_kernels.display()
     );
-    emit_census(&out, &variants);
+    assert!(
+        !wgpu_variants.is_empty(),
+        "no `// pie:instantiate` line under {}",
+        wgpu_kernels.display()
+    );
+    let mut census_variants = vulkan_variants.clone();
+    for (k, v) in &wgpu_variants {
+        census_variants.entry(k.clone()).or_insert_with(|| Variant {
+            name: v.name.clone(),
+            file: v.file.clone(),
+            defines: v.defines.clone(),
+            only: v.only.clone(),
+            tier: v.tier.clone(),
+            one_segment: v.one_segment,
+            pool: v.pool,
+        });
+    }
+    emit_census(&out, &census_variants);
 
     let slangc =
         std::env::var_os("PIE_SLANGC").map_or_else(|| PathBuf::from("slangc"), PathBuf::from);
-    for (target, feature, table, ty) in [
-        (Target::Spirv, "CARGO_FEATURE_SPIRV", "spirv.rs", "&[u8]"),
-        (Target::Wgsl, "CARGO_FEATURE_WGSL", "wgsl.rs", "&str"),
+    for (target, feature, table, ty, kernels, variants) in [
+        (
+            Target::Spirv,
+            "CARGO_FEATURE_SPIRV",
+            "spirv.rs",
+            "&[u8]",
+            &vulkan_kernels,
+            &vulkan_variants,
+        ),
+        (
+            Target::Wgsl,
+            "CARGO_FEATURE_WGSL",
+            "wgsl.rs",
+            "&str",
+            &wgpu_kernels,
+            &wgpu_variants,
+        ),
     ] {
         let rows = if std::env::var_os(feature).is_some() {
             let dir = out.join(target.ext());
             std::fs::create_dir_all(&dir).expect("OUT_DIR is writable");
-            compile_all(&slangc, &kernels, &dir, &variants, target);
+            compile_all(&slangc, kernels, &dir, variants, target);
             variants
                 .iter()
                 .filter(|(_, v)| v.builds_for(target))

@@ -114,7 +114,7 @@ impl LoadedMetalPacks {
     #[must_use]
     pub fn builtin() -> Self {
         Self::new(
-            poem_compiler::kernels::builtin_patterns(),
+            poem_compiler::kernels::builtin_patterns("metal"),
             poem_compiler::kernels::builtin_specs("metal"),
             metal_dev_snapshot(),
         )

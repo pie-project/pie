@@ -1,6 +1,6 @@
 //! Starlark Pattern-by-Tracing (`pattern_def`) and v6 `.poem` kernel manifests
 //! (`kernel`, `variant`, `launch`, `plan`, `blas_gemm`, `optim`, `req`) for
-//! `kernels/patterns/*.poem` and `kernels/<backend>/<domain>/<domain>.poem`.
+//! `kernels/<backend>/<domain>/<domain>.poem`.
 //!
 //! Evaluated at compile time by `build.rs` (producing static Rust `PatternSpec`
 //! and `KernelSpec` tables with zero runtime Starlark dependency on `wasm32`)
@@ -54,6 +54,22 @@ thread_local! {
     static COLLECTED_PATTERNS: RefCell<Vec<PatternSpec>> = const { RefCell::new(Vec::new()) };
     static COLLECTED_SPECS: RefCell<Vec<KernelSpec>> = const { RefCell::new(Vec::new()) };
     static MANIFEST_CTX: RefCell<ManifestCtx> = RefCell::new(ManifestCtx::default());
+    static SKIP_PATTERN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SkipPatternGuard(bool);
+
+impl SkipPatternGuard {
+    fn enter() -> Self {
+        let prev = SKIP_PATTERN_TRACE.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for SkipPatternGuard {
+    fn drop(&mut self) {
+        SKIP_PATTERN_TRACE.with(|c| c.set(self.0));
+    }
 }
 
 fn with_active<R>(f: impl FnOnce(&Pattern) -> R) -> anyhow::Result<R> {
@@ -1982,6 +1998,12 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
+        if SKIP_PATTERN_TRACE.with(std::cell::Cell::get) {
+            let _ = (
+                symbol, patterns, ins, outs, attrs, form, priority, require, eval,
+            );
+            return Ok(NoneType);
+        }
         let mut alts: Vec<PatternAlt> = Vec::with_capacity(patterns.items.len());
         for cb in patterns.items {
             alts.push(trace_star_alt(cb, eval)?);
@@ -2187,117 +2209,162 @@ fn star_dialect() -> Dialect {
     }
 }
 
-/// Evaluates a Starlark pattern file (`kernels/patterns/*.star`) with optional
-/// `//lib/*.poem` libraries available for `load(...)`, returning all declared
-/// [`PatternSpec`]s. Libraries are loaded lazily in topological `load(...)`
-/// order so inter-library dependencies (e.g. `attn.poem -> norm.poem`) resolve
-/// regardless of input ordering.
-pub fn eval_pattern_source(
-    filename: &str,
-    source: &str,
-    libs: &[(&str, &str)],
-) -> anyhow::Result<Vec<PatternSpec>> {
-    let globals = pattern_eval_globals();
-    let lib_sources: HashMap<&str, &str> = libs.iter().copied().collect();
-    let mut frozen_libs: BTreeMap<String, FrozenModule> = BTreeMap::new();
+const DEFAULT_MODEL_LIBS: &[(&str, &str)] = &[
+    (
+        "//lib/attn.poem",
+        include_str!("../../../../models/lib/attn.poem"),
+    ),
+    (
+        "//lib/elemwise.poem",
+        include_str!("../../../../models/lib/elemwise.poem"),
+    ),
+    (
+        "//lib/hyper.poem",
+        include_str!("../../../../models/lib/hyper.poem"),
+    ),
+    (
+        "//lib/mlp.poem",
+        include_str!("../../../../models/lib/mlp.poem"),
+    ),
+    (
+        "//lib/nn.poem",
+        include_str!("../../../../models/lib/nn.poem"),
+    ),
+    (
+        "//lib/norm.poem",
+        include_str!("../../../../models/lib/norm.poem"),
+    ),
+    (
+        "//lib/peft.poem",
+        include_str!("../../../../models/lib/peft.poem"),
+    ),
+    (
+        "//lib/reads.poem",
+        include_str!("../../../../models/lib/reads.poem"),
+    ),
+    (
+        "//lib/rope.poem",
+        include_str!("../../../../models/lib/rope.poem"),
+    ),
+    (
+        "//lib/ssm.poem",
+        include_str!("../../../../models/lib/ssm.poem"),
+    ),
+];
 
-    fn ensure_loaded(
-        name: &str,
-        src: &str,
-        lib_sources: &HashMap<&str, &str>,
-        frozen_libs: &mut BTreeMap<String, FrozenModule>,
-        globals: &Globals,
-        visiting: &mut Vec<String>,
-    ) -> anyhow::Result<()> {
-        if frozen_libs.contains_key(name) {
-            return Ok(());
-        }
-        if visiting.iter().any(|v| v == name) {
-            anyhow::bail!("cyclic load involving `{name}`");
-        }
-        visiting.push(name.to_owned());
-        let ast = AstModule::parse(name, src.to_owned(), &star_dialect())
-            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-        let deps: Vec<String> = ast
-            .loads()
-            .into_iter()
-            .map(|l| l.module_id.to_owned())
-            .collect();
-        for dep in deps {
-            if let Some(&dep_src) = lib_sources.get(dep.as_str()) {
-                ensure_loaded(&dep, dep_src, lib_sources, frozen_libs, globals, visiting)?;
-            }
-        }
-        let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
-            {
-                let loader_map: HashMap<&str, &FrozenModule> =
-                    frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                let loader = ReturnFileLoader {
-                    modules: &loader_map,
-                };
-                let mut eval = Evaluator::new(&module);
-                eval.set_loader(&loader);
-                eval.eval_module(ast, globals)
-                    .map_err(|e| anyhow::anyhow!("{name}: {e:?}"))?;
-            }
-            module
-                .freeze_named(starlark::values::FrozenHeapName::User(Box::new(
-                    name.to_owned(),
-                )))
-                .map_err(|e| anyhow::anyhow!("{name}: {e:?}"))
-        })?;
-        visiting.pop();
-        frozen_libs.insert(name.to_owned(), frozen);
-        Ok(())
+fn ensure_lib_loaded(
+    name: &str,
+    src: &str,
+    lib_sources: &HashMap<&str, &str>,
+    frozen_libs: &mut BTreeMap<String, FrozenModule>,
+    globals: &Globals,
+    visiting: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    if frozen_libs.contains_key(name) {
+        return Ok(());
     }
+    if visiting.iter().any(|v| v == name) {
+        anyhow::bail!("cyclic load involving `{name}`");
+    }
+    visiting.push(name.to_owned());
+    let ast = AstModule::parse(name, src.to_owned(), &star_dialect())
+        .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+    let deps: Vec<String> = ast
+        .loads()
+        .into_iter()
+        .map(|l| l.module_id.to_owned())
+        .collect();
+    for dep in deps {
+        if let Some(&dep_src) = lib_sources.get(dep.as_str()) {
+            ensure_lib_loaded(&dep, dep_src, lib_sources, frozen_libs, globals, visiting)?;
+        }
+    }
+    let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
+        {
+            let loader_map: HashMap<&str, &FrozenModule> =
+                frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let loader = ReturnFileLoader {
+                modules: &loader_map,
+            };
+            let mut eval = Evaluator::new(&module);
+            eval.set_loader(&loader);
+            eval.eval_module(ast, globals)
+                .map_err(|e| anyhow::anyhow!("{name}: {e:?}"))?;
+        }
+        module
+            .freeze_named(starlark::values::FrozenHeapName::User(Box::new(
+                name.to_owned(),
+            )))
+            .map_err(|e| anyhow::anyhow!("{name}: {e:?}"))
+    })?;
+    visiting.pop();
+    frozen_libs.insert(name.to_owned(), frozen);
+    Ok(())
+}
 
-    let ast = AstModule::parse(filename, source.to_owned(), &star_dialect())
-        .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
+static DEFAULT_FROZEN_LIBS: LazyLock<std::sync::Mutex<BTreeMap<String, FrozenModule>>> =
+    LazyLock::new(Default::default);
+
+fn load_libs_for_ast(
+    ast: &AstModule,
+    libs: &[(&str, &str)],
+    globals: &Globals,
+) -> anyhow::Result<BTreeMap<String, FrozenModule>> {
+    let loads = ast.loads();
+    if loads.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if libs.is_empty() {
+        let lib_sources: HashMap<&str, &str> = DEFAULT_MODEL_LIBS.iter().copied().collect();
+        let mut cache = DEFAULT_FROZEN_LIBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut visiting = Vec::new();
+        for load in loads {
+            if let Some(&dep_src) = lib_sources.get(load.module_id) {
+                ensure_lib_loaded(
+                    load.module_id,
+                    dep_src,
+                    &lib_sources,
+                    &mut cache,
+                    globals,
+                    &mut visiting,
+                )?;
+            }
+        }
+        return Ok(cache.clone());
+    }
+    let mut lib_sources: HashMap<&str, &str> = DEFAULT_MODEL_LIBS.iter().copied().collect();
+    for &(k, v) in libs {
+        lib_sources.insert(k, v);
+    }
+    let mut custom_frozen = BTreeMap::new();
     let mut visiting = Vec::new();
-    for load in ast.loads() {
+    for load in loads {
         if let Some(&dep_src) = lib_sources.get(load.module_id) {
-            ensure_loaded(
+            ensure_lib_loaded(
                 load.module_id,
                 dep_src,
                 &lib_sources,
-                &mut frozen_libs,
+                &mut custom_frozen,
                 globals,
                 &mut visiting,
             )?;
         }
     }
-
-    let prev = COLLECTED_PATTERNS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
-        let loader_map: HashMap<&str, &FrozenModule> =
-            frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let loader = ReturnFileLoader {
-            modules: &loader_map,
-        };
-        let mut eval = Evaluator::new(&module);
-        eval.set_loader(&loader);
-        eval.eval_module(ast, globals)
-            .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
-        Ok(())
-    });
-    let collected = COLLECTED_PATTERNS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev));
-    eval_res?;
-    Ok(collected)
+    Ok(custom_frozen)
 }
 
-/// Evaluates a backend kernel manifest (`kernels/<backend>/<domain>/<domain>.poem`),
-/// returning all declared [`KernelSpec`]s.
-pub fn eval_optim_source(filename: &str, source: &str) -> anyhow::Result<Vec<KernelSpec>> {
-    eval_manifest_source(filename, source, &[])
-}
-
-/// Evaluates a backend kernel manifest (`kernels/<backend>/<domain>/<domain>.poem`)
-/// with optional `//lib/*.poem` libraries available for `load(...)`.
-pub fn eval_manifest_source(
+/// Evaluates a backend `.poem` manifest (`kernels/<backend>/**/*.poem`),
+/// returning both its co-located [`PatternSpec`]s and its [`KernelSpec`]s.
+/// Libraries (`//lib/*.poem`) are loaded lazily in topological `load(...)`
+/// order, falling back to the built-in `models/lib/*.poem` modules when `libs`
+/// does not override them.
+pub fn eval_backend_source(
     filename: &str,
     source: &str,
     libs: &[(&str, &str)],
-) -> anyhow::Result<Vec<KernelSpec>> {
+) -> anyhow::Result<(Vec<PatternSpec>, Vec<KernelSpec>)> {
     let globals = pattern_eval_globals();
     let base_dir = std::path::Path::new(filename)
         .parent()
@@ -2315,31 +2382,12 @@ pub fn eval_manifest_source(
         .unwrap_or("cuda")
         .to_owned();
 
-    let lib_sources: HashMap<&str, &str> = libs.iter().copied().collect();
-    let mut frozen_libs: BTreeMap<String, FrozenModule> = BTreeMap::new();
     let ast = AstModule::parse(filename, source.to_owned(), &star_dialect())
         .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
-    for load in ast.loads() {
-        if let Some(&dep_src) = lib_sources.get(load.module_id) {
-            let dep_ast = AstModule::parse(load.module_id, dep_src.to_owned(), &star_dialect())
-                .map_err(|e| anyhow::anyhow!("{}: {e}", load.module_id))?;
-            let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
-                {
-                    let mut eval = Evaluator::new(&module);
-                    eval.eval_module(dep_ast, globals)
-                        .map_err(|e| anyhow::anyhow!("{}: {e:?}", load.module_id))?;
-                }
-                module
-                    .freeze_named(starlark::values::FrozenHeapName::User(Box::new(
-                        load.module_id.to_owned(),
-                    )))
-                    .map_err(|e| anyhow::anyhow!("{}: {e:?}", load.module_id))
-            })?;
-            frozen_libs.insert(load.module_id.to_owned(), frozen);
-        }
-    }
+    let frozen_libs = load_libs_for_ast(&ast, libs, globals)?;
 
-    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let prev_pats = COLLECTED_PATTERNS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let prev_specs = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let prev_ctx = MANIFEST_CTX.with(|c| {
         std::mem::replace(
             &mut *c.borrow_mut(),
@@ -2366,9 +2414,39 @@ pub fn eval_manifest_source(
     });
 
     MANIFEST_CTX.with(|c| *c.borrow_mut() = prev_ctx);
-    let collected = COLLECTED_SPECS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev));
+    let collected_pats =
+        COLLECTED_PATTERNS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev_pats));
+    let collected_specs =
+        COLLECTED_SPECS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev_specs));
     eval_res?;
-    Ok(collected)
+    Ok((collected_pats, collected_specs))
+}
+
+/// Evaluates a `.poem` source file for its declared [`PatternSpec`]s.
+pub fn eval_pattern_source(
+    filename: &str,
+    source: &str,
+    libs: &[(&str, &str)],
+) -> anyhow::Result<Vec<PatternSpec>> {
+    let (patterns, _) = eval_backend_source(filename, source, libs)?;
+    Ok(patterns)
+}
+
+/// Evaluates a backend kernel manifest (`kernels/<backend>/<domain>/<domain>.poem`),
+/// returning all declared [`KernelSpec`]s.
+pub fn eval_optim_source(filename: &str, source: &str) -> anyhow::Result<Vec<KernelSpec>> {
+    eval_manifest_source(filename, source, &[])
+}
+
+/// Evaluates a backend kernel manifest (`kernels/<backend>/<domain>/<domain>.poem`)
+/// with optional `//lib/*.poem` libraries available for `load(...)`.
+pub fn eval_manifest_source(
+    filename: &str,
+    source: &str,
+    libs: &[(&str, &str)],
+) -> anyhow::Result<Vec<KernelSpec>> {
+    let (_, specs) = eval_backend_source(filename, source, libs)?;
+    Ok(specs)
 }
 
 /// Checks whether a variant's `when = {...}` predicate matches `(call, dev)`.
@@ -2463,11 +2541,20 @@ fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
         &star_dialect(),
     )
     .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+    let globals = pattern_eval_globals();
+    let frozen_libs = load_libs_for_ast(&ast, &[], globals)?;
+    let _skip = SkipPatternGuard::enter();
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
         {
+            let loader_map: HashMap<&str, &FrozenModule> =
+                frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let loader = ReturnFileLoader {
+                modules: &loader_map,
+            };
             let mut eval = Evaluator::new(&module);
-            eval.eval_module(ast, pattern_eval_globals())
+            eval.set_loader(&loader);
+            eval.eval_module(ast, globals)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
         }
         module
@@ -2506,9 +2593,17 @@ fn eval_configure_variants_uncached(
         &star_dialect(),
     )
     .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+    let frozen_libs = load_libs_for_ast(&ast, &[], globals)?;
+    let _skip = SkipPatternGuard::enter();
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let result = Module::with_temp_heap(|module| -> anyhow::Result<Option<ConcreteLaunchPlan>> {
+        let loader_map: HashMap<&str, &FrozenModule> =
+            frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let loader = ReturnFileLoader {
+            modules: &loader_map,
+        };
         let mut eval = Evaluator::new(&module);
+        eval.set_loader(&loader);
         eval.eval_module(ast, globals)
             .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
         let call_val = eval.heap().alloc(CallInfoValue(call.clone()));

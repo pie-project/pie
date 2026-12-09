@@ -1,8 +1,8 @@
 //! Versioned physical memory layout ABI contract matching
-//! `kernels/include/slang_common/pie_layout.slang`.
+//! `kernels/{vulkan,wgpu}/pie_layout.slang`.
 
 /// Layout ABI version; must match `PIE_LAYOUT_ABI_VERSION` in
-/// `kernels/include/slang_common/pie_layout.slang`.
+/// `kernels/{vulkan,wgpu}/pie_layout.slang`.
 pub const PIE_LAYOUT_ABI_VERSION: u32 = 1;
 
 /// Maximum simultaneously bound chunk-pool segments.
@@ -89,18 +89,22 @@ mod tests {
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let text =
-            std::fs::read_to_string(root.join("kernels/include/slang_common/pie_layout.slang"))
-                .expect("missing kernels/include/slang_common/pie_layout.slang");
-        assert!(text.contains(&format!(
-            "static const uint PIE_LAYOUT_ABI_VERSION = {PIE_LAYOUT_ABI_VERSION}u;"
-        )));
-        for sym in [
-            "struct PieWindow",
-            "struct PieSeqKvMeta",
-            "struct PieKvRingMeta",
+        for rel in [
+            "kernels/vulkan/pie_layout.slang",
+            "kernels/wgpu/pie_layout.slang",
         ] {
-            assert!(text.contains(sym), "pie_layout.slang missing `{sym}`");
+            let text =
+                std::fs::read_to_string(root.join(rel)).unwrap_or_else(|_| panic!("missing {rel}"));
+            assert!(text.contains(&format!(
+                "static const uint PIE_LAYOUT_ABI_VERSION = {PIE_LAYOUT_ABI_VERSION}u;"
+            )));
+            for sym in [
+                "struct PieWindow",
+                "struct PieSeqKvMeta",
+                "struct PieKvRingMeta",
+            ] {
+                assert!(text.contains(sym), "{rel} missing `{sym}`");
+            }
         }
     }
 }

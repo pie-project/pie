@@ -701,14 +701,16 @@ mod tests {
 
         // 5. Real `slangc` compile check to BOTH SPIR-V and WGSL when PIE_SLANGC is set.
         if let Ok(slangc) = std::env::var("PIE_SLANGC") {
-            let slang_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../kernels/include/slang_common");
+            let kernels_dir =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
             let tmp = std::env::temp_dir().join(format!("pie-m6-slang-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&tmp);
             for (name, kernel) in [("softcap", &k2), ("res_norm", &k3)] {
                 let src_path = tmp.join(format!("{name}.slang"));
                 std::fs::write(&src_path, &kernel.source).expect("write slang source");
-                for (target, ext) in [("spirv", "spv"), ("wgsl", "wgsl")] {
+                for (target, ext, backend) in [("spirv", "spv", "vulkan"), ("wgsl", "wgsl", "wgpu")]
+                {
+                    let slang_dir = kernels_dir.join(backend);
                     let out_path = tmp.join(format!("{name}.{ext}"));
                     let status = std::process::Command::new(&slangc)
                         .arg(&src_path)

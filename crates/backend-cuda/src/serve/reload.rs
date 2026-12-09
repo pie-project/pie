@@ -178,7 +178,7 @@ impl Shell {
         let next_packs = crate::plugins::LoadedPacks::load_with_rates(
             &self.device,
             &proposed_trace,
-            poem_compiler::kernels::builtin_patterns(),
+            poem_compiler::kernels::builtin_patterns(crate::KERNEL_TARGET),
             &pack_specs,
             launch_ns,
             cached_gbps,

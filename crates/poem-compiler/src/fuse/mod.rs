@@ -1,9 +1,8 @@
 //! Forms a backend's fused kernels from the primitive ops a model writes.
 //!
-//! Shared algebraic patterns live in `kernels/patterns/*.star` and per-backend
-//! optimization manifests live in `kernels/<backend>/optim.star`, compiled at
-//! `cargo build` time into static [`poem_ir::PatternSpec`] and
-//! [`poem_ir::KernelSpec`] tables ([`crate::kernels`]). Single-pass
+//! Per-backend algebraic fusion patterns and optimization manifests live in
+//! `kernels/<backend>/**/*.poem`, compiled at `cargo build` time into static
+//! [`poem_ir::PatternSpec`] and [`poem_ir::KernelSpec`] tables ([`crate::kernels`]). Single-pass
 //! maximal-munch matching + bottom-up clustering ([`select`]) annotates
 //! non-destructive laminar [`poem_ir::Cover`]s carrying canonical
 //! [`poem_ir::BoundCall`]s. Past the static patterns, a backend that generates

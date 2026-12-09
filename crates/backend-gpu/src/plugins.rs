@@ -172,8 +172,9 @@ fn intern_static(s: &str) -> &'static str {
 pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encode::Fire {
     let rel = pass
         .source
-        .split_once("slang_common/")
-        .map_or(pass.source.as_str(), |(_, rest)| rest);
+        .strip_prefix("vulkan/")
+        .or_else(|| pass.source.strip_prefix("wgpu/"))
+        .unwrap_or(pass.source.as_str());
     let tier = match pass.tier {
         1 => crate::kernels_slang::encode::Tier::Subgroup,
         2 => crate::kernels_slang::encode::Tier::Fp16,
@@ -350,7 +351,7 @@ impl LoadedGpuPacks {
         #[cfg(not(target_arch = "wasm32"))]
         let (slots, primitive_specs) = {
             let mut m = rustc_hash::FxHashMap::default();
-            for p in poem_compiler::kernels::builtin_patterns() {
+            for p in poem_compiler::kernels::builtin_patterns(target) {
                 m.entry(p.symbol.clone())
                     .or_insert_with(|| (p.ins.clone(), p.outs.clone(), p.attrs.clone()));
             }
@@ -2811,8 +2812,7 @@ mod tests {
         use std::process::Command;
 
         let slangc = crate::kernels_slang::synth::slangc_path();
-        let slang_root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/include/slang_common");
+        let kernels_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
 
         fn pass_gpu_abi(pass: &LaunchPass) -> (usize, usize) {
             let mut storage = 0usize;
@@ -3547,9 +3547,12 @@ mod tests {
                         fire.tier
                     );
                     if let Some(ref sc) = slangc {
+                        let slang_root = kernels_root.join(target);
                         let rel = pass
                             .source
-                            .trim_start_matches("../../include/slang_common/");
+                            .strip_prefix("vulkan/")
+                            .or_else(|| pass.source.strip_prefix("wgpu/"))
+                            .unwrap_or(pass.source.as_str());
                         let key = (
                             target.to_owned(),
                             rel.to_owned(),

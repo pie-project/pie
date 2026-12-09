@@ -1,12 +1,12 @@
 //! Declarative kernel pattern & backend optimization specifications (v6).
 //!
-//! Built-in `kernels/patterns/*.poem` and `kernels/<backend>/<domain>/<domain>.poem`
-//! are compiled at `cargo build` time into static Rust `PatternSpec` and
-//! `KernelSpec` tables — zero `.piepack`, zero `.star`, zero `DimExpr` AST, and
-//! zero Starlark runtime dependency on `wasm32`. On native targets,
-//! `configure(call, dev)` runs at model `load()` time to compute concrete
-//! template entry names, launch geometry, shared memory, Metal function
-//! constants, and `step_prepare` plans.
+//! Built-in `kernels/<backend>/**/*.poem` manifests (co-located `pattern_def`s
+//! and `kernel`/`optim` specs) are compiled at `cargo build` time into static
+//! Rust `PatternSpec` and `KernelSpec` tables — zero `.piepack`, zero `.star`,
+//! zero `DimExpr` AST, and zero Starlark runtime dependency on `wasm32`. On
+//! native targets, `configure(call, dev)` runs at model `load()` time to
+//! compute concrete template entry names, launch geometry, shared memory,
+//! Metal function constants, and `step_prepare` plans.
 
 use serde::{Deserialize, Serialize};
 
@@ -81,10 +81,10 @@ pub enum KernelStage {
     PostChain,
 }
 
-/// Shared algebraic pattern catalog entry (`kernels/patterns/*.star`).
+/// Per-backend algebraic fusion pattern entry (`kernels/<backend>/**/*.poem`).
 ///
-/// Written ONCE across all backends; defines canonical `BoundCall` slot order
-/// (`ins`, `outs`, `attrs`) and one or more traced [`PatternAlt`]s.
+/// Defines canonical `BoundCall` slot order (`ins`, `outs`, `attrs`) and one or
+/// more traced [`PatternAlt`]s for that backend's fusion rules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatternSpec {
     pub symbol: String,

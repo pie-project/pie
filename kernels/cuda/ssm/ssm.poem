@@ -1,6 +1,26 @@
 # CUDA SSM / Gated DeltaNet Manifest (`kernels/cuda/ssm/ssm.poem`).
 # Phase K3: Tier-1 NVRTC `fused.gdn_gates`.
 
+load("//lib/ssm.poem", "gdn_gates")
+
+W = 64
+
+def _pat_gdn_gates(p):
+    p.free("width")
+    p.free("widths")
+    gates = gdn_gates(
+        p.rows("ba", 2 * W), p.weight("dt_bias", [W]), p.weight("a_log", [W])
+    )
+    p.export("gates", gates)
+
+pattern_def(
+    symbol = "fused.gdn_gates",
+    patterns = [_pat_gdn_gates],
+    ins = ["ba", "dt_bias", "a_log"],
+    outs = ["gates"],
+    priority = 420,
+)
+
 def _gdn_gates(call, dev):
     v_heads = call.cols("ba") // 2
     if v_heads <= 0:

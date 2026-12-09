@@ -390,7 +390,7 @@ GROUPS = {
     "prim", "attn", "ssm", "linear", "elemwise", "conv", "gather", "sampling", "collective",
     "runtime",
 }
-SLANG_TREE = "kernels/include/slang_common"
+SLANG_TREES = ["kernels/vulkan", "kernels/wgpu"]
 SLANG_SRC = "crates/backend-gpu/src/kernels_slang"
 SLANG_HOSTS = [SLANG_SRC, "crates/backend-gpu/src/dispatch", "crates/backend-vulkan/src"]
 # The engines' Poem manifests pick entries too (a spec's configure names its
@@ -404,8 +404,8 @@ SLANG_ENTRY = re.compile(
 )
 
 
-def slang_tree():
-    tree = REPO / SLANG_TREE
+def slang_tree(tree_rel):
+    tree = REPO / tree_rel
     units = {}
     for path in sorted(tree.rglob("*.slang")):
         unit = path.relative_to(tree).with_suffix("").as_posix()
@@ -442,31 +442,34 @@ def slang_host(unit):
 
 
 def slang_checks():
-    units = slang_tree()
-    entries = {name for names in units.values() for name in names}
     findings = []
-    for unit in units:
-        if unit == "pie_layout":
-            continue
-        group = unit.split("/")[0]
-        if "/" not in unit or group not in GROUPS:
-            findings.append(f"{SLANG_TREE}/{unit}.slang: `{group}` is not one of the convention's groups")
-        elif group != "prim" and slang_host(unit) is None:
-            findings.append(f"{SLANG_TREE}/{unit}.slang: no host module at {SLANG_SRC}/{unit}.rs")
-        elif group != "prim":
-            host = slang_host(unit).relative_to(REPO / SLANG_SRC).as_posix()
-            for tests in SLANG_TESTS:
-                if not (REPO / tests / host).exists():
-                    findings.append(f"{SLANG_SRC}/{host}: no test at {tests}/{host}")
+    all_units = {}
+    for tree_rel in SLANG_TREES:
+        units = slang_tree(tree_rel)
+        for unit, names in units.items():
+            all_units.setdefault(unit, []).extend(n for n in names if n not in all_units.get(unit, []))
+            if unit == "pie_layout":
+                continue
+            group = unit.split("/")[0]
+            if "/" not in unit or group not in GROUPS:
+                findings.append(f"{tree_rel}/{unit}.slang: `{group}` is not one of the convention's groups")
+            elif group != "prim" and slang_host(unit) is None:
+                findings.append(f"{tree_rel}/{unit}.slang: no host module at {SLANG_SRC}/{unit}.rs")
+            elif group != "prim":
+                host = slang_host(unit).relative_to(REPO / SLANG_SRC).as_posix()
+                for tests in SLANG_TESTS:
+                    if not (REPO / tests / host).exists():
+                        findings.append(f"{SLANG_SRC}/{host}: no test at {tests}/{host}")
+    entries = {name for names in all_units.values() for name in names}
     patterns = []
     for root in SLANG_HOSTS:
         for path in sorted((REPO / root).rglob("*.rs")):
             text = path.read_text()
             rel = path.relative_to(REPO)
             for m in SLANG_UNIT.finditer(text):
-                if m.group(1)[: -len(".slang")] not in units:
+                if m.group(1)[: -len(".slang")] not in all_units:
                     line = text.count("\n", 0, m.start()) + 1
-                    findings.append(f"{rel}:{line}: `{m.group(1)}` is no unit under {SLANG_TREE}")
+                    findings.append(f"{rel}:{line}: `{m.group(1)}` is no unit under {SLANG_TREES}")
             for m in SLANG_ENTRY.finditer(text):
                 pattern = slang_pattern(m.group(1))
                 if pattern is None:
@@ -483,11 +486,12 @@ def slang_checks():
                 pattern = slang_pattern(m.group(1))
                 if pattern is not None:
                     patterns.append(pattern)
-    for unit, names in units.items():
-        for name in names:
-            plain = re.sub(r"_(chunked|committed)_snap", r"_\1", name, count=1)
-            if not any(p.fullmatch(name) or p.fullmatch(plain) for p in patterns):
-                findings.append(f"{SLANG_TREE}/{unit}.slang: `{name}` is named by no host code")
+    for tree_rel in SLANG_TREES:
+        for unit, names in slang_tree(tree_rel).items():
+            for name in names:
+                plain = re.sub(r"_(chunked|committed)_snap", r"_\1", name, count=1)
+                if not any(p.fullmatch(name) or p.fullmatch(plain) for p in patterns):
+                    findings.append(f"{tree_rel}/{unit}.slang: `{name}` is named by no host code")
     return findings
 
 

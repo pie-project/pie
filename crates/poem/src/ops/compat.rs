@@ -3,8 +3,8 @@
 //!
 //! These are intentionally NOT declared in `ops/{attn,elemwise,linear,ssm}.rs`
 //! and are therefore NOT bound into Starlark (`ops.*`). All `.poem` models and
-//! `kernels/patterns/*.star` patterns express these composites purely in
-//! Starlark via `load("//lib/...", ...)`.
+//! `kernels/<backend>/**/*.poem` fusion patterns express these composites purely
+//! in Starlark via `load("//lib/...", ...)`.
 
 pub(crate) mod elemwise {
     use crate::declare::Weight;

@@ -1,5 +1,5 @@
 //! Verifies that every composite helper in `models/lib/*.poem` anchors to its
-//! expected `fused.*` cover in `kernels/patterns/*.poem`, and that key catalog
+//! expected `fused.*` cover in `kernels/<backend>/**/*.poem`, and that key catalog
 //! deployments have compact covered node counts with zero uncovered composite
 //! reductions/norms/gates.
 

@@ -950,7 +950,7 @@ optim(
         );
         assert_eq!(trace.nodes.len(), 5);
         let catalog = CompiledCatalog::compile(
-            crate::kernels::builtin_patterns().to_vec(),
+            crate::kernels::builtin_patterns("cuda").to_vec(),
             crate::kernels::builtin_specs("cuda").to_vec(),
         );
         let fused = annotate_specs(trace, &catalog, &BTreeMap::new());

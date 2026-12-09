@@ -2,6 +2,48 @@
 # Direct Tier-1 primitive dispatch for `linear.{moe_combine,group_routes}`,
 # enforcing WebGPU's storage-buffer and workgroup-memory limits.
 
+load("//lib/elemwise.poem", "residual_add")
+
+W = 64
+
+def _pat_lora_shrink_expand(scaled, residual, flip_add):
+    def trace(p):
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        bank_a = p.adapter_weight("bank_a", [W, W])
+        bank_b = p.adapter_weight("bank_b", [W, W])
+        h = ops.linear.matmul(x, bank_a)
+        p.name("h", h)
+        delta = ops.linear.matmul(h, bank_b)
+        p.name("delta", delta)
+        if scaled:
+            delta = ops.elemwise.scale(p.f32("scaling"), delta)
+            p.name("scaled", delta)
+        if residual:
+            y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)
+        else:
+            y_out = ops.elemwise.add(y, delta) if flip_add else ops.elemwise.add(delta, y)
+        p.export("y_out", y_out)
+    return trace
+
+pattern_def(
+    symbol = "fused.lora_shrink_expand",
+    patterns = [
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = True),
+    ],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    priority = 620,
+)
+
 WGPU_MAX_WORKGROUP_MEM = 16384
 
 def _wgpu_ok(dev, bufs, smem):
@@ -23,7 +65,7 @@ def _wgpu_moe_combine(call, dev):
         return None
     words = (width * y_rows + 1) // 2
     return launch(
-        source = "../../include/slang_common/linear/moe/combine.slang",
+        source = "linear/moe/combine.slang",
         entry = "linear_moe_combine_weighted_sum_bf16",
         grid = [(words + 255) // 256, 1, 1],
         block = [256, 1, 1],
@@ -53,7 +95,7 @@ def _wgpu_group_routes(call, dev):
     if groups <= 0 or rows <= 0 or call.cols("routes") != groups:
         return None
     return launch(
-        source = "../../include/slang_common/linear/moe/route.slang",
+        source = "linear/moe/route.slang",
         entry = "linear_moe_route_group_routes",
         grid = [(groups + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -91,7 +133,7 @@ def _wgpu_moe_route(call, dev):
         renorm = 1 if call.attr("renormalize", False) else 0
         scaling = call.attr("scaling", 1.0)
         return launch(
-            source = "../../include/slang_common/linear/moe/route.slang",
+            source = "linear/moe/route.slang",
             entry = "linear_moe_route_hash_bf16",
             grid = [(rows + 255) // 256, 1, 1],
             block = [256, 1, 1],
@@ -105,7 +147,7 @@ def _wgpu_moe_route(call, dev):
             if not _wgpu_ok(dev, 4, 4096):
                 return None
             return launch(
-                source = "../../include/slang_common/linear/moe/route.slang",
+                source = "linear/moe/route.slang",
                 entry = "linear_moe_route_topk_softmax_scaled_bf16",
                 grid = [1, rows, 1],
                 block = [256, 1, 1],
@@ -115,7 +157,7 @@ def _wgpu_moe_route(call, dev):
         if not _wgpu_ok(dev, 3, 4096):
             return None
         return launch(
-            source = "../../include/slang_common/linear/moe/route.slang",
+            source = "linear/moe/route.slang",
             entry = "linear_moe_route_topk_softmax_bf16",
             grid = [1, rows, 1],
             block = [256, 1, 1],
@@ -129,7 +171,7 @@ def _wgpu_moe_route(call, dev):
             if not _wgpu_ok(dev, 4, 4096) or call.dtype("bias") != dtype.f32:
                 return None
             return launch(
-                source = "../../include/slang_common/linear/moe/route.slang",
+                source = "linear/moe/route.slang",
                 entry = "linear_moe_route_topk_sigmoid_biased_bf16",
                 grid = [1, rows, 1],
                 block = [256, 1, 1],
@@ -139,7 +181,7 @@ def _wgpu_moe_route(call, dev):
         if not _wgpu_ok(dev, 3, 4096):
             return None
         return launch(
-            source = "../../include/slang_common/linear/moe/route.slang",
+            source = "linear/moe/route.slang",
             entry = "linear_moe_route_topk_sigmoid_bf16",
             grid = [1, rows, 1],
             block = [256, 1, 1],
@@ -152,7 +194,7 @@ def _wgpu_moe_route(call, dev):
         r_flag = 0 if kind == "predict" else renorm
         s_val = 1.0 if kind == "predict" else scaling
         return launch(
-            source = "../../include/slang_common/linear/moe/route.slang",
+            source = "linear/moe/route.slang",
             entry = "linear_moe_route_topk_sqrt_softplus_bf16",
             grid = [1, rows, 1],
             block = [256, 1, 1],
@@ -189,7 +231,7 @@ def _wgpu_lora_shrink_expand(call, dev):
         return None
     scaling = call.attr("scaling", 1.0)
     return launch(
-        source = "../../include/slang_common/linear/lora.slang",
+        source = "linear/lora.slang",
         entry = "linear_lora_correct_bf16",
         tier = "baseline",
         grid = [1, rows, 1],
@@ -246,7 +288,7 @@ def _wgpu_matmul(call, dev):
             bn = 32 if (n % 32 == 0 and (n // 32) * ((m + bm - 1) // bm) >= 32) else 16
             if m % bm == 0:
                 return launch(
-                    source = "../../include/slang_common/linear/qmm_quad.slang",
+                    source = "linear/qmm_quad.slang",
                     entry = "linear_qmm_quad_bf16_gs_{}_b_{}_bm_{}_bn_{}".format(group, bits, bm, bn),
                     grid = [(n + bn - 1) // bn, m // bm, 1],
                     block = [32, 2, 2],
@@ -259,7 +301,7 @@ def _wgpu_matmul(call, dev):
             return None
         suf = "" if vecs == 4 else "_v{}".format(vecs)
         return launch(
-            source = "../../include/slang_common/linear/qmv.slang",
+            source = "linear/qmv.slang",
             entry = "linear_qmv_bf16_gs_{}_b_{}{}".format(group, bits, suf),
             grid = [(n + 7) // 8, (m + vecs - 1) // vecs, 1],
             block = [32, 4, 1],
@@ -277,7 +319,7 @@ def _wgpu_matmul(call, dev):
             slices = 2
         s_tag = "_s4" if slices == 4 else ""
         return launch(
-            source = "../../include/slang_common/linear/kquant.slang",
+            source = "linear/kquant.slang",
             entry = "linear_kquant{}_{}_bf16".format(s_tag, scheme),
             tier = "baseline",
             grid = [(n + 2 * slices - 1) // (2 * slices), m, 1],
@@ -293,7 +335,7 @@ def _wgpu_matmul(call, dev):
             for s in range(1, 9):
                 if n == 2 * s + s * s or n == s:
                     return launch(
-                        source = "../../include/slang_common/elemwise/hc_project.slang",
+                        source = "elemwise/hc_project.slang",
                         entry = "elemwise_hc_project_f32",
                         grid = [m * n, 1, 1],
                         block = [256, 1, 1],
@@ -307,7 +349,7 @@ def _wgpu_matmul(call, dev):
         else:
             return None
         return launch(
-            source = "../../include/slang_common/linear/gemm_lane.slang",
+            source = "linear/gemm_lane.slang",
             entry = lane_entry,
             grid = [(n + 63) // 64, (m + 3) // 4, 1],
             block = [64, 4, 1],
@@ -330,7 +372,7 @@ def _wgpu_matmul(call, dev):
             entry = "linear_gemm_pairs_gemv_v16_bf16"
         tier = "subgroup" if call.tuning("has_subgroup", False) else "baseline"
         return launch(
-            source = "../../include/slang_common/linear/gemm_pairs.slang",
+            source = "linear/gemm_pairs.slang",
             entry = entry,
             tier = tier,
             grid = [1, (n + 7) // 8, (m + vr - 1) // vr],
@@ -342,7 +384,7 @@ def _wgpu_matmul(call, dev):
         if not _wgpu_ok(dev, 3, 8192):
             return None
         return launch(
-            source = "../../include/slang_common/linear/gemm_pairs.slang",
+            source = "linear/gemm_pairs.slang",
             entry = "linear_gemm_pairs_tiled_bm_16_bf16",
             grid = [(n + 63) // 64, (m + 15) // 16, 1],
             block = [16, 16, 1],
@@ -352,7 +394,7 @@ def _wgpu_matmul(call, dev):
     if not _wgpu_ok(dev, 3, 16384):
         return None
     return launch(
-        source = "../../include/slang_common/linear/gemm_pairs.slang",
+        source = "linear/gemm_pairs.slang",
         entry = "linear_gemm_pairs_tiled_bf16",
         grid = [(n + 63) // 64, (m + 63) // 64, 1],
         block = [16, 16, 1],

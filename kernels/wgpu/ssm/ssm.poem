@@ -2,6 +2,27 @@
 # Enforces <= 8 storage buffers (with `.s1` one-segment pool builds) and <= 16 KB workgroup shared memory.
 
 # 1. fused.gdn_gates (4 storage buffers)
+
+load("//lib/ssm.poem", "gdn_gates")
+
+W = 64
+
+def _pat_gdn_gates(p):
+    p.free("width")
+    p.free("widths")
+    gates = gdn_gates(
+        p.rows("ba", 2 * W), p.weight("dt_bias", [W]), p.weight("a_log", [W])
+    )
+    p.export("gates", gates)
+
+pattern_def(
+    symbol = "fused.gdn_gates",
+    patterns = [_pat_gdn_gates],
+    ins = ["ba", "dt_bias", "a_log"],
+    outs = ["gates"],
+    priority = 420,
+)
+
 def _wgpu_gdn_gates(call, dev):
     if dev.max_storage_buffers < 4:
         return None
@@ -10,7 +31,7 @@ def _wgpu_gdn_gates(call, dev):
         return None
     v_heads = total // 2
     return launch(
-        source = "../../include/slang_common/ssm/gdn_prep.slang",
+        source = "ssm/gdn_prep.slang",
         entry = "ssm_gdn_prep_bf16",
         grid = [(v_heads + 255) // 256, call.bucket_rows, 1],
         block = [256, 1, 1],
@@ -61,7 +82,7 @@ def _wgpu_causal_conv1d(call, dev):
         if lanes <= 0:
             return None
         return launch(
-            source = "../../include/slang_common/ssm/conv1d.slang",
+            source = "ssm/conv1d.slang",
             entry = "ssm_conv1d_chunked_bf16",
             grid = [gx, lanes, 1],
             block = [128, 1, 1],
@@ -73,7 +94,7 @@ def _wgpu_causal_conv1d(call, dev):
             ],
         )
     return launch(
-        source = "../../include/slang_common/ssm/conv1d.slang",
+        source = "ssm/conv1d.slang",
         entry = "ssm_conv1d_bf16",
         grid = [gx, rows, 1],
         block = [128, 1, 1],
@@ -129,7 +150,7 @@ def _wgpu_gated_delta(call, dev):
         use_reg = regs_shape and rows >= reg_min
         entry = "ssm_gdn_recurrent_chunked_r128_bf16" if use_reg else "ssm_gdn_recurrent_chunked_bf16"
         return launch(
-            source = "../../include/slang_common/ssm/gdn_recurrent.slang",
+            source = "ssm/gdn_recurrent.slang",
             entry = entry,
             grid = [1, v_heads, lanes],
             block = [128, 1, 1],
@@ -143,7 +164,7 @@ def _wgpu_gated_delta(call, dev):
         )
     entry = "ssm_gdn_recurrent_r128_bf16" if regs_shape else "ssm_gdn_recurrent_bf16"
     return launch(
-        source = "../../include/slang_common/ssm/gdn_recurrent.slang",
+        source = "ssm/gdn_recurrent.slang",
         entry = entry,
         grid = [1, v_heads, rows],
         block = [128, 1, 1],
@@ -188,7 +209,7 @@ def _wgpu_kda(call, dev):
     piece_first = call.tuning("state_piece_first", 0)
     piece_atoms = call.tuning("state_piece_atoms", 65535)
     return launch(
-        source = "../../include/slang_common/ssm/kda.slang",
+        source = "ssm/kda.slang",
         entry = "ssm_kda_bf16",
         grid = [1, heads, rows],
         block = [128, 1, 1],

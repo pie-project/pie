@@ -1,6 +1,234 @@
 # ROCm Linear Kernel Manifest (`kernels/rocm/linear/linear.poem`).
 # Composes hipBLASLt (`blas_gemm`) + hiprtc epilogues and macro LoRA / MoE kernels.
 
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
+
+W = 64
+
+def _norm(p, x, wname, plus_one):
+    w = p.weight(wname, [W])
+    eps = p.any_f32()
+    if plus_one:
+        return rmsnorm_plus_one(x, w, eps)
+    return rmsnorm(x, w, eps)
+
+def _pat_residual_add_rmsnorm_matmul(plus_one):
+    def trace(p):
+        p.free("value")
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+        z = ops.linear.matmul(out, p.weight("w", [W, W]))
+        p.export("z", z)
+    return trace
+
+def _pat_residual_add_rmsnorm_mlp(plus_one, act = None):
+    act = act if act != None else gating.swiglu()
+    def trace(p):
+        p.free("value")
+        p.free("width")
+        p.free("widths")
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+        packed = ops.linear.matmul(out, p.weight("gate_up", [2 * W, W]))
+        p.name("packed", packed)
+        h = glu(packed, act, W, None, None, None)
+        p.name("h", h)
+        z = ops.linear.matmul(h, p.weight("down", [W, W]))
+        p.export("z", z)
+    return trace
+
+def _pat_rmsnorm_residual_add_rmsnorm_mlp(plus_one, act):
+    def trace(p):
+        p.free("value")
+        p.free("width")
+        p.free("widths")
+        t = rmsnorm(p.rows("x", W), p.weight("pre_weight", [W]), 1e-5)
+        p.export("t", t)
+        y_out = residual_add(t, p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+        packed = ops.linear.matmul(out, p.weight("gate_up", [2 * W, W]))
+        p.name("packed", packed)
+        h = glu(packed, act, W, None, None, None)
+        p.name("h", h)
+        z = ops.linear.matmul(h, p.weight("down", [W, W]))
+        p.export("z", z)
+    return trace
+
+def _pat_matmul_swiglu_matmul(p):
+    p.free("width")
+    p.free("widths")
+    packed = ops.linear.matmul(p.rows("act", W), p.weight("gate_up", [2 * W, W]))
+    p.name("packed", packed)
+    h = glu(packed, gating.swiglu(), W, None, None, None)
+    p.name("h", h)
+    y = ops.linear.matmul(h, p.weight("down", [W, W]))
+    p.export("y", y)
+
+def _pat_matmul_glu(act):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        packed = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
+        p.name("packed", packed)
+        y = glu(packed, act, W, None, None, None)
+        p.export("y", y)
+    return trace
+
+def _pat_matmul_softcap(p):
+    y = ops.linear.lm_head(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    scaled = ops.elemwise.scale(p.f32("inv_cap"), y)
+    p.name("scaled", scaled)
+    t = ops.elemwise.tanh(scaled)
+    p.name("tanh", t)
+    y_out = ops.elemwise.scale(p.f32("cap"), t)
+    p.export("y_out", y_out)
+
+def _pat_matmul_bias(p):
+    y = ops.linear.matmul(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    y_out = add_bias(p.weight("bias", [W]), y)
+    p.export("y_out", y_out)
+
+def _pat_lora_shrink_expand(scaled, residual, flip_add):
+    def trace(p):
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        bank_a = p.adapter_weight("bank_a", [W, W])
+        bank_b = p.adapter_weight("bank_b", [W, W])
+        h = ops.linear.matmul(x, bank_a)
+        p.name("h", h)
+        delta = ops.linear.matmul(h, bank_b)
+        p.name("delta", delta)
+        if scaled:
+            delta = ops.elemwise.scale(p.f32("scaling"), delta)
+            p.name("scaled", delta)
+        if residual:
+            y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)
+        else:
+            y_out = ops.elemwise.add(y, delta) if flip_add else ops.elemwise.add(delta, y)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_moe_bias_sum(p):
+    p.free("vocab")
+    x = p.rows("x", W)
+    bias = p.weight("bias", [W, W])
+    routes = p.tensor("routes", ["tokens", W], dtype.i32)
+    weights = p.tensor("weights", ["tokens", W], dtype.f32)
+    p.export("y", moe_bias_sum(x, bias, routes, weights))
+
+pattern_def(
+    symbol = "fused.matmul_bias",
+    patterns = [_pat_matmul_bias],
+    ins = ["act", "w", "bias"],
+    outs = ["y_out"],
+    attrs = ["quant"],
+    priority = 440,
+)
+
+pattern_def(
+    symbol = "fused.matmul_glu",
+    form = "geglu_tanh",
+    patterns = [_pat_matmul_glu(gating.geglu_tanh())],
+    ins = ["act", "w"],
+    outs = ["y"],
+    priority = 590,
+)
+
+pattern_def(
+    symbol = "fused.matmul_softcap",
+    patterns = [_pat_matmul_softcap],
+    ins = ["act", "w"],
+    outs = ["y_out"],
+    attrs = ["cap", "quant"],
+    priority = 540,
+)
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm_matmul",
+    patterns = [_pat_residual_add_rmsnorm_matmul(False), _pat_residual_add_rmsnorm_matmul(True)],
+    ins = ["x", "y", "weight", "w", "in_s", "sc"],
+    outs = ["y_out", "out", "z"],
+    attrs = ["plus_one", "eps", "quant"],
+    priority = 390,
+)
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
+    # Alts 2 and 3 gate by GEGLU (Gemma's MLP); `act` names the gating.
+    # The symbol keeps its swiglu name for this PR (a rename touches every
+    # backend's manifest).
+    patterns = [
+        _pat_residual_add_rmsnorm_mlp(False),
+        _pat_residual_add_rmsnorm_mlp(True),
+        _pat_residual_add_rmsnorm_mlp(False, gating.geglu_tanh()),
+        _pat_residual_add_rmsnorm_mlp(True, gating.geglu_tanh()),
+    ],
+    ins = ["x", "y", "weight", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["y_out", "out", "z"],
+    attrs = ["plus_one", "eps", "intermediate", "gu_quant", "dn_quant", "act"],
+    priority = 610,
+)
+
+pattern_def(
+    symbol = "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
+    patterns = [
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(False, gating.swiglu()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(True, gating.swiglu()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(False, gating.geglu_tanh()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(True, gating.geglu_tanh()),
+    ],
+    ins = ["x", "y", "pre_weight", "weight", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["t", "y_out", "out", "z"],
+    attrs = ["pre_eps", "plus_one", "eps", "intermediate", "gu_quant", "dn_quant", "act"],
+    priority = 615,
+)
+
+pattern_def(
+    symbol = "fused.matmul_swiglu_matmul",
+    patterns = [_pat_matmul_swiglu_matmul],
+    ins = ["act", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["y"],
+    attrs = ["intermediate", "gu_quant", "dn_quant"],
+    priority = 600,
+)
+
+pattern_def(
+    symbol = "fused.lora_shrink_expand",
+    patterns = [
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = True),
+    ],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    priority = 620,
+)
+
+pattern_def(
+    symbol = "fused.moe_bias_sum",
+    patterns = [_pat_moe_bias_sum],
+    ins = ["x", "bias", "routes", "weights"],
+    outs = ["y"],
+    priority = 50,
+)
+
 def _hip_block(width):
     return 64 if width <= 64 else (128 if width <= 128 else 256)
 

@@ -402,7 +402,7 @@ pub fn run_offline_recipe_build(dir: &Path) -> Result<&'static str> {
 /// Verifies all `.star` patterns, backend `optim.star` manifests, binary
 /// payloads, and Layer-2 `.so` C-ABI vtables inside `dir`.
 pub fn verify_pack_dir(dir: &Path, target: &str) -> Result<usize> {
-    let mut patterns = poem_compiler::kernels::builtin_patterns().to_vec();
+    let mut patterns = poem_compiler::kernels::builtin_patterns(target).to_vec();
     let mut specs = poem_compiler::kernels::builtin_specs(target).to_vec();
     let before_hashes: BTreeMap<(String, String), [u8; 32]> = specs
         .iter()
@@ -494,7 +494,7 @@ pub fn tune_and_write_lock(
         .map(|s| ((s.symbol.clone(), s.form.clone()), s))
         .collect();
 
-    let mut patterns = poem_compiler::kernels::builtin_patterns().to_vec();
+    let mut patterns = poem_compiler::kernels::builtin_patterns(target).to_vec();
     let mut specs = baseline.to_vec();
     if let Some(d) = dir {
         poem_compiler::kernels::try_overlay_user_dir(d, target, &mut patterns, &mut specs)

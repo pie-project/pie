@@ -1,6 +1,53 @@
 # Vulkan SPIR-V Attention Kernel Manifest (`kernels/vulkan/attn/attn.poem`).
 # Aligned 1:1 with compiled Slang entrypoints, storage bindings, and `Params` uniform layouts
-# in `kernels/include/slang_common/` (`crates/backend-gpu/src/kernels_slang/`).
+# in `kernels/vulkan/` (`crates/backend-gpu/src/kernels_slang/`).
+
+load("//lib/norm.poem", "rmsnorm")
+
+W = 64
+
+def _pat_mla_latents(p):
+    p.free("width")
+    p.free("widths")
+    p.free("value")
+    kv_c_raw, k_pe = ops.gather.split_cols(p.rows("kv_a", 2 * W), W)
+    p.name("kv_c_raw", kv_c_raw)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    p.export("kv_c", kv_c)
+    p.export("k_pe", k_pe)
+
+def _pat_mla_latents_rope(p):
+    p.free("width")
+    p.free("widths")
+    p.free("value")
+    p.free("span")
+    kv_c_raw, k_pe_raw = ops.gather.split_cols(p.rows("kv_a", 2 * W), W)
+    p.name("kv_c_raw", kv_c_raw)
+    p.name("k_pe_raw", k_pe_raw)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    d = p.u32("rope_dim")
+    k_pe = ops.elemwise.rope(
+        k_pe_raw, p.indices("positions"), d, p.f32("theta"), rotary.partial(d, span = W // 2)
+    )
+    p.export("kv_c", kv_c)
+    p.export("k_pe", k_pe)
+
+pattern_def(
+    symbol = "fused.mla_latents",
+    patterns = [_pat_mla_latents],
+    ins = ["kv_a", "weight"],
+    outs = ["kv_c", "k_pe"],
+    attrs = ["kv_lora_rank", "eps"],
+    priority = 510,
+)
+
+pattern_def(
+    symbol = "fused.mla_latents_rope",
+    patterns = [_pat_mla_latents_rope],
+    ins = ["kv_a", "weight", "positions"],
+    outs = ["kv_c", "k_pe"],
+    priority = 520,
+)
 
 def _vk_attn_log2(x):
     e = 0.0
@@ -27,7 +74,7 @@ def _vk_mla_latents(call, dev):
     if rank <= 0 or rank % 2 != 0 or total % 2 != 0 or rope % 2 != 0 or total < rank + rope:
         return None
     return launch(
-        source = "../../include/slang_common/attn/mla.slang",
+        source = "attn/mla.slang",
         entry = "attn_mla_latents_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
@@ -64,7 +111,7 @@ def _vk_mla_latents_rope(call, dev):
     gx = (lanes_x + 63) // 64
     return plan(passes = [
         launch(
-            source = "../../include/slang_common/attn/mla.slang",
+            source = "attn/mla.slang",
             entry = "attn_mla_latents_bf16",
             grid = [rows, 1, 1],
             block = [256, 1, 1],
@@ -72,7 +119,7 @@ def _vk_mla_latents_rope(call, dev):
             args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), i32_val(rank), i32_val(rope), i32_val(total), call.attr("eps", 1e-6)],
         ),
         launch(
-            source = "../../include/slang_common/elemwise/rope.slang",
+            source = "elemwise/rope.slang",
             entry = "elemwise_rope_neox_bf16",
             grid = [gx, 1, rows],
             block = [64, 1, 1],
@@ -103,7 +150,7 @@ def _vk_mla_absorb_q(call, dev):
         return None
     pairs = rank // 2
     return launch(
-        source = "../../include/slang_common/attn/mla.slang",
+        source = "attn/mla.slang",
         entry = "attn_mla_absorb_q_bf16",
         grid = [(pairs + 63) // 64, heads, rows],
         block = [64, 1, 1],
@@ -133,7 +180,7 @@ def _vk_mla_absorb_out(call, dev):
         return None
     pairs = v_dim // 2
     return launch(
-        source = "../../include/slang_common/attn/mla.slang",
+        source = "attn/mla.slang",
         entry = "attn_mla_absorb_out_bf16",
         grid = [(pairs + 63) // 64, heads, rows],
         block = [64, 1, 1],
@@ -170,7 +217,7 @@ def _vk_attn_dense(call, dev):
         return None
     stamp = 64 if head_dim <= 64 else (128 if head_dim <= 128 else 256)
     return launch(
-        source = "../../include/slang_common/attn/dense.slang",
+        source = "attn/dense.slang",
         entry = "attn_dense_bf16_d_{}".format(stamp),
         grid = [q_heads, rows, 1],
         block = [128, 1, 1],
@@ -224,7 +271,7 @@ def _vk_attn_ragged(call, dev):
     args = [IN("q", offset = False), IN("k", offset = False), IN("v", offset = False), OUT("o", offset = False), IN("q_indptr", offset = False), kv_arg, i32_val(segments), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 1 if self_kv else 0]
     if dt == dtype.bf16 and (head_dim == 64 or head_dim == 128):
         return launch(
-            source = "../../include/slang_common/attn/dense_tiled.slang",
+            source = "attn/dense_tiled.slang",
             entry = "attn_dense_tiled_ragged_bf16_d_{}".format(head_dim),
             grid = [q_heads, (rows + 31) // 32, 1],
             block = [128, 1, 1],
@@ -234,7 +281,7 @@ def _vk_attn_ragged(call, dev):
     stamp = 64 if head_dim <= 64 else (128 if head_dim <= 128 else 256)
     dt_tag = "bf16" if dt == dtype.bf16 else "f32"
     return launch(
-        source = "../../include/slang_common/attn/dense.slang",
+        source = "attn/dense.slang",
         entry = "attn_dense_ragged_{}_d_{}".format(dt_tag, stamp),
         grid = [q_heads, rows, 1],
         block = [128, 1, 1],
@@ -272,7 +319,7 @@ def _vk_attn_voxel(call, dev):
     span = rows if rows <= 65535 else 32768
     gy = (rows + span - 1) // span
     return launch(
-        source = "../../include/slang_common/attn/voxel.slang",
+        source = "attn/voxel.slang",
         entry = "attn_voxel_bf16_c_{}".format(c_max),
         grid = [span, gy, 1],
         block = [128, 1, 1],
@@ -299,7 +346,7 @@ def _vk_attn_pool_boundary(call, dev):
     if rows <= 0 or ratio <= 0:
         return None
     return launch(
-        source = "../../include/slang_common/attn/pool.slang",
+        source = "attn/pool.slang",
         entry = "attn_pool_boundary",
         grid = [(rows + 127) // 128, 1, 1],
         block = [128, 1, 1],
@@ -339,7 +386,7 @@ def _vk_attn_kv_append(call, dev):
     entry = "attn_kv_append_shared_bf16" if shared else "attn_kv_append_bf16"
     v_arg = NULL_PTR if shared else (IN("v") if call.has("v") else IN("k"))
     return launch(
-        source = "../../include/slang_common/attn/kv_append.slang",
+        source = "attn/kv_append.slang",
         entry = entry,
         grid = [((head_dim // 2) + 63) // 64, heads, rows],
         block = [64, 1, 1],
@@ -386,7 +433,7 @@ def _vk_attn_mla_kv_append(call, dev):
         v_stride = k_stride
         k_pe_arg = NULL_PTR
     return launch(
-        source = "../../include/slang_common/attn/mla.slang",
+        source = "attn/mla.slang",
         entry = "attn_mla_kv_append_bf16",
         grid = [((width // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -424,7 +471,7 @@ def _vk_attn_index_block_mean(call, dev):
     k_origin = call.tuning("pool_origin0", 0)
     k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
     return launch(
-        source = "../../include/slang_common/attn/pool.slang",
+        source = "attn/pool.slang",
         entry = "attn_pool_block_mean_bf16",
         grid = [((head_dim // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
@@ -489,7 +536,7 @@ def _vk_attn_mla_paged(call, dev):
         if call.dtype("selection") != dtype.i32 or call.rows("selection") != rows or call.cols("selection") <= 0:
             return None
         return launch(
-            source = "../../include/slang_common/attn/mla.slang",
+            source = "attn/mla.slang",
             entry = "attn_mla_paged_selected_bf16",
             grid = [heads, rows, 1],
             block = [32, 1, 1],
@@ -497,7 +544,7 @@ def _vk_attn_mla_paged(call, dev):
             args = base_args + [IN("selection"), i32_val(call.cols("selection")), POOL_SEGMENTS("kv", mutable = False)],
         )
     return launch(
-        source = "../../include/slang_common/attn/mla.slang",
+        source = "attn/mla.slang",
         entry = "attn_mla_paged_bf16",
         grid = [heads, rows, 1],
         block = [32, 1, 1],

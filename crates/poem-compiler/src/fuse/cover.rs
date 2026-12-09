@@ -645,45 +645,6 @@ mod tests {
         assert_eq!(compiled.arena.placements[h_val.0 as usize].bytes(), 0);
     }
 
-    struct LayerNormCastModel;
-
-    impl ForwardHybrid for LayerNormCastModel {
-        fn states(&self) -> StateRows {
-            StateRows::new()
-        }
-
-        fn forward(&self, inputs: Input) {
-            let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
-            let w = Weight::sym("ln.weight", [64], Dtype::Bf16);
-            let b = Weight::sym("ln.bias", [64], Dtype::Bf16);
-            // Mirrors `models/lib/norm.poem:_layernorm_inner`: 1D weight/bias cast
-            // to f32 (`Def::Op` intermediates with shape `[Const(64)]`) read by
-            // row-wise ops over `[Tokens, 64]`.
-            let xf = ops::elemwise::cast(&x, Dtype::F32);
-            let wf = ops::elemwise::cast(&ops::elemwise::weight_val(&x, &w), Dtype::F32);
-            let bf = ops::elemwise::cast(&ops::elemwise::weight_val(&x, &b), Dtype::F32);
-            let mean = ops::elemwise::mul_scalar(
-                1.0 / 64.0,
-                &ops::elemwise::reduce_sum(&xf, poem_ir::ReduceAxis::Row),
-            );
-            let centered = ops::elemwise::sub(&xf, &mean);
-            let var = ops::elemwise::mul_scalar(
-                1.0 / 64.0,
-                &ops::elemwise::reduce_sum(
-                    &ops::elemwise::mul(&centered, &centered),
-                    poem_ir::ReduceAxis::Row,
-                ),
-            );
-            let eps = ops::elemwise::fill(&var, 1e-5);
-            let inv = ops::elemwise::rsqrt(&ops::elemwise::add(&var, &eps));
-            let normed = ops::elemwise::mul(&centered, &inv);
-            let scaled = ops::elemwise::mul(&normed, &wf);
-            let shifted = ops::elemwise::add(&scaled, &bf);
-            let out = ops::elemwise::cast(&shifted, Dtype::Bf16);
-            poem::output("out", &out, None);
-        }
-    }
-
     #[test]
     fn nested_laminar_covers_preserve_parent_and_child_spans() {
         // 3 ops: 0 -> 1 -> 2, attach parent Cover(0..3) and child Cover(0..2).

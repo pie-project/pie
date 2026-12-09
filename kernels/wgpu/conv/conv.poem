@@ -25,7 +25,7 @@ def _wgpu_conv_grid(call, dev):
     if clips <= 0 or call.cols("grid") != 4 or call.rows("y") != clips or call.cols("y") != 4:
         return None
     return launch(
-        source = "../../include/slang_common/conv/rule.slang",
+        source = "conv/rule.slang",
         entry = "conv_rule",
         grid = [1, 1, 1],
         block = [1, 1, 1],
@@ -74,7 +74,7 @@ def _wgpu_conv_cells(call, dev):
     if clips <= 0 or call.cols("tgrid") != 4 or y_rows <= 0 or y_w != want_w:
         return None
     return launch(
-        source = "../../include/slang_common/conv/cells.slang",
+        source = "conv/cells.slang",
         entry = "conv_cells_rows",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],
@@ -118,7 +118,7 @@ def _wgpu_conv_upsample(call, dev):
         return None
     g, span = _wgpu_row_grid((y_w + 1) // 2, y_rows, 256)
     return launch(
-        source = "../../include/slang_common/conv/resample.slang",
+        source = "conv/resample.slang",
         entry = "conv_resample_upsample_{}".format(suf),
         grid = g,
         block = [256, 1, 1],
@@ -177,7 +177,7 @@ def _wgpu_conv_shuffle(call, dev):
         return None
     g, span = _wgpu_row_grid((y_w + 1) // 2, y_rows, 256)
     return launch(
-        source = "../../include/slang_common/conv/resample.slang",
+        source = "conv/resample.slang",
         entry = "conv_resample_shuffle_{}".format(suf),
         grid = g,
         block = [256, 1, 1],
@@ -250,7 +250,7 @@ def _wgpu_conv_unshuffle(call, dev):
         return None
     g, span = _wgpu_row_grid((y_w + 1) // 2, y_rows, 256)
     return launch(
-        source = "../../include/slang_common/conv/resample.slang",
+        source = "conv/resample.slang",
         entry = "conv_resample_unshuffle_{}".format(suf),
         grid = g,
         block = [256, 1, 1],
@@ -322,7 +322,7 @@ def _wgpu_conv_avg_down(call, dev):
         return None
     g, span = _wgpu_row_grid(y_w // 2, y_rows, 256)
     return launch(
-        source = "../../include/slang_common/conv/resample.slang",
+        source = "conv/resample.slang",
         entry = "conv_resample_avg_down_bf16",
         grid = g,
         block = [256, 1, 1],
@@ -377,7 +377,7 @@ def _wgpu_conv_group_norm(call, dev):
     return plan(
         passes = [
             launch(
-                source = "../../include/slang_common/conv/group_norm.slang",
+                source = "conv/group_norm.slang",
                 entry = "conv_group_norm_stats_bf16",
                 grid = [splits, clips, groups],
                 block = [256, 1, 1],
@@ -385,7 +385,7 @@ def _wgpu_conv_group_norm(call, dev):
                 args = [IN("x"), IN("grid"), SCRATCH, channels, groups, splits, GRID_BASE(0)],
             ),
             launch(
-                source = "../../include/slang_common/conv/group_norm.slang",
+                source = "conv/group_norm.slang",
                 entry = "conv_group_norm_finalize",
                 grid = [groups, clips, 1],
                 block = [32, 1, 1],
@@ -393,7 +393,7 @@ def _wgpu_conv_group_norm(call, dev):
                 args = [SCRATCH, SCRATCH_AT(partials_bytes), groups, splits, call.attr("eps", 1e-5)],
             ),
             launch(
-                source = "../../include/slang_common/conv/group_norm.slang",
+                source = "conv/group_norm.slang",
                 entry = "conv_group_norm_apply_bf16",
                 grid = g_apply,
                 block = [256, 1, 1],
@@ -495,7 +495,7 @@ def _wgpu_conv3d(call, dev):
         if tiles > 65535:
             return None
         return launch(
-            source = "../../include/slang_common/conv/conv3d_tiled.slang",
+            source = "conv/conv3d_tiled.slang",
             entry = "conv_conv3d_tiled_bf16",
             grid = [(c_out + 63) // 64, tiles, 1],
             block = [16, 16, 1],
@@ -506,7 +506,7 @@ def _wgpu_conv3d(call, dev):
         groups = (rows_out * c_out + 3) // 4
         g, span = _wgpu_row_grid(128, groups, 128)
         return launch(
-            source = "../../include/slang_common/conv/conv3d.slang",
+            source = "conv/conv3d.slang",
             entry = "conv_conv3d_flat_bf16",
             grid = g,
             block = [128, 1, 1],
@@ -515,7 +515,7 @@ def _wgpu_conv3d(call, dev):
     cols_g = (c_out + 3) // 4
     g, span = _wgpu_row_grid(cols_g * 128, rows_out, 128)
     return launch(
-        source = "../../include/slang_common/conv/conv3d.slang",
+        source = "conv/conv3d.slang",
         entry = "conv_conv3d_bf16",
         grid = g,
         block = [128, 1, 1],
