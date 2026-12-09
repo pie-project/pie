@@ -104,6 +104,7 @@ fn bind_fold(model: &mut Model) -> InstanceId {
                     capacity: 2,
                     extern_name: Vec::new(),
                     slots: Vec::new(),
+                    chunks: None,
                 },
             )
             .expect("the channel registers");

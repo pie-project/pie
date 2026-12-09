@@ -690,6 +690,7 @@ impl Rig {
                 capacity: 2,
                 extern_name: Vec::new(),
                 slots: Vec::new(),
+                chunks: None,
             },
         )
         .expect("the channel registers");
