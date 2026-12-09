@@ -150,7 +150,7 @@ fn stage_micro(
                 2u64 << 30
             }),
         },
-        context_declared: false,
+        context_from: Default::default(),
         ordinal: 0,
         knobs: backend_cuda::Knobs {
             measuring: engine::rates::Measuring::Skip,

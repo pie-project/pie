@@ -260,6 +260,7 @@ pub(crate) fn try_load(dir: &Path, w: Dtype, rotate: bool) -> Result<Shell, Stri
         profile: None,
         page_size: 16,
         context: 128,
+        context_fits: false,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
         residency: backend_metal::ResidencyPlan::default(),

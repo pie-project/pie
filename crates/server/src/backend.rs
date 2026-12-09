@@ -93,6 +93,7 @@ fn device_index(devices: &[String], families: &[&str]) -> Result<u32> {
 fn ceiling_budgets(
     engine: &dyn engine::driver::DeviceDriver,
     max_context: Option<u32>,
+    declared: Option<u32>,
 ) -> Result<engine::Budgets> {
     let ceiling = engine.fire_ceiling().ok_or_else(|| {
         anyhow!(
@@ -101,7 +102,7 @@ fn ceiling_budgets(
             engine.kind()
         )
     })?;
-    Ok(budgets_of_ceiling(ceiling, max_context))
+    Ok(budgets_of_ceiling(ceiling, max_context, declared))
 }
 
 /// [`ceiling_budgets`] over a stated ceiling: a local engine's, or the one a
@@ -110,18 +111,28 @@ fn ceiling_budgets(
 fn budgets_of_ceiling(
     ceiling: engine::load::FireCeiling,
     max_context: Option<u32>,
+    declared: Option<u32>,
 ) -> engine::Budgets {
+    use engine::load::{ContextFrom, ContextRule};
     let defaults = engine::Budgets::default();
     let page_size = ceiling.page_size.unwrap_or(defaults.page_size);
     let stated = max_context.filter(|&len| len > 0);
+    // Unstated: the context the model declares, where the engine fits it to
+    // the device; else the default length.
+    let declared = declared.filter(|_| ceiling.context == ContextRule::Fits);
+    let (context, context_from) = match (stated, declared) {
+        (Some(len), _) => (len, ContextFrom::Stated),
+        (None, Some(len)) => (len, ContextFrom::Declared),
+        (None, None) => (defaults.max_context, ContextFrom::Default),
+    };
     engine::Budgets {
         max_lanes: ceiling.lanes,
         max_tokens: ceiling.tokens,
         buckets: Vec::new(),
         max_adapters: 0,
         page_size,
-        max_context: stated.unwrap_or(defaults.max_context).max(page_size),
-        context_declared: ceiling.context_binds && stated.is_some(),
+        max_context: context.max(page_size),
+        context_from,
         slots: 0,
         max_patches: None,
         max_images: None,
@@ -139,7 +150,11 @@ fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budg
     let stated = max_context.filter(|&len| len > 0);
     // Unstated: the context the model declares (the engine shortens it to
     // what the card holds), 4096 where it declares none.
-    let context_declared = stated.is_none() && declared.is_some();
+    let context_from = match (stated, declared) {
+        (Some(_), _) => engine::load::ContextFrom::Stated,
+        (None, Some(_)) => engine::load::ContextFrom::Declared,
+        (None, None) => engine::load::ContextFrom::Default,
+    };
     let max_context = stated
         .or(declared)
         .unwrap_or_else(|| engine::Budgets::default().max_context)
@@ -153,7 +168,7 @@ fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budg
         max_adapters: 0,
         page_size,
         max_context,
-        context_declared,
+        context_from,
         // Unstated, 0: the engine seats a slot a lane (`max_lanes`).
         slots: 0,
         max_patches: None,
@@ -339,7 +354,6 @@ fn default_disk_kv_dir(
     Ok(())
 }
 
-#[cfg(feature = "backend-cuda")]
 /// The context the model at `snapshot_dir` declares, stretched by the yarn
 /// factor a deployment turns at past the config.
 fn declared_context(
@@ -503,7 +517,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Metal, "metal"))
         }
         #[cfg(feature = "vulkan")]
@@ -526,7 +544,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Vulkan, "vulkan"))
         }
         #[cfg(feature = "wgpu")]
@@ -546,7 +568,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Wgpu, "wgpu"))
         }
         #[cfg(feature = "xla")]
@@ -576,7 +602,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Xla, "xla"))
         }
         #[cfg(feature = "cerebras")]
@@ -614,7 +644,11 @@ fn open_local_engine(
             let backend =
                 backend_cerebras::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(::anyhow::Error::msg)?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
         }
         #[cfg(feature = "net")]
@@ -1371,7 +1405,11 @@ fn open_gpu_endpoints(
             let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "backend-cuda")]
                 ("cuda", _) => cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
-                (_, Some(ceiling)) => budgets_of_ceiling(ceiling, max_context),
+                (_, Some(ceiling)) => budgets_of_ceiling(
+                    ceiling,
+                    max_context,
+                    declared_context(snapshot_dir, overrides),
+                ),
                 _ => remote_fallback_budgets(),
             };
             shards.insert(shard_id, shard);
@@ -1610,7 +1648,7 @@ pub(crate) fn create_cpu_shard_group(
             .filter(|&len| len > 0)
             .unwrap_or(2048)
             .max(page_size),
-        context_declared: false,
+        context_from: Default::default(),
         slots: 16,
         max_patches: None,
         max_images: None,
@@ -2175,7 +2213,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                     .filter(|&len| len > 0)
                     .unwrap_or(defaults.max_context)
                     .max(page_size),
-                context_declared: false,
+                context_from: Default::default(),
                 slots: 0,
                 max_patches: None,
                 max_images: None,
@@ -2924,7 +2962,7 @@ mod tests {
         assert_eq!(budgets.slots, 0, "the engine's chip sizes the slab");
         let capped = cuda_budgets(Some(2048), Some(32_768));
         assert_eq!(capped.max_context, 2048, "`[engine] max_context` caps it");
-        assert!(!capped.context_declared);
+        assert_eq!(capped.context_from, engine::load::ContextFrom::Stated);
     }
 
     fn an_engine_takes_an_artifact_or_a_snapshot_and_nothing_else() {

@@ -49,6 +49,9 @@ pub struct Boot<'a> {
     pub profile: Option<DeviceProfile>,
     pub page_size: u32,
     pub context: u32,
+    /// `context` is the model's declared one, shortened at the pool's lay
+    /// to what the room holds (`engine::load::ContextRule::Fits`).
+    pub context_fits: bool,
     pub slots: u32,
     /// The bytes the kv pool and the state slots beside it take, as a test
     /// states them (`Residency::device_kv_budget`); `None` fills what the
@@ -1129,6 +1132,9 @@ struct PoolRoom<'r> {
     act: &'r [(u32, u32)],
     page_size: u32,
     context: u32,
+    /// Whether `context` is the model's declared one, shortened to the
+    /// longest whose one working set the room holds (`ContextRule::Fits`).
+    fits: bool,
     slots: u32,
     /// The bytes the pool may fill: the stated kv budget, else what the
     /// accounting leaves. The row-streamed tables' blocks come out of this
@@ -1145,17 +1151,41 @@ struct PoolRoom<'r> {
 }
 
 impl PoolRoom<'_> {
-    fn paging(&self, pages: u64) -> Result<Paging> {
-        Ok(Paging::of(self.page_size, self.context, self.slots, pages)?)
+    fn paging(&self, context: u32, pages: u64) -> Result<Paging> {
+        Ok(Paging::of(self.page_size, context, self.slots, pages)?)
+    }
+
+    /// [`PoolRoom::lay_at`] at the context; a fitted one, where the room
+    /// does not hold one working set at it, at the longest in whole pages
+    /// whose working set it holds.
+    fn lay(&self) -> Result<(Paging, u64, Layout)> {
+        let short = |fault: &Fault| matches!(fault, Fault::FitShort(_) | Fault::DoesNotFit { .. });
+        match self.lay_at(self.context) {
+            Err(fault) if self.fits && short(&fault) => {
+                let page = self.page_size.max(1);
+                // `lo` pages lay (0: none known to), `hi` do not.
+                let (mut lo, mut hi, mut laid) = (0u32, self.context.div_ceil(page), None);
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    match self.lay_at(mid * page) {
+                        Ok(at) => (lo, laid) = (mid, Some(at)),
+                        Err(fault) if short(&fault) => hi = mid,
+                        Err(other) => return Err(other),
+                    }
+                }
+                laid.ok_or(fault)
+            }
+            laid => laid,
+        }
     }
 
     /// One chunk pool holds every kv page and every record (the rs buffer's
     /// rows inside it), in what the room holds of whole chunks, and the
     /// activation span above them: its paging, the state's bytes and its
     /// layout.
-    fn lay(&self) -> Result<(Paging, u64, Layout)> {
+    fn lay_at(&self, context: u32) -> Result<(Paging, u64, Layout)> {
         let (span, tables_chunks) = (self.span, self.tables_chunks);
-        let seated = self.paging(1)?;
+        let seated = self.paging(context, 1)?;
         let bytes = [self.rows.list_bytes, self.rows.fixed_bytes];
         let chunk = self.rows.chunk_bytes;
         // A seat's slots of each window list: its context in `T_w`-token
@@ -1184,8 +1214,17 @@ impl PoolRoom<'_> {
                 })
             })
             .sum();
+        // A seat's rs-list pages, as many as its kv pages (`Layout::with_rs`).
+        let rs_chunks = self.rows.rs.as_ref().map_or(0, |rs| {
+            chunk.checked_div(rs.bytes).map_or(0, |per| {
+                seated
+                    .pages_per_slot
+                    .div_ceil(u32::try_from(per).unwrap_or(u32::MAX).max(1))
+            })
+        });
         let least = Layout::least_chunks(chunk, bytes, self.rows.pieces, seated.pages_per_slot)
-            + window_chunks;
+            + window_chunks
+            + rs_chunks;
         let total = engine::chunk::fit(self.room, chunk, 0, least)
             .map_err(Fault::FitShort)?
             .saturating_add(span)
@@ -1209,25 +1248,29 @@ impl PoolRoom<'_> {
             .saturating_sub(chunk * u64::from(total));
         total =
             total.saturating_sub(u32::try_from(slack.div_ceil(chunk.max(1))).unwrap_or(u32::MAX));
-        if total < least.saturating_add(span).saturating_add(tables_chunks) {
+        let seg = crate::store::pool::segment_chunks(chunk);
+        // The last buffer holds the span: a leftover too small for it
+        // goes, at most one span and segment of state.
+        let left = total % per;
+        if total > per && left != 0 && left < span.saturating_add(seg) {
+            total -= left;
+        }
+        // State lies under the span's first segment ([`pool::top_first`]):
+        // the bottom the pool commits and admits ends there, not at the
+        // span's first chunk.
+        let bottom = crate::store::pool::top_first(total, seg, span);
+        if bottom < least.saturating_add(tables_chunks) {
             let needed = least.saturating_add(span).saturating_add(tables_chunks);
             return Err(Fault::DoesNotFit {
                 needed: chunk.saturating_mul(u64::from(needed)),
                 room: chunk.saturating_mul(u64::from(total)),
                 why: format!(
-                "one working set takes {least} chunks of {chunk} bytes beside the \
-                 activation's {span} and the tables' {tables_chunks}, and the room holds \
-                 {total} once the buffers' whole tiles ({slack} bytes past the range) are \
-                 counted"
-            ),
+                    "one working set takes {least} chunks of {chunk} bytes beside the \
+                     tables' {tables_chunks}, and the room holds {bottom} under the \
+                     activation's {span} (whole segments of {seg}) once the buffers' whole \
+                     tiles ({slack} bytes past the range) are counted"
+                ),
             });
-        }
-        // The last buffer holds the span: a leftover too small for it
-        // goes, at most one span and segment of state.
-        let left = total % per;
-        let seg = crate::store::pool::segment_chunks(chunk);
-        if total > per && left != 0 && left < span.saturating_add(seg) {
-            total -= left;
         }
         if total.div_ceil(per) as usize > self.parts_bound {
             return Err(Fault::Residency(format!(
@@ -1274,7 +1317,7 @@ impl PoolRoom<'_> {
         let tiles = crate::store::pool::mapped_bytes(chunk, total, per)
             .saturating_sub(chunk * u64::from(total));
         Ok((
-            self.paging(pages)?,
+            self.paging(context, pages)?,
             chunk * u64::from(total - span - tables_chunks) + tiles,
             layout,
         ))
@@ -1726,6 +1769,7 @@ impl PreparedLoad<'_> {
                         act: &act,
                         page_size,
                         context: boot.context,
+                        fits: boot.context_fits,
                         slots: boot.slots,
                         room,
                         span,
@@ -1972,6 +2016,7 @@ impl PreparedLoad<'_> {
             act: &act,
             page_size,
             context: boot.context,
+            fits: boot.context_fits,
             slots: boot.slots,
             room: boot.kv_budget.unwrap_or_else(|| accounting(0).pool),
             span,
@@ -2464,7 +2509,10 @@ impl Shell {
                     }
                     vec![u32::from_le_bytes(raw)]
                 } else if let Some(env) = envelope.as_ref() {
-                    match env.lane(local, lane_idx).and_then(|ports| ports.tokens().map(<[u32]>::to_vec)) {
+                    match env
+                        .lane(local, lane_idx)
+                        .and_then(|ports| ports.tokens().map(<[u32]>::to_vec))
+                    {
                         Ok(tokens) => tokens,
                         Err(_) => break,
                     }
@@ -3581,8 +3629,12 @@ fn beam_faulted(
 /// What a harvest tells the completion sink: why the step was lost, the
 /// lanes that faulted, and the next tokens it left its instances.
 type Told = Box<
-    dyn Fn(Option<String>, &[Faulted], Vec<engine::SettledTokens>, Vec<(engine::InstanceId, u32, Vec<u8>)>)
-        + Send,
+    dyn Fn(
+            Option<String>,
+            &[Faulted],
+            Vec<engine::SettledTokens>,
+            Vec<(engine::InstanceId, u32, Vec<u8>)>,
+        ) + Send,
 >;
 
 /// An attached instance whose epilogue did not commit: the step's lanes it
@@ -3763,34 +3815,36 @@ impl engine::frame::Shell for Shell {
             }
             words
         };
-        let tell: Told = Box::new(move |refused: Option<String>, faulted: &[Faulted], next_tokens, outbound_cells| {
-            let refused = refused.or_else(|| verdict.as_ref().and_then(|verdict| verdict()));
-            if let Some(done) = done.as_ref() {
-                let outcome = match &refused {
-                    None => {
-                        let mut outcome = engine::StepOutcome::wrote(ends.clone());
-                        for (lanes, instance, why) in faulted {
-                            outcome.fault_lanes(lanes.clone(), Some(*instance), why);
+        let tell: Told = Box::new(
+            move |refused: Option<String>, faulted: &[Faulted], next_tokens, outbound_cells| {
+                let refused = refused.or_else(|| verdict.as_ref().and_then(|verdict| verdict()));
+                if let Some(done) = done.as_ref() {
+                    let outcome = match &refused {
+                        None => {
+                            let mut outcome = engine::StepOutcome::wrote(ends.clone());
+                            for (lanes, instance, why) in faulted {
+                                outcome.fault_lanes(lanes.clone(), Some(*instance), why);
+                            }
+                            outcome.beam_common = common_words
+                                .iter()
+                                .map(|&(instance, word)| (instance, word.read()))
+                                .collect();
+                            outcome.next_tokens = next_tokens;
+                            outcome.outbound_cells = outbound_cells;
+                            outcome
                         }
-                        outcome.beam_common = common_words
-                            .iter()
-                            .map(|&(instance, word)| (instance, word.read()))
-                            .collect();
-                        outcome.next_tokens = next_tokens;
-                        outcome.outbound_cells = outbound_cells;
-                        outcome
-                    }
-                    Some(why) => engine::StepOutcome::lost(
-                        lanes,
-                        format!(
-                            "metal command buffer for frame {} step {}: {why}",
-                            done.at.frame, done.at.step
+                        Some(why) => engine::StepOutcome::lost(
+                            lanes,
+                            format!(
+                                "metal command buffer for frame {} step {}: {why}",
+                                done.at.frame, done.at.step
+                            ),
                         ),
-                    ),
-                };
-                (done.sink)(done.at, outcome);
-            }
-        });
+                    };
+                    (done.sink)(done.at, outcome);
+                }
+            },
+        );
         // One frame in flight: the engine settles inside submit, and the sink
         // has each step's reports before submit returns, told from the
         // harvest on this thread once the buffer completed. More: the
@@ -3828,8 +3882,14 @@ impl engine::frame::Shell for Shell {
                     .iter()
                     .filter(|(instance, _)| !self.programs.prologue_runs(*instance))
                     .filter_map(|(instance, lanes)| {
-                        let (buf, cell) = self.programs.token_cell_held(*instance).ok().flatten()?;
-                        Some((*instance, lanes.end.saturating_sub(lanes.start).max(1), buf, cell))
+                        let (buf, cell) =
+                            self.programs.token_cell_held(*instance).ok().flatten()?;
+                        Some((
+                            *instance,
+                            lanes.end.saturating_sub(lanes.start).max(1),
+                            buf,
+                            cell,
+                        ))
                     })
                     .collect();
                 // And those of the instances this step's passes feed, one
@@ -3846,18 +3906,23 @@ impl engine::frame::Shell for Shell {
             };
         // And the cells each attached instance's pass puts for the host to
         // read, so the host's takes do not wait on that thread either.
-        let outbound_reads: Vec<(engine::InstanceId, u32, crate::program::held::Held, u64, usize)> =
-            if in_handler.is_some() && self.host_comm.is_some() {
-                let mut reads = Vec::new();
-                for (instance, _) in &attached {
-                    for (channel, buf, offset, bytes) in self.programs.host_read_puts(*instance)? {
-                        reads.push((*instance, channel, buf, offset, bytes));
-                    }
+        let outbound_reads: Vec<(
+            engine::InstanceId,
+            u32,
+            crate::program::held::Held,
+            u64,
+            usize,
+        )> = if in_handler.is_some() && self.host_comm.is_some() {
+            let mut reads = Vec::new();
+            for (instance, _) in &attached {
+                for (channel, buf, offset, bytes) in self.programs.host_read_puts(*instance)? {
+                    reads.push((*instance, channel, buf, offset, bytes));
                 }
-                reads
-            } else {
-                Vec::new()
-            };
+            }
+            reads
+        } else {
+            Vec::new()
+        };
         // The windowed lanes' folds, after the forward that read their rows:
         // queue order lands them before any later fire reads the rings.
         let folds = std::mem::take(&mut self.window_folds);

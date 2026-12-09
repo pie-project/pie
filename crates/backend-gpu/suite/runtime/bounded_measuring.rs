@@ -54,7 +54,7 @@ fn a_load_with_no_measurement_under_a_stated_bound_runs_no_frame_past_it() {
                 max_adapters: 0,
                 page_size: 16,
                 max_context: 2 * TOKENS,
-                context_declared: false,
+                context_from: Default::default(),
                 slots: 4,
                 max_patches: None,
                 max_images: None,

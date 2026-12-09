@@ -193,7 +193,7 @@ fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) ->
             max_adapters: 0,
             page_size: 16,
             max_context: 256,
-            context_declared: false,
+            context_from: Default::default(),
             slots: 2,
             max_patches: None,
             max_images: None,

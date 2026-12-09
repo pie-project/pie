@@ -75,7 +75,7 @@ fn load_request(trace: poem::Trace, checkpoint: std::path::PathBuf) -> LoadReque
             max_adapters: 0,
             page_size: PAGE,
             max_context: 128,
-            context_declared: false,
+            context_from: Default::default(),
             slots: 4,
             max_patches: None,
             max_images: None,

@@ -174,7 +174,7 @@ fn load(fixture: &Fixture, leg: Leg) -> backend_cuda::Result<Shell> {
         slots: 2,
         kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
-        context_declared: false,
+        context_from: Default::default(),
         ordinal: 0,
         knobs: backend_cuda::Knobs {
             chip: Some(chip),

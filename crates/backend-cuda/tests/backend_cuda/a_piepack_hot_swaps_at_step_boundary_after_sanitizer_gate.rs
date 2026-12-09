@@ -230,7 +230,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         slots: 3,
         kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
-        context_declared: false,
+        context_from: Default::default(),
         ordinal: 0,
         knobs: backend_cuda::Knobs {
             chip: Some(backend_cuda::chip::profile(OPS_ONLY)),

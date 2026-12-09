@@ -170,7 +170,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
                 max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
-                context_declared: false,
+                context_from: Default::default(),
                 slots: 4,
                 max_patches: None,
                 max_images: None,

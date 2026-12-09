@@ -93,7 +93,7 @@ fn stage(
         slots: 2,
         kv_budget: Some(backend_cuda::store::KvSize::Bytes(KV)),
         allowance,
-        context_declared: false,
+        context_from: Default::default(),
         ordinal,
         knobs: backend_cuda::Knobs {
             chip: Some(crate::micro::chip()),

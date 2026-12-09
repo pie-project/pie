@@ -834,7 +834,8 @@ impl Engine for Cuda {
             voxels,
             page_size: budgets.page_size,
             context: budgets.max_context,
-            context_declared: budgets.context_declared && kv_budget.is_none(),
+            context_declared: budgets.context_from == engine::load::ContextFrom::Declared
+                && kv_budget.is_none(),
             slots: budgets.slots,
             kv_budget,
             allowance: residency.device,

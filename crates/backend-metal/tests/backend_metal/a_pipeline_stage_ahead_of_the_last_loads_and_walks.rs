@@ -113,7 +113,7 @@ fn takes_a_row_selected_readout_unattached(coord: engine::wire::ShardCoord) {
                 max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
-                context_declared: false,
+                context_from: Default::default(),
                 slots: 1,
                 max_patches: None,
                 max_images: None,

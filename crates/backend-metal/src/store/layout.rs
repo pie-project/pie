@@ -326,6 +326,13 @@ impl Layout {
         self.act().last().map_or(0, |&(_, chunks)| chunks)
     }
 
+    /// The chunks below the segment the activation span starts in: what
+    /// state and seated weights lie in ([`super::pool::top_first`]).
+    #[must_use]
+    pub fn bottom_chunks(&self) -> u32 {
+        super::pool::top_first(self.total_chunks, self.segment_chunks, self.act_span())
+    }
+
     /// This layout with `Adapter` slots of `bytes`, the widest plane of a
     /// registered bank: a landed adapter takes one a bank.
     pub fn with_adapter(mut self, bytes: u64) -> Result<Layout> {
@@ -572,14 +579,8 @@ impl Layout {
             // The load pins the range below the segment the largest rung's
             // carve starts in (`Pool::reserve`): a carve reaches no lower
             // (`Pool::cover`), with its guests' terms.
-            act_span_chunks: (!self.act().is_empty()).then(|| {
-                self.total_chunks
-                    - super::pool::top_first(
-                        self.total_chunks,
-                        self.segment_chunks,
-                        self.act_span(),
-                    )
-            }),
+            act_span_chunks: (!self.act().is_empty())
+                .then(|| self.total_chunks - self.bottom_chunks()),
             chunk_bytes: self.chunk_bytes,
             total_chunks: self.total_chunks,
             segment_chunks: self.segment_chunks,

@@ -958,7 +958,7 @@ where
             lanes: 512,
             tokens: 10240,
             page_size: None,
-            context_binds: false,
+            context: Default::default(),
         })
     }
 
