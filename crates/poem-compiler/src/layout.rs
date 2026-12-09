@@ -67,7 +67,8 @@ pub fn fallback_for_order(
             continue;
         }
         let groupable = composed_of(trace, regions, stated_by, &profile.grouped);
-        let answer = menu(runs, groupable, lattice, ceiling, profile);
+        let copyable = copyable(trace, regions, stated_by);
+        let answer = menu(runs, groupable, copyable, lattice, ceiling, profile);
         for &r in stated_by {
             for node in regions[r].nodes.clone() {
                 rows.extend(answer.iter().map(|(buckets, fallback)| FallbackRow {
@@ -126,6 +127,7 @@ pub(crate) fn seriate(
         let answer = menu(
             PqTree::runs(tree.frontier(), mask),
             groupable[mask],
+            copyable(trace, regions, &matrix[mask]),
             lattice,
             ceiling,
             profile,
@@ -176,6 +178,14 @@ fn composed_of(trace: &Trace, regions: &[Region], stated_by: &[usize], names: &[
             })
         })
     })
+}
+
+/// Whether some engine's copy can run every region stating a mask
+/// ([`crate::copy::carried`]).
+fn copyable(trace: &Trace, regions: &[Region], stated_by: &[usize]) -> bool {
+    stated_by
+        .iter()
+        .all(|&r| crate::copy::carried(trace, regions[r].nodes.clone(), crate::copy::Carries::ANY))
 }
 
 fn withdrawal_cost(
@@ -279,6 +289,7 @@ fn concede(masks: &[&Vec<Leaf>], costs: &[f32], count: usize) -> (PqTree, Vec<Ve
 fn menu(
     runs: u32,
     groupable: bool,
+    copyable: bool,
     lattice: &[u32],
     ceiling: u32,
     profile: &DeviceProfile,
@@ -292,10 +303,14 @@ fn menu(
         return vec![(0..lattice.len() as u32, Fallback::Grouped)];
     }
     let crossover = CROSSOVER_ROWS * profile.sms as f32 / CROSSOVER_SMS;
-    let cut = lattice
-        .iter()
-        .position(|&rows| rows as f32 >= crossover)
-        .unwrap_or(lattice.len()) as u32;
+    let cut = if copyable {
+        lattice
+            .iter()
+            .position(|&rows| rows as f32 >= crossover)
+            .unwrap_or(lattice.len()) as u32
+    } else {
+        0
+    };
     let end = lattice.len() as u32;
 
     let mut menu = Vec::with_capacity(2);
@@ -328,6 +343,52 @@ mod tests {
         assert!(
             matches!(refused, Err(crate::Error::TooManyClasses { classes: 512 })),
             "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_mask_no_copy_carries_splits_at_every_bucket() {
+        // The K3 triangle below withdraws one of three masks. Written as token
+        // rows, a copy carries any of them, so the small buckets copy; written
+        // as a row a lane, which no copy gathers, every bucket splits.
+        let triangle = |lanes: bool| {
+            let mut b = Build::new();
+            let x = b.input(8);
+            let xor = Guard::or(Guard::and(fact(0), !fact(1)), Guard::and(!fact(0), fact(1)));
+            for guard in [fact(0), fact(1), xor] {
+                let y = if lanes {
+                    let ty = poem_ir::Ty::Tensor {
+                        shape: vec![poem_ir::Dim::Lanes, poem_ir::Dim::Const(8)],
+                        dtype: poem_ir::Dtype::Bf16,
+                    };
+                    b.shaped(x, ty, guard)
+                } else {
+                    b.op(x, 8, guard)
+                };
+                b.out(y);
+            }
+            let profile = DeviceProfile {
+                sms: 40,
+                ..DeviceProfile::default()
+            };
+            compile(&b.trace, &Budget::new(4, 16), &profile)
+                .expect("the triangle compiles")
+                .fallback
+                .rows
+        };
+
+        let carried = triangle(false);
+        assert!(
+            carried.iter().any(|row| row.fallback == Fallback::Copy),
+            "a mask of bf16 token rows copies below the crossover: {carried:?}"
+        );
+        let refused = triangle(true);
+        assert!(
+            !refused.is_empty()
+                && refused
+                    .iter()
+                    .all(|row| matches!(row.fallback, Fallback::Split { .. })),
+            "a mask writing a row a lane splits at every bucket: {refused:?}"
         );
     }
 

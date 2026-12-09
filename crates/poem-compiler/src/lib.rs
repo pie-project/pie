@@ -6,6 +6,7 @@ pub mod budget;
 pub mod catalog;
 pub mod chunk;
 pub mod compiled;
+pub mod copy;
 pub mod costs;
 pub mod cse;
 pub mod error;
