@@ -27,7 +27,8 @@ static inline void lora_correct_impl(
     uint simd_lid,
     uint simd_gid,
     uint3 tgsize,
-    uint3 tgid) {
+    uint3 tgid,
+    threadgroup float* waist) {
   const uint row = tgid.y;
   const int adapter = routes[row];
   const device T* yin = y_in + size_t(row) * size_t(out_width);
@@ -45,8 +46,6 @@ static inline void lora_correct_impl(
   const device T* down = table_a[adapter].at;
   const device T* up = table_b[adapter].at;
   const device T* a = x + size_t(row) * size_t(in_width);
-
-  threadgroup float waist[kLoraMaxRank];
 
   const uint n_simd = max((tgsize.x + 31u) / 32u, 1u);
   for (uint i = simd_gid; i < r; i += n_simd) {
@@ -87,9 +86,11 @@ static inline void lora_correct_impl(
       uint simd_gid [[simdgroup_index_in_threadgroup]],                     \
       uint3 tgsize  [[threads_per_threadgroup]],                            \
       uint3 tgid    [[threadgroup_position_in_grid]]) {                     \
+    /* Metal declares a threadgroup array in the kernel alone. */           \
+    threadgroup float waist[kLoraMaxRank];                                  \
     lora_correct_impl<T>(                                                   \
         x, table_a, table_b, routes, y_in, y_out, scaling, in_width,        \
-        out_width, rank, lid3, simd_lid, simd_gid, tgsize, tgid);           \
+        out_width, rank, lid3, simd_lid, simd_gid, tgsize, tgid, waist);    \
   }
 
 DEFINE_LORA_CORRECT(lora_correct_bf16, bfloat)
