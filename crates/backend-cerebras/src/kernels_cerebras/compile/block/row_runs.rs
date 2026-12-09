@@ -5,8 +5,9 @@
 //! weight PE's `AROW` its run's role ([`overrides`]). [`RunCopies`] copies each unit run by run.
 
 use crate::kernels_cerebras::compile::abi::{Overrides, Param};
+use crate::kernels_cerebras::compile::kernels::KernelSet;
 use crate::kernels_cerebras::compile::floor::{Rect, Unit, skip};
-use crate::kernels_cerebras::compile::plan::{Plan, RowRun};
+use crate::kernels_cerebras::compile::plan::{LayerKind, Plan, RowRun};
 use crate::kernels_cerebras::compile::program::Program;
 use crate::kernels_cerebras::compile::role::Place;
 use crate::kernels_cerebras::compile::weights::{Copies, From, Slice, chunks};
@@ -14,6 +15,8 @@ use crate::kernels_cerebras::compile::weights::{Copies, From, Slice, chunks};
 /// A weight / CX PE's dims a row, a weight PE's row role.
 pub const HC: Param = Param("Hc");
 pub const AROW: Param = Param("AROW");
+/// A weight / CY PE's unit's layer mask (bit `l`: its layer `l` global; [`unit_masks`]).
+pub const KM: Param = Param("KM");
 /// [`AROW`]'s codes: an attention row, a plain row.
 pub const ATT_ROW: u32 = 1;
 pub const PLAIN_ROW: u32 = 2;
@@ -52,15 +55,42 @@ pub fn dims_of(plan: &Plan, r: u32) -> u32 {
         .map_or(0, |x| x.dims)
 }
 
+/// Each unit's layer mask (bit `l`: the unit's layer `l` global), where a windows program's
+/// units' differ: the kernels' own `KM` is unit 0's ([`crate::kernels_cerebras::compile::kernels::runs`]),
+/// each other unit's on its weight and CY PEs. `None` where every unit's is unit 0's (or the
+/// kernels are not the windows set, whose `KM` means another kind).
+#[must_use]
+pub fn unit_masks(plan: &Plan) -> Option<Vec<u32>> {
+    if KernelSet::of_shape(&plan.shape) != KernelSet::Windows {
+        return None;
+    }
+    let (k, units) = (plan.partition.layers_per_unit, plan.partition.units);
+    let global = |l: u32| matches!(plan.shape.layers.get(l as usize), Some(LayerKind::Global));
+    let m: Vec<u32> = (0..units)
+        .map(|u| (0..k).filter(|&l| global(u * k + l)).fold(0, |m, l| m | (1 << l)))
+        .collect();
+    m.iter().any(|&x| x != m[0]).then_some(m)
+}
+
 /// A weight / CX PE's `Hc` its run's dims, a weight PE's `AROW` its run's role (with a single
-/// run: nothing).
+/// run: nothing); a weight / CY PE's `KM` its unit's layer mask where the units' differ
+/// ([`unit_masks`]).
 pub fn overrides(prog: &Program, o: &mut Overrides) {
+    let masks = unit_masks(&prog.plan);
     for (at, role) in prog.floor.roles.iter() {
         match role.place {
-            Place::Weight { row, .. } => {
+            Place::Weight { row, unit, .. } => {
                 if let Some(run) = run_of(&prog.plan, row) {
                     o.set(at, HC, run.dims);
                     o.set(at, AROW, if run.attention { ATT_ROW } else { PLAIN_ROW });
+                }
+                if let Some(m) = &masks {
+                    o.set(at, KM, m[unit as usize]);
+                }
+            }
+            Place::Cy { unit, .. } => {
+                if let Some(m) = &masks {
+                    o.set(at, KM, m[unit as usize]);
                 }
             }
             Place::Cx { row, .. } => {

@@ -72,13 +72,15 @@ pub enum GOp {
         mask: u16,
         lane: bool,
     },
-    /// `y = x[:, from .. from + k] W^T` (`w` is `[n, k]`).
+    /// `y = x[:, from .. from + k] W^T` (`w` is `[n, k]`, or its `view`: a weight's rows or columns
+    /// regrouped, or a constant one where `w` is [`super::host::UNIT`]).
     Gemm {
         node: u32,
         x: ValueId,
         from: u32,
         k: u32,
         w: ValueId,
+        view: super::unit::View,
         y: ValueId,
         n: u32,
         x32: bool,
@@ -461,16 +463,7 @@ impl Lw<'_> {
                 ..
             } => {
                 let x = self.canon(input.base);
-                if matches!(
-                    view,
-                    super::unit::View::Padded { .. } | super::unit::View::Unpadded { .. }
-                ) || (weight.0 == super::host::UNIT && *view != super::unit::View::Plain)
-                {
-                    return Err(format!(
-                        "node {node}: a constant view's matvec (a head regroup) streams no weight"
-                    ));
-                }
-                if weight.0 == super::host::UNIT {
+                if weight.0 == super::host::UNIT && *view == super::unit::View::Plain {
                     // an identity matvec moves a value across a unit: here it is where it is
                     let y = unmoved(*output);
                     if self.canon(y) != x {
@@ -487,6 +480,7 @@ impl Lw<'_> {
                     from: input.from,
                     k: *k,
                     w: *weight,
+                    view: *view,
                     y,
                     n: *n,
                     x32: *x32,
@@ -1444,6 +1438,7 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
             from,
             k,
             w,
+            view,
             y,
             n,
             x32,
@@ -1492,6 +1487,13 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
                     wcol[ci] += u64::from((kc * p).div_ceil(2));
                     match yv.maps.get(&sf) {
                         _ if p == 0 => {}
+                        // (a view's block: element by element, its runs a span)
+                        m if w.0 == super::host::UNIT || *view != super::unit::View::Plain => {
+                            let os: Vec<u32> = (lo..hi)
+                                .map(|q| sf + m.map_or(q, |m| m.src(q)))
+                                .collect();
+                            ws.extend(view_block(w.0, *view, f16, *k, *n, k0..k1, &os));
+                        }
                         None => ws.push([w.0, sf + lo, k0, p, *k, f16, kc, 1]),
                         // (an output laid out otherwise: its weights' rows in that order, a run
                         // of them a span, an input column's runs after another's)
@@ -1573,6 +1575,51 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
         .collect();
     p.wstream = wstream;
     Ok(())
+}
+
+/// A GEMM weight block's spans where its weight is `view` of value `w`'s elements
+/// ([`super::unit::View::at`]), or a constant one where `w` is [`super::host::UNIT`]
+/// ([`super::unit::View::one`]): input column by input column (`js`), each its outputs `os`
+/// (`k` inputs, `n` outputs), a run of one value's consecutive elements (of zeros, of ones) a span.
+fn view_block(
+    w: u32,
+    view: super::unit::View,
+    f16: u32,
+    k: u32,
+    n: u32,
+    js: std::ops::Range<u32>,
+    os: &[u32],
+) -> Vec<Span> {
+    use super::host::UNIT;
+    let mut out: Vec<Span> = Vec::new();
+    for j in js {
+        for &o in os {
+            let (o, i) = (o as usize, j as usize);
+            let s = if w == UNIT {
+                if view.one(o, i).unwrap_or(o == i) {
+                    [UNIT, 0, 0, 1, 0, f16, 1, 0]
+                } else {
+                    [NONE, 0, 0, 1, 0, f16, 1, 0]
+                }
+            } else {
+                match view.at(o, i, k as usize, n as usize) {
+                    Some(e) => [w, 0, e as u32, 1, 1, f16 | FLAT, 1, 0],
+                    None => [NONE, 0, 0, 1, 0, f16, 1, 0],
+                }
+            };
+            match out.last_mut() {
+                Some(p)
+                    if p[0] == s[0]
+                        && p[5] == s[5]
+                        && (s[0] == NONE || s[0] == UNIT || p[2] + p[3] == s[2]) =>
+                {
+                    p[3] += 1;
+                }
+                _ => out.push(s),
+            }
+        }
+    }
+    out
 }
 
 /// Where each of a column's spans starts (16-bit halves: a packed element a half, an f32 a

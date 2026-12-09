@@ -411,7 +411,13 @@ pub fn apply_spans_into(
         }
         if v == NONE {
             for _ in 0..len as usize * count as usize {
-                push(&mut out, 0, emit)?;
+                if flags & PACK == 0 {
+                    push(&mut out, 0, emit)?;
+                } else if let Some(lo) = half.take() {
+                    push(&mut out, lo, emit)?;
+                } else {
+                    half = Some(0);
+                }
             }
             continue;
         }
@@ -436,7 +442,13 @@ pub fn apply_spans_into(
                 1f32.to_bits()
             };
             for _ in 0..len as usize * count as usize {
-                push(&mut out, one, emit)?;
+                if flags & PACK == 0 {
+                    push(&mut out, one, emit)?;
+                } else if let Some(lo) = half.take() {
+                    push(&mut out, lo | (one << 16), emit)?;
+                } else {
+                    half = Some(one);
+                }
             }
             continue;
         }

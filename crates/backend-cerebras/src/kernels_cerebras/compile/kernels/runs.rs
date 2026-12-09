@@ -215,8 +215,19 @@ impl Dims {
                 p.units
             ));
         }
+        // a unit whose layer kinds differ from unit 0's takes its own mask
+        // ([`super::super::block::row_runs::unit_masks`]), only where no unit count short of one
+        // unit repeats one pattern (the units of one mask, where there are any, are the plans
+        // the chip has run)
         if (1..p.units).any(|u| kinds(u) != kinds(0)) {
-            return Err("runs: the units' layer kinds differ".into());
+            let g: Vec<bool> = s.layers.iter().map(|l| matches!(l, LayerKind::Global)).collect();
+            let n = g.len();
+            if (1..n).any(|d| n.is_multiple_of(d) && g.chunks(d).all(|c| c == &g[..d])) {
+                return Err("runs: the units' layer kinds differ".into());
+            }
+            for u in 1..p.units {
+                super::layer_mask(k, |l| kinds(u)[l as usize])?;
+            }
         }
         let first = kinds(0);
         let km = super::layer_mask(k, |l| first[l as usize])?;
