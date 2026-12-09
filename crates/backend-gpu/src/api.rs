@@ -1311,7 +1311,7 @@ where
             windowed_state: shell.pools().rings().is_some(),
             // The prompt scans land the state as of rows inside a lane, a
             // record a snapshot in pieces (CONTRACT-BC 16).
-            rs_snapshots: crate::rs::snapshots(shell.trace()),
+            rs_snapshots: shell.rs_snapshots(),
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),

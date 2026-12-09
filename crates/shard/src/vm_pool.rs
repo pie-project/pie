@@ -2614,7 +2614,7 @@ impl VmPool {
                 return Ok(());
             };
             let mut ids = vec![run, cow];
-            ids.extend(lane.rs_snapshots.iter().map(|snap| snap.slot));
+            ids.extend(lane.rs_snapshots.iter().filter_map(logical_snapshot));
             groups.push((ids, need));
         }
         // Lanes sharing a record share its length: grown until every group
@@ -4127,17 +4127,9 @@ impl VmPool {
             }
             if !self.record_shapes.is_empty() {
                 for snap in &mut lane.rs_snapshots {
-                    let resolved = self.padded(self.resolve_pinned_record(snap.slot)?);
-                    snap.fixed = resolved.to_vec();
-                    snap.pieces = resolved
-                        .first()
-                        .map(|(_, refs)| refs.clone())
-                        .filter(|refs| refs.len() > 1)
-                        .unwrap_or_default();
-                    snap.slot = resolved
-                        .first()
-                        .and_then(|(_, refs)| refs.first().copied())
-                        .unwrap_or(0);
+                    if let Some(id) = logical_snapshot(snap) {
+                        snap.fixed = self.padded(self.resolve_pinned_record(id)?).to_vec();
+                    }
                 }
             }
         }
@@ -4211,6 +4203,16 @@ fn split_lend(spare: u32, wants: &[(u32, u128)]) -> Vec<u32> {
         open.retain(|k| !capped.contains(k));
     }
     given
+}
+
+/// The logical record a snapshot names the runtime's way under the shard's
+/// VmPool: one id under the sentinel shape (`ShapeId(u32::MAX)`), as a
+/// lane's [`LaneRecord`] names its `[run, cow]`.
+fn logical_snapshot(snap: &engine::fire::RsSnapshot) -> Option<u32> {
+    match snap.fixed.as_slice() {
+        [(engine::chunk::ShapeId(u32::MAX), ids)] => ids.first().copied(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -4653,9 +4655,7 @@ mod tests {
                 record: LaneRecord::Pieces(vec![(ShapeId(u32::MAX), vec![[7, 8]])]),
                 rs_snapshots: vec![engine::fire::RsSnapshot {
                     row: 0,
-                    slot: 8,
-                    pieces: Vec::new(),
-                    fixed: Vec::new(),
+                    fixed: vec![(ShapeId(u32::MAX), vec![8])],
                 }],
                 ..Lane::default()
             }],
@@ -4669,8 +4669,6 @@ mod tests {
         );
         assert_eq!(lane.slot_copies[0].1, vec![[phys_10, phys_11]]);
         assert_eq!(lane.rs_snapshots[0].fixed, rec_8);
-        assert_eq!(lane.rs_snapshots[0].pieces, rec_8[0].1);
-        assert_eq!(lane.rs_snapshots[0].slot, rec_8[0].1[0]);
     }
 
     /// A pool of 20 chunks of 1 KiB, segments of 2: a kv list of 2 slots a

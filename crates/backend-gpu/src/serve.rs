@@ -3094,7 +3094,7 @@ impl<B: Serve> Shell<B> {
         // The snapshot table, where a prompt's lane lands its state as of
         // rows inside it: an entry a lane of a fire (its rows, then a
         // record a snapshot), for the most lanes a fire seats.
-        let snaps = if crate::rs::snapshots(&boot.trace) > 0 {
+        let snaps = if rows.buffer.is_none() && crate::rs::snapshots(&boot.trace) > 0 {
             let lanes = span
                 .rungs()
                 .last()
@@ -6378,6 +6378,17 @@ impl<B: Serve> Shell<B> {
         Ok(())
     }
 
+    /// Interior rows the whole record can land. Ring loads cut at each
+    /// checkpoint until the window rows can land with the recurrent state.
+    #[must_use]
+    pub fn rs_snapshots(&self) -> u32 {
+        if self.snaps.is_some() {
+            crate::rs::snapshots(&self.trace)
+        } else {
+            0
+        }
+    }
+
     #[must_use]
     pub fn state_slot_bytes(&self) -> u64 {
         self.pools.state_slot_bytes()
@@ -8075,16 +8086,13 @@ impl<B: Serve> Shell<B> {
                 let pieces = state.len();
                 let mut entry = vec![0i32; MAX * (1 + pieces)];
                 for (n, snap) in snaps.iter().enumerate() {
-                    // The snapshot's record: a slot ref a piece (its slot the
-                    // first), or a seat's record where the lane is
-                    // seat-addressed.
-                    let units = if !seated.refs {
-                        self.pools.record(None, snap.slot)?
-                    } else if snap.pieces.is_empty() {
-                        self.pools.record(Some(&[snap.slot]), seat_slot)?
-                    } else {
-                        self.pools.record(Some(&snap.pieces), seat_slot)?
-                    };
+                    let fixed = snap
+                        .fixed
+                        .iter()
+                        .find(|(shape, _)| *shape == crate::store::layout::FIXED)
+                        .map(|(_, refs)| refs.as_slice())
+                        .unwrap_or_default();
+                    let units = self.pools.record(Some(fixed), seat_slot)?;
                     if units.len() != pieces {
                         return Err(program(
                             "serve::rs",
@@ -10748,19 +10756,6 @@ enum RsWalk {
     Snapshot,
 }
 
-impl RsWalk {
-    /// A walk lane's snapshot: its state as of its first row, in its own
-    /// seat (lane `at`'s).
-    fn snapshot_at(at: usize) -> engine::fire::RsSnapshot {
-        engine::fire::RsSnapshot {
-            row: 1,
-            slot: u32::try_from(at).unwrap_or(u32::MAX),
-            pieces: Vec::new(),
-            fixed: Vec::new(),
-        }
-    }
-}
-
 impl<B: Serve> NamingLane<B> {
     /// Whether the lane carries an image or a clip: its class runs the patch
     /// tower or the voxel plane.
@@ -11821,6 +11816,14 @@ impl<B: Serve> Shell<B> {
         }))
     }
 
+    fn walk_snapshot(&self, at: usize) -> Result<engine::fire::RsSnapshot> {
+        let refs = self.pools.record_refs(None, at as u32)?.unwrap_or_default();
+        Ok(engine::fire::RsSnapshot {
+            row: 1,
+            fixed: vec![(crate::store::layout::FIXED, refs)],
+        })
+    }
+
     /// One fire of `lanes`, each `(class, rows)`, staged and walked
     /// bind-only, its lanes buffering their rows where `rs` states the rows
     /// each carries ahead of its own; the arm it took.
@@ -11832,7 +11835,7 @@ impl<B: Serve> Shell<B> {
                 let mut lane = self.naming_lane(class, rows)?;
                 match rs {
                     Some(RsWalk::Buffer(carried)) => self.rs_walk_lane(&mut lane, rows, carried)?,
-                    Some(RsWalk::Snapshot) => lane.snapshots.push(RsWalk::snapshot_at(at)),
+                    Some(RsWalk::Snapshot) => lane.snapshots.push(self.walk_snapshot(at)?),
                     None if lanes.len() > self.held.len() => {
                         // Refs the pool takes as any lane's: a bind-only fire
                         // reads and writes none, and a load need lay no seat
@@ -12153,7 +12156,7 @@ impl<B: Serve> Shell<Named<B>> {
                     Some(RsWalk::Buffer(carried)) => {
                         self.rs_walk_lane(&mut lane, rows, carried)?;
                     }
-                    Some(RsWalk::Snapshot) => lane.snapshots.push(RsWalk::snapshot_at(at)),
+                    Some(RsWalk::Snapshot) => lane.snapshots.push(self.walk_snapshot(at)?),
                     None => {}
                 }
                 Ok(lane)
@@ -12366,7 +12369,7 @@ impl<B: Serve> Shell<Named<B>> {
             // Where a prompt's lane lands its state as of rows inside it, a
             // lane of each servable class run whole that snapshots: the
             // chunked scans' snapshot twins (`StatePool::entry`).
-            if crate::rs::snapshots(self.trace()) > 0 {
+            if self.snaps.is_some() {
                 let seat = self.seat_rows().unwrap_or(u64::from(tokens));
                 let rows = u32::try_from(u64::from(tokens).min(seat).max(2)).unwrap_or(u32::MAX);
                 for class in
