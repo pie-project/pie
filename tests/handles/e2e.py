@@ -543,10 +543,34 @@ async def t_restart_snapshot(c, prog, srv, cfg):
     expected = await run(c, prog, w, [first[-1]], 20, drawn=12)
     await w.close(); await c.close()
     stop_server(srv)
+    # What a crash leaves where the shards keep the bytes: a save's share
+    # whose manifest never landed (owed), one that never landed itself, a
+    # unit half written and a unit nothing links.
+    root = next((HOME / "snapshots").glob(f"t*/s{'restart/one'.encode().hex()}"))
+    manifest = json.loads((root / "manifest.json").read_text())
+    left = []
+    if manifest.get("shards"):
+        space = root.parent.parent / "shards" / root.parent.name
+        kept = space / "shares" / manifest["shards"]["id"]
+        for name, ext in (("owed", ""), ("cut", ".tmp")):
+            for share in kept.iterdir():
+                dst = space / "shares" / f"crash-{name}" / (share.name + ext)
+                dst.mkdir(parents=True)
+                for f in share.iterdir(): os.link(f, dst / f.name)
+                left.append(dst)
+        (root.parent / "owed-crash-owed").touch()
+        for f in ("part-crash", "00" * 32):
+            (space / "units" / f).write_bytes(b"x"); left.append(space / "units" / f)
     srv, c, prog = await start_server(cfg, Path(args.log).with_suffix(".restart.log"))
     back = await c.load_snapshot("restart/one")
     actual = await run(c, prog, back, [first[-1]], 20, drawn=12)
     check("restart resumes exactly", actual == expected, f"expected={expected} actual={actual}")
+    if left:
+        await back.save("restart/two")
+        stays = [str(p) for p in left if p.exists()] + \
+            [str(p) for p in root.parent.glob("owed-*")]
+        check("a restart gives back what a crash left", not stays, stays)
+        await c.delete_snapshot("restart/two")
     await back.close(); await c.delete_snapshot("restart/one")
     return srv, c
 
