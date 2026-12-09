@@ -101,6 +101,56 @@ pub enum View {
     Spread { rep: u32 },
     /// Constant: one where `i / rep == o` (a group's sum of its `rep` columns).
     Sum { rep: u32 },
+    /// Constant: output `g ostride + r` the input's `g istride + r` for `r < len`, else zero (a
+    /// head's dims padded, or unpadded, to another head width).
+    Regroup {
+        ostride: u32,
+        istride: u32,
+        len: u32,
+    },
+    /// Row-major `[n, k]` with its rows regrouped: output `g ostride + r` the weight's row
+    /// `g istride + r` for `r < len`, else zero (a projection's heads padded).
+    Padded {
+        ostride: u32,
+        istride: u32,
+        len: u32,
+    },
+    /// Row-major `[n, (k / istride) wstride]` its columns regrouped: input `g istride + r` the
+    /// weight's column `g wstride + r` for `r < len`, else zero (a projection of padded heads).
+    Unpadded {
+        istride: u32,
+        wstride: u32,
+        len: u32,
+    },
+    /// Constant: output `off + i - from` the input's `i` for `i` in `[from, from + len)`, else
+    /// zero (a concatenation's part, its whole value's columns, placed at its columns).
+    Place { off: u32, from: u32, len: u32 },
+}
+
+impl View {
+    /// Whether the constant view's cell of input `i`, output `o` is one (`None`: no constant
+    /// view).
+    #[must_use]
+    pub fn one(self, o: usize, i: usize) -> Option<bool> {
+        match self {
+            View::Spread { rep } => Some(o / rep as usize == i),
+            View::Sum { rep } => Some(i / rep as usize == o),
+            View::Place { off, from, len } => Some(
+                i >= from as usize
+                    && i < (from + len) as usize
+                    && o + from as usize == off as usize + i,
+            ),
+            View::Regroup {
+                ostride,
+                istride,
+                len,
+            } => {
+                let (g, r) = (o / ostride as usize, o % ostride as usize);
+                Some(r < len as usize && i == g * istride as usize + r)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl View {
@@ -118,7 +168,26 @@ impl View {
                 let b = block as usize;
                 Some((i / b) * n * b + o * b + i % b)
             }
-            View::Spread { .. } | View::Sum { .. } => None,
+            View::Padded {
+                ostride,
+                istride,
+                len,
+            } => {
+                let (g, r) = (o / ostride as usize, o % ostride as usize);
+                (r < len as usize).then(|| (g * istride as usize + r) * k + i)
+            }
+            View::Unpadded {
+                istride,
+                wstride,
+                len,
+            } => {
+                let (g, r) = (i / istride as usize, i % istride as usize);
+                let wk = (k / istride as usize) * wstride as usize;
+                (r < len as usize).then(|| o * wk + g * wstride as usize + r)
+            }
+            View::Spread { .. } | View::Sum { .. } | View::Regroup { .. } | View::Place { .. } => {
+                None
+            }
         }
     }
 }
@@ -148,6 +217,10 @@ pub struct Joint {
     /// fewer; the search's choice where a head root's tiles do not fit).
     #[serde(skip_serializing_if = "is_one")]
     pub kv_rep: u32,
+    /// A learned relative bias (T5's): its table (`[q heads, 2 · max_len - 1]` f32, a key
+    /// `d` rows past its query reading column `d + max_len - 1`) and `max_len`, where one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bias: Option<(ValueId, u32)>,
 }
 
 /// A gated delta rule's column (ops/sst.csl, ops/cy_sst.csl): each head's root also takes its
@@ -274,6 +347,17 @@ impl Serialize for Cols {
 
 use serde::Serialize;
 
+/// What a unit's rows give its block's K / V column: q, k and v each (a self-attention's), or a
+/// cross-attention's side: keys and values alone (the memory's rows, attended, querying
+/// nothing), or queries alone (the rows attending them, stored nothing to attend).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum KvRole {
+    #[default]
+    Both,
+    Keys,
+    Queries,
+}
+
 /// A unit: one side of a stage, or the lane prologue.
 #[derive(Clone, Debug)]
 pub struct Unit {
@@ -287,10 +371,17 @@ pub struct Unit {
     /// one).
     pub split: usize,
     pub joint: Option<Joint>,
+    /// What its rows give its block's K / V column.
+    pub kv: KvRole,
     /// The values made before the barrier (or entering) that a step after it reads.
     pub held: Vec<ValueId>,
     /// Where each value it makes (or takes in) is.
     pub sides: BTreeMap<ValueId, Side>,
+    /// (a class past its first, a value of its first's) -> that class's own value: what its
+    /// rows read where the first class's read the value (a reference image's own latents).
+    pub twins: BTreeMap<(usize, u32), u32>,
+    /// The values it also leaves to the host to be read back (taps: no end of its rows).
+    pub tapped: Vec<u32>,
 }
 
 /// The trace read for one class's word.
@@ -336,6 +427,8 @@ pub struct Lowering<'a, 't> {
     pub routed: &'a mut BTreeMap<u32, super::moe::Group>,
     /// The keys and values appended to each cache, stored when its query comes.
     pub appended: &'a mut Vec<(ValueId, Cols, Cols)>,
+    /// What its rows give its block's K / V column.
+    pub kv: &'a mut KvRole,
 }
 
 impl Lowering<'_, '_> {
@@ -469,14 +562,27 @@ impl Reader<'_> {
             // (a q | k | v whose q is cut into its heads' halves: each part its own matvec's,
             // the packed product never made)
             Operation::Gather(Gather::SplitCols { outs, .. })
-                if outs.len() == 3
-                    && self.trace.nodes.iter().any(|n| {
-                        matches!(
-                            &n.op,
-                            Operation::Gather(Gather::SplitHeads { x, left_dim, right_dim, .. })
-                                if *x == outs[0] && left_dim == right_dim
-                        )
-                    }) =>
+                if outs.len() == 3 && heads_split(self.trace).contains(&outs[0]) =>
+            {
+                Cols {
+                    base: v,
+                    from: 0,
+                    width,
+                }
+            }
+            // (a cross projection's part: every layer's joined into one product over another
+            // class's rows, each layer's unit making its own part, the whole never made)
+            Operation::Gather(Gather::SplitCols { .. }) if cross_part(self.trace, v).is_some() => {
+                Cols {
+                    base: v,
+                    from: 0,
+                    width,
+                }
+            }
+            // (a biased product's split: each part's bias chain its own region, the part its
+            // result, the whole never made)
+            Operation::Gather(Gather::SplitCols { .. })
+                if split_lineage(self.trace, *n).is_some() =>
             {
                 Cols {
                     base: v,
@@ -545,6 +651,443 @@ fn rooted(op: &Operation) -> bool {
     matches!(op, Operation::Elemwise(_))
 }
 
+/// The nodes the classes of `words` run whose results they use: a node of no result, one
+/// whose value the trace puts out or a merge takes, or one a live node reads.
+fn live_for(trace: &Trace, words: &[u64], step: &[u64]) -> Vec<bool> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        words.to_vec(),
+        step.to_vec(),
+    );
+    if let Some(l) = LIVE.with(|c| c.borrow().get(&key).cloned()) {
+        return l;
+    }
+    let l = live_for_of(trace, words, step);
+    LIVE.with(|c| c.borrow_mut().insert(key, l.clone()));
+    l
+}
+
+thread_local! {
+    /// [`live_for`]'s answers: (trace, its nodes, its values, the classes' words, the step's).
+    #[allow(clippy::type_complexity)]
+    static LIVE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, Vec<u64>, Vec<u64>), Vec<bool>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn live_for_of(trace: &Trace, words: &[u64], step: &[u64]) -> Vec<bool> {
+    let mut kept = vec![false; trace.values.len()];
+    for o in &trace.outputs {
+        if let Some(k) = kept.get_mut(o.value.0 as usize) {
+            *k = true;
+        }
+        if let Some(g) = o.grid
+            && let Some(k) = kept.get_mut(g.0 as usize)
+        {
+            *k = true;
+        }
+    }
+    for d in &trace.values {
+        if let Def::Merge(arms) = &d.def {
+            for (a, _) in arms {
+                if let Some(k) = kept.get_mut(a.0 as usize) {
+                    *k = true;
+                }
+            }
+        }
+    }
+    // a node whose rows each its own row's (an elementwise op, a matvec, a column op): another
+    // node mixes rows (attention, a row gather, a convolution), one class's rows reaching
+    // another's
+    let row_local = |n: usize| {
+        let name = trace.nodes[n].op.name();
+        name.starts_with("elemwise.") || name.starts_with("linear.") || name.contains("_cols")
+    };
+    // the nodes any of the step's classes' results use (`step`: every class's word, a node
+    // under none of them run by no class): a row-mixing one among them reads every class's rows
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        step.to_vec(),
+    );
+    let mixing = if let Some(m) = MIXING.with(|c| c.borrow().get(&key).cloned()) {
+        m
+    } else {
+        let all: Vec<bool> = (trace.nodes.iter())
+            .map(|nd| step.iter().any(|&w| nd.guard.holds(w)))
+            .collect();
+        let live = live_given(trace, &kept, all, |_| false);
+        let m: std::rc::Rc<Vec<bool>> = std::rc::Rc::new(
+            (0..trace.nodes.len())
+                .map(|n| live[n] && !row_local(n))
+                .collect(),
+        );
+        MIXING.with(|c| c.borrow_mut().insert(key, m.clone()));
+        m
+    };
+    let run: Vec<bool> = trace
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(n, nd)| mixing[n] || words.iter().any(|&w| nd.guard.holds(w)))
+        .collect();
+    live_given(trace, &kept, run, |n| mixing[n])
+}
+
+/// The nodes of `run` whose results `kept` values or later live nodes use (`forced`: live
+/// whatever reads them).
+fn live_given(
+    trace: &Trace,
+    kept: &[bool],
+    mut run: Vec<bool>,
+    forced: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    // a value read by a live node
+    let mut used = vec![false; trace.values.len()];
+    let (mut ins, mut outs) = (Vec::new(), Vec::new());
+    for at in (0..trace.nodes.len()).rev() {
+        if !run[at] {
+            continue;
+        }
+        outs.clear();
+        trace.nodes[at].op.outputs(&mut outs);
+        run[at] = forced(at)
+            || outs.is_empty()
+            || outs.iter().any(|v| {
+                kept.get(v.0 as usize).copied().unwrap_or(true)
+                    || used.get(v.0 as usize).copied().unwrap_or(false)
+            });
+        if run[at] {
+            ins.clear();
+            trace.nodes[at].op.inputs(&mut ins);
+            for v in &ins {
+                if let Some(u) = used.get_mut(v.0 as usize) {
+                    *u = true;
+                }
+            }
+        }
+    }
+    run
+}
+
+/// Whether `v` reaches an attention's query (or a cache's key or value) through elementwise ops alone (a padded head's
+/// select, its cast).
+fn feeds_query(trace: &Trace, v: ValueId) -> bool {
+    let mut work = vec![(v, 0u32)];
+    let mut ins = Vec::new();
+    while let Some((x, depth)) = work.pop() {
+        for node in &trace.nodes {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            if !ins.contains(&x) {
+                continue;
+            }
+            match &node.op {
+                Operation::Attn(
+                    poem_ir::Attn::Paged { q, .. } | poem_ir::Attn::Ragged { q, .. },
+                ) if *q == x => {
+                    return true;
+                }
+                Operation::Attn(poem_ir::Attn::KvAppend { k, v, .. })
+                    if *k == x || *v == Some(x) =>
+                {
+                    return true;
+                }
+                Operation::Elemwise(_) if depth < 6 => {
+                    let mut outs = Vec::new();
+                    node.op.outputs(&mut outs);
+                    work.extend(outs.into_iter().map(|o| (o, depth + 1)));
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// A binary of rows of two widths, the narrow one's each element over its group of the wide
+/// one's columns (a per-head gate on an attention's output): its wide operand, its narrow one
+/// and its width.
+pub fn grouped(trace: &Trace, node: u32) -> Option<(ValueId, ValueId, u32)> {
+    let Operation::Elemwise(Elemwise::Binary { x, y, op, z }) = &trace.nodes.get(node as usize)?.op
+    else {
+        return None;
+    };
+    if !matches!(
+        op,
+        poem_ir::BinaryOp::Add
+            | poem_ir::BinaryOp::Sub
+            | poem_ir::BinaryOp::Mul
+            | poem_ir::BinaryOp::Div
+    ) {
+        return None;
+    }
+    let row = |v: ValueId| match trace.values.get(v.0 as usize) {
+        Some(d) if !matches!(d.def, Def::Weight(_)) => match &d.ty {
+            Ty::Tensor { shape, .. } if shape.len() == 2 && !matches!(shape[0], Dim::Const(_)) => {
+                match shape[1] {
+                    Dim::Const(n) => Some(n as u32),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (wx, wy, w) = (row(*x)?, row(*y)?, row(*z)?);
+    let (wide, narrow, g) = if wx == w && wy < w {
+        (*x, *y, wy)
+    } else if wy == w && wx < w {
+        (*y, *x, wx)
+    } else {
+        return None;
+    };
+    // (a narrow operand a reduce makes — a head's norm — its region broadcasts itself)
+    let mut at = vec![narrow];
+    let mut ins = Vec::new();
+    for _ in 0..16 {
+        let Some(v) = at.pop() else { break };
+        let Some(Def::Op(m)) = trace.values.get(v.0 as usize).map(|d| &d.def) else {
+            continue;
+        };
+        match &trace.nodes[*m as usize].op {
+            Operation::Elemwise(Elemwise::Reduce { .. }) => return None,
+            Operation::Elemwise(_) => {
+                ins.clear();
+                trace.nodes[*m as usize].op.inputs(&mut ins);
+                at.extend(ins.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    (g > 1 && w.is_multiple_of(g)).then_some((wide, narrow, w))
+}
+
+/// The peer gathers among `nodes` that regroup heads ([`View::Regroup`]): each one's view, and
+/// the nodes that make its index alone (no step: the view is the index). Its index is made of
+/// iotas and fills (constants a row) and is the regroup's where a select after masks the
+/// output, the select's condition made of them too.
+#[allow(clippy::type_complexity)]
+fn regroups(trace: &Trace, nodes: &[u32]) -> (BTreeMap<u32, (View, ValueId)>, BTreeSet<u32>) {
+    use poem_compiler::fuse::chain;
+    let (mut out, mut gone) = (BTreeMap::new(), BTreeSet::new());
+    let width = |v: ValueId| match trace.values.get(v.0 as usize).map(|d| &d.ty) {
+        Some(Ty::Tensor { shape, .. }) => match shape.last() {
+            Some(Dim::Const(n)) => *n as u32,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let made_by = |v: ValueId| match trace.values.get(v.0 as usize).map(|d| &d.def) {
+        Some(Def::Op(n)) => Some(*n),
+        _ => None,
+    };
+    let generator = |n: u32| {
+        matches!(
+            trace.nodes[n as usize].op,
+            Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. })
+        )
+    };
+    let readers = |v: ValueId| -> Vec<u32> {
+        let mut ins = Vec::new();
+        nodes
+            .iter()
+            .copied()
+            .filter(|&n| {
+                ins.clear();
+                trace.nodes[n as usize].op.inputs(&mut ins);
+                ins.contains(&v)
+            })
+            .collect()
+    };
+    for (pi, &p) in nodes.iter().enumerate() {
+        let Operation::Elemwise(Elemwise::Peer { x, at, y }) = &trace.nodes[p as usize].op else {
+            continue;
+        };
+        // the output (through casts) masked by a select of a fill: its condition
+        let mut v = *y;
+        let mut mask_nodes = Vec::new();
+        let cond = loop {
+            let rs = readers(v);
+            let [m] = rs.as_slice() else { break None };
+            mask_nodes.push(*m);
+            match &trace.nodes[*m as usize].op {
+                Operation::Elemwise(Elemwise::Cast { y: c, .. }) => v = *c,
+                Operation::Elemwise(Elemwise::Select { cond, a, b, y: s })
+                    if *a == v && made_by(*b).is_some_and(generator) =>
+                {
+                    mask_nodes.extend(made_by(*b));
+                    break Some((*cond, *s));
+                }
+                _ => break None,
+            }
+        };
+        let Some((cond, masked)) = cond else { continue };
+        // the nodes making the index and the condition, of generators alone
+        let mut want = vec![*at, cond];
+        let mut lin = Vec::new();
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        for &n in nodes[..pi].iter().rev() {
+            outs.clear();
+            trace.nodes[n as usize].op.outputs(&mut outs);
+            if !outs.iter().any(|o| want.contains(o)) {
+                continue;
+            }
+            lin.push(n);
+            if !generator(n) {
+                ins.clear();
+                trace.nodes[n as usize].op.inputs(&mut ins);
+                want.extend(ins.iter().copied());
+            }
+        }
+        lin.reverse();
+        let made = |v: &ValueId| {
+            lin.iter().any(|&m| {
+                let mut o = Vec::new();
+                trace.nodes[m as usize].op.outputs(&mut o);
+                o.contains(v)
+            })
+        };
+        let closed = lin.iter().filter(|&&n| !generator(n)).all(|&n| {
+            let mut i = Vec::new();
+            trace.nodes[n as usize].op.inputs(&mut i);
+            i.iter().all(&made)
+        });
+        if !closed || !made(&cond) {
+            continue;
+        }
+        let Some(c) = chain::lower_run(trace, &lin) else {
+            continue;
+        };
+        let args: Vec<poem_loop::interp::Arg> = c
+            .region
+            .params
+            .iter()
+            .map(|p| match p {
+                poem_loop::Shape::Scalar => poem_loop::interp::Arg::Scalar(0.0),
+                _ => poem_loop::interp::Arg::Row(vec![0.0; c.region.width as usize]),
+            })
+            .collect();
+        let Ok(rows) = poem_loop::interp::eval(&c.region, &args) else {
+            continue;
+        };
+        let row = |v: ValueId| {
+            c.outs
+                .iter()
+                .position(|o| o.value == v)
+                .and_then(|k| rows.get(k))
+        };
+        let (Some(idx), Some(mask)) = (row(*at), row(cond)) else {
+            continue;
+        };
+        let (k, n) = (width(*x) as usize, width(*y) as usize);
+        if idx.len() != n || mask.len() != n {
+            continue;
+        }
+        // the regroup the kept columns make: groups of `ostride` outputs, the first `len` kept
+        let view = (1..=n).filter(|o| n % o == 0).find_map(|os| {
+            let len = (0..os).take_while(|&r| mask[r] != 0.0).count();
+            let is = if n / os > 1 { idx[os] as usize } else { len };
+            let v = View::Regroup {
+                ostride: os as u32,
+                istride: is as u32,
+                len: len as u32,
+            };
+            let fits = len > 0
+                && (n / os) * is.max(len) <= k.max(is * (n / os))
+                && (0..n).all(|o| {
+                    let keep = o % os < len;
+                    (mask[o] != 0.0) == keep
+                        && (!keep
+                            || (idx[o] >= 0.0
+                                && (idx[o] as usize) < k
+                                && v.one(o, idx[o] as usize) == Some(true)))
+                });
+            fits.then_some(v)
+        });
+        let Some(view) = view else { continue };
+        out.insert(p, (view, masked));
+        gone.extend(mask_nodes.iter().copied());
+        // the index's nodes no other node reads
+        let mut read: BTreeSet<ValueId> = BTreeSet::new();
+        for &n in nodes
+            .iter()
+            .filter(|n| !lin.contains(n) && **n != p && !mask_nodes.contains(n))
+        {
+            ins.clear();
+            trace.nodes[n as usize].op.inputs(&mut ins);
+            read.extend(ins.iter().copied());
+        }
+        for &n in &lin {
+            outs.clear();
+            trace.nodes[n as usize].op.outputs(&mut outs);
+            if !outs.iter().any(|o| read.contains(o)) {
+                gone.insert(n);
+            }
+        }
+    }
+    (out, gone)
+}
+
+/// The head splits among `nodes` whose right parts no node reads and whose left parts plain
+/// projections alone read: each left part's (the split's input, the projections' view of it), and
+/// the splits (no step).
+fn unpads(trace: &Trace, nodes: &[u32]) -> (BTreeMap<ValueId, (ValueId, View)>, BTreeSet<u32>) {
+    let (mut out, mut splits) = (BTreeMap::new(), BTreeSet::new());
+    let mut ins = Vec::new();
+    let readers = |v: ValueId, ins: &mut Vec<ValueId>| -> Vec<u32> {
+        (0..trace.nodes.len() as u32)
+            .filter(|&n| {
+                ins.clear();
+                trace.nodes[n as usize].op.inputs(ins);
+                ins.contains(&v)
+            })
+            .collect()
+    };
+    for &n in nodes {
+        let Operation::Gather(Gather::SplitHeads {
+            x,
+            left_dim,
+            right_dim,
+            left,
+            right,
+            ..
+        }) = &trace.nodes[n as usize].op
+        else {
+            continue;
+        };
+        if !readers(*right, &mut ins).is_empty() || trace.outputs.iter().any(|o| o.value == *right)
+        {
+            continue;
+        }
+        let rs = readers(*left, &mut ins);
+        let plain = !rs.is_empty()
+            && rs.iter().all(|&m| {
+                matches!(&trace.nodes[m as usize].op, Operation::Linear(Linear::Matmul {
+                    act, input_scales: None, scales: None, quant: None, ..
+                }) if act == left)
+            });
+        if !plain {
+            continue;
+        }
+        out.insert(
+            *left,
+            (
+                *x,
+                View::Unpadded {
+                    istride: left_dim + right_dim,
+                    wstride: *left_dim,
+                    len: *left_dim,
+                },
+            ),
+        );
+        splits.insert(n);
+    }
+    (out, splits)
+}
+
 /// No step: the value it makes is columns of another (an adapter's correction is its product
 /// unchanged: the wafer serves no adapter).
 fn alias(op: &Operation) -> bool {
@@ -582,6 +1125,304 @@ fn mixed(trace: &Trace, c: &Chain) -> bool {
     ws.len() > 1
 }
 
+/// The elementwise ops (in trace order) that make `x`, `w` columns wide, from a matmul's
+/// product: casts and a bias (a checkpoint vector, or the host's cast of one) added, subtracted
+/// or multiplied in. `None` where `x` is not so made, or no bias is in it.
+pub fn bias_lineage(trace: &Trace, x: ValueId, w: u32) -> Option<Vec<u32>> {
+    let def = |v: ValueId| trace.values.get(v.0 as usize).map(|d| &d.def);
+    let width = |v: ValueId| match trace.values.get(v.0 as usize).map(|d| &d.ty) {
+        Some(Ty::Tensor { shape, .. }) => match shape.last() {
+            Some(Dim::Const(n)) => *n as u32,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let vector = |v: ValueId| {
+        matches!(trace.values.get(v.0 as usize),
+            Some(d) if matches!(d.def, Def::Weight(_))
+                && matches!(&d.ty, Ty::Tensor { shape, .. } if shape.len() == 1))
+    };
+    // a bias operand: the vector, or the node that casts it
+    let bias = |v: ValueId| -> Option<Option<u32>> {
+        if width(v) != w {
+            return None;
+        }
+        if vector(v) {
+            return Some(None);
+        }
+        match def(v) {
+            Some(Def::Op(c)) => match &trace.nodes[*c as usize].op {
+                Operation::Elemwise(Elemwise::Cast { x, .. }) if vector(*x) => Some(Some(*c)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let mut v = x;
+    let mut l = Vec::new();
+    let mut biased = false;
+    for _ in 0..8 {
+        if width(v) != w {
+            return None;
+        }
+        let Some(Def::Op(m)) = def(v) else {
+            return None;
+        };
+        match &trace.nodes[*m as usize].op {
+            Operation::Linear(Linear::Matmul { .. }) => {
+                if !biased || l.is_empty() {
+                    return None;
+                }
+                l.sort_unstable();
+                return Some(l);
+            }
+            Operation::Elemwise(Elemwise::Cast { x: a, .. }) => {
+                l.push(*m);
+                v = *a;
+            }
+            Operation::Elemwise(Elemwise::Binary {
+                x: a,
+                y: b,
+                op: poem_ir::BinaryOp::Add | poem_ir::BinaryOp::Sub | poem_ir::BinaryOp::Mul,
+                ..
+            }) => {
+                let (row, cast) = match (bias(*a), bias(*b)) {
+                    (None, Some(c)) => (*a, c),
+                    (Some(c), None) => (*b, c),
+                    _ => return None,
+                };
+                l.push(*m);
+                l.extend(cast);
+                biased = true;
+                v = row;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The split a biased product's chain is cut by ([`bias_lineage`]): its node, its widths, its
+/// parts and the chain's nodes.
+fn biased_split(trace: &Trace, nodes: &[u32]) -> Vec<(u32, Vec<u32>, Vec<ValueId>, Vec<u32>)> {
+    let mut out = Vec::new();
+    for &n in nodes {
+        if let Operation::Gather(Gather::SplitCols { widths, outs, .. }) =
+            &trace.nodes[n as usize].op
+            && let Some(l) = split_lineage(trace, n)
+        {
+            out.push((n, widths.clone(), outs.clone(), l));
+        }
+    }
+    out
+}
+
+/// The bias chain ([`bias_lineage`]) split node `n` cuts into a region a part; `None` where `n`
+/// splits no biased product, or another node reads into the chain (a shared value, the
+/// timestep's embedding each layer's modulation adds its table to: the run's regions make the
+/// product whole, the parts its columns).
+fn split_lineage(trace: &Trace, n: u32) -> Option<Vec<u32>> {
+    // (memoized a trace: a unit's lowering clears it, [`lower_through`])
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        n,
+    );
+    if let Some(l) = LINEAGE.with(|c| c.borrow().get(&key).cloned()) {
+        return l;
+    }
+    let l = split_lineage_of(trace, n);
+    LINEAGE.with(|c| c.borrow_mut().insert(key, l.clone()));
+    l
+}
+
+thread_local! {
+    /// [`split_lineage`]'s answers: (trace, its nodes, its values, the split) -> the chain.
+    static LINEAGE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, u32), Option<Vec<u32>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn split_lineage_of(trace: &Trace, n: u32) -> Option<Vec<u32>> {
+    let Operation::Gather(Gather::SplitCols { x, widths, outs }) = &trace.nodes[n as usize].op
+    else {
+        return None;
+    };
+    if outs.len() < 2 {
+        return None;
+    }
+    let l = bias_lineage(trace, *x, widths.iter().sum())?;
+    // (a lineage node's results, read by a node past the lineage and the split)
+    let mut made = Vec::new();
+    for &m in &l {
+        trace.nodes[m as usize].op.outputs(&mut made);
+    }
+    let mut ins = Vec::new();
+    let shared = trace.nodes.iter().enumerate().any(|(k, node)| {
+        let k = k as u32;
+        if k == n || l.contains(&k) {
+            return false;
+        }
+        ins.clear();
+        node.op.inputs(&mut ins);
+        ins.iter().any(|v| made.contains(v))
+    });
+    (!shared).then_some(l)
+}
+
+/// Takes into `run` the host's casts of checkpoint vectors its nodes read (a norm's f32 gain of
+/// its bf16 weight): a root region reads a vector whole, a host value it could not. The host
+/// still makes the cast's value for whatever else reads it.
+fn with_vector_casts(trace: &Trace, host: &BTreeSet<u32>, run: &mut Vec<u32>) {
+    let mut ins = Vec::new();
+    let mut add = Vec::new();
+    for &n in run.iter() {
+        ins.clear();
+        trace.nodes[n as usize].op.inputs(&mut ins);
+        for v in &ins {
+            let Some(Def::Op(m)) = trace.values.get(v.0 as usize).map(|d| &d.def) else {
+                continue;
+            };
+            let Operation::Elemwise(Elemwise::Cast { x, .. }) = &trace.nodes[*m as usize].op else {
+                continue;
+            };
+            let vector = matches!(trace.values.get(x.0 as usize),
+                Some(d) if matches!(d.def, Def::Weight(_))
+                    && matches!(&d.ty, Ty::Tensor { shape, .. } if shape.len() == 1));
+            if vector && host.contains(m) && !run.contains(m) && !add.contains(m) {
+                add.push(*m);
+            }
+        }
+    }
+    if !add.is_empty() {
+        run.extend(add);
+        run.sort_unstable();
+    }
+}
+
+thread_local! {
+    /// Open [`Held`]s: while one is, the trace memos below outlive a unit's lowering.
+    static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The values an even head split reads (`gather.split_heads` of equal halves), once a trace.
+fn heads_split(trace: &Trace) -> std::rc::Rc<std::collections::HashSet<ValueId>> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+    );
+    if let Some(h) = HEADS_SPLIT.with(|c| c.borrow().get(&key).cloned()) {
+        return h;
+    }
+    let h: std::collections::HashSet<ValueId> = (trace.nodes.iter())
+        .filter_map(|n| match &n.op {
+            Operation::Gather(Gather::SplitHeads {
+                x,
+                left_dim,
+                right_dim,
+                ..
+            }) if left_dim == right_dim => Some(*x),
+            _ => None,
+        })
+        .collect();
+    let h = std::rc::Rc::new(h);
+    HEADS_SPLIT.with(|c| c.borrow_mut().insert(key, h.clone()));
+    h
+}
+
+thread_local! {
+    /// [`heads_split`]'s answers: (trace, its nodes, its values) -> the values.
+    #[allow(clippy::type_complexity)]
+    static HEADS_SPLIT: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), std::rc::Rc<std::collections::HashSet<ValueId>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+thread_local! {
+    /// [`live_for`]'s row-mixing nodes: (trace, its nodes, its values, the step's words) ->
+    /// whether each node mixes the step's rows.
+    #[allow(clippy::type_complexity)]
+    static MIXING: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, Vec<u64>), std::rc::Rc<Vec<bool>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The memos of one trace's answers ([`concat_out`], [`run_parts`], the routed groups).
+fn forget_trace_memos() {
+    CONCAT_OUT.with(|c| c.borrow_mut().clear());
+    PARTS.with(|c| c.borrow_mut().clear());
+    HEADS_SPLIT.with(|c| c.borrow_mut().clear());
+    MIXING.with(|c| c.borrow_mut().clear());
+    LIVE.with(|c| c.borrow_mut().clear());
+    LINEAGE.with(|c| c.borrow_mut().clear());
+    READERS.with(|c| c.borrow_mut().clear());
+    SCRATCH.with(|c| *c.borrow_mut() = None);
+    super::moe::forget_groups();
+}
+
+/// A lowering of many units over one borrowed trace: the trace memos are kept from one unit to
+/// the next (the trace cannot change while it is borrowed) and forgotten at both ends.
+pub struct Held;
+
+impl Default for Held {
+    fn default() -> Held {
+        Held::new()
+    }
+}
+
+impl Held {
+    #[must_use]
+    pub fn new() -> Held {
+        forget_trace_memos();
+        HELD.with(|h| h.set(h.get() + 1));
+        Held
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.with(|h| h.set(h.get() - 1));
+        forget_trace_memos();
+    }
+}
+
+thread_local! {
+    /// [`run_parts`]'s answers: (trace, its nodes, its values, the run) -> its regions.
+    static PARTS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, Vec<u32>), Option<Vec<Chain>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// [`chain::lower_run_parts`], once a run of a trace (its GQA halves each lower over a copy of
+/// the trace).
+fn run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        run.to_vec(),
+    );
+    if let Some(c) = PARTS.with(|c| c.borrow().get(&key).cloned()) {
+        return c;
+    }
+    let at = (key.0, key.1, key.2);
+    let c = SCRATCH.with(|sc| {
+        let mut sc = sc.borrow_mut();
+        if sc.as_ref().is_none_or(|(k, _, _)| *k != at) {
+            *sc = Some((at, chain::Escapes::of(trace), None));
+        }
+        let (_, escapes, copy) = sc.as_mut().expect("just set");
+        chain::lower_run_parts_in(trace, run, escapes, copy)
+    });
+    PARTS.with(|m| m.borrow_mut().insert(key, c.clone()));
+    c
+}
+
+thread_local! {
+    /// [`run_parts`]'s trace (as [`PARTS`] keys it), its escapes and its scratch copy.
+    #[allow(clippy::type_complexity)]
+    static SCRATCH: std::cell::RefCell<Option<((usize, usize, usize), chain::Escapes, Option<Trace>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The region of `run`, split where a run does not lower as one (each part lowered alone).
 fn regions(trace: &Trace, run: &[u32]) -> R<Vec<Chain>> {
     if run.is_empty() {
@@ -589,7 +1430,7 @@ fn regions(trace: &Trace, run: &[u32]) -> R<Vec<Chain>> {
     }
     // (a part over row values of different widths — a q of 2 heads a kv head beside its v —
     // places on no one set of roots: its nodes apart)
-    if let Some(c) = chain::lower_run_parts(trace, run)
+    if let Some(c) = run_parts(trace, run)
         && (run.len() == 1 || !c.iter().any(|c| mixed(trace, c)))
     {
         return Ok(c);
@@ -601,10 +1442,108 @@ fn regions(trace: &Trace, run: &[u32]) -> R<Vec<Chain>> {
             trace.nodes[run[0] as usize].op.name()
         ));
     }
+    // (its independent parts apart first, a per-dim scale made from a weight beside a q's
+    // heads: each a region of its own)
+    let parts = components(trace, run);
+    if parts.len() > 1 {
+        let mut out = Vec::new();
+        for p in &parts {
+            out.extend(regions(trace, p)?);
+        }
+        return Ok(out);
+    }
     let (a, b) = run.split_at(run.len() / 2);
-    let mut out = regions(trace, a)?;
-    out.extend(regions(trace, b)?);
+    let (a, b) = (with_generators(trace, a, b), with_generators(trace, b, a));
+    // (a half its generators make the whole again: no smaller part to try)
+    if a.len() >= run.len() || b.len() >= run.len() {
+        return Err(format!(
+            "node {}: {} lowers to no root region",
+            run[0],
+            trace.nodes[run[0] as usize].op.name()
+        ));
+    }
+    let mut out = regions(trace, &a)?;
+    out.extend(regions(trace, &b)?);
     Ok(out)
+}
+
+/// The parts of `run` no value joins (a generator, a fill or iota, with what reads it: its
+/// `like` only its shape's), each in trace order.
+fn components(trace: &Trace, run: &[u32]) -> Vec<Vec<u32>> {
+    let mut root: Vec<usize> = (0..run.len()).collect();
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    let mut maker: BTreeMap<ValueId, usize> = BTreeMap::new();
+    let mut ins = Vec::new();
+    for (i, &n) in run.iter().enumerate() {
+        let op = &trace.nodes[n as usize].op;
+        if !matches!(
+            op,
+            Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. })
+        ) {
+            ins.clear();
+            op.inputs(&mut ins);
+            for v in &ins {
+                if let Some(&j) = maker.get(v) {
+                    let (a, b) = (find(&mut root, i), find(&mut root, j));
+                    root[a] = b;
+                }
+            }
+        }
+        ins.clear();
+        op.outputs(&mut ins);
+        for v in &ins {
+            maker.insert(*v, i);
+        }
+    }
+    let mut parts: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (i, &n) in run.iter().enumerate() {
+        let r = find(&mut root, i);
+        parts.entry(r).or_default().push(n);
+    }
+    let mut parts: Vec<Vec<u32>> = parts.into_values().collect();
+    parts.sort_by_key(|p| p[0]);
+    parts
+}
+
+/// `own`'s half of a bisected run, its generators (fills, iotas) where its own nodes read them or
+/// `other`'s do not, and `other`'s that its nodes read.
+fn with_generators(trace: &Trace, own: &[u32], other: &[u32]) -> Vec<u32> {
+    let generator = |n: u32| {
+        matches!(
+            trace.nodes[n as usize].op,
+            Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. })
+        )
+    };
+    // whether a node of `part` (a generator's reading aside) reads one of `n`'s outputs
+    let read_in = |part: &[u32], n: u32| {
+        let (mut outs, mut ins) = (Vec::new(), Vec::new());
+        trace.nodes[n as usize].op.outputs(&mut outs);
+        part.iter().filter(|&&m| !generator(m)).any(|&m| {
+            ins.clear();
+            trace.nodes[m as usize].op.inputs(&mut ins);
+            ins.iter().any(|v| outs.contains(v))
+        })
+    };
+    let mut part: Vec<u32> = own
+        .iter()
+        .copied()
+        .filter(|&n| !generator(n) || read_in(own, n) || !read_in(other, n))
+        .collect();
+    let taken: Vec<u32> = other
+        .iter()
+        .copied()
+        .filter(|&g| generator(g) && read_in(&part, g))
+        .collect();
+    part.extend(taken);
+    part.sort_unstable();
+    part.dedup();
+    part
 }
 
 /// The unit running `nodes` (in trace order) for the classes of `words` (the first's merges
@@ -619,7 +1558,7 @@ pub fn lower(
     rows: u32,
     lane: bool,
 ) -> R<Unit> {
-    lower_through(trace, words, name, nodes, host, rows, lane, &[])
+    lower_through(trace, words, words, name, nodes, host, rows, lane, &[])
 }
 
 /// [`lower`], the unit also taking `through` in on the row stream and sending them on, read
@@ -629,6 +1568,7 @@ pub fn lower(
 pub fn lower_through(
     trace: &Trace,
     words: &[u64],
+    step: &[u64],
     name: &str,
     nodes: &[u32],
     host: &BTreeSet<u32>,
@@ -637,6 +1577,13 @@ pub fn lower_through(
     through: &[ValueId],
 ) -> R<Unit> {
     let word = words[0];
+    // the nodes these classes run whose results they use (a final layer's tail another class
+    // alone goes on with: not theirs)
+    if HELD.with(std::cell::Cell::get) == 0 {
+        forget_trace_memos();
+    }
+    let live = live_for(trace, words, step);
+    let readers = readers_of(trace);
     let r = Reader {
         trace,
         word,
@@ -647,6 +1594,7 @@ pub fn lower_through(
     let mut steps: Vec<Step> = Vec::new();
     let mut sides: BTreeMap<ValueId, Side> = BTreeMap::new();
     let mut joint = None;
+    let mut kv = KvRole::Both;
 
     // which side a base is on; an input entering where it is first read
 
@@ -685,6 +1633,95 @@ pub fn lower_through(
             });
         }
     }
+    // the cross projections' parts its nodes read (an encoder-decoder's cross keys and values,
+    // every layer's joined into one product): each its own matvec over its rows of the joined
+    // weight, the memory's rows entering for it
+    {
+        let mut xs = Vec::new();
+        for &at in nodes {
+            xs.clear();
+            trace.nodes[at as usize].op.inputs(&mut xs);
+            for &x in &xs {
+                let c = r.cols(x);
+                if sides.contains_key(&c.base) {
+                    continue;
+                }
+                // (the class the projection runs for: another's rows attend it, made nowhere)
+                let Some(CrossPart {
+                    node: m,
+                    act,
+                    w,
+                    y,
+                    off,
+                    bias,
+                }) = cross_part(trace, c.base).filter(|p| {
+                    words
+                        .iter()
+                        .any(|&wd| trace.nodes[p.node as usize].guard.holds(wd))
+                })
+                else {
+                    continue;
+                };
+                let a = r.cols(act);
+                enter(&mut steps, &mut sides, a, Side::Row)?;
+                let Some(&from) = sides.get(&a.base) else {
+                    return Err(refuse(
+                        at,
+                        format!("a cross projection's input %{} enters no root", act.0),
+                    ));
+                };
+                let n = r.width(c.base);
+                // (a biased part: its slice of the product, then its slice of the bias chain)
+                let out = if bias.is_empty() {
+                    c.base
+                } else {
+                    ValueId(c.base.0 | RELAID)
+                };
+                sides.insert(out, from.flip());
+                steps.push(Step::Matvec {
+                    node: m,
+                    from,
+                    input: a,
+                    weight: w,
+                    view: View::Rows {
+                        block: n,
+                        stride: n,
+                        off,
+                    },
+                    output: out,
+                    k: r.width(act),
+                    n,
+                    x32: r.dtype(act) == Some(Dtype::F32),
+                    round: r.round(y),
+                });
+                if !bias.is_empty() {
+                    let mut p = chain::lower_run(trace, &bias)
+                        .filter(|p| p.outs.len() == 1)
+                        .ok_or_else(|| {
+                            refuse(at, "a cross projection's bias lowers to no region".into())
+                        })?;
+                    p.region.width = n;
+                    for k in 0..p.ins.len() {
+                        if p.region.params[k] == poem_loop::Shape::Scalar || p.ins[k].one {
+                            continue;
+                        }
+                        if p.ins[k].value == y {
+                            p.ins[k].value = out;
+                            p.ins[k].from = 0;
+                        } else {
+                            p.ins[k].from += off;
+                        }
+                    }
+                    p.outs[0].value = c.base;
+                    sides.insert(c.base, from.flip());
+                    steps.push(Step::Region {
+                        side: from.flip(),
+                        chain: p,
+                    });
+                }
+            }
+        }
+    }
     let mut pending: Vec<u32> = Vec::new();
     let mut appended: Vec<(ValueId, Cols, Cols)> = Vec::new();
     let mut ins = Vec::new();
@@ -693,26 +1730,83 @@ pub fn lower_through(
     let mut skip: BTreeSet<u32> = BTreeSet::new();
     // a routed layer's group, by its first select
     let mut routed: BTreeMap<u32, super::moe::Group> = BTreeMap::new();
+    // the head regroups, and the nodes that make their index alone
+    let (regrouped, index_only) = regroups(trace, nodes);
+    skip.extend(index_only);
+    // the unpadded heads' splits: their projections read the whole
+    let (unpadded, unpad_splits) = unpads(trace, nodes);
+    skip.extend(unpad_splits);
+    // the concatenations read out alone: no step (their parts leave into their columns)
+    let outcat: BTreeSet<ValueId> = concat_out(trace).values().map(|o| o.0).collect();
     while i <= nodes.len() {
         let next = nodes.get(i).copied();
         if next.is_some_and(|n| skip.contains(&n)) {
             i += 1;
             continue;
         }
-        let rooted_next = next.is_some_and(|n| rooted(&trace.nodes[n as usize].op));
-        let alias_next = next.is_some_and(|n| alias(&trace.nodes[n as usize].op));
+        let rooted_next = next.is_some_and(|n| {
+            rooted(&trace.nodes[n as usize].op)
+                && !regrouped.contains_key(&n)
+                && grouped(trace, n).is_none()
+        });
+        let alias_next = next.is_some_and(|n| {
+            alias(&trace.nodes[n as usize].op)
+                || matches!(&trace.nodes[n as usize].op,
+                    Operation::Gather(Gather::ConcatCols { y, .. }) if outcat.contains(y))
+        });
         if rooted_next {
             pending.push(next.unwrap_or(0));
             i += 1;
             continue;
         }
-        if alias_next {
+        // (a readout's row gather ends the run: what it picks is a value of its own, the run's
+        // result, an embedding's norm after it another run's)
+        let rows_cut = alias_next
+            && !pending.is_empty()
+            && next.is_some_and(|n| {
+                matches!(&trace.nodes[n as usize].op, Operation::Gather(Gather::Rows { x, .. })
+                if pending.iter().any(|&m| {
+                    let mut o = Vec::new();
+                    trace.nodes[m as usize].op.outputs(&mut o);
+                    o.contains(x)
+                }))
+            });
+        if alias_next && !rows_cut {
             i += 1;
             continue;
         }
         // flush the run of root ops before the next step
         if !pending.is_empty() {
-            for mut c in regions(trace, &pending)? {
+            with_vector_casts(trace, host, &mut pending);
+            let mut chains: Vec<Chain> = Vec::new();
+            for (sn, widths, outs, l) in biased_split(trace, nodes) {
+                if !l.iter().any(|n| pending.contains(n)) {
+                    continue;
+                }
+                let c = chain::lower_run(trace, &l)
+                    .filter(|c| c.outs.len() == 1)
+                    .ok_or_else(|| {
+                        refuse(sn, "a biased product's chain lowers to no region".into())
+                    })?;
+                let mut off = 0;
+                for (&o, &w) in outs.iter().zip(&widths) {
+                    let mut p = c.clone();
+                    p.region.width = w;
+                    for k in 0..p.ins.len() {
+                        if p.region.params[k] != poem_loop::Shape::Scalar && !p.ins[k].one {
+                            p.ins[k].from += off;
+                        }
+                    }
+                    p.outs[0].value = o;
+                    chains.push(p);
+                    off += w;
+                }
+                pending.retain(|n| !l.contains(n));
+            }
+            if !pending.is_empty() {
+                chains.extend(regions(trace, &pending)?);
+            }
+            for mut c in chains {
                 // a layer's slice of a stacked row value (a per-layer embedding's projection):
                 // the row roots hold the stacked value's columns, not the slice's as a value of
                 // its own width; re-laid through the columns (two identity matvecs) first
@@ -800,6 +1894,22 @@ pub fn lower_through(
                     }
                     side = Some(Side::Row);
                 }
+                // (of no row value: a constant's, a per-dim scale from a weight, made where what
+                // its readers take it with is)
+                if on.is_empty() {
+                    let outs: Vec<ValueId> = c.outs.iter().map(|o| o.value).collect();
+                    let mut xs = Vec::new();
+                    side = nodes.iter().find_map(|&n| {
+                        xs.clear();
+                        trace.nodes[n as usize].op.inputs(&mut xs);
+                        if !xs.iter().any(|x| outs.contains(x)) {
+                            return None;
+                        }
+                        xs.iter()
+                            .filter(|x| !outs.contains(x))
+                            .find_map(|x| side_of(&sides, r.cols(*x)))
+                    });
+                }
                 let side = side.unwrap_or(Side::Row);
                 for o in &c.outs {
                     sides.insert(o.value, side);
@@ -807,6 +1917,10 @@ pub fn lower_through(
                 steps.push(Step::Region { side, chain: c });
             }
             pending.clear();
+        }
+        if rows_cut {
+            i += 1;
+            continue;
         }
         let Some(at) = next else { break };
         let node = &trace.nodes[at as usize];
@@ -820,11 +1934,17 @@ pub fn lower_through(
                 y,
                 ..
             }) => {
+                // (an unpadded head split's left part: the whole, the weight's columns regrouped)
+                let (act, base_view) = match unpadded.get(act) {
+                    Some(&(whole, view)) => (whole, view),
+                    None => (*act, View::Plain),
+                };
+                let act = &act;
                 let x = r.cols(*act);
                 if !sides.contains_key(&x.base) {
                     // a host row: on the side whose matvec lands the output where the row
                     // stream (or the next step) wants it
-                    let leaves = !lane && reads_outside(trace, words, *y, &own);
+                    let leaves = !lane && reads_outside(&readers, &live, *y, &own);
                     let at_side = if leaves { Side::Col } else { Side::Row };
                     enter(&mut steps, &mut sides, x, at_side)?;
                 }
@@ -933,7 +2053,7 @@ pub fn lower_through(
                     from,
                     input: x,
                     weight: *w,
-                    view: View::Plain,
+                    view: base_view,
                     output: *y,
                     k: r.width(*act),
                     n: r.width(*y),
@@ -941,8 +2061,355 @@ pub fn lower_through(
                     round: r.round(*y),
                 });
             }
+            // a concatenation: each part placed at its columns by a constant matvec, the
+            // placed parts summed (each zero where another is)
+            Operation::Gather(Gather::ConcatCols { xs, y })
+                if !outcat.contains(y) && (2..=8).contains(&xs.len()) =>
+            {
+                let n_out = r.width(*y);
+                let mut partials = Vec::new();
+                let (mut off, mut out_side) = (0u32, None::<Side>);
+                for (pi, p) in xs.iter().enumerate() {
+                    let mut pc = r.cols(*p);
+                    if !sides.contains_key(&pc.base) {
+                        enter(&mut steps, &mut sides, pc, Side::Row)?;
+                    }
+                    let mut from = side_of(&sides, pc).ok_or_else(|| {
+                        refuse(at, format!("a concatenation's part %{} no root has", p.0))
+                    })?;
+                    // (every placed part on one side: a part on the other moved across first)
+                    if let Some(os) = out_side
+                        && from.flip() != os
+                    {
+                        if !sides.contains_key(&moved(*p)) {
+                            move_across(&r, &mut steps, &mut sides, *p, pc, at);
+                        }
+                        pc = Cols {
+                            base: moved(*p),
+                            from: 0,
+                            width: pc.width,
+                        };
+                        from = from.flip();
+                    }
+                    out_side = Some(from.flip());
+                    let o = super::moe::synth_raw(at, pi as u32);
+                    sides.insert(o, from.flip());
+                    // (the part's whole value read, its columns picked: a part's columns need
+                    // not lie where its value's chunks do)
+                    let whole = Cols {
+                        base: pc.base,
+                        from: 0,
+                        width: r.width(pc.base),
+                    };
+                    steps.push(Step::Matvec {
+                        node: at,
+                        from,
+                        input: whole,
+                        weight: ValueId(super::host::UNIT),
+                        view: View::Place {
+                            off,
+                            from: pc.from,
+                            len: pc.width,
+                        },
+                        output: o,
+                        k: whole.width,
+                        n: n_out,
+                        x32: r.dtype(*p) == Some(Dtype::F32),
+                        round: false,
+                    });
+                    partials.push(o);
+                    off += pc.width;
+                }
+                let side = out_side.unwrap_or(Side::Row);
+                let ins: Vec<chain::In> = partials
+                    .iter()
+                    .map(|&v| chain::In {
+                        value: v,
+                        dtype: Dtype::F32,
+                        shared: false,
+                        one: false,
+                        each: false,
+                        by: None,
+                        from: 0,
+                    })
+                    .collect();
+                let np = partials.len() as u32;
+                let mut ops = Vec::new();
+                let mut acc = 0u32;
+                for k in 1..np {
+                    ops.push(poem_loop::Op::Binary(poem_loop::Binary::Add, acc, k));
+                    acc = np + k - 1;
+                }
+                sides.insert(*y, side);
+                steps.push(Step::Region {
+                    side,
+                    chain: Chain {
+                        nodes: vec![at],
+                        ins,
+                        outs: vec![chain::Out {
+                            value: *y,
+                            dtype: r.dtype(*y).unwrap_or(Dtype::F32),
+                        }],
+                        region: poem_loop::Region {
+                            width: n_out,
+                            params: vec![poem_loop::Shape::Row; np as usize],
+                            ops,
+                            results: vec![acc],
+                            rounds: Vec::new(),
+                        },
+                    },
+                });
+            }
+            // a head regroup: a constant matvec
+            Operation::Elemwise(Elemwise::Peer { x, y, .. }) if regrouped.contains_key(&at) => {
+                let (view, masked) = regrouped[&at];
+                let View::Regroup {
+                    ostride,
+                    istride,
+                    len,
+                } = view
+                else {
+                    unreachable!()
+                };
+                // a projection's product: the projection again, its rows regrouped
+                let product = match r.def(*x) {
+                    Some(Def::Op(m)) => match &trace.nodes[*m as usize].op {
+                        Operation::Linear(Linear::Matmul {
+                            act,
+                            w,
+                            input_scales: None,
+                            scales: None,
+                            quant: None,
+                            ..
+                        }) => Some((*act, *w)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((act, w)) = product
+                    && let Some(from) = side_of(&sides, r.cols(act))
+                {
+                    sides.insert(masked, from.flip());
+                    steps.push(Step::Matvec {
+                        node: at,
+                        from,
+                        input: r.cols(act),
+                        weight: w,
+                        view: View::Padded {
+                            ostride,
+                            istride,
+                            len,
+                        },
+                        output: masked,
+                        k: r.width(act),
+                        n: r.width(*y),
+                        x32: r.dtype(act) == Some(Dtype::F32),
+                        round: r.round(*y),
+                    });
+                    i += 1;
+                    continue;
+                }
+                let xc = r.cols(*x);
+                if !sides.contains_key(&xc.base) {
+                    enter(&mut steps, &mut sides, xc, Side::Row)?;
+                }
+                let mut from = side_of(&sides, xc)
+                    .ok_or_else(|| refuse(at, "a head regroup reads a value no root has".into()))?;
+                // (an attention's query regrouped where the column roots hold it lands on the
+                // rows: moved across first, the regroup lands it on the columns the attention
+                // reads it at)
+                let mut xc = xc;
+                if from == Side::Col && feeds_query(trace, masked) {
+                    move_across(&r, &mut steps, &mut sides, *x, xc, at);
+                    xc = Cols {
+                        base: moved(*x),
+                        from: 0,
+                        width: xc.width,
+                    };
+                    from = Side::Row;
+                }
+                sides.insert(masked, from.flip());
+                steps.push(Step::Matvec {
+                    node: at,
+                    from,
+                    input: xc,
+                    weight: ValueId(super::host::UNIT),
+                    view,
+                    output: masked,
+                    k: r.width(*x),
+                    n: r.width(*y),
+                    x32: r.dtype(*x) == Some(Dtype::F32),
+                    round: r.round(*y),
+                });
+            }
+            // a grouped binary: its narrow operand spread over its groups (a constant view), then
+            // the binary over rows of one width
+            Operation::Elemwise(Elemwise::Binary { x, op: bop, z, .. })
+                if grouped(trace, at).is_some() =>
+            {
+                let (wide, narrow, w) =
+                    grouped(trace, at).ok_or_else(|| refuse(at, "no grouped binary".into()))?;
+                // the wide operand where it is; the narrow one spread onto its side (moved across
+                // first, where it is on the same)
+                let mut wc = r.cols(wide);
+                if !sides.contains_key(&wc.base) {
+                    enter(&mut steps, &mut sides, wc, Side::Row)?;
+                }
+                let mut side = side_of(&sides, wc).ok_or_else(|| {
+                    refuse(at, "a grouped binary's wide operand no root has".into())
+                })?;
+                // (on the rows: a column region beside the heads' columns has no root of its own)
+                if side == Side::Col {
+                    move_across(&r, &mut steps, &mut sides, wide, wc, at);
+                    wc = Cols {
+                        base: moved(wide),
+                        from: 0,
+                        width: wc.width,
+                    };
+                    side = Side::Row;
+                }
+                let wide_v = wc.base;
+                let mut nc = r.cols(narrow);
+                if !sides.contains_key(&nc.base) {
+                    enter(&mut steps, &mut sides, nc, side.flip())?;
+                }
+                let mut from = side_of(&sides, nc).ok_or_else(|| {
+                    refuse(at, "a grouped binary's narrow operand no root has".into())
+                })?;
+                let g = r.width(narrow);
+                if from == side {
+                    let m = moved(narrow);
+                    if !sides.contains_key(&m) {
+                        steps.push(Step::Matvec {
+                            node: at,
+                            from,
+                            input: nc,
+                            weight: ValueId(super::host::UNIT),
+                            view: View::Plain,
+                            output: m,
+                            k: g,
+                            n: g,
+                            x32: r.dtype(narrow) == Some(Dtype::F32),
+                            round: r.round(narrow),
+                        });
+                        sides.insert(m, from.flip());
+                    }
+                    nc = Cols {
+                        base: m,
+                        from: 0,
+                        width: g,
+                    };
+                    from = from.flip();
+                }
+                let spread = super::moe::synth(at, super::moe::Kind::Broad);
+                sides.insert(spread, side);
+                steps.push(Step::Matvec {
+                    node: at,
+                    from,
+                    input: nc,
+                    weight: ValueId(super::host::UNIT),
+                    view: View::Spread { rep: w / g },
+                    output: spread,
+                    k: g,
+                    n: w,
+                    x32: r.dtype(narrow) == Some(Dtype::F32),
+                    round: false,
+                });
+                let lop = match bop {
+                    poem_ir::BinaryOp::Add => poem_loop::Binary::Add,
+                    poem_ir::BinaryOp::Sub => poem_loop::Binary::Sub,
+                    poem_ir::BinaryOp::Mul => poem_loop::Binary::Mul,
+                    _ => poem_loop::Binary::Div,
+                };
+                let inp = |v: ValueId, dtype: Dtype| poem_compiler::fuse::chain::In {
+                    value: v,
+                    dtype,
+                    shared: false,
+                    one: false,
+                    each: false,
+                    by: None,
+                    from: 0,
+                };
+                let wi = inp(wide_v, r.dtype(wide).unwrap_or(Dtype::F32));
+                let si = inp(spread, Dtype::F32);
+                let ins = if *x == wide {
+                    vec![wi, si]
+                } else {
+                    vec![si, wi]
+                };
+                let region = poem_loop::Region {
+                    width: w,
+                    params: vec![poem_loop::Shape::Row, poem_loop::Shape::Row],
+                    ops: vec![poem_loop::Op::Binary(lop, 0, 1)],
+                    results: vec![2],
+                    rounds: Vec::new(),
+                };
+                // (a query's: made on the rows, then across to the columns the attention reads
+                // it at, an identity matvec)
+                let to_cols = side == Side::Row && feeds_query(trace, *z);
+                let made = if to_cols {
+                    super::moe::synth_raw(at, super::moe::GROUPED_ROWS)
+                } else {
+                    *z
+                };
+                sides.insert(made, side);
+                steps.push(Step::Region {
+                    side,
+                    chain: Chain {
+                        nodes: vec![at],
+                        ins,
+                        outs: vec![poem_compiler::fuse::chain::Out {
+                            value: made,
+                            dtype: if to_cols {
+                                Dtype::F32
+                            } else {
+                                r.dtype(*z).unwrap_or(Dtype::F32)
+                            },
+                        }],
+                        region,
+                    },
+                });
+                if to_cols {
+                    sides.insert(*z, Side::Col);
+                    steps.push(Step::Matvec {
+                        node: at,
+                        from: Side::Row,
+                        input: Cols {
+                            base: made,
+                            from: 0,
+                            width: w,
+                        },
+                        weight: ValueId(super::host::UNIT),
+                        view: View::Plain,
+                        output: *z,
+                        k: w,
+                        n: w,
+                        x32: true,
+                        round: r.round(*z),
+                    });
+                }
+            }
             // a hand-written kernel's ops: its module lowers them ([`crate::kernels_cerebras::kernel::UnitKernel`])
             op => {
+                // (a select whose route this unit does not hold: the route's logits brought in,
+                // the host's or a unit's before, for its router here)
+                if let Operation::Linear(Linear::IndexedMatmul { routes, .. }) = op
+                    && !routed.contains_key(&at)
+                {
+                    let logits = trace
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .find_map(|(p, n)| match &n.op {
+                            Operation::Linear(Linear::MoeRoute {
+                                routes: rr, logits, ..
+                            }) if rr == routes && !nodes.contains(&(p as u32)) => Some(*logits),
+                            _ => None,
+                        });
+                    if let Some(l) = logits {
+                        enter(&mut steps, &mut sides, r.cols(l), Side::Row)?;
+                    }
+                }
                 let mut cx = Lowering {
                     r: &r,
                     nodes,
@@ -953,6 +2420,7 @@ pub fn lower_through(
                     skip: &mut skip,
                     routed: &mut routed,
                     appended: &mut appended,
+                    kv: &mut kv,
                 };
                 let lowered = match crate::kernels_cerebras::kernel::by_op(op.name())
                     .and_then(|k| k.unit())
@@ -961,23 +2429,80 @@ pub fn lower_through(
                     None => false,
                 };
                 if !lowered {
-                    return Err(refuse(at, format!("{} has no stream unit step", op.name())));
+                    // (a select whose route this unit did not lower: where its route is)
+                    let route = match op {
+                        Operation::Linear(Linear::IndexedMatmul { routes, .. }) => trace
+                            .nodes
+                            .iter()
+                            .position(|n| matches!(&n.op,
+                                Operation::Linear(Linear::MoeRoute { routes: r, .. }) if r == routes))
+                            .map(|p| {
+                                format!(
+                                    " (its route node {p}, {} this unit's{})",
+                                    if nodes.contains(&(p as u32)) { "one of" } else { "not" },
+                                    if skip.contains(&(p as u32)) { ", skipped" } else { "" }
+                                )
+                            }),
+                        _ => None,
+                    };
+                    return Err(refuse(
+                        at,
+                        format!(
+                            "{} has no stream unit step{}",
+                            op.name(),
+                            route.unwrap_or_default()
+                        ),
+                    ));
                 }
             }
         }
         i += 1;
     }
 
-    // what leaves: every value made here (or entering) read outside the unit
+    // what leaves: every value made here (or entering) read outside the unit; the bases of
+    // values the reading reads out (an alias of one, its readout's row gather, read out too)
     let mut outs: Vec<Cols> = Vec::new();
+    let mut out_bases: BTreeSet<ValueId> = BTreeSet::new();
     for at in nodes {
         ins.clear();
         trace.nodes[*at as usize].op.outputs(&mut ins);
         for &v in &ins {
-            if reads_outside(trace, words, v, &own) || read_out(trace, v) {
+            // (read by nothing but its readout's row gathers: it leaves for the host whole)
+            let base = r.cols(v).base;
+            if read_out(trace, v) && base != v && read_out_alone(trace, base) && unread(trace, v) {
+                out_bases.insert(base);
+            }
+            if reads_outside(&readers, &live, v, &own) || read_out(trace, v) {
                 let c = r.cols(v);
                 if sides.contains_key(&c.base) && !outs.contains(&c) {
                     outs.push(c);
+                }
+            }
+        }
+    }
+    // (the lane prologue's arms of a merge another class's rows pick: each its own whole, the
+    // class its unit runs for reading it from the bus)
+    if lane {
+        for at in nodes {
+            ins.clear();
+            trace.nodes[*at as usize].op.outputs(&mut ins);
+            for &v in &ins {
+                let arm = trace.values.iter().enumerate().any(|(m, d)| {
+                    matches!(&d.def, Def::Merge(arms) if arms.iter().any(|(a, _)| *a == v))
+                        && trace.nodes.iter().enumerate().any(|(n, node)| {
+                            live[n] && {
+                                let mut i = Vec::new();
+                                node.op.inputs(&mut i);
+                                i.contains(&ValueId(m as u32))
+                            }
+                        })
+                });
+                if arm && sides.contains_key(&v) && !outs.iter().any(|o| o.base == v) {
+                    outs.push(Cols {
+                        base: v,
+                        from: 0,
+                        width: r.width(v),
+                    });
                 }
             }
         }
@@ -997,6 +2522,7 @@ pub fn lower_through(
         // to the host: what a host op reads, or what the reading reads out itself
         let host_out = !lane
             && (read_out(trace, c.base)
+                || out_bases.contains(&c.base)
                 || trace.nodes.iter().enumerate().any(|(n, node)| {
                     host.contains(&(n as u32)) && {
                         let mut i = Vec::new();
@@ -1008,8 +2534,8 @@ pub fn lower_through(
         let (c, side) = if !lane && !host_out && side != Side::Row {
             if c.from != 0 || c.width != r.width(c.base) {
                 return Err(format!(
-                    "{name}: part of value %{} leaves from the column roots: the row stream runs on the CX roots",
-                    c.base.0
+                    "{name}: part of value %{} (columns {} + {}) leaves from the column roots: the row stream runs on the CX roots",
+                    c.base.0, c.from, c.width
                 ));
             }
             move_across(
@@ -1031,6 +2557,26 @@ pub fn lower_through(
                 },
                 Side::Row,
             )
+        } else if lane && side == Side::Row && c.from == 0 && c.width == r.width(c.base) {
+            // (a lane value made on the rows: the lane bus takes the column roots' words, moved
+            // across first)
+            let m = moved(c.base);
+            if !sides.contains_key(&m) {
+                steps.push(Step::Matvec {
+                    node: u32::MAX,
+                    from: Side::Row,
+                    input: c,
+                    weight: ValueId(super::host::UNIT),
+                    view: View::Plain,
+                    output: m,
+                    k: c.width,
+                    n: c.width,
+                    x32: r.dtype(c.base) == Some(Dtype::F32),
+                    round: r.round(c.base),
+                });
+                sides.insert(m, Side::Col);
+            }
+            (Cols { base: m, ..c }, Side::Col)
         } else {
             (c, side)
         };
@@ -1136,8 +2682,11 @@ pub fn lower_through(
         steps,
         split,
         joint,
+        kv,
         held,
         sides,
+        twins: BTreeMap::new(),
+        tapped: Vec::new(),
     })
 }
 
@@ -1173,6 +2722,39 @@ fn move_across(
 
 /// Whether the trace reads `v` out (one of its outputs, or an arm of one).
 fn read_out(trace: &Trace, v: ValueId) -> bool {
+    read_out_whole(trace, v) || concat_out(trace).contains_key(&v)
+}
+
+/// Whether `v` is read by nothing but row gathers the reading reads out (a head's logits picked
+/// to its readout rows), and by something.
+fn read_out_alone(trace: &Trace, v: ValueId) -> bool {
+    let mut ins = Vec::new();
+    let mut read = false;
+    let alone = trace.nodes.iter().all(|m| {
+        ins.clear();
+        m.op.inputs(&mut ins);
+        if !ins.contains(&v) {
+            return true;
+        }
+        read = true;
+        matches!(&m.op, Operation::Gather(Gather::Rows { x, y, .. })
+            if *x == v && read_out_whole(trace, *y))
+    });
+    read && alone
+}
+
+/// Whether no node reads `v` (an output alone).
+fn unread(trace: &Trace, v: ValueId) -> bool {
+    let mut ins = Vec::new();
+    trace.nodes.iter().all(|m| {
+        ins.clear();
+        m.op.inputs(&mut ins);
+        !ins.contains(&v)
+    })
+}
+
+/// Whether the trace reads `v` out itself (one of its outputs, an arm of one).
+fn read_out_whole(trace: &Trace, v: ValueId) -> bool {
     trace.outputs.iter().any(|o| {
         o.value == v
             || matches!(trace.values.get(o.value.0 as usize).map(|d| &d.def),
@@ -1180,28 +2762,232 @@ fn read_out(trace: &Trace, v: ValueId) -> bool {
     })
 }
 
-/// Whether a node not in `own` reads `v` (or a value `v` is columns of: a split read outside).
-fn reads_outside(trace: &Trace, words: &[u64], v: ValueId, own: &BTreeSet<u32>) -> bool {
+/// The concatenations the reading reads out alone (read by nothing but its readout's row
+/// gathers, or an output itself): each part's (the concatenation, the part's column offset). No
+/// step makes them: each part leaves for the host into its columns.
+#[must_use]
+pub fn concat_out(trace: &Trace) -> BTreeMap<ValueId, (ValueId, u32)> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+    );
+    if let Some(c) = CONCAT_OUT.with(|c| c.borrow().get(&key).cloned()) {
+        return c;
+    }
+    let c = concat_out_of(trace);
+    CONCAT_OUT.with(|m| m.borrow_mut().insert(key, c.clone()));
+    c
+}
+
+thread_local! {
+    /// [`concat_out`]'s answers: (trace, its nodes, its values) -> the parts.
+    static CONCAT_OUT: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), BTreeMap<ValueId, (ValueId, u32)>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn concat_out_of(trace: &Trace) -> BTreeMap<ValueId, (ValueId, u32)> {
+    let mut out = BTreeMap::new();
     let mut ins = Vec::new();
-    for (n, node) in trace.nodes.iter().enumerate() {
-        if own.contains(&(n as u32)) || !words.iter().any(|&w| node.guard.holds(w)) {
+    for n in &trace.nodes {
+        let Operation::Gather(Gather::ConcatCols { xs, y }) = &n.op else {
+            continue;
+        };
+        let mut read = false;
+        let only_out = trace.nodes.iter().all(|m| {
+            ins.clear();
+            m.op.inputs(&mut ins);
+            if !ins.contains(y) {
+                return true;
+            }
+            read = true;
+            matches!(&m.op, Operation::Gather(Gather::Rows { x, y: r, .. })
+                if x == y && read_out_whole(trace, *r))
+        });
+        let distinct = xs.iter().enumerate().all(|(i, x)| !xs[..i].contains(x));
+        if !(only_out && (read || read_out_whole(trace, *y)) && distinct) {
             continue;
         }
-        ins.clear();
-        node.op.inputs(&mut ins);
-        if ins.contains(&v) {
-            return true;
+        let mut off = 0u32;
+        for x in xs {
+            out.insert(*x, (*y, off));
+            off += match trace.values.get(x.0 as usize).map(|d| &d.ty) {
+                Some(Ty::Tensor { shape, .. }) => match shape.last() {
+                    Some(Dim::Const(c)) => *c as u32,
+                    _ => 0,
+                },
+                _ => 0,
+            };
         }
-        // through a merge
-        for &i in &ins {
-            if let Some(Def::Merge(arms)) = trace.values.get(i.0 as usize).map(|d| &d.def)
-                && arms.iter().any(|(a, _)| *a == v)
-            {
-                return true;
+    }
+    out
+}
+
+/// A cross projection's part ([`cross_part`]).
+pub struct CrossPart {
+    /// The joined product's node, its input and weight, and its output.
+    pub node: u32,
+    pub act: ValueId,
+    pub w: ValueId,
+    pub y: ValueId,
+    /// The part's first row of the weight.
+    pub off: u32,
+    /// The bias chain between the product and its split (casts and a bias added in), in trace
+    /// order: each part its own slice of it.
+    pub bias: Vec<u32>,
+}
+
+/// `v` as a cross projection's part: a column split (or splits) of a plain product of a guest
+/// input (maybe through a bias chain, [`bias_lineage`]) that several attentions' keys or values
+/// are parts of (every layer's projections of an encoder-decoder's memory joined into one).
+pub fn cross_part(trace: &Trace, v: ValueId) -> Option<CrossPart> {
+    let def = |x: ValueId| trace.values.get(x.0 as usize).map(|d| &d.def);
+    let width = |x: ValueId| match trace.values.get(x.0 as usize).map(|d| &d.ty) {
+        Some(Ty::Tensor { shape, .. }) => match shape.last() {
+            Some(Dim::Const(n)) => *n as u32,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let mut at = v;
+    let mut off = 0u32;
+    let mut split = None;
+    while let Some(Def::Op(n)) = def(at) {
+        let Operation::Gather(Gather::SplitCols { x, widths, outs }) = &trace.nodes[*n as usize].op
+        else {
+            break;
+        };
+        let i = outs.iter().position(|o| *o == at)?;
+        off += widths[..i].iter().sum::<u32>();
+        at = *x;
+        split = Some(*x);
+    }
+    let top = split?;
+    // the product, maybe through its bias chain
+    let bias = bias_lineage(trace, top, width(top)).unwrap_or_default();
+    let y = if bias.is_empty() {
+        top
+    } else {
+        let mut ins = Vec::new();
+        let mut y = None;
+        for &b in &bias {
+            ins.clear();
+            trace.nodes[b as usize].op.inputs(&mut ins);
+            for &x in &ins {
+                if let Some(Def::Op(m)) = def(x)
+                    && matches!(trace.nodes[*m as usize].op, Operation::Linear(_))
+                {
+                    y = Some(x);
+                }
+            }
+        }
+        y?
+    };
+    let Some(Def::Op(n)) = def(y) else {
+        return None;
+    };
+    let Operation::Linear(Linear::Matmul {
+        act,
+        w,
+        input_scales: None,
+        scales: None,
+        quant: None,
+        logits: false,
+        ..
+    }) = &trace.nodes[*n as usize].op
+    else {
+        return None;
+    };
+    if !matches!(def(*act), Some(Def::Input(_))) {
+        return None;
+    }
+    // read by several attentions as their keys or values (through its splits and row packs)
+    let mut reach = vec![top];
+    let mut attns = BTreeSet::new();
+    let mut ins = Vec::new();
+    while let Some(x) = reach.pop() {
+        for (k, node) in trace.nodes.iter().enumerate() {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            if !ins.contains(&x) {
+                continue;
+            }
+            match &node.op {
+                Operation::Gather(Gather::SplitCols { outs, .. }) => {
+                    reach.extend(outs.iter().copied())
+                }
+                Operation::Gather(Gather::PackRows { y, .. }) => reach.push(*y),
+                Operation::Attn(poem_ir::Attn::Ragged { k: kk, v: vv, .. })
+                    if *kk == x || *vv == x =>
+                {
+                    attns.insert(k);
+                }
+                _ => return None,
             }
         }
     }
-    false
+    (attns.len() > 1).then_some(CrossPart {
+        node: *n,
+        act: *act,
+        w: *w,
+        y,
+        off,
+        bias,
+    })
+}
+
+/// Whether a node not in `own` reads `v` (or a value `v` is columns of: a split read outside).
+/// [`reader_index`], once a trace.
+fn readers_of(trace: &Trace) -> std::rc::Rc<Vec<Vec<u32>>> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+    );
+    if let Some(r) = READERS.with(|c| c.borrow().get(&key).cloned()) {
+        return r;
+    }
+    let r = std::rc::Rc::new(reader_index(trace));
+    READERS.with(|c| c.borrow_mut().insert(key, r.clone()));
+    r
+}
+
+thread_local! {
+    /// [`readers_of`]'s answers: (trace, its nodes, its values) -> each value's readers.
+    #[allow(clippy::type_complexity)]
+    static READERS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), std::rc::Rc<Vec<Vec<u32>>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Each value's readers: the nodes that take it in, or a merge of it.
+fn reader_index(trace: &Trace) -> Vec<Vec<u32>> {
+    let mut out = vec![Vec::new(); trace.values.len()];
+    let mut ins = Vec::new();
+    for (n, node) in trace.nodes.iter().enumerate() {
+        ins.clear();
+        node.op.inputs(&mut ins);
+        for &i in &ins {
+            if let Some(r) = out.get_mut(i.0 as usize) {
+                r.push(n as u32);
+            }
+            // through a merge
+            if let Some(Def::Merge(arms)) = trace.values.get(i.0 as usize).map(|d| &d.def) {
+                for (a, _) in arms {
+                    if let Some(r) = out.get_mut(a.0 as usize) {
+                        r.push(n as u32);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a live node not of `own` reads `v` (`readers`: [`reader_index`]).
+fn reads_outside(readers: &[Vec<u32>], live: &[bool], v: ValueId, own: &BTreeSet<u32>) -> bool {
+    readers.get(v.0 as usize).is_some_and(|rs| {
+        rs.iter().any(|&n| live[n as usize] && !own.contains(&n))
+    })
 }
 
 /// The bases a step reads (row and column values only; lanes and statics are resident).

@@ -334,6 +334,12 @@ fn stream(args: &[String]) -> Result<(), String> {
         .facts
         .declared("reading")
         .is_some_and(|d| d.values.contains(&reading));
+    // (the nodes the reading runs for nothing: none)
+    let trace = if declared {
+        backend_cerebras::kernels_cerebras::compile::stream::pruned(&trace, &reading)
+    } else {
+        trace
+    };
     if reading == "decode" && !declared {
         let positions: u32 = get("--positions")
             .map_or(Ok(4096), |r| r.parse())

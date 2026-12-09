@@ -163,6 +163,7 @@ pub fn loop_on_rows(
                 capacity: decl.capacity.max(1),
                 extern_name: Vec::new(),
                 slots: Vec::new(),
+                chunks: None,
             })
             .expect("a channel registers");
         channels.push(id);

@@ -65,7 +65,37 @@ pub fn search(shape: &Shape, ask: &Asked, keep: usize) -> R<Vec<Scored>> {
     first
 }
 
+/// [`search_gapped`] ungapped, then gapped; then, where neither builds, both again with the head's
+/// x in on a class of its own ([`Plan::head_across`]: `HH`, unless the ask sets it).
 fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<Scored>> {
+    let both = |ask: &Asked| {
+        search_gapped(shape, ask, positions, keep, false)
+            .or_else(|e| search_gapped(shape, ask, positions, keep, true).map_err(|_| e))
+    };
+    both(ask).or_else(|e| {
+        if ask.set.split(',').any(|kv| kv.starts_with("HH=")) {
+            return Err(e);
+        }
+        let across = Asked {
+            positions: ask.positions,
+            set: if ask.set.is_empty() {
+                "HH=1".into()
+            } else {
+                format!("{},HH=1", ask.set)
+            },
+        };
+        both(&across).map_err(|_| e)
+    })
+}
+
+/// [`search_at`], an odd unit count's two unit columns snaked over a gap slot where `gapped`.
+fn search_gapped(
+    shape: &Shape,
+    ask: &Asked,
+    positions: u32,
+    keep: usize,
+    gapped: bool,
+) -> R<Vec<Scored>> {
     crate::kernels_cerebras::compile::compose::refuse(shape)?;
     let layer = time::kinds_layer(shape);
     let pinned: Vec<String> = ask
@@ -74,6 +104,7 @@ fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<S
         .filter_map(|kv| kv.split_once('=').map(|(k, _)| k.to_string()))
         .collect();
     let s = Search {
+        gapped,
         pinned,
         shape,
         positions,
@@ -151,6 +182,8 @@ fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<S
 }
 
 struct Search<'a> {
+    /// An odd unit count's two unit columns snaked over a gap slot.
+    gapped: bool,
     /// The keys the ask set: not moved.
     pinned: Vec<String>,
     shape: &'a Shape,
@@ -163,6 +196,11 @@ impl Search<'_> {
     /// `p`'s plan, step and room, if it plans, serves the positions and fits.
     fn score(&self, p: &Preset) -> Option<Scored> {
         let mut plan = floorplan::plan(self.shape, p).ok()?;
+        // (two unit columns of an odd count: a gap slot at the far column's second row)
+        let n = plan.partition.units;
+        if self.gapped && plan.partition.unit_grid.is_none() && n >= 5 && n % 2 == 1 {
+            plan.partition.unit_grid = Some((2, n.div_ceil(2)));
+        }
         if plan.contract.positions < self.positions {
             return None;
         }
@@ -458,9 +496,12 @@ fn ring(plan: &Plan, m: u32, ne: u32) -> Option<Plan> {
 }
 
 /// Whether `plan` builds (its blocks compose, its fabric fits the wafer, its routes and colours
-/// hold).
+/// hold) and every PE's words do: what the final check takes, so the walk does not settle on a
+/// plan only that check refuses (a head's turns where its roles cannot take them).
 fn builds(plan: &Plan) -> bool {
-    Program::build(plan.clone()).is_ok()
+    Program::build(plan.clone())
+        .and_then(|p| crate::kernels_cerebras::compile::emit::rcfg::all(&p).map(|_| ()))
+        .is_ok()
 }
 
 /// `p` with `k` set to `v`.

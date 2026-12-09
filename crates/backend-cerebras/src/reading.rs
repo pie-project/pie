@@ -221,6 +221,9 @@ pub struct Reading {
     pub rows_advance: bool,
     /// Its PEs' first column and row in a program of co-resident readings (`stream::coresident`).
     pub origin: (i32, i32),
+    /// Every PE between a band's read-back PEs holds the read symbol too (a grid program's):
+    /// [`packs`] reads across them.
+    pub d2h_gaps: bool,
     /// The id its launch takes in a program of co-resident readings (`None`: a program its own).
     pub rd: Option<u32>,
     /// The clip a grid reading's program is compiled for (its rows are the clip's voxels).
@@ -436,6 +439,7 @@ impl Reading {
                 host["origin"][0].as_i64().unwrap_or(0) as i32,
                 host["origin"][1].as_i64().unwrap_or(0) as i32,
             ),
+            d2h_gaps: host["d2h_gaps"].as_bool().unwrap_or(false),
             rd: host["rd"].as_u64().map(|r| r as u32),
             clip: host["clip"].as_array().and_then(|c| {
                 let v: Vec<u32> = c
@@ -493,6 +497,7 @@ impl Reading {
             h: 0,
             causal: false,
             host_only: true,
+            d2h_gaps: false,
             stamped: true,
             poll: false,
             rows_advance: false,
@@ -610,7 +615,12 @@ impl Reading {
                         .cloned()
                         .ok_or_else(|| format!("value %{v}: not made"))
                 };
-                apply(g, &get).map(Some)
+                // A row or lane the value leaves undefined (NaN: its class does not make it) goes as
+                // 0: a NaN on the fabric trips the PEs' invalid-operation trap.
+                apply(g, &get).map(|mut v| {
+                    v.iter_mut().filter(|x| x.is_nan()).for_each(|x| *x = 0.0);
+                    Some(v)
+                })
             })
             .collect()
     }
@@ -689,7 +699,12 @@ impl Reading {
                         .cloned()
                         .ok_or_else(|| format!("value %{v}: not made"))
                 };
-                apply(g, &get).map(Some)
+                // A row or lane the value leaves undefined (NaN: its class does not make it) goes as
+                // 0: a NaN on the fabric trips the PEs' invalid-operation trap.
+                apply(g, &get).map(|mut v| {
+                    v.iter_mut().filter(|x| x.is_nan()).for_each(|x| *x = 0.0);
+                    Some(v)
+                })
             })
             .collect()
     }
@@ -1468,7 +1483,7 @@ impl Fabric for Runtime {
         let mut got: Vec<Vec<f32>> = vec![Vec::new(); reading.d2h.len()];
         // a band's backs one memcpy of the rectangle around them: a call's latency, not its words,
         // is a step's readback
-        for (rect, members) in packs(&reading.d2h) {
+        for (rect, members) in packs(&reading.d2h, reading.d2h_gaps) {
             let len = reading.d2h[members[0]].len;
             let mut out = vec![0u32; len * (rect.w * rect.h) as usize];
             self.memcpy_d2h(
@@ -1651,12 +1666,13 @@ fn kept_writes(old: &[u32], new: &[u32], w: usize, h: usize, len: usize) -> Opti
 const LINE_LEFT: u32 = 0x8000_0000;
 
 /// How many times a back's words the rectangle around a band's backs may hold before they are
-/// read a back at a time.
+/// read a back at a time (where a PE between them holds the symbol too: `gaps`).
 const PACK_SLACK: usize = 4;
 
-/// The reads of `d2h`: each band's backs one read of their rectangle where it holds at most
-/// [`PACK_SLACK`] times their words, else a run ([`runs`]) a read.
-fn packs(d2h: &[Back]) -> Vec<(Rect, Vec<usize>)> {
+/// The reads of `d2h`: each band's backs one read of their rectangle, else each column's run of
+/// them one, else a run ([`runs`]) a read. Across PEs no back is read from only where `gaps` (every
+/// PE between a band's backs holds the symbol): memcpy traps on a PE without it.
+fn packs(d2h: &[Back], gaps: bool) -> Vec<(Rect, Vec<usize>)> {
     // (symbol, words a PE, top row, height): a band
     type Band<'a> = (&'a str, usize, i32, i32);
     let mut bands: Vec<(Band<'_>, Vec<usize>)> = Vec::new();
@@ -1668,6 +1684,7 @@ fn packs(d2h: &[Back]) -> Vec<(Rect, Vec<usize>)> {
         }
     }
     let mut out = Vec::new();
+    let mut rest: Vec<usize> = Vec::new();
     for ((_, len, y, h), m) in bands {
         let x0 = m.iter().map(|&i| d2h[i].x).min().unwrap_or(0);
         let x1 = m.iter().map(|&i| d2h[i].x + d2h[i].w).max().unwrap_or(0);
@@ -1676,32 +1693,48 @@ fn packs(d2h: &[Back]) -> Vec<(Rect, Vec<usize>)> {
             .map(|&i| (d2h[i].w * d2h[i].h) as usize * len)
             .sum();
         let around = ((x1 - x0) * h) as usize * len;
-        if m.len() > 1 && around <= PACK_SLACK * words {
-            out.push((
-                Rect {
-                    x: x0,
-                    y,
-                    w: x1 - x0,
-                    h,
-                },
-                m,
-            ));
-            continue;
+        let fits = if gaps { around <= PACK_SLACK * words } else { around == words };
+        if m.len() > 1 && fits {
+            out.push((Rect { x: x0, y, w: x1 - x0, h }, m));
+        } else {
+            rest.extend(m);
         }
-        let sub: Vec<Back> = m.iter().map(|&i| d2h[i].clone()).collect();
-        for run in runs(&sub) {
-            let (b, n) = (&sub[run.start], run.len() as i32);
-            let (w, hh) = if n > 1 { (n, 1) } else { (b.w, b.h) };
-            out.push((
-                Rect {
-                    x: b.x,
-                    y: b.y,
-                    w,
-                    h: hh,
-                },
-                run.map(|j| m[j]).collect(),
-            ));
+    }
+    // a column's backs stacked without a gap: one read of the strip
+    let mut cols: Vec<((&str, usize, i32, i32), Vec<usize>)> = Vec::new();
+    for &i in &rest {
+        let b = &d2h[i];
+        let k = (b.sym.as_str(), b.len, b.x, b.w);
+        match cols.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, m)) => m.push(i),
+            None => cols.push((k, vec![i])),
         }
+    }
+    let mut left: Vec<usize> = Vec::new();
+    for ((_, _, x, w), mut m) in cols {
+        m.sort_by_key(|&i| d2h[i].y);
+        let mut at = 0;
+        while at < m.len() {
+            let mut end = at + 1;
+            while end < m.len() && d2h[m[end]].y == d2h[m[end - 1]].y + d2h[m[end - 1]].h {
+                end += 1;
+            }
+            if end - at > 1 {
+                let (y0, b) = (d2h[m[at]].y, &d2h[m[end - 1]]);
+                out.push((Rect { x, y: y0, w, h: b.y + b.h - y0 }, m[at..end].to_vec()));
+            } else {
+                left.push(m[at]);
+            }
+            at = end;
+        }
+    }
+    // the rest: a row's adjacent PEs one read
+    left.sort_unstable();
+    let sub: Vec<Back> = left.iter().map(|&i| d2h[i].clone()).collect();
+    for run in runs(&sub) {
+        let (b, n) = (&sub[run.start], run.len() as i32);
+        let (w, hh) = if n > 1 { (n, 1) } else { (b.w, b.h) };
+        out.push((Rect { x: b.x, y: b.y, w, h: hh }, run.map(|j| left[j]).collect()));
     }
     out
 }
@@ -1937,7 +1970,7 @@ mod held_tests {
             }
         }
         d2h.push(back(5, 600, 3, 2, 2));
-        let reads = packs(&d2h);
+        let reads = packs(&d2h, true);
         assert_eq!(reads.len(), 5);
         let mut seen = vec![0; d2h.len()];
         // each PE's word k: its place and k, as a read of the rectangle returns them
@@ -1959,6 +1992,38 @@ mod held_tests {
                     }
                 }
                 assert_eq!(cut(&out, *rect, b), alone);
+                seen[i] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn a_stream_programs_backs_are_read_without_the_pes_between_them() {
+        // a stream program's readout: one PE a row in columns 7, 9 and 11, weight PEs (no `hout`)
+        // between them; the PEs read are the backs' alone, a column's strip a read
+        let mut d2h: Vec<Back> = Vec::new();
+        for y in 1..65 {
+            for x in [7, 9, 11] {
+                d2h.push(Back {
+                    sym: "hout".into(),
+                    x,
+                    y,
+                    w: 1,
+                    h: 1,
+                    len: 32,
+                    rows: Vec::new(),
+                    parts: Vec::new(),
+                });
+            }
+        }
+        let reads = packs(&d2h, false);
+        assert_eq!(reads.len(), 3);
+        let mut seen = vec![0; d2h.len()];
+        for (rect, members) in &reads {
+            assert_eq!((rect.w, rect.h, rect.y), (1, 64, 1));
+            for &i in members {
+                assert_eq!(d2h[i].x, rect.x);
                 seen[i] += 1;
             }
         }

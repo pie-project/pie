@@ -180,7 +180,7 @@ pub fn candidates(s: &Shape, positions: u32) -> Vec<Preset> {
                     _ => None,
                 })
                 .unwrap_or(1024);
-            for nu in divisors(n).into_iter().filter(|u| (1..=16).contains(u)) {
+            for nu in divisors(n).into_iter().filter(|u| (1..=32).contains(u)) {
                 for swa in 8..=64 {
                     let px = kv * swa;
                     if px > FABRIC_COLS / 2 {

@@ -308,6 +308,11 @@ impl Forward {
                     sel.extend(rest);
                     ints(n, 1, sel)
                 }
+                // (one group, every lane's: the group indptr's below)
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupOfLane,
+                    ..
+                } => ints(lanes, 1, vec![0; lanes]),
                 // one group: every selected lane
                 RuntimeInput::Geometry {
                     kind: GeomKind::GroupIndptr { select },
@@ -318,6 +323,19 @@ impl Forward {
                         .count() as i32;
                     let mut v = vec![0, packed];
                     v.resize(lanes + 1, packed);
+                    ints(lanes + 1, 1, v)
+                }
+                // a group a selected lane: their rows packed in lane order
+                RuntimeInput::Geometry {
+                    kind: GeomKind::LaneIndptr { select },
+                    ..
+                } => {
+                    let mut v = vec![0i32];
+                    for (l, lane) in step.lanes.iter().enumerate() {
+                        let last = *v.last().unwrap_or(&0);
+                        let r = if select.holds(rows.words[l]) { lane.rows as i32 } else { 0 };
+                        v.push(last + r);
+                    }
                     ints(lanes + 1, 1, v)
                 }
                 RuntimeInput::Grid => ints(grid.len() / 4, 4, grid.clone()),
@@ -353,6 +371,25 @@ impl Forward {
                         width: width as usize,
                         v: std::sync::Arc::new(v.clone()),
                     })
+                }
+                // the rows read out: every row of the classes whose nodes read them out (a
+                // stream step reads out each of its rows)
+                RuntimeInput::ReadoutRows => {
+                    let me = poem_ir::ValueId(id as u32);
+                    let mut ins = Vec::new();
+                    let mut by = Vec::new();
+                    for node in &self.trace.nodes {
+                        ins.clear();
+                        poem_ir::Operands::inputs(&node.op, &mut ins);
+                        if ins.contains(&me) {
+                            by.push(node.guard.clone());
+                        }
+                    }
+                    let v: Vec<i32> = (rows.token.iter().enumerate())
+                        .filter(|&(_, &l)| by.iter().any(|g| g.holds(rows.words[l])))
+                        .map(|(r, _)| r as i32)
+                        .collect();
+                    ints(v.len(), 1, v)
                 }
                 RuntimeInput::Mask | RuntimeInput::Geometry { .. } => Some(Held::Opaque),
                 _ => continue,
@@ -418,7 +455,13 @@ impl Forward {
                 .map_err(|why| format!("node {at}: {why}"))?;
             outs.clear();
             node.op.outputs(&mut outs);
-            if !live.iter().all(|&l| l) {
+            // (a packed value's rows are in packed order, not its lanes': the rows a lane the
+            // node keeps from came in NaN already)
+            let packed = matches!(
+                &node.op,
+                poem_ir::Operation::Gather(Gather::PackRows { .. }) | poem_ir::Operation::Attn(_)
+            );
+            if !packed && !live.iter().all(|&l| l) {
                 for &o in &outs {
                     let into = aliases.iter().find(|(out, _)| *out == o).map(|&(_, i)| i);
                     run.keep(o, &live, into);
@@ -596,6 +639,45 @@ impl Run<'_> {
 
     pub(super) fn elemwise_more(&mut self, op: &Elemwise) -> Result<(), String> {
         match *op {
+            // T5's bucketed relative bias: each head's row over the distances
+            // `-(max_len - 1) ..= max_len - 1`
+            Elemwise::RelativeBucketBias {
+                embedding,
+                max_len,
+                num_buckets,
+                max_distance,
+                bidirectional,
+                y,
+            } => {
+                let e = self.floats(embedding)?;
+                let heads = e.width;
+                let buckets = if bidirectional { num_buckets / 2 } else { num_buckets } as i32;
+                let exact = buckets / 2;
+                let log_ratio = (f64::from(max_distance) / f64::from(exact)).ln() as f32;
+                let bucket = |d: i32| -> usize {
+                    let (base, n) = if bidirectional {
+                        (if d > 0 { buckets } else { 0 }, d.abs())
+                    } else {
+                        (0, (-d).max(0))
+                    };
+                    let b = if n < exact {
+                        n
+                    } else {
+                        let x = (n as f32 / exact as f32).ln() / log_ratio * (buckets - exact) as f32;
+                        (exact + x as i32).min(buckets - 1)
+                    };
+                    (base + b) as usize
+                };
+                let span = 2 * max_len as usize - 1;
+                let mut out = vec![0.0f32; heads * span];
+                for c in 0..span {
+                    let b = bucket(c as i32 - (max_len as i32 - 1));
+                    for h in 0..heads {
+                        out[h * span + c] = e.v[b * heads + h];
+                    }
+                }
+                self.put(y, heads, out)
+            }
             Elemwise::Binary { x, y, op, z } => {
                 let is_const_row = |id: ValueId| -> Result<bool, String> {
                     let decl = &self.trace.values[self.resolve(id)?.0 as usize];
@@ -881,6 +963,30 @@ impl Run<'_> {
                 let (xs, pos) = (self.floats(x)?, self.floats(positions)?);
                 let (hd, angles) = (head_dim as usize, rotary_dim as usize / 2);
                 let mut v = xs.v.to_vec();
+                if form == RopeForm::SplitLadder {
+                    // the row's pairs, head after head, handed to the axes in turn past the pad
+                    let n = dims.iter().take_while(|d| **d != 0).count();
+                    let heads = xs.width / hd;
+                    let span: usize = dims[..n].iter().map(|&d| d as usize).sum();
+                    let pad = (heads * rotary_dim as usize).saturating_sub(span) / 2;
+                    let ladder = dims[0] as usize / 2;
+                    for t in 0..xs.rows {
+                        for idx in pad..heads * angles {
+                            let slot = idx - pad;
+                            let (axis, f) = (slot % n, slot / n);
+                            let e = if ladder > 1 { f as f32 / (ladder - 1) as f32 } else { 0.0 };
+                            let a = pos.v[t * pos.width + axis] * thetas[axis].powf(e);
+                            let (sin, cos) = a.sin_cos();
+                            let base = t * xs.width + (idx / angles) * hd;
+                            let (lo, hi) = (base + idx % angles, base + idx % angles + angles);
+                            let (p, q) = (xs.v[lo], xs.v[hi]);
+                            v[lo] = p.mul_add(cos, -(q * sin));
+                            v[hi] = q.mul_add(cos, p * sin);
+                        }
+                    }
+                    let rows = xs.rows;
+                    return self.put(x_out, rows, v);
+                }
                 for t in 0..xs.rows {
                     for head in 0..xs.width / hd {
                         let base = t * xs.width + head * hd;
@@ -938,6 +1044,60 @@ impl Run<'_> {
                     }
                 }
                 let rows = p.rows;
+                self.put(*y, rows, out)
+            }
+            // (a group's first packed row, zeros where it has none: the GPU kernel's rule)
+            Gather::GroupFirst {
+                x,
+                csr,
+                groups,
+                lanes,
+                y,
+            } => {
+                let xs = self.floats(*x)?;
+                let (w, xr) = (xs.width, xs.rows);
+                let xv = xs.v.to_vec();
+                let c = self.ints(*csr)?.v.to_vec();
+                let g = self.ints(*groups)?.v.to_vec();
+                let l = self.ints(*lanes)?;
+                let rows = l.rows;
+                let lv = l.v.to_vec();
+                let mut out = vec![0.0f32; rows * w];
+                for (row, &ln) in lv.iter().enumerate() {
+                    let gi = usize::try_from(ln).ok().and_then(|ln| g.get(ln).copied());
+                    let first = gi.and_then(|gi| usize::try_from(gi).ok()).and_then(|gi| {
+                        (gi + 1 < c.len() && c[gi + 1] > c[gi]).then_some(c[gi])
+                    });
+                    if let Some(f) = first.and_then(|f| usize::try_from(f).ok())
+                        && f < xr
+                    {
+                        out[row * w..(row + 1) * w].copy_from_slice(&xv[f * w..(f + 1) * w]);
+                    }
+                }
+                self.put(*y, rows, out)
+            }
+            Gather::GroupRows {
+                csr,
+                groups,
+                lanes,
+                y,
+            } => {
+                let c = self.ints(*csr)?.v.to_vec();
+                let g = self.ints(*groups)?.v.to_vec();
+                let l = self.ints(*lanes)?;
+                let rows = l.rows;
+                let lv = l.v.to_vec();
+                let out: Vec<f32> = lv
+                    .iter()
+                    .map(|&ln| {
+                        usize::try_from(ln)
+                            .ok()
+                            .and_then(|ln| g.get(ln).copied())
+                            .and_then(|gi| usize::try_from(gi).ok())
+                            .filter(|&gi| gi + 1 < c.len())
+                            .map_or(0.0, |gi| (c[gi + 1] - c[gi]) as f32)
+                    })
+                    .collect();
                 self.put(*y, rows, out)
             }
             Gather::ConcatCols { xs, y } => {
@@ -1011,13 +1171,19 @@ impl Run<'_> {
                 v,
                 q_indptr,
                 kv_indptr,
-                mask: RaggedMask::None | RaggedMask::GroupBlockDiagonal,
+                mask: mask @ (RaggedMask::None | RaggedMask::GroupBlockDiagonal | RaggedMask::RelativeBias { .. }),
                 head_dim,
                 kv_heads,
                 sm_scale,
                 o,
             } => {
                 let (qs, ks, vs) = (self.floats(q)?, self.floats(k)?, self.floats(v)?);
+                // a relative bias: a key `d` rows past its query (in its group) reads the
+                // table's column `d + max_len - 1`
+                let rel = match mask {
+                    RaggedMask::RelativeBias { table, max_len } => Some((self.floats(table)?, max_len as i64)),
+                    _ => None,
+                };
                 let (qi, ki) = (self.ints(q_indptr)?, self.ints(kv_indptr)?);
                 let hd = head_dim as usize;
                 let heads = qs.width / hd;
@@ -1031,7 +1197,13 @@ impl Run<'_> {
                             let qh = &qs.row(t)[h * hd..(h + 1) * hd];
                             let kh = h / group.max(1);
                             let scores: Vec<f32> = (k0..k1)
-                                .map(|s| dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale)
+                                .map(|s| {
+                                    let b = rel.as_ref().map_or(0.0, |(tb, ml)| {
+                                        let d = (s - k0) as i64 - (t - q0) as i64;
+                                        tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize]
+                                    });
+                                    dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale + b
+                                })
                                 .collect();
                             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                             let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
@@ -1076,9 +1248,9 @@ impl Run<'_> {
                 k,
                 stride,
                 pad,
-                causal_t: false,
                 dilation,
-                depthwise: false,
+                depthwise,
+                time_pad: poem_ir::TimePad::Zero,
                 cache: None,
                 y_grid,
                 y,
@@ -1089,7 +1261,13 @@ impl Run<'_> {
                 let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
                 let (cin, cout) = (xs.width, ws.rows);
                 let taps = (k[0] * k[1] * k[2]) as usize;
-                if ws.width != taps * cin {
+                if depthwise && (ws.width != taps || ws.rows != cin) {
+                    return Err(format!(
+                        "conv.conv3d: a depthwise kernel {} x {} for {cin} channels of {taps} taps",
+                        ws.rows, ws.width
+                    ));
+                }
+                if !depthwise && ws.width != taps * cin {
                     return Err(format!(
                         "conv.conv3d: a kernel of {} columns for {taps} taps of {cin}",
                         ws.width
@@ -1131,7 +1309,12 @@ impl Run<'_> {
                         }
                         let dst = &mut out[(o.off + r) * cout..(o.off + r + 1) * cout];
                         for (nn, d) in dst.iter_mut().enumerate() {
-                            *d = dot(ws.row(nn), &patch) + b.as_ref().map_or(0.0, |b| b.v[nn]);
+                            let acc = if depthwise {
+                                (0..taps).map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn]).sum()
+                            } else {
+                                dot(ws.row(nn), &patch)
+                            };
+                            *d = acc + b.as_ref().map_or(0.0, |b| b.v[nn]);
                         }
                     }
                 }

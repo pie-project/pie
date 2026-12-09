@@ -236,7 +236,7 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
             freqs,
             levels,
             radix,
-            scale0: 1.0,
+            scale0: s.rope.scale(),
         })),
     );
 

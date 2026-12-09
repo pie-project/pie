@@ -72,7 +72,13 @@ pub fn bias_on(name: &str) -> Option<BiasOn> {
     } else {
         last.strip_suffix("_bias")
     };
-    match owner? {
+    let qkv = |o: &str| matches!(o, "q" | "k" | "v" | "qkv" | "q_proj" | "k_proj" | "v_proj");
+    let owner = owner?;
+    // (a packed projection's: its parts' names joined, q_proj_k_proj_v_proj)
+    if !qkv(owner) && ["q_proj", "k_proj", "v_proj"].iter().all(|p| owner.contains(p)) {
+        return Some(BiasOn::Qkv);
+    }
+    match owner {
         "q" | "k" | "v" | "qkv" | "q_proj" | "k_proj" | "v_proj" => Some(BiasOn::Qkv),
         "o" | "o_proj" => Some(BiasOn::O),
         "router" => Some(BiasOn::Router),
@@ -216,7 +222,10 @@ pub fn refuse(shape: &Shape) -> R<()> {
     } else {
         (
             vec![
-                (a.bias, "q / k / v projection biases"),
+                (
+                    a.bias && set != KernelSet::Own,
+                    "q / k / v projection biases",
+                ),
                 (a.o_bias, "an output projection bias"),
                 (a.sinks, "attention sinks"),
             ],

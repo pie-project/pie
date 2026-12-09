@@ -504,20 +504,21 @@ impl<'g> Gen<'g> {
                 let ws = gt.src_grid[2];
                 let rm = gt.ring - 1;
                 match gt.kind {
-                    Kind::Conv { k, s, p, up } => {
+                    Kind::Conv { k, s, p, up, d } => {
                         h.push(N(1));
                         let [_, hi, wi] = gt.in_grid;
                         gp.extend(
                             [
-                                k[0],
-                                k[1],
+                                // (the taps low, their dilation high)
+                                k[0] | (d[0] << 8),
+                                k[1] | (d[1] << 8),
                                 s[0],
                                 s[1],
                                 p[0],
                                 p[1],
                                 hi,
                                 wi,
-                                up.trailing_zeros(),
+                                fword(up),
                                 ws,
                                 rm,
                                 cs,
@@ -533,7 +534,7 @@ impl<'g> Gen<'g> {
                             self.val(gt.out)
                         };
                         gp.extend([
-                            N(f.trailing_zeros()),
+                            N(fword(f)),
                             N(ws),
                             N(rm),
                             N(cs),
@@ -541,7 +542,7 @@ impl<'g> Gen<'g> {
                             N(g.chunk(gt.out)),
                         ]);
                     }
-                    Kind::Shuffle(r) => {
+                    Kind::Shuffle(r, rr) => {
                         h.push(N(3));
                         let d = if self.who == Who::Weight {
                             N(0)
@@ -549,30 +550,30 @@ impl<'g> Gen<'g> {
                             self.val(gt.out)
                         };
                         let c = g.chunk(gt.out);
-                        if !self.shuf.contains(&(r * r, c)) {
-                            self.shuf.push((r * r, c));
+                        if !self.shuf.contains(&(rr, c)) {
+                            self.shuf.push((rr, c));
                         }
                         gp.extend([
-                            N(r.trailing_zeros()),
+                            N(fword(r)),
                             N(ws),
                             N(rm),
                             N(cs),
                             d,
                             N(c),
-                            N(r * r),
+                            N(rr),
                         ]);
                     }
-                    Kind::Unshuffle(r) => {
+                    Kind::Unshuffle(r, rh) => {
                         h.push(N(4));
                         let d = if self.who == Who::Weight {
                             N(0)
                         } else {
                             self.val(gt.out)
                         };
-                        if !self.unsh.contains(&(r * r, cs)) {
-                            self.unsh.push((r * r, cs));
+                        if !self.unsh.contains(&(r * rh, cs)) {
+                            self.unsh.push((r * rh, cs));
                         }
-                        gp.extend([N(r), N(ws), N(rm), N(cs), d, N(r * r)]);
+                        gp.extend([N(r), N(ws), N(rm), N(cs), d, N(r * rh), N(rh)]);
                     }
                 }
             }
@@ -655,22 +656,31 @@ impl<'g> Gen<'g> {
     }
 }
 
+/// A resampling factor's program word: a power of two's shift, another factor 32 past it (an
+/// integer divide on the PE: `dv`, `md`, `ml`).
+fn fword(f: u32) -> u32 {
+    if f.is_power_of_two() { f.trailing_zeros() } else { 32 + f }
+}
+
 /// The interpreter every root runs over its program (`prog`): each pass's sweep, its ops a row
 /// (`ROOT_OPS`), its finals (a group norm's scale and shift from its input's sums).
 const SWEEP: &str = "fn shr(v: u16, n: u16) u16 { if (n == 0) { return v; } var q = v; var l: u16 = 0; while (l < n) : (l += 1) { q = q >> 1; } return q; }
-fn nconv(y: u16, x: u16, kh: u16, kw: u16, sh: u16, sw: u16, ph: u16, pw: u16, hi: u16, wi: u16, lu: u16, ws: u16) u16 {
-  var iy: i16 = @as(i16, y * sh + kh - 1) - @as(i16, ph);
+fn dv(v: u16, l: u16) u16 { if (l < 32) { return shr(v, l); } return v / (l - 32); }
+fn md(v: u16, l: u16) u16 { if (l < 32) { return v & ((@as(u16, 1) << l) - 1); } return v % (l - 32); }
+fn ml(v: u16, l: u16) u16 { if (l < 32) { return v << l; } return v * (l - 32); }
+fn nconv(y: u16, x: u16, kdh: u16, kdw: u16, sh: u16, sw: u16, ph: u16, pw: u16, hi: u16, wi: u16, lu: u16, ws: u16) u16 {
+  var iy: i16 = @as(i16, y * sh + ((kdh & 0xff) - 1) * (kdh >> 8)) - @as(i16, ph);
   if (iy > @as(i16, hi) - 1) { iy = @as(i16, hi) - 1; }
-  var ix: i16 = @as(i16, x * sw + kw - 1) - @as(i16, pw);
+  var ix: i16 = @as(i16, x * sw + ((kdw & 0xff) - 1) * (kdw >> 8)) - @as(i16, pw);
   if (ix > @as(i16, wi) - 1) { ix = @as(i16, wi) - 1; }
   if (iy < 0 or ix < 0) { return 0; }
-  return shr(@as(u16, iy), lu) * ws + shr(@as(u16, ix), lu) + 1;
+  return dv(@as(u16, iy), lu) * ws + dv(@as(u16, ix), lu) + 1;
 }
 fn need(a: u16, y: u16, x: u16) u16 {
   const gk = prog[a + 3];
   if (gk == 1) { return nconv(y, x, prog[a + 4], prog[a + 5], prog[a + 6], prog[a + 7], prog[a + 8], prog[a + 9], prog[a + 10], prog[a + 11], prog[a + 12], prog[a + 13]); }
-  if (gk == 4) { const r = prog[a + 4]; return (y * r + r - 1) * prog[a + 5] + x * r + r; }
-  return shr(y, prog[a + 4]) * prog[a + 5] + shr(x, prog[a + 4]) + 1;
+  if (gk == 4) { const r = prog[a + 4]; const rh = prog[a + 10]; return (y * rh + rh - 1) * prog[a + 5] + x * r + r; }
+  return dv(y, prog[a + 4]) * prog[a + 5] + dv(x, prog[a + 4]) + 1;
 }
 fn sweep(a: u16) void {
   const rows = prog[a]; const w = prog[a + 1]; const srows = prog[a + 2]; const gk = prog[a + 3];
@@ -731,7 +741,8 @@ const ROOT_OPS: &str = "fn rnd(o: u16, n: u16) void {
   @fs2h(@set_dsd_length(H16, n), d); @fh2s(d, @set_dsd_length(H16, n));
 }
 fn gconv(a: u16, y: u16, x: u16) void {
-  const kh = prog[a + 4]; const kw = prog[a + 5];
+  const kh = prog[a + 4] & 0xff; const kw = prog[a + 5] & 0xff;
+  const dh = prog[a + 4] >> 8; const dw = prog[a + 5] >> 8;
   const hi: i16 = @as(i16, prog[a + 10]); const wi: i16 = @as(i16, prog[a + 11]);
   const lu = prog[a + 12]; const ws = prog[a + 13]; const rm = prog[a + 14]; const cs = prog[a + 15];
   const iy0: i16 = @as(i16, y * prog[a + 6]) - @as(i16, prog[a + 8]);
@@ -739,14 +750,14 @@ fn gconv(a: u16, y: u16, x: u16) void {
   var dst = @set_dsd_length(D_gb, cs);
   var i: u16 = 0;
   while (i < kh) : (i += 1) {
-    const iy: i16 = iy0 + @as(i16, i);
+    const iy: i16 = iy0 + @as(i16, i * dh);
     const rowin = iy >= 0 and iy < hi;
-    const sy: u16 = if (rowin) shr(@as(u16, iy), lu) * ws else 0;
+    const sy: u16 = if (rowin) dv(@as(u16, iy), lu) * ws else 0;
     var j: u16 = 0;
     while (j < kw) : (j += 1) {
-      const ix: i16 = ix0 + @as(i16, j);
+      const ix: i16 = ix0 + @as(i16, j * dw);
       if (rowin and ix >= 0 and ix < wi) {
-        const srow: u16 = sy + shr(@as(u16, ix), lu);
+        const srow: u16 = sy + dv(@as(u16, ix), lu);
         @fmovs(dst, @set_dsd_length(@increment_dsd_offset(D_ring, @as(i16, (srow & rm) * cs), f32), cs));
       } else {
         @fmovs(dst, 0.0);
@@ -905,13 +916,13 @@ fn root_ops(kg: &Gen) -> String {
          const l = prog[a + 4]; const ws = prog[a + 5]; const rm = prog[a + 6]; const cs = prog[a + 7]; const dst = prog[a + 8];\n",
     );
     o.push_str(
-        "  if (gk == 2) { const srow = shr(y, l) * ws + shr(x, l); const c = prog[a + 9];\n    \
+        "  if (gk == 2) { const srow = dv(y, l) * ws + dv(x, l); const c = prog[a + 9];\n    \
          @fmovs(@set_dsd_length(@increment_dsd_offset(D_mem, @as(i16, dst), f32), c), @set_dsd_length(@increment_dsd_offset(D_ring, @as(i16, (srow & rm) * cs), f32), c)); return; }\n",
     );
     for &(rr, c) in &kg.shuf {
         let _ = writeln!(
             o,
-            "  if (gk == 3 and prog[a + 10] == {rr} and prog[a + 9] == {c}) {{ const m = (@as(u16, 1) << l) - 1; const srow = shr(y, l) * ws + shr(x, l); const kk = ((y & m) << l) + (x & m);\n    \
+            "  if (gk == 3 and prog[a + 10] == {rr} and prog[a + 9] == {c}) {{ const srow = dv(y, l) * ws + dv(x, l); const kk = ml(md(y, l), l) + md(x, l);\n    \
              @fmovs(@set_dsd_length(@increment_dsd_offset(D_mem, @as(i16, dst), f32), {c}), @increment_dsd_offset(D_rs{rr}_{c}, @as(i16, (srow & rm) * cs + kk), f32)); return; }}"
         );
     }
@@ -919,7 +930,7 @@ fn root_ops(kg: &Gen) -> String {
         let _ = writeln!(
             o,
             "  if (gk == 4 and prog[a + 9] == {rr} and prog[a + 7] == {cs}) {{ const r = prog[a + 4]; var i: u16 = 0;\n    \
-             while (i < r) : (i += 1) {{ var j: u16 = 0; while (j < r) : (j += 1) {{ const srow = (y * r + i) * ws + x * r + j;\n      \
+             const rh = prog[a + 10]; while (i < rh) : (i += 1) {{ var j: u16 = 0; while (j < r) : (j += 1) {{ const srow = (y * rh + i) * ws + x * r + j;\n      \
              @fmovs(@increment_dsd_offset(D_us{rr}_{cs}, @as(i16, dst + i * r + j), f32), @set_dsd_length(@increment_dsd_offset(D_ring, @as(i16, (srow & rm) * {cs}), f32), {cs})); }} }} return; }}"
         );
     }
@@ -1033,7 +1044,7 @@ fn root_file(g: &GridProgram, mods: &Mods, side: Side, k: u32) -> R<(String, Str
         .iter()
         .filter(|m| m.from == side)
         .map(|m| match m.input {
-            MvIn::Gathered { taps, c_in } => taps * c_in / g.p,
+            MvIn::Gathered { taps, c_in } => taps * c_in.div_ceil(g.p),
             MvIn::Value(_) => 0,
         })
         .max()
@@ -1284,7 +1295,32 @@ pub fn tile_spans(g: &GridProgram, m: usize, i: u32, j: u32) -> Vec<Span> {
             for c in 0..nc {
                 let o = outs.get(c as usize).copied().flatten();
                 s.push(match (ki, o) {
-                    (Some(a), Some(b)) if a == b && a < mv.k => [UNIT, 0, 0, 1, 0, flags, 1, 0],
+                    (Some(a), Some(b))
+                        if a < mv.k
+                            && (mv.ones || match &mv.perm {
+                                Some(p) => p.get(b as usize) == Some(&a),
+                                None => i64::from(b) == i64::from(a) + i64::from(mv.shift),
+                            }) =>
+                    {
+                        [UNIT, 0, 0, 1, 0, flags, 1, 0]
+                    }
+                    _ => none(1),
+                });
+            }
+        }
+        return s;
+    }
+    if mv.dw > 0 {
+        // a depthwise one's: input column `t c_in + i` to output `i` alone, its weight `[i, t]`
+        let c_in = mv.k / mv.dw;
+        for r in 0..kc {
+            let ki = ins.get(r as usize).copied().filter(|&k| k < mv.k);
+            for c in 0..nc {
+                let o = outs.get(c as usize).copied().flatten();
+                s.push(match (ki, o) {
+                    (Some(ki), Some(o)) if ki % c_in == o => {
+                        [mv.weight.0, 0, o * mv.dw + ki / c_in, 1, 1, flags, 1, 0]
+                    }
                     _ => none(1),
                 });
             }

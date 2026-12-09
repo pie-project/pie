@@ -58,94 +58,99 @@ fn fwd_hub(comptime qo: output_queue, comptime qi: input_queue, comptime ut: ut_
   if (n > 0) { @mov32(fab.fout(qo, n), fab.fin(qi, n), .{ .async = true, .ut_id = ut }); }
 }
 
-// A 3 x 3 input's halo: E / W along busy rows (a block of parity ph sends while the next
-// receives, then the reverse; a PE between two busy ones forwards), then N / S whole halo rows.
-fn halo(cin: u16) void {
-  const tw2 = tw + 2;
-  const cw = cin >> 1;
-  if (ract) {
+// An input's halo of rh rows and rw columns a side: E / W along busy rows (a block of parity ph
+// sends while the next receives, then the reverse; a PE between two busy ones forwards), then
+// N / S whole halo rows (their corners with them).
+fn halo(cin: u16, rh: u16, rw: u16) void {
+  const tw2 = tw + 2 * rw;
+  const ew = rw * (cin >> 1);
+  if (ract and rw > 0) {
     var ph: u16 = 0;
     while (ph < 2) : (ph += 1) {
       if (cact) {
         if ((pc & 1) == ph and pc + 1 < ncb) {
           var i: u16 = 0;
-          while (i < th) : (i += 1) { @mov32(fab.fout(q_eo, cw), h32(((i + 1) * tw2 + tw) * cin, cw)); }
+          while (i < th) : (i += 1) { @mov32(fab.fout(q_eo, ew), h32(((i + rh) * tw2 + tw) * cin, ew)); }
         }
         if ((pc & 1) != ph and pc > 0) {
           var i: u16 = 0;
-          while (i < th) : (i += 1) { @mov32(h32((i + 1) * tw2 * cin, cw), fab.fin(q_ei, cw)); }
+          while (i < th) : (i += 1) { @mov32(h32((i + rh) * tw2 * cin, ew), fab.fin(q_ei, ew)); }
         }
-      } else if ((pc & 1) == ph and pc + 1 < ncb) { fwd(q_eo, q_ei, th * cw); }
+      } else if ((pc & 1) == ph and pc + 1 < ncb) { fwd(q_eo, q_ei, th * ew); }
     }
     ph = 0;
     while (ph < 2) : (ph += 1) {
       if (cact) {
         if ((pc & 1) == ph and pc > 0) {
           var i: u16 = 0;
-          while (i < th) : (i += 1) { @mov32(fab.fout(q_wo, cw), h32(((i + 1) * tw2 + 1) * cin, cw)); }
+          while (i < th) : (i += 1) { @mov32(fab.fout(q_wo, ew), h32(((i + rh) * tw2 + rw) * cin, ew)); }
         }
         if ((pc & 1) != ph and pc + 1 < ncb) {
           var i: u16 = 0;
-          while (i < th) : (i += 1) { @mov32(h32(((i + 1) * tw2 + tw + 1) * cin, cw), fab.fin(q_wi, cw)); }
+          while (i < th) : (i += 1) { @mov32(h32(((i + rh) * tw2 + tw + rw) * cin, ew), fab.fin(q_wi, ew)); }
         }
-      } else if (((pc + 1) & 1) == ph and pc + 1 < ncb) { fwd(q_wo, q_wi, th * cw); }
+      } else if (((pc + 1) & 1) == ph and pc + 1 < ncb) { fwd(q_wo, q_wi, th * ew); }
     }
   }
-  if (cact) {
+  if (cact and rh > 0) {
     const rl = tw2 * cin;
-    const rw = rl >> 1;
+    const rn = rh * (rl >> 1);
     var ph: u16 = 0;
     while (ph < 2) : (ph += 1) {
       if (ract) {
-        if ((pr & 1) == ph and pr + 1 < nrb) { @mov32(fab.fout(q_so, rw), h32(th * rl, rw)); }
-        if ((pr & 1) != ph and pr > 0) { @mov32(h32(0, rw), fab.fin(q_si, rw)); }
-      } else if ((pr & 1) == ph and pr + 1 < nrb) { fwd(q_so, q_si, rw); }
+        if ((pr & 1) == ph and pr + 1 < nrb) { @mov32(fab.fout(q_so, rn), h32(th * rl, rn)); }
+        if ((pr & 1) != ph and pr > 0) { @mov32(h32(0, rn), fab.fin(q_si, rn)); }
+      } else if ((pr & 1) == ph and pr + 1 < nrb) { fwd(q_so, q_si, rn); }
     }
     ph = 0;
     while (ph < 2) : (ph += 1) {
       if (ract) {
-        if ((pr & 1) == ph and pr > 0) { @mov32(fab.fout(q_no, rw), h32(rl, rw)); }
-        if ((pr & 1) != ph and pr + 1 < nrb) { @mov32(h32((th + 1) * rl, rw), fab.fin(q_ni, rw)); }
-      } else if (((pr + 1) & 1) == ph and pr + 1 < nrb) { fwd(q_no, q_ni, rw); }
+        if ((pr & 1) == ph and pr > 0) { @mov32(fab.fout(q_no, rn), h32(rh * rl, rn)); }
+        if ((pr & 1) != ph and pr + 1 < nrb) { @mov32(h32((th + rh) * rl, rn), fab.fin(q_ni, rn)); }
+      } else if (((pr + 1) & 1) == ph and pr + 1 < nrb) { fwd(q_no, q_ni, rn); }
     }
   }
 }
 
-// A convolution (k x k taps, 1 or 3): its input staged 16-bit (with its halo), its weights a
+// A convolution (kh x kw taps, front pads ph / pw, dilations dh / dw, a halo of rh / rw a side):
+// its input staged 16-bit (with its halo), its weights a
 // block of kb input rows x cout at a time off the tree, each block the tile of every pixel's
 // tile32; the bias, the rounding.
 fn conv(a: u16) void {
   const b = a + 2;
   const x = prog[b]; const y = prog[b + 1]; const cin = prog[b + 2]; const cout = prog[b + 3];
-  const k = prog[b + 4]; const kb = prog[b + 5]; const nb = prog[b + 6]; const fl = prog[b + 7];
+  const kh = prog[b + 4] & 0xff; const kw = prog[b + 4] >> 8; const kb = prog[b + 5]; const nb = prog[b + 6]; const fl = prog[b + 7];
   const bt = prog[b + 8]; const kc = prog[b + 9];
-  lay(b + 10);
-  const tw2 = tw + 2;
+  const ph = prog[b + 10] & 0xff; const pw = prog[b + 10] >> 8;
+  const dh = prog[b + 11] & 0xff; const dw = prog[b + 11] >> 8;
+  const rh = prog[b + 12] & 0xff; const rw = prog[b + 12] >> 8;
+  lay(b + 13);
+  const tw2 = tw + 2 * rw;
   if (act) { @fmovs(md(y, np * cout), 0.0); }
   const nw = kb * cout / 2;
   const wa = @set_dsd_length(D_wa, cout);
   var c0: u16 = 0;
   while (c0 < cin) : (c0 += kc) {
     // the chunk's input staged (and its halo exchanged)
-    if (k == 3) {
+    if (kh * kw > 1) {
       if (act) {
-        @fmovh(hd(0, (th + 2) * tw2 * kc), @as(@fp16(), 0.0));
+        @fmovh(hd(0, (th + 2 * rh) * tw2 * kc), @as(@fp16(), 0.0));
         var i: u16 = 0;
         while (i < th) : (i += 1) {
           var j: u16 = 0;
-          while (j < tw) : (j += 1) { @fs2h(hd(((i + 1) * tw2 + j + 1) * kc, kc), md(x + (i * tw + j) * cin + c0, kc)); }
+          while (j < tw) : (j += 1) { @fs2h(hd(((i + rh) * tw2 + j + rw) * kc, kc), md(x + (i * tw + j) * cin + c0, kc)); }
         }
       }
-      halo(kc);
+      halo(kc, rh, rw);
     } else if (act) {
       var p: u16 = 0;
       while (p < np) : (p += 1) { @fs2h(hd(p * kc, kc), md(x + p * cin + c0, kc)); }
     }
     // every tap's blocks of it
     var ta: u16 = 0;
-    while (ta < k) : (ta += 1) {
+    while (ta < kh) : (ta += 1) {
       var tb: u16 = 0;
-      while (tb < k) : (tb += 1) {
+      while (tb < kw) : (tb += 1) {
         var bl: u16 = 0;
         while (bl < nb) : (bl += 1) {
           @mov32(@set_dsd_length(D_wb, nw), fab.fin(q_t, nw));
@@ -154,7 +159,7 @@ fn conv(a: u16) void {
             while (i < th) : (i += 1) {
               var j: u16 = 0;
               while (j < tw) : (j += 1) {
-                const xo = if (k == 3) ((i + ta) * tw2 + j + tb) * kc + bl * kb else (i * tw + j) * kc + bl * kb;
+                const xo = if (kh * kw > 1) ((i + rh + ta * dh - ph) * tw2 + j + rw + tb * dw - pw) * kc + bl * kb else (i * tw + j) * kc + bl * kb;
                 matvec.mac32(md(y + (i * tw + j) * cout, cout), wa, hd(xo, kb));
               }
             }

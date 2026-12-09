@@ -519,7 +519,7 @@ pub fn timeline(p: &Program, units: &[UnitCost], class_rows: &[u32]) -> f64 {
                     out.extend(std::iter::repeat_n(c, n as usize));
                     segs.push((K::Late, scale(c, n)));
                 }
-                place::Seg::Fwd { n } | place::Seg::Drop { n } => {
+                place::Seg::Fwd { n, .. } | place::Seg::Drop { n, .. } => {
                     let c = labels.get(idx).copied().unwrap_or(0);
                     if matches!(g, place::Seg::Fwd { .. }) {
                         out.extend(labels.iter().skip(idx).take(n as usize));

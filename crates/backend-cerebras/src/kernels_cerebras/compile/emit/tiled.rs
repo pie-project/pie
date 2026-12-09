@@ -163,11 +163,17 @@ fn table(p: &TileProgram) -> R<Table> {
                 x,
                 y,
                 bias,
-                k,
+                kh,
+                kw,
                 cin,
                 cout,
+                ph,
+                pw,
+                dh,
+                dw,
                 ..
             } => {
+                let (rh, rw) = op.halo();
                 let (kb, kc) = (p.kb[i], p.kc[i]);
                 let fl = u32::from(bias.is_some()) | (u32::from(p.vals[y].round) << 1);
                 a.extend([
@@ -175,12 +181,17 @@ fn table(p: &TileProgram) -> R<Table> {
                     slot(p, *y)?,
                     *cin,
                     *cout,
-                    *k,
+                    // (the taps' rows in the low byte, their columns in the high)
+                    kh | (kw << 8),
                     kb,
                     kc / kb,
                     fl,
                     temp(p, i),
                     kc,
+                    // (the front pads, the dilations, the halo: rows low, columns high)
+                    ph | (pw << 8),
+                    dh | (dw << 8),
+                    rh | (rw << 8),
                 ]);
                 a.push(ly.of(p.lay_of(*x)));
                 OP_CONV

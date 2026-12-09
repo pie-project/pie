@@ -715,7 +715,24 @@ impl Body<'_, '_> {
         }
     }
 
-    fn finish(self) -> R<LayerBody> {
+    fn finish(mut self) -> R<LayerBody> {
+        // (a pack of q or k before the attention its phase leads to: the attention's kind)
+        let mut next: Option<Mixer> = None;
+        for p in self.phases.iter_mut().rev() {
+            if let Phase::Mixer { mixer, ops } = p {
+                match mixer {
+                    Mixer::Gdn { k_heads: 0, .. }
+                        if ops.iter().all(|o| o.op == "gather.pack_rows") =>
+                    {
+                        if let Some(k) = &next {
+                            *mixer = k.clone();
+                        }
+                    }
+                    Mixer::Joint { .. } => next = Some(mixer.clone()),
+                    _ => next = None,
+                }
+            }
+        }
         for p in &self.phases {
             if let Phase::Mixer {
                 mixer: Mixer::Gdn { k_heads: 0, .. },

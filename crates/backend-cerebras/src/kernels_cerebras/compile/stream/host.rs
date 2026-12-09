@@ -224,11 +224,7 @@ impl Cells {
         if xr == PAD || oc == PAD || self.weight.0 != UNIT {
             return false;
         }
-        match self.view {
-            super::unit::View::Spread { rep } => oc / rep as usize == xr,
-            super::unit::View::Sum { rep } => xr / rep as usize == oc,
-            _ => xr == oc,
-        }
+        self.view.one(oc, xr).unwrap_or(xr == oc)
     }
 
     /// The weight's element the cell is, `None` for a constant or padded one.
@@ -281,7 +277,14 @@ fn fill(p: &Program, vals: Option<&Values>, a: &HostArray) -> R<Vec<f32>> {
             r,
         } => {
             let t = &p.units[*unit].regions[step].1.tables[*table];
-            for (i, x) in t.of_chunk[*r as usize].iter().enumerate() {
+            // (a root past the row's chunks holds padding alone: its table zero)
+            for (i, x) in t
+                .of_chunk
+                .get(*r as usize)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 out[i] = if t.u16 { f32::from_bits(*x as u32) } else { *x };
             }
         }
@@ -408,7 +411,13 @@ pub fn apply_spans_into(
         }
         if v == NONE {
             for _ in 0..len as usize * count as usize {
-                push(&mut out, 0, emit)?;
+                if flags & PACK == 0 {
+                    push(&mut out, 0, emit)?;
+                } else if let Some(lo) = half.take() {
+                    push(&mut out, lo, emit)?;
+                } else {
+                    half = Some(0);
+                }
             }
             continue;
         }
@@ -433,7 +442,13 @@ pub fn apply_spans_into(
                 1f32.to_bits()
             };
             for _ in 0..len as usize * count as usize {
-                push(&mut out, one, emit)?;
+                if flags & PACK == 0 {
+                    push(&mut out, one, emit)?;
+                } else if let Some(lo) = half.take() {
+                    push(&mut out, lo | (one << 16), emit)?;
+                } else {
+                    half = Some(one);
+                }
             }
             continue;
         }
@@ -766,11 +781,18 @@ pub fn gather(p: &Program, a: &HostArray) -> R<Option<Gather>> {
             let clamp = if ieee { CLAMP } else { 0 };
             for t in 0..b.unit.rows {
                 let tr = trace_row(p, *unit, t) as u32;
+                // (a row of a later class of the unit's: its class's own value)
+                let class = b.sched.as_ref().and_then(|s| s.rows.get(t as usize)).map(|r| r.0);
                 let mut o = 0;
                 for &(base, from, len) in parts {
-                    // a unit of no class (the lane prologue) reads a lane vector's first row
+                    let base = class
+                        .and_then(|c| b.unit.twins.get(&(c, base)))
+                        .copied()
+                        .unwrap_or(base);
+                    // a unit of no class (the lane prologue) reads a lane vector at its class's
+                    // lane: the first's, or the one class's whose lane nodes alone read it
                     let (row, one) = if b.unit.classes.is_empty() {
-                        (0, 0)
+                        (lane_row(p, base), 0)
                     } else {
                         (tr, ONE)
                     };
@@ -790,6 +812,28 @@ pub fn gather(p: &Program, a: &HostArray) -> R<Option<Gather>> {
         _ => return Ok(None),
     }
     Ok(Some(g))
+}
+
+/// The lane (a class's, in the step's order) the lane prologue reads `base` at: 0 where the
+/// first class's lane nodes read it (or none do), else the first class's whose do (a class's own
+/// embedding, defined on its lane alone).
+fn lane_row(p: &Program, base: u32) -> u32 {
+    use poem_ir::Operands as _;
+    let prog = &p.shape.program;
+    let mut ins = Vec::new();
+    let mut first: Option<usize> = None;
+    for &n in &prog.lane_nodes {
+        let node = &p.trace.nodes[n as usize];
+        ins.clear();
+        node.op.inputs(&mut ins);
+        if !ins.iter().any(|v| v.0 == base) {
+            continue;
+        }
+        if let Some(c) = prog.classes.iter().position(|c| node.guard.holds(c.word)) {
+            first = Some(first.map_or(c, |f| f.min(c)));
+        }
+    }
+    first.unwrap_or(0) as u32
 }
 
 /// Whether `v` is made from the step's inputs `hit` picks (any: the host writes it each step),

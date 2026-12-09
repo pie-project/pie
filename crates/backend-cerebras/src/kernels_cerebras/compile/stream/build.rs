@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use poem_compiler::spatial::layer::stream::{Stage, StreamProgram};
+use poem_compiler::spatial::layer::stream::{Side as ClassSide, Stage, StreamProgram};
 use poem_ir::{Def, Linear, Operands, Operation, Trace, ValueId};
 
 use super::StreamShape;
@@ -234,16 +234,148 @@ impl Program {
 
 /// `taps`: values a unit makes it also leaves to the host, a row at a time, right where it
 /// makes them (a debugging read of a step's insides on the simulator).
-fn tap(trace: &Trace, u: &mut Unit, taps: &[u32]) {
+/// `side`'s classes in groups that read alike: where a node's input is a choice by class (a
+/// merge) of a value not of the rows (a lane vector, a weight), a unit's rows all one choice,
+/// its lowering reading its first class's.
+fn apart(trace: &Trace, prog: &StreamProgram, side: &ClassSide, nodes: &[u32]) -> Vec<ClassSide> {
+    let rowed = |v: ValueId| match &trace.values[v.0 as usize].ty {
+        poem_ir::Ty::Tensor { shape, .. } => matches!(
+            shape.first(),
+            Some(poem_ir::Dim::Tokens | poem_ir::Dim::TokensTimes(_))
+        ),
+        poem_ir::Ty::Struct(_) => true,
+    };
+    let mut ins = Vec::new();
+    // (back through the lane prologue's nodes: a lane vector it makes from such a choice)
+    let key = |c: usize, ins: &mut Vec<ValueId>| {
+        let word = prog.classes[c].word;
+        let mut k = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<ValueId> = Vec::new();
+        for &n in nodes {
+            ins.clear();
+            trace.nodes[n as usize].op.inputs(ins);
+            todo.extend(ins.iter().copied());
+        }
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            match &trace.values[v.0 as usize].def {
+                Def::Merge(arms) => {
+                    if let Some((a, _)) = arms.iter().find(|(_, g)| g.holds(word)) {
+                        if !rowed(*a) {
+                            k.push(a.0);
+                        }
+                        todo.push(*a);
+                    }
+                }
+                Def::Op(n) if prog.lane_nodes.contains(n) => {
+                    let mut i = Vec::new();
+                    trace.nodes[*n as usize].op.inputs(&mut i);
+                    todo.extend(i);
+                }
+                _ => {}
+            }
+        }
+        k.sort_unstable();
+        k
+    };
+    let mut groups: Vec<(Vec<u32>, ClassSide)> = Vec::new();
+    for &c in &side.classes {
+        let k = key(c, &mut ins);
+        match groups.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, s)) => s.classes.push(c),
+            None => groups.push((
+                k,
+                ClassSide {
+                    classes: vec![c],
+                    body: side.body,
+                },
+            )),
+        }
+    }
+    groups.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Each later class's values against the first's, its nodes at stage `si` the first's node for
+/// node: a value either reads or makes, where theirs differ.
+fn twins(
+    trace: &Trace,
+    runs: &[Vec<Vec<u32>>],
+    si: usize,
+    nodes: &[u32],
+    classes: &[usize],
+) -> R<BTreeMap<(usize, u32), u32>> {
+    let mut out = BTreeMap::new();
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for &c in classes.iter().skip(1) {
+        let theirs = runs.get(c).and_then(|r| r.get(si)).map_or(&[][..], |r| &r[..]);
+        if theirs.len() != nodes.len() {
+            return Err(format!(
+                "stage {si}: class {c} runs {} nodes against its side's {}",
+                theirs.len(),
+                nodes.len()
+            ));
+        }
+        for (&n, &m) in nodes.iter().zip(theirs) {
+            if n == m {
+                continue;
+            }
+            for io in 0..2 {
+                a.clear();
+                b.clear();
+                let (x, y) = (&trace.nodes[n as usize].op, &trace.nodes[m as usize].op);
+                if io == 0 {
+                    x.inputs(&mut a);
+                    y.inputs(&mut b);
+                } else {
+                    x.outputs(&mut a);
+                    y.outputs(&mut b);
+                }
+                for (v, w) in a.iter().zip(&b) {
+                    if v != w {
+                        out.insert((c, v.0), w.0);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// ([`u32::MAX`] among `taps`: every value the unit leaves on the fabric.) The values it taps.
+fn tap(trace: &Trace, u: &mut Unit, taps: &[u32]) -> Vec<u32> {
     let r = Reader {
         trace,
         word: 0,
         prologue: false,
     };
+    let outs: Vec<u32> = if taps.contains(&u32::MAX) && !u.classes.is_empty() {
+        u.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Out {
+                    value,
+                    host: false,
+                    lane: false,
+                    ..
+                } if value.from == 0 => Some(value.base.0),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut tapped = Vec::new();
     let mut i = 0;
     while i < u.steps.len() {
         let made = unit::step_makes(&u.steps[i]);
-        if let Some(&v) = made.iter().find(|v| taps.contains(&v.0)) {
+        if let Some(&v) = made
+            .iter()
+            .find(|v| taps.contains(&v.0) || outs.contains(&v.0))
+        {
+            tapped.push(v.0);
             let side = u.sides[&v];
             u.steps.insert(
                 i + 1,
@@ -265,6 +397,7 @@ fn tap(trace: &Trace, u: &mut Unit, taps: &[u32]) {
         }
         i += 1;
     }
+    tapped
 }
 
 /// What each of `units` (the stream's, in path order; the first unit index `first`) must
@@ -570,6 +703,8 @@ pub fn lower_units(
     upto: Option<usize>,
     taps: &[u32],
 ) -> R<Lowered> {
+    // (the trace memos kept over its units: the trace is borrowed throughout)
+    let _held = unit::Held::new();
     let name = &trace.name;
     // the host's nodes: the stream program's (its permutations and tables), and the lane ops it
     // computes from its own inputs, the checkpoint's constants and its other lane ops alone (a
@@ -593,6 +728,27 @@ pub fn lower_units(
                 });
             if own {
                 host.insert(at);
+            }
+        }
+        // (a lane value a row node reads itself: the lane prologue makes it, its bus the rows'
+        // way to it; the host's lane values reach the prologue alone)
+        let mut outs = Vec::new();
+        for &at in prog.lane_nodes.iter().rev() {
+            if !host.contains(&at) || prog.host.iter().any(|h| h.node == at) {
+                continue;
+            }
+            outs.clear();
+            trace.nodes[at as usize].op.outputs(&mut outs);
+            let row_read = trace.nodes.iter().enumerate().any(|(n, node)| {
+                let n = n as u32;
+                !host.contains(&n) && !prog.lane_nodes.contains(&n) && {
+                    ins.clear();
+                    node.op.inputs(&mut ins);
+                    ins.iter().any(|v| outs.contains(v))
+                }
+            });
+            if row_read {
+                host.remove(&at);
             }
         }
     }
@@ -639,7 +795,17 @@ pub fn lower_units(
                 Stage::Exit => "exit".to_string(),
             };
             let mut blk = Vec::new();
-            for (side, nodes) in st.sides.iter().zip(&st.nodes) {
+            let step_words: Vec<u64> = prog.classes.iter().map(|c| c.word).collect();
+            // (a side whose classes read different lane vectors or weights: a unit each way)
+            let sides: Vec<(ClassSide, &Vec<u32>)> = st
+                .sides
+                .iter()
+                .zip(&st.nodes)
+                .flat_map(|(side, nodes)| {
+                    apart(trace, prog, side, nodes).into_iter().map(move |s| (s, nodes))
+                })
+                .collect();
+            for (side, nodes) in sides.iter().map(|(s, n)| (s, *n)) {
                 let word = prog.classes[side.classes[0]].word;
                 // a side of several classes leaves what any of them reads after it (the last
                 // single block's rows reach the exit by the image class alone)
@@ -653,6 +819,7 @@ pub fn lower_units(
                 let mut u = unit::lower_through(
                     trace,
                     &words,
+                    &step_words,
                     &format!("{tag}.{}", cname.join("+")),
                     nodes,
                     &host,
@@ -661,7 +828,8 @@ pub fn lower_units(
                     through.get(&units.len()).map_or(&[][..], |v| &v[..]),
                 )?;
                 u.classes = side.classes.clone();
-                tap(trace, &mut u, taps);
+                u.twins = twins(trace, &prog.runs, si, nodes, &side.classes)?;
+                u.tapped = tap(trace, &mut u, taps);
                 if si + 1 == kept && kept < prog.stages.len() {
                     for s in &mut u.steps {
                         if let Step::Out { host, .. } = s {
@@ -685,9 +853,21 @@ pub fn lower_units(
         if through.is_empty() {
             break;
         }
-        if prog.classes.len() > 1 {
+        if false {
+            let what: Vec<String> = through
+                .iter()
+                .map(|(&u, vs)| {
+                    format!(
+                        "{} carries {:?}",
+                        units[u].0.name,
+                        vs.iter().map(|v| v.0).collect::<Vec<_>>()
+                    )
+                })
+                .collect();
             return Err(format!(
-                "{name}: the row stream carries a value past a unit in a step of several row classes"
+                "{name}: the row stream carries a value past a unit in a step of several row \
+                 classes ({})",
+                what.join("; ")
             ));
         }
     }
@@ -777,6 +957,24 @@ pub fn program_at(
         }
     }
 
+    // whether every rotation's positions are whole (its tables' digits)
+    let whole = {
+        let mut memo = BTreeMap::new();
+        let mut ins = Vec::new();
+        trace.nodes.iter().all(|n| {
+            if n.op.name() != "elemwise.rope_axes" {
+                return true;
+            }
+            ins.clear();
+            n.op.inputs(&mut ins);
+            // (under each class that runs it)
+            ins.get(1).is_none_or(|&p| {
+                (prog.classes.iter())
+                    .filter(|c| n.guard.holds(c.word))
+                    .all(|c| whole_positions(trace, p, c.word, &mut memo))
+            })
+        })
+    };
     // layouts and regions
     let mut built: Vec<Built> = Vec::new();
     for (u, word) in units {
@@ -822,6 +1020,7 @@ pub fn program_at(
                 round16,
                 rope_lv: lv.max(1),
                 rope_bits: bits,
+                            rope_frac: !whole,
                 straddle: false,
                 columns: None,
                 dup: at.per.max(1),
@@ -886,6 +1085,7 @@ pub fn program_at(
                             round16,
                             rope_lv: lv.max(1),
                             rope_bits: bits,
+                            rope_frac: !whole,
                             straddle: false,
                             columns: None,
                             dup: 1,
@@ -940,14 +1140,18 @@ pub fn program_at(
     // (a unit takes its rows from the host where it reads the host's values and no unit before
     // it on the path runs its classes; a later one's host values join the rows the stream
     // brings it: a per-layer embedding's lookup)
+    // (a cross-attention's keys alone end their class's rows: they store them and make no row
+    // of their own; the class's next unit takes the host's again)
     let path_units: Vec<(Vec<usize>, bool, bool, bool)> = path
         .iter()
         .enumerate()
         .map(|(pi, &i)| {
             let u = &built[i].unit;
-            let first = !path[..pi]
+            let last = path[..pi]
                 .iter()
-                .any(|&j| built[j].unit.classes.iter().any(|c| u.classes.contains(c)));
+                .rev()
+                .find(|&&j| built[j].unit.classes.iter().any(|c| u.classes.contains(c)));
+            let first = last.is_none_or(|&j| built[j].unit.kv == super::unit::KvRole::Keys);
             (
                 u.classes.clone(),
                 first
@@ -955,9 +1159,11 @@ pub fn program_at(
                         .iter()
                         .any(|s| matches!(s, Step::In { host: true, .. })),
                 u.joint.is_some(),
-                u.steps
-                    .iter()
-                    .any(|s| matches!(s, Step::Out { host: true, .. })),
+                // (a tap's read-back no end of its rows)
+                u.kv == super::unit::KvRole::Keys
+                    || u.steps.iter().any(|s| {
+                        matches!(s, Step::Out { host: true, value, .. } if !u.tapped.contains(&value.base.0))
+                    }),
             )
         })
         .collect();
@@ -970,8 +1176,14 @@ pub fn program_at(
                 .collect()
         })
         .collect();
-    let (scheds, kv) = place::schedule(&path_units, &rows_of, &path_blocks)?;
-    for (k, s) in scheds.into_iter().enumerate() {
+    let path_roles: Vec<_> = path.iter().map(|&u| built[u].unit.kv).collect();
+    let (scheds, kv) = place::schedule(&path_units, &rows_of, &path_blocks, &path_roles)?;
+    for (k, mut s) in scheds.into_iter().enumerate() {
+        for g in &mut s.segs {
+            if let place::Seg::Fwd { src, .. } | place::Seg::Drop { src, .. } = g {
+                *src = path[*src];
+            }
+        }
         built[path[k]].sched = Some(s);
     }
     let kv: Vec<KvSched> = kv
@@ -993,7 +1205,7 @@ pub fn program_at(
                     matches!(st, Step::Out { value, lane: true, .. } if value.base.0 == s.base)
                 });
                 if out {
-                    lane_at.push((s.base, s.from, lane_words, s.len));
+                    lane_at.push((s.base & !unit::MOVED, s.from, lane_words, s.len));
                     lane_words += s.len;
                 }
             }
@@ -1112,6 +1324,59 @@ pub fn program_at(
         lane_at,
         round16,
     })
+}
+
+/// Whether `v`'s elements are whole positions at or past 0 (the rotation tables' digits): made
+/// from the request's geometry or a grid's cells by moves alone (casts, gathers, splits,
+/// concatenations, merges);
+/// arithmetic on them (a scaled or centred grid's coordinates) may not be.
+fn whole_positions(
+    trace: &Trace,
+    v: ValueId,
+    word: u64,
+    memo: &mut BTreeMap<(u32, u64), bool>,
+) -> bool {
+    if let Some(&m) = memo.get(&(v.0, word)) {
+        return m;
+    }
+    memo.insert((v.0, word), false);
+    let r = match &trace.values[v.0 as usize].def {
+        // (the arms class `word` takes: another class's never reach its rotation)
+        Def::Merge(arms) => arms
+            .iter()
+            .filter(|(_, g)| g.holds(word))
+            .all(|&(a, _)| whole_positions(trace, a, word, memo)),
+        Def::Input(i) => {
+            matches!(
+                i,
+                poem_ir::RuntimeInput::Geometry { .. }
+                    | poem_ir::RuntimeInput::Positions
+                    | poem_ir::RuntimeInput::MropePositions
+                    | poem_ir::RuntimeInput::PatchPositions
+                    // (a guest's positions: its tokens' or grid's indices, as it states them)
+                    | poem_ir::RuntimeInput::Guest { .. }
+            )
+                || matches!(&trace.values[v.0 as usize].ty, poem_ir::Ty::Tensor { dtype, .. } if matches!(dtype, poem_ir::Dtype::I32 | poem_ir::Dtype::U32))
+        }
+        Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => false,
+        Def::Op(n) => {
+            let node = &trace.nodes[*n as usize];
+            let name = node.op.name();
+            let moves = name == "elemwise.cast" || name.starts_with("gather.");
+            let mut ins = Vec::new();
+            node.op.inputs(&mut ins);
+            // (a grid's cells: their whole indices)
+            let ok = name == "conv.cells" || moves && ins.iter().all(|&i| {
+                // (a gather's row index: not an element it moves)
+                matches!(&trace.values[i.0 as usize].ty, poem_ir::Ty::Tensor { dtype, .. } if matches!(dtype, poem_ir::Dtype::I32 | poem_ir::Dtype::U32))
+                    && name.starts_with("gather.")
+                    || whole_positions(trace, i, word, memo)
+            });
+            ok
+        }
+    };
+    memo.insert((v.0, word), r);
+    r
 }
 
 /// A rotation table's digits (levels, bits a level) for the positions it serves: a class's

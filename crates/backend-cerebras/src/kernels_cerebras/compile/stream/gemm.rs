@@ -72,13 +72,15 @@ pub enum GOp {
         mask: u16,
         lane: bool,
     },
-    /// `y = x[:, from .. from + k] W^T` (`w` is `[n, k]`).
+    /// `y = x[:, from .. from + k] W^T` (`w` is `[n, k]`, or its `view`: a weight's rows or columns
+    /// regrouped, or a constant one where `w` is [`super::host::UNIT`]).
     Gemm {
         node: u32,
         x: ValueId,
         from: u32,
         k: u32,
         w: ValueId,
+        view: super::unit::View,
         y: ValueId,
         n: u32,
         x32: bool,
@@ -198,6 +200,16 @@ pub struct Lowering {
 }
 
 impl Lowering {
+    /// The values read back as parts of a concatenation read out alone
+    /// ([`super::unit::concat_out`]), by their slots: the concatenation and the part's offset.
+    #[must_use]
+    pub fn out_parts(&self) -> BTreeMap<u32, (u32, u32)> {
+        super::unit::concat_out(&self.trace)
+            .into_iter()
+            .map(|(x, (y, off))| (self.alias.get(&x).unwrap_or(&x).0, (y.0, off)))
+            .collect()
+    }
+
     /// A request's rows (every class's).
     #[must_use]
     pub fn request_rows(&self) -> u32 {
@@ -442,6 +454,7 @@ impl Lw<'_> {
                 node,
                 input,
                 weight,
+                view,
                 output,
                 k,
                 n,
@@ -450,7 +463,7 @@ impl Lw<'_> {
                 ..
             } => {
                 let x = self.canon(input.base);
-                if weight.0 == super::host::UNIT {
+                if weight.0 == super::host::UNIT && *view == super::unit::View::Plain {
                     // an identity matvec moves a value across a unit: here it is where it is
                     let y = unmoved(*output);
                     if self.canon(y) != x {
@@ -467,6 +480,7 @@ impl Lw<'_> {
                     from: input.from,
                     k: *k,
                     w: *weight,
+                    view: *view,
                     y,
                     n: *n,
                     x32: *x32,
@@ -581,6 +595,24 @@ pub fn lower(trace: &Trace, o: &Options, class_rows: &[(String, u32)]) -> R<Lowe
                 prologue: units[g].0.classes.is_empty(),
             })
             .collect();
+        if group
+            .iter()
+            .any(|&g| units[g].0.kv != super::unit::KvRole::Both)
+        {
+            return Err(refuse(
+                trace,
+                "a cross-attention: the GEMM regime's attention stores every row's q, k and v",
+            ));
+        }
+        if group
+            .iter()
+            .any(|&g| units[g].0.joint.is_some_and(|j| j.bias.is_some()))
+        {
+            return Err(refuse(
+                trace,
+                "a relative bias: the GEMM regime's attention adds none",
+            ));
+        }
         for (gi, &g) in group.iter().enumerate() {
             let u = &units[g].0;
             for s in &u.steps[..u.split] {
@@ -1047,6 +1079,7 @@ pub(crate) fn laid(l: &Lowering, c: u32, r: u32, kbm: u32) -> Result<GemmProgram
             round16: l.round16,
             rope_lv: lv.max(1),
             rope_bits: 3,
+            rope_frac: false,
             straddle: true,
             columns,
             dup: 1,
@@ -1405,6 +1438,7 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
             from,
             k,
             w,
+            view,
             y,
             n,
             x32,
@@ -1453,6 +1487,13 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
                     wcol[ci] += u64::from((kc * p).div_ceil(2));
                     match yv.maps.get(&sf) {
                         _ if p == 0 => {}
+                        // (a view's block: element by element, its runs a span)
+                        m if w.0 == super::host::UNIT || *view != super::unit::View::Plain => {
+                            let os: Vec<u32> = (lo..hi)
+                                .map(|q| sf + m.map_or(q, |m| m.src(q)))
+                                .collect();
+                            ws.extend(view_block(w.0, *view, f16, *k, *n, k0..k1, &os));
+                        }
                         None => ws.push([w.0, sf + lo, k0, p, *k, f16, kc, 1]),
                         // (an output laid out otherwise: its weights' rows in that order, a run
                         // of them a span, an input column's runs after another's)
@@ -1499,7 +1540,15 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
     // (column 0's span at which each op starts)
     let mut op_span: Vec<usize> = Vec::new();
     for (ci, (ws, wc)) in wstream.iter_mut().zip(wcol.iter_mut()).enumerate() {
-        let mut out = Vec::with_capacity(ws.len() * 2);
+        // (exactly the spans it takes: a stream of the whole model's weights runs to hundreds of
+        // millions)
+        let lits: usize = ws
+            .iter()
+            .filter(|s| s[0] == OPMARK)
+            .map(|s| words[s[1] as usize].len().div_ceil(2) * 2)
+            .sum();
+        let marks = ws.iter().filter(|s| s[0] == OPMARK).count();
+        let mut out = Vec::with_capacity(ws.len() - marks + lits);
         for s in ws.drain(..) {
             if s[0] != OPMARK {
                 out.push(s);
@@ -1534,6 +1583,51 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
         .collect();
     p.wstream = wstream;
     Ok(())
+}
+
+/// A GEMM weight block's spans where its weight is `view` of value `w`'s elements
+/// ([`super::unit::View::at`]), or a constant one where `w` is [`super::host::UNIT`]
+/// ([`super::unit::View::one`]): input column by input column (`js`), each its outputs `os`
+/// (`k` inputs, `n` outputs), a run of one value's consecutive elements (of zeros, of ones) a span.
+fn view_block(
+    w: u32,
+    view: super::unit::View,
+    f16: u32,
+    k: u32,
+    n: u32,
+    js: std::ops::Range<u32>,
+    os: &[u32],
+) -> Vec<Span> {
+    use super::host::UNIT;
+    let mut out: Vec<Span> = Vec::new();
+    for j in js {
+        for &o in os {
+            let (o, i) = (o as usize, j as usize);
+            let s = if w == UNIT {
+                if view.one(o, i).unwrap_or(o == i) {
+                    [UNIT, 0, 0, 1, 0, f16, 1, 0]
+                } else {
+                    [NONE, 0, 0, 1, 0, f16, 1, 0]
+                }
+            } else {
+                match view.at(o, i, k as usize, n as usize) {
+                    Some(e) => [w, 0, e as u32, 1, 1, f16 | FLAT, 1, 0],
+                    None => [NONE, 0, 0, 1, 0, f16, 1, 0],
+                }
+            };
+            match out.last_mut() {
+                Some(p)
+                    if p[0] == s[0]
+                        && p[5] == s[5]
+                        && (s[0] == NONE || s[0] == UNIT || p[2] + p[3] == s[2]) =>
+                {
+                    p[3] += 1;
+                }
+                _ => out.push(s),
+            }
+        }
+    }
+    out
 }
 
 /// Where each of a column's spans starts (16-bit halves: a packed element a half, an f32 a
@@ -1885,9 +1979,14 @@ pub fn compile_program(
         }
     }
     let mut outs: BTreeMap<u32, u32> = BTreeMap::new();
+    let out_parts = p.l.out_parts();
     for op in &p.l.ops {
         if let GOp::Out { v, from, width, .. } = op {
-            let w = outs.entry(v.0).or_default();
+            let (v, from) = match out_parts.get(&v.0) {
+                Some(&(y, off)) => (y, off + from),
+                None => (v.0, *from),
+            };
+            let w = outs.entry(v).or_default();
             *w = (*w).max(from + width);
         }
     }
@@ -1985,6 +2084,7 @@ mod tests {
                 round16: false,
                 rope_lv: 4,
                 rope_bits: 3,
+                rope_frac: false,
                 straddle: false,
                 columns: None,
                 dup: 1,

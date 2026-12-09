@@ -336,7 +336,8 @@ struct Lay<'a> {
     /// The colours the palette may use ([`COLOURS`]; every `u8` when a footprint is read).
     limit: u8,
     routes: Grid<Vec<Route>>,
-    io: Grid<PeIo>,
+    /// The queue bindings; none when only the routes are wanted ([`Lay::routes`]).
+    io: Option<Grid<PeIo>>,
 }
 
 impl Lay<'_> {
@@ -351,7 +352,7 @@ impl Lay<'_> {
             palette,
             limit,
             routes: Grid::filled(floor.w, floor.h, Vec::new()),
-            io: Grid::filled(floor.w, floor.h, PeIo::default()),
+            io: None,
         };
         l.links(w)?;
         Ok(l.routes)
@@ -418,7 +419,10 @@ impl Lay<'_> {
             return Ok(());
         }
         self.at(p)?;
-        let io = self.io.get_mut(p);
+        let Some(io) = self.io.as_mut() else {
+            return Ok(());
+        };
+        let io = io.get_mut(p);
         let merged = match io.slots.get(&slot) {
             None => ep,
             Some(&old) if old == ep => return Ok(()),
@@ -861,12 +865,13 @@ impl Fabric {
             palette,
             limit: COLOURS,
             routes: Grid::filled(floor.w, floor.h, Vec::new()),
-            io: Grid::filled(floor.w, floor.h, PeIo::default()),
+            io: Some(Grid::filled(floor.w, floor.h, PeIo::default())),
         };
         l.links(w)?;
+        let mut io = l.io.take().expect("a full lay binds the queues");
         for n in &w.notes {
             l.at(n.at)?;
-            *l.io.get_mut(n.at).notes.entry(n.key).or_insert(0) |= n.value;
+            *io.get_mut(n.at).notes.entry(n.key).or_insert(0) |= n.value;
         }
         let mut routes = l.routes;
         for y in 0..floor.h {
@@ -876,7 +881,7 @@ impl Fabric {
         }
         Ok(Fabric {
             routes,
-            io: l.io,
+            io,
             loopback: palette.map.get(&LOOPBACK).copied(),
         })
     }

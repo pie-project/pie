@@ -19,7 +19,7 @@ use crate::kernels_cerebras::compile::floorplan::stream::{
 };
 use crate::kernels_cerebras::compile::stream::build::{Built, Program};
 use crate::kernels_cerebras::compile::stream::place::{self, Seg};
-use crate::kernels_cerebras::compile::stream::unit::{Cols, Reader, Side, Step};
+use crate::kernels_cerebras::compile::stream::unit::{Cols, KvRole, Reader, Side, Step};
 use crate::kernels_cerebras::compile::wiring::Slot;
 
 type R<T> = Result<T, String>;
@@ -518,6 +518,24 @@ pub fn emit(p: &Program) -> R<Emitted> {
             put(&mut tiles, c, (pname.clone(), params))?;
             arrays.extend(cfg_array(c, &[i, role]));
             arrays.extend(col.pe_arrays(p, c));
+            // a relative bias: its heads' rows of the table, the column's distances' span
+            if let Some((table, max_len)) = kv_joint(p, ks).bias {
+                let (qh, ..) = kv_consts(p, ks);
+                let total: u32 = ks.stores.iter().map(|s| s.1).sum();
+                let n = total.div_ceil(kc.pya) * kc.pya;
+                let w = 2 * n - 1;
+                arrays.push(HostArray {
+                    at: c,
+                    sym: "rtab".into(),
+                    u16: false,
+                    len: qh * w,
+                    fill: Fill::Slices(
+                        (0..qh)
+                            .map(|h| (table.0, (kc.head * qh + h) * (2 * max_len - 1) + max_len - n, w))
+                            .collect(),
+                    ),
+                });
+            }
         }
     }
     // the lane root
@@ -1152,6 +1170,31 @@ fn argmax_of(p: &Program) -> Option<ValueId> {
         .map(|c| c.base)
 }
 
+/// A row's words on a row root's stream as unit `src` sends it on (its row outputs, each its
+/// root's share); the stream's hidden width where it sends none.
+fn row_words(p: &Program, src: usize, hc: &dyn Fn(u32) -> u32) -> u32 {
+    let w: u32 = p
+        .units
+        .get(src)
+        .map(|b| {
+            b.unit
+                .steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::Out {
+                        value,
+                        side: Side::Row,
+                        host: false,
+                        lane: false,
+                    } => Some(hc(value.width)),
+                    _ => None,
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    if w == 0 { hc(p.stream_hidden()) } else { w }
+}
+
 fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32) -> R<RootFile> {
     let u = &b.unit;
     let l = &b.layout;
@@ -1239,6 +1282,8 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
     let mut hin_parts: Vec<(u32, u32, u32)> = Vec::new();
     let mut hout_w = 0u32;
     let mut hout_parts: Vec<(u32, u32, u32)> = Vec::new();
+    // (a part of a concatenation read out alone: into its columns of it)
+    let outcat = crate::kernels_cerebras::compile::stream::unit::concat_out(p.shape_trace());
     // the logits' spans in `hout` (offset, len, column): a decode step's argmax a row
     let mut amax: Vec<(u32, u32, u32)> = Vec::new();
     let mut scal: Vec<(usize, usize)> = Vec::new();
@@ -1518,8 +1563,29 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                             if lane && !input.shared {
                                 let cc = r.cols(input.value);
                                 let from = cc.from + input.from + ri * c;
+                                // (a row region's padded columns past the lane vector's: its
+                                // last word, their results never read)
+                                let end = cc.from + r.width(input.value).max(1);
+                                let last = |col: u32| if col >= end { end - 1 } else { col };
                                 let mut e = 0;
                                 while e < c {
+                                    if from + e >= end {
+                                        let off = p.lane_offset(cc.base, last(from + e)).ok_or_else(|| {
+                                            format!(
+                                                "{}: lane %{} column {} is on no bus word",
+                                                u.name,
+                                                cc.base.0,
+                                                last(from + e)
+                                            )
+                                        })?;
+                                        lane_pieces.push((
+                                            off,
+                                            1,
+                                            at(&format!("rg{k}.IN{pk}"), &e.to_string(), 1),
+                                        ));
+                                        e += 1;
+                                        continue;
+                                    }
                                     let off =
                                         p.lane_offset(cc.base, from + e).ok_or_else(|| {
                                             format!(
@@ -1532,6 +1598,7 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                                     // a run of consecutive bus words
                                     let mut m = 1;
                                     while e + m < c
+                                        && from + e + m < end
                                         && p.lane_offset(cc.base, from + e + m) == Some(off + m)
                                     {
                                         m += 1;
@@ -1777,6 +1844,7 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                 let qw = j.q_heads / j.kv_heads * j.head_dim;
                 let (d, dv) = (j.head_dim, j.v_dim());
                 kv_io = true;
+                let role = u.kv;
                 let mut parts = vec![
                     (*q, q.from + j.q_head(idx) * qw, qw),
                     (*k, k.from + j.k_head(idx) * d, d),
@@ -1785,7 +1853,20 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                 // what else its column takes a head (a recurrence's beta and decay logits)
                 parts
                     .extend(crate::kernels_cerebras::kernel::column(Some(&j))?.head_parts(&j, idx));
-                for (c, f, len) in parts {
+                // a cross-attention's side sends zeros for what it does not give
+                let zero = |i: usize| match role {
+                    KvRole::Both => false,
+                    KvRole::Keys => i == 0,
+                    KvRole::Queries => i == 1 || i == 2,
+                };
+                if role != KvRole::Both {
+                    g.decls.push_str(&buf("kz", qw.max(d).max(dv)));
+                }
+                for (i, (c, f, len)) in parts.into_iter().enumerate() {
+                    if zero(i) {
+                        g.put(late, &format!("  @fmovs(fab.fout(q_ks, {len}), @set_dsd_length(D_kz, {len}));\n"));
+                        continue;
+                    }
                     for (_, src, m) in g.pieces(c.base, f, len)? {
                         g.put(late, &format!("  @fmovs(fab.fout(q_ks, {m}), {src});\n"));
                     }
@@ -1834,7 +1915,11 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                         if argmax_of(p) == Some(value.base) {
                             amax.push((hout_w, len, f));
                         }
-                        hout_parts.push((value.base.0, f, len));
+                        let (b, bf) = match outcat.get(&value.base) {
+                            Some(&(y, off)) => (y.0, off + f),
+                            None => (value.base.0, f),
+                        };
+                        hout_parts.push((b, bf, len));
                         hout_w += len;
                     }
                 } else if side == Side::Row {
@@ -1849,7 +1934,8 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
         }
     }
     // the lane prologue's column roots: their lane words to the lane root (own, then the
-    // farther roots')
+    // farther roots'); `lane_at` keys a column's value without its moved bit
+    use crate::kernels_cerebras::compile::stream::unit::MOVED;
     let mut gather = false;
     g.now_late = false;
     if lane_unit && side == Side::Col {
@@ -1857,7 +1943,7 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
         for s in &l.cols[idx as usize] {
             if p.lane_at
                 .iter()
-                .any(|&(bb, f, _, _)| bb == s.base && f == s.from)
+                .any(|&(bb, f, _, _)| bb == s.base & !MOVED && f == s.from)
             {
                 for (_, src, m) in g.pieces(ValueId(s.base), s.from, s.len)? {
                     g.early
@@ -1873,7 +1959,7 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                     .filter(|s| {
                         p.lane_at
                             .iter()
-                            .any(|&(bb, f, _, _)| bb == s.base && f == s.from)
+                            .any(|&(bb, f, _, _)| bb == s.base & !MOVED && f == s.from)
                     })
                     .map(|s| s.len)
                     .sum::<u32>()
@@ -2146,6 +2232,7 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
         }],
     };
     let (mut ne, mut nl) = (0u32, 0u32);
+    let mut fw = 0u32;
     for sg in &segs {
         match *sg {
             Seg::Early { t0, n, .. } => {
@@ -2164,30 +2251,29 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                     t0 + n
                 );
             }
-            Seg::Fwd { n } if side == Side::Row => {
-                let w = hc(p.stream_hidden());
+            Seg::Fwd { n, src } if side == Side::Row => {
+                let w = row_words(p, src, &hc);
                 let _ = writeln!(
                     body,
                     "  {{ var t: u16 = 0; while (t < {n}) : (t += 1) {{ @fmovs(D_fw, fab.fin(q_pi, {w})); @fmovs(fab.fout(q_po, {w}), D_fw); }} }}"
                 );
-                if !t.contains("var fw:") {
-                    t.push_str(&buf("fw", w));
-                }
+                fw = fw.max(w);
             }
-            Seg::Drop { n } if side == Side::Row => {
-                let w = hc(p.stream_hidden());
+            Seg::Drop { n, src } if side == Side::Row => {
+                let w = row_words(p, src, &hc);
                 let _ = writeln!(
                     body,
                     "  {{ var t: u16 = 0; while (t < {n}) : (t += 1) {{ @fmovs(D_fw, fab.fin(q_pi, {w})); }} }}"
                 );
-                if !t.contains("var fw:") {
-                    t.push_str(&buf("fw", w));
-                }
+                fw = fw.max(w);
             }
             _ => {}
         }
     }
     let _ = (ne, nl);
+    if fw > 0 {
+        t.push_str(&buf("fw", fw));
+    }
     body.push_str(&g.end);
     body.push_str("  stamp(1);\n  sys_mod.unblock_cmd_stream();\n");
     let _ = write!(t, "task go() void {{\n{body}}}\n");
@@ -2407,6 +2493,7 @@ pub(crate) fn kv_joint(
             state: None,
             sink: None,
             kv_rep: 1,
+            bias: None,
         })
 }
 

@@ -70,6 +70,8 @@ struct Rows<'a> {
 /// with its extent and log scale.
 struct Reach {
     window: Option<usize>,
+    /// Every key of the lane, past the row's position too (an encoder's attention).
+    both: bool,
     rel: Option<(Vec<f32>, poem_ir::Relative)>,
 }
 
@@ -1390,8 +1392,14 @@ impl Run<'_> {
                 let rows: Vec<_> = (0..keys.rows)
                     .map(|t| (keys.row(t).to_vec(), values.row(t).to_vec()))
                     .collect();
+                let stream = self.rows.is_some();
                 let lane = &mut self.lanes[c as usize];
                 for (t, (k, v)) in rows.into_iter().enumerate() {
+                    // (a stream step's row of a lane the append's guard keeps from is NaN: not
+                    // the cache's)
+                    if stream && k.iter().any(|x| x.is_nan()) {
+                        continue;
+                    }
                     let p = self.positions[t] as usize;
                     if lane.k.len() <= p {
                         lane.k.resize(p + 1, None);
@@ -1413,7 +1421,7 @@ impl Run<'_> {
                 floor: None,
                 window,
                 head_dim,
-                causal: true,
+                causal,
                 sm_scale,
                 selected: None,
                 rel,
@@ -1421,8 +1429,12 @@ impl Run<'_> {
                 lse,
                 ..
             } => {
+                if !causal && rel.is_some() {
+                    return Err("a bidirectional attention under a relative bias".into());
+                }
                 let reach = Reach {
                     window: window.map(|w| w as usize),
+                    both: !causal,
                     rel: match (bias, rel) {
                         (Some(b), Some(rel)) => Some((self.floats(b)?.v.to_vec(), rel)),
                         (None, None) => None,
@@ -1489,7 +1501,12 @@ impl Run<'_> {
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
                 let kh = h / group;
-                let first = reach.window.map_or(0, |w| (p + 1).saturating_sub(w));
+                // (both ways under a window: the keys within half of it, either side)
+                let first = match (reach.both, reach.window) {
+                    (true, Some(w)) => p.saturating_sub(w / 2),
+                    (false, Some(w)) => (p + 1).saturating_sub(w),
+                    (_, None) => 0,
+                };
                 let tau = match &reach.rel {
                     Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
                         let ratio = (p + 1) as f32 / rel.log_floor as f32;
@@ -1501,9 +1518,19 @@ impl Run<'_> {
                     }
                     _ => 1.0,
                 };
-                let mut scores = Vec::with_capacity(p + 1 - first);
-                for at in first..=p {
+                // (both ways: every key the lane holds)
+                let last = match (reach.both, reach.window) {
+                    (true, Some(w)) => lane.k.len().saturating_sub(1).max(p).min(p + w / 2),
+                    (true, None) => lane.k.len().saturating_sub(1).max(p),
+                    (false, _) => p,
+                };
+                let mut scores = Vec::with_capacity(last + 1 - first);
+                for at in first..=last {
                     let k = lane.k.get(at).and_then(Option::as_ref);
+                    if reach.both && k.is_none() {
+                        scores.push(f32::NEG_INFINITY);
+                        continue;
+                    }
                     let k = k.ok_or_else(|| format!("no key at position {at}"))?;
                     let mut sc = dot(qh, &k[kh * hd..(kh + 1) * hd]) * scale;
                     if let Some((table, rel)) = &reach.rel {
@@ -1519,6 +1546,9 @@ impl Run<'_> {
                 let row = &mut out[t * q.width + h * hd..][..hd];
                 for (i, s) in scores.iter().enumerate() {
                     let at = first + i;
+                    if *s == f32::NEG_INFINITY {
+                        continue;
+                    }
                     let w = (s - max).exp() / sum;
                     let v = lane.v[at].as_ref().ok_or("a key without its value")?;
                     for (o, v) in row.iter_mut().zip(&v[kh * hd..(kh + 1) * hd]) {
@@ -1633,10 +1663,12 @@ impl Run<'_> {
                 head_dim,
                 theta,
                 turn,
-                freqs: None,
+                ref freqs,
                 q_out,
                 k_out,
             } => {
+                // (a stated table: pair i turns at position * inv_freq[i], its cos and sin
+                // scaled by mscale, as the CUDA rope does)
                 let hd = head_dim as usize;
                 let (pairs, span) = match turn {
                     Turn::Partial { rotary_dim, span } => (rotary_dim as usize / 2, span as usize),
@@ -1650,8 +1682,12 @@ impl Run<'_> {
                         for head in 0..rows.width / hd {
                             let at = t * rows.width + head * hd;
                             for i in 0..pairs {
-                                let inv = theta.powf(-(i as f32) / span as f32);
+                                let (inv, m) = match freqs {
+                                    Some(f) => (f.inv_freq.get(i).copied().unwrap_or(0.0), f.mscale),
+                                    None => (theta.powf(-(i as f32) / span as f32), 1.0),
+                                };
                                 let (sin, cos) = (p as f32 * inv).sin_cos();
+                                let (sin, cos) = (sin * m, cos * m);
                                 let (a, b) = (v[at + i], v[at + i + span]);
                                 v[at + i] = a * cos - b * sin;
                                 v[at + i + span] = b * cos + a * sin;

@@ -188,6 +188,24 @@ SPECS = [
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
     ),
+    # The simulator's: two layers of qwen3-sim's shapes with the q / k / v biases (the own
+    # kernels' biases against HF's forward on the same weights).
+    spec(
+        "qwen25-sim",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen2",
+        layers = 2,
+        vocab = 512,
+        hidden = 256,
+        q_heads = 2,
+        kv_heads = 1,
+        head_dim = 128,
+        inter = 256,
+        tied = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+    ),
 ]
 
 # Submodules: Qwen 2.5 pre-norm decoder layer with biased Q/K/V GQA, LoRA,

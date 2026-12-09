@@ -4,7 +4,7 @@
 // VR logit partials into its row's reduction, then its dims' sum of x^2. The final norm's rsqrt is
 // a positive scalar of the token: the greedy argmax skips it (the host applies it to `lgt`), the
 // control PE's draw at a temperature takes it from the row's sum of squares.
-// x roles (rcfg): 0 take the column multicast; 1 relay A: take the odd CX row's half (HX), send it
+// x roles (rcfg): 0 take the column multicast; 1 relay A: take the odd CX row's half (HH), send it
 // north (HN); 2 relay B: take the even row's half and A's, multicast them along the column (HM).
 // Token loop (flags bit 0): the PE also holds its embedding tile (bf16, [vocab row][dim]). The
 // control PE's row word (iq7) is the winner's offset j, -(1 + its row), or < -1e8 (last step). The
@@ -14,7 +14,7 @@
 //
 // rcfg from RQ: [0..5) iq2..iq6, [5] oq2, [6] oq3, [7] row role, [8] x role, [9] spare colour,
 // [10] iq7, [11] loop flags (bit 0 on, 1 VA sink, 2 te, 3 to), [12] head row, [13..17) oq4..oq7.
-// Queues: iq2 / iq3 row reduction (level 1 / FIFO end), iq4 HX, iq5 HN, iq6 HM, iq7 row word; oq2
+// Queues: iq2 / iq3 row reduction (level 1 / FIFO end), iq4 HH, iq5 HN, iq6 HM, iq7 row word; oq2
 // row reduction send, oq3 HN / HM, oq4 VA, oq5 VS, oq6 HE, oq7 HS.
 //
 // BAND 1 (the split layout's head): HDR dims-rows by HVC vocabulary columns, the control row in

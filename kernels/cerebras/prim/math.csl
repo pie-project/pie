@@ -39,6 +39,32 @@ fn ln1(x: f32) f32 {
   return e * 0.6931471805599453 + p;
 }
 fn softplus(x: f32) f32 { return if (x > 20.0) x else ln1(1.0 + exp1(x)); }
+// erf(x): Abramowitz and Stegun 7.1.26 (|error| < 1.5e-7)
+fn erf1(x: f32) f32 {
+  const ax = if (x < 0.0) -x else x;
+  const t = recip(1.0 + 0.3275911 * ax);
+  const p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  const y = 1.0 - p * exp1(-ax * ax);
+  return if (x < 0.0) -y else y;
+}
+// floor(x): past 2^23 every float is whole
+fn floor1(x: f32) f32 {
+  if (x >= 8388608.0 or x <= -8388608.0 or x != x) { return x; }
+  const t = @as(f32, @as(i32, x));
+  return if (t > x) t - 1.0 else t;
+}
+// sin: the angle less its turns (to [-pi, pi]), folded to [-pi/2, pi/2], an odd polynomial
+fn sin1(x0: f32) f32 {
+  if (x0 != x0) { return x0; }
+  const k = floor1(x0 * 0.15915494309189535 + 0.5);
+  var r: f32 = x0 - k * 6.283185307179586;
+  if (r > 1.5707963267948966) { r = 3.141592653589793 - r; } else if (r < -1.5707963267948966) { r = -3.141592653589793 - r; }
+  const r2 = r * r;
+  return r * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 + r2 * (-0.0001984126984126984 + r2 * (0.0000027557319223985893 + r2 * -0.00000002505210838544172)))));
+}
+fn cos1(x: f32) f32 { return sin1(x + 1.5707963267948966); }
+fn sign1(x: f32) f32 { return if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else x; }
+fn tanh1(x: f32) f32 { return 1.0 - 2.0 * recip(exp1(2.0 * x) + 1.0); }
 fn gelu1(x: f32) f32 {
   const y = 1.5957691216057308 * x * (1.0 + 0.044715 * x * x);
   return x * recip(1.0 + exp1(-y));

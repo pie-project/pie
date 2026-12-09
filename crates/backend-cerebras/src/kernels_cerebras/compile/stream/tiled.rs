@@ -28,21 +28,46 @@ pub struct TVal {
     pub round: bool,
 }
 
+impl TOp {
+    /// A convolution's halo, rows and columns a side: the larger of its front and back pads.
+    #[must_use]
+    pub fn halo(&self) -> (u32, u32) {
+        match self {
+            TOp::Conv {
+                kh,
+                kw,
+                ph,
+                pw,
+                dh,
+                dw,
+                ..
+            } => ((*ph).max(dh * (kh - 1) - ph), (*pw).max(dw * (kw - 1) - pw)),
+            _ => (0, 0),
+        }
+    }
+}
+
 /// One op over the whole image.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum TOp {
     /// A host value written into its slot.
     In(ValueId),
-    /// A convolution of `k x k` taps (1 or 3, stride 1, "same" padding) or a matmul (`k` 1).
+    /// A convolution of `kh x kw` taps (at most 7 a side, stride 1, its grid kept: `ph`, `pw`
+    /// its front padding, `dh`, `dw` its dilation) or a matmul (1 x 1).
     Conv {
         node: u32,
         x: ValueId,
         y: ValueId,
         w: ValueId,
         bias: Option<ValueId>,
-        k: u32,
+        kh: u32,
+        kw: u32,
         cin: u32,
         cout: u32,
+        ph: u32,
+        pw: u32,
+        dh: u32,
+        dw: u32,
     },
     /// A group norm; its apply the printed region `reg`.
     Norm {
@@ -173,6 +198,10 @@ struct L<'t> {
     regs: Vec<TReg>,
     hostv: Vec<ValueId>,
     next: u32,
+    /// A sequence's grid (frames along t alone) laid along w: each grid and convolution turned.
+    temporal: bool,
+    /// The clip (turned with a sequence's grid): a voxel input's grid.
+    clip: [u32; 3],
 }
 
 fn refuse(t: &Trace, at: usize, why: impl std::fmt::Display) -> String {
@@ -208,7 +237,7 @@ impl L<'_> {
             Def::Input(poem_ir::RuntimeInput::Guest {
                 axis: poem_ir::InputAxis::Voxel,
                 ..
-            }) => Err(format!("value %{}: a voxel input the host keeps", v.0)),
+            }) => Ok(self.clip),
             Def::Op(n) => {
                 let op = &self.t.nodes[*n as usize].op;
                 match op {
@@ -354,27 +383,43 @@ impl L<'_> {
                 y,
                 ..
             }) => {
-                if *causal_t || *depthwise || cache.is_some() || *dilation != [1, 1, 1] {
-                    return Err(refuse(
-                        t,
-                        at,
-                        "a causal, depthwise, dilated or cached convolution",
-                    ));
+                // (a sequence's frames along w: its taps, strides and paddings turned too)
+                let turn = |a: [u32; 3]| if self.temporal { [a[1], a[2], a[0]] } else { a };
+                let (k, stride, pad, pad_back, dilation) = (
+                    &turn(*k),
+                    &turn(*stride),
+                    &turn(*pad),
+                    &turn(*pad_back),
+                    &turn(*dilation),
+                );
+                // (a causal conv's padding all in front: kept as its grid says)
+                let _ = (causal_t, pad_back);
+                if *depthwise || cache.is_some() {
+                    return Err(refuse(t, at, "a depthwise or cached convolution"));
                 }
-                let kk = match (k, stride, pad, pad_back) {
-                    ([1, 1, 1], [1, 1, 1], [0, 0, 0], [0, 0, 0]) => 1,
-                    ([1, 3, 3], [1, 1, 1], [0, 1, 1], [0, 1, 1]) => 3,
+                // (at most 7 taps a side, stride 1, the grid kept: each side's front pad at most
+                // its dilated span, the rest of the span behind)
+                let fits = |k: u32, d: u32, p: u32| {
+                    (1..=7).contains(&k) && d >= 1 && d < 256 && p <= d * (k - 1)
+                };
+                let (kh, kw) = match (k, stride, dilation, pad) {
+                    ([1, kh, kw], [1, 1, 1], [_, dh, dw], [0, ph, pw])
+                        if fits(*kh, *dh, *ph) && fits(*kw, *dw, *pw) =>
+                    {
+                        (*kh, *kw)
+                    }
                     _ => {
                         return Err(refuse(
                             t,
                             at,
                             format!(
                                 "a convolution of {k:?} taps, stride {stride:?}, padding {pad:?} / {pad_back:?}: \
-                                 1 x 1 or 3 x 3 \"same\" at stride 1 alone"
+                                 kh x kw taps (at most 7) at stride 1 alone"
                             ),
                         ));
                     }
                 };
+                let (ph, pw, dh, dw) = (pad[1], pad[2], dilation[1], dilation[2]);
                 self.avail(*x)?;
                 let grid = self.grid_of(*y)?;
                 if self.vals[x].grid != grid {
@@ -388,9 +433,14 @@ impl L<'_> {
                     y: *y,
                     w: *w,
                     bias: *bias,
-                    k: kk,
+                    kh,
+                    kw,
                     cin,
                     cout,
+                    ph,
+                    pw,
+                    dh,
+                    dw,
                 });
                 Ok(())
             }
@@ -413,9 +463,14 @@ impl L<'_> {
                     y: *y,
                     w: *w,
                     bias: None,
-                    k: 1,
+                    kh: 1,
+                    kw: 1,
                     cin,
                     cout,
+                    ph: 0,
+                    pw: 0,
+                    dh: 1,
+                    dw: 1,
                 });
                 Ok(())
             }
@@ -583,9 +638,22 @@ impl L<'_> {
 /// `trace`'s grid `reading` on `clip`, lowered into ops (no placement yet).
 #[allow(clippy::too_many_lines)]
 pub fn lower(trace: &Trace, reading: &str, clip: [u32; 3], round16: bool) -> R<TileProgram> {
-    let pre = grid::prelude(trace, reading, clip)?;
+    let mut pre = grid::prelude(trace, reading, clip)?;
+    // a sequence's grid ([T, 1, 1]) laid along w
+    let temporal = clip[0] > 1 && clip[1] == 1 && clip[2] == 1;
+    if temporal {
+        for g in pre.grids.values_mut() {
+            *g = [g[1], g[2], g[0]];
+        }
+    }
     let word = pre.word;
     let mut l = L {
+        temporal,
+        clip: if temporal {
+            [clip[1], clip[2], clip[0]]
+        } else {
+            clip
+        },
         t: trace,
         pre,
         vals: BTreeMap::new(),
@@ -595,6 +663,7 @@ pub fn lower(trace: &Trace, reading: &str, clip: [u32; 3], round16: bool) -> R<T
         next: trace.values.len() as u32,
     };
     let mut pending: Vec<u32> = Vec::new();
+    let mut carried: Vec<u32> = Vec::new();
     for (at, n) in trace.nodes.iter().enumerate() {
         if !l.pre.runs[at] || l.pre.host[at] {
             continue;
@@ -603,11 +672,11 @@ pub fn lower(trace: &Trace, reading: &str, clip: [u32; 3], round16: bool) -> R<T
             pending.push(at as u32);
             continue;
         }
-        let run = std::mem::take(&mut pending);
+        let run = grid::with_carried(trace, &mut carried, std::mem::take(&mut pending));
         l.run(&run)?;
         l.node(at)?;
     }
-    let run = std::mem::take(&mut pending);
+    let run = grid::with_carried(trace, &mut carried, std::mem::take(&mut pending));
     l.run(&run)?;
     let mut outs = Vec::new();
     for o in &trace.outputs {
@@ -691,6 +760,7 @@ fn print_regions(p: &mut TileProgram) -> R<()> {
                 round16: p.round16,
                 rope_lv: 1,
                 rope_bits: 3,
+                rope_frac: false,
                 straddle: false,
                 columns: None,
                 dup: 1,
@@ -829,16 +899,17 @@ impl TileProgram {
             TOp::Conv {
                 w,
                 bias,
-                k,
+                kh,
+                kw,
                 cin,
                 cout,
                 ..
             } => {
                 let (kb, kc) = (self.kb[i], self.kc[i]);
-                let full = k * k * cin;
+                let full = kh * kw * cin;
                 let mut s = Vec::new();
                 for ch in 0..cin / kc {
-                    for t in 0..k * k {
+                    for t in 0..kh * kw {
                         for b in 0..kc / kb {
                             for r in 0..kb {
                                 s.push([
@@ -965,7 +1036,7 @@ pub fn place_with(
     let mut wb = 1u32;
     for i in 0..p.ops.len() {
         if let TOp::Conv { cin, cout, .. } = p.ops[i] {
-            let k3 = matches!(p.ops[i], TOp::Conv { k: 3, .. });
+            let k3 = matches!(p.ops[i], TOp::Conv { kh, kw, .. } if kh * kw > 1);
             let mut kc = cin.min(kc_most);
             while kc > 1 && (!cin.is_multiple_of(kc) || (k3 && kc % 2 != 0)) {
                 kc -= 1;
@@ -987,10 +1058,24 @@ pub fn place_with(
         }
     }
     p.wb = wb;
+    // a halo a neighbour's pixels alone: its radius at most the tile's side where it has a
+    // neighbour that way
+    for (i, op) in p.ops.iter().enumerate() {
+        if let TOp::Conv { x, kh, kw, .. } = op {
+            let l = p.lay_of(*x);
+            let (rh, rw) = op.halo();
+            if (l.nrb > 1 && rh > l.th) || (l.ncb > 1 && rw > l.tw) {
+                return Err(format!(
+                    "op {i}: a {kh} x {kw} convolution's halo ({rh} x {rw}) past its {} x {} tile",
+                    l.th, l.tw
+                ));
+            }
+        }
+    }
     // halos and keys go two 16-bit values a wavelet
     for (i, op) in p.ops.iter().enumerate() {
         let w = match op {
-            TOp::Conv { k: 3, cin, .. } => *cin,
+            TOp::Conv { kh, kw, cin, .. } if kh * kw > 1 => *cin,
             TOp::Attend { q, .. } => p.vals[q].width,
             _ => 0,
         };
@@ -1005,11 +1090,14 @@ pub fn place_with(
     let mut hx = 2u32;
     for i in 0..p.ops.len() {
         match &p.ops[i] {
-            TOp::Conv { x, y, k, cin, .. } => {
+            TOp::Conv {
+                x, y, kh, kw, cin, ..
+            } => {
                 let l = p.lay_of(*x);
                 let kc = p.kc[i];
-                let n = if *k == 3 {
-                    (l.th + 2) * (l.tw + 2) * kc
+                let (rh, rw) = p.ops[i].halo();
+                let n = if kh * kw > 1 {
+                    (l.th + 2 * rh) * (l.tw + 2 * rw) * kc
                 } else {
                     l.px() * kc
                 };
@@ -1455,22 +1543,28 @@ pub fn emulate(p: &TileProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
             TOp::Conv {
                 x,
                 y,
-                k,
+                kh,
+                kw,
                 cin,
                 cout,
                 bias,
+                ph,
+                pw,
+                dh,
+                dw,
                 ..
             } => {
                 let [_, h, w] = p.vals[y].grid;
                 let (h, w) = (h as usize, w as usize);
-                let (cin, cout, k) = (*cin as usize, *cout as usize, *k as usize);
+                let (cin, cout, kh, kw) =
+                    (*cin as usize, *cout as usize, *kh as usize, *kw as usize);
                 let xs: Vec<f32> = vals[&x.0].iter().map(|&a| b16(a)).collect();
                 let (kb, kc) = (p.kb[i] as usize, p.kc[i] as usize);
                 let mut acc = vec![0f32; h * w * cout];
-                for (ch, t) in (0..cin / kc).flat_map(|ch| (0..k * k).map(move |t| (ch, t))) {
+                for (ch, t) in (0..cin / kc).flat_map(|ch| (0..kh * kw).map(move |t| (ch, t))) {
                     let (dy, dx) = (
-                        (t / k) as i64 - (k / 2) as i64,
-                        (t % k) as i64 - (k / 2) as i64,
+                        ((t / kw) * *dh as usize) as i64 - i64::from(*ph),
+                        ((t % kw) * *dw as usize) as i64 - i64::from(*pw),
                     );
                     for b in (0..kc / kb).map(|b| ch * (kc / kb) + b) {
                         let n = kb * cout;

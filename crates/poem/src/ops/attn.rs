@@ -705,6 +705,18 @@ pub fn dense(
     sm_scale: f32,
 ) -> Value {
     let r = q.rec();
+    // (the wafer's attention over a row space's segments is the ragged one: a dense attention
+    // over one row space, its segments each side's, is it unmasked)
+    if r.platform() == poem_ir::Platform::Cerebras
+        && q.rows() == k.rows()
+        && k.rows() == v.rows()
+        && k.width() == v.width()
+        && head_dim > 0
+        && q.width().is_multiple_of(u64::from(head_dim))
+        && k.width().is_multiple_of(u64::from(head_dim))
+    {
+        return ragged(q, k, v, segments, segments, head_dim, sm_scale, RaggedMask::None);
+    }
     let o = r.fresh(q.ty().clone());
     r.push(
         Attn::Dense {

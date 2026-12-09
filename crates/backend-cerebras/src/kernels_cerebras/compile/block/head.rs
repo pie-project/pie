@@ -22,6 +22,46 @@ type R<T> = Result<T, String>;
 pub const HEAD_RELAY: Class = Class::new("HN");
 pub const HEAD_COL_CAST: Class = Class::new("HM");
 pub const HEAD_ROW_WORD: Class = Class::new("HR3");
+/// The last unit's CX rows east into the head where the unit before it sits in another column
+/// ([`across`]): a class of its own, not the units' [`HANDOFF_ACROSS`], since that unit
+/// hands x across into the last unit's CX on it, and one colour cannot both arrive at and
+/// leave a PE.
+pub const HEAD_ACROSS: Class = Class::new("HH");
+/// Notes a head PE whose x arrives on [`HEAD_ACROSS`] (not [`HANDOFF_ACROSS`]).
+pub const VIA: NoteKey = NoteKey("head_via");
+pub const VIA_HEAD_ACROSS: u32 = 1;
+
+/// The class of the last unit's x east into the head: [`HANDOFF_ACROSS`], unless the unit
+/// before it hands x across on that class into its CX: then [`HEAD_ACROSS`] where the plan asks
+/// ([`Plan::head_across`]), else refused (the two would clash at every CX row: refused here, not
+/// after the whole fabric is laid).
+pub fn across(plan: &Plan, floor: &Floor) -> R<Class> {
+    let n = floor.units.len();
+    if n < 2 || floor.units[n - 2].origin().x == floor.units[n - 1].origin().x {
+        return Ok(HANDOFF_ACROSS);
+    }
+    if plan.head_across {
+        Ok(HEAD_ACROSS)
+    } else {
+        Err("head: the unit before the last hands x across into the CX the head's x leaves (HH)".into())
+    }
+}
+
+/// The path of the last unit's x from `xa` east along row `y` into the head PE at `hx`,
+/// on [`across`]'s class (noted [`VIA`] where it is [`HEAD_ACROSS`]).
+pub fn x_in(plan: &Plan, floor: &Floor, xa: u32, hx: u32, y: u32, w: &mut Wiring) -> R<()> {
+    let class = across(plan, floor)?;
+    w.path(Path {
+        pts: (xa..=hx).map(|x| Coord::new(x, y)).collect(),
+        class,
+        send: X_OUT,
+        recv: HEAD_IN,
+    });
+    if class == HEAD_ACROSS {
+        w.note(Coord::new(hx, y), VIA, VIA_HEAD_ACROSS);
+    }
+    Ok(())
+}
 
 /// The head row reduction a head PE is a member of, its control PE the root.
 pub const HEAD_ROW_REDUCE: Slot = Slot::reduce("head_row", true);
@@ -37,7 +77,12 @@ pub const ROLE: NoteKey = NoteKey("head_in");
 pub const ROLE_RELAY: u32 = 1;
 pub const ROLE_SOURCE: u32 = 2;
 
-pub const COLOURS: &[(Class, u8)] = &[(HEAD_RELAY, 4), (HEAD_COL_CAST, 6), (HEAD_ROW_WORD, 3)];
+pub const COLOURS: &[(Class, u8)] = &[
+    (HEAD_RELAY, 4),
+    (HEAD_COL_CAST, 6),
+    (HEAD_ROW_WORD, 3),
+    (HEAD_ACROSS, 13),
+];
 
 /// The head east of the units, fed two CX rows a column.
 pub struct HeadEast {
@@ -101,11 +146,11 @@ pub fn head_rows(plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
 }
 
 /// The last unit's x into the head: head column `c` takes CX rows `2c` and `2c + 1` of the last
-/// unit. Each CX row's path east into its head column ([`HANDOFF_ACROSS`]; [`X_OUT`] at CX,
+/// unit. Each CX row's path east into its head column ([`x_in`]; [`X_OUT`] at CX,
 /// [`HEAD_IN`] at the head PE); the odd row's head PE relays north to the even row's
 /// ([`HEAD_RELAY`]; [`HEAD_IN`] -> [`HEAD_RELAY_IN`]); the even row's head PE multicasts the
 /// column ([`HEAD_COL_CAST`], [`HEAD_CAST`]). Notes [`ROLE`]. Wants head columns = CX rows / 2.
-pub fn head_input(_plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
+pub fn head_input(plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
     let hb = &floor.head;
     let ul = floor.units.last().ok_or("wiring: no units")?;
     if hb.cols() * 2 != ul.rows() {
@@ -115,12 +160,7 @@ pub fn head_input(_plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
     for r in 0..ul.rows() {
         let y = ul.row_y(r);
         let hx = hb.col_x(r / 2);
-        w.path(Path {
-            pts: (xa..=hx).map(|x| Coord::new(x, y)).collect(),
-            class: HANDOFF_ACROSS,
-            send: X_OUT,
-            recv: HEAD_IN,
-        });
+        x_in(plan, floor, xa, hx, y, w)?;
         if r % 2 == 1 {
             w.note(Coord::new(hx, y), ROLE, ROLE_RELAY);
             w.path(Path {

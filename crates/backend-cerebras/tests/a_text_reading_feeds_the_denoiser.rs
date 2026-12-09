@@ -150,6 +150,7 @@ fn text_pass(engine: &mut backend_cerebras::CerebrasEngine, tokens: &[u32]) -> V
                 capacity: decl.capacity.max(1),
                 extern_name: Vec::new(),
                 slots: Vec::new(),
+                chunks: None,
             })
             .expect("a channel registers");
         channels.push(id);

@@ -706,4 +706,36 @@ mod tests {
         );
         assert_eq!(narrow(1.5), 1.5);
     }
+
+    /// The tables compose as ops/rope.csl does (every level, a 0 digit too): a position's cos /
+    /// sin come out `scale0` times its own, so a cos / sin scale rides on level 0 alone.
+    #[test]
+    fn rope_tables_compose_to_the_scaled_rotation() {
+        use super::super::spec::{Elem, Rope};
+        let (levels, radix, scale) = (3usize, 8usize, 1.190_238_1f64);
+        let freqs = vec![0.9f64, 0.031, 1e-4];
+        let r = Rope {
+            freqs: vec![vec![freqs.clone()]],
+            levels,
+            radix,
+            scale0: scale,
+        };
+        let np = freqs.len();
+        let mut a = vec![0f32; levels * radix * 2 * np];
+        super::rope(Elem::F32, &r, &mut a).unwrap();
+        for p in [0usize, 1, 7, 8, 63, 64, 300, 511] {
+            for (j, &f) in freqs.iter().enumerate() {
+                let (mut c, mut s) = (1f64, 0f64);
+                for lv in 0..levels {
+                    let d = (p >> (3 * (levels - 1 - lv))) & (radix - 1);
+                    let o = (lv * radix + d) * 2 * np + j;
+                    let (c2, s2) = (f64::from(a[o]), f64::from(a[o + np]));
+                    (c, s) = (c * c2 - s * s2, s * c2 + c * s2);
+                }
+                let ang = p as f64 * f;
+                assert!((c - scale * ang.cos()).abs() < 1e-5, "cos at {p}, pair {j}");
+                assert!((s - scale * ang.sin()).abs() < 1e-5, "sin at {p}, pair {j}");
+            }
+        }
+    }
 }

@@ -160,8 +160,8 @@ fn field(h: &str, key: &str) -> Option<String> {
     Some(rest[..end].trim().to_string())
 }
 
-/// A little-endian u32 npy of `shape` (version 1.0 header, padded to 64 bytes).
-pub fn u32_bytes(shape: &[usize], data: &[u32]) -> Vec<u8> {
+/// A little-endian u32 npy's header for `shape` (version 1.0, padded to 64 bytes).
+fn u32_header(shape: &[usize]) -> Vec<u8> {
     let dims = shape
         .iter()
         .map(|d| d.to_string())
@@ -171,14 +171,41 @@ pub fn u32_bytes(shape: &[usize], data: &[u32]) -> Vec<u8> {
     let total = 10 + h.len() + 1;
     h.push_str(&" ".repeat(total.next_multiple_of(64) - total));
     h.push('\n');
-    let mut b = Vec::with_capacity(10 + h.len() + data.len() * 4);
+    let mut b = Vec::with_capacity(10 + h.len());
     b.extend_from_slice(b"\x93NUMPY\x01\x00");
     b.extend_from_slice(&(h.len() as u16).to_le_bytes());
     b.extend_from_slice(h.as_bytes());
+    b
+}
+
+/// A little-endian u32 npy of `shape` (version 1.0 header, padded to 64 bytes).
+pub fn u32_bytes(shape: &[usize], data: &[u32]) -> Vec<u8> {
+    let mut b = u32_header(shape);
+    b.reserve(data.len() * 4);
     for w in data {
         b.extend_from_slice(&w.to_le_bytes());
     }
     b
+}
+
+/// Writes a u32 npy of `shape` to `path` from `parts` in order, as [`u32_bytes`] lays it,
+/// through a buffer (a stream's statics run to gigabytes: never whole in memory).
+pub fn write_u32_parts<'a>(
+    path: &Path,
+    shape: &[usize],
+    parts: impl IntoIterator<Item = &'a [u32]>,
+) -> R<()> {
+    use std::io::Write;
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, File::create(path).map_err(at)?);
+    f.write_all(&u32_header(shape)).map_err(at)?;
+    let mut buf: Vec<u8> = Vec::new();
+    for p in parts {
+        buf.clear();
+        buf.extend(p.iter().flat_map(|w| w.to_le_bytes()));
+        f.write_all(&buf).map_err(at)?;
+    }
+    f.flush().map_err(at)
 }
 
 /// A little-endian f32 npy of `shape`, as [`u32_bytes`] lays it.
@@ -193,7 +220,7 @@ pub fn f32_bytes(shape: &[usize], data: &[f32]) -> Vec<u8> {
 
 /// Writes [`u32_bytes`] to `path`.
 pub fn write_u32(path: &Path, shape: &[usize], data: &[u32]) -> R<()> {
-    std::fs::write(path, u32_bytes(shape, data)).map_err(|e| format!("{}: {e}", path.display()))
+    write_u32_parts(path, shape, data.chunks(1 << 18))
 }
 
 /// Writes [`f32_bytes`] to `path`.
@@ -246,6 +273,19 @@ mod tests {
         let mut out = Vec::new();
         npy.words(5, 10, &mut out).unwrap();
         assert_eq!(out, data[5..15]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A u32 npy written from parts is the bytes [`u32_bytes`] lays out for the whole.
+    #[test]
+    fn u32_npy_from_parts_is_the_whole() {
+        let data: Vec<u32> = (0..1000).map(|i| i * 2_654_435_761u32.wrapping_mul(i)).collect();
+        let path = std::env::temp_dir().join(format!("npy-parts-{}.npy", std::process::id()));
+        write_u32_parts(&path, &[125, 8], [&data[..3], &data[3..3], &data[3..640], &data[640..]])
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), u32_bytes(&[125, 8], &data));
+        write_u32(&path, &[1000], &data).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), u32_bytes(&[1000], &data));
         let _ = std::fs::remove_file(&path);
     }
 }

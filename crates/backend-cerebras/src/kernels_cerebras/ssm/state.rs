@@ -192,6 +192,7 @@ impl UnitKernel for State {
                     }),
                     sink: None,
                     kv_rep: 1,
+                    bias: None,
                 });
                 steps.push(Step::Store { q, k, v });
                 let raw = msynth(mn, MK::Raw);
@@ -373,6 +374,7 @@ impl UnitKernel for State {
                         }),
                         sink: None,
                         kv_rep: 1,
+                        bias: None,
                     });
                     steps.push(Step::Store { q, k, v });
                     sides.insert(*y, Side::Col);
@@ -460,6 +462,7 @@ impl UnitKernel for State {
                     }),
                     sink: None,
                     kv_rep: 1,
+                    bias: None,
                 });
                 steps.push(Step::Store { q, k, v });
                 sides.insert(*y, Side::Col);

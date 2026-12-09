@@ -8,7 +8,8 @@
 //
 // Params: pe, math, NL (attention layers on the unit), NQA (reduction words before ssq), Qh, Dc,
 // NROT, RLV / RBITS, GATE (1: q_proj carries the output gate), ATTV (1: o / l, gate as vector
-// ops), ATTL, ROPEP (1: the next position's tables after the multicast).
+// ops), ATTL, ROPEP (1: the next position's tables after the multicast), QB (1: the q / k / v
+// biases, qb [layer][Qh Dc | Dc | Dc], added after the rms scale).
 param pe: imported_module;
 param math: imported_module;
 param NL: u16;
@@ -22,11 +23,13 @@ param GATE: u16 = 1;
 param ATTV: u16 = 1;
 param ATTL: u16 = 2;
 param ROPEP: u16 = 1;
+param QB: u16 = 0;
 
 fn mx(a: u16, b: u16) u16 { return if (a > b) a else b; }
 const QD: u16 = Qh * Dc;
 const KO: u16 = (1 + GATE) * Qh * Dc;      // k's offset in the reduction (after q and the gate)
 var qkw = @zeros([if (NL > 0) NL * (Qh * Dc + Dc) else 1]f32);
+var qb = @zeros([if (NL > 0 and QB == 1) NL * (Qh * Dc + 2 * Dc) else 1]f32);
 const RB: u16 = 1 << RBITS;
 var rot = @zeros([if (NL > 0) RLV * RB * 2 * NROT else 1]f32);
 var gate = @zeros([if (NL > 0 and GATE == 1) Qh * Dc else 1]f32);
@@ -54,6 +57,13 @@ fn layer(a: u16) void {
   pe.stamp(1 + 6 * pe.cl + 0);
   const rr = math.rsqrt(pe.t[NQA] / pe.HID + pe.EPS);
   @fmuls(pe.tv(0, NQA), pe.tv(0, NQA), rr);
+  if (QB == 1) {
+    // the column's q, k and v biases (before the sums of squares: the q / k norms see them)
+    const bd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{QD} -> qb[i] });
+    const qbb = a * (QD + 2 * Dc);
+    @fadds(pe.tv(0, QD), pe.tv(0, QD), @set_dsd_length(@increment_dsd_offset(bd, @as(i16, qbb), f32), QD));
+    @fadds(pe.tv(KO, 2 * Dc), pe.tv(KO, 2 * Dc), @set_dsd_length(@increment_dsd_offset(bd, @as(i16, qbb + QD), f32), 2 * Dc));
+  }
   const qkb = a * (QD + Dc);
   // the raw q / k sums of squares a head (the weight PEs' segment all-reduce completes them)
   var h: u16 = 0;

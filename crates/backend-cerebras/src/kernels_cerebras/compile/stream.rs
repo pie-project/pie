@@ -4,7 +4,7 @@
 //! no stream kernel takes is refused by name; nothing is dropped.
 
 use poem_compiler::spatial::layer::stream::{self as program, RowClass, StreamProgram};
-use poem_ir::{Attn, Elemwise, Linear, NormAxis, Operation, RaggedMask, RopeForm, Trace};
+use poem_ir::{Attn, Elemwise, Linear, NormAxis, Operation, RopeForm, Trace};
 use serde::Serialize;
 
 use crate::kernels_cerebras::compile::plan::Act;
@@ -68,6 +68,78 @@ pub struct StreamShape {
     pub cache: Option<u32>,
 }
 
+/// `trace` with the nodes `reading` runs for nothing given a guard that never holds: a node its
+/// guard holds for (in some row class of the reading) whose results no node it runs reads, the
+/// trace's outputs and a merge's arms aside (a text encoder's bias table, unguarded, in an image
+/// decoder's reading). Nodes of no result stay.
+#[must_use]
+pub fn pruned(trace: &Trace, reading: &str) -> Trace {
+    use poem_ir::{Def, Guard, Operands};
+    let mut words: Vec<u64> = program::classes(trace, reading, 1)
+        .iter()
+        .map(|c| c.word)
+        .collect();
+    words.push(
+        trace
+            .facts
+            .word(&poem_ir::Request::new(0, false).switched("reading", reading)),
+    );
+    let n = trace.nodes.len();
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); trace.values.len()];
+    let mut ins = Vec::new();
+    for (at, node) in trace.nodes.iter().enumerate() {
+        ins.clear();
+        node.op.inputs(&mut ins);
+        for v in &ins {
+            if let Some(r) = readers.get_mut(v.0 as usize) {
+                r.push(at);
+            }
+        }
+    }
+    let mut kept = vec![false; trace.values.len()];
+    for o in &trace.outputs {
+        if let Some(k) = kept.get_mut(o.value.0 as usize) {
+            *k = true;
+        }
+    }
+    for d in &trace.values {
+        if let Def::Merge(arms) = &d.def {
+            for (a, _) in arms {
+                if let Some(k) = kept.get_mut(a.0 as usize) {
+                    *k = true;
+                }
+            }
+        }
+    }
+    let mut run: Vec<bool> = trace
+        .nodes
+        .iter()
+        .map(|nd| words.iter().any(|&w| nd.guard.holds(w)))
+        .collect();
+    let mut outs = Vec::new();
+    for at in (0..n).rev() {
+        if !run[at] {
+            continue;
+        }
+        outs.clear();
+        trace.nodes[at].op.outputs(&mut outs);
+        run[at] = outs.is_empty()
+            || outs.iter().any(|v| {
+                kept.get(v.0 as usize).copied().unwrap_or(true)
+                    || readers
+                        .get(v.0 as usize)
+                        .is_some_and(|r| r.iter().any(|&m| run[m]))
+            });
+    }
+    let mut t = trace.clone();
+    for (at, node) in t.nodes.iter_mut().enumerate() {
+        if !run[at] && words.iter().any(|&w| node.guard.holds(w)) {
+            node.guard = !Guard::Always;
+        }
+    }
+    t
+}
+
 /// The shape of `trace`'s `reading` over a step of `classes`' rows: its stream program, and the
 /// params of what it runs. A node the program runs whose params no stream kernel takes is refused
 /// by name.
@@ -99,18 +171,12 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
         }
         match &node.op {
             Operation::Attn(Attn::Ragged {
-                mask,
                 head_dim,
                 kv_heads,
                 sm_scale,
                 q,
                 ..
             }) => {
-                if matches!(mask, RaggedMask::RelativeBias { .. }) {
-                    return Err(refuse(
-                        "attn.ragged under a relative bias: no stream attention adds one".into(),
-                    ));
-                }
                 let width = width_of(trace, *q);
                 let spec = JointSpec {
                     q_heads: width / (*head_dim).max(1),
@@ -130,11 +196,12 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
                 causal,
                 ..
             }) => {
-                if *causal && classes.len() > 1 {
+                // (an encoder-decoder's memory rows run no self-attention: its tokens' alone)
+                let over = classes.iter().filter(|c| node.guard.holds(c.word)).count();
+                if *causal && over > 1 {
                     return Err(refuse(format!(
-                        "attn.paged, causal, over {} row classes: the stream's causal mask is \
-                         one request's",
-                        classes.len()
+                        "attn.paged, causal, over {over} row classes: the stream's causal mask is \
+                         one request's"
                     )));
                 }
                 let spec = JointSpec {
@@ -268,6 +335,8 @@ pub fn compile(
     out: &std::path::Path,
     gold: Option<&std::path::Path>,
 ) -> R<build::Program> {
+    let pr = pruned(trace, &o.reading);
+    let trace = &pr;
     let s = shape(
         trace,
         &o.reading,
@@ -396,6 +465,8 @@ pub fn compile_decode(
 /// in: a stream reading's units ([`compile`]), or a grid reading ([`compile_grid`], on the clip
 /// `o.rows` token rows make: [`grid::clip_of`]). Returns its fabric's size.
 pub fn compile_reading(trace: &Trace, o: &Options, out: &std::path::Path) -> R<(u32, u32)> {
+    let pr = pruned(trace, &o.reading);
+    let trace = &pr;
     if grid::is_grid(trace, &o.reading) {
         let clip = grid::clip_of(trace, &o.reading, o.rows);
         return compile_grid(trace, &o.reading, clip, o.round16, out);
@@ -416,6 +487,8 @@ pub fn compile_whole(
     class_rows: &[(String, u32)],
     out: &std::path::Path,
 ) -> R<(u32, u32)> {
+    let pr = pruned(trace, &o.reading);
+    let trace = &pr;
     let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
     let st = shape(
         trace,
@@ -497,6 +570,8 @@ pub struct Point {
 /// `o.rows` voxels make), each regime at each shape its compiler builds, less those another is
 /// no larger than and no dearer than; or why none is.
 pub fn points(trace: &Trace, o: &Options, class_rows: &[(String, u32)]) -> R<Vec<Point>> {
+    let pr = pruned(trace, &o.reading);
+    let trace = &pr;
     let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
     let mut all: Vec<Point> = Vec::new();
     let mut why: Vec<String> = Vec::new();
@@ -545,7 +620,8 @@ pub fn points(trace: &Trace, o: &Options, class_rows: &[(String, u32)]) -> R<Vec
             Err(e) => why.push(e),
         }
         for batch in 1..=BATCH_MOST {
-            match gemm::candidates(trace, o, class_rows, None, (b.w, b.h), batch) {
+            let got = gemm::candidates(trace, o, class_rows, None, (b.w, b.h), batch);
+            match got {
                 Ok((v, w)) => {
                     if v.is_empty() && !w.is_empty() {
                         why.push(w);
@@ -577,6 +653,36 @@ pub fn points(trace: &Trace, o: &Options, class_rows: &[(String, u32)]) -> R<Vec
     Ok(kept)
 }
 
+/// The stream regime's program within `bounds` (a reading that is no grid), as a point.
+fn stream_point(
+    trace: &Trace,
+    o: &Options,
+    class_rows: &[(String, u32)],
+    bounds: crate::kernels_cerebras::compile::floorplan::stream::Bounds,
+) -> Option<Point> {
+    let pr = pruned(trace, &o.reading);
+    let trace = &pr;
+    if grid::is_grid(trace, &o.reading) {
+        return None;
+    }
+    let s = shape(
+        trace,
+        &o.reading,
+        &with_rows(program::classes(trace, &o.reading, o.rows), class_rows),
+    )
+    .ok()?;
+    let p = build::program_py(
+        trace, s, o.round16, o.upto, &o.taps, None, None, None, false, bounds,
+    )
+    .ok()?;
+    Some(Point {
+        regime: Regime::Stream,
+        w: p.stream.w,
+        h: p.stream.h,
+        cycles: crate::kernels_cerebras::compile::cost::stream::expected(&p),
+    })
+}
+
 /// The points no other is as small as and as cheap as (the cheaper on a tie), cheapest first.
 fn pareto(mut all: Vec<Point>) -> Vec<Point> {
     all.sort_by(|a, b| a.cycles.total_cmp(&b.cycles));
@@ -597,6 +703,8 @@ pub fn compile_point(
     point: &Point,
     out: &std::path::Path,
 ) -> R<(u32, u32)> {
+    let pr = pruned(trace, &o.reading);
+    let trace = &pr;
     let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
     match &point.regime {
         Regime::Stream => {
@@ -605,8 +713,13 @@ pub fn compile_point(
                 &o.reading,
                 &with_rows(program::classes(trace, &o.reading, o.rows), class_rows),
             )?;
+            // (within the point's own size: the program it was, a narrowed one's too)
+            let within = crate::kernels_cerebras::compile::floorplan::stream::Bounds {
+                w: point.w.min(b.w),
+                h: point.h.min(b.h),
+            };
             let p = build::program_py(
-                trace, s, o.round16, o.upto, &o.taps, None, None, None, false, b,
+                trace, s, o.round16, o.upto, &o.taps, None, None, None, false, within,
             )?;
             write_stream(&p, o, out, None)?;
             Ok((p.stream.w, p.stream.h))
@@ -650,25 +763,64 @@ pub fn compile_point(
 /// together; `fit` gives the rows a combination falls short by where it does not. Returns
 /// the chosen point of each reading, or the nearest miss by name.
 pub fn choose(readings: &[(String, Vec<Point>, f64)], fit: &Fit) -> R<Vec<usize>> {
-    let mut combos: Vec<(f64, Vec<usize>)> = vec![(0.0, Vec::new())];
-    for (_, pts, runs) in readings {
-        let mut next = Vec::with_capacity(combos.len() * pts.len());
-        for (c, at) in &combos {
-            for (i, p) in pts.iter().enumerate() {
-                let mut a = at.clone();
-                a.push(i);
-                next.push((c + runs * p.cycles, a));
-            }
-        }
-        combos = next;
+    // each reading's points by their cost, cheapest first
+    let order: Vec<Vec<usize>> = readings
+        .iter()
+        .map(|(_, pts, runs)| {
+            let mut o: Vec<usize> = (0..pts.len()).collect();
+            o.sort_by(|&x, &y| (runs * pts[x].cycles).total_cmp(&(runs * pts[y].cycles)));
+            o
+        })
+        .collect();
+    if order.iter().any(Vec::is_empty) {
+        return Err("no reading to place".into());
     }
-    combos.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let cost = |ranks: &[usize]| -> f64 {
+        readings
+            .iter()
+            .zip(ranks)
+            .zip(&order)
+            .map(|(((_, pts, runs), &r), o)| runs * pts[o[r]].cycles)
+            .sum()
+    };
+    // the combinations cheapest first, lazily: a combination's successors each raise one
+    // reading's rank at or past the last one raised (so each is met once)
+    #[derive(PartialEq)]
+    struct Item(f64, Vec<usize>, usize);
+    impl Eq for Item {}
+    impl PartialOrd for Item {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+    impl Ord for Item {
+        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+            o.0.total_cmp(&self.0)
+        }
+    }
+    const TRIES: usize = 200_000;
+    let mut heap = std::collections::BinaryHeap::new();
+    let zero = vec![0usize; readings.len()];
+    heap.push(Item(cost(&zero), zero, 0));
     let mut nearest: Option<(
         crate::kernels_cerebras::compile::place::pack::Miss,
         f64,
         Vec<usize>,
     )> = None;
-    for (cy, at) in combos {
+    let mut tries = 0usize;
+    while let Some(Item(cy, ranks, last)) = heap.pop() {
+        tries += 1;
+        if tries > TRIES {
+            break;
+        }
+        for j in last..ranks.len() {
+            if ranks[j] + 1 < order[j].len() {
+                let mut r = ranks.clone();
+                r[j] += 1;
+                heap.push(Item(cost(&r), r, j));
+            }
+        }
+        let at: Vec<usize> = ranks.iter().zip(&order).map(|(&r, o)| o[r]).collect();
         let sizes: Vec<(u32, u32)> = readings
             .iter()
             .zip(&at)
@@ -682,6 +834,51 @@ pub fn choose(readings: &[(String, Vec<Point>, f64)], fit: &Fit) -> R<Vec<usize>
                     nearest = Some((miss, cy, at));
                 }
             }
+        }
+    }
+    // none of the cheapest fits: from the cheapest, the readings shrunk one at a time, each the
+    // smaller program costing the fewest cycles for the PEs it gives back, until they fit
+    let area = |(_, pts, _): &(String, Vec<Point>, f64), i: usize| {
+        u64::from(pts[i].w) * u64::from(pts[i].h)
+    };
+    let mut at: Vec<usize> = order.iter().map(|o| o[0]).collect();
+    loop {
+        let sizes: Vec<(u32, u32)> = readings
+            .iter()
+            .zip(&at)
+            .map(|((_, pts, _), &i)| (pts[i].w, pts[i].h))
+            .collect();
+        match fit(&sizes) {
+            Ok(()) => return Ok(at),
+            Err(miss) => {
+                let by = |m: &crate::kernels_cerebras::compile::place::pack::Miss| (m.dy, m.dx);
+                let cy: f64 = readings
+                    .iter()
+                    .zip(&at)
+                    .map(|((_, pts, runs), &i)| runs * pts[i].cycles)
+                    .sum();
+                if nearest.as_ref().is_none_or(|(s, _, _)| by(&miss) < by(s)) {
+                    nearest = Some((miss, cy, at.clone()));
+                }
+            }
+        }
+        let mut best: Option<(f64, usize, usize)> = None;
+        for (j, r) in readings.iter().enumerate() {
+            let (here, a0) = (r.2 * r.1[at[j]].cycles, area(r, at[j]));
+            for i in 0..r.1.len() {
+                let a1 = area(r, i);
+                if a1 >= a0 {
+                    continue;
+                }
+                let per = (r.2 * r.1[i].cycles - here).max(0.0) / (a0 - a1) as f64;
+                if best.is_none_or(|(b, _, _)| per < b) {
+                    best = Some((per, j, i));
+                }
+            }
+        }
+        match best {
+            Some((_, j, i)) => at[j] = i,
+            None => break,
         }
     }
     let Some((miss, cy, at)) = nearest else {
@@ -780,21 +977,65 @@ pub fn compile_together(
             Err(e) => refused.push((w.o.reading.clone(), e)),
         }
     }
-    let readings: Vec<(String, Vec<Point>, f64)> = ok
-        .iter()
-        .map(|(w, p)| (w.o.reading.clone(), p.clone(), w.runs))
-        .collect();
-    if readings.is_empty() {
-        return Ok((Vec::new(), refused));
+    // (a reading whose chosen program does not emit: refused, the rest chosen again)
+    loop {
+        let readings: Vec<(String, Vec<Point>, f64)> = ok
+            .iter()
+            .map(|(w, p)| (w.o.reading.clone(), p.clone(), w.runs))
+            .collect();
+        if readings.is_empty() {
+            return Ok((Vec::new(), refused));
+        }
+        let at = match choose(&readings, &coresident::fits) {
+            Ok(at) => at,
+            Err(e) if ok.len() > 1 => {
+                // (none places together: each stream reading's programs within a part of the
+                // fabric too, slower and smaller)
+                let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
+                let n = u32::try_from(ok.len()).unwrap_or(2);
+                for (w, pts) in &mut ok {
+                    for part in [
+                        crate::kernels_cerebras::compile::floorplan::stream::Bounds {
+                            w: b.w / n,
+                            h: b.h,
+                        },
+                        crate::kernels_cerebras::compile::floorplan::stream::Bounds {
+                            w: b.w,
+                            h: b.h / n,
+                        },
+                    ] {
+                        if let Some(p) = stream_point(trace, &w.o, &w.class_rows, part) {
+                            pts.push(p);
+                        }
+                    }
+                    *pts = pareto(std::mem::take(pts));
+                }
+                let readings: Vec<(String, Vec<Point>, f64)> = ok
+                    .iter()
+                    .map(|(w, p)| (w.o.reading.clone(), p.clone(), w.runs))
+                    .collect();
+                choose(&readings, &coresident::fits).map_err(|_| e)?
+            }
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        let mut failed = None;
+        for (k, ((w, pts), i)) in ok.iter().zip(at).enumerate() {
+            let p = &pts[i];
+            if let Err(e) = compile_point(trace, &w.o, &w.class_rows, p, &dir(&w.o.reading)) {
+                failed = Some((k, e));
+                break;
+            }
+            out.push((w.o.reading.clone(), p.clone()));
+        }
+        match failed {
+            None => return Ok((out, refused)),
+            Some((k, e)) => {
+                let (w, _) = ok.remove(k);
+                refused.push((w.o.reading.clone(), e));
+            }
+        }
     }
-    let at = choose(&readings, &coresident::fits)?;
-    let mut out = Vec::new();
-    for ((w, pts), i) in ok.iter().zip(at) {
-        let p = &pts[i];
-        compile_point(trace, &w.o, &w.class_rows, p, &dir(&w.o.reading))?;
-        out.push((w.o.reading.clone(), p.clone()));
-    }
-    Ok((out, refused))
 }
 
 /// A grid reading's regime, by price: the tiled regime's program ([`tiled`]: the image over the
@@ -807,6 +1048,8 @@ pub fn compile_grid(
     round16: bool,
     out: &std::path::Path,
 ) -> R<(u32, u32)> {
+    let pr = pruned(trace, reading);
+    let trace = &pr;
     let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
     let t = tiled::program(trace, reading, clip, round16, None, Some((b.w, b.h)));
     let g = grid::program(trace, reading, clip, round16);

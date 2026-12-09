@@ -155,6 +155,9 @@ pub struct RopeSpec {
     /// The global layers' rotation where it is not this one (Gemma 4's sliding / global).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global: Option<Box<RopeSpec>>,
+    /// A scale on cos and sin beside YaRN's (LongRoPE's attention factor: Phi-4-mini's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mscale: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -204,10 +207,12 @@ impl RopeSpec {
         }
     }
 
-    /// YaRN's attention factor on cos and sin (1: none).
+    /// The scale on cos and sin: YaRN's attention factor times [`Self::mscale`] (1: none). The
+    /// tables carry it on their first level, whose rotation every position composes.
     pub fn scale(&self) -> f64 {
         self.yarn
             .map_or(1.0, |y| 0.1 * f64::from(y.factor).ln() + 1.0)
+            * self.mscale.map_or(1.0, f64::from)
     }
 }
 
@@ -363,6 +368,11 @@ pub struct Plan {
     /// ([`super::block::eta_sockets`], the preset's `ETA`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub eta: bool,
+    /// The last unit's x east into the head on a class of its own where the unit before it sits
+    /// in another column ([`super::block::head::across`], the preset's `HH`): what the search
+    /// takes only where nothing else builds at its positions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub head_across: bool,
 }
 
 fn one() -> u32 {
