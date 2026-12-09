@@ -93,6 +93,7 @@ fn device_index(devices: &[String], families: &[&str]) -> Result<u32> {
 fn ceiling_budgets(
     engine: &dyn engine::driver::DeviceDriver,
     max_context: Option<u32>,
+    declared: Option<u32>,
 ) -> Result<engine::Budgets> {
     let ceiling = engine.fire_ceiling().ok_or_else(|| {
         anyhow!(
@@ -101,7 +102,7 @@ fn ceiling_budgets(
             engine.kind()
         )
     })?;
-    Ok(budgets_of_ceiling(ceiling, max_context))
+    Ok(budgets_of_ceiling(ceiling, max_context, declared))
 }
 
 /// [`ceiling_budgets`] over a stated ceiling: a local engine's, or the one a
@@ -110,18 +111,28 @@ fn ceiling_budgets(
 fn budgets_of_ceiling(
     ceiling: engine::load::FireCeiling,
     max_context: Option<u32>,
+    declared: Option<u32>,
 ) -> engine::Budgets {
+    use engine::load::{ContextFrom, ContextRule};
     let defaults = engine::Budgets::default();
     let page_size = ceiling.page_size.unwrap_or(defaults.page_size);
     let stated = max_context.filter(|&len| len > 0);
+    // Unstated: the context the model declares, where the engine fits it to
+    // the device; else the default length.
+    let declared = declared.filter(|_| ceiling.context == ContextRule::Fits);
+    let (context, context_from) = match (stated, declared) {
+        (Some(len), _) => (len, ContextFrom::Stated),
+        (None, Some(len)) => (len, ContextFrom::Declared),
+        (None, None) => (defaults.max_context, ContextFrom::Default),
+    };
     engine::Budgets {
         max_lanes: ceiling.lanes,
         max_tokens: ceiling.tokens,
         buckets: Vec::new(),
         max_adapters: 0,
         page_size,
-        max_context: stated.unwrap_or(defaults.max_context).max(page_size),
-        context_declared: ceiling.context_binds && stated.is_some(),
+        max_context: context.max(page_size),
+        context_from,
         slots: 0,
         max_patches: None,
         max_images: None,
@@ -139,7 +150,11 @@ fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budg
     let stated = max_context.filter(|&len| len > 0);
     // Unstated: the context the model declares (the engine shortens it to
     // what the card holds), 4096 where it declares none.
-    let context_declared = stated.is_none() && declared.is_some();
+    let context_from = match (stated, declared) {
+        (Some(_), _) => engine::load::ContextFrom::Stated,
+        (None, Some(_)) => engine::load::ContextFrom::Declared,
+        (None, None) => engine::load::ContextFrom::Default,
+    };
     let max_context = stated
         .or(declared)
         .unwrap_or_else(|| engine::Budgets::default().max_context)
@@ -153,7 +168,7 @@ fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budg
         max_adapters: 0,
         page_size,
         max_context,
-        context_declared,
+        context_from,
         // Unstated, 0: the engine seats a slot a lane (`max_lanes`).
         slots: 0,
         max_patches: None,
@@ -339,7 +354,6 @@ fn default_disk_kv_dir(
     Ok(())
 }
 
-#[cfg(feature = "backend-cuda")]
 /// The context the model at `snapshot_dir` declares, stretched by the yarn
 /// factor a deployment turns at past the config.
 fn declared_context(
@@ -503,7 +517,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Metal, "metal"))
         }
         #[cfg(feature = "vulkan")]
@@ -526,7 +544,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Vulkan, "vulkan"))
         }
         #[cfg(feature = "wgpu")]
@@ -546,7 +568,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Wgpu, "wgpu"))
         }
         #[cfg(feature = "xla")]
@@ -576,7 +602,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Xla, "xla"))
         }
         #[cfg(feature = "cerebras")]
@@ -614,7 +644,11 @@ fn open_local_engine(
             let backend =
                 backend_cerebras::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(::anyhow::Error::msg)?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir, overrides),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
         }
         #[cfg(feature = "net")]
@@ -956,13 +990,17 @@ fn maybe_wrap_remote_checkpoint(
     Ok(())
 }
 
+/// Ranks sharing one device on loopback each take a share of it where no
+/// budget is stated ([`loopback_rank_default_budget`]). A Metal rank's
+/// share is its whole bound: its pool fills what the share leaves.
 #[cfg(feature = "net")]
 fn cap_loopback_vram(
     residency: &mut engine::Residency,
     all_loopback: bool,
     shard_count: u32,
     max_context: Option<u32>,
-    default_bytes: u64,
+    platform: poem_ir::Platform,
+    default_bytes: Option<u64>,
 ) {
     if !all_loopback || shard_count <= 1 {
         return;
@@ -971,7 +1009,10 @@ fn cap_loopback_vram(
         && residency.device_kv_budget.is_none()
         && residency.device_kv_tokens.is_none()
     {
-        residency.device.budget = Some(default_bytes);
+        residency.device.budget = default_bytes;
+    }
+    if platform == poem_ir::Platform::Metal {
+        return;
     }
     // `backend-cuda` enforces `device.budget` against card-wide `total - free`;
     // when multiple OS shard processes share one GPU on loopback, partition the
@@ -993,19 +1034,30 @@ fn cap_loopback_vram(
 /// The per-rank device budget loopback ranks take when none is stated.
 /// CUDA ranks share a discrete card, so each keeps the fixed 8 GiB. Metal
 /// ranks share one unified pool, so each takes its share of the capacity the
-/// device states.
+/// device states; none where it states none (each rank measures its own).
 #[cfg(feature = "net")]
 fn loopback_rank_default_budget(
     platform: poem_ir::Platform,
     local_ranks: u32,
     unified: Option<u64>,
-) -> u64 {
+) -> Option<u64> {
     const DISCRETE_SHARE: u64 = 8u64 << 30;
-    match (platform, unified) {
-        (poem_ir::Platform::Metal, Some(capacity)) if capacity > 0 => {
-            capacity / u64::from(local_ranks.max(1))
-        }
-        _ => DISCRETE_SHARE,
+    match platform {
+        poem_ir::Platform::Metal => unified
+            .filter(|&capacity| capacity > 0)
+            .map(|capacity| capacity / u64::from(local_ranks.max(1))),
+        _ => Some(DISCRETE_SHARE),
+    }
+}
+
+/// The platform a loopback group's ranks share a device of: Metal where
+/// every rank is a metal engine.
+#[cfg(feature = "net")]
+fn loopback_platform(kinds: &[String]) -> poem_ir::Platform {
+    if !kinds.is_empty() && kinds.iter().all(|kind| kind == "metal") {
+        poem_ir::Platform::Metal
+    } else {
+        poem_ir::Platform::Cuda
     }
 }
 
@@ -1371,7 +1423,11 @@ fn open_gpu_endpoints(
             let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "backend-cuda")]
                 ("cuda", _) => cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
-                (_, Some(ceiling)) => budgets_of_ceiling(ceiling, max_context),
+                (_, Some(ceiling)) => budgets_of_ceiling(
+                    ceiling,
+                    max_context,
+                    declared_context(snapshot_dir, overrides),
+                ),
                 _ => remote_fallback_budgets(),
             };
             shards.insert(shard_id, shard);
@@ -1483,11 +1539,11 @@ fn open_group_engine(
     #[cfg(not(target_arch = "wasm32"))]
     let group =
         shard::group::ShardGroup::open_with_coordinators(&plan, shard_plans, shards, coords)
-            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+            .map_err(|e| anyhow::Error::from(e).context(format!("ShardGroup::open({label})")))?;
     #[cfg(target_arch = "wasm32")]
     let group = {
         let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
-            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+            .map_err(|e| anyhow::Error::from(e).context(format!("ShardGroup::open({label})")))?;
         if !coords.is_empty() {
             group.attach_comm_coordinators(coords);
         }
@@ -1610,7 +1666,7 @@ pub(crate) fn create_cpu_shard_group(
             .filter(|&len| len > 0)
             .unwrap_or(2048)
             .max(page_size),
-        context_declared: false,
+        context_from: Default::default(),
         slots: 16,
         max_patches: None,
         max_images: None,
@@ -2090,13 +2146,6 @@ pub(crate) fn create_gpu_pp_shard_group(
     let (_has_remote, auth_token) =
         load_optional_auth_token(&flat_endpoints, "--pp-shards", auth_token_file)?;
     let all_loopback = all_loopback_endpoints(&flat_endpoints);
-    cap_loopback_vram(
-        &mut residency,
-        all_loopback,
-        total_shards,
-        max_context,
-        8u64 << 30,
-    );
 
     let use_p2p = cluster_topo.is_some()
         || matches!(
@@ -2175,7 +2224,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                     .filter(|&len| len > 0)
                     .unwrap_or(defaults.max_context)
                     .max(page_size),
-                context_declared: false,
+                context_from: Default::default(),
                 slots: 0,
                 max_patches: None,
                 max_images: None,
@@ -2184,6 +2233,15 @@ pub(crate) fn create_gpu_pp_shard_group(
             }
         },
     )?;
+    let platform = loopback_platform(&flat_kinds);
+    cap_loopback_vram(
+        &mut residency,
+        all_loopback,
+        total_shards,
+        max_context,
+        platform,
+        loopback_rank_default_budget(platform, total_shards, unified_device_capacity(platform)),
+    );
 
     // Build either direct P2P channels (no central star hub) or legacy star/IPC coordinators.
     let mut stage_tp_comms: Vec<Option<(CommTransportKind, String)>> = vec![None; pp as usize];
@@ -2678,7 +2736,7 @@ pub(crate) fn create_gpu_tp_shard_group(
 
     let platform = tp_group_platform(&rank_kinds)?;
     let default_cap = loopback_rank_default_budget(platform, tp, unified_device_capacity(platform));
-    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, default_cap);
+    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, platform, default_cap);
     let mut stage_res = residency;
     stage_res.disk_kv_budget = Some(0);
     if platform == poem_ir::Platform::Metal {
@@ -2924,7 +2982,7 @@ mod tests {
         assert_eq!(budgets.slots, 0, "the engine's chip sizes the slab");
         let capped = cuda_budgets(Some(2048), Some(32_768));
         assert_eq!(capped.max_context, 2048, "`[engine] max_context` caps it");
-        assert!(!capped.context_declared);
+        assert_eq!(capped.context_from, engine::load::ContextFrom::Stated);
     }
 
     fn an_engine_takes_an_artifact_or_a_snapshot_and_nothing_else() {
@@ -3135,15 +3193,14 @@ mod topology_tests {
         let gib = 1u64 << 30;
         assert_eq!(
             loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
-            24 * gib
+            Some(24 * gib)
         );
-        assert!(loopback_rank_default_budget(Metal, 2, Some(48 * gib)) > 8_900_000_000);
         assert_eq!(
             loopback_rank_default_budget(Cuda, 2, Some(48 * gib)),
-            8 * gib
+            Some(8 * gib)
         );
-        assert_eq!(loopback_rank_default_budget(Cuda, 2, None), 8 * gib);
-        assert_eq!(loopback_rank_default_budget(Metal, 2, None), 8 * gib);
+        assert_eq!(loopback_rank_default_budget(Cuda, 2, None), Some(8 * gib));
+        assert_eq!(loopback_rank_default_budget(Metal, 2, None), None);
 
         // An explicit --budget-device stands.
         let mut explicit = engine::Residency::default();
@@ -3153,6 +3210,7 @@ mod topology_tests {
             true,
             2,
             None,
+            Metal,
             loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
         );
         assert_eq!(explicit.device.budget, Some(10 * gib));
@@ -3162,6 +3220,7 @@ mod topology_tests {
             true,
             2,
             None,
+            Metal,
             loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
         );
         assert_eq!(unstated.device.budget, Some(24 * gib));
@@ -3170,27 +3229,35 @@ mod topology_tests {
     #[cfg(feature = "net")]
     #[test]
     fn cap_loopback_vram_partitions_shared_gpu_kv_without_starving_siblings() {
+        use poem_ir::Platform::{Cuda, Metal};
+        let eight = Some(8u64 << 30);
         let mut unbudgeted = engine::Residency::default();
-        cap_loopback_vram(&mut unbudgeted, true, 2, Some(4096), 8u64 << 30);
+        cap_loopback_vram(&mut unbudgeted, true, 2, Some(4096), Cuda, eight);
         assert_eq!(unbudgeted.device.budget, Some(8u64 << 30));
         assert_eq!(unbudgeted.device_kv_budget, Some((8u64 << 30) / 6));
 
         let mut explicit = engine::Residency::default();
         explicit.device.budget = Some(10u64 << 30);
-        cap_loopback_vram(&mut explicit, true, 2, Some(4096), 8u64 << 30);
+        cap_loopback_vram(&mut explicit, true, 2, Some(4096), Cuda, eight);
         assert_eq!(explicit.device.budget, Some(10u64 << 30));
         assert_eq!(explicit.device_kv_budget, Some((10u64 << 30) / 6));
 
         // Unbounded context or cross-host (`all_loopback == false`) leaves kv budget unset.
         let mut wide = engine::Residency::default();
         wide.device.budget = Some(10u64 << 30);
-        cap_loopback_vram(&mut wide, true, 2, None, 8u64 << 30);
+        cap_loopback_vram(&mut wide, true, 2, None, Cuda, eight);
         assert_eq!(wide.device_kv_budget, None);
 
         let mut remote = engine::Residency::default();
         remote.device.budget = Some(10u64 << 30);
-        cap_loopback_vram(&mut remote, false, 2, Some(4096), 8u64 << 30);
+        cap_loopback_vram(&mut remote, false, 2, Some(4096), Cuda, eight);
         assert_eq!(remote.device_kv_budget, None);
+
+        // A Metal rank's share is its whole bound: no kv budget beside it.
+        let mut metal = engine::Residency::default();
+        cap_loopback_vram(&mut metal, true, 2, Some(4096), Metal, Some(24u64 << 30));
+        assert_eq!(metal.device.budget, Some(24u64 << 30));
+        assert_eq!(metal.device_kv_budget, None);
     }
 
     #[test]

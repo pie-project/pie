@@ -181,7 +181,7 @@ fn load_shell(trace: Trace, ckpt: &Path, gpu_comm: Option<Arc<GpuComm>>) -> Shel
         allowance: engine::Allowance {
             budget: Some(2u64 << 30),
         },
-        context_declared: false,
+        context_from: Default::default(),
         ordinal: 0,
         knobs: backend_cuda::Knobs {
             measuring: engine::rates::Measuring::Skip,

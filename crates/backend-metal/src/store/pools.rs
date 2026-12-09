@@ -3089,12 +3089,13 @@ impl Pools {
                 };
                 first = next;
             }
-            first <= layout.total_chunks
+            first <= layout.bottom_chunks()
         })
     }
 
     /// Every atom of every shape from chunk `first` on, each shape in chunks
-    /// of its own; `None` past the pool.
+    /// of its own; `None` past the pool's bottom (the span's segment is the
+    /// activation's).
     fn preseat_from(&self, mut first: u32) -> Option<engine::chunk::WeightResidency> {
         let mut resident = Vec::new();
         // A ring-filled shape is the engine's own: none of its atoms is seated.
@@ -3111,7 +3112,7 @@ impl Pools {
             );
             first = first.checked_add(cache.shape.count.div_ceil(per_chunk))?;
         }
-        (!resident.is_empty() && first <= self.layout.total_chunks).then_some(
+        (!resident.is_empty() && first <= self.layout.bottom_chunks()).then_some(
             engine::chunk::WeightResidency {
                 staging: Vec::new(),
                 resident,

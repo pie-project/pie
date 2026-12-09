@@ -373,7 +373,7 @@ impl Model {
                     max_adapters: 0,
                     page_size: PAGE,
                     max_context: context,
-                    context_declared: false,
+                    context_from: Default::default(),
                     slots: slots(),
                     max_patches: None,
                     max_images: None,

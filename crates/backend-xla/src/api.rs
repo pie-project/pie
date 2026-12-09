@@ -508,7 +508,7 @@ impl Engine for Xla {
             lanes: 64,
             tokens: 2608,
             page_size: None,
-            context_binds: false,
+            context: Default::default(),
         })
     }
 

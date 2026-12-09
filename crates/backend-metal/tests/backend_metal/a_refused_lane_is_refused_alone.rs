@@ -162,7 +162,7 @@ fn a_refused_lane_is_refused_alone() {
                 max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
-                context_declared: false,
+                context_from: Default::default(),
                 slots: LANES,
                 max_patches: None,
                 max_images: None,

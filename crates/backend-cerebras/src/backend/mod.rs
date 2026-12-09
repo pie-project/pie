@@ -203,7 +203,7 @@ impl Engine for CerebrasEngine {
             lanes: 16,
             tokens: 64,
             page_size: None,
-            context_binds: true,
+            context: engine::load::ContextRule::Binds,
         })
     }
 
@@ -318,7 +318,8 @@ impl Engine for CerebrasEngine {
             return self.load_stream(trace, &path, &contract, &budgets, &steps, &programs);
         }
         // the program serves the context the config states (else as many positions as it holds)
-        let positions = budgets.context_declared.then_some(budgets.max_context);
+        let positions = (budgets.context_from == engine::load::ContextFrom::Stated)
+            .then_some(budgets.max_context);
         let platform = self.platform()?;
         let w = match prepare::prepare(&self.cfg, &trace, &contract, &path, positions) {
             Ok(prepared) => {

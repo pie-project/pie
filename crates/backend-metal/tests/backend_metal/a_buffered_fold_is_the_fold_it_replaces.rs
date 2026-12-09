@@ -122,6 +122,7 @@ fn load(
         profile: None,
         page_size: PAGE,
         context: 128,
+        context_fits: false,
         slots: 8,
         runahead: engine::runahead::Runahead::F1,
         allowance: engine::Allowance::WHOLE,

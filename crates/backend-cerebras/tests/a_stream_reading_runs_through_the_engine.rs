@@ -244,7 +244,7 @@ fn run_loop(
                 max_adapters: 0,
                 page_size: 16,
                 max_context: 4 * rows() as u32,
-                context_declared: false,
+                context_from: Default::default(),
                 slots: 4,
                 max_patches: None,
                 max_images: None,

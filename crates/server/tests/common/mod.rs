@@ -74,7 +74,7 @@ pub fn gpu_load_req(
             max_adapters: 0,
             page_size: PAGE_SIZE,
             max_context: 1024,
-            context_declared: false,
+            context_from: Default::default(),
             slots: 0,
             max_patches: None,
             max_images: None,

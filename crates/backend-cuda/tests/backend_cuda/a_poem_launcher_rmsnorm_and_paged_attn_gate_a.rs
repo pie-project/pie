@@ -1477,7 +1477,7 @@ fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
         slots: 8,
         kv_budget: None,
         allowance: engine::Allowance::WHOLE,
-        context_declared: false,
+        context_from: Default::default(),
         ordinal: 0,
         knobs: backend_cuda::Knobs::default(),
         cache_dir: None,

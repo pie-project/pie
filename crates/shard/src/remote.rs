@@ -1328,7 +1328,7 @@ mod tests {
             lanes: 512,
             tokens: 10240,
             page_size: Some(32),
-            context_binds: false,
+            context: Default::default(),
         };
         let server = ShardServer::bind(
             SocketAddr::from(([127, 0, 0, 1], 0)),

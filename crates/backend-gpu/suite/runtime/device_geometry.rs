@@ -297,7 +297,7 @@ fn answers_the_host_path(frames: u8) {
                 max_adapters: 0,
                 page_size: PAGE,
                 max_context: 64,
-                context_declared: false,
+                context_from: Default::default(),
                 slots: 4,
                 max_patches: None,
                 max_images: None,

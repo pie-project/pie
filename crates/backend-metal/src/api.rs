@@ -300,9 +300,17 @@ fn fault(fault: Fault) -> Error {
             chunks: vec![logical],
             reason: fault.to_string(),
         },
-        Fault::Residency(_) | Fault::FitShort(_) | Fault::RingShort { .. } => {
-            Error::Impossible(fault.to_string())
-        }
+        Fault::FitShort(short) => Error::DoesNotFit {
+            needed: short.least,
+            room: short.room,
+            detail: short.to_string(),
+        },
+        Fault::DoesNotFit { needed, room, why } => Error::DoesNotFit {
+            needed,
+            room,
+            detail: why,
+        },
+        Fault::Residency(_) | Fault::RingShort { .. } => Error::Impossible(fault.to_string()),
     }
 }
 
@@ -343,7 +351,7 @@ pub const FIRE_CEILING: engine::load::FireCeiling = engine::load::FireCeiling {
     lanes: 512,
     tokens: 10240,
     page_size: Some(PAGE_SIZE),
-    context_binds: false,
+    context: engine::load::ContextRule::Fits,
 };
 
 /// The budgets a load at [`FIRE_CEILING`] and no adapter seats starts from.
@@ -875,14 +883,21 @@ impl Engine for Metal {
         // seats it in the pool.
         let (weights, streamable) = weight_demand(&trace, &budgets, caches).map_err(fault)?;
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
+        // A context the model declares, none stated, is shortened to the
+        // longest whose one sequence the budget holds beside the weights
+        // (at their floor) and the widest fire: the context comes before
+        // any weight past its floor, which the pool lends to the weight
+        // cache while no sequence needs it.
+        let fits = budgets.context_from == engine::load::ContextFrom::Declared
+            && residency.device_kv_budget.is_none();
+        let (declared, page_size) = (budgets.max_context, budgets.page_size);
+        let demand = |context: u32| sequence_demand(&trace, page_size, context);
         // The pool the weights must leave room for: the stated budget,
         // or one sequence when the pool fills what is left.
-        let kv_pool = match residency.device_kv_budget {
+        let kv_pool = std::cell::Cell::new(match residency.device_kv_budget {
             Some(budget) => budget,
-            None => {
-                sequence_demand(&trace, budgets.page_size, budgets.max_context).map_err(fault)?
-            }
-        };
+            None => demand(budgets.max_context).map_err(fault)?,
+        });
         let accounting = |weights: u64, scratch: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
@@ -890,9 +905,28 @@ impl Engine for Metal {
                 residency.device.budget,
                 weights,
                 scratch,
-                kv_pool,
+                kv_pool.get(),
             )
             .with_streamable(streamable)
+        };
+        // The longest context in whole pages, at most the declared one,
+        // whose one sequence takes no more than `room`; a page where not
+        // even one's does (the admission refuses it).
+        let fit_context = |room: u64| -> std::result::Result<u32, Error> {
+            let page = page_size.max(1);
+            if demand(declared).map_err(fault)? <= room {
+                return Ok(declared);
+            }
+            let (mut lo, mut hi) = (1u32, declared.div_ceil(page));
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if demand(mid * page).map_err(fault)? <= room {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            Ok(lo * page)
         };
 
         // Compiled before the residency check, so the check prices the arena
@@ -902,6 +936,7 @@ impl Engine for Metal {
         // the width halves until it fits: a narrower prefill fire is slower,
         // a refused load serves nothing.
         let mut budgets = budgets;
+        let admits = |scratch: u64| accounting(weights, scratch).admit().is_ok();
         // The widest fire's activation (its carve, its rs scratch, its
         // staged rows) beside one working set past the allowance: the fit
         // refuses, and the widest fire halves until it fits, once at load
@@ -910,7 +945,7 @@ impl Engine for Metal {
         let mut cut: Option<engine::chunk::FitShort> = None;
         let mut shell = loop {
             let mut prepared = loop {
-                let room = accounting(weights, 0).pool.saturating_sub(kv_pool) / 2;
+                let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
                 let mut fitted = poem_compiler::fit_voxels(
                     &trace,
                     poem_compiler::Budgets {
@@ -947,6 +982,7 @@ impl Engine for Metal {
                     profile: None::<DeviceProfile>,
                     page_size: budgets.page_size,
                     context: budgets.max_context,
+                    context_fits: fits,
                     slots,
                     kv_budget: residency.device_kv_budget,
                     allowance: residency.device,
@@ -958,9 +994,11 @@ impl Engine for Metal {
                 })
                 .map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+                // The context comes first: the fire narrows to its least
+                // before a fitted context shortens.
                 if narrower >= budgets.max_tokens
-                    || accounting(weights, prepared.arena_bytes()).admit().is_ok()
-                    || accounting(weights, 0).admit().is_err()
+                    || admits(prepared.arena_bytes())
+                    || (!fits && !admits(0))
                 {
                     break prepared;
                 }
@@ -974,6 +1012,16 @@ impl Engine for Metal {
                 budgets.buckets.retain(|&rows| rows <= narrower);
             };
             let scratch = prepared.arena_bytes();
+            // The fire's scratch known, a fitted context shortens to what
+            // it leaves, prepared again at that context.
+            if fits {
+                let context = fit_context(accounting(weights, scratch).pool)?;
+                if context < budgets.max_context {
+                    budgets.max_context = context;
+                    kv_pool.set(demand(context).map_err(fault)?);
+                    continue;
+                }
+            }
 
             accounting(weights, scratch).admit().map_err(fault)?;
 
@@ -984,6 +1032,13 @@ impl Engine for Metal {
             );
             prepared.set_ane_cache(self.boot.cache.clone());
             match prepared.load_for_runtime() {
+                // The pool's lay shortened a fitted context by the chunks
+                // its tiles round to: prepared again at the context it
+                // lays, so every table and fire is sized for that.
+                Ok(shell) if fits && shell.paging().context() < budgets.max_context => {
+                    budgets.max_context = shell.paging().context();
+                    kv_pool.set(demand(budgets.max_context).map_err(fault)?);
+                }
                 Ok(shell) => break shell,
                 Err(Fault::FitShort(short)) => {
                     let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
@@ -1005,6 +1060,14 @@ impl Engine for Metal {
             );
         }
 
+        if fits {
+            tracing::info!(
+                declared,
+                served = budgets.max_context,
+                "metal: serves the context the model declares, shortened where one sequence \
+                 of it does not fit the device budget beside the weights"
+            );
+        }
         told_within(&mut budgets, shell.budget());
         shell.set_overlay_root(self.overlay_root);
         if let Some(hc) = self.host_comm.as_ref() {

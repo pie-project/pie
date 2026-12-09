@@ -182,7 +182,7 @@ fn load(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str) -> (Shell, S
         // beside them (a hybrid's records outgrow a fixed pool's bytes).
         kv_budget: Some(backend_cuda::store::KvSize::Tokens(u64::from(CEILING))),
         allowance: engine::Allowance::WHOLE,
-        context_declared: false,
+        context_from: Default::default(),
         ordinal: 0,
         // Eager: what a joined weight answers is the question, not how a
         // body records it, and capturing every composition of eleven rows

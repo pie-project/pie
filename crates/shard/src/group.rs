@@ -1708,8 +1708,10 @@ impl ShardGroup {
         if self.facts.is_empty() {
             return None;
         }
-        let (mut lanes, mut tokens, mut page_size, mut context_binds) =
-            (u32::MAX, u32::MAX, None, false);
+        let (mut lanes, mut tokens, mut page_size) = (u32::MAX, u32::MAX, None);
+        // The group binds a stated context where any shard does, and fits
+        // one only where every shard does.
+        let mut context: Option<engine::load::ContextRule> = None;
         for f in self.facts.values() {
             lanes = lanes.min(f.loaded.caps.limits.max_lanes);
             tokens = tokens.min(f.loaded.caps.limits.max_tokens);
@@ -1717,7 +1719,13 @@ impl ShardGroup {
                 lanes = lanes.min(c.lanes);
                 tokens = tokens.min(c.tokens);
                 page_size = page_size.or(c.page_size);
-                context_binds |= c.context_binds;
+                use engine::load::ContextRule;
+                context = Some(match (context, c.context) {
+                    (None, rule) => rule,
+                    (Some(ContextRule::Binds), _) | (_, ContextRule::Binds) => ContextRule::Binds,
+                    (Some(ContextRule::Fits), ContextRule::Fits) => ContextRule::Fits,
+                    _ => ContextRule::Fixed,
+                });
             }
             if let Some(r) = max_recorded_rung(&f.loaded.caps.steps) {
                 tokens = tokens.min(r);
@@ -1727,7 +1735,7 @@ impl ShardGroup {
             lanes,
             tokens,
             page_size,
-            context_binds,
+            context: context.unwrap_or_default(),
         })
     }
 

@@ -38,6 +38,18 @@ pub enum Error {
     #[error("impossible submission: {reason}")]
     Placement { chunks: Vec<u32>, reason: String },
 
+    /// The device budget does not hold the load: what it needs beside the
+    /// weights that stay on the device (`needed` bytes) against what the
+    /// budget leaves it (`room`). A sizing refusal at start-up, never a
+    /// fault of serving, and never retryable: the same load under the same
+    /// budget meets it again.
+    #[error("does not fit in device memory: {detail}")]
+    DoesNotFit {
+        needed: u64,
+        room: u64,
+        detail: String,
+    },
+
     #[error("load failed: {0}")]
     Load(String),
 

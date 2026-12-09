@@ -446,6 +446,7 @@ impl Load {
             profile: None,
             page_size: self.page_size,
             context: self.context,
+            context_fits: false,
             slots: self.slots,
             kv_budget: self.kv_budget,
             allowance: engine::Allowance::WHOLE,
