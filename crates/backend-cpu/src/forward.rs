@@ -10,7 +10,7 @@
 //! request word: a diffusion transformer's denoise, its lanes attending each other.
 //!
 //! Each value is f32 on the host, rounded to bf16 where the trace types it
-//! so. A row's result depends only on that row (and, in attention, on its
+//! so (an [`Forward::exact`] forward keeps it f32). A row's result depends only on that row (and, in attention, on its
 //! lane's earlier rows), never on which other rows a step or a rank holds:
 //! one rank holding every expert and `N` ranks holding a part each answer
 //! the same bits, which is what [`Forward`] is for.
@@ -173,6 +173,8 @@ pub struct Forward {
     /// Values consumed directly by `Collective::AllReduce`: keep full f32
     /// partial sums until after reduction so TP=N matches TP=1 bf16 rounding.
     pre_allreduce: Vec<bool>,
+    /// Whether every value is held at f32, bf16-typed or not ([`Forward::exact`]).
+    exact: bool,
 }
 
 fn bf16(x: f32) -> f32 {
@@ -261,6 +263,7 @@ impl Forward {
             placed: self.placed.clone(),
             context: self.context,
             pre_allreduce: self.pre_allreduce.clone(),
+            exact: self.exact,
             regions: self.regions.clone(),
         }
     }
@@ -663,6 +666,7 @@ impl Forward {
             regions: std::collections::BTreeMap::new(),
             context: None,
             pre_allreduce,
+            exact: false,
         })
     }
 
@@ -686,6 +690,14 @@ impl Forward {
         self
     }
 
+    /// This forward holding every value at f32, the ones the trace types
+    /// bf16 too: the forward a bf16 one approximates, its weights as read.
+    #[must_use]
+    pub fn exact(mut self) -> Forward {
+        self.exact = true;
+        self
+    }
+
     /// A forward of `trace` holding no weights, for the host's part of a step a device runs
     /// ([`Forward::stream_values`]). A node that reads a weight errs.
     #[must_use]
@@ -703,6 +715,7 @@ impl Forward {
             regions: std::collections::BTreeMap::new(),
             context: None,
             pre_allreduce,
+            exact: false,
         }
     }
 
@@ -873,6 +886,7 @@ impl Forward {
             regions: &self.regions,
             context: self.context,
             pre_allreduce: &self.pre_allreduce,
+            exact: self.exact,
             f64_partials: std::collections::HashMap::new(),
             rows: None,
         };
@@ -1004,6 +1018,7 @@ struct Run<'a> {
     regions: &'a std::collections::BTreeMap<u64, poem_loop::Region>,
     context: Option<(u32, u32)>,
     pre_allreduce: &'a [bool],
+    exact: bool,
     f64_partials: std::collections::HashMap<ValueId, Vec<f64>>,
     /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
     rows: Option<&'a stream::RowLanes>,
@@ -1078,7 +1093,7 @@ impl Run<'_> {
         let v = match ty {
             Ty::Tensor {
                 dtype: Dtype::Bf16, ..
-            } if !keep_f32 => v.into_iter().map(bf16).collect(),
+            } if !keep_f32 && !self.exact => v.into_iter().map(bf16).collect(),
             _ => v,
         };
         self.vals[id.0 as usize] = Some(Held::Floats {
