@@ -300,9 +300,17 @@ fn fault(fault: Fault) -> Error {
             chunks: vec![logical],
             reason: fault.to_string(),
         },
-        Fault::Residency(_) | Fault::FitShort(_) | Fault::RingShort { .. } => {
-            Error::Impossible(fault.to_string())
-        }
+        Fault::FitShort(short) => Error::DoesNotFit {
+            needed: short.least,
+            room: short.room,
+            detail: short.to_string(),
+        },
+        Fault::DoesNotFit { needed, room, why } => Error::DoesNotFit {
+            needed,
+            room,
+            detail: why,
+        },
+        Fault::Residency(_) | Fault::RingShort { .. } => Error::Impossible(fault.to_string()),
     }
 }
 

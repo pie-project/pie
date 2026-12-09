@@ -182,6 +182,7 @@ tar = "0.4"
 flate2 = "1"
 server = { path = "crates/server", default-features = false, features = ["standalone"] }
 runtime = { path = "crates/runtime" }
+engine = { path = "crates/engine" }
 tune = { path = "crates/tune" }
 profile = { package = "pie-profile", path = "crates/profile" }
 poem = { package = "pie-poem", path = "crates/poem" }

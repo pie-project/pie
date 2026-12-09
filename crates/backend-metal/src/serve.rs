@@ -1210,12 +1210,17 @@ impl PoolRoom<'_> {
         total =
             total.saturating_sub(u32::try_from(slack.div_ceil(chunk.max(1))).unwrap_or(u32::MAX));
         if total < least.saturating_add(span).saturating_add(tables_chunks) {
-            return Err(Fault::Residency(format!(
+            let needed = least.saturating_add(span).saturating_add(tables_chunks);
+            return Err(Fault::DoesNotFit {
+                needed: chunk.saturating_mul(u64::from(needed)),
+                room: chunk.saturating_mul(u64::from(total)),
+                why: format!(
                 "one working set takes {least} chunks of {chunk} bytes beside the \
                  activation's {span} and the tables' {tables_chunks}, and the room holds \
                  {total} once the buffers' whole tiles ({slack} bytes past the range) are \
                  counted"
-            )));
+            ),
+            });
         }
         // The last buffer holds the span: a leftover too small for it
         // goes, at most one span and segment of state.

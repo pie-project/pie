@@ -308,8 +308,25 @@ async fn command() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             report(&error);
-            ExitCode::FAILURE
+            exit_status(&error)
         }
+    }
+}
+
+/// The status a failed command exits with: 3 where the device budget does
+/// not hold the model (a supervisor tells "not enough memory" from other
+/// failures without reading the text), else 1.
+fn exit_status(error: &anyhow::Error) -> ExitCode {
+    let does_not_fit = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<engine::Error>(),
+            Some(engine::Error::DoesNotFit { .. })
+        )
+    });
+    if does_not_fit {
+        ExitCode::from(3)
+    } else {
+        ExitCode::FAILURE
     }
 }
 

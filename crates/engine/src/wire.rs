@@ -919,6 +919,11 @@ pub enum WireError {
         chunks: Vec<u32>,
         reason: String,
     },
+    DoesNotFit {
+        needed: u64,
+        room: u64,
+        detail: String,
+    },
     Load(String),
     Program(String),
     Device(String),
@@ -957,6 +962,15 @@ impl From<&Error> for WireError {
             Error::Placement { chunks, reason } => Self::Placement {
                 chunks: chunks.clone(),
                 reason: reason.clone(),
+            },
+            Error::DoesNotFit {
+                needed,
+                room,
+                detail,
+            } => Self::DoesNotFit {
+                needed: *needed,
+                room: *room,
+                detail: detail.clone(),
             },
             Error::Load(s) => Self::Load(s.clone()),
             Error::Program(s) => Self::Program(s.clone()),
@@ -1063,6 +1077,15 @@ impl WireError {
             },
             Self::Impossible(s) => Error::Impossible(s),
             Self::Placement { chunks, reason } => Error::Placement { chunks, reason },
+            Self::DoesNotFit {
+                needed,
+                room,
+                detail,
+            } => Error::DoesNotFit {
+                needed,
+                room,
+                detail,
+            },
             Self::Load(s) => Error::Load(s),
             Self::Program(s) => Error::Program(s),
             Self::Device(s) => Error::Device(s),

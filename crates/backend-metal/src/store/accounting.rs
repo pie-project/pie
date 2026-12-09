@@ -91,7 +91,10 @@ impl Accounting {
         let budget = self.budget.map_or_else(String::new, |budget| {
             format!(", and `[engine.memory] budget_device` caps it at {budget}")
         });
-        Err(Fault::Residency(format!(
+        Err(Fault::DoesNotFit {
+            needed: self.minimum,
+            room: self.pool,
+            why: format!(
             "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
              {working_set} bytes and the device held {outside} of it for this process before \
              the load{budget}, leaving {capacity}; the weights that stay in device memory take \
@@ -109,7 +112,8 @@ impl Accounting {
             fire = self.fire,
             pool = self.pool,
             minimum = self.minimum,
-        )))
+        ),
+        })
     }
 }
 

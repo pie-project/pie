@@ -1483,11 +1483,11 @@ fn open_group_engine(
     #[cfg(not(target_arch = "wasm32"))]
     let group =
         shard::group::ShardGroup::open_with_coordinators(&plan, shard_plans, shards, coords)
-            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+            .map_err(|e| anyhow::Error::from(e).context(format!("ShardGroup::open({label})")))?;
     #[cfg(target_arch = "wasm32")]
     let group = {
         let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
-            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+            .map_err(|e| anyhow::Error::from(e).context(format!("ShardGroup::open({label})")))?;
         if !coords.is_empty() {
             group.attach_comm_coordinators(coords);
         }

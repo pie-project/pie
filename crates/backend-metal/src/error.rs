@@ -181,6 +181,15 @@ pub enum Fault {
     /// fire's activation under the device's allowance: the load's fit.
     FitShort(engine::chunk::FitShort),
 
+    /// The device budget does not hold the load (`engine::Error::DoesNotFit`):
+    /// `needed` bytes beside the weights that stay on the device, against
+    /// the `room` the budget leaves.
+    DoesNotFit {
+        needed: u64,
+        room: u64,
+        why: String,
+    },
+
     Backing {
         step: &'static str,
         bytes: u64,
@@ -482,6 +491,7 @@ impl fmt::Display for Fault {
                  than compiled while serving"
             ),
             Self::FitShort(short) => write!(f, "{short}"),
+            Self::DoesNotFit { why, .. } => write!(f, "{why}"),
         }
     }
 }
