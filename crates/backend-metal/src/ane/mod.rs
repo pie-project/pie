@@ -129,10 +129,59 @@ fn routes_experts(trace: &poem_ir::Trace) -> bool {
     })
 }
 
+/// What the chip's profile hands the Neural Engine of `trace`, over the
+/// banks `banks` names by param: the split MLPs and projection groups, or
+/// `None` when the profile keeps both on the GPU, the model routes through
+/// experts, it has nothing the Neural Engine can take, or the bridge does
+/// not load. What a load sets up and what a prepare compiles, both.
+#[cfg(target_vendor = "apple")]
+struct Wanted<B> {
+    mlps: Vec<banks::Mlp<B>>,
+    projections: Vec<((u32, u32), Vec<banks::Projection<B>>)>,
+    mlp_split: crate::chip::AneMlp,
+    projection_split: crate::chip::AneProjections,
+    min_rows: u32,
+}
+
+#[cfg(target_vendor = "apple")]
+fn wanted<B: banks::Quant>(
+    trace: &poem_ir::Trace,
+    banks: &impl Fn(usize) -> Option<B>,
+    chip: &profile::Profile,
+) -> Option<Wanted<B>> {
+    use crate::chip::{AneMinColumns, AneMinRows, AneMlp, AneProjections};
+    let mlp_split = *chip.get::<AneMlp>();
+    let projection_split = *chip.get::<AneProjections>();
+    let min_rows = chip.get::<AneMinRows>().0;
+    let min_columns = chip.get::<AneMinColumns>().0;
+    if routes_experts(trace) {
+        return None;
+    }
+    let mlps = match mlp_split {
+        AneMlp::Gpu => Vec::new(),
+        _ => banks::mlps(trace, banks),
+    };
+    let projections = match projection_split {
+        AneProjections::Gpu => Vec::new(),
+        AneProjections::Share { .. } => banks::projections(trace, banks, min_columns, &mlps),
+    };
+    if (mlps.is_empty() && projections.is_empty())
+        || crate::kernels_metal::ane::available().is_err()
+    {
+        return None;
+    }
+    Some(Wanted {
+        mlps,
+        projections,
+        mlp_split,
+        projection_split,
+        min_rows,
+    })
+}
+
 /// Sets the Neural Engine up for the dense MLPs and the wide projections
-/// in `trace` as the chip's profile splits them, or `None` when the profile
-/// keeps both on the GPU, the model routes through experts, the bridge does
-/// not load, or the model has nothing it can take.
+/// in `trace` as the chip's profile splits them, or `None` where [`wanted`]
+/// hands it nothing.
 pub fn load(
     device: &Context,
     handles: &Handles,
@@ -143,35 +192,17 @@ pub fn load(
 ) -> Result<Option<Ane>> {
     #[cfg(target_vendor = "apple")]
     {
-        use crate::chip::{AneMinColumns, AneMinRows, AneMlp, AneProjections};
-        let mlp_split = *chip.get::<AneMlp>();
-        let projection_split = *chip.get::<AneProjections>();
-        let min_rows = chip.get::<AneMinRows>().0;
-        let min_columns = chip.get::<AneMinColumns>().0;
-        if routes_experts(trace) {
+        let Some(wanted) = wanted(trace, &banks::table_banks(weights), chip) else {
             return Ok(None);
-        }
-        let mlps = match mlp_split {
-            AneMlp::Gpu => Vec::new(),
-            _ => banks::mlps(trace, weights),
         };
-        let projections = match projection_split {
-            AneProjections::Gpu => Vec::new(),
-            AneProjections::Share { .. } => banks::projections(trace, weights, min_columns, &mlps),
-        };
-        if (mlps.is_empty() && projections.is_empty())
-            || crate::kernels_metal::ane::available().is_err()
-        {
-            return Ok(None);
-        }
         private::load(
             device,
             handles,
-            &mlps,
-            &projections,
-            mlp_split,
-            projection_split,
-            min_rows,
+            &wanted.mlps,
+            &wanted.projections,
+            wanted.mlp_split,
+            wanted.projection_split,
+            wanted.min_rows,
             cache,
         )
     }
@@ -179,6 +210,43 @@ pub fn load(
     {
         let _ = (device, handles, trace, weights, chip, cache);
         Ok(None)
+    }
+}
+
+/// Compiles the Neural Engine programs a load of `artifact` under `chip`
+/// would, into the programs directory under `cache`, without a load: the
+/// banks read off the artifact's metadata (`weights::bank_facts`), the
+/// sites chosen by [`wanted`], the programs compiled by the load's own jobs.
+/// No GPU memory is bound and nothing runs on the GPU. How many programs
+/// the load would run, each now compiled; 0 where it hands the Neural
+/// Engine nothing.
+pub fn prepare(
+    trace: &poem_ir::Trace,
+    contract: &checkpoint::contract::ModelContract,
+    artifact: &std::path::Path,
+    chip: &profile::Profile,
+    cache: Option<&std::path::Path>,
+) -> std::result::Result<usize, String> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let facts =
+            crate::weights::bank_facts(trace, contract, artifact).map_err(|why| why.to_string())?;
+        let banks = |at: usize| facts.get(at).copied().flatten();
+        let Some(wanted) = wanted(trace, &banks, chip) else {
+            return Ok(0);
+        };
+        private::prepare(
+            &wanted.mlps,
+            &wanted.projections,
+            wanted.mlp_split,
+            wanted.projection_split,
+            cache,
+        )
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (trace, contract, artifact, chip, cache);
+        Ok(0)
     }
 }
 

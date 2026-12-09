@@ -239,3 +239,45 @@ pub fn derive_standalone(
     let gateway = gateway::Config::parse("").context("gateway defaults")?;
     Ok((controller, gateway, worker))
 }
+
+/// Whether this process can compile Neural Engine programs: a Metal build
+/// on a Mac whose ANE compiler answers. `false` everywhere else.
+#[must_use]
+pub fn neural_engine_here() -> bool {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        backend_metal::kernels_metal::ane::available().is_ok()
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        false
+    }
+}
+
+/// Compiles the Neural Engine programs serving `artifact` from the home
+/// `home` would compile on this Mac, into that home's engine cache, so its
+/// first boot finds them: the trace and contract a load of it serves by,
+/// with the config's defaults, and the profiles under the home. Runs
+/// nothing on the GPU. How many programs that load runs; 0 where it gives
+/// the Neural Engine nothing, or off a Metal build on a Mac.
+pub fn prepare_neural_engine(artifact: &std::path::Path, home: &std::path::Path) -> Result<usize> {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        use runtime::engine::load::{Overrides, Platform, contract_for, packaged};
+        let (_, _, trace) = packaged(artifact, &Overrides::default(), Platform::Metal)?;
+        let contract = contract_for(&trace, artifact).map_err(anyhow::Error::msg)?;
+        backend_metal::prepare_neural_engine(
+            &trace,
+            &contract,
+            artifact,
+            Some(&home.join("profiles")),
+            Some(&crate::disk::engine_cache_dir(home)),
+        )
+        .map_err(anyhow::Error::msg)
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        let _ = (artifact, home);
+        Ok(0)
+    }
+}

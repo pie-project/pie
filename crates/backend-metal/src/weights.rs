@@ -877,9 +877,7 @@ impl Weights {
     ) -> Result<()> {
         let started = std::time::Instant::now();
         let mut decoded_bytes = 0u64;
-        let mut wanted = crate::decoded::absorbed_weights(trace);
-        wanted.extend(crate::decoded::lane_axis_weights(trace));
-        for at in wanted {
+        for at in decoded_at_load(trace) {
             let Some(Some(WeightRow::Planes(bank))) = self.table.0.get(at).copied() else {
                 continue;
             };
@@ -990,6 +988,79 @@ impl Weights {
         ));
         lines
     }
+}
+
+/// The params [`Weights::decode_absorbed`] decodes out of their banks at
+/// load: after it they are no bank a kernel or the Neural Engine reads.
+fn decoded_at_load(trace: &Trace) -> std::collections::BTreeSet<usize> {
+    let mut wanted = crate::decoded::absorbed_weights(trace);
+    wanted.extend(crate::decoded::lane_axis_weights(trace));
+    wanted
+}
+
+/// What a load's weight table states of a quantized bank, without a device:
+/// its codes plane's rows, width and dtype and its quantization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BankFacts {
+    pub rows: u32,
+    pub width: u32,
+    pub dtype: Dtype,
+    pub bits: u32,
+    pub group: u32,
+}
+
+/// Each param's [`BankFacts`] as a single-device load of `path` lands it
+/// (`None` for a dense plane): the same places and pairings
+/// [`Weights::resident`] builds its table from, read from the artifact's
+/// metadata alone, with what the load decodes out of its banks left out.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn bank_facts(
+    trace: &Trace,
+    contract: &ModelContract,
+    path: &Path,
+) -> Result<Vec<Option<BankFacts>>> {
+    readable_plane_orders(trace)?;
+    serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+    let metadata = if path.is_dir() {
+        parse_metadata(path)?
+    } else {
+        zt::parse(path)?
+    };
+    let target = StorageTarget::for_backend(BackendKind::Metal, 0, 1);
+    let landing = compile(&metadata, contract, target)?;
+    let places = places(trace)?;
+    let index: BTreeMap<&str, usize> = trace
+        .params
+        .iter()
+        .enumerate()
+        .map(|(at, param)| (param.name.as_str(), at))
+        .collect();
+    let pairings = pairings(&landing, &index)?;
+    let mut facts: Vec<Option<BankFacts>> = trace
+        .params
+        .iter()
+        .zip(&places)
+        .map(|(param, place)| {
+            let (bits, group) = match pairings.get(param.name.as_str()) {
+                Some(pairing) => (pairing.bits, pairing.group),
+                None if param.dtype == Dtype::Ptq1_0 => (2, 128),
+                None => return None,
+            };
+            Some(BankFacts {
+                rows: place.rows,
+                width: place.width,
+                dtype: place.dtype,
+                bits,
+                group,
+            })
+        })
+        .collect();
+    for at in decoded_at_load(trace) {
+        if let Some(row) = facts.get_mut(at) {
+            *row = None;
+        }
+    }
+    Ok(facts)
 }
 
 #[derive(Debug, Clone, Copy)]

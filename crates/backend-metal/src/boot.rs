@@ -21,6 +21,26 @@ pub fn open(config_bytes: &[u8], contract_for: ContractFor) -> Result<Metal, Str
     ))
 }
 
+/// Compiles the Neural Engine programs a load of `artifact` (serving
+/// `trace` by `contract`) on this Mac would compile, into the programs
+/// directory under the engine cache `cache`, so that load finds them: the
+/// profile resolved from this device's facts and the profiles under
+/// `profiles`, as a load resolves it, and nothing run on the GPU. How many
+/// programs the load runs; 0 where its profile and model give the Neural
+/// Engine nothing.
+pub fn prepare_neural_engine(
+    trace: &poem_ir::Trace,
+    contract: &checkpoint::contract::ModelContract,
+    artifact: &std::path::Path,
+    profiles: Option<&std::path::Path>,
+    cache: Option<&std::path::Path>,
+) -> Result<usize, String> {
+    let device = crate::device::Context::bind().map_err(|why| why.to_string())?;
+    let measured = crate::chip::measured(&device, crate::chip::perf_cores());
+    let (chip, _) = crate::chip::resolve_keyed(device.name(), &measured, profiles);
+    crate::ane::prepare(trace, contract, artifact, &chip, cache)
+}
+
 fn diagnostics(doc: &toml::Table) -> Result<crate::diag::Diagnostics, String> {
     let Some(words) = doc
         .get("metal")

@@ -59,7 +59,7 @@ pub const FIRE: (u32, u32) = (512, 10240);
 pub use adapter::{Role as AdapterRole, Site};
 pub use api::{ContractFor, DeviceBoot, Metal};
 pub use arena::Arena;
-pub use boot::open;
+pub use boot::{open, prepare_neural_engine};
 pub use device::{Buffer, Context, Handles, Pipelines};
 pub use diag::Diagnostics;
 pub use encode::{Sink, kernel_profile, reset_kernel_profile};

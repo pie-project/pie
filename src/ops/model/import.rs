@@ -214,6 +214,13 @@ pub fn run(
         if args.delete_source {
             println!("  (--delete-source has nothing to do: the source is the artifact)");
         }
+        // An artifact imported before its programs were compiled at import
+        // gets them here.
+        if let Ok(platform) = engine_or_refuse(global) {
+            for file in &metadata.files {
+                prepare_neural_engine(Path::new(&file.path), platform);
+            }
+        }
         return Ok(crate::ui::Answer::noop(format!(
             "{} is already pie's own format; nothing to convert",
             source.name
@@ -549,6 +556,8 @@ pub fn run(
         );
     }
 
+    prepare_neural_engine(&out_file, platform);
+
     let did = format!(
         "imported {} — {} in {} → {}",
         source.name,
@@ -845,6 +854,7 @@ fn overlay_onto_artifact(
             before.deployment
         );
     }
+    prepare_neural_engine(&renamed, platform);
     Ok(crate::ui::Answer::did(format!(
         "overlaid {} — {} in {} → {}",
         overlay.path.display(),
@@ -2761,5 +2771,35 @@ mod tests {
         );
         let out = Path::new("/tmp/mine.zt");
         assert_eq!(specialized_path(out, "whatever", &stamp, Some(out)), out);
+    }
+}
+
+/// Compiles the Neural Engine programs `artifact` serves with on this Mac,
+/// so its first boot finds them cached. No engine boots and nothing runs on
+/// the GPU: the load's own site choice and compile jobs, over the
+/// artifact's metadata (`server::standalone::prepare_neural_engine`), so a
+/// server already serving here is not disturbed. Nothing here is required:
+/// a Mac without a Neural Engine or another target does nothing, and a
+/// compile that fails leaves the artifact as imported, its first boot
+/// compiling them as before.
+fn prepare_neural_engine(artifact: &Path, platform: Platform) {
+    if platform != Platform::Metal || !server::standalone::neural_engine_here() {
+        return;
+    }
+    eprintln!("compiling Neural Engine programs for this Mac (first boot will skip this)");
+    let started = std::time::Instant::now();
+    match server::standalone::prepare_neural_engine(artifact, &crate::paths::pie_home()) {
+        Ok(0) => eprintln!(
+            "no Neural Engine program to compile: this model runs on the GPU here ({})",
+            crate::ui::duration(started.elapsed())
+        ),
+        Ok(programs) => eprintln!(
+            "{programs} Neural Engine program(s) ready in {}",
+            crate::ui::duration(started.elapsed())
+        ),
+        Err(why) => eprintln!(
+            "warning: the Neural Engine programs were not compiled ({why:#}); the first boot \
+             will compile them"
+        ),
     }
 }
