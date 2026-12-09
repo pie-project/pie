@@ -2968,7 +2968,8 @@ impl Pools {
                             // bytes are its own (no other entry of any group
                             // writes them).
                             #[allow(unsafe_code)]
-                            let into = unsafe { std::slice::from_raw_parts_mut(host as *mut u8, n) };
+                            let into =
+                                unsafe { std::slice::from_raw_parts_mut(host as *mut u8, n) };
                             group.read_into(read, into)?;
                             read += n as u64;
                         }

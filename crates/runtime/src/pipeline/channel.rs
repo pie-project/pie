@@ -390,9 +390,7 @@ impl ChannelCell {
                 got: native.len(),
             });
         }
-        if self.readonly_sealed
-            || (self.is_readonly_seeded_device() && self.taken_seed.is_some())
-        {
+        if self.readonly_sealed || (self.is_readonly_seeded_device() && self.taken_seed.is_some()) {
             return Err(ChannelError::WrongRole {
                 role: self.role.unwrap_or(HostRole::None),
                 op: "put",
@@ -1214,5 +1212,4 @@ mod tests {
         publish_wire(&cell, &pack_bool(&native));
         assert_eq!(cell.lock().unwrap().take().unwrap(), native);
     }
-
 }

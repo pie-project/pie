@@ -1730,7 +1730,8 @@ impl KvPageTable {
                 }
                 Some(None) => {}
                 Some(Some(live_runs)) => {
-                    let kept: HashSet<u32> = union(live_runs.clone()).into_iter().flatten().collect();
+                    let kept: HashSet<u32> =
+                        union(live_runs.clone()).into_iter().flatten().collect();
                     for (idx, b) in backings.iter().enumerate() {
                         if let KvPageBacking::Resident(pid) = b
                             && !kept.contains(&(idx as u32))

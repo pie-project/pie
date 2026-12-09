@@ -370,9 +370,7 @@ impl VmTracker {
         let newly_unpinned: Vec<u32> = ids
             .iter()
             .copied()
-            .filter(|&id| {
-                s.idle_set_mut(kind).insert(id) || mode != UnpinMode::Droppable
-            })
+            .filter(|&id| s.idle_set_mut(kind).insert(id) || mode != UnpinMode::Droppable)
             .collect();
         if newly_unpinned.is_empty() {
             return;
@@ -481,8 +479,7 @@ impl VmTracker {
             self.remove_idle(&mut s, kind, &cancelled_vec);
             unpinned_ids.retain(|&p| !cancelled.contains(p));
         }
-        self.has_pending
-            .store(!s.ops.is_empty(), Ordering::Release);
+        self.has_pending.store(!s.ops.is_empty(), Ordering::Release);
         if unpinned_ids.is_empty() {
             Vec::new()
         } else {
@@ -942,8 +939,7 @@ impl VmTracker {
             cancel_freed_allocs(&mut ops);
             let (reclaim, rest) = split_independent_reclaim(ops);
             s.ops = rest;
-            self.has_pending
-                .store(!s.ops.is_empty(), Ordering::Release);
+            self.has_pending.store(!s.ops.is_empty(), Ordering::Release);
             reclaim
         };
         let count = reclaim.len();
@@ -1493,5 +1489,4 @@ mod tests {
             "fully cancelled prefix hit must emit zero shard mutations"
         );
     }
-
 }

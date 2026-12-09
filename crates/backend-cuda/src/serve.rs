@@ -1121,10 +1121,7 @@ impl Shell {
             if let Some(existing) = self.landings.get(&key) {
                 if !existing.holders.is_empty() {
                     return Err(Fault::Adapter {
-                        bank: planes
-                            .first()
-                            .map(|(b, _)| b.clone())
-                            .unwrap_or_default(),
+                        bank: planes.first().map(|(b, _)| b.clone()).unwrap_or_default(),
                         why: format!(
                             "adapter slots {slots:?} overlap live landing {} (id {}, holders {})",
                             key,
@@ -1711,8 +1708,10 @@ impl Shell {
             Reap::All,
         );
         if let Some(t0) = started {
-            self.live
-                .tally(engine::live::Tally::HostSyncUs, t0.elapsed().as_micros() as u64);
+            self.live.tally(
+                engine::live::Tally::HostSyncUs,
+                t0.elapsed().as_micros() as u64,
+            );
         }
         res
     }

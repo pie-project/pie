@@ -679,7 +679,10 @@ impl<I: PoolId> ShapePool<I> {
         }
         match (kind, &self.slots) {
             (::engine::wire::PageKind::Kv, Backing::Shape(shared, shape)) => {
-                let combined_kv = shared.lock().unwrap().vm_kv_available_pages(*shape, target_kv);
+                let combined_kv = shared
+                    .lock()
+                    .unwrap()
+                    .vm_kv_available_pages(*shape, target_kv);
                 let by_kv_target =
                     raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize);
                 raw.min(by_kv_target).min(combined_kv)
@@ -699,7 +702,8 @@ impl<I: PoolId> ShapePool<I> {
                 let s = shared.lock().unwrap();
                 let rem_chunks = s.vm_combined_free_chunks(target_kv);
                 let partial = s.pool().partial_free(*shape);
-                let combined = partial.saturating_add(u64::from(s.shape_slots_fitting(*shape, rem_chunks)));
+                let combined =
+                    partial.saturating_add(u64::from(s.shape_slots_fitting(*shape, rem_chunks)));
                 raw.min(usize::try_from(combined).unwrap_or(usize::MAX))
             }
             _ => raw,
@@ -763,7 +767,8 @@ impl<I: PoolId> ShapePool<I> {
     /// rung (a smaller rung's room counts once the rung is lowered).
     pub fn capacity(&self) -> u32 {
         let raw = self.raw_capacity();
-        self.vm_target_capacity().map_or(raw, |target| raw.min(target))
+        self.vm_target_capacity()
+            .map_or(raw, |target| raw.min(target))
     }
 
     fn raw_capacity(&self) -> u32 {

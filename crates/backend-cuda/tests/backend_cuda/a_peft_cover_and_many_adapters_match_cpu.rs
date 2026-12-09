@@ -455,19 +455,41 @@ def checkpoints(m):
 "#
     );
     let files = [
-        ("//lib/elemwise.poem", include_str!("../../../../models/lib/elemwise.poem")),
-        ("//lib/norm.poem", include_str!("../../../../models/lib/norm.poem")),
-        ("//lib/peft.poem", include_str!("../../../../models/lib/peft.poem")),
-        ("//lib/attn.poem", include_str!("../../../../models/lib/attn.poem")),
-        ("//lib/mlp.poem", include_str!("../../../../models/lib/mlp.poem")),
-        ("//lib/nn.poem", include_str!("../../../../models/lib/nn.poem")),
+        (
+            "//lib/elemwise.poem",
+            include_str!("../../../../models/lib/elemwise.poem"),
+        ),
+        (
+            "//lib/norm.poem",
+            include_str!("../../../../models/lib/norm.poem"),
+        ),
+        (
+            "//lib/peft.poem",
+            include_str!("../../../../models/lib/peft.poem"),
+        ),
+        (
+            "//lib/attn.poem",
+            include_str!("../../../../models/lib/attn.poem"),
+        ),
+        (
+            "//lib/mlp.poem",
+            include_str!("../../../../models/lib/mlp.poem"),
+        ),
+        (
+            "//lib/nn.poem",
+            include_str!("../../../../models/lib/nn.poem"),
+        ),
         ("peft_decoder_aba.poem", src.as_str()),
     ];
     let pkg = Package::new("peft_decoder_aba", &files).expect("peft decoder package loads");
     let deploy = Deploy {
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
-    pkg.trace("peft-decoder-aba", &deploy, "peft-decoder-aba", Platform::Cuda)
-        .expect("peft decoder traces")
+    pkg.trace(
+        "peft-decoder-aba",
+        &deploy,
+        "peft-decoder-aba",
+        Platform::Cuda,
+    )
+    .expect("peft decoder traces")
 }
-

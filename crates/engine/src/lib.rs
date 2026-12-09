@@ -56,8 +56,7 @@ pub use engine::{
     BehindNeed, BehindSeat, BehindServing, CapacitySink, CapacityUpdate, Channels, Completion,
     CompletionSink, DeviceFaultSink, Engine, EvictionSink, HostRoom, KvWrites, Landing,
     LandingSink, LaneFault, Peers, Pool, Prepared, ProgramCompile, Programs, SettledTokens,
-    StepDone, StepOutcome,
-    TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
+    StepDone, StepOutcome, TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
 };
 pub use error::{Error, Result};
 pub use fire::{

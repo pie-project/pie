@@ -392,7 +392,12 @@ fn resolve_from_settled(
     step: u32,
 ) -> Option<StepControl> {
     let mut g = events.lock().unwrap();
-    let attached: Vec<_> = sp.step.attachments.iter().filter(|a| !a.adapter_only).collect();
+    let attached: Vec<_> = sp
+        .step
+        .attachments
+        .iter()
+        .filter(|a| !a.adapter_only)
+        .collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while g.faults.is_empty() && waits_on_frame(&g, sp, frame, step) {
         let now = std::time::Instant::now();
@@ -402,15 +407,17 @@ fn resolve_from_settled(
         let settled = Arc::clone(&g.settled);
         g = settled.wait_timeout(g, deadline - now).unwrap().0;
     }
-    let taken: Vec<Option<engine::SettledTokens>> =
-        attached.iter().map(|a| g.next_tokens.remove(&a.instance)).collect();
+    let taken: Vec<Option<engine::SettledTokens>> = attached
+        .iter()
+        .map(|a| g.next_tokens.remove(&a.instance))
+        .collect();
     drop(g);
     if !sp.inbound_cells.is_empty()
         || taken.iter().any(Option::is_none)
-        || attached
-            .iter()
-            .zip(&taken)
-            .any(|(a, t)| t.as_ref().is_some_and(|t| t.lanes.len() < a.lanes.max(1) as usize))
+        || attached.iter().zip(&taken).any(|(a, t)| {
+            t.as_ref()
+                .is_some_and(|t| t.lanes.len() < a.lanes.max(1) as usize)
+        })
     {
         return None;
     }
@@ -445,8 +452,7 @@ fn waits_on_frame(g: &GroupEvents, sp: &StepPacket, frame: FrameId, step: u32) -
         .iter()
         .filter(|a| !a.adapter_only)
         .any(|a| !g.next_tokens.contains_key(&a.instance))
-        && g
-            .in_flight_steps
+        && g.in_flight_steps
             .iter()
             .any(|(done, _)| done.frame == frame && done.step < step)
 }
@@ -488,10 +494,18 @@ impl Holder {
             if let Some(&(pp_stage, tp_rank)) = self.members.get(&shard_id) {
                 push_bounded(
                     &mut g.faults,
-                    ShardFaultRecord { shard_id, pp_stage, tp_rank, reason: err.to_string() },
+                    ShardFaultRecord {
+                        shard_id,
+                        pp_stage,
+                        tp_rank,
+                        reason: err.to_string(),
+                    },
                 );
             }
-            (g.completion_sink.clone(), std::mem::take(&mut g.in_flight_steps))
+            (
+                g.completion_sink.clone(),
+                std::mem::take(&mut g.in_flight_steps),
+            )
         };
         if let Some(cb) = sink {
             let msg = format!("ShardGroup fire failed: {err}");
@@ -1306,11 +1320,13 @@ impl ShardGroup {
                 shard.note_posted(packet);
             }
         }
-        self.events
-            .lock()
-            .unwrap()
-            .in_flight_steps
-            .push((engine::StepDone { frame: packet.frame_id, step }, lanes));
+        self.events.lock().unwrap().in_flight_steps.push((
+            engine::StepDone {
+                frame: packet.frame_id,
+                step,
+            },
+            lanes,
+        ));
         Ok(HeldStep {
             frame: packet.frame_id,
             step,
@@ -1325,7 +1341,11 @@ impl ShardGroup {
             let holder = Holder {
                 events: Arc::clone(&self.events),
                 posting: Arc::clone(&self.posting),
-                posters: self.shards.iter().map(|(&id, sh)| (id, sh.poster())).collect(),
+                posters: self
+                    .shards
+                    .iter()
+                    .map(|(&id, sh)| (id, sh.poster()))
+                    .collect(),
                 members: self
                     .spec
                     .stages

@@ -185,9 +185,9 @@ impl Context {
             let queue = device
                 .newCommandQueueWithMaxCommandBufferCount(QUEUE_DEPTH)
                 .ok_or(Fault::Device {
-                call: "newCommandQueue",
-                why: "the device would not open a command queue".to_string(),
-            })?;
+                    call: "newCommandQueue",
+                    why: "the device would not open a command queue".to_string(),
+                })?;
             let name = device.name().to_string();
             if !device.supportsFamily(MTLGPUFamily::Metal4) {
                 return Err(Fault::Device {

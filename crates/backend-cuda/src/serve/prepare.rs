@@ -3284,5 +3284,4 @@ mod tests {
         assert_eq!(fold_held(&mut ahead, 7, Some(48), false), 48);
         assert!(ahead.is_empty());
     }
-
 }

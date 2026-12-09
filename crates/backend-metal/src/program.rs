@@ -1499,10 +1499,7 @@ impl Plane {
 
     /// The cells instance `id`'s newest pass in flight puts for the host
     /// to read ([`Session::host_read_puts`]); none with none in flight.
-    pub fn host_read_puts(
-        &self,
-        id: InstanceId,
-    ) -> Result<Vec<(u32, held::Held, u64, usize)>> {
+    pub fn host_read_puts(&self, id: InstanceId) -> Result<Vec<(u32, held::Held, u64, usize)>> {
         let Some(bound) = self.instances.get(&id) else {
             return Ok(Vec::new());
         };
@@ -1520,8 +1517,12 @@ impl Plane {
     pub fn fed_token_cells(&self, feeding: &[InstanceId]) -> Vec<(InstanceId, held::Held, u64)> {
         let mut puts: Vec<&Arc<SharedRing>> = Vec::new();
         for id in feeding {
-            let Some(bound) = self.instances.get(id) else { continue };
-            let Some(program) = self.programs.get(&bound.program_id) else { continue };
+            let Some(bound) = self.instances.get(id) else {
+                continue;
+            };
+            let Some(program) = self.programs.get(&bound.program_id) else {
+                continue;
+            };
             for (channel, ring) in bound.shared.iter().enumerate() {
                 if let Some(ring) = ring
                     && program.plan.puts_channel(channel as u32, Attach::Epilogue)
@@ -1538,7 +1539,9 @@ impl Plane {
             if feeding.contains(id) || bound.session.in_flight() > 0 || bound.parked {
                 continue;
             }
-            let Some(program) = self.programs.get(&bound.program_id) else { continue };
+            let Some(program) = self.programs.get(&bound.program_id) else {
+                continue;
+            };
             let Some(binding) = program.plan.package.ports.iter().find(|binding| {
                 binding.port == eta_ir::registry::Port::EmbedTokens && !binding.is_const
             }) else {

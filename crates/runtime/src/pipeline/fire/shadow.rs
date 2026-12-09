@@ -386,5 +386,4 @@ mod tests {
             "a folded copy must carry the value forward"
         );
     }
-
 }

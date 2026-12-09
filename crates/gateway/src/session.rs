@@ -1769,5 +1769,4 @@ mod tests {
         assert!(!sessions.inner.turns.lock().unwrap().contains_key(&ReqId(2)));
         assert!(!router.ended.lock().unwrap().contains(&handle.id()));
     }
-
 }

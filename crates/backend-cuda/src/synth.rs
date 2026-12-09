@@ -621,5 +621,4 @@ mod tests {
              twice the bf16 plane's bytes"
         );
     }
-
 }

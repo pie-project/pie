@@ -192,6 +192,9 @@ fn before_a_lane_finishes_one_always_starts() {
         step_ns: None,
     };
     run(&worker, arrivals_stating(&burst, 2 << 20));
-    assert!(!held(burst[0]), "the first starts though it outgrows the room");
+    assert!(
+        !held(burst[0]),
+        "the first starts though it outgrows the room"
+    );
     assert!(held(burst[1]));
 }

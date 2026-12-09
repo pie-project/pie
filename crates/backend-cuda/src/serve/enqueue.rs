@@ -388,8 +388,10 @@ impl Shell {
             self.device.synchronize()?;
             if let Some(t0) = sync0 {
                 self.live.tally(engine::live::Tally::HostSync, 1);
-                self.live
-                    .tally(engine::live::Tally::HostSyncUs, t0.elapsed().as_micros() as u64);
+                self.live.tally(
+                    engine::live::Tally::HostSyncUs,
+                    t0.elapsed().as_micros() as u64,
+                );
             }
         }
         // The lanes' commits gate the body on the device; the host waits on none.

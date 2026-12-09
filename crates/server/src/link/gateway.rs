@@ -295,11 +295,16 @@ enum TokenSink {
 }
 
 impl TokenSink {
-    async fn push_one(&self, req_id: ReqId, chunk: Tokens) -> Result<Control, tarpc::client::RpcError> {
+    async fn push_one(
+        &self,
+        req_id: ReqId,
+        chunk: Tokens,
+    ) -> Result<Control, tarpc::client::RpcError> {
         match self {
-            TokenSink::Rpc(gw) => gw
-                .push_tokens(fabric::gateway::until_link_lost(), req_id, chunk)
-                .await,
+            TokenSink::Rpc(gw) => {
+                gw.push_tokens(fabric::gateway::until_link_lost(), req_id, chunk)
+                    .await
+            }
             #[cfg(feature = "standalone")]
             TokenSink::Direct {
                 sessions,
@@ -317,9 +322,10 @@ impl TokenSink {
             return self.push_one(req_id, chunks.pop().unwrap()).await;
         }
         match self {
-            TokenSink::Rpc(gw) => gw
-                .push_tokens_batch(fabric::gateway::until_link_lost(), req_id, chunks)
-                .await,
+            TokenSink::Rpc(gw) => {
+                gw.push_tokens_batch(fabric::gateway::until_link_lost(), req_id, chunks)
+                    .await
+            }
             #[cfg(feature = "standalone")]
             TokenSink::Direct {
                 sessions,
@@ -1191,5 +1197,4 @@ mod handle_turn_tests {
         assert!(!turn_terminal(&reply(true), Some(3), true, &mut process));
         assert_eq!(process.as_deref(), Some("why, or an id"));
     }
-
 }

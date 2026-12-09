@@ -176,5 +176,4 @@ mod tests {
             "a media lane with an adapter is not plain media"
         );
     }
-
 }

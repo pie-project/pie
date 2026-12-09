@@ -661,14 +661,21 @@ mod tests {
             vec![poem_ir::Request::new(1, false).adapted(true)],
             vec![poem_ir::Request::new(4, false)],
             vec![poem_ir::Request::new(4, false).adapted(true)],
-            vec![poem_ir::Request::new(4, false).adapted(true).with_media(true)],
+            vec![
+                poem_ir::Request::new(4, false)
+                    .adapted(true)
+                    .with_media(true),
+            ],
             Vec::new(),
         ];
         let keyed = plain_of(&landing, &[]);
         assert!(keyed.contains(0) && keyed.contains(2));
         assert!(keyed.contains(1) && keyed.contains(3));
         assert!(!keyed.contains(4));
-        assert_eq!(adapted_of(&landing).iter().collect::<Vec<_>>(), vec![1, 3, 4]);
+        assert_eq!(
+            adapted_of(&landing).iter().collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
     }
 
     #[test]

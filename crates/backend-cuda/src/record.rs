@@ -2116,5 +2116,4 @@ mod tests {
             "an empty body is not a capture: nothing was recorded",
         );
     }
-
 }

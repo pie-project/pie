@@ -256,7 +256,8 @@ pub(super) fn mixed_keys(deployment: &Deployment, point: u32, into: &mut Targets
     // Scored classes were previously inside `deployment.drafting` (when drafting
     // matched all `!plain` classes); keeping them excluded here preserves that
     // pre-existing arming behavior now that `drafting` is narrowed to `drafts_only`.
-    let alone = |class: &usize| !deployment.drafting.contains(class) && !deployment.scored.contains(*class);
+    let alone =
+        |class: &usize| !deployment.drafting.contains(class) && !deployment.scored.contains(*class);
     for decode in deployment.decoders.iter().copied().filter(alone) {
         let decode_adapted = deployment.adapted.contains(decode);
         for class in deployment.prefilling.iter().copied().filter(alone) {
@@ -1650,5 +1651,4 @@ mod tests {
             "after the decode bodies, the top bucket's compositions"
         );
     }
-
 }

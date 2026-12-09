@@ -461,5 +461,4 @@ mod tests {
             .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
             .collect()
     }
-
 }

@@ -269,9 +269,12 @@ where
 }
 
 fn is_vm_not_resident(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| matches!(cause.downcast_ref::<::engine::Error>(), Some(::engine::Error::NotResident { .. })))
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<::engine::Error>(),
+            Some(::engine::Error::NotResident { .. })
+        )
+    })
 }
 
 async fn resume_async_with_pin<F, Fut>(
@@ -716,15 +719,15 @@ mod tests {
         crate::store::rs::RsWorkingSetId,
         Vec<u32>,
     ) {
-        use ::engine::chunk::{
-            ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
-            SlotShape,
-        };
         use crate::store::chunks::Seats;
         use crate::store::kv::{KvStore, PageCommit};
         use crate::store::rs::{RsGeometry, RsStore};
         use crate::store::shared::SharedPool;
         use crate::store::vm::VmTracker;
+        use ::engine::chunk::{
+            ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
+            SlotShape,
+        };
         use std::sync::{Arc, Mutex};
 
         let facts = ChunkFacts {
@@ -828,5 +831,4 @@ mod tests {
         };
         (stores, key, ws_dst, rs_dst, tokens)
     }
-
 }

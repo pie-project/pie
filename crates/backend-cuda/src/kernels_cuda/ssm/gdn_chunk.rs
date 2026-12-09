@@ -515,7 +515,8 @@ pub fn gated_delta_chunked_with_tail(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const BK_MAX_FLA: u32 = 128;
-    let scan = y.rows <= ctx.tuning().ssm_gdn_scan_until() || SERIAL_SCAN.with(core::cell::Cell::get);
+    let scan =
+        y.rows <= ctx.tuning().ssm_gdn_scan_until() || SERIAL_SCAN.with(core::cell::Cell::get);
     if let Some(t) = tail
         && scan
         && state.fused_decay
@@ -816,5 +817,4 @@ mod tests {
         assert!(scan_smem_at(128, SCAN_BV) > 101_376);
         assert!(scan_smem_at(128, SCAN_BV_NARROW) <= 101_376);
     }
-
 }

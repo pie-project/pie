@@ -757,4 +757,3 @@ fn a_causal_conv_carries_its_frames_across_fires_in_the_lanes_slot() {
     drop(shell);
     let _ = std::fs::remove_dir_all(&dir);
 }
-

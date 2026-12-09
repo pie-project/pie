@@ -115,11 +115,15 @@ where
         for (step_idx, &lanes) in step_lanes.iter().enumerate().skip(at) {
             let mut outcome = StepOutcome::lost(
                 lanes,
-                format!("step {step_idx} of frame {} never ran: a lane before it was refused", frame_id.0),
+                format!(
+                    "step {step_idx} of frame {} never ran: a lane before it was refused",
+                    frame_id.0
+                ),
             );
             if step_idx == at {
                 for refusal in &fired.refused {
-                    if let Some(lane) = outcome.faulted.iter_mut().find(|f| f.lane == refusal.lane) {
+                    if let Some(lane) = outcome.faulted.iter_mut().find(|f| f.lane == refusal.lane)
+                    {
                         *lane = refusal.clone();
                     }
                 }
@@ -228,10 +232,16 @@ mod tests {
             }
         });
         // The fired step settles where it lands; the two after it here.
-        assert_eq!(settled.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            settled.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         let refused = &settled[0].1;
         assert_eq!(refused.len(), 3, "every lane of the refused step faults");
-        assert_eq!(refused[1].reason, "no room", "the refused lane by its own reason");
+        assert_eq!(
+            refused[1].reason, "no room",
+            "the refused lane by its own reason"
+        );
         assert!(refused[0].reason.contains("never ran"));
         assert_eq!(settled[1].1.len(), 2);
     }

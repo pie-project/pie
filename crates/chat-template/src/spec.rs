@@ -113,10 +113,9 @@ impl Spec {
             "lines" => &["stop", "bos", "eos"],
             "minimax2" => &["identity"],
             "raw" => &["stop"],
-            "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi" | "kimi3"
-            | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama" | "qwen3_coder" => {
-                &[]
-            }
+            "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi"
+            | "kimi3" | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama"
+            | "qwen3_coder" => &[],
             other => {
                 return Err(format!(
                     "`{other}` names no template format; this build ships {}",

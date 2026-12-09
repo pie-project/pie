@@ -143,7 +143,10 @@ pub fn sink_only_channels(package: &eta_compiler::codegen::launch::LaunchPackage
                     op.tag,
                     eta_ir::op::tags::CHAN_READ | eta_ir::op::tags::CHAN_TAKE
                 ) && op.channel == Some(ch)
-                    && !unlaunched.get(result_base as usize).copied().unwrap_or(false)
+                    && !unlaunched
+                        .get(result_base as usize)
+                        .copied()
+                        .unwrap_or(false)
                 {
                     read_by_launched = true;
                     break;
@@ -1378,5 +1381,4 @@ mod tests {
             "and what would go wrong: {text}"
         );
     }
-
 }

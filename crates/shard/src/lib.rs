@@ -491,13 +491,22 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
                     *ahead -= 1;
                     continue;
                 }
-                g.outbound_cells.entry(key).or_default().push_back(cell.clone());
+                g.outbound_cells
+                    .entry(key)
+                    .or_default()
+                    .push_back(cell.clone());
             }
         }
         if let ShardEvent::StepSettled { done, .. } = &event
-            && let Some(instances) = g.posted.get_mut(&(done.frame, done.step)).and_then(VecDeque::pop_front)
+            && let Some(instances) = g
+                .posted
+                .get_mut(&(done.frame, done.step))
+                .and_then(VecDeque::pop_front)
         {
-            if g.posted.get(&(done.frame, done.step)).is_some_and(VecDeque::is_empty) {
+            if g.posted
+                .get(&(done.frame, done.step))
+                .is_some_and(VecDeque::is_empty)
+            {
                 g.posted.remove(&(done.frame, done.step));
             }
             for instance in instances {
@@ -1336,8 +1345,8 @@ mod tests {
                 supports_taps: false,
                 supports_vm_memory: false,
                 vm_swap_pages: 0,
-            vm_host_chunks: 0,
-            vm_disk_chunks: 0,
+                vm_host_chunks: 0,
+                vm_disk_chunks: 0,
                 shard_layout: None,
             })
         }

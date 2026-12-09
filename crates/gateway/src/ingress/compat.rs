@@ -1034,5 +1034,4 @@ mod tests {
         state_prompt("/v1/chat/completions", &json!({"messages": []}), &mut props);
         assert!(props.is_empty());
     }
-
 }

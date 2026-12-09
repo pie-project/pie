@@ -1608,7 +1608,11 @@ impl LoadedPacks {
                 None => None,
             };
 
-            let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
+            let lane_shaped = call
+                .outs
+                .iter()
+                .flatten()
+                .any(|&v| run.unwindowed_shaped(v));
             let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
             let voxel_shaped = call.outs.iter().flatten().any(|&v| run.voxel_shaped(v));
             let unwindowed = meta.unwindowed || lane_shaped || expert_shaped || voxel_shaped;
@@ -1875,7 +1879,11 @@ impl LoadedPacks {
                 // If the pack declines (e.g. out-of-place alias or lane-shaped
                 // readout), return `Ok(None)` so `backend-cuda` falls back cleanly.
                 if self.registry.get(call.symbol.as_str()).is_some()
-                    && !call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v))
+                    && !call
+                        .outs
+                        .iter()
+                        .flatten()
+                        .any(|&v| run.unwindowed_shaped(v))
                 {
                     let scratch = poem_ir::ScratchSpec::default();
                     if self.dispatch_so_plugin(
@@ -1897,7 +1905,11 @@ impl LoadedPacks {
                 .dispatch_poem_configure(run, cover_id, bid.0 as usize, spec, call, cfg, rows)
                 .map(Some),
             KernelImpl::Launch(plan) => {
-                let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
+                let lane_shaped = call
+                    .outs
+                    .iter()
+                    .flatten()
+                    .any(|&v| run.unwindowed_shaped(v));
                 let first_out_rows = call
                     .outs
                     .iter()
@@ -2903,7 +2915,11 @@ impl LoadedPacks {
                 }
             }
 
-            let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
+            let lane_shaped = call
+                .outs
+                .iter()
+                .flatten()
+                .any(|&v| run.unwindowed_shaped(v));
             let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
             let voxel_shaped = call.outs.iter().flatten().any(|&v| run.voxel_shaped(v));
             let unwindowed = lane_shaped || expert_shaped || voxel_shaped;
@@ -4212,7 +4228,11 @@ impl LoadedPacks {
             let slots = self.slots.get(&call.symbol);
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
-            let lane_shaped = call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v));
+            let lane_shaped = call
+                .outs
+                .iter()
+                .flatten()
+                .any(|&v| run.unwindowed_shaped(v));
             let stage_ptr = if lane_shaped {
                 0
             } else {
@@ -4445,7 +4465,12 @@ impl LoadedPacks {
         // `enqueue()` call so consolidated CUDA packs honor every profile knob
         // (e.g. `elemwise.rows_vec`, `pdl`) and staged CUDA Graph window.
         handles.device_props = core::ptr::from_ref(run.ctx()).cast();
-        let device_window_ptr = if call.outs.iter().flatten().any(|&v| run.unwindowed_shaped(v)) {
+        let device_window_ptr = if call
+            .outs
+            .iter()
+            .flatten()
+            .any(|&v| run.unwindowed_shaped(v))
+        {
             0
         } else {
             match run.ctx().stage() {

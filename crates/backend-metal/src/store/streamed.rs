@@ -2011,10 +2011,7 @@ impl Ring {
     /// as far past `now`; one read once, as far past `now` as its read lies
     /// behind it (no pace yet, and the longer unread the later).
     fn next_read(&self, atom: u32, now: u64) -> u64 {
-        let (last, gap) = (
-            self.last[atom as usize],
-            u64::from(self.gap[atom as usize]),
-        );
+        let (last, gap) = (self.last[atom as usize], u64::from(self.gap[atom as usize]));
         if gap == 0 {
             return now.saturating_add(now.saturating_sub(last));
         }

@@ -2459,7 +2459,10 @@ impl Shell {
                     }
                     vec![u32::from_le_bytes(raw)]
                 } else if let Some(env) = envelope.as_ref() {
-                    match env.lane(local, lane_idx).and_then(|ports| ports.tokens().map(<[u32]>::to_vec)) {
+                    match env
+                        .lane(local, lane_idx)
+                        .and_then(|ports| ports.tokens().map(<[u32]>::to_vec))
+                    {
                         Ok(tokens) => tokens,
                         Err(_) => break,
                     }
@@ -3576,8 +3579,12 @@ fn beam_faulted(
 /// What a harvest tells the completion sink: why the step was lost, the
 /// lanes that faulted, and the next tokens it left its instances.
 type Told = Box<
-    dyn Fn(Option<String>, &[Faulted], Vec<engine::SettledTokens>, Vec<(engine::InstanceId, u32, Vec<u8>)>)
-        + Send,
+    dyn Fn(
+            Option<String>,
+            &[Faulted],
+            Vec<engine::SettledTokens>,
+            Vec<(engine::InstanceId, u32, Vec<u8>)>,
+        ) + Send,
 >;
 
 /// An attached instance whose epilogue did not commit: the step's lanes it
@@ -3758,34 +3765,36 @@ impl engine::frame::Shell for Shell {
             }
             words
         };
-        let tell: Told = Box::new(move |refused: Option<String>, faulted: &[Faulted], next_tokens, outbound_cells| {
-            let refused = refused.or_else(|| verdict.as_ref().and_then(|verdict| verdict()));
-            if let Some(done) = done.as_ref() {
-                let outcome = match &refused {
-                    None => {
-                        let mut outcome = engine::StepOutcome::wrote(ends.clone());
-                        for (lanes, instance, why) in faulted {
-                            outcome.fault_lanes(lanes.clone(), Some(*instance), why);
+        let tell: Told = Box::new(
+            move |refused: Option<String>, faulted: &[Faulted], next_tokens, outbound_cells| {
+                let refused = refused.or_else(|| verdict.as_ref().and_then(|verdict| verdict()));
+                if let Some(done) = done.as_ref() {
+                    let outcome = match &refused {
+                        None => {
+                            let mut outcome = engine::StepOutcome::wrote(ends.clone());
+                            for (lanes, instance, why) in faulted {
+                                outcome.fault_lanes(lanes.clone(), Some(*instance), why);
+                            }
+                            outcome.beam_common = common_words
+                                .iter()
+                                .map(|&(instance, word)| (instance, word.read()))
+                                .collect();
+                            outcome.next_tokens = next_tokens;
+                            outcome.outbound_cells = outbound_cells;
+                            outcome
                         }
-                        outcome.beam_common = common_words
-                            .iter()
-                            .map(|&(instance, word)| (instance, word.read()))
-                            .collect();
-                        outcome.next_tokens = next_tokens;
-                        outcome.outbound_cells = outbound_cells;
-                        outcome
-                    }
-                    Some(why) => engine::StepOutcome::lost(
-                        lanes,
-                        format!(
-                            "metal command buffer for frame {} step {}: {why}",
-                            done.at.frame, done.at.step
+                        Some(why) => engine::StepOutcome::lost(
+                            lanes,
+                            format!(
+                                "metal command buffer for frame {} step {}: {why}",
+                                done.at.frame, done.at.step
+                            ),
                         ),
-                    ),
-                };
-                (done.sink)(done.at, outcome);
-            }
-        });
+                    };
+                    (done.sink)(done.at, outcome);
+                }
+            },
+        );
         // One frame in flight: the engine settles inside submit, and the sink
         // has each step's reports before submit returns, told from the
         // harvest on this thread once the buffer completed. More: the
@@ -3823,8 +3832,14 @@ impl engine::frame::Shell for Shell {
                     .iter()
                     .filter(|(instance, _)| !self.programs.prologue_runs(*instance))
                     .filter_map(|(instance, lanes)| {
-                        let (buf, cell) = self.programs.token_cell_held(*instance).ok().flatten()?;
-                        Some((*instance, lanes.end.saturating_sub(lanes.start).max(1), buf, cell))
+                        let (buf, cell) =
+                            self.programs.token_cell_held(*instance).ok().flatten()?;
+                        Some((
+                            *instance,
+                            lanes.end.saturating_sub(lanes.start).max(1),
+                            buf,
+                            cell,
+                        ))
                     })
                     .collect();
                 // And those of the instances this step's passes feed, one
@@ -3841,18 +3856,23 @@ impl engine::frame::Shell for Shell {
             };
         // And the cells each attached instance's pass puts for the host to
         // read, so the host's takes do not wait on that thread either.
-        let outbound_reads: Vec<(engine::InstanceId, u32, crate::program::held::Held, u64, usize)> =
-            if in_handler.is_some() && self.host_comm.is_some() {
-                let mut reads = Vec::new();
-                for (instance, _) in &attached {
-                    for (channel, buf, offset, bytes) in self.programs.host_read_puts(*instance)? {
-                        reads.push((*instance, channel, buf, offset, bytes));
-                    }
+        let outbound_reads: Vec<(
+            engine::InstanceId,
+            u32,
+            crate::program::held::Held,
+            u64,
+            usize,
+        )> = if in_handler.is_some() && self.host_comm.is_some() {
+            let mut reads = Vec::new();
+            for (instance, _) in &attached {
+                for (channel, buf, offset, bytes) in self.programs.host_read_puts(*instance)? {
+                    reads.push((*instance, channel, buf, offset, bytes));
                 }
-                reads
-            } else {
-                Vec::new()
-            };
+            }
+            reads
+        } else {
+            Vec::new()
+        };
         // The windowed lanes' folds, after the forward that read their rows:
         // queue order lands them before any later fire reads the rings.
         let folds = std::mem::take(&mut self.window_folds);

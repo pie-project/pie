@@ -1806,16 +1806,13 @@ impl VmPool {
     fn slots_free_for(&self, shape: ShapeMeta) -> u32 {
         let limit = self.committed_phys_limit();
         let below = |l: u32| self.table.physical(l).is_some_and(|p| p < limit);
-        let open: usize = self
-            .non_full_chunks
-            .get(&shape.id)
-            .map_or(0, |set| {
-                set.iter()
-                    .filter(|&&l| below(l))
-                    .filter_map(|l| self.open_chunks.get(l))
-                    .map(|c| c.free_indices.len())
-                    .sum()
-            });
+        let open: usize = self.non_full_chunks.get(&shape.id).map_or(0, |set| {
+            set.iter()
+                .filter(|&&l| below(l))
+                .filter_map(|l| self.open_chunks.get(l))
+                .map(|c| c.free_indices.len())
+                .sum()
+        });
         let free = self.free_logical.iter().filter(|&&l| below(l)).count();
         let to_back = if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             self.state_phys_limit().saturating_sub(limit)
@@ -3429,9 +3426,7 @@ impl VmPool {
             }
         }
         if let Some((logical, slots, became_full)) = hit {
-            if became_full
-                && let Some(set) = self.non_full_chunks.get_mut(&meta.id)
-            {
+            if became_full && let Some(set) = self.non_full_chunks.get_mut(&meta.id) {
                 set.remove(&logical);
             }
             return Ok(slots);
@@ -3861,8 +3856,7 @@ impl VmPool {
                         binding.adapter_slots = existing.slots.clone();
                         existing.generation
                     } else {
-                        let slots =
-                            self.alloc_footprint(engine, meta, pfacts.adapter, events)?;
+                        let slots = self.alloc_footprint(engine, meta, pfacts.adapter, events)?;
                         binding.adapter_slots = slots.clone();
                         let generation = self.next_adapter_gen;
                         self.next_adapter_gen = self.next_adapter_gen.wrapping_add(1).max(1);
@@ -4776,7 +4770,11 @@ mod tests {
             .alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut ev)
             .unwrap();
         assert!(ev.is_empty(), "nothing was evicted: {ev:?}");
-        assert_eq!(pool.lent.len(), 17, "only the window's two chunks came back");
+        assert_eq!(
+            pool.lent.len(),
+            17,
+            "only the window's two chunks came back"
+        );
         let phys = pool.table.physical(first).unwrap();
         assert_eq!(phys % 2, 0, "the run lies in one segment");
     }

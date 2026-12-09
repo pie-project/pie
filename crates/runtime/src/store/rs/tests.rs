@@ -490,4 +490,3 @@ fn a_released_set_has_nothing_left_to_wait_for() {
     store.lock().unwrap().release_working_set(ws);
     assert!(waiting.as_mut().now_or_never().is_some());
 }
-

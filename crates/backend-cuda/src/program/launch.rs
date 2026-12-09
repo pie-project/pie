@@ -651,8 +651,19 @@ impl Rings {
     /// any host read/write or device ring copy.
     #[must_use]
     pub fn is_unbacked(&self, channel: usize) -> bool {
-        self.held.native_at.get(channel).copied().flatten().is_none()
-            && self.held.ring_bytes.get(channel).copied().flatten().is_none()
+        self.held
+            .native_at
+            .get(channel)
+            .copied()
+            .flatten()
+            .is_none()
+            && self
+                .held
+                .ring_bytes
+                .get(channel)
+                .copied()
+                .flatten()
+                .is_none()
     }
 
     pub fn write_cell(
@@ -2615,5 +2626,4 @@ mod tests {
             }
         }
     }
-
 }

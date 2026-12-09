@@ -799,5 +799,4 @@ mod tests {
         assert!(taint.device_decided.is_empty());
         assert!(taint.host_derivable());
     }
-
 }

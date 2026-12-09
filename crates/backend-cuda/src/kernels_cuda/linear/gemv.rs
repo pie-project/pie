@@ -30,7 +30,10 @@ pub(crate) fn gemv_kernel(
     } else if n.unsigned_abs() <= tuning.gemv_splitk_max_n() {
         let (warps, unroll) = if narrow { (4, 2) } else { (8, 1) };
         (
-            epi.kernel("gemv_multi_splitk_skeleton", &format!("{m}, {warps}, {unroll}")),
+            epi.kernel(
+                "gemv_multi_splitk_skeleton",
+                &format!("{m}, {warps}, {unroll}"),
+            ),
             true,
             warps,
         )

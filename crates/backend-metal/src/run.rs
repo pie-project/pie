@@ -869,8 +869,7 @@ impl<'c> Run<'c> {
             .ok_or_else(|| fault("a held fill with no expert fill".to_string()))?;
         // SAFETY: the ids' staging, written by the GPU before its fence and
         // not again until the await lands.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(held.routes.0.0.as_ptr(), held.routes.1) };
+        let bytes = unsafe { std::slice::from_raw_parts(held.routes.0.0.as_ptr(), held.routes.1) };
         let picked: Vec<i32> = bytes
             .as_chunks::<4>()
             .0

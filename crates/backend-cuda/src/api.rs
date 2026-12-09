@@ -1476,9 +1476,8 @@ impl Channels for Cuda {
         } else {
             None
         };
-        let seeded_immutable = device_only
-            && registration.seeded
-            && registration.extern_dir.is_none();
+        let seeded_immutable =
+            device_only && registration.seeded && registration.extern_dir.is_none();
         let endpoint = Arc::new(
             crate::program::Endpoint::open(
                 registration.host_role,

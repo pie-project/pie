@@ -50,7 +50,6 @@ impl Ballot {
             }
         }
     }
-
 }
 
 #[derive(Clone)]
@@ -282,7 +281,6 @@ impl BodySynth {
             } => (vec![(*class, *rows)], vec![(*images, *patches)]),
         }
     }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,11 +712,7 @@ impl Shell {
             //     (`pie_fa2_prefill_paged<cta_tile_q=16>`) and built-in fallback
             //     arms are compiled at load ahead of `serving_from_here()`.
             if !drafters.is_empty() {
-                let draft_max = shell
-                    .budget
-                    .readouts_per_lane
-                    .clamp(2, 16)
-                    .min(max_rows);
+                let draft_max = shell.budget.readouts_per_lane.clamp(2, 16).min(max_rows);
                 let mut draft_lens: Vec<u32> = if full {
                     (2..=draft_max).collect()
                 } else {
@@ -1941,7 +1935,6 @@ impl ResolveParams {
             buckets: buckets.to_vec(),
         }
     }
-
 }
 
 /// Pure schedule of `(decode_lanes, prefill_lanes, prefill_rows)` compositions
@@ -2353,6 +2346,4 @@ mod resolve_coverage_tests {
             }
         }
     }
-
-
 }
