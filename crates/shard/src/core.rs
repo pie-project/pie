@@ -141,8 +141,14 @@ impl<D: DeviceDriver> ShardCore<D> {
         lesser_budget(stated, self.device_budget)
     }
 
+    /// This shard keeps its snapshot shares under `dir`, and first takes
+    /// back what a crash left there.
     #[must_use]
     pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(error) = crate::snapshot_store::sweep(&dir) {
+            tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
+        }
         self.snapshot_dir = Some(dir);
         self
     }
