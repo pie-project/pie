@@ -44,8 +44,6 @@ const TOKENS: &str = "token-hashes.bin";
 const STATE: &str = "state.bin";
 const KV: &str = "kv";
 const SHARED: &str = "pages";
-/// Where a tenant's shards keep their shares, under its directory.
-const SHARDS: &str = "shards";
 
 static STORE: crate::slot::Slot<(PathBuf, u64)> = crate::slot::Slot::new();
 /// One save, load or delete at a time: a page's link count is what says
@@ -72,7 +70,12 @@ fn sweep(root: &Path) -> std::io::Result<()> {
         other => other?,
     };
     for tenant in tenants {
-        let tenant = tenant?.path();
+        let tenant = tenant?;
+        // A tenant's directory; the local shards' store beside them keeps its own.
+        if !tenant.file_name().to_string_lossy().starts_with('t') || !tenant.file_type()?.is_dir() {
+            continue;
+        }
+        let tenant = tenant.path();
         for entry in std::fs::read_dir(&tenant)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with("tmp-") {
@@ -230,6 +233,15 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 fn unhash(text: &str) -> Option<Hash256> {
     unhex(text)?.try_into().ok()
+}
+
+/// A tenant's space in each shard's own snapshot store: its directory's
+/// name here, the store's place the shard's machine names for itself.
+fn space(tenant_root: &Path) -> String {
+    tenant_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn tenant_dir(tenant: &str) -> Result<PathBuf, HandleError> {
@@ -809,7 +821,7 @@ async fn save_on_shards(
         let root = root.to_path_buf();
         blocking(move || used(&root)).await?
     };
-    let shards = tenant_root.join(SHARDS).to_string_lossy().into_owned();
+    let shards = space(tenant_root);
     let id = Uuid::new_v4().to_string();
     let saved = scheduler::save_slots(kv.engine, shards.clone(), id.clone(), units)
         .await
@@ -1308,10 +1320,7 @@ async fn load_on_shards(
         }
         None => None,
     };
-    let shards = tenant_dir(tenant)?
-        .join(SHARDS)
-        .to_string_lossy()
-        .into_owned();
+    let shards = space(&tenant_dir(tenant)?);
     let (d, n) = (dir.to_path_buf(), count);
     let hashes = blocking(move || {
         let hashes = std::fs::read(d.join(TOKENS))?;
@@ -1477,7 +1486,7 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
     .and_then(|text| serde_json::from_slice::<Manifest>(&text).ok())
     .and_then(|manifest| manifest.shards);
     if let Some(shares) = shares {
-        let shards = root.join(SHARDS).to_string_lossy().into_owned();
+        let shards = space(&root);
         scheduler::drop_slots(0, shards, shares.id)
             .await
             .map_err(|error| failed("giving back the snapshot's shares", error))?;

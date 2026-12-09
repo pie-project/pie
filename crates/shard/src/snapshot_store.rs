@@ -39,7 +39,7 @@ fn share_dir(root: &Path, snapshot: &str, shard: u32) -> PathBuf {
 
 /// Whether `name` is one path component: a snapshot's directory is named
 /// by the runtime, never a path into another.
-fn component(name: &str) -> Result<()> {
+pub(crate) fn component(name: &str) -> Result<()> {
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         return Err(Error::Invalid(format!(
             "snapshot store: `{name}` is no name"

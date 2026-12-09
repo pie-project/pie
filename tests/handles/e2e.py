@@ -305,7 +305,7 @@ async def t_snapshot_bytes(c, prog, whole):
         manifest = json.loads((root / "manifest.json").read_text())
         if manifest.get("shards"):
             # The shards keep the bytes: each share's units, in the order kept.
-            shares = root.parent / "shards" / "shares" / manifest["shards"]["id"]
+            shares = root.parent.parent / "shards" / root.parent.name / "shares" / manifest["shards"]["id"]
             return [sorted((p.name, p.read_bytes()) for p in d.iterdir() if p.name != "index")
                     for d in sorted(shares.iterdir())], b""
         pages = [(root / "kv" / str(i)).read_bytes() for i in range(len(manifest["pages"]))]

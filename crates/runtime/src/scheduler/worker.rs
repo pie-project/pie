@@ -443,24 +443,24 @@ pub(crate) enum HostKvOp {
     /// (`WeightCache::reload`), answering what it wrote as JSON.
     ReloadWeights(std::path::PathBuf),
     /// Each shard keeps its share of a snapshot's units (`slots`, logical
-    /// ids kind by kind) in its own store under `root`: JSON, each shard's
+    /// ids kind by kind) in space `space` of its own store: JSON, each shard's
     /// `(digest, bytes, fresh)` in id order. No byte passes the runtime.
     SaveSlots {
-        root: String,
+        space: String,
         snapshot: String,
         slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
     },
     /// Each shard writes its kept share into fresh logical ids `slots`,
     /// checked against what its save answered.
     LoadSlots {
-        root: String,
+        space: String,
         snapshot: String,
         slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
         digests: Vec<[u8; 32]>,
     },
     /// Each shard gives back its share of a snapshot.
     DropSlots {
-        root: String,
+        space: String,
         snapshot: String,
     },
     /// Direct `Shard -> Pool` KV (+ hybrid) export (returns JSON `(u64, Vec<ShardLayout>)`,

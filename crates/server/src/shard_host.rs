@@ -36,6 +36,10 @@ pub struct ShardHostConfig {
     /// This machine's device memory budget (`pie shard --budget-device`):
     /// every load takes the lesser of it and the coordinator's.
     pub budget_device: Option<u64>,
+    /// Where this machine keeps its shares of snapshots (`pie shard
+    /// --snapshot-dir`); `None`, [`crate::disk::shard_snapshot_dir`] of
+    /// `home`.
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 /// Starts a [`ShardServer`] serving the requested backend over authenticated TLS 1.3.
@@ -49,6 +53,10 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     let diagnostics = cfg.diagnostics.clone();
     let device = cfg.device.clone();
     let budget_device = cfg.budget_device;
+    let snapshot_dir = cfg
+        .snapshot_dir
+        .clone()
+        .unwrap_or_else(|| crate::disk::shard_snapshot_dir(&cfg.home));
 
     // Validate backend availability eagerly before opening the TLS listener.
     match engine_kind.as_str() {
@@ -71,6 +79,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
             &checkpoint_override,
             &diagnostics,
             budget_device,
+            &snapshot_dir,
         );
         #[cfg(any(
             feature = "backend-cuda",
@@ -81,7 +90,8 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
         let wrap = |eng: crate::backend::DriverBox| -> Box<dyn Backend> {
             let mut core = shard::ShardCore::new(eng)
                 .with_auth_token(token_for_backend.clone())
-                .with_blob_cache_dir(home.join("cache").join("blobs"));
+                .with_blob_cache_dir(home.join("cache").join("blobs"))
+                .with_snapshot_dir(snapshot_dir.clone());
             if let Some(ckpt) = &checkpoint_override {
                 core = core.with_checkpoint_override(ckpt.clone());
             }

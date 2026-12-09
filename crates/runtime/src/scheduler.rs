@@ -281,17 +281,17 @@ pub(crate) async fn write_host_kv(engine_id: usize, slots: Vec<u32>, bytes: Vec<
 }
 
 /// Each shard keeps its share of a snapshot's units in its own store under
-/// `root`: each shard's `(digest, bytes, fresh)`, in id order.
+/// space `space`: each shard's `(digest, bytes, fresh)`, in id order.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn save_slots(
     engine_id: usize,
-    root: String,
+    space: String,
     snapshot: String,
     slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
 ) -> Result<Vec<([u8; 32], u64, u64)>> {
     let answer = scheduler_handle(engine_id)?
         .host_kv(worker::HostKvOp::SaveSlots {
-            root,
+            space,
             snapshot,
             slots,
         })
@@ -303,14 +303,14 @@ pub(crate) async fn save_slots(
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn load_slots(
     engine_id: usize,
-    root: String,
+    space: String,
     snapshot: String,
     slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
     digests: Vec<[u8; 32]>,
 ) -> Result<()> {
     scheduler_handle(engine_id)?
         .host_kv(worker::HostKvOp::LoadSlots {
-            root,
+            space,
             snapshot,
             slots,
             digests,
@@ -321,9 +321,9 @@ pub(crate) async fn load_slots(
 
 /// Each shard gives back its share of a snapshot.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn drop_slots(engine_id: usize, root: String, snapshot: String) -> Result<()> {
+pub(crate) async fn drop_slots(engine_id: usize, space: String, snapshot: String) -> Result<()> {
     scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::DropSlots { root, snapshot })
+        .host_kv(worker::HostKvOp::DropSlots { space, snapshot })
         .await
         .map(drop)
 }

@@ -2002,18 +2002,18 @@ impl ShardGroup {
     }
 
     /// Keeps each shard's share of a snapshot's `slots` in its own store
-    /// under `root` ([`engine::wire::SnapshotSlots`]): what each answered,
+    /// in its space `space` ([`engine::wire::SnapshotSlots`]): what each answered,
     /// shard by shard in id order.
     pub fn save_slots(
         &mut self,
-        root: &str,
+        space: &str,
         snapshot: &str,
         slots: &[(engine::wire::PageKind, Vec<u32>)],
     ) -> Result<Vec<([u8; 32], u64, u64)>> {
         let mut saved = Vec::with_capacity(self.shards.len());
         for (&shard, sh) in &self.shards {
             let m = ShardMutation::SaveSlots(engine::wire::SnapshotSlots {
-                root: root.into(),
+                space: space.into(),
                 snapshot: snapshot.into(),
                 shard,
                 slots: slots.to_vec(),
@@ -2039,7 +2039,7 @@ impl ShardGroup {
     /// answered. The same topology only: a share of another is refused.
     pub fn load_slots(
         &mut self,
-        root: &str,
+        space: &str,
         snapshot: &str,
         slots: &[(engine::wire::PageKind, Vec<u32>)],
         digests: &[[u8; 32]],
@@ -2054,7 +2054,7 @@ impl ShardGroup {
         for ((&shard, sh), digest) in self.shards.iter().zip(digests) {
             let m = ShardMutation::LoadSlots {
                 slots: engine::wire::SnapshotSlots {
-                    root: root.into(),
+                    space: space.into(),
                     snapshot: snapshot.into(),
                     shard,
                     slots: slots.to_vec(),
@@ -2067,10 +2067,10 @@ impl ShardGroup {
     }
 
     /// Gives back every shard's share of a snapshot.
-    pub fn drop_slots(&mut self, root: &str, snapshot: &str) -> Result<()> {
+    pub fn drop_slots(&mut self, space: &str, snapshot: &str) -> Result<()> {
         for (&shard, sh) in &self.shards {
             sh.apply(vec![ShardMutation::DropSlots {
-                root: root.into(),
+                space: space.into(),
                 snapshot: snapshot.into(),
                 shard,
             }])?;

@@ -815,7 +815,7 @@ pub enum ShardMutation {
     /// Gives back the shard's share of a snapshot: its links, and each
     /// unit no other snapshot links.
     DropSlots {
-        root: String,
+        space: String,
         snapshot: String,
         shard: u32,
     },
@@ -892,13 +892,15 @@ pub enum ApplyResult {
 ///
 /// A unit is one logical id: a kv, rs-list or window page, or a whole
 /// record (every fixed shape's pieces). Each shard keeps its own share of
-/// each unit (its heads, its layers) on its own machine, under `root`: the
-/// units by content, `snapshot`'s directory linking them in order, its own
-/// under `shard`. A load is to the same topology: shard `k` reads what
-/// shard `k` kept.
+/// each unit (its heads, its layers) on its own machine, in the snapshot
+/// store that machine names for itself (`pie shard --snapshot-dir`), in
+/// `space` there (a tenant's): the units by content, `snapshot`'s directory
+/// linking them in order, its own under `shard`. A load is to the same
+/// topology: shard `k` reads what shard `k` kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotSlots {
-    pub root: String,
+    /// One path component: the space in each shard's store.
+    pub space: String,
     pub snapshot: String,
     pub shard: u32,
     /// Logical ids, kind by kind, in the order the units are kept.

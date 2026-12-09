@@ -4,6 +4,13 @@ pub fn engine_cache_dir(home: &Path) -> PathBuf {
     home.join("cache")
 }
 
+/// Where this machine's shards keep their shares of snapshots when it names
+/// no place (`pie shard --snapshot-dir`): beside the snapshots a server here
+/// keeps, so its budget counts what its own shards put down.
+pub fn shard_snapshot_dir(home: &Path) -> PathBuf {
+    home.join("snapshots").join("shards")
+}
+
 /// Where a load's kv slot files live when the config names no path.
 ///
 /// A persistent tier holds kv computed from these exact weights and is read

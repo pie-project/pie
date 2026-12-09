@@ -53,6 +53,12 @@ pub struct ShardArgs {
     /// budget is stated here.
     #[arg(long, value_name = "BYTES")]
     pub budget_device: Option<u64>,
+
+    /// Where this machine keeps its shares of handle snapshots (each shard
+    /// keeps its heads and layers of a snapshot on its own disk). Default:
+    /// `$PIE_HOME/snapshots/shards`.
+    #[arg(long, value_name = "DIR")]
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 pub async fn run_shard(
@@ -79,6 +85,7 @@ pub async fn run_shard(
         comm_advertise: args.comm_advertise,
         diagnostics: diag,
         budget_device: args.budget_device,
+        snapshot_dir: args.snapshot_dir,
     };
 
     let server = server::shard_host::start(cfg)?;

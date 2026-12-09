@@ -62,6 +62,9 @@ pub struct ShardCore<D: DeviceDriver> {
     /// This machine's device budget ([`Self::with_device_budget`]).
     device_budget: Option<u64>,
     blob_cache_dir: Option<std::path::PathBuf>,
+    /// Where this machine keeps its shards' shares of snapshots
+    /// ([`crate::snapshot_store`]); `None` keeps none.
+    snapshot_dir: Option<std::path::PathBuf>,
     multi_shard: bool,
     stated_steps: engine::StatedSteps,
     shard_layout: Option<state::ShardLayout>,
@@ -98,6 +101,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             checkpoint_override: None,
             device_budget: None,
             blob_cache_dir: None,
+            snapshot_dir: None,
             multi_shard: false,
             warm: false,
             stated_steps: engine::StatedSteps::default(),
@@ -135,6 +139,26 @@ impl<D: DeviceDriver> ShardCore<D> {
     /// `stated` bounded by this machine's own budget, where it states one.
     fn own_budget(&self, stated: Option<u64>) -> Option<u64> {
         lesser_budget(stated, self.device_budget)
+    }
+
+    #[must_use]
+    pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.snapshot_dir = Some(dir);
+        self
+    }
+
+    /// Space `space` of this shard's snapshot store: one path component, in
+    /// the store this machine names.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn snapshot_space(&self, space: &str) -> Result<std::path::PathBuf> {
+        crate::snapshot_store::component(space)?;
+        let dir = self.snapshot_dir.as_ref().ok_or_else(|| {
+            Error::unsupported(
+                self.driver.kind(),
+                "snapshots: this shard names no snapshot store",
+            )
+        })?;
+        Ok(dir.join(space))
     }
 
     #[must_use]
@@ -435,12 +459,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let units = self.snapshot_units(&share, None)?;
-                    let (digest, bytes, fresh) = crate::snapshot_store::save(
-                        std::path::Path::new(&share.root),
-                        &share.snapshot,
-                        share.shard,
-                        &units,
-                    )?;
+                    let space = self.snapshot_space(&share.space)?;
+                    let (digest, bytes, fresh) =
+                        crate::snapshot_store::save(&space, &share.snapshot, share.shard, &units)?;
                     Ok(ApplyResult::SlotsSaved {
                         digest,
                         bytes,
@@ -457,8 +478,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let count = slots.slots.iter().map(|(_, lids)| lids.len()).sum();
+                    let space = self.snapshot_space(&slots.space)?;
                     let units = crate::snapshot_store::load(
-                        std::path::Path::new(&slots.root),
+                        &space,
                         &slots.snapshot,
                         slots.shard,
                         &digest,
@@ -474,22 +496,19 @@ impl<D: DeviceDriver> ShardCore<D> {
                 }
             }
             ShardMutation::DropSlots {
-                root,
+                space,
                 snapshot,
                 shard,
             } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    crate::snapshot_store::drop_share(
-                        std::path::Path::new(&root),
-                        &snapshot,
-                        shard,
-                    )?;
+                    let space = self.snapshot_space(&space)?;
+                    crate::snapshot_store::drop_share(&space, &snapshot, shard)?;
                     Ok(ApplyResult::Unit)
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = (root, snapshot, shard);
+                    let _ = (space, snapshot, shard);
                     Err(Error::unsupported(kind, "drop_slots"))
                 }
             }
