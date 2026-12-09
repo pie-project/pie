@@ -122,6 +122,7 @@ pub fn plan(s: &Shape, pr: &Preset) -> R<Plan> {
         },
         levers: pr.levers.clone(),
         eta: pr.int("ETA").unwrap_or(0) != 0,
+        head_across: pr.int("HH").unwrap_or(0) != 0,
         seats,
     };
     // the kernels' shape of it (q heads a segment, the MLP's columns) must hold

@@ -11,7 +11,8 @@ use crate::kernels_cerebras::compile::block::eta_vm::{
     EMB_DOWN, EMB_SPLIT, EMB_UP, EMB_WEST, LOOP_CAST, LOOP_REDUCE, TURN_EVEN, TURN_ODD, TURN_TOP,
 };
 use crate::kernels_cerebras::compile::block::head::{
-    HEAD_COL_CAST, HEAD_RELAY, HEAD_ROW_REDUCE, HEAD_ROW_WORD, ROLE_RELAY, ROLE_SOURCE,
+    HEAD_ACROSS, HEAD_COL_CAST, HEAD_RELAY, HEAD_ROW_REDUCE, HEAD_ROW_WORD, ROLE_RELAY, ROLE_SOURCE,
+    VIA, VIA_HEAD_ACROSS,
 };
 use crate::kernels_cerebras::compile::block::segments::{SCORE_CAST, SEGMENT};
 use crate::kernels_cerebras::compile::block::units::{
@@ -334,7 +335,11 @@ pub fn head_routes(pe: &Pe) -> usize {
 pub fn head(pe: &Pe, h: HeadIo) -> R<Vec<u32>> {
     let pk = pe.parks(7)?;
     let ro = pe.member(HEAD_ROW_REDUCE)?;
-    let hx = pe.c(HANDOFF_ACROSS)?;
+    let hx = pe.c(if pe.note(VIA) & VIA_HEAD_ACROSS != 0 {
+        HEAD_ACROSS
+    } else {
+        HANDOFF_ACROSS
+    })?;
     let hn = if h.relay_north { pe.c(HEAD_RELAY)? } else { 0 };
     let hm = pe.c(HEAD_COL_CAST)?;
     let (relay, source) = (h.role == ROLE_RELAY, h.role == ROLE_SOURCE);

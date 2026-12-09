@@ -562,14 +562,7 @@ impl Reader<'_> {
             // (a q | k | v whose q is cut into its heads' halves: each part its own matvec's,
             // the packed product never made)
             Operation::Gather(Gather::SplitCols { outs, .. })
-                if outs.len() == 3
-                    && self.trace.nodes.iter().any(|n| {
-                        matches!(
-                            &n.op,
-                            Operation::Gather(Gather::SplitHeads { x, left_dim, right_dim, .. })
-                                if *x == outs[0] && left_dim == right_dim
-                        )
-                    }) =>
+                if outs.len() == 3 && heads_split(self.trace).contains(&outs[0]) =>
             {
                 Cols {
                     base: v,
@@ -661,6 +654,29 @@ fn rooted(op: &Operation) -> bool {
 /// The nodes the classes of `words` run whose results they use: a node of no result, one
 /// whose value the trace puts out or a merge takes, or one a live node reads.
 fn live_for(trace: &Trace, words: &[u64], step: &[u64]) -> Vec<bool> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        words.to_vec(),
+        step.to_vec(),
+    );
+    if let Some(l) = LIVE.with(|c| c.borrow().get(&key).cloned()) {
+        return l;
+    }
+    let l = live_for_of(trace, words, step);
+    LIVE.with(|c| c.borrow_mut().insert(key, l.clone()));
+    l
+}
+
+thread_local! {
+    /// [`live_for`]'s answers: (trace, its nodes, its values, the classes' words, the step's).
+    #[allow(clippy::type_complexity)]
+    static LIVE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, Vec<u64>, Vec<u64>), Vec<bool>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn live_for_of(trace: &Trace, words: &[u64], step: &[u64]) -> Vec<bool> {
     let mut kept = vec![false; trace.values.len()];
     for o in &trace.outputs {
         if let Some(k) = kept.get_mut(o.value.0 as usize) {
@@ -690,14 +706,26 @@ fn live_for(trace: &Trace, words: &[u64], step: &[u64]) -> Vec<bool> {
     };
     // the nodes any of the step's classes' results use (`step`: every class's word, a node
     // under none of them run by no class): a row-mixing one among them reads every class's rows
-    let mixing = {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        step.to_vec(),
+    );
+    let mixing = if let Some(m) = MIXING.with(|c| c.borrow().get(&key).cloned()) {
+        m
+    } else {
         let all: Vec<bool> = (trace.nodes.iter())
             .map(|nd| step.iter().any(|&w| nd.guard.holds(w)))
             .collect();
         let live = live_given(trace, &kept, all, |_| false);
-        (0..trace.nodes.len())
-            .map(|n| live[n] && !row_local(n))
-            .collect::<Vec<bool>>()
+        let m: std::rc::Rc<Vec<bool>> = std::rc::Rc::new(
+            (0..trace.nodes.len())
+                .map(|n| live[n] && !row_local(n))
+                .collect(),
+        );
+        MIXING.with(|c| c.borrow_mut().insert(key, m.clone()));
+        m
     };
     let run: Vec<bool> = trace
         .nodes
@@ -1272,6 +1300,129 @@ fn with_vector_casts(trace: &Trace, host: &BTreeSet<u32>, run: &mut Vec<u32>) {
     }
 }
 
+thread_local! {
+    /// Open [`Held`]s: while one is, the trace memos below outlive a unit's lowering.
+    static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The values an even head split reads (`gather.split_heads` of equal halves), once a trace.
+fn heads_split(trace: &Trace) -> std::rc::Rc<std::collections::HashSet<ValueId>> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+    );
+    if let Some(h) = HEADS_SPLIT.with(|c| c.borrow().get(&key).cloned()) {
+        return h;
+    }
+    let h: std::collections::HashSet<ValueId> = (trace.nodes.iter())
+        .filter_map(|n| match &n.op {
+            Operation::Gather(Gather::SplitHeads {
+                x,
+                left_dim,
+                right_dim,
+                ..
+            }) if left_dim == right_dim => Some(*x),
+            _ => None,
+        })
+        .collect();
+    let h = std::rc::Rc::new(h);
+    HEADS_SPLIT.with(|c| c.borrow_mut().insert(key, h.clone()));
+    h
+}
+
+thread_local! {
+    /// [`heads_split`]'s answers: (trace, its nodes, its values) -> the values.
+    #[allow(clippy::type_complexity)]
+    static HEADS_SPLIT: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), std::rc::Rc<std::collections::HashSet<ValueId>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+thread_local! {
+    /// [`live_for`]'s row-mixing nodes: (trace, its nodes, its values, the step's words) ->
+    /// whether each node mixes the step's rows.
+    #[allow(clippy::type_complexity)]
+    static MIXING: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, Vec<u64>), std::rc::Rc<Vec<bool>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The memos of one trace's answers ([`concat_out`], [`run_parts`], the routed groups).
+fn forget_trace_memos() {
+    CONCAT_OUT.with(|c| c.borrow_mut().clear());
+    PARTS.with(|c| c.borrow_mut().clear());
+    HEADS_SPLIT.with(|c| c.borrow_mut().clear());
+    MIXING.with(|c| c.borrow_mut().clear());
+    LIVE.with(|c| c.borrow_mut().clear());
+    LINEAGE.with(|c| c.borrow_mut().clear());
+    READERS.with(|c| c.borrow_mut().clear());
+    SCRATCH.with(|c| *c.borrow_mut() = None);
+    super::moe::forget_groups();
+}
+
+/// A lowering of many units over one borrowed trace: the trace memos are kept from one unit to
+/// the next (the trace cannot change while it is borrowed) and forgotten at both ends.
+pub struct Held;
+
+impl Default for Held {
+    fn default() -> Held {
+        Held::new()
+    }
+}
+
+impl Held {
+    #[must_use]
+    pub fn new() -> Held {
+        forget_trace_memos();
+        HELD.with(|h| h.set(h.get() + 1));
+        Held
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.with(|h| h.set(h.get() - 1));
+        forget_trace_memos();
+    }
+}
+
+thread_local! {
+    /// [`run_parts`]'s answers: (trace, its nodes, its values, the run) -> its regions.
+    static PARTS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, Vec<u32>), Option<Vec<Chain>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// [`chain::lower_run_parts`], once a run of a trace (its GQA halves each lower over a copy of
+/// the trace).
+fn run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        run.to_vec(),
+    );
+    if let Some(c) = PARTS.with(|c| c.borrow().get(&key).cloned()) {
+        return c;
+    }
+    let at = (key.0, key.1, key.2);
+    let c = SCRATCH.with(|sc| {
+        let mut sc = sc.borrow_mut();
+        if sc.as_ref().is_none_or(|(k, _, _)| *k != at) {
+            *sc = Some((at, chain::Escapes::of(trace), None));
+        }
+        let (_, escapes, copy) = sc.as_mut().expect("just set");
+        chain::lower_run_parts_in(trace, run, escapes, copy)
+    });
+    PARTS.with(|m| m.borrow_mut().insert(key, c.clone()));
+    c
+}
+
+thread_local! {
+    /// [`run_parts`]'s trace (as [`PARTS`] keys it), its escapes and its scratch copy.
+    #[allow(clippy::type_complexity)]
+    static SCRATCH: std::cell::RefCell<Option<((usize, usize, usize), chain::Escapes, Option<Trace>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The region of `run`, split where a run does not lower as one (each part lowered alone).
 fn regions(trace: &Trace, run: &[u32]) -> R<Vec<Chain>> {
     if run.is_empty() {
@@ -1279,7 +1430,7 @@ fn regions(trace: &Trace, run: &[u32]) -> R<Vec<Chain>> {
     }
     // (a part over row values of different widths — a q of 2 heads a kv head beside its v —
     // places on no one set of roots: its nodes apart)
-    if let Some(c) = chain::lower_run_parts(trace, run)
+    if let Some(c) = run_parts(trace, run)
         && (run.len() == 1 || !c.iter().any(|c| mixed(trace, c)))
     {
         return Ok(c);
@@ -1428,9 +1579,11 @@ pub fn lower_through(
     let word = words[0];
     // the nodes these classes run whose results they use (a final layer's tail another class
     // alone goes on with: not theirs)
-    LINEAGE.with(|c| c.borrow_mut().clear());
+    if HELD.with(std::cell::Cell::get) == 0 {
+        forget_trace_memos();
+    }
     let live = live_for(trace, words, step);
-    let readers = reader_index(trace);
+    let readers = readers_of(trace);
     let r = Reader {
         trace,
         word,
@@ -2614,6 +2767,26 @@ fn read_out_whole(trace: &Trace, v: ValueId) -> bool {
 /// step makes them: each part leaves for the host into its columns.
 #[must_use]
 pub fn concat_out(trace: &Trace) -> BTreeMap<ValueId, (ValueId, u32)> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+    );
+    if let Some(c) = CONCAT_OUT.with(|c| c.borrow().get(&key).cloned()) {
+        return c;
+    }
+    let c = concat_out_of(trace);
+    CONCAT_OUT.with(|m| m.borrow_mut().insert(key, c.clone()));
+    c
+}
+
+thread_local! {
+    /// [`concat_out`]'s answers: (trace, its nodes, its values) -> the parts.
+    static CONCAT_OUT: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), BTreeMap<ValueId, (ValueId, u32)>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn concat_out_of(trace: &Trace) -> BTreeMap<ValueId, (ValueId, u32)> {
     let mut out = BTreeMap::new();
     let mut ins = Vec::new();
     for n in &trace.nodes {
@@ -2764,6 +2937,28 @@ pub fn cross_part(trace: &Trace, v: ValueId) -> Option<CrossPart> {
 }
 
 /// Whether a node not in `own` reads `v` (or a value `v` is columns of: a split read outside).
+/// [`reader_index`], once a trace.
+fn readers_of(trace: &Trace) -> std::rc::Rc<Vec<Vec<u32>>> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+    );
+    if let Some(r) = READERS.with(|c| c.borrow().get(&key).cloned()) {
+        return r;
+    }
+    let r = std::rc::Rc::new(reader_index(trace));
+    READERS.with(|c| c.borrow_mut().insert(key, r.clone()));
+    r
+}
+
+thread_local! {
+    /// [`readers_of`]'s answers: (trace, its nodes, its values) -> each value's readers.
+    #[allow(clippy::type_complexity)]
+    static READERS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), std::rc::Rc<Vec<Vec<u32>>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Each value's readers: the nodes that take it in, or a merge of it.
 fn reader_index(trace: &Trace) -> Vec<Vec<u32>> {
     let mut out = vec![Vec::new(); trace.values.len()];

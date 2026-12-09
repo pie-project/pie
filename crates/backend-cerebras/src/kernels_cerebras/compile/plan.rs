@@ -363,6 +363,11 @@ pub struct Plan {
     /// ([`super::block::eta_sockets`], the preset's `ETA`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub eta: bool,
+    /// The last unit's x east into the head on a class of its own where the unit before it sits
+    /// in another column ([`super::block::head::across`], the preset's `HH`): what the search
+    /// takes only where nothing else builds at its positions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub head_across: bool,
 }
 
 fn one() -> u32 {

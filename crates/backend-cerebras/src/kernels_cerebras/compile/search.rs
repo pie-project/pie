@@ -65,9 +65,27 @@ pub fn search(shape: &Shape, ask: &Asked, keep: usize) -> R<Vec<Scored>> {
     first
 }
 
+/// [`search_gapped`] ungapped, then gapped; then, where neither builds, both again with the head's
+/// x in on a class of its own ([`Plan::head_across`]: `HH`, unless the ask sets it).
 fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<Scored>> {
-    search_gapped(shape, ask, positions, keep, false)
-        .or_else(|e| search_gapped(shape, ask, positions, keep, true).map_err(|_| e))
+    let both = |ask: &Asked| {
+        search_gapped(shape, ask, positions, keep, false)
+            .or_else(|e| search_gapped(shape, ask, positions, keep, true).map_err(|_| e))
+    };
+    both(ask).or_else(|e| {
+        if ask.set.split(',').any(|kv| kv.starts_with("HH=")) {
+            return Err(e);
+        }
+        let across = Asked {
+            positions: ask.positions,
+            set: if ask.set.is_empty() {
+                "HH=1".into()
+            } else {
+                format!("{},HH=1", ask.set)
+            },
+        };
+        both(&across).map_err(|_| e)
+    })
 }
 
 /// [`search_at`], an odd unit count's two unit columns snaked over a gap slot where `gapped`.

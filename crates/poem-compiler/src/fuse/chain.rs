@@ -957,13 +957,14 @@ fn ramp_bounds(
 }
 
 /// Who may read each value past a chain: another op, an output or a merge.
-pub(super) struct Escapes {
+pub struct Escapes {
     readers: Vec<Vec<u32>>,
     held: Vec<bool>,
 }
 
 impl Escapes {
-    pub(super) fn of(trace: &Trace) -> Escapes {
+    #[must_use]
+    pub fn of(trace: &Trace) -> Escapes {
         let mut readers = vec![Vec::new(); trace.values.len()];
         let mut held = vec![false; trace.values.len()];
         let mut ins = Vec::new();
@@ -1032,7 +1033,19 @@ pub fn lower_run(trace: &Trace, run: &[u32]) -> Option<Chain> {
 /// does not lower.
 #[must_use]
 pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
-    let escapes = Escapes::of(trace);
+    lower_run_parts_in(trace, run, &Escapes::of(trace), &mut None)
+}
+
+/// [`lower_run_parts`] with `trace`'s [`Escapes`] and a scratch copy of it (made at its first
+/// GQA pair, kept for the next: each side lowers over it with its one rotation in place) held by
+/// a caller that lowers many runs of one trace.
+#[must_use]
+pub fn lower_run_parts_in(
+    trace: &Trace,
+    run: &[u32],
+    escapes: &Escapes,
+    scratch: &mut Option<Trace>,
+) -> Option<Vec<Chain>> {
     let width = |v: ValueId| match form(trace, v) {
         Some(Form::Rows { width, .. }) => Some(width),
         _ => None,
@@ -1042,7 +1055,7 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
             Operation::Elemwise(Elemwise::Rope { q, k: Some(k), .. }) if width(*q) != width(*k))
     });
     let Some(at) = pair else {
-        return lower_with(trace, run, &escapes, true).map(|c| vec![c]);
+        return lower_with(trace, run, escapes, true).map(|c| vec![c]);
     };
     let node = run[at];
     let Operation::Elemwise(Elemwise::Rope {
@@ -1096,9 +1109,9 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
         .copied()
         .filter(|n| *n != node && !qs.contains(n) && !ks.contains(n))
         .collect();
-    let half = |x: ValueId, out: ValueId, nodes: &[u32]| -> Option<Chain> {
-        let mut t = trace.clone();
-        t.nodes[node as usize].op = Operation::Elemwise(Elemwise::Rope {
+    let mut half = |x: ValueId, out: ValueId, nodes: &[u32]| -> Option<Chain> {
+        let t = scratch.get_or_insert_with(|| trace.clone());
+        let own = Operation::Elemwise(Elemwise::Rope {
             q: x,
             k: None,
             positions,
@@ -1109,11 +1122,14 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
             q_out: out,
             k_out: None,
         });
-        lower_with(&t, nodes, &escapes, true)
+        let was = std::mem::replace(&mut t.nodes[node as usize].op, own);
+        let c = lower_with(t, nodes, escapes, true);
+        t.nodes[node as usize].op = was;
+        c
     };
     let mut out = Vec::new();
     if !rest.is_empty() {
-        out.push(lower_with(trace, &rest, &escapes, true)?);
+        out.push(lower_with(trace, &rest, escapes, true)?);
     }
     out.push(half(q, q_out, &qs)?);
     out.push(half(k, k_out, &ks)?);

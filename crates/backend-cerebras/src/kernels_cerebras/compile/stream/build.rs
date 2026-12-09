@@ -703,6 +703,8 @@ pub fn lower_units(
     upto: Option<usize>,
     taps: &[u32],
 ) -> R<Lowered> {
+    // (the trace memos kept over its units: the trace is borrowed throughout)
+    let _held = unit::Held::new();
     let name = &trace.name;
     // the host's nodes: the stream program's (its permutations and tables), and the lane ops it
     // computes from its own inputs, the checkpoint's constants and its other lane ops alone (a

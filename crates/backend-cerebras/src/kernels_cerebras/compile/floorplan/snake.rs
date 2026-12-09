@@ -144,6 +144,7 @@ pub fn plan(s: &Shape, pr: &Preset) -> R<Plan> {
         contract,
         levers: pr.levers.clone(),
         eta: pr.int("ETA").unwrap_or(0) != 0,
+        head_across: pr.int("HH").unwrap_or(0) != 0,
         seats,
     })
 }

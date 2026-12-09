@@ -26,6 +26,7 @@ fn kind(l: &Link) -> NetKind {
         NetKind::Handoff
     } else if any(&[
         units::HANDOFF_ACROSS,
+        head::HEAD_ACROSS,
         head::HEAD_RELAY,
         head_groups::HEAD_GROUP[0],
         head_groups::HEAD_GROUP[1],

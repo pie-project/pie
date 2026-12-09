@@ -326,6 +326,35 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
     })
 }
 
+thread_local! {
+    /// [`whole_group`]'s answers: (trace, its nodes, its values, the route) -> its group.
+    static GROUPS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, u32), Option<Group>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forgets [`whole_group`]'s answers (a trace's lowering starts).
+pub fn forget_groups() {
+    GROUPS.with(|c| c.borrow_mut().clear());
+}
+
+/// The routed layer of the route at `node` over every node of `trace` ([`group`]), once a
+/// route: [`ty`] asks it of each synthetic value's width.
+fn whole_group(trace: &Trace, node: u32) -> Option<Group> {
+    let key = (
+        std::ptr::from_ref(trace) as usize,
+        trace.nodes.len(),
+        trace.values.len(),
+        node,
+    );
+    if let Some(g) = GROUPS.with(|c| c.borrow().get(&key).cloned()) {
+        return g;
+    }
+    let nodes: Vec<u32> = (0..trace.nodes.len() as u32).collect();
+    let g = group(trace, node, &nodes).ok();
+    GROUPS.with(|c| c.borrow_mut().insert(key, g.clone()));
+    g
+}
+
 /// A synthetic value's width and dtype.
 #[must_use]
 pub fn ty(trace: &Trace, v: ValueId) -> Option<(u32, Dtype)> {
@@ -359,8 +388,7 @@ pub fn ty(trace: &Trace, v: ValueId) -> Option<(u32, Dtype)> {
     if let Some(t) = super::mamba::ty(trace, node, kind) {
         return Some(t);
     }
-    let nodes: Vec<u32> = (0..trace.nodes.len() as u32).collect();
-    let g = group(trace, node, &nodes).ok()?;
+    let g = whole_group(trace, node)?;
     let ei = g.experts * g.inter;
     let narrow = dtype(trace, g.up.0);
     Some(match kind {

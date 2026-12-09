@@ -12,9 +12,8 @@ use crate::kernels_cerebras::compile::weights::Copies;
 use crate::kernels_cerebras::compile::wiring::{Class, Multicast, NoteKey, Path, Slot, Wiring};
 
 use super::Block;
-use super::head::{self, HEAD_COL_CAST, HEAD_IN, HeadCopies, ROLE, ROLE_SOURCE};
+use super::head::{self, HEAD_COL_CAST, HeadCopies, ROLE, ROLE_SOURCE};
 use super::row_runs::dims_of;
-use super::units::{HANDOFF_ACROSS, X_OUT};
 
 type R<T> = Result<T, String>;
 
@@ -103,12 +102,7 @@ impl Block for HeadGroups {
             let hx = hb.col_x(c as u32);
             // x in: the group's chain north on the last unit, its root east, the column cast
             let (xa, y) = (ul.cx_x(), ul.row_y(g[0]));
-            w.path(Path {
-                pts: (xa..=hx).map(|x| Coord::new(x, y)).collect(),
-                class: HANDOFF_ACROSS,
-                send: X_OUT,
-                recv: HEAD_IN,
-            });
+            head::x_in(plan, floor, xa, hx, y, w)?;
             w.note(Coord::new(hx, y), ROLE, ROLE_SOURCE);
             w.multicast(Multicast {
                 pts: (y0..y0 + hr).map(|yy| Coord::new(hx, yy)).collect(),
