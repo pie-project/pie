@@ -154,7 +154,13 @@ def walk(root: pathlib.Path, seen: set):
                     break
 
 def main():
-    crates = sorted(p for p in (ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file())
+    crates = sorted(
+        p
+        for group in ("crates", "bin", "tools")
+        if (ROOT / group).is_dir()
+        for p in (ROOT / group).iterdir()
+        if (p / "Cargo.toml").is_file()
+    )
     orphans = []
     walked = 0
     for crate in crates:

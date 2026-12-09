@@ -2,13 +2,13 @@
 """Teacher-forced logit comparison harness for Pie (`poem3` vs `main`).
 
 Usage:
-  1. Direct binary comparison (both branches built with `pie debug logits`):
-       pie debug logits --model Qwen--Qwen3-0.6B --tokens 151644,872,198,9707 \
+  1. Direct binary comparison (both branches built with `pie-dev logits`):
+       pie-dev logits --model Qwen--Qwen3-0.6B --tokens 151644,872,198,9707 \
            --prefill 1 --out poem3.jsonl --dump-logits poem3.f32
        python3 scripts/teacher-forced-compare.py diff main.jsonl poem3.jsonl \
            --logits-a main.f32 --logits-b poem3.f32
 
-  2. Compare `pie debug logits` (or two servers) against an unmodified `main`
+  2. Compare `pie-dev logits` (or two servers) against an unmodified `main`
      `pie serve` instance over OpenAI `/v1/completions` (greedy + logprobs):
        python3 scripts/teacher-forced-compare.py serve \
            --url http://127.0.0.1:8080 --model Qwen/Qwen3-0.6B \

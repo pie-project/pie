@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "bin/pie",
+
+    "crates/artifact",
     "crates/builtins",
     "crates/runtime",
     "crates/tune",
@@ -59,14 +62,18 @@ members = [
     "crates/backend-xla",
     "crates/backend-cerebras",
     "crates/web-std",
+
     "packages/javascript/server-web",
     "packages/c",
     "packages/kotlin/core",
-
     "packages/python/server",
     "packages/javascript/server",
+
+    "tools/pie-dev",
 ]
 default-members = [
+    "bin/pie",
+    "crates/artifact",
     "crates/builtins",
     "crates/runtime",
     "crates/tune",
@@ -120,112 +127,6 @@ exclude = [
     ".claude",
 ]
 
-[package]
-name = "pie"
-version.workspace = true
-rust-version.workspace = true
-edition = "2024"
-authors = ["In Gim <in.gim@icloud.com>"]
-description = "The pie standalone: multi-call CLI (local/serve + ops) composing the bootstrap skeleton and the controller/gateway/worker role libs in-proc, plus the three role daemons."
-license = "Apache-2.0"
-repository = "https://github.com/pie-project/pie"
-
-[lib]
-name = "pie"
-path = "src/lib.rs"
-
-[[bin]]
-name = "pie"
-path = "src/main.rs"
-
-[[bin]]
-name = "pie-controller"
-path = "src/bin/pie-controller.rs"
-
-[[bin]]
-name = "pie-gateway"
-path = "src/bin/pie-gateway.rs"
-
-[[bin]]
-name = "pie-pool"
-path = "src/bin/pie-pool.rs"
-
-[features]
-default = []
-cuda = ["backend-cuda", "server/cuda", "tune/cuda"]
-rocm = ["backend-cuda", "server/rocm", "tune/rocm"]
-# backend-cuda is built in, under `cuda` or `rocm`.
-backend-cuda = ["server/backend-cuda", "tune/backend-cuda"]
-metal = ["server/metal", "tune/metal"]
-vulkan = ["server/vulkan", "tune/vulkan"]
-wgpu = ["server/wgpu", "tune/wgpu"]
-xla = ["server/xla", "tune/xla"]
-cerebras = ["server/cerebras", "tune/cerebras"]
-profile-fire = ["server/profile-fire"]
-# Test fills of memory nothing should read; for a golden run of a release build.
-test-slot-fill = ["server/test-slot-fill"]
-# A test seam: `PIE_TEST_DEVICE_FAULT_AT` faults the CUDA device mid-serve
-# (`tests/device_fault_exit.rs`). No served build turns it on.
-fault-injection = ["server/fault-injection"]
-# Reads peers' kv in place over NIXL (needs NIXL_PREFIX at build).
-nixl = ["server/nixl"]
-
-[dependencies]
-dirs = "7.0"
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-controller = { path = "crates/controller" }
-gateway = { path = "crates/gateway" }
-node = { path = "crates/node" }
-builtins = { path = "crates/builtins" }
-tar = "0.4"
-flate2 = "1"
-server = { path = "crates/server", default-features = false, features = ["standalone"] }
-runtime = { path = "crates/runtime" }
-engine = { path = "crates/engine" }
-tune = { path = "crates/tune" }
-profile = { package = "pie-profile", path = "crates/profile" }
-poem = { package = "pie-poem", path = "crates/poem" }
-poem-ir = { package = "pie-poem-ir", path = "crates/poem-ir" }
-poem-compiler = { package = "pie-poem-compiler", path = "crates/poem-compiler" }
-poem-exec = { package = "pie-poem-exec", path = "crates/poem-exec" }
-pie-kernel-abi = { path = "crates/kernel-abi" }
-checkpoint = { path = "crates/checkpoint" }
-ztensor = { workspace = true }
-tokenizer = { path = "crates/tokenizer" }
-client = { package = "pie-client", path = "crates/client" }
-ids = { path = "crates/ids" }
-fabric = { path = "crates/fabric", features = ["client", "links"] }
-
-anyhow = "1.0"
-clap = { version = "4.6", features = ["derive"] }
-toml = "1.1"
-tokio = { version = "1.53", features = ["full"] }
-tracing = "0.1"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_bytes = "0.11"
-
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
-sha1 = "0.11"
-sha2 = "0.11"
-mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
-tokio-util = "0.7"
-
-[dev-dependencies]
-backend-cpu = { path = "crates/backend-cpu" }
-comm = { path = "crates/comm" }
-engine = { path = "crates/engine" }
-poem-compiler = { package = "pie-poem-compiler", path = "crates/poem-compiler" }
-pool = { path = "crates/pool" }
-shard = { path = "crates/shard" }
-state = { path = "crates/state" }
-tempfile = "3"
-transport = { path = "crates/transport", features = ["tcp"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [workspace.package]
 version = "0.6.0"
 
@@ -234,9 +135,6 @@ rust-version = "1.100"
 [workspace.dependencies]
 ztensor = { path = "crates/ztensor" }
 ztensor-compat = { path = "crates/ztensor-compat" }
-
-[lints]
-workspace = true
 
 [workspace.lints.rust]
 unsafe_code = "deny"

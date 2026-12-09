@@ -185,6 +185,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "artifact"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "checkpoint",
+ "dirs",
+ "engine",
+ "pie-poem",
+ "pie-poem-ir",
+ "reqwest",
+ "runtime",
+ "rustls",
+ "serde",
+ "serde_json",
+ "server",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokenizer",
+ "tokio",
+ "toml",
+ "tune",
+ "ztensor",
+]
+
+[[package]]
 name = "ash"
 version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4169,13 +4195,13 @@ name = "pie"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "artifact",
  "backend-cpu",
  "builtins",
  "checkpoint",
  "clap",
  "comm",
  "controller",
- "dirs",
  "engine",
  "fabric",
  "flate2",
@@ -4199,13 +4225,10 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "server",
- "sha1 0.11.0",
- "sha2 0.11.0",
  "shard",
  "state",
  "tar",
  "tempfile",
- "tokenizer",
  "tokio",
  "tokio-util",
  "toml",
@@ -4213,7 +4236,6 @@ dependencies = [
  "tracing-subscriber",
  "transport",
  "tune",
- "ztensor",
 ]
 
 [[package]]
@@ -4276,6 +4298,25 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "uuid",
+]
+
+[[package]]
+name = "pie-dev"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "artifact",
+ "checkpoint",
+ "clap",
+ "mimalloc",
+ "pie-client",
+ "runtime",
+ "serde",
+ "serde_json",
+ "server",
+ "tokio",
+ "tracing-subscriber",
+ "tune",
 ]
 
 [[package]]

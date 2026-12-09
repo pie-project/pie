@@ -238,8 +238,11 @@ async fn supervisor_twenty_up_down_cycles_zero_orphans_bounded_footprint() {
             .expect("chmod +x wrapper");
     }
 
-    let mut cfg = SupervisorConfig::default_local();
-    cfg.pie_bin = wrapper;
+    let mut cfg = SupervisorConfig::with_launcher(std::sync::Arc::new(move |_req, listen| {
+        let mut cmd = tokio::process::Command::new(&wrapper);
+        cmd.args(["--listen", listen]);
+        cmd
+    }));
     cfg.startup_timeout = Duration::from_secs(10);
     cfg.shutdown_grace = Duration::from_secs(2);
 
