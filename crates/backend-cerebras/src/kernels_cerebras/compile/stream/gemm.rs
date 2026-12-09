@@ -1540,7 +1540,15 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
     // (column 0's span at which each op starts)
     let mut op_span: Vec<usize> = Vec::new();
     for (ci, (ws, wc)) in wstream.iter_mut().zip(wcol.iter_mut()).enumerate() {
-        let mut out = Vec::with_capacity(ws.len() * 2);
+        // (exactly the spans it takes: a stream of the whole model's weights runs to hundreds of
+        // millions)
+        let lits: usize = ws
+            .iter()
+            .filter(|s| s[0] == OPMARK)
+            .map(|s| words[s[1] as usize].len().div_ceil(2) * 2)
+            .sum();
+        let marks = ws.iter().filter(|s| s[0] == OPMARK).count();
+        let mut out = Vec::with_capacity(ws.len() - marks + lits);
         for s in ws.drain(..) {
             if s[0] != OPMARK {
                 out.push(s);

@@ -2907,7 +2907,6 @@ pub(crate) fn host_arrays(
                 item["file"] = json!(file);
             }
             GridFill::Spans(_) => {
-                let mut spans: Vec<u32> = Vec::new();
                 let mut n = 0;
                 for &m in &members {
                     let GridFill::Spans(s) = &ins[m].fill else {
@@ -2920,14 +2919,17 @@ pub(crate) fn host_arrays(
                             a0.sym, ins[m].at.x, ins[m].at.y, a0.len
                         ));
                     }
-                    spans.extend(s.iter().flatten());
                     n += s.len();
                 }
+                // (written from the members' spans as they are: a stream's run to gigabytes)
                 let file = format!("statics/{k}.npy");
-                crate::kernels_cerebras::compile::npy::write_u32(
+                crate::kernels_cerebras::compile::npy::write_u32_parts(
                     &out.join(&file),
                     &[n, 8],
-                    &spans,
+                    members.iter().map(|&m| match &ins[m].fill {
+                        GridFill::Spans(s) => s.as_flattened(),
+                        _ => &[][..],
+                    }),
                 )?;
                 item["static"] = json!(file);
             }
