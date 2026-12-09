@@ -39,7 +39,7 @@ pub(crate) const MAX_NAME_BYTES: usize = 100;
 /// Pages read or written at a time, directly without a host tier
 /// and through host slots elsewhere.
 const CHUNK_PAGES: usize = 64;
-const SYNCS: usize = 8;
+const DISK_THREADS: usize = 8;
 const MANIFEST: &str = "manifest.json";
 const TOKENS: &str = "token-hashes.bin";
 const STATE: &str = "state.bin";
@@ -154,7 +154,6 @@ struct Manifest {
     /// Each page's file under `pages/`, which holds what `kv/` links.
     files: Vec<String>,
     state: Option<SavedState>,
-    #[serde(default)]
     state_hash: Option<String>,
 }
 
@@ -206,7 +205,15 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn content_name(bytes: &[u8]) -> String {
-    format!("c{}", hex(blake3::hash(bytes).as_bytes()))
+    format!("c{}", blake3::hash(bytes).to_hex())
+}
+
+fn state_checksum(bytes: &[u8]) -> String {
+    blake3::Hasher::new()
+        .update_rayon(bytes)
+        .finalize()
+        .to_hex()
+        .to_string()
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -507,7 +514,7 @@ async fn write_pages(
         written += blocking(move || {
             let fresh: Vec<_> = fresh.iter().collect();
             // A sync is the cost of a save: they run side by side.
-            let each = fresh.len().div_ceil(SYNCS).max(1);
+            let each = fresh.len().div_ceil(DISK_THREADS).max(1);
             std::thread::scope(|scope| {
                 let threads: Vec<_> = fresh
                     .chunks(each)
@@ -593,7 +600,7 @@ async fn finish(
     };
     let hashes = token_bytes(&set.pages);
     blocking(move || {
-        manifest.state_hash = Some(hex(blake3::hash(&state_bytes).as_bytes()));
+        manifest.state_hash = Some(state_checksum(&state_bytes));
         let text = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
         std::fs::write(tmp.join(STATE), state_bytes)?;
         std::fs::write(tmp.join(TOKENS), hashes)?;

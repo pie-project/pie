@@ -240,7 +240,9 @@ async def t_snapshot(c, prog, whole):
         except HandleError as e:
             check(label, e.code == "invalid", str(e))
 
-    for path, kind in ((root / "kv" / "0", "KV page"), (root / "state.bin", "recurrent state")):
+    last = max((root / "kv").iterdir(), key=lambda p: int(p.name))
+    for path, kind in ((root / "kv" / "0", "first KV page"), (last, "last KV page"),
+                       (root / "state.bin", "recurrent state")):
         if path.stat().st_size == 0:
             continue  # A model without recurrent state saves an empty state file.
         label = f"same-size damage to {kind} is refused"
@@ -266,6 +268,8 @@ async def t_snapshot(c, prog, whole):
     try:
         manifest_file.write_text(json.dumps(manifest))
         await refused("a snapshot without a state checksum is refused")
+        check("a snapshot without a state checksum still lists",
+              [s["name"] for s in await c.list_snapshots("s/two")] == ["s/two"])
     finally:
         manifest_file.write_bytes(text)
     control = await c.load_snapshot("s/two")

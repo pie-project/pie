@@ -41,6 +41,38 @@ fn state_units(saved: &SavedState) -> RsUnits {
     }
 }
 
+/// Reads and verifies a batch in parallel, keeping its pages in order.
+fn read_checked_pages(files: &[(PathBuf, String)]) -> std::io::Result<Vec<u8>> {
+    let each = files.len().div_ceil(DISK_THREADS).max(1);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = files
+            .chunks(each)
+            .map(|run| {
+                scope.spawn(move || {
+                    run.iter()
+                        .map(|(file, name)| {
+                            let page = std::fs::read(file)?;
+                            if content_name(&page) != *name {
+                                return Err(std::io::Error::other(
+                                    "snapshot page bytes do not match its name",
+                                ));
+                            }
+                            Ok(page)
+                        })
+                        .collect::<std::io::Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for thread in threads {
+            for page in thread.join().expect("a page's read panicked")? {
+                all.extend(page);
+            }
+        }
+        Ok(all)
+    })
+}
+
 /// A working set as `name` stands.
 pub(in crate::handle) async fn load(
     holder: ProcessId,
@@ -145,20 +177,7 @@ pub(in crate::handle) async fn load(
                     )
                 })
                 .collect();
-            let bytes = blocking(move || {
-                let mut all = Vec::new();
-                for (file, name) in files {
-                    let page = std::fs::read(file)?;
-                    if content_name(&page) != name {
-                        return Err(std::io::Error::other(
-                            "snapshot page bytes do not match its name",
-                        ));
-                    }
-                    all.extend(page);
-                }
-                Ok(all)
-            })
-            .await?;
+            let bytes = blocking(move || read_checked_pages(&files)).await?;
             let ids: Vec<u32> = run
                 .iter()
                 .map(|&at| page_location(slots[at], domain).1)
@@ -185,7 +204,7 @@ pub(in crate::handle) async fn load(
         let hashes = token_hashes(&hashes, n)
             .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))?;
         let state = std::fs::read(d.join(STATE))?;
-        if hex(blake3::hash(&state).as_bytes()) != state_hash {
+        if state_checksum(&state) != state_hash {
             return Err(std::io::Error::other(
                 "snapshot state checksum does not match",
             ));
