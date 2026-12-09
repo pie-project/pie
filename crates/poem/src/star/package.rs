@@ -65,7 +65,13 @@ impl Package {
         sources.entry(CODEC.0).or_insert(CODEC.1);
         let mut modules = BTreeMap::new();
         let mut loaded = BTreeMap::new();
-        for file in sources.keys() {
+        // The package's own files, and the importer's codecs it is always
+        // read with; a library file is frozen only as one of these loads it,
+        // so a catalog does not evaluate every `//lib/` file once a package.
+        let roots = sources
+            .keys()
+            .filter(|file| !file.starts_with(LIBRARY) || **file == CODEC.0);
+        for file in roots {
             freeze(
                 name,
                 file,

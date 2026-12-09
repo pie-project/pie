@@ -10,6 +10,7 @@
 //!    child covers stay strictly contiguous when enclosing parents cluster.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use poem::pattern::Template;
 use poem_ir::{
@@ -25,11 +26,13 @@ use crate::tree::Tree;
 use crate::view_layout::ViewLayout;
 
 /// One compiled pattern alternative paired with its backend [`KernelSpec`].
+/// Its shape is shared with each sub-catalog that keeps the spec, which does
+/// not plan it again.
 struct CompiledAlt {
     spec_idx: usize,
     pat_idx: usize,
     alt_idx: u8,
-    shape: Shape,
+    shape: Arc<Shape>,
 }
 
 /// Active pattern + backend spec catalog indexed by `(anchor_op, anchor_tag)`.
@@ -66,7 +69,7 @@ impl CompiledCatalog {
                     spec_idx,
                     pat_idx,
                     alt_idx: alt_idx as u8,
-                    shape,
+                    shape: Arc::new(shape),
                 });
                 by_anchor.entry(key).or_default().push(id);
             }
@@ -82,20 +85,50 @@ impl CompiledCatalog {
     /// Returns a sub-catalog keeping only specs matching `stage`.
     #[must_use]
     pub fn for_stage(&self, stage: KernelStage) -> Self {
-        let specs: Vec<KernelSpec> = self
-            .specs
-            .iter()
-            .filter(|s| s.stage == stage)
-            .cloned()
-            .collect();
-        Self::compile(self.patterns.clone(), specs)
+        self.keeping(|s| s.stage == stage)
     }
 
     /// Returns a sub-catalog keeping only specs whose `symbol` passes `keep`.
     #[must_use]
-    pub fn filtered(&self, mut keep: impl FnMut(&KernelSpec) -> bool) -> Self {
-        let specs: Vec<KernelSpec> = self.specs.iter().filter(|s| keep(s)).cloned().collect();
-        Self::compile(self.patterns.clone(), specs)
+    pub fn filtered(&self, keep: impl FnMut(&KernelSpec) -> bool) -> Self {
+        self.keeping(keep)
+    }
+
+    /// The catalog [`CompiledCatalog::compile`] makes of the specs `keep`
+    /// passes, in their order, made from this one's planned shapes rather
+    /// than planning each again.
+    fn keeping(&self, mut keep: impl FnMut(&KernelSpec) -> bool) -> Self {
+        let mut kept = vec![None; self.specs.len()];
+        let mut specs = Vec::new();
+        for (at, spec) in self.specs.iter().enumerate() {
+            if keep(spec) {
+                kept[at] = Some(specs.len());
+                specs.push(spec.clone());
+            }
+        }
+        let mut alts = Vec::new();
+        let mut by_anchor: HashMap<(&'static str, OpTag), Vec<usize>> = HashMap::new();
+        for alt in &self.alts {
+            let Some(spec_idx) = kept[alt.spec_idx] else {
+                continue;
+            };
+            by_anchor
+                .entry((alt.shape.anchor_op, alt.shape.anchor_tag))
+                .or_default()
+                .push(alts.len());
+            alts.push(CompiledAlt {
+                spec_idx,
+                pat_idx: alt.pat_idx,
+                alt_idx: alt.alt_idx,
+                shape: Arc::clone(&alt.shape),
+            });
+        }
+        Self {
+            patterns: self.patterns.clone(),
+            specs,
+            alts,
+            by_anchor,
+        }
     }
 }
 

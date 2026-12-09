@@ -221,7 +221,7 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
             "{path:?} names no model package; import the checkpoint again with this build"
         ));
     }
-    let package = catalog().package(&stamp.package).ok_or_else(|| {
+    let package = crate::catalog::package(&stamp.package).ok_or_else(|| {
         anyhow!(
             "{path:?} was imported with the package `{}`, which this build's catalog does not \
              hold{}",
@@ -232,7 +232,7 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
             }
         )
     })?;
-    Ok(Arc::clone(package))
+    Ok(package)
 }
 
 /// What `artifact` serves under `overrides`: name, rank count and trace, all
@@ -483,9 +483,15 @@ pub fn contract_for(
     checkpoint: &Path,
 ) -> std::result::Result<ModelContract, String> {
     // an artifact whose package the catalog lacks: refused here, naming the
-    // models directory the catalog reads
-    if matches!(stamp_of(checkpoint), Ok(Some(_))) {
-        carried(checkpoint).map_err(|error| format!("{error:#}"))?;
+    // models directory the catalog reads; one it holds is read by that
+    // package alone, no other loaded
+    if let Ok(Some(stamp)) = stamp_of(checkpoint) {
+        let package = carried(checkpoint).map_err(|error| format!("{error:#}"))?;
+        let source = checkpoint::file::snapshot::open(checkpoint)
+            .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
+        return poem_compiler::catalog::stamped_contract(
+            &package, &stamp, &source, trace, checkpoint,
+        );
     }
     catalog().contract_for(trace, checkpoint)
 }

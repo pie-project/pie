@@ -293,19 +293,22 @@ impl Catalog {
         let mut catalog = Catalog::empty();
         let mut refused = Vec::new();
         for (name, files) in &tree.packages {
-            let files: Vec<(&str, &str)> = files
-                .iter()
-                .chain(&tree.library)
-                .map(|(f, s)| (f.as_str(), s.as_str()))
-                .collect();
-            let added = Package::new(name, &files)
-                .map_err(|why| Refused(format!("the package `{name}` does not load: {why:#}")))
+            let added = loaded(name, files, &tree.library)
                 .and_then(|package| catalog.add(Arc::new(package)));
             if let Err(why) = added {
                 refused.push(why);
             }
         }
         (catalog, refused)
+    }
+
+    /// The package `name` of `tree` alone, with the `//lib/` files it loads:
+    /// what serving it reads, no other package loaded. `None` when the tree
+    /// holds no package of that name. Unlike [`Catalog::of_tree`] it does not
+    /// see the other packages, so it cannot refuse a model two packages hold.
+    pub fn one_of_tree(tree: &Tree, name: &str) -> Option<Result<Package, Refused>> {
+        let (_, files) = tree.packages.iter().find(|(n, _)| n == name)?;
+        Some(loaded(name, files, &tree.library))
     }
 
     pub fn from_tree(tree: &Tree) -> Result<Catalog, Refused> {
@@ -481,28 +484,6 @@ impl Catalog {
     /// The contract `trace`'s params land from `checkpoint` by: a stamped artifact's own
     /// planes, else the import contract of the deployment `trace` names.
     pub fn contract_for(&self, trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
-        fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
-            let (without_tp, stage_tp) = if let Some((prefix, tp_str)) = name.rsplit_once("-tp")
-                && !tp_str.is_empty()
-                && tp_str.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(tp) = tp_str.parse::<u32>()
-                && tp > 1
-            {
-                (prefix, Some(tp))
-            } else {
-                (name, None)
-            };
-            if let Some((base, rest)) = without_tp.rsplit_once("-pp")
-                && let Some((stage, total)) = rest.split_once("of")
-                && !stage.is_empty()
-                && !total.is_empty()
-                && stage.bytes().all(|b| b.is_ascii_digit())
-                && total.bytes().all(|b| b.is_ascii_digit())
-            {
-                return (base, stage_tp);
-            }
-            (name, None)
-        }
         let said = |error: &dyn std::fmt::Display| format!("{error:#}");
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
@@ -520,38 +501,7 @@ impl Catalog {
                     stamp.package
                 )
             })?;
-            let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
-            let (_, deploy) = package.manifest().parse(base_name).ok_or_else(|| {
-                format!(
-                    "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
-                    trace.name,
-                    package.name()
-                )
-            })?;
-            let tp = stage_tp.unwrap_or(deploy.tp);
-            return poem::import::own_contract(&source, &trace.params, tp, trace.platform).map_err(
-                |error| {
-                    if let poem::import::Error::Missing(ref missing) = error
-                        && ((!stamp.package_digest.is_empty()
-                            && stamp.package_digest != package.digest())
-                            || poem::import::is_older_layout_plane(&source, missing))
-                    {
-                        let model = if stamp.deployment.is_empty() {
-                            trace.name.as_str()
-                        } else {
-                            stamp.deployment.as_str()
-                        };
-                        return format!(
-                            "this package was imported with an older layout; re-import with \
-                             `pie model import --force {model}` ({checkpoint:?} misses `{missing}`)"
-                        );
-                    }
-                    format!(
-                        "{checkpoint:?} does not hold every plane of {:?}: {error}",
-                        trace.name
-                    )
-                },
-            );
+            return stamped_contract(package, &stamp, &source, trace, checkpoint);
         }
         let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
         let deployment = self.parse(base_name).ok_or_else(|| {
@@ -729,6 +679,85 @@ impl Catalog {
             .collect();
         Package::new(package.name(), &files).map_err(|why| format!("{why:#}"))
     }
+}
+
+/// The contract `checkpoint`, an artifact stamped with `package`, holds for
+/// `trace`: what [`Catalog::contract_for`] answers of a stamped artifact,
+/// from its package alone.
+pub fn stamped_contract(
+    package: &Package,
+    stamp: &checkpoint::serving::Stamp,
+    source: &ztensor::Source,
+    trace: &Trace,
+    checkpoint: &Path,
+) -> Result<ModelContract, String> {
+    let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
+    let (_, deploy) = package.manifest().parse(base_name).ok_or_else(|| {
+        format!(
+            "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
+            trace.name,
+            package.name()
+        )
+    })?;
+    let tp = stage_tp.unwrap_or(deploy.tp);
+    poem::import::own_contract(source, &trace.params, tp, trace.platform).map_err(|error| {
+        if let poem::import::Error::Missing(ref missing) = error
+            && ((!stamp.package_digest.is_empty() && stamp.package_digest != package.digest())
+                || poem::import::is_older_layout_plane(source, missing))
+        {
+            let model = if stamp.deployment.is_empty() {
+                trace.name.as_str()
+            } else {
+                stamp.deployment.as_str()
+            };
+            return format!(
+                "this package was imported with an older layout; re-import with \
+                     `pie model import --force {model}` ({checkpoint:?} misses `{missing}`)"
+            );
+        }
+        format!(
+            "{checkpoint:?} does not hold every plane of {:?}: {error}",
+            trace.name
+        )
+    })
+}
+
+fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
+    let (without_tp, stage_tp) = if let Some((prefix, tp_str)) = name.rsplit_once("-tp")
+        && !tp_str.is_empty()
+        && tp_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(tp) = tp_str.parse::<u32>()
+        && tp > 1
+    {
+        (prefix, Some(tp))
+    } else {
+        (name, None)
+    };
+    if let Some((base, rest)) = without_tp.rsplit_once("-pp")
+        && let Some((stage, total)) = rest.split_once("of")
+        && !stage.is_empty()
+        && !total.is_empty()
+        && stage.bytes().all(|b| b.is_ascii_digit())
+        && total.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (base, stage_tp);
+    }
+    (name, None)
+}
+
+/// The package `name` of `files` and the `library` it may load.
+fn loaded(
+    name: &str,
+    files: &[(String, String)],
+    library: &[(String, String)],
+) -> Result<Package, Refused> {
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .chain(library)
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    Package::new(name, &files)
+        .map_err(|why| Refused(format!("the package `{name}` does not load: {why:#}")))
 }
 
 /// Packages as a directory holds them: each one's files, and the `//lib/`
@@ -1524,5 +1553,4 @@ mod lb1_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

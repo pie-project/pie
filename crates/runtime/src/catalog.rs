@@ -4,9 +4,11 @@
 //! directory): untouched, it follows the binary; edited, it is kept, with a
 //! warning once the built-in it came from moves on.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
+use poem::star::Package;
 pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
 
 mod embedded {
@@ -359,7 +361,12 @@ fn seed(models: &Path) -> std::io::Result<Vec<(String, Seeded)>> {
     Ok(outcome)
 }
 
-static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
+/// Every package the models directory holds, loaded the first time something
+/// asks for the whole catalog: a boot asks only for the package it serves
+/// ([`package`]).
+static CATALOG: OnceLock<Catalog> = OnceLock::new();
+
+fn whole() -> Catalog {
     let Some(models) = installed() else {
         return embedded();
     };
@@ -375,7 +382,63 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
         tracing::error!(?models, %why, "under the models directory");
     }
     catalog
-});
+}
+
+/// The packages [`package`] loaded on their own, before the whole catalog
+/// was: each by name, `None` for one that does not load.
+static SERVED: LazyLock<Mutex<BTreeMap<String, Option<Arc<Package>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// The package `name`, as the catalog serves it: from the whole catalog once
+/// it is loaded, else that package alone with the `//lib/` files it loads, so
+/// a boot does not load every package to serve one. A package that does not
+/// load is reported as the whole catalog reports it, and is `None`.
+pub fn package(name: &str) -> Option<Arc<Package>> {
+    if let Some(catalog) = OVERLAID.get().or_else(|| CATALOG.get()) {
+        return catalog.package(name).cloned();
+    }
+    let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = served.get(name) {
+        return found.clone();
+    }
+    let found = alone(name);
+    served.insert(name.to_string(), found.clone());
+    found
+}
+
+fn alone(name: &str) -> Option<Arc<Package>> {
+    let embedded_alone = || match Catalog::one_of_tree(&embedded_tree(), name)? {
+        Ok(package) => Some(package),
+        Err(why) => panic!("this build's packages do not load: {why}"),
+    };
+    let Some(models) = installed() else {
+        return embedded_alone().map(Arc::new);
+    };
+    let package = match Tree::read(models) {
+        Ok(tree) => match Catalog::one_of_tree(&tree, name)? {
+            Ok(package) => package,
+            Err(why) => {
+                tracing::error!(?models, %why, "under the models directory");
+                return None;
+            }
+        },
+        Err(why) => {
+            tracing::error!(?models, %why, "the models directory does not read; this build's embedded packages serve");
+            embedded_alone()?
+        }
+    };
+    let catalog = match Catalog::new(vec![package]) {
+        Ok(catalog) => catalog,
+        Err(why) => {
+            tracing::error!(?models, %why, "under the models directory");
+            return None;
+        }
+    };
+    for why in template_faults(&catalog) {
+        tracing::error!(?models, %why, "under the models directory");
+    }
+    catalog.package(name).cloned()
+}
 
 /// Each model whose template names a format or a setting the runtime does
 /// not ship. The catalog still lists it; registering it refuses.
@@ -395,7 +458,7 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
 }
 
 pub fn catalog() -> &'static Catalog {
-    OVERLAID.get().unwrap_or_else(|| &CATALOG)
+    OVERLAID.get().unwrap_or_else(|| CATALOG.get_or_init(whole))
 }
 
 #[must_use]
