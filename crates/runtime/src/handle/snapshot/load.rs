@@ -74,6 +74,15 @@ pub(in crate::handle) async fn load(
         )));
     }
     let count = manifest.pages.len();
+    if manifest.files.len() != count {
+        return Err(HandleError::invalid(
+            "snapshot page count does not match its files",
+        ));
+    }
+    let state_hash = manifest
+        .state_hash
+        .clone()
+        .ok_or_else(|| HandleError::invalid("snapshot has no state checksum"))?;
     let tier = tier_list(&stores);
     let device = direct_domain(engine, &stores);
     if device.is_some() && tier.is_none() {
@@ -127,14 +136,25 @@ pub(in crate::handle) async fn load(
     };
     let filled = async {
         for run in (0..count).collect::<Vec<_>>().chunks(CHUNK_PAGES) {
-            let files: Vec<PathBuf> = run
+            let files: Vec<_> = run
                 .iter()
-                .map(|at| dir.join(KV).join(at.to_string()))
+                .map(|&at| {
+                    (
+                        dir.join(KV).join(at.to_string()),
+                        manifest.files[at].clone(),
+                    )
+                })
                 .collect();
             let bytes = blocking(move || {
                 let mut all = Vec::new();
-                for file in files {
-                    all.extend(std::fs::read(file)?);
+                for (file, name) in files {
+                    let page = std::fs::read(file)?;
+                    if content_name(&page) != name {
+                        return Err(std::io::Error::other(
+                            "snapshot page bytes do not match its name",
+                        ));
+                    }
+                    all.extend(page);
                 }
                 Ok(all)
             })
@@ -165,6 +185,11 @@ pub(in crate::handle) async fn load(
         let hashes = token_hashes(&hashes, n)
             .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))?;
         let state = std::fs::read(d.join(STATE))?;
+        if hex(blake3::hash(&state).as_bytes()) != state_hash {
+            return Err(std::io::Error::other(
+                "snapshot state checksum does not match",
+            ));
+        }
         let current = std::fs::File::open(d.join(MANIFEST))?;
         let bytes = std::io::read_to_string(&current)?;
         // The open original cannot have its identity reused. If neither file

@@ -154,6 +154,8 @@ struct Manifest {
     /// Each page's file under `pages/`, which holds what `kv/` links.
     files: Vec<String>,
     state: Option<SavedState>,
+    #[serde(default)]
+    state_hash: Option<String>,
 }
 
 /// What writing a snapshot's pages came to.
@@ -201,6 +203,10 @@ struct SavedState {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn content_name(bytes: &[u8]) -> String {
+    format!("c{}", hex(blake3::hash(bytes).as_bytes()))
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -478,12 +484,7 @@ async fn write_pages(
         let each = bytes.len() / run.len();
         let named: Vec<(String, Vec<u8>)> = bytes
             .chunks(each)
-            .map(|page| {
-                (
-                    format!("c{}", hex(blake3::hash(page).as_bytes())),
-                    page.to_vec(),
-                )
-            })
+            .map(|page| (content_name(page), page.to_vec()))
             .collect();
         files.extend(named.iter().map(|(name, _)| name.clone()));
         let shared = shared.to_path_buf();
@@ -563,7 +564,7 @@ async fn finish(
     };
     let tokens = cursor.tail.map_or(set.folded, u64::from);
     let bytes = spent.bytes + state_bytes.len() as u64;
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         version: VERSION,
         name: name.to_string(),
         domain: hex(&store_domain(stores)),
@@ -588,10 +589,12 @@ async fn finish(
             .collect(),
         files: spent.files,
         state,
+        state_hash: None,
     };
-    let text = serde_json::to_vec(&manifest).map_err(|error| failed("the manifest", error))?;
     let hashes = token_bytes(&set.pages);
     blocking(move || {
+        manifest.state_hash = Some(hex(blake3::hash(&state_bytes).as_bytes()));
+        let text = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
         std::fs::write(tmp.join(STATE), state_bytes)?;
         std::fs::write(tmp.join(TOKENS), hashes)?;
         std::fs::write(tmp.join(MANIFEST), text)?;

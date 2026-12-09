@@ -230,6 +230,48 @@ async def t_snapshot(c, prog, whole):
     check("a loaded set resumes exactly", rest == expected)
     one = await c.load_snapshot("s/one"); r = await run(c, prog, one, [first[-1]], 20, drawn=12)
     check("and so does an older one", r == second + expected)
+
+    root = next((HOME / "snapshots").glob(f"t*/s{'s/two'.encode().hex()}"))
+    async def refused(label):
+        try:
+            handle = await c.load_snapshot("s/two")
+            check(label, False, "loaded damaged snapshot")
+            await handle.close()
+        except HandleError as e:
+            check(label, e.code == "invalid", str(e))
+
+    for path, kind in ((root / "kv" / "0", "KV page"), (root / "state.bin", "recurrent state")):
+        if path.stat().st_size == 0:
+            continue  # A model without recurrent state saves an empty state file.
+        label = f"same-size damage to {kind} is refused"
+        # These snapshots belong to this test. Restore a shared page before
+        # proceeding so that the other snapshot is never tested damaged.
+        with path.open("r+b") as f:
+            original = f.read(1)
+            try:
+                f.seek(0); f.write(bytes([original[0] ^ 1])); f.flush()
+                await refused(label)
+            finally:
+                f.seek(0); f.write(original); f.flush()
+
+    manifest_file = root / "manifest.json"
+    text = manifest_file.read_bytes()
+    manifest = json.loads(text); manifest["files"].pop()
+    try:
+        manifest_file.write_text(json.dumps(manifest))
+        await refused("a snapshot with mismatched page and file counts is refused")
+    finally:
+        manifest_file.write_bytes(text)
+    manifest = json.loads(text); manifest.pop("state_hash", None)
+    try:
+        manifest_file.write_text(json.dumps(manifest))
+        await refused("a snapshot without a state checksum is refused")
+    finally:
+        manifest_file.write_bytes(text)
+    control = await c.load_snapshot("s/two")
+    check("restored intact bytes resume exactly", await run(c, prog, control, [second[-1]], 12, drawn=20) == expected)
+    await control.close()
+
     try: await w.save("s/one"); check("a name taken is refused", False)
     except HandleError as e: check("a name taken is refused", e.code == "in_use", str(e))
     listed = await c.list_snapshots("s/")
