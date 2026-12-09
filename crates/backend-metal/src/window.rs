@@ -51,6 +51,7 @@ pub struct GatheredTable {
 pub const CARRIES: fallback::Carries = fallback::Carries {
     masks: true,
     read_ints: true,
+    every_dtype: false,
 };
 
 #[derive(Debug, Clone, Copy)]
