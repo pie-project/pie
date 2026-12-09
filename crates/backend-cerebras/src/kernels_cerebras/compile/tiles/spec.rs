@@ -102,7 +102,7 @@ pub struct Gather {
 /// RoPE's tables, `[col][kind][level][digit][cos | sin][pair]`: a position is `levels` digits of
 /// base `radix`, digit `d` of level `lv` turning pair `i` by `d radix^(levels - 1 - lv) f_i`
 /// (`freqs[col][kind][i]`; 0: no turn); level 0's cos and sin carry `scale0` (YaRN's attention
-/// factor).
+/// factor, LongRoPE's: [`crate::kernels_cerebras::compile::plan::RopeSpec::scale`]).
 #[derive(Clone, Debug)]
 pub struct Rope {
     pub freqs: Vec<Vec<Vec<f64>>>,

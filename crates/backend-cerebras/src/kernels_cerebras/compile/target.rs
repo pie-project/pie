@@ -66,8 +66,8 @@ pub(crate) fn act(a: &GluAct) -> R<Act> {
 }
 
 /// A rotation as the CY's RoPE tables take it: the trace's frequencies kept only where they are
-/// not `theta`'s own (a scaled rotation), a proportional rotation's span, YaRN's stretch; no
-/// other cos / sin scale.
+/// not `theta`'s own (a scaled rotation), a proportional rotation's span, YaRN's stretch, and a
+/// scale on cos / sin (LongRoPE's).
 fn rope(theta: f32, head_dim: u32, turn: &Turn, freqs: Option<&RopeFreqs>) -> R<RopeSpec> {
     let (rotary_dims, span, yarn) = match turn {
         Turn::Partial { rotary_dim, span } => (
@@ -87,14 +87,12 @@ fn rope(theta: f32, head_dim: u32, turn: &Turn, freqs: Option<&RopeFreqs>) -> R<
         ),
         _ => (head_dim, None, None),
     };
+    let mscale = freqs.map(|f| f.mscale).filter(|&m| m != 1.0);
+    if mscale.is_some() && yarn.is_some() {
+        return Err("wafer: a YaRN rotation with its own cos / sin scale".into());
+    }
     let freqs = match freqs {
         None => None,
-        Some(f) if f.mscale != 1.0 => {
-            return Err(format!(
-                "wafer: no kernel scales RoPE's cos / sin (mscale {})",
-                f.mscale
-            ));
-        }
         Some(f) => {
             let own = (0..rotary_dims / 2)
                 .map(|i| 1.0 / f64::from(theta).powf(f64::from(2 * i) / f64::from(rotary_dims)));
@@ -113,6 +111,7 @@ fn rope(theta: f32, head_dim: u32, turn: &Turn, freqs: Option<&RopeFreqs>) -> R<
         span,
         yarn,
         global: None,
+        mscale,
     })
 }
 
@@ -442,6 +441,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             span: None,
             yarn: None,
             global: None,
+            mscale: None,
         });
     rope.global = layers
         .iter()
