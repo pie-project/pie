@@ -496,9 +496,12 @@ fn ring(plan: &Plan, m: u32, ne: u32) -> Option<Plan> {
 }
 
 /// Whether `plan` builds (its blocks compose, its fabric fits the wafer, its routes and colours
-/// hold).
+/// hold) and every PE's words do: what the final check takes, so the walk does not settle on a
+/// plan only that check refuses (a head's turns where its roles cannot take them).
 fn builds(plan: &Plan) -> bool {
-    Program::build(plan.clone()).is_ok()
+    Program::build(plan.clone())
+        .and_then(|p| crate::kernels_cerebras::compile::emit::rcfg::all(&p).map(|_| ()))
+        .is_ok()
 }
 
 /// `p` with `k` set to `v`.
