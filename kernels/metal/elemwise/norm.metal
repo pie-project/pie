@@ -40,6 +40,8 @@ METAL_FUNC float rms_inv_from_lane_sum(
   return inv_rms[0];
 }
 
+// A row's x * inv_rms * w is formed in f32 and rounded once, as the
+// frontend's rmsnorm states it and every other backend rounds it.
 template <typename T, int N_READS>
 METAL_FUNC void rms_row_body(
     const device T* x, const device T* w, device T* out,
@@ -64,9 +66,9 @@ METAL_FUNC void rms_row_body(
     device T* os = outr + start;
     for (int i = 0; i < N_READS; i++) {
       if (start + uint(i) < axis_size) {
-        T wv = T(gain * (plus_one ? (1.0f + float(ws[w_stride * i]))
-                                  : float(ws[w_stride * i])));
-        os[i] = wv * static_cast<T>(xs[i] * inv);
+        const float wv = gain * (plus_one ? (1.0f + float(ws[w_stride * i]))
+                                          : float(ws[w_stride * i]));
+        os[i] = static_cast<T>(float(xs[i]) * inv * wv);
       }
     }
   }
@@ -125,9 +127,9 @@ METAL_FUNC void residual_add_rms_row(
     device T* os = outr + start;
     for (int i = 0; i < N_READS; i++) {
       if (start + uint(i) < axis_size) {
-        T wv = T(gain * (plus_one ? (1.0f + float(ws[w_stride * i]))
-                                  : float(ws[w_stride * i])));
-        os[i] = wv * static_cast<T>(ys[i] * inv);
+        const float wv = gain * (plus_one ? (1.0f + float(ws[w_stride * i]))
+                                          : float(ws[w_stride * i]));
+        os[i] = static_cast<T>(float(ys[i]) * inv * wv);
       }
     }
   }
@@ -175,9 +177,9 @@ template <typename T, int N_READS>
     device T* os = outr + start;
     for (int i = 0; i < N_READS; i++) {
       if (start + uint(i) < axis_size) {
-        T wv = T(gain * (plus_one ? (1.0f + float(ws[w_stride * i]))
-                                  : float(ws[w_stride * i])));
-        os[i] = wv * static_cast<T>(ys[i] * inv);
+        const float wv = gain * (plus_one ? (1.0f + float(ws[w_stride * i]))
+                                          : float(ws[w_stride * i]));
+        os[i] = static_cast<T>(float(ys[i]) * inv * wv);
       }
     }
   }
