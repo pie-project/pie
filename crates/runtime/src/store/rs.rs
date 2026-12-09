@@ -1213,6 +1213,7 @@ impl RsStore {
     #[must_use]
     pub fn vm_units(&self, set: &RsExport) -> Option<Vec<(::engine::wire::PageKind, Vec<u32>)>> {
         use ::engine::wire::PageKind;
+        self.slots.vm_kind()?;
         let record = set
             .folded
             .iter()
