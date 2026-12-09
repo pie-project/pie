@@ -54,7 +54,6 @@ pub struct Diagnostics {
 
     pub nan_limit: f32,
     pub prefault: bool,
-    pub copy_resident: bool,
     pub keepalive_iters: Option<u32>,
     pub window_ceiling: Option<u64>,
     pub streamed_groups: Option<u32>,
@@ -84,7 +83,6 @@ impl Default for Diagnostics {
             // load they land at the disk's rate (Gemma 4 E4B on the M1, 14.2
             // GiB: ready 21-26 s -> 15.3 s). `prefault=off` keeps the lazy road.
             prefault: true,
-            copy_resident: true,
             keepalive_iters: None,
             window_ceiling: None,
             streamed_groups: None,
@@ -122,7 +120,7 @@ fn number<T: std::str::FromStr>(word: &str, value: &str) -> std::result::Result<
 const WORDS: &str = "`tier-trace`, `rs-trace`, `fire-trace`, `alloc-trace`, \
      `region-trace`, `streamed-trace`, `kernel-profile[=1|2]`, \
      `nan-check`, `nan-limit=<float>`, `kernel-dump=<dir>`, \
-     `keepalive=off`, `host-rows`, `prefault`, `copy-resident`, \
+     `keepalive=off`, `host-rows`, `prefault`, \
      `keepalive-iters=<n>`, \
      `window-ceiling=<bytes>`, `streamed-groups=<n>`, `streamed-repeat=<n>`, \
      `streamed-repeat-kind=<wide|partial|single|reduce|argmax>`, \
@@ -158,7 +156,6 @@ impl std::str::FromStr for Diagnostics {
                     })?;
                 }
                 "prefault" => diag.prefault = switch(word, value)?,
-                "copy-resident" => diag.copy_resident = switch(word, value)?,
                 "kernel-profile" => {
                     diag.kernel_profile = match value {
                         "" | "1" | "on" | "true" | "yes" => Profile::On,
