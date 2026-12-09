@@ -4136,6 +4136,90 @@ impl VmPool {
         Ok(())
     }
 
+    /// The device slots of each unit of `slots` (a page, or a whole
+    /// record's pieces), pinned for the caller's read or write: each unit
+    /// not pinned already is pinned here (from a swapped tier where it lies
+    /// there) and named back, for [`Self::release_units`] to unpin and no
+    /// other. A unit a fire holds pinned stays as that fire left it.
+    #[allow(clippy::type_complexity, reason = "units, and what was pinned")]
+    pub fn pin_units(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        slots: &[(PageKind, Vec<u32>)],
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<(Vec<Vec<(ShapeId, u32)>>, Vec<(PageKind, Vec<u32>)>)> {
+        if !self.initialized {
+            return Err(Error::Invalid(
+                "a snapshot's slots on a shard whose pool is not the VM's".into(),
+            ));
+        }
+        let mut pinned = Vec::new();
+        for (kind, lids) in slots {
+            let fresh: Vec<u32> = lids
+                .iter()
+                .copied()
+                .filter(|&lid| match kind {
+                    PageKind::Record => {
+                        !matches!(self.records.get(&lid), Some(RecordState::Pinned { .. }))
+                    }
+                    kind => !matches!(self.page_get(*kind, lid), Some(PageState::Pinned { .. })),
+                })
+                .collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            let done = match kind {
+                PageKind::Record => self.pin_records(engine, &fresh, events),
+                kind => self.pin_pages(engine, *kind, &fresh, events),
+            };
+            if let Err(error) = done {
+                let _ = self.release_units(engine, &pinned, events);
+                return Err(error);
+            }
+            pinned.push((*kind, fresh));
+        }
+        let units = slots
+            .iter()
+            .flat_map(|(kind, lids)| lids.iter().map(move |&lid| (*kind, lid)))
+            .map(|(kind, lid)| match kind {
+                PageKind::Record => Ok(self
+                    .resolve_pinned_record(lid)?
+                    .iter()
+                    .flat_map(|(shape, refs)| refs.iter().map(move |&slot| (*shape, slot)))
+                    .collect()),
+                kind => Ok(vec![(
+                    self.shape_for_kind(kind)?.id,
+                    self.resolve_pinned_page(kind, lid)?,
+                )]),
+            })
+            .collect::<Result<Vec<_>>>();
+        match units {
+            Ok(units) => Ok((units, pinned)),
+            Err(error) => {
+                let _ = self.release_units(engine, &pinned, events);
+                Err(error)
+            }
+        }
+    }
+
+    /// Unpins what [`Self::pin_units`] pinned, its bytes kept.
+    pub fn release_units(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        pinned: &[(PageKind, Vec<u32>)],
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        for (kind, lids) in pinned {
+            match kind {
+                PageKind::Record => {
+                    self.unpin_records(engine, lids, UnpinMode::Preserve, events)?;
+                }
+                kind => self.unpin_pages(engine, *kind, lids, UnpinMode::Preserve, events)?,
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_pinned_page(&self, kind: PageKind, lid: u32) -> Result<u32> {
         match self.page_get(kind, lid) {
             Some(PageState::Pinned { device_slot }) => Ok(device_slot),

@@ -372,6 +372,46 @@ impl Shell {
         self.pools.write_slot_bytes(id, slot, bytes)
     }
 
+    /// Each slot `(shape, slot ref)` read whole once every fire and copy
+    /// before has landed: a snapshot's share of this load.
+    pub fn read_slots(&mut self, slots: &[(engine::chunk::ShapeId, u32)]) -> Result<Vec<Vec<u8>>> {
+        self.drain()?;
+        self.settle_copies()?;
+        slots
+            .iter()
+            .map(|&(id, slot)| self.pools.read_slot_bytes(id, slot))
+            .collect()
+    }
+
+    /// Writes `bytes[i]` over slot `slots[i]` whole once every fire and copy
+    /// before has landed. A fixed record written so starts from the fold its
+    /// next fire states: no fold this engine counted for the slot's last
+    /// occupant follows it.
+    pub fn write_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, u32)],
+        bytes: &[Vec<u8>],
+    ) -> Result<()> {
+        if slots.len() != bytes.len() {
+            return Err(Fault::Unbound {
+                what: format!(
+                    "{} slots written with {} slots' bytes",
+                    slots.len(),
+                    bytes.len()
+                ),
+            });
+        }
+        self.drain()?;
+        self.settle_copies()?;
+        for (&(id, slot), bytes) in slots.iter().zip(bytes) {
+            self.pools.write_slot_bytes(id, slot, bytes)?;
+            if id == crate::store::layout::FIXED {
+                self.frozen_ahead.remove(&slot);
+            }
+        }
+        Ok(())
+    }
+
     /// The bytes one disk chunk takes.
     #[must_use]
     pub fn disk_chunk_bytes(&self) -> u64 {

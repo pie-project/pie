@@ -218,6 +218,48 @@ impl<D: DeviceDriver> ShardCore<D> {
         res
     }
 
+    /// A snapshot's units on this shard, pinned for the while: read (`write`
+    /// `None`), each its slots' bytes, or written from `write`, unit for
+    /// unit; then unpinned where this pinned them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn snapshot_units(
+        &mut self,
+        share: &engine::wire::SnapshotSlots,
+        write: Option<Vec<Vec<Vec<u8>>>>,
+    ) -> Result<Vec<Vec<Vec<u8>>>> {
+        self.run_vm(|vm, driver, events| {
+            let (units, pinned) = vm.pin_units(driver, &share.slots, events)?;
+            let moved = (|| -> Result<Vec<Vec<Vec<u8>>>> {
+                let slots: Vec<_> = units.iter().flatten().copied().collect();
+                match write {
+                    None => {
+                        let mut bytes = driver.read_slots(&slots)?.into_iter();
+                        Ok(units
+                            .iter()
+                            .map(|unit| bytes.by_ref().take(unit.len()).collect())
+                            .collect())
+                    }
+                    Some(kept) => {
+                        if kept.len() != units.len()
+                            || kept.iter().zip(&units).any(|(k, u)| k.len() != u.len())
+                        {
+                            return Err(Error::Invalid(
+                                "a snapshot's units are not of this load's slots".into(),
+                            ));
+                        }
+                        let bytes: Vec<Vec<u8>> = kept.into_iter().flatten().collect();
+                        driver.write_slots(&slots, &bytes)?;
+                        Ok(Vec::new())
+                    }
+                }
+            })();
+            let released = vm.release_units(driver, &pinned, events);
+            let moved = moved?;
+            released?;
+            Ok(moved)
+        })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn translate_kv_pages(&self, pages: Vec<u32>) -> Result<Vec<u32>> {
         if self.vm_pool.is_initialized() {
@@ -387,6 +429,68 @@ impl<D: DeviceDriver> ShardCore<D> {
                 {
                     let _ = (pool_addr, logical_keys, pages);
                     Err(Error::unsupported(kind, "export_kv_to_pool"))
+                }
+            }
+            ShardMutation::SaveSlots(share) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let units = self.snapshot_units(&share, None)?;
+                    let (digest, bytes, fresh) = crate::snapshot_store::save(
+                        std::path::Path::new(&share.root),
+                        &share.snapshot,
+                        share.shard,
+                        &units,
+                    )?;
+                    Ok(ApplyResult::SlotsSaved {
+                        digest,
+                        bytes,
+                        fresh,
+                    })
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = share;
+                    Err(Error::unsupported(kind, "save_slots"))
+                }
+            }
+            ShardMutation::LoadSlots { slots, digest } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let count = slots.slots.iter().map(|(_, lids)| lids.len()).sum();
+                    let units = crate::snapshot_store::load(
+                        std::path::Path::new(&slots.root),
+                        &slots.snapshot,
+                        slots.shard,
+                        &digest,
+                        count,
+                    )?;
+                    self.snapshot_units(&slots, Some(units))?;
+                    Ok(ApplyResult::Unit)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (slots, digest);
+                    Err(Error::unsupported(kind, "load_slots"))
+                }
+            }
+            ShardMutation::DropSlots {
+                root,
+                snapshot,
+                shard,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    crate::snapshot_store::drop_share(
+                        std::path::Path::new(&root),
+                        &snapshot,
+                        shard,
+                    )?;
+                    Ok(ApplyResult::Unit)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (root, snapshot, shard);
+                    Err(Error::unsupported(kind, "drop_slots"))
                 }
             }
             ShardMutation::ImportKvFromPool {

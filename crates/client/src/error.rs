@@ -35,6 +35,10 @@ pub enum Error {
         message: String,
     },
 
+    /// Saving the snapshot would exceed the store budget.
+    #[error("{0}")]
+    SnapshotBudget(String),
+
     /// The inferlet finished with an error instead of a return value.
     #[error("inferlet returned an error: {0}")]
     Inferlet(String),

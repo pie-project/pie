@@ -1651,6 +1651,21 @@ impl engine::WeightCache for Metal {
 }
 
 impl engine::Tiers for Metal {
+    fn read_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, u32)],
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        self.loaded_mut()?.read_slots(slots).map_err(fault)
+    }
+
+    fn write_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, u32)],
+        bytes: &[Vec<u8>],
+    ) -> EngineResult<()> {
+        self.loaded_mut()?.write_slots(slots, bytes).map_err(fault)
+    }
+
     /// Waits on the last copy's command buffer: every copy submitted so far
     /// has read its sources and written its destinations.
     fn settle(&mut self) -> EngineResult<()> {

@@ -35,6 +35,8 @@ a.add_argument("--budget-device", default=""); a.add_argument("--log", required=
 a.add_argument("--only", default=""); a.add_argument("--policy", default="")
 a.add_argument("--host-budget", default="")
 args = a.parse_args()
+if "t_snapshot_budget" in args.only.split(",") and args.only != "t_snapshot_budget":
+    a.error("t_snapshot_budget must run alone under its tiny budget")
 PROMPT = list(range(1000, 1060))
 results = []
 def check(name, cond, detail=""):
@@ -214,8 +216,14 @@ async def t_snapshot(c, prog, whole):
     saved = await w.save("s/one"); check("a save says what it kept", saved["tokens"] == (await w.stat())["tokens"], str(saved))
     second = await run(c, prog, w, [first[-1]], 8, drawn=12)
     await w.save("s/two")
+    before = (await c.list_snapshots("s/two"))[0].get("last_used") or 0
+    await asyncio.sleep(0.02)
     two = await c.load_snapshot("s/two"); st = await two.stat()
-    check("a load comes off the device", st["state"] == "parked" and not st["resident"], str(st))
+    after = (await c.list_snapshots("s/two"))[0].get("last_used") or 0
+    check("a load advances last use", after > before > 0, f"{before} -> {after}")
+    # Where it lands is the engine's: a host tier's load waits off the device,
+    # a VM pool's lands where its shards wrote it, theirs to swap.
+    check("a load is parked", st["state"] == "parked", str(st))
     rest = await run(c, prog, two, [second[-1]], 12, drawn=20)
     check("a loaded set resumes exactly", first + second + rest == whole)
     one = await c.load_snapshot("s/one"); r = await run(c, prog, one, [first[-1]], 20, drawn=12)
@@ -231,6 +239,14 @@ async def t_snapshot(c, prog, whole):
         try: await c.load_snapshot(bad); check("a bad load is refused", False)
         except HandleError as e: check("a bad load is refused", e.code == code, str(e))
     for h in (w, two, one): await h.close()
+
+async def t_snapshot_budget(c, prog, whole):
+    w = await c.working_set(); await run(c, prog, w, PROMPT, 2)
+    try: await w.save("budget/one"); check("snapshot budget refuses with its own code", False)
+    except HandleError as e: check("snapshot budget refuses with its own code", e.code == "snapshot_budget", str(e))
+    check("a refused save leaves no snapshot", await c.list_snapshots("budget/") == [])
+    check("a refused save leaves the handle usable", len(await run(c, prog, w, [1], 2)) == 2)
+    await w.close()
 
 async def t_long_snapshot(c, prog, whole):
     # past a sliding window: what a ring retired stays out, what it holds comes back
@@ -398,6 +414,9 @@ async def main():
     if args.host_budget: t = t.replace('# budget_host           = "32GiB"', f'budget_host = "{args.host_budget}"')
     if args.policy: t = t.replace('# worker_policy            = "default"', f'worker_policy = "{args.policy}"')
     if args.ctx: t = t.replace("# max_context     = 32768", f"max_context = {args.ctx}\n#")
+    if args.only == "t_snapshot_budget":
+        t = re.sub(r"^\[runtime\]$", '[runtime]\nsnapshot_budget = "4KiB"', t, count=1, flags=re.M) \
+            if re.search(r"^\[runtime\]$", t, flags=re.M) else t + '\n[runtime]\nsnapshot_budget = "4KiB"\n'
     cfg.write_text(t)
     log = open(args.log, "w")
     srv = subprocess.Popen([str(PIE), "--config", str(cfg), "serve"], stdout=log, stderr=subprocess.STDOUT,
@@ -411,8 +430,9 @@ async def main():
             except Exception: c = None; await asyncio.sleep(1)
         prog = await c.install_program(EX / "working_set_handles.wasm")
         whole = await t_resume(c, prog)
-        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_long_snapshot, t_close, t_keep, t_weak):
+        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_budget, t_long_snapshot, t_close, t_keep, t_weak):
             if args.only and f.__name__ not in args.only.split(","): continue
+            if f == t_snapshot_budget and args.only != "t_snapshot_budget": continue
             if not args.only and f in (t_keep, t_weak): continue
             try: await asyncio.wait_for(f(c, prog, whole), 120)
             except Exception as e:

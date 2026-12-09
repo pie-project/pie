@@ -2001,6 +2001,83 @@ impl ShardGroup {
         }
     }
 
+    /// Keeps each shard's share of a snapshot's `slots` in its own store
+    /// under `root` ([`engine::wire::SnapshotSlots`]): what each answered,
+    /// shard by shard in id order.
+    pub fn save_slots(
+        &mut self,
+        root: &str,
+        snapshot: &str,
+        slots: &[(engine::wire::PageKind, Vec<u32>)],
+    ) -> Result<Vec<([u8; 32], u64, u64)>> {
+        let mut saved = Vec::with_capacity(self.shards.len());
+        for (&shard, sh) in &self.shards {
+            let m = ShardMutation::SaveSlots(engine::wire::SnapshotSlots {
+                root: root.into(),
+                snapshot: snapshot.into(),
+                shard,
+                slots: slots.to_vec(),
+            });
+            match sh.apply(vec![m])?.results.into_iter().next() {
+                Some(ApplyResult::SlotsSaved {
+                    digest,
+                    bytes,
+                    fresh,
+                }) => saved.push((digest, bytes, fresh)),
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unexpected SaveSlots result: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Writes each shard's kept share of a snapshot into `slots`, shard
+    /// `k` (in id order) checked against `digests[k]`, what its save
+    /// answered. The same topology only: a share of another is refused.
+    pub fn load_slots(
+        &mut self,
+        root: &str,
+        snapshot: &str,
+        slots: &[(engine::wire::PageKind, Vec<u32>)],
+        digests: &[[u8; 32]],
+    ) -> Result<()> {
+        if digests.len() != self.shards.len() {
+            return Err(Error::Invalid(format!(
+                "a snapshot kept by {} shards, loaded on {}",
+                digests.len(),
+                self.shards.len()
+            )));
+        }
+        for ((&shard, sh), digest) in self.shards.iter().zip(digests) {
+            let m = ShardMutation::LoadSlots {
+                slots: engine::wire::SnapshotSlots {
+                    root: root.into(),
+                    snapshot: snapshot.into(),
+                    shard,
+                    slots: slots.to_vec(),
+                },
+                digest: *digest,
+            };
+            sh.apply(vec![m])?;
+        }
+        Ok(())
+    }
+
+    /// Gives back every shard's share of a snapshot.
+    pub fn drop_slots(&mut self, root: &str, snapshot: &str) -> Result<()> {
+        for (&shard, sh) in &self.shards {
+            sh.apply(vec![ShardMutation::DropSlots {
+                root: root.into(),
+                snapshot: snapshot.into(),
+                shard,
+            }])?;
+        }
+        Ok(())
+    }
+
     pub fn export_kv_to_pool(
         &mut self,
         pool_addr: &str,

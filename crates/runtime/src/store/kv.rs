@@ -2880,6 +2880,28 @@ impl KvStore {
         Ok(ws)
     }
 
+    /// [`Self::import`] onto device pages `pages` (from
+    /// [`Self::reserve_device_pages`]), a page each, whose bytes the shards
+    /// write ([`crate::scheduler::load_slots`]).
+    pub fn import_resident(
+        &mut self,
+        set: page_table::ExportedSet,
+        pages: Vec<PhysicalKvPageId>,
+    ) -> Result<WorkingSetId, KvStoreError> {
+        let backings = pages.into_iter().map(KvPageBacking::Resident).collect();
+        let ws = self.table.imported(set, backings)?;
+        self.refresh_flat(ws);
+        self.private_scope(ws);
+        Ok(ws)
+    }
+
+    /// The shards' logical ids of device pages `pages`; `None` where no VM
+    /// tracker is attached, or a page is not one of the device's.
+    #[must_use]
+    pub fn vm_lids(&self, pages: &[PhysicalKvPageId]) -> Option<Vec<u32>> {
+        pages.iter().map(|&page| self.pool.vm_lid(page)).collect()
+    }
+
     pub fn release_reader(&mut self, pin: ReaderPin) {
         let freed = self.table.unpin_terminals(&pin.nodes);
         let epoch = self.current_epoch();

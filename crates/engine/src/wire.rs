@@ -801,6 +801,24 @@ pub enum ShardMutation {
         logical_keys: Vec<[u8; 32]>,
         local_pages: Vec<u32>,
     },
+    /// Keeps the shard's share of `slots` in its snapshot store
+    /// ([`SnapshotSlots`]): each unit's bytes under their content, linked
+    /// from the snapshot's own directory.
+    SaveSlots(SnapshotSlots),
+    /// Writes the shard's kept share of a snapshot into `slots` (fresh
+    /// logical ids, unit for unit as saved); `digest` is what its save
+    /// answered ([`ApplyResult::SlotsSaved`]), checked before a byte lands.
+    LoadSlots {
+        slots: SnapshotSlots,
+        digest: [u8; 32],
+    },
+    /// Gives back the shard's share of a snapshot: its links, and each
+    /// unit no other snapshot links.
+    DropSlots {
+        root: String,
+        snapshot: String,
+        shard: u32,
+    },
     ResolveStepControl {
         step: Step,
         control: StepControl,
@@ -861,6 +879,30 @@ pub enum ApplyResult {
     KvImported {
         bytes_transferred: u64,
     },
+    /// A shard's share of a snapshot kept: the digest of its units' hashes
+    /// in order, what they take, and what of that was not on disk before.
+    SlotsSaved {
+        digest: [u8; 32],
+        bytes: u64,
+        fresh: u64,
+    },
+}
+
+/// A snapshot's slots as a shard keeps them (`ShardMutation::SaveSlots`).
+///
+/// A unit is one logical id: a kv, rs-list or window page, or a whole
+/// record (every fixed shape's pieces). Each shard keeps its own share of
+/// each unit (its heads, its layers) on its own machine, under `root`: the
+/// units by content, `snapshot`'s directory linking them in order, its own
+/// under `shard`. A load is to the same topology: shard `k` reads what
+/// shard `k` kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSlots {
+    pub root: String,
+    pub snapshot: String,
+    pub shard: u32,
+    /// Logical ids, kind by kind, in the order the units are kept.
+    pub slots: Vec<(PageKind, Vec<u32>)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
