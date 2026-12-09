@@ -680,12 +680,18 @@ impl KvStore {
         ws: WorkingSetId,
         ask: crate::policy::share::ShareAs,
     ) -> Result<(), String> {
+        use crate::policy::share::{ShareAs, ShareScope};
         let domain = crate::policy::share::domain_now(&self.domain, &ask);
         let unkeyed = self.unkeyed(ws).map_err(|error| error.to_string())?;
         let Some(entry) = self.scopes.get_mut(&ws) else {
             return Err("share: the working set is gone".to_string());
         };
-        if entry.share.as_ref() == Some(&ask) && entry.domain == domain {
+        // One tenant's scope is one, whichever of its sessions asks.
+        let tenant = |share: &ShareAs| matches!(share, ShareAs::Scope(ShareScope::Tenant, _));
+        if entry.domain == domain
+            && (entry.share.as_ref() == Some(&ask)
+                || (entry.share.as_ref().is_some_and(tenant) && tenant(&ask)))
+        {
             return Ok(());
         }
         if !unkeyed {
@@ -2865,33 +2871,46 @@ impl KvStore {
         ))
     }
 
-    /// A working set of its own from what `slots` hold.
+    /// A working set of its own on `backings` (host slots a snapshot was
+    /// written into, or device pages its shards wrote), for `holder` of
+    /// `tenant`. Rows keyed under the tenant's scope stay so: the set shares
+    /// what it shared when it was saved, and a lookup finds its prefix. Any
+    /// other set shares nothing until a scope it asks.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn import(
         &mut self,
         set: page_table::ExportedSet,
-        slots: Vec<HostKvSlotId>,
+        backings: Vec<KvPageBacking>,
+        tenant: &str,
+        holder: ProcessId,
     ) -> Result<WorkingSetId, KvStoreError> {
-        let backings = slots.into_iter().map(KvPageBacking::Swapped).collect();
-        let ws = self.table.imported(set, backings)?;
+        use crate::policy::share::{Asker, SessionId, ShareAs, ShareScope, TenantId, domain_now};
+        let ask = ShareAs::Scope(
+            ShareScope::Tenant,
+            Asker {
+                tenant: TenantId(tenant.into()),
+                session: SessionId::Process(holder),
+            },
+        );
+        let domain = domain_now(&self.domain, &ask);
+        // Its first row's hash says the scope it was keyed under.
+        let tenants = set.logged.first().is_some_and(|&token| {
+            let first = set.pages.first().and_then(|page| page.token_hashes.first());
+            first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
+        });
+        let ws = self.table.imported(set, backings, tenants)?;
         self.refresh_flat(ws);
-        // Its rows came keyed: it shares nothing until a scope it asks.
-        self.private_scope(ws);
-        Ok(ws)
-    }
-
-    /// [`Self::import`] onto device pages `pages` (from
-    /// [`Self::reserve_device_pages`]), a page each, whose bytes the shards
-    /// write ([`crate::scheduler::load_slots`]).
-    pub fn import_resident(
-        &mut self,
-        set: page_table::ExportedSet,
-        pages: Vec<PhysicalKvPageId>,
-    ) -> Result<WorkingSetId, KvStoreError> {
-        let backings = pages.into_iter().map(KvPageBacking::Resident).collect();
-        let ws = self.table.imported(set, backings)?;
-        self.refresh_flat(ws);
-        self.private_scope(ws);
+        if tenants {
+            self.scopes.insert(
+                ws,
+                SetScope {
+                    domain,
+                    share: Some(ask),
+                },
+            );
+        } else {
+            self.private_scope(ws);
+        }
         Ok(ws)
     }
 

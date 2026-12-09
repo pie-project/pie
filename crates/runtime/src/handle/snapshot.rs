@@ -3,7 +3,7 @@
 //!
 //! A snapshot is a directory, named for its tenant and its name, that appears
 //! whole by a rename: its manifest, its recurrent state, and a file for each
-//! kv page. Pages live once under `pages/`, by key or by content, and are hard
+//! kv page. Pages live once under `pages/`, by content, and are hard
 //! linked in, so turns of one conversation share what they share, and the disk
 //! gives its space back with the last link.
 //!
@@ -827,7 +827,9 @@ async fn save_on_shards(
         let _ = dropped().await;
         return Err(over_budget(have + fresh - budget));
     }
-    let bytes = saved.iter().map(|&(_, bytes, _)| bytes).sum();
+    // What this save put down, as the host's path answers: a unit another
+    // snapshot keeps costs nothing again.
+    let bytes = fresh;
     let tmp = tenant_root.join(format!("tmp-{}", Uuid::new_v4()));
     let t = tmp.clone();
     blocking(move || std::fs::create_dir_all(t.join(KV))).await?;
@@ -896,13 +898,9 @@ async fn write_pages(
     created: &mut Vec<String>,
 ) -> Result<(Vec<String>, u64), HandleError> {
     let mut files = vec![String::new(); set.pages.len()];
-    let mut wanted = Vec::new();
-    for (at, page) in set.pages.iter().enumerate() {
-        match &page.key {
-            Some(key) if shared.join(hex(key)).exists() => files[at] = hex(key),
-            _ => wanted.push(at),
-        }
-    }
+    // Every page is read and named by its bytes: a key names the tokens a
+    // page holds, not the bytes a run of another fire's width wrote for them.
+    let wanted: Vec<usize> = (0..set.pages.len()).collect();
     let have = {
         let root = root.to_path_buf();
         blocking(move || used(&root)).await?
@@ -920,11 +918,11 @@ async fn write_pages(
             .iter()
             .zip(bytes.chunks(each))
             .map(|(&at, page)| {
-                let name = match &set.pages[at].key {
-                    Some(key) => hex(key),
-                    None => format!("c{}", hex(blake3::hash(page).as_bytes())),
-                };
-                (at, name, page.to_vec())
+                (
+                    at,
+                    format!("c{}", hex(blake3::hash(page).as_bytes())),
+                    page.to_vec(),
+                )
             })
             .collect();
         for (at, name, _) in &named {
@@ -1191,9 +1189,12 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         prompt_pages,
         logged,
     };
-    let host_slots = slots.into_iter().map(HostKvSlotId).collect();
+    let backings = slots
+        .into_iter()
+        .map(|slot| KvPageBacking::Swapped(HostKvSlotId(slot)))
+        .collect();
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.import(exported, host_slots)
+        kv.import(exported, backings, tenant, holder)
     })
     .map_err(|error| failed("taking the pages in", error))?;
     let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
@@ -1364,8 +1365,9 @@ async fn load_on_shards(
         prompt_pages,
         logged,
     };
+    let backings = pages.into_iter().map(KvPageBacking::Resident).collect();
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.import_resident(exported, pages)
+        kv.import(exported, backings, tenant, holder)
     })
     .map_err(|error| failed("taking the pages in", error))?;
     let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);

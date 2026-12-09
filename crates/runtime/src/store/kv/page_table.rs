@@ -2454,18 +2454,22 @@ impl KvPageTable {
     /// A working set of `pages`' own, as [`Self::exported`] said one stood,
     /// with every page at `backings`.
     #[cfg(not(target_arch = "wasm32"))]
+    /// A set taken back in on `backings`, a node of its own; `indexed`, its
+    /// first page's key finds it as a lookup finds a prefix kept here.
     pub fn imported(
         &mut self,
         set: ExportedSet,
         backings: Vec<KvPageBacking>,
+        indexed: bool,
     ) -> Result<WorkingSetId, KvTableError> {
         self.rev += 1;
         let mapped_len = backings.len() as u64;
-        let (token_hashes, page_hashes) = set
+        let (token_hashes, page_hashes): (Vec<_>, Vec<_>) = set
             .pages
             .into_iter()
             .map(|page| (page.token_hashes, page.key))
             .unzip();
+        let first = page_hashes.first().copied().flatten();
         let node = self.nodes.insert(KvTrieNode {
             parent: None,
             children: SmallVec::new(),
@@ -2478,6 +2482,9 @@ impl KvPageTable {
             exact_anchors: 0,
             path_anchors: 0,
         });
+        if indexed && let Some(key) = first {
+            self.index_node_start(key, node);
+        }
         let ws = self.create_working_set();
         self.move_terminal(ws, Some(node))?;
         let entry = self.entry_mut(ws)?;
