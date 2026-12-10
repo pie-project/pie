@@ -177,6 +177,9 @@ pub struct RuntimeConfig {
     /// system's alone run.
     pub allow_upload: bool,
     pub allow_weight_reload: bool,
+    /// Whether forward passes keep the prompt checkpoints programs ask for
+    /// (`[runtime] prefix_caching`); `false` keeps none.
+    pub prefix_caching: bool,
     /// Where the `<language>.wasm` language components live.
     pub languages_dir: PathBuf,
     /// Where wasmtime caches compiled code across boots; `None` compiles
@@ -187,8 +190,7 @@ pub struct RuntimeConfig {
 pub struct ModelConfig {
     /// How much of the device budget this load gives back to the system's
     /// memory pressure (`[engine.memory] yield`); `None` where the
-    /// deployment states none, resolved at load by the engines' memory
-    /// ([`crate::governor::yield_for`]).
+    /// deployment states none, `0` at load ([`crate::governor::yield_for`]).
     pub memory_yield: Option<crate::governor::Yield>,
     pub name: String,
     pub model_id: String,
@@ -389,43 +391,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
-    let wasm_engine = init_wasmtime(&config.runtime)?;
-
-    program::spawn(
-        &wasm_engine,
-        config.cache_dir.clone(),
-        config.runtime.languages_dir.clone(),
-        &config.builtin_programs,
-    )?;
-
-    let fs_policy = FsPolicy {
-        allow: config.runtime.allow_fs,
-        base_dir: config.runtime.fs_scratch_dir.clone(),
-    };
-    let network_policy = NetworkPolicy::parse(
-        config.runtime.allow_network,
-        &config.runtime.network_allowed_hosts,
-    )?;
-
-    linker::spawn(
-        &wasm_engine,
-        fs_policy,
-        network_policy,
-        config
-            .runtime
-            .wasm_max_memory_mb
-            .saturating_mul(1024 * 1024),
-    );
-    // The built-ins compiled and linked beside the model's load: a request
-    // that launches one compiles and links nothing.
-    let builtins_ready = {
-        let names: Vec<&'static str> = config.builtin_programs.iter().map(|b| b.name).collect();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        crate::rt::spawn(async move {
-            let _ = tx.send(prepare_builtins(names).await);
-        });
-        rx
-    };
+    crate::inferlet::host::forward::set_prefix_caching(config.runtime.prefix_caching);
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
@@ -459,22 +425,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         })?;
         crate::pipeline::program::serve_forms(&facts.backend, facts.library_forms);
     }
-    // An unset yield follows the engines' memory: unified memory (the pool
-    // and the host share one RAM) yields fully, separate memory holds.
-    let unified_memory = engine_configs.iter().any(|d| {
-        d.engine_backend
-            .device_facts()
-            .is_some_and(|facts| facts.unified_memory)
-    });
-    // Where an engine reads the host's room itself, the yield reacts only to
-    // the rest of the system (`governor::yield_for`).
-    let room = crate::governor::Room::of(
-        engine_configs
-            .iter()
-            .any(|d| d.engine_backend.host_room().is_some()),
-    );
-    let (memory_yield, stated) = crate::governor::yield_for(memory_yield, unified_memory, room);
+    let (memory_yield, stated) = crate::governor::yield_for(memory_yield);
     tracing::info!("{stated}");
+    crate::policy::budgets::set_static_floor(None, memory_yield.share() as f32);
 
     // Each engine's readouts, a fire bound (`Engine::readout_facts`): a
     // fixed store's rows bound the rows one fire reads out, which the
@@ -676,13 +629,57 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         let backend =
             crate::engine::verbs::codegen_backend(&engine.engine_backend).map(str::to_owned);
         let registrations = crate::pipeline::standard::registrations(backend.as_deref(), rows)?;
-        let Some(programs) = engine.engine_backend.programs() else {
+        if !engine.engine_backend.supports_programs() {
             continue;
-        };
-        programs.prewarm(&registrations).map_err(|error| {
-            anyhow::anyhow!("engine {at}: the standard samplers' guest code: {error}")
-        })?;
+        }
+        engine
+            .engine_backend
+            .prewarm_programs(&registrations)
+            .map_err(|error| {
+                anyhow::anyhow!("engine {at}: the standard samplers' guest code: {error}")
+            })?;
     }
+
+    // The inferlet sandbox, laid after the engines load and the standard
+    // samplers' guest code is built: the pool takes the commit left
+    // (`sandbox_pool`), so what those hold is already out of it.
+    let wasm_engine = init_wasmtime(&config.runtime)?;
+
+    program::spawn(
+        &wasm_engine,
+        config.cache_dir.clone(),
+        config.runtime.languages_dir.clone(),
+        &config.builtin_programs,
+    )?;
+
+    let fs_policy = FsPolicy {
+        allow: config.runtime.allow_fs,
+        base_dir: config.runtime.fs_scratch_dir.clone(),
+    };
+    let network_policy = NetworkPolicy::parse(
+        config.runtime.allow_network,
+        &config.runtime.network_allowed_hosts,
+    )?;
+
+    linker::spawn(
+        &wasm_engine,
+        fs_policy,
+        network_policy,
+        config
+            .runtime
+            .wasm_max_memory_mb
+            .saturating_mul(1024 * 1024),
+    );
+    // The built-ins compiled and linked beside the model's load: a request
+    // that launches one compiles and links nothing.
+    let builtins_ready = {
+        let names: Vec<&'static str> = config.builtin_programs.iter().map(|b| b.name).collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::rt::spawn(async move {
+            let _ = tx.send(prepare_builtins(names).await);
+        });
+        rx
+    };
 
     let scales: Vec<crate::policy::pressure::Scale> = engine_configs
         .iter()
@@ -695,9 +692,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             )
         })
         .collect();
-    // Each engine's weight shapes and the chunks they may take.
-    let chunk_facts: Vec<::engine::chunk::ChunkFacts> =
-        engine_configs.iter().map(|d| d.chunks.clone()).collect();
     let arena_disk_kept: Vec<Option<KeptDisk>> =
         engine_configs.iter().map(|d| d.disk_kept.clone()).collect();
     // Each engine's pools as chunks: the shared pool it states.
@@ -759,28 +753,26 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // Test builds: a slot the shared pool gives back is poisoned by its
-    // engine before the engine's next verb (`Pool::poison_queue`), so a
-    // fire that reads a cell its owner never wrote reads NaN.
-    #[cfg(feature = "test-slot-fill")]
-    for (engine, stores) in engine_configs.iter_mut().zip(&arena_stores) {
-        if let Some(shared) = &stores.shared {
-            let queue = ::engine::chunk::PoisonQueue::default();
-            shared.lock().unwrap().pool_mut().poison_into(queue.clone());
-            if let Some(pool) = engine.engine_backend.pool() {
-                pool.poison_queue(queue);
+    // A shared pool's tiers are its host chunks and disk slots; on VM-backed
+    // shards the shard reports its scalar autonomous swap capacity via `swap_pages()`.
+    let vm_swap_pages: Vec<u32> = engine_configs
+        .iter()
+        .map(|d| {
+            if d.engine_backend.supports_vm_memory() {
+                d.engine_backend.swap_pages()
+            } else {
+                0
             }
-        }
-    }
-    // A shared pool's tiers are its host chunks and disk slots; today's
-    // pools state theirs in pages.
-    let kv_swap_capable = engine_configs.first().is_some_and(|d| {
-        if crate::store::shared::SharedPool::states_shared(&d.chunks) {
-            d.chunks.host_chunks > 0 || d.chunks.disk_chunks > 0
-        } else {
-            d.chunks.kv_host_pages() > 0 || d.chunks.kv_disk_pages() > 0
-        }
-    });
+        })
+        .collect();
+    let kv_swap_capable = vm_swap_pages.first().copied().unwrap_or(0) > 0
+        || engine_configs.first().is_some_and(|d| {
+            if crate::store::shared::SharedPool::states_shared(&d.chunks) {
+                d.chunks.host_chunks > 0 || d.chunks.disk_chunks > 0
+            } else {
+                d.chunks.kv_host_pages() > 0 || d.chunks.kv_disk_pages() > 0
+            }
+        });
     if let Some(d) = engine_configs.first() {
         // What the planner admits against on a shared pool (its total,
         // `SharedPool::room`), beside the facts' count: the two count the
@@ -805,7 +797,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             .engine_backend
             .device_facts()
             .is_some_and(|facts| facts.unified_memory);
-        if kv_swap_capable && unified && d.chunks.host_chunks == 0 {
+        let (eff_host_chunks, eff_disk_chunks) = if d.engine_backend.supports_vm_memory() {
+            (
+                d.engine_backend.swap_host_chunks(),
+                d.engine_backend.swap_disk_chunks(),
+            )
+        } else {
+            (d.chunks.host_chunks, d.chunks.disk_chunks)
+        };
+        if kv_swap_capable && unified && eff_host_chunks == 0 {
             // No host tier: on a device whose memory is the host's a move to
             // the host frees nothing, so the engine states none.
             tracing::info!(
@@ -813,23 +813,25 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 planner_pages,
                 lent_chunks,
                 host = "none",
-                disk_chunks = d.chunks.disk_chunks,
+                disk_chunks = eff_disk_chunks,
                 chunk_bytes = d.chunks.chunk_bytes,
                 "kv tiers: no host tier (the device's memory is the host's); suspended kv \
                  goes to the disk"
             );
         } else if kv_swap_capable && crate::store::shared::SharedPool::states_shared(&d.chunks) {
             // A shared pool states its tiers in chunks, not in the page
-            // fields its engine leaves at 0.
+            // fields its engine leaves at 0. In VM mode, physical swap chunks
+            // live in the shard's VmPool (`swap_host_chunks` / `swap_disk_chunks`).
             tracing::info!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
                 lent_chunks,
-                host_chunks = d.chunks.host_chunks,
-                disk_chunks = d.chunks.disk_chunks,
+                host_chunks = eff_host_chunks,
+                disk_chunks = eff_disk_chunks,
+                vm_swap_pages = vm_swap_pages.first().copied().unwrap_or(0),
                 chunk_bytes = d.chunks.chunk_bytes,
                 "kv tiers: suspended kv goes to {}",
-                below_device(d.chunks.host_chunks > 0, d.chunks.disk_chunks > 0)
+                below_device(eff_host_chunks > 0, eff_disk_chunks > 0)
             );
         } else if kv_swap_capable {
             tracing::info!(
@@ -858,11 +860,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // debited before the next reads: N pools are granted the room once.
     // Where the host cover is kept between boots, keyed by every engine's
     // fingerprint (`host_cover`): none where an engine states none.
-    let cover_cache = engine_configs
+    let cover_prints = engine_configs
         .iter()
         .map(|d| d.engine_backend.cover_fingerprint())
         .collect::<Option<Vec<String>>>()
-        .filter(|prints| !prints.is_empty())
+        .filter(|prints| !prints.is_empty());
+    if let Some(prints) = &cover_prints {
+        crate::model::set_cover_fingerprint(prints.join(";"));
+    }
+    let cover_cache = cover_prints
         .zip(
             // The home's cache: where wasmtime's compile cache lies in it.
             config
@@ -892,29 +898,49 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let cover_skipped = engine_configs
         .iter()
         .all(|d| d.engine_backend.skips_measuring());
-    let readers: Vec<Option<::engine::HostRoom>> = engine_configs
-        .iter()
-        .map(|d| d.engine_backend.host_room())
-        .collect();
-    let host = readers
-        .iter()
-        .flatten()
-        .next()
-        .cloned()
-        .map(crate::governor::run::HostShare::new);
-    let mut rooms: Vec<Option<crate::governor::run::PoolRoom>> = readers
-        .iter()
-        .map(|reader| reader.as_ref().and(host.as_ref()).map(|host| host.pool()))
-        .collect();
+    // The cover is timed by a text decode: a model no class of which reads
+    // out `logits` (a diffusion model's) has none to time.
+    let cover_decodes = engine_configs.iter().any(|d| {
+        d.classes
+            .classes
+            .iter()
+            .any(|class| class.outputs.iter().any(|output| output.name == "logits"))
+    });
     // Every engine's own measurements beside the cover's, said once the
     // load stands: "measured 0" where none was timed.
     let mut measured: Vec<String> = Vec::new();
     for d in &engine_configs {
         measured.extend(d.engine_backend.measured_at_load());
     }
+    let mut vm_trackers: Vec<Option<std::sync::Arc<crate::store::vm::VmTracker>>> = Vec::new();
     let engines: Vec<usize> = engine_configs
         .into_iter()
-        .map(|d| {
+        .map(|mut d| {
+            let vm_tracker = if d.engine_backend.supports_vm_memory() {
+                // The shard boots a pooled driver at its first rung and
+                // raises it on `EnsureFireTokens`: the first fire wider than
+                // this asks for the rung that holds it.
+                let initial_max_tokens = d
+                    .chunks
+                    .act_chunks
+                    .first()
+                    .map_or(u32::MAX, |&(tokens, _)| tokens);
+                let tracker =
+                    std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));
+                let t_ev = std::sync::Arc::clone(&tracker);
+                d.engine_backend
+                    .on_evicted(std::sync::Arc::new(move |kind, pages| {
+                        t_ev.on_evicted(kind, pages);
+                    }));
+                let t_cap = std::sync::Arc::clone(&tracker);
+                d.engine_backend
+                    .on_capacity(std::sync::Arc::new(move |update| {
+                        t_cap.on_capacity(update);
+                    }));
+                Some(tracker)
+            } else {
+                None
+            };
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -923,10 +949,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     host_ops: d.host_ops,
                     kind: "",
                     codegen_backend: None,
+                    pp_stages: 1,
                 },
                 d.engine_backend,
                 d.chunks.eager_rungs,
             );
+            if let Some(tracker) = &vm_tracker {
+                crate::store::vm::register_tracker(engine, std::sync::Arc::clone(tracker));
+            }
+            vm_trackers.push(vm_tracker);
             // What the driver holds outside the engine's span is a load
             // fact: the policy's ledger takes it once.
             crate::policy::pressure::set_outside(engine, d.chunks.outside_bytes);
@@ -937,6 +968,36 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let _ = engine_count;
     let arena_model_idx =
         crate::store::registry::register_model_with_chunks(kv_page_size as u32, &arena_stores);
+    for (d, tracker) in vm_trackers.iter().enumerate() {
+        if let Some(tracker) = tracker {
+            let stores = crate::store::registry::get(arena_model_idx, d);
+            crate::store::registry::with_kv_lock(&stores.kv, "attach-vm", |kv| {
+                kv.attach_vm_tracker(std::sync::Arc::clone(tracker));
+            });
+            stores
+                .rs
+                .lock()
+                .unwrap()
+                .attach_vm_tracker(std::sync::Arc::clone(tracker));
+            // Lock ordering invariant (deadlock-free proof):
+            //   EngineLane thread (holds NO store locks) -> VmTracker::on_evicted
+            //   -> drops VmTracker::state mutex BEFORE invoking this callback
+            //   -> acquires stores.kv or stores.rs -> may call tracker.note_free (acquires VmTracker::state).
+            // Runtime tasks acquire stores.kv / stores.rs -> VmTracker::state and NEVER
+            // await EngineLane RPCs while holding stores.kv or stores.rs, so no AB-BA cycle exists.
+            let kv_ref = std::sync::Arc::clone(&stores.kv);
+            let rs_ref = std::sync::Arc::clone(&stores.rs);
+            tracker.set_eviction_handler(std::sync::Arc::new(move |kind, pages| {
+                if kind == ::engine::wire::PageKind::Kv {
+                    crate::store::registry::with_kv_lock(&kv_ref, "vm-evict", |kv| {
+                        let _ = kv.on_vm_evicted_pages(pages);
+                    });
+                } else {
+                    let _ = rs_ref.lock().unwrap().on_vm_evicted(kind, pages);
+                }
+            }));
+        }
+    }
     // The worker policy reads tier bytes off the stores' slot pools.
     crate::policy::pressure::install_meter(Some(std::sync::Arc::new(
         crate::store::chunks::SlotMeter,
@@ -954,33 +1015,29 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 
     // A planner for each engine: each holds its own kv pages, and a process
     // runs on one of them.
-    let mut shared_grows: Vec<crate::store::shared::SharedGrow> = Vec::new();
-    let mut governed = Vec::new();
     for engine in 0..engines.len().max(1) {
         // What the worker policy reads tier bytes at; a page of unknown size
         // leaves them unread.
         crate::policy::pressure::scale(engine, scales.get(engine).copied().unwrap_or_default());
-        let mut pool = crate::planner::RegistryPool::new(arena_model_idx, engine, kv_swap_capable);
-        let shared = arena_stores
-            .get(engine)
-            .and_then(|stores| stores.shared.clone());
-        let steered = match &shared {
-            Some(shared) => {
-                let grow =
-                    crate::store::shared::SharedGrow::new(arena_model_idx, engine, shared.clone());
-                shared_grows.push(grow.clone());
-                pool = pool.with_shared_grow(grow.clone());
-                shared_steered_pool(arena_model_idx, engine, chunk_facts.get(engine), grow)?
-            }
-            None => steered_pool(arena_model_idx, engine, chunk_facts.get(engine))?,
-        };
+        let swap_pages = vm_swap_pages.get(engine).copied().unwrap_or(0);
+        let pool = crate::planner::RegistryPool::new(
+            arena_model_idx,
+            engine,
+            kv_swap_capable || swap_pages > 0,
+        )
+        .with_vm_swap_pages(swap_pages);
         crate::planner::init_planner(
             arena_model_idx,
             engine,
-            crate::planner::ResidencyPlanner::new(std::sync::Arc::new(pool))
-                .weight_shed(steered.shed_hook()),
+            crate::planner::ResidencyPlanner::new(std::sync::Arc::new(pool)),
         );
-        governed.push(steered);
+        if let Some(Some(tracker)) = vm_trackers.get(engine)
+            && let Some(planner) = crate::planner::planner_for(arena_model_idx, engine)
+        {
+            tracker.set_debt_handler(std::sync::Arc::new(move |debt, _update| {
+                let _ = planner.preempt_for_pin_debt(debt);
+            }));
+        }
     }
     // After the gates and the planner it orders exist.
     #[cfg(not(target_arch = "wasm32"))]
@@ -993,42 +1050,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     }
 
     let scheduler_shutdown = crate::scheduler::spawn(&engines, kv_page_size as u32).await?;
-    // Each engine takes the weight residency it starts with before the load
-    // returns, so before any fire is submitted: none reads from the host a
-    // row the cache holds. An engine that streams and refuses it fails the
-    // load: its fires would read every row from the host.
-    for (engine, steered) in governed.iter().enumerate() {
-        if let Err(error) = steered.boot().await {
-            scheduler_shutdown.shutdown().await.ok();
-            return Err(error.context(format!(
-                "engine {engine} refused the weight residency it starts with"
-            )));
-        }
-    }
-    for grow in &shared_grows {
-        grow.start();
-    }
-    // A yield that moves some pool needs the system's memory pressure: with
-    // none to read, the load is refused by name rather than yielding
-    // nothing. At yield 0, or where every pool is laid whole, nothing is
-    // read.
-    let moves = governed.iter().any(crate::governor::run::yield_applies);
-    let source = if moves {
-        crate::governor::source_for(memory_yield, || room.source())
-    } else {
-        Ok(None)
-    };
-    let source = match source {
-        Ok(source) => source,
-        Err(why) => {
-            scheduler_shutdown.shutdown().await.ok();
-            return Err(anyhow::anyhow!(why));
-        }
-    };
-    for (engine, steered) in governed.into_iter().enumerate() {
-        let room = rooms.get_mut(engine).and_then(Option::take);
-        crate::governor::run::start(steered, memory_yield, room, source.clone());
-    }
     let builtins = match builtins_ready.await {
         Ok(prepared) => prepared,
         Err(_) => Err(anyhow::anyhow!(
@@ -1041,7 +1062,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     }
     // The host cover, measured through the ordinary pipeline before ready,
     // or read where an earlier boot measured it under the same key.
-    match host_cover(&name, warm_context, cover_cache.as_ref(), cover_skipped).await {
+    match host_cover(
+        &name,
+        warm_context,
+        cover_cache.as_ref(),
+        cover_skipped,
+        cover_decodes,
+    )
+    .await
+    {
         Ok((cover, timed)) => {
             crate::scheduler::set_host_cover(cover);
             if timed {
@@ -1105,7 +1134,17 @@ async fn host_cover(
     context: usize,
     cache: Option<&CoverCache>,
     skipped: bool,
+    decodes: bool,
 ) -> Result<(usize, bool)> {
+    if !decodes {
+        return Ok((
+            cover_estimate(
+                "no class of the model reads out `logits`, which the warm decode that times \
+                 it reads",
+            ),
+            false,
+        ));
+    }
     // The key a stored cover is read under. Under `measure = false` a
     // sampler that is not installed names no key (the tab's has none), and
     // nothing is resolved further, launched or measured.
@@ -1162,10 +1201,13 @@ enum CoverChoice {
 fn cover_choice(skipped: bool, keyed: bool, stored: Option<usize>) -> CoverChoice {
     match (stored, skipped) {
         (Some(cover), _) => CoverChoice::Stored(cover),
-        (None, true) if keyed => {
-            CoverChoice::Estimate("neither the home's cache nor a committed cover holds this key")
+        (None, true) if keyed => CoverChoice::Estimate(
+            "`[engine] measure = false`; neither the home's cache nor a committed cover \
+                 holds this key",
+        ),
+        (None, true) => {
+            CoverChoice::Estimate("`[engine] measure = false`; no engine or sampler keys the cover")
         }
-        (None, true) => CoverChoice::Estimate("no engine or sampler keys the cover"),
         (None, false) => CoverChoice::Measure,
     }
 }
@@ -1284,7 +1326,7 @@ fn cover_estimate(why: &str) -> usize {
     let cover = crate::scheduler::configured_dispatch_depth().max(1);
     tracing::info!(
         cover,
-        "the host cover: skipped (`[engine] measure = false`; {why}), served by the estimate: \
+        "the host cover: not measured ({why}), served by the estimate: \
          the frames dispatched ahead at most, so no turnaround idles the device (a cover too \
          large costs window, never a result); no warm runs, kept nowhere"
     );
@@ -1419,57 +1461,6 @@ async fn prepare_builtins(names: Vec<&'static str>) -> Result<()> {
     Ok(())
 }
 
-/// Engine `engine`'s governor target where its pools are pinned (they never
-/// change size), with its weight cache in front ([`boot_cache`]: held where
-/// the pool seats every weight, else streaming).
-///
-/// [`boot_cache`]: crate::store::weights::boot_cache
-fn steered_pool(
-    model: usize,
-    engine: usize,
-    facts: Option<&::engine::chunk::ChunkFacts>,
-) -> Result<crate::governor::steered::Shared<crate::governor::steered::Steered>> {
-    use crate::store::weights::{WeightFirst, boot_cache, port::EnginePort, slot_pool};
-    let none = ::engine::chunk::ChunkFacts::default();
-    let facts = facts.unwrap_or(&none);
-    let mut slots = slot_pool(facts);
-    let cache = boot_cache(engine, &facts.weights, 0, &mut slots)?;
-    let quiet = cache.shapes() == 0;
-    let pool = crate::governor::steered::EnginePool::new(model, engine, slots);
-    Ok(crate::governor::steered::Shared::new(WeightFirst::new(
-        pool,
-        cache,
-        EnginePort::new(engine, quiet),
-    )))
-}
-
-/// Engine `engine`'s governor target where its stores draw from a shared
-/// pool: `grow` moves the pool's segments, and the weight shapes take their
-/// slots from the same pool, after the state shapes.
-fn shared_steered_pool(
-    model: usize,
-    engine: usize,
-    facts: Option<&::engine::chunk::ChunkFacts>,
-    grow: crate::store::shared::SharedGrow,
-) -> Result<crate::governor::steered::Shared<crate::governor::steered::Steered>> {
-    use crate::store::weights::{WeightFirst, boot_cache, port::EnginePort};
-    let none = ::engine::chunk::ChunkFacts::default();
-    let facts = facts.unwrap_or(&none);
-    let cache = {
-        let mut shared = grow.shared().lock().unwrap();
-        let first = shared.weights_first();
-        boot_cache(engine, &facts.weights, first, shared.pool_mut())?
-    };
-    grow.hold_mapped();
-    let quiet = cache.shapes() == 0;
-    let pool = crate::governor::steered::EnginePool::shared(model, engine, grow);
-    Ok(crate::governor::steered::Shared::new(WeightFirst::new(
-        pool,
-        cache,
-        EnginePort::new(engine, quiet),
-    )))
-}
-
 fn verify_config(config: &Config) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((dir, budget)) = &config.snapshots {
@@ -1481,7 +1472,9 @@ fn verify_config(config: &Config) -> Result<()> {
 
     let model = &config.model;
     ensure!(
-        model.metadata.tokenizer.is_some() || model.tokenizer_path.exists(),
+        model.metadata.tokenizer.is_some()
+            || model::is_standalone_tokenizer_file(&model.tokenizer_path)
+            || model::deployment_allows_absent_tokenizer(&model.model_id, &model.tokenizer_path),
         "Model {:?}: tokenizer not found at {:?}",
         model.name,
         model.tokenizer_path
@@ -1511,6 +1504,38 @@ fn verify_config(config: &Config) -> Result<()> {
     all(target_vendor = "apple", not(target_os = "macos"))
 )))]
 const CORE_RESOURCES_PER_COMPONENT: u32 = 16;
+
+/// The tables one component's core instances may define, in the pool. Every
+/// component measured defines 2: the 41 inferlets of `inferlets/`, the
+/// built-ins (`compat-*`, `prefill`), the policies and the 0.6.0 Python and
+/// JavaScript language runtimes. Twice that. A pooled instance commits its
+/// tables whole on Windows, so this and [`TABLE_ELEMENTS`] are what an
+/// instance commits.
+pub(crate) const TABLES_PER_COMPONENT: u32 = 4;
+
+/// The elements one pooled table holds: wasmtime's default, the limit every
+/// table had before it was stated (160 KiB a table). A declared minimum must
+/// fit (the largest measured is the 0.6.0 JavaScript runtime's 7847; a Rust
+/// inferlet's at most 245, a policy's 21), but a table with no declared
+/// maximum (the Python runtime's, minimum 6014) grows at run time to this
+/// limit, and a growth past it fails where no load-time check sees it; so
+/// the limit is kept where it was, and the commit is cut by the table count.
+pub(crate) const TABLE_ELEMENTS: usize = 20_000;
+
+/// A component the sandbox refused, with the pool limit it passed where the
+/// refusal was the pooling allocator's: wasmtime names the numbers, not the
+/// limits that set them.
+pub(crate) fn sandbox_refusal(error: &impl std::fmt::Display) -> String {
+    let said = format!("{error:#}");
+    if said.contains("pooling allocator") {
+        format!(
+            "{said} (the inferlet sandbox holds a component to {TABLES_PER_COMPONENT} tables, \
+             TABLES_PER_COMPONENT, of {TABLE_ELEMENTS} elements each, TABLE_ELEMENTS)"
+        )
+    } else {
+        said
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 fn init_wasmtime(_runtime: &RuntimeConfig) -> Result<wasmtime::Engine> {
@@ -1577,7 +1602,8 @@ fn configure_execution(wasm_config: &mut wasmtime::Config, runtime: &RuntimeConf
 
     let mut pooling_config = wasmtime::PoolingAllocationConfig::default();
     pooling_config.max_core_instances_per_component(CORE_RESOURCES_PER_COMPONENT);
-    pooling_config.max_tables_per_component(CORE_RESOURCES_PER_COMPONENT);
+    pooling_config.max_tables_per_component(TABLES_PER_COMPONENT);
+    pooling_config.table_elements(TABLE_ELEMENTS);
     pooling_config.max_memory_size(runtime.wasm_max_memory_mb.saturating_mul(1024 * 1024));
     pooling_config
         .linear_memory_keep_resident(runtime.wasm_warm_memory_mb.saturating_mul(1024 * 1024));
@@ -1595,7 +1621,7 @@ fn configure_execution(wasm_config: &mut wasmtime::Config, runtime: &RuntimeConf
         memory_guard: probe.get_memory_guard_size(),
         guard_before: probe.get_guard_before_linear_memory(),
         stack_bytes: probe.get_async_stack_size() as u64,
-        tables_per_instance: u64::from(CORE_RESOURCES_PER_COMPONENT),
+        tables_per_instance: u64::from(TABLES_PER_COMPONENT),
         table_elements: pooling_config.get_table_elements() as u64,
         table_element_bytes: std::mem::size_of::<usize>() as u64,
         // wasmtime lays its table pool accessible whole, which Windows
@@ -1634,7 +1660,7 @@ fn configure_execution(wasm_config: &mut wasmtime::Config, runtime: &RuntimeConf
     pooling_config.total_memories(instances);
     pooling_config.total_stacks(instances);
     pooling_config.total_core_instances(instances.saturating_mul(CORE_RESOURCES_PER_COMPONENT));
-    pooling_config.total_tables(instances.saturating_mul(CORE_RESOURCES_PER_COMPONENT));
+    pooling_config.total_tables(instances.saturating_mul(TABLES_PER_COMPONENT));
 
     wasm_config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(
         pooling_config,
@@ -1888,5 +1914,31 @@ mod tests {
         let (hybrid, caps) = read(&facts);
         assert!(hybrid && caps.has_state());
         assert_eq!(caps.state_size, 3000, "a record's bytes, not the slot's");
+    }
+}
+
+#[cfg(test)]
+mod sandbox_refusal_tests {
+    /// A refusal of the pooling allocator keeps wasmtime's whole chain (the
+    /// numbers) and names the limits that set them; any other error is its
+    /// chain alone.
+    #[test]
+    fn a_pool_refusal_names_the_limit_it_passed() {
+        let refused = anyhow::anyhow!(
+            "table index 0 has a minimum element size of 40000 which exceeds the limit of 20000"
+        )
+        .context("module table does not fit in pooling allocator requirements");
+        assert_eq!(
+            super::sandbox_refusal(&refused),
+            "module table does not fit in pooling allocator requirements: table index 0 has a \
+             minimum element size of 40000 which exceeds the limit of 20000 (the inferlet sandbox \
+             holds a component to 4 tables, TABLES_PER_COMPONENT, of 20000 elements each, \
+             TABLE_ELEMENTS)"
+        );
+        let other = anyhow::anyhow!("magic header not detected").context("failed to parse");
+        assert_eq!(
+            super::sandbox_refusal(&other),
+            "failed to parse: magic header not detected"
+        );
     }
 }

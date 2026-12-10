@@ -321,6 +321,25 @@ impl FramePolicy {
         }
     }
 
+    /// Takes `fire` of `pipeline` back out of what has posted: the engine
+    /// refused its frame before any step ran and its lanes came back, so
+    /// it goes again, and so does every fire of its pipeline the frame held
+    /// behind it. The pipeline has posted through the fire before it at
+    /// most; posted behind a later one it would be refused by name
+    /// ([`Self::admit_post`]) though nothing of the later one ran.
+    pub fn unpost(&mut self, pipeline: ProcessId, fire: u64) {
+        if let Some(through) = self.posted_through.get_mut(&pipeline)
+            && *through >= fire
+        {
+            match fire.checked_sub(1) {
+                Some(before) => *through = before,
+                None => {
+                    self.posted_through.remove(&pipeline);
+                }
+            }
+        }
+    }
+
     /// A frame with the device idle waits for processes just admitted that
     /// have not fired yet, each for [`ARRIVAL_HOLD_US`] past its admission at
     /// most ([`::engine::Capabilities::hold_for_arrivals`]): on an engine

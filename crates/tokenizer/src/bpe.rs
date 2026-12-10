@@ -99,7 +99,9 @@ impl BpeTable {
             FxHashMap::with_capacity_and_hasher(vocab.len(), Default::default());
         let mut merges = FxHashMap::with_capacity_and_hasher(merge_pairs.len(), Default::default());
 
-        for (token, &id) in vocab {
+        let mut entries: Vec<(&String, u32)> = vocab.iter().map(|(tok, &id)| (tok, id)).collect();
+        entries.sort_unstable_by_key(|&(_, id)| id);
+        for (token, id) in entries {
             let key = if raw_byte_keys {
                 byte_level_token_to_bytes(token)
             } else {
@@ -110,9 +112,7 @@ impl BpeTable {
                 "duplicate token ID {id}"
             );
             let key: Arc<[u8]> = key.into();
-            if let Some(previous_id) = token_to_id.insert(key.clone(), id) {
-                bail!("tokens {previous_id} and {id} decode to the same byte sequence");
-            }
+            token_to_id.entry(key.clone()).or_insert(id);
             id_to_bytes[id as usize] = Some(key);
         }
 
@@ -154,10 +154,19 @@ impl BpeTable {
         }
 
         let mut byte_fallback_ids = [None; 256];
-        for byte in 0u16..=255 {
-            let hex = format!("<0x{byte:02X}>");
-            if let Some(&id) = vocab.get(&hex) {
-                byte_fallback_ids[byte as usize] = Some(id);
+        if !raw_byte_keys {
+            for byte in 0u16..=255 {
+                let hex = format!("<0x{byte:02X}>");
+                if let Some(&id) = vocab.get(&hex) {
+                    byte_fallback_ids[byte as usize] = Some(id);
+                } else if byte < 128 {
+                    let raw = [byte as u8];
+                    if let Ok(literal) = std::str::from_utf8(&raw)
+                        && let Some(&id) = vocab.get(literal)
+                    {
+                        byte_fallback_ids[byte as usize] = Some(id);
+                    }
+                }
             }
         }
 
@@ -194,14 +203,7 @@ impl BpeTable {
             self.id_to_bytes.len()
         );
         let bytes: Arc<[u8]> = bytes.into();
-        if let Some(previous_id) = self.token_to_id.get(bytes.as_ref()).copied() {
-            ensure!(
-                previous_id == id,
-                "added token bytes already map to ID {previous_id}, not {id}"
-            );
-        } else {
-            self.token_to_id.insert(bytes.clone(), id);
-        }
+        self.token_to_id.entry(bytes.clone()).or_insert(id);
         if id as usize == self.id_to_bytes.len() {
             self.id_to_bytes.push(Some(bytes));
         } else {
@@ -214,8 +216,18 @@ impl BpeTable {
         self.byte_fallback_ids.iter().all(Option::is_some)
     }
 
+    pub(crate) fn has_any_high_byte_fallback(&self) -> bool {
+        self.byte_fallback_ids[128..].iter().any(Option::is_some)
+    }
+
     pub(crate) fn has_all_byte_atoms(&self) -> bool {
-        (0u16..=255).all(|byte| self.bytes_to_id(&[byte as u8]).is_some())
+        // Printable ASCII (`0x20..=0x7E`) plus common whitespace (`\t`, `\n`, `\r`).
+        // Corpus-trained byte-level BPE vocabularies (GPT-NeoX / Pythia, Falcon)
+        // omit unused C0 control bytes and bytes illegal in UTF-8 (`0xC0`, `0xC1`, `0xF5..=0xFF`).
+        [0x09u8, 0x0A, 0x0D]
+            .into_iter()
+            .chain(0x20u8..=0x7E)
+            .all(|byte| self.bytes_to_id(&[byte]).is_some())
     }
 
     pub(crate) fn has_unique_token_bytes(&self) -> bool {
@@ -603,6 +615,91 @@ pub(crate) fn bpe_encode_bytes(
     }
 }
 
+pub(crate) fn bpe_encode_bytes_with_suffix(
+    piece: &[u8],
+    suffix: &[u8],
+    bpe: &BpeTable,
+    prefer_whole_token: bool,
+    unk_token_id: Option<TokenId>,
+    out: &mut Vec<TokenId>,
+) {
+    if piece.is_empty() {
+        return;
+    }
+    let n = piece.len();
+    let mut last_buf: SmallVec<[u8; 16]> = SmallVec::with_capacity(1 + suffix.len());
+    last_buf.push(piece[n - 1]);
+    last_buf.extend_from_slice(suffix);
+
+    if n == 1 {
+        match bpe
+            .bytes_to_id(&last_buf)
+            .or_else(|| bpe.bytes_to_id(piece))
+        {
+            Some(id) => out.push(id),
+            None => fallback_into(piece, bpe, false, unk_token_id, out),
+        }
+        return;
+    }
+
+    if prefer_whole_token {
+        let mut whole = Vec::with_capacity(n + suffix.len());
+        whole.extend_from_slice(piece);
+        whole.extend_from_slice(suffix);
+        if let Some(id) = bpe.bytes_to_id(&whole) {
+            out.push(id);
+            return;
+        }
+    }
+
+    let mut initial_ids: SmallVec<[TokenId; 32]> = SmallVec::with_capacity(n);
+    let mut all_resolved = true;
+    for i in 0..n - 1 {
+        match bpe.bytes_to_id(&piece[i..i + 1]) {
+            Some(id) => initial_ids.push(id),
+            None => {
+                all_resolved = false;
+                initial_ids.push(TokenId::MAX);
+            }
+        }
+    }
+    match bpe
+        .bytes_to_id(&last_buf)
+        .or_else(|| bpe.bytes_to_id(&piece[n - 1..n]))
+    {
+        Some(id) => initial_ids.push(id),
+        None => {
+            all_resolved = false;
+            initial_ids.push(TokenId::MAX);
+        }
+    }
+
+    if all_resolved {
+        let merged = bpe_merge(&initial_ids, bpe);
+        out.extend_from_slice(&merged);
+        return;
+    }
+
+    let mut i = 0;
+    while i < n {
+        if initial_ids[i] == TokenId::MAX {
+            fallback_into(&piece[i..i + 1], bpe, false, unk_token_id, out);
+            i += 1;
+        } else {
+            let start = i;
+            while i < n && initial_ids[i] != TokenId::MAX {
+                i += 1;
+            }
+            let seg = &initial_ids[start..i];
+            if seg.len() == 1 {
+                out.push(seg[0]);
+            } else {
+                out.extend_from_slice(&bpe_merge(seg, bpe));
+            }
+        }
+    }
+}
+
 pub(crate) fn bpe_encode_chars(
     piece: &str,
     bpe: &BpeTable,
@@ -683,7 +780,7 @@ fn fallback_into(
     unk_token_id: Option<TokenId>,
     out: &mut Vec<TokenId>,
 ) {
-    if byte_fallback {
+    if byte_fallback && bpe.has_complete_byte_fallback() {
         for &b in bytes {
             if let Some(id) = bpe.byte_fallback(b).or(unk_token_id) {
                 out.push(id);

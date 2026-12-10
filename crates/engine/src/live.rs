@@ -111,10 +111,20 @@ pub enum Tally {
     /// lay-only pass laid it on the host, its dispatch arguments and group
     /// counts, once a length, as fire data.
     LaidAtFirstFire,
+    /// A blocking host-device synchronization incurred on the serving fire
+    /// path (e.g., host-bridged `resolve_step_control` or synchronous prologue
+    /// readback). Must read 0 when GPU-resident `ControlPlan::Overlay` is
+    /// captured in CUDA Graphs.
+    HostSync,
+    /// Cumulative host wall time (microseconds) spent blocked in host-device
+    /// synchronization on the fire path (`reap_guests_at`, synchronous prologue,
+    /// or `resolve_step_control`), so `engine_fire_us - host_sync_us` isolates
+    /// pure host submit/prepare overhead from GPU completion wait.
+    HostSyncUs,
 }
 
 impl Tally {
-    pub const ALL: [Tally; 16] = [
+    pub const ALL: [Tally; 18] = [
         Tally::Compiled,
         Tally::Fallback,
         Tally::Unrecorded,
@@ -131,6 +141,8 @@ impl Tally {
         Tally::FiresBuffers,
         Tally::FilledInFire,
         Tally::LaidAtFirstFire,
+        Tally::HostSync,
+        Tally::HostSyncUs,
     ];
 
     /// Its name in the model status.
@@ -153,6 +165,8 @@ impl Tally {
             Tally::FiresBuffers => "fires_buffers",
             Tally::FilledInFire => "filled_in_fire",
             Tally::LaidAtFirstFire => "laid_at_first_fire",
+            Tally::HostSync => "host_syncs",
+            Tally::HostSyncUs => "host_sync_us",
         }
     }
 }
@@ -189,6 +203,16 @@ impl Live {
     #[must_use]
     pub fn tallied(&self, tally: Tally) -> u64 {
         self.0.tallies[tally as usize].load(Ordering::Acquire)
+    }
+
+    /// Snapshot of all [`Tally::ALL`] counters as `(name, value)` pairs for
+    /// cross-process shard telemetry and recorded-graph assertions.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(String, u64)> {
+        Tally::ALL
+            .iter()
+            .map(|&tally| (tally.name().to_string(), self.tallied(tally)))
+            .collect()
     }
 }
 

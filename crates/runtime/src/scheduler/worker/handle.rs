@@ -251,16 +251,10 @@ impl SchedulerHandle {
                     self.request(|response| SchedulerItem::FireFacts { key, response })
                         .await??;
                 }
-                // What the bind adds to the engine's standing guest bytes,
-                // asked on the lane before anything is bound: held with the
-                // term, refused with it by name, and backed with it below
-                // the carve before the bind is sent.
-                let standing = self
-                    .request(|response| SchedulerItem::StandingAfter {
-                        binding: Box::new(bind.binding.clone()),
-                        response,
-                    })
-                    .await??;
+                // Guest standing is managed shard-side in `VmPool` (always 0 added
+                // in the runtime's local standing table), so avoid a 2-hop lane
+                // round-trip and `InstanceBinding` deep clone on every request bind.
+                let standing = shared.lock().unwrap().standing_added(0);
                 let open = if bind.float {
                     crate::store::shared::programs::ProgramOpen::float(&shared, key, standing)
                 } else {
@@ -432,21 +426,16 @@ impl SchedulerHandle {
             .await?
     }
 
-    /// Queues `op` on the lane without waiting on it: what the lane answers
-    /// arrives on the receiver.
-    pub(crate) fn host_kv_queued(
-        &self,
-        op: HostKvOp,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<Vec<u8>>>> {
-        let (response, receiver) = tokio::sync::oneshot::channel();
-        self.send(SchedulerItem::HostKv { op, response })?;
-        Ok(receiver)
-    }
-
     /// Between frames, on the lane that owns the engine.
     pub(crate) async fn pool(&self, op: PoolOp) -> Result<()> {
         self.request(|response| SchedulerItem::Pool { op, response })
             .await?
+    }
+
+    /// Fire-and-forget control op on the engine lane (used for async VM debt flushes).
+    pub(crate) fn pool_nonblocking(&self, op: PoolOp) {
+        let (response, _receiver) = tokio::sync::oneshot::channel();
+        let _ = self.send(SchedulerItem::Pool { op, response });
     }
 
     pub fn close_instance(&self, id: ::engine::InstanceId, pacing_wait_id: u64) -> Result<()> {

@@ -1,47 +1,52 @@
-//! `MODELS` and `DEPLOYMENTS` state a package's models and the deployments it lists,
-//! each named by the one grammar every deployment is named by; and its
+//! `SPECS` (with per-model `schema(...)` recipes) states a package's models and
+//! the serving configs it admits, each named by the one grammar; and its
 //! digest follows its files.
 
 use poem::star::{Deploy, Package};
 
-const PACKAGE: &str = r#"
-TOY = template("raw", stop = ["<eos>"])
+const TOY: &str = r#"
+TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]], parts = {"vision": [["<image>"]]})
-MODELS = [
-    model("toy-1b", template = TOY, tokenizer = TOKENIZER, parts = ["vision"], drafters = ["mtp"]),
-    model("toy-1b-mini-l2", mini = True, template = TOY, tokenizer = TOKENIZER),
+
+SPECS = [
+    spec(
+        "toy-1b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        drafters = ["mtp"],
+        vocab = 16,
+        hidden = 8,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u2g64], kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
+        ],
+    ),
+    spec(
+        "toy-1b-mini-l2",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        vocab = 16,
+        hidden = 8,
+        schema = [schema(weights = dtype.bf16, kv = dtype.e4m3)],
+    ),
 ]
 
-DEPLOYMENTS = [
-    deployment("toy-1b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("toy-1b", weights = [dtype.u4g64, dtype.u2g64], kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
-    deployment("toy-1b-mini-l2", weights = dtype.bf16, kv = dtype.e4m3),
-]
-"#;
-
-const MODEL: &str = r#"
-def layout(id, deploy):
-    return struct(
-        embed = weight([16, 8], deploy.weights[0]),
-        head = weight([16, 8], deploy.weights[0]),
+def model(c, deploy):
+    s = struct(
+        embed = embed(c.vocab, c.hidden, deploy.weights[0]),
+        head = linear(c.hidden, c.vocab, deploy.weights[0]),
     )
-"#;
 
-const FORWARD: &str = r#"
-def forward(m, inputs):
-    return ops.linear.lm_head(ops.gather.embed(inputs.tokens(), m.embed, 16), m.head)
+    def forward(s, inputs):
+        return ops.linear.lm_head(s.embed(inputs.tokens()), s.head)
+
+    return module(s, forward)
 "#;
 
 fn toy() -> Package {
-    Package::new(
-        "toy",
-        &[
-            ("package.poem", PACKAGE),
-            ("model.poem", MODEL),
-            ("forward.poem", FORWARD),
-        ],
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"))
+    Package::new("toy", &[("toy.poem", TOY)]).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
 #[test]
@@ -106,22 +111,78 @@ fn a_manifest_refuses_a_deployment_its_model_cannot_serve() {
     };
     let why = refused(
         r#"
-TOY = template("raw", stop = ["<eos>"])
+TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer()
-MODELS = [model("toy-1b", template = TOY, tokenizer = TOKENIZER)]
-DEPLOYMENTS = [deployment("toy-1b", weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp")]
+SPECS = [spec("toy-1b", template = TEMPLATE, tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp")])]
 "#,
     );
     assert!(why.contains("pairs with no mtp drafter"), "{why}");
     let why = refused(
         r#"
-TOY = template("raw", stop = ["<eos>"])
+TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer()
-MODELS = [model("toy-1b", template = TOY, tokenizer = TOKENIZER)]
-DEPLOYMENTS = [deployment("toy-2b", weights = dtype.bf16, kv = dtype.bf16)]
+SPECS = [spec("toy-1b", template = TEMPLATE, tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"])])]
 "#,
     );
-    assert!(why.contains("states no model of"), "{why}");
+    assert!(why.contains("vision"), "{why}");
+}
+
+#[test]
+fn tracing_refuses_a_deployment_outside_the_spec_automatically() {
+    let package = toy();
+    let base = Deploy {
+        weights: vec![poem::Precision::of(poem::Dtype::Bf16)],
+        kv: poem::Dtype::Bf16,
+        tp: 1,
+        ep: 1,
+        parts: Vec::new(),
+        drafter: None,
+        yarn: None,
+        tap: None,
+        layers: None,
+        experts: None,
+    };
+    let why = package
+        .trace(
+            "toy-1b-mini-l2",
+            &Deploy {
+                drafter: Some("mtp".into()),
+                ..base.clone()
+            },
+            "toy-1b-mini-l2-mtp-bf16-kv-bf16",
+            poem::Platform::Cuda,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("pairs with no mtp drafter"), "{why}");
+
+    let why = package
+        .trace(
+            "toy-1b-mini-l2",
+            &Deploy {
+                parts: vec!["vision".into()],
+                ..base.clone()
+            },
+            "toy-1b-mini-l2-vision-bf16-kv-bf16",
+            poem::Platform::Cuda,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("carries no vision part"), "{why}");
+
+    // The spec that does declare parts/drafters still traces cleanly.
+    package
+        .trace(
+            "toy-1b",
+            &Deploy {
+                parts: vec!["vision".into()],
+                drafter: Some("mtp".into()),
+                ..base
+            },
+            "toy-1b-vision-mtp-bf16-kv-bf16",
+            poem::Platform::Cuda,
+        )
+        .expect("declared part and drafter trace");
 }
 
 #[test]
@@ -129,15 +190,7 @@ fn a_package_digest_follows_its_files() {
     let package = toy();
     let same = toy();
     assert_eq!(package.digest(), same.digest());
-    let edited = Package::new(
-        "toy",
-        &[
-            ("package.poem", PACKAGE),
-            ("model.poem", MODEL),
-            ("forward.poem", &format!("{FORWARD}\n# a comment\n")),
-        ],
-    )
-    .unwrap();
+    let edited = Package::new("toy", &[("toy.poem", &format!("{TOY}\n# a comment\n"))]).unwrap();
     assert_ne!(package.digest(), edited.digest());
-    assert_eq!(package.files().count(), 3);
+    assert_eq!(package.files().count(), 1);
 }

@@ -186,6 +186,16 @@ pub fn to_end_facts() -> (Option<u64>, bool) {
     (lanes, facts.iter().all(|&(_, spread)| spread))
 }
 
+/// The worker's `pie/lane-state-tokens`, in pages: the most any engine's
+/// pool takes for one lane's state beside its kv.
+pub fn lane_state_pages() -> u64 {
+    planners()
+        .iter()
+        .map(|p| p.lane_state_pages())
+        .max()
+        .unwrap_or(0)
+}
+
 /// Forgets the boot's planners and where its processes ran, for
 /// [`crate::bootstrap::reset`].
 pub(crate) fn reset() {

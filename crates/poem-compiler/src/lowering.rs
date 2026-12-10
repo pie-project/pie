@@ -4,18 +4,59 @@ use crate::budget::{Budget, DeviceProfile};
 use crate::compiled::{Lowering, Region};
 
 pub(crate) fn region_us(trace: &Trace, region: &Region, profile: &DeviceProfile) -> f32 {
-    region
-        .nodes
-        .clone()
-        .filter_map(|node| trace.nodes.get(node as usize))
-        .map(|node| profile.family_us.of(&node.op))
-        .sum()
+    if trace.covers.is_empty() {
+        return region
+            .nodes
+            .clone()
+            .filter_map(|node| trace.nodes.get(node as usize))
+            .map(|node| profile.family_us.of(&node.op))
+            .sum();
+    }
+    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+    let mut total = 0.0f32;
+    let mut j = region.nodes.start;
+    while j < region.nodes.end {
+        if let Some(cid) = owner.get(j as usize).copied().flatten() {
+            let cover = &trace.covers[cid.0 as usize];
+            if let Some(first) = cover.candidates.first() {
+                total += first.cost_us;
+            } else {
+                total += (cover.span.start..cover.span.end)
+                    .filter_map(|k| trace.nodes.get(k as usize))
+                    .map(|node| profile.family_us.of(&node.op))
+                    .sum::<f32>();
+            }
+            j = cover.span.end.max(j + 1);
+        } else {
+            if let Some(node) = trace.nodes.get(j as usize) {
+                total += profile.family_us.of(&node.op);
+            }
+            j += 1;
+        }
+    }
+    total
 }
 
-fn nodes(region: &Region) -> f32 {
+fn nodes(trace: &Trace, region: &Region) -> f32 {
+    if trace.covers.is_empty() {
+        #[allow(clippy::cast_precision_loss)]
+        return region.nodes.len() as f32;
+    }
+    // Each root Cover counts as 1 launch rather than cover.span.len() launches.
+    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+    let mut launches = 0u32;
+    let mut j = region.nodes.start;
+    while j < region.nodes.end {
+        launches += 1;
+        if let Some(cid) = owner.get(j as usize).copied().flatten() {
+            j = trace.covers[cid.0 as usize].span.end.max(j + 1);
+        } else {
+            j += 1;
+        }
+    }
     #[allow(clippy::cast_precision_loss)]
     {
-        region.nodes.len() as f32
+        launches as f32
     }
 }
 
@@ -49,13 +90,20 @@ pub(crate) fn lower(
         if claimed[at] {
             continue;
         }
+        // A collective region (an expert exchange, a TP reduction, and any
+        // collective the IR adds) must never be wrapped in a batch-class `If`
+        // guard: its peers issue it whatever their batch (EP ranks execute
+        // independent batches, including FireIdle) and would deadlock.
+        if region.collective || region.ep_collective {
+            continue;
+        }
         if !region.windowed(all) {
             continue;
         }
         if !fat(trace, region, profile) {
             continue;
         }
-        if !profits(nodes(region), 1, profile) {
+        if !profits(nodes(trace, region), 1, profile) {
             continue;
         }
         region.lowering = Lowering::If;
@@ -127,19 +175,21 @@ fn switch_groups(
             continue;
         }
         let all = classes.classes.len();
-        if !members
-            .iter()
-            .all(|&at| regions[at].windowed(all) && fat(trace, &regions[at], profile))
-        {
+        if !members.iter().all(|&at| {
+            !regions[at].collective
+                && !regions[at].ep_collective
+                && regions[at].windowed(all)
+                && fat(trace, &regions[at], profile)
+        }) {
             continue;
         }
         if !pairwise_disjoint(regions, &members) {
             continue;
         }
-        let launches: f32 = members.iter().map(|&at| nodes(&regions[at])).sum();
+        let launches: f32 = members.iter().map(|&at| nodes(trace, &regions[at])).sum();
         let widest = members
             .iter()
-            .map(|&at| nodes(&regions[at]))
+            .map(|&at| nodes(trace, &regions[at]))
             .fold(0.0f32, f32::max);
         #[allow(clippy::cast_possible_truncation)]
         if !profits(launches - widest, members.len() as u8, profile) {
@@ -179,4 +229,221 @@ fn fire_exclusive(classes: &ClassTable, merge: ValueId, budget: &Budget) -> bool
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use poem_ir::{
+        Collective, Def, Dim, Dtype, Guard, Node, Operation, RuntimeInput, Trace, Ty, ValueDecl,
+        ValueId,
+    };
+
+    use crate::{Budget, DeviceProfile, Lowering, compile};
+
+    fn guarded_ep_collective_trace() -> Trace {
+        let mut trace = Trace {
+            name: "ep_guard_test".into(),
+            platform: poem_ir::Platform::Cuda,
+            params: Vec::new(),
+            caches: Vec::new(),
+            values: Vec::new(),
+            nodes: Vec::new(),
+            outputs: Vec::new(),
+            drafter: None,
+            facts: poem_ir::Facts::default(),
+            inputs: Vec::new(),
+            covers: Vec::new(),
+            cover_hints: Vec::new(),
+            banks: Vec::new(),
+            ragged_axes: Vec::new(),
+        };
+        let mut add_val = |def: Def, rows: Dim, width: u64, dtype: Dtype| -> ValueId {
+            let id = ValueId(trace.values.len() as u32);
+            trace.values.push(ValueDecl {
+                def,
+                ty: Ty::Tensor {
+                    shape: vec![rows, Dim::Const(width)],
+                    dtype,
+                },
+            });
+            id
+        };
+        let x = add_val(
+            Def::Input(RuntimeInput::Tokens),
+            Dim::Tokens,
+            8,
+            Dtype::Bf16,
+        );
+        let routes = add_val(
+            Def::Input(RuntimeInput::Positions),
+            Dim::Tokens,
+            2,
+            Dtype::I32,
+        );
+        let guard = Guard::Fact(0);
+
+        let rows = add_val(Def::Op(0), Dim::Tokens, 8, Dtype::Bf16);
+        let local = add_val(Def::Op(0), Dim::Tokens, 2, Dtype::I32);
+        let origin = add_val(Def::Op(0), Dim::Tokens, 1, Dtype::I32);
+        let counts = add_val(Def::Op(0), Dim::Const(4), 1, Dtype::I32);
+        let dispatch = Collective::Dispatch {
+            x,
+            routes,
+            weights: None,
+            ep: 2,
+            experts: 8,
+            slots: 4,
+            top_k: 2,
+            layer: 0,
+            comm: poem_ir::CommId(1),
+            rows,
+            local,
+            row_weights: None,
+            origin,
+            counts,
+        };
+        assert!(dispatch.is_expert_exchange());
+        trace.nodes.push(Node {
+            op: Operation::Collective(dispatch),
+            guard: guard.clone(),
+        });
+
+        let routed = add_val(Def::Op(1), Dim::TokensTimes(2), 8, Dtype::Bf16);
+        let combine = Collective::Combine {
+            y: rows,
+            origin,
+            local,
+            ep: 2,
+            top_k: 2,
+            comm: poem_ir::CommId(1),
+            routed,
+        };
+        assert!(combine.is_expert_exchange());
+        trace.nodes.push(Node {
+            op: Operation::Collective(combine),
+            guard: guard.clone(),
+        });
+
+        // A second region on the complementary guard so both classes are active and lowering runs.
+        let other = add_val(Def::Op(2), Dim::Tokens, 8, Dtype::Bf16);
+        trace.nodes.push(Node {
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: other }),
+            guard: !guard.clone(),
+        });
+
+        let out = add_val(
+            Def::Merge(vec![(rows, guard), (other, !Guard::Fact(0))]),
+            Dim::Tokens,
+            8,
+            Dtype::Bf16,
+        );
+        trace.outputs.push(poem_ir::Output {
+            name: "out".into(),
+            value: out,
+            grid: None,
+            planes: Vec::new(),
+        });
+        trace
+    }
+
+    #[test]
+    fn ep_collectives_are_never_wrapped_in_if_or_switch() {
+        let trace = guarded_ep_collective_trace();
+        // Force aggressive lowering so any eligible region would become If/Switch.
+        let profile = DeviceProfile {
+            fat_region_us: 0.0,
+            cond_fixed_us: 0.0,
+            cond_per_arm_us: 0.0,
+            empty_launch_us: 100.0,
+            ..DeviceProfile::default()
+        };
+        let compiled = compile(&trace, &Budget::new(1, 16), &profile).expect("compiles");
+        assert!(crate::collectives_are_never_elided(&compiled));
+        let ep_regions: Vec<_> = compiled
+            .regions
+            .iter()
+            .filter(|r| r.ep_collective)
+            .collect();
+        assert!(!ep_regions.is_empty(), "expected EP collective region");
+        for region in ep_regions {
+            assert_eq!(region.lowering, Lowering::AlwaysLaunch);
+        }
+    }
+
+    /// A TP `AllReduce` under a batch-class guard, beside a region on the
+    /// complementary guard so both classes are active and lowering runs.
+    fn guarded_tp_collective_trace() -> Trace {
+        let mut trace = guarded_ep_collective_trace();
+        trace.nodes.clear();
+        trace.values.truncate(1);
+        trace.outputs.clear();
+        let mut add_val = |def: Def| -> ValueId {
+            let id = ValueId(trace.values.len() as u32);
+            trace.values.push(ValueDecl {
+                def,
+                ty: Ty::Tensor {
+                    shape: vec![Dim::Tokens, Dim::Const(8)],
+                    dtype: Dtype::Bf16,
+                },
+            });
+            id
+        };
+        let x = ValueId(0);
+        let guard = Guard::Fact(0);
+        let h = add_val(Def::Op(0));
+        let reduced = add_val(Def::Op(1));
+        let other = add_val(Def::Op(2));
+        let out = add_val(Def::Merge(vec![
+            (reduced, guard.clone()),
+            (other, !Guard::Fact(0)),
+        ]));
+        trace.nodes.push(Node {
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: h }),
+            guard: guard.clone(),
+        });
+        trace.nodes.push(Node {
+            op: Operation::Collective(Collective::AllReduce {
+                buf: h,
+                comm: poem_ir::CommId::DEFAULT_TP,
+                buf_out: reduced,
+            }),
+            guard: guard.clone(),
+        });
+        trace.nodes.push(Node {
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: other }),
+            guard: !guard,
+        });
+        trace.outputs.push(poem_ir::Output {
+            name: "out".into(),
+            value: out,
+            grid: None,
+            planes: Vec::new(),
+        });
+        trace
+    }
+
+    /// Every collective makes a collective region, which is never wrapped in a
+    /// batch-class guard: a TP reduction as well as an EP exchange. A TP
+    /// reduction is not an expert exchange.
+    #[test]
+    fn tp_collectives_are_collective_regions_never_wrapped() {
+        let trace = guarded_tp_collective_trace();
+        let profile = DeviceProfile {
+            fat_region_us: 0.0,
+            cond_fixed_us: 0.0,
+            cond_per_arm_us: 0.0,
+            empty_launch_us: 100.0,
+            ..DeviceProfile::default()
+        };
+        let compiled = compile(&trace, &Budget::new(1, 16), &profile).expect("compiles");
+        let tp_regions: Vec<_> = compiled.regions.iter().filter(|r| r.collective).collect();
+        assert!(!tp_regions.is_empty(), "expected a collective region");
+        for region in tp_regions {
+            assert!(
+                !region.ep_collective,
+                "a TP reduction is not an expert exchange"
+            );
+            assert_eq!(region.lowering, Lowering::AlwaysLaunch);
+        }
+    }
 }

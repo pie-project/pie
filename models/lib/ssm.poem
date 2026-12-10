@@ -1,0 +1,13 @@
+# State-space model (SSM / Gated DeltaNet) pure-math helpers shared across
+# models and fusion patterns (`load("//lib/ssm.poem", ...)`).
+
+def gdn_gates(ba, dt_bias, a_log):
+    """Gated DeltaNet `(g, beta)` gates: `g = -exp(a_log) * softplus(a + dt_bias)`, `beta = sigmoid(b)`."""
+    b, a = ops.gather.split_cols(ba, ba.width // 2)
+    bf, af = b.cast(dtype.f32), a.cast(dtype.f32)
+    z = af + dt_bias
+    sp_raw = (z.exp() + fill_like(z, 1.0)).log()
+    sp = z.gt(20.0).select(z, sp_raw)
+    al_row = af * 0.0 + a_log
+    g = -(al_row.exp() * sp)
+    return ops.gather.concat_cols([g, bf.sigmoid()])

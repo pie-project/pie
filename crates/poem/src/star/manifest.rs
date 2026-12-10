@@ -1,19 +1,23 @@
-//! What a package states of itself in its `MODELS`, `DEPLOYMENTS` and
-//! `PUBLISHED`: its models, the
-//! deployments it lists, and each model's template and tokenizer, as data.
+//! What a package states of itself in its `MODELS` (with per-model `schema(...)`
+//! entries) and `PUBLISHED`: its models, their serving schemas, and each
+//! model's template and tokenizer, as data.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
+use starlark::coerce::Coerce;
 use starlark::environment::{FrozenModule, GlobalsBuilder, Module};
-use starlark::starlark_simple_value;
-use starlark::values::ValueLike;
-use starlark::values::dict::UnpackDictEntries;
+use starlark::values::dict::{DictRef, UnpackDictEntries};
 use starlark::values::list::{ListRef, UnpackList};
 use starlark::values::none::NoneOr;
-use starlark::values::{NoSerialize, StarlarkValue, UnpackValue, Value};
+use starlark::values::structs::AllocStruct;
+use starlark::values::{
+    Freeze, FreezeResult, Freezer, FrozenValue, Heap, NoSerialize, OwnedFrozenValue, StarlarkValue,
+    Trace, UnpackValue, Value, ValueLike,
+};
+use starlark::{starlark_complex_value, starlark_simple_value};
 use starlark_derive::{starlark_module, starlark_value};
 
 use crate::star::run::Deploy;
@@ -80,8 +84,8 @@ impl Tokenizer {
     }
 }
 
-/// One model a package holds.
-#[derive(Clone, Debug, PartialEq, Eq, ProvidesStaticType, NoSerialize, Allocative)]
+/// One model spec a package holds.
+#[derive(Clone, Debug, ProvidesStaticType, NoSerialize, Allocative)]
 pub struct Model {
     pub id: String,
     /// A miniature: a published model's widths at fewer layers or experts,
@@ -102,37 +106,114 @@ pub struct Model {
     /// Its depth and vocabulary, as the runtime states them to an inferlet.
     pub layers: u32,
     pub vocab: u32,
+    /// Serving schemas attached directly to this model via `schema(...)`
+    /// (defaults to a single `bf16` weights / `bf16` KV entry when omitted).
+    #[allocative(skip)]
+    pub configs: Vec<Deploy>,
+    /// Frozen Starlark `struct` holding `id`, metadata fields, and every
+    /// architecture hyperparameter passed via `spec(id, ..., **arch_cfg)`.
+    #[allocative(skip)]
+    pub spec_config: Option<OwnedFrozenValue>,
 }
+
+impl PartialEq for Model {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.mini == other.mini
+            && self.parts == other.parts
+            && self.drafters == other.drafters
+            && self.taps == other.taps
+            && self.template == other.template
+            && self.tokenizer == other.tokenizer
+            && self.arch == other.arch
+            && self.layers == other.layers
+            && self.vocab == other.vocab
+            && self.configs == other.configs
+    }
+}
+
+impl Eq for Model {}
 
 starlark_simple_value!(Model);
 
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "model({:?})", self.id)
+        write!(f, "spec({:?})", self.id)
     }
 }
 
 #[starlark_value(type = "model")]
 impl<'v> StarlarkValue<'v> for Model {}
 
-/// One deployment a package lists.
+/// Starlark value returned by `spec(id, ..., **arch_cfg)` holding both the
+/// Rust manifest metadata and the heap-allocated `config` struct frozen with
+/// the package.
+#[derive(Debug, Clone, ProvidesStaticType, Trace, NoSerialize, Allocative, Coerce)]
+#[repr(C)]
+pub(crate) struct SpecEntryGen<V> {
+    #[trace(unsafe_ignore)]
+    #[allocative(skip)]
+    pub(crate) model: Model,
+    pub(crate) config: V,
+}
+
+impl<V> fmt::Display for SpecEntryGen<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "spec({:?})", self.model.id)
+    }
+}
+
+impl<'v> Freeze for SpecEntryGen<Value<'v>> {
+    type Frozen = SpecEntryGen<FrozenValue>;
+    fn freeze(self, freezer: &Freezer) -> FreezeResult<Self::Frozen> {
+        Ok(SpecEntryGen {
+            model: self.model,
+            config: self.config.freeze(freezer)?,
+        })
+    }
+}
+
+starlark_complex_value!(pub(crate) SpecEntry);
+
+#[starlark_value(type = "spec")]
+impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for SpecEntryGen<V>
+where
+    Self: ProvidesStaticType<'v>,
+{
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        self.config
+            .to_value()
+            .get_attr(attribute, heap)
+            .ok()
+            .flatten()
+    }
+
+    fn has_attr(&self, attribute: &str, heap: Heap<'v>) -> bool {
+        self.config.to_value().has_attr(attribute, heap)
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        self.config.to_value().dir_attr()
+    }
+}
+
+/// One declarative serving schema entry attached to a `model(..., schema = [...])`.
 #[derive(Clone, Debug, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct Listed {
-    pub model: String,
+pub struct SchemaEntry {
     #[allocative(skip)]
     pub deploy: Deploy,
 }
 
-starlark_simple_value!(Listed);
+starlark_simple_value!(SchemaEntry);
 
-impl fmt::Display for Listed {
+impl fmt::Display for SchemaEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "deployment({:?})", self.model)
+        write!(f, "schema({:?})", self.deploy.kv)
     }
 }
 
-#[starlark_value(type = "deployment")]
-impl<'v> StarlarkValue<'v> for Listed {}
+#[starlark_value(type = "schema")]
+impl<'v> StarlarkValue<'v> for SchemaEntry {}
 
 /// A drafter published apart from the model it drafts for: its `head`
 /// repository drafts as `drafter` for the `target` repository, served as the
@@ -166,7 +247,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// The manifest a package states: its `MODELS` and `DEPLOYMENTS`.
+    /// The manifest a package states: its `SPECS` and optional `PUBLISHED` drafters.
     pub(crate) fn of(package: &str, frozen: &FrozenModule) -> anyhow::Result<Manifest> {
         Module::with_temp_heap(|module| {
             let heap = module.heap();
@@ -181,36 +262,29 @@ impl Manifest {
                 Ok(items.iter().collect())
             };
             let mut manifest = Manifest::default();
-            for value in list("MODELS")? {
-                let model = value.downcast_ref::<Model>().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "the package `{package}`: `MODELS` holds {}, not a model",
+            for value in list("SPECS")? {
+                let Some(entry) = value.downcast_ref::<FrozenSpecEntry>() else {
+                    anyhow::bail!(
+                        "the package `{package}`: `SPECS` holds {}, not a spec",
                         value.get_type()
                     )
-                })?;
+                };
+                let mut model = entry.model.clone();
+                // SAFETY: `entry` was fetched from `frozen`, so `entry.config`
+                // lives on `frozen.frozen_heap()`.
+                let cfg =
+                    unsafe { OwnedFrozenValue::new(frozen.frozen_heap().clone(), entry.config) };
+                model.spec_config = Some(cfg);
                 if manifest.model(&model.id).is_some() {
                     anyhow::bail!("the package `{package}` states `{}` twice", model.id);
                 }
-                manifest.models.push(model.clone());
-            }
-            for value in list("DEPLOYMENTS")? {
-                let listed = value.downcast_ref::<Listed>().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "the package `{package}`: `DEPLOYMENTS` holds {}, not a deployment",
-                        value.get_type()
-                    )
-                })?;
-                let model = manifest.model(&listed.model).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "the package `{package}` lists a deployment of `{}`, which it states \
-                         no model of",
-                        listed.model
-                    )
-                })?;
-                model.admits(&listed.deploy)?;
-                manifest
-                    .deployments
-                    .push((listed.model.clone(), listed.deploy.clone()));
+                for deploy in &model.configs {
+                    model.admits(deploy)?;
+                    manifest
+                        .deployments
+                        .push((model.id.clone(), deploy.clone()));
+                }
+                manifest.models.push(model);
             }
             if frozen.get("PUBLISHED").is_ok() {
                 for value in list("PUBLISHED")? {
@@ -482,9 +556,12 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// The model `id`: whether it is a miniature, the parts and drafters it
-    /// may serve with, and the template and tokenizer it is spoken through.
-    fn model(
+    /// The model specification `id`: metadata (`template`, `tokenizer`, `mini`,
+    /// `parts`, `drafters`, `taps`, `arch`, `layers`, `vocab`, `schema`) plus
+    /// arbitrary architecture hyperparameters `**arch_cfg` preserved as the
+    /// frozen `struct` `c` passed to `model(c, deploy)` and `media(c, deploy)`.
+    #[allow(clippy::too_many_arguments)]
+    fn spec<'v>(
         #[starlark(require = pos)] id: String,
         #[starlark(require = named)] template: &Template,
         #[starlark(require = named)] tokenizer: &Tokenizer,
@@ -495,8 +572,45 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = String::new())] arch: String,
         #[starlark(require = named, default = 0)] layers: u32,
         #[starlark(require = named, default = 0)] vocab: u32,
-    ) -> anyhow::Result<Model> {
-        Ok(Model {
+        #[starlark(require = named, default = NoneOr::None)] schema: NoneOr<
+            UnpackList<&'v SchemaEntry>,
+        >,
+        #[starlark(kwargs)] arch_cfg: DictRef<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        let configs = match schema.into_option() {
+            Some(list) => list.items.into_iter().map(|s| s.deploy.clone()).collect(),
+            None => vec![Deploy {
+                weights: vec![Precision::of(Dtype::Bf16)],
+                kv: Dtype::Bf16,
+                tp: 1,
+                ep: 1,
+                parts: Vec::new(),
+                drafter: None,
+                yarn: None,
+                tap: None,
+                layers: None,
+                experts: None,
+            }],
+        };
+        let mut fields: Vec<(String, Value<'v>)> = vec![
+            ("id".to_string(), heap.alloc(id.as_str())),
+            ("mini".to_string(), Value::new_bool(mini)),
+            ("parts".to_string(), heap.alloc(parts.items.clone())),
+            ("drafters".to_string(), heap.alloc(drafters.items.clone())),
+            ("taps".to_string(), Value::new_bool(taps)),
+            ("arch".to_string(), heap.alloc(arch.as_str())),
+            ("layers".to_string(), heap.alloc(layers)),
+            ("vocab".to_string(), heap.alloc(vocab)),
+        ];
+        for (k, v) in arch_cfg.iter() {
+            let key = k
+                .unpack_str()
+                .ok_or_else(|| anyhow::anyhow!("spec keyword key must be a string"))?;
+            fields.push((key.to_string(), v));
+        }
+        let config = heap.alloc(AllocStruct(fields));
+        let model = Model {
             id,
             mini,
             parts: parts.items,
@@ -507,7 +621,10 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
             arch,
             layers,
             vocab,
-        })
+            configs,
+            spec_config: None,
+        };
+        Ok(heap.alloc(SpecEntry { model, config }))
     }
 
     /// A drafter published apart from its model: `head` drafts as `drafter`
@@ -526,34 +643,35 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// A deployment of the model `model`: its weights at `weights` (one
-    /// dtype, or a mixed recipe's banks in order, each a dtype or a precision
-    /// that quantizes its products' activations), its kv at `kv`, with the
-    /// parts and the drafter it serves.
-    fn deployment<'v>(
-        #[starlark(require = pos)] model: String,
-        #[starlark(require = named)] weights: Value<'v>,
-        #[starlark(require = named)] kv: &DtypeValue,
+    /// One declarative serving schema entry for a `model(..., schema = [...])`:
+    /// `weights` (default `bf16`; one dtype/precision or a mixed recipe list),
+    /// `kv` (default `bf16`), optional `parts`, and optional `drafter`.
+    fn schema<'v>(
+        #[starlark(require = named, default = NoneOr::None)] weights: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] kv: NoneOr<&DtypeValue>,
         #[starlark(require = named, default = UnpackList::default())] parts: UnpackList<String>,
         #[starlark(require = named, default = NoneOr::None)] drafter: NoneOr<String>,
-    ) -> anyhow::Result<Listed> {
-        let weights = match precision(weights) {
-            Ok(one) => vec![one],
-            Err(_) => UnpackList::<Value<'v>>::unpack_value_err(weights)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .items
-                .into_iter()
-                .map(|w| {
-                    precision(w)
-                        .map_err(|_| anyhow::anyhow!("weights are dtypes, not {}", w.get_type()))
-                })
-                .collect::<anyhow::Result<_>>()?,
+    ) -> anyhow::Result<SchemaEntry> {
+        let weights = match weights.into_option() {
+            None => vec![Precision::of(Dtype::Bf16)],
+            Some(weights) => match precision(weights) {
+                Ok(one) => vec![one],
+                Err(_) => UnpackList::<Value<'v>>::unpack_value_err(weights)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .items
+                    .into_iter()
+                    .map(|w| {
+                        precision(w).map_err(|_| {
+                            anyhow::anyhow!("weights are dtypes, not {}", w.get_type())
+                        })
+                    })
+                    .collect::<anyhow::Result<_>>()?,
+            },
         };
-        Ok(Listed {
-            model,
+        Ok(SchemaEntry {
             deploy: Deploy {
                 weights,
-                kv: kv.0,
+                kv: kv.into_option().map_or(Dtype::Bf16, |d| d.0),
                 tp: 1,
                 ep: 1,
                 parts: parts.items,

@@ -29,8 +29,8 @@ is what rustc does.
 `mod x;` and `pub mod x;`, with any visibility and any `cfg` -- a
 `#[cfg(feature = "...")]` module is still DECLARED, and a file behind a
 feature nobody enables is a different problem from a file nobody names.
-An inline `mod x { ... }` declares no file and is skipped. `#[path = "y"]`
-redirects, and is honoured.
+An inline `mod x { ... }` declares no file, but adds a directory to the
+scope of its child declarations. `#[path = "y"]` redirects, and is honoured.
 
 A declaration `mod x;` inside `a/mod.rs` or inside `a.rs` resolves to
 `a/x.rs` or `a/x/mod.rs`, which is the one rule the whole walk needs.
@@ -39,11 +39,21 @@ import re, sys, pathlib, tomllib
 
 ROOT = pathlib.Path(".")
 
-MOD = re.compile(
-    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;",
-    re.M,
-)
 PATH_ATTR = re.compile(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]')
+# Ignore braces and declarations inside comments and literals. Match a
+# character literal, not a lifetime such as 'a.
+TOKEN = re.compile(
+    r"//[^\n]*|(?P<block>/\*)"
+    r'|(?:br|cr|r)(?P<hashes>#{0,255})".*?"(?P=hashes)'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\\n])'"
+    r"|(?P<attr>#\s*\[)|(?P<bracket>[\[\]])"
+    r"|(?<![\w#])(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+"
+    r"(?:r#)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<end>[;{])"
+    r"|(?P<brace>[{}])",
+    re.S,
+)
+COMMENT_EDGE = re.compile(r"/\*|\*/")
 
 def roots(crate: pathlib.Path):
     """Every file Cargo itself names as an entry point."""
@@ -75,24 +85,51 @@ def roots(crate: pathlib.Path):
             out.append(p)
     return out
 
-def declared(text):
-    """The module names this file declares, with any `#[path]` override."""
-    out = []
-    for m in MOD.finditer(text):
-        head = text[max(0, m.start() - 400):m.start()]
-        over = None
-        tail = head.rsplit("\n", 12)[-12:]
-        for line in reversed(tail):
-            s = line.strip()
-            if not s or s.startswith("//") or s.startswith("#["):
-                p = PATH_ATTR.search(s)
-                if p:
+def declared(text, base, file_dir):
+    """Yield declarations with their directory and any path override."""
+    scopes = [None]
+    over = None
+    brackets = 0
+    pos = 0
+    while m := TOKEN.search(text, pos):
+        if not brackets and text[pos:m.start()].strip():
+            over = None
+        pos = m.end()
+        if m.group("block"):
+            # Rust block comments can nest.
+            depth = 1
+            while depth and (edge := COMMENT_EDGE.search(text, pos)):
+                depth += 1 if edge.group() == "/*" else -1
+                pos = edge.end()
+            if depth:
+                break
+            continue
+        if m.group().startswith("//"):
+            continue
+        if m.group("attr") and not brackets:
+            attr_start = m.start()
+            brackets = 1
+            continue
+        if brackets:
+            # Braces inside an attribute must not clear a preceding #[path].
+            if m.group("attr") or m.group("bracket") == "[":
+                brackets += 1
+            elif m.group("bracket") == "]":
+                brackets -= 1
+                if not brackets and (p := PATH_ATTR.fullmatch(text[attr_start:pos])):
                     over = p.group(1)
-                    break
-                continue
-            break
-        out.append((m.group(1), over))
-    return out
+            continue
+        if name := m.group("name"):
+            directory = scopes[-1] or (file_dir if over else base)
+            if m.group("end") == "{":
+                scopes.append((directory / over).resolve() if over else directory / name)
+            else:
+                yield directory, name, over
+        elif m.group("brace") == "{":
+            scopes.append(scopes[-1])
+        elif m.group("brace") == "}" and len(scopes) > 1:
+            scopes.pop()
+        over = None
 
 def walk(root: pathlib.Path, seen: set):
     """Follow declarations from `root`, marking every file reached."""
@@ -107,17 +144,23 @@ def walk(root: pathlib.Path, seen: set):
         except OSError:
             continue
         base = f.parent if f.name in ("mod.rs", "lib.rs", "main.rs") else f.parent / f.stem
-        for name, over in declared(text):
+        for directory, name, over in declared(text, base, f.parent):
             if over:
-                stack.append((f.parent / over).resolve())
+                stack.append((directory / over).resolve())
                 continue
-            for cand in (base / f"{name}.rs", base / name / "mod.rs"):
+            for cand in (directory / f"{name}.rs", directory / name / "mod.rs"):
                 if cand.is_file():
                     stack.append(cand)
                     break
 
 def main():
-    crates = sorted(p for p in (ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file())
+    crates = sorted(
+        p
+        for group in ("crates", "bin", "tools")
+        if (ROOT / group).is_dir()
+        for p in (ROOT / group).iterdir()
+        if (p / "Cargo.toml").is_file()
+    )
     orphans = []
     walked = 0
     for crate in crates:

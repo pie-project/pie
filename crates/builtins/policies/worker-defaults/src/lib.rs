@@ -6,7 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 /// Sets the alarm at the earliest of `marks`, if any.
 pub fn wake(marks: impl IntoIterator<Item = Option<Mark>>) {
@@ -68,6 +68,9 @@ impl IdleCache {
     }
 }
 
+/// How soon a policy holding starts looks again with no event to wake it.
+const RECHECK_NS: Mark = 500_000_000;
+
 /// The holds seat-to-end keeps.
 #[derive(Default)]
 pub struct SeatToEnd {
@@ -102,13 +105,13 @@ impl SeatToEnd {
             return None;
         };
         let subject = Subject::Worker(worker.id.clone());
-        // Unknown until a process has finished: nothing to hold against.
+        // Unknown until a process has finished: each request's own demand
+        // is held against the device's room instead.
         let Some(lanes) = snapshot::get_attr(&subject, "pie/lanes-to-end")
             .and_then(|lanes| lanes.int())
             .map(|lanes| usize::try_from(lanes).unwrap_or(0))
         else {
-            self.lift();
-            return None;
+            return self.plan_by_demand(now, &worker, &subject, key);
         };
         let spread = snapshot::get_attr(&subject, "pie/starts-spread")
             .and_then(|spread| spread.boolean())
@@ -141,6 +144,12 @@ impl SeatToEnd {
         let mut room = lanes
             .saturating_sub(running)
             .saturating_sub(self.released.len());
+        // An idle worker lets one go whatever the count says: a bound or a
+        // release that went stale (a lane never handed back) holds no start
+        // for good.
+        if running == 0 && self.released.is_empty() {
+            room = room.max(1);
+        }
         let step = worker.step.unwrap_or(0);
         let mut next_due = None;
         if spread && room > 0 {
@@ -166,8 +175,23 @@ impl SeatToEnd {
         let more = waiting
             .iter()
             .any(|process| !self.released.contains(&process.id));
-        let again =
-            (spread && more && step > 0).then(|| next_due.unwrap_or(now.saturating_add(step)));
+        // While any start is held, look again soon: a lift that waits on an
+        // event that never comes (no exit, no attr change) would hold it for
+        // good.
+        let again = more.then(|| {
+            let recheck = now.saturating_add(RECHECK_NS);
+            match next_due {
+                Some(due) => due.min(recheck),
+                None if spread && step > 0 => now.saturating_add(step).min(recheck),
+                None => recheck,
+            }
+        });
+        self.write(&processes);
+        again
+    }
+
+    /// Holds every start but the started and the released.
+    fn write(&mut self, processes: &[snapshot::Process]) {
         let mut rows: Vec<(ProcessId, bool)> = processes
             .iter()
             .filter(|process| process.started())
@@ -177,16 +201,97 @@ impl SeatToEnd {
         rows.sort();
         rows.dedup();
         if self.written.as_ref() == Some(&rows) {
-            return again;
+            return;
         }
         schedule::hold::clear();
         if schedule::hold::set_default(true).is_err() || schedule::hold::set_list(&rows).is_err() {
             schedule::hold::clear();
             self.written = None;
-            return again;
+            return;
         }
         self.written = Some(rows);
-        again
+    }
+
+    /// Before any lane has finished: a request's own demand, its prompt
+    /// and output limit and a lane's state (`pie/lane-state-tokens`), is
+    /// what it holds at its end. Starts are let go first come, first served
+    /// while the started and the released, at their demands, fit the
+    /// device's room; one always runs. A request stating neither length is
+    /// not held. Below the room no hold is written.
+    fn plan_by_demand(
+        &mut self,
+        now: Mark,
+        worker: &snapshot::Worker,
+        subject: &Subject,
+        key: impl Fn(&snapshot::Process) -> i64,
+    ) -> Option<Mark> {
+        let Some(room) = worker.device().and_then(|room| room.capacity_tokens) else {
+            self.lift();
+            return None;
+        };
+        let state = snapshot::get_attr(subject, "pie/lane-state-tokens")
+            .and_then(|state| state.int())
+            .map_or(0, |state| u64::try_from(state).unwrap_or(0));
+        let demand = |process: &snapshot::Process| -> u64 {
+            match (process.prompt_tokens, process.max_tokens) {
+                (None, None) => 0,
+                (prompt, max) => {
+                    u64::from(prompt.unwrap_or(0)) + u64::from(max.unwrap_or(0)) + state
+                }
+            }
+        };
+        let processes = snapshot::get_processes();
+        let here = |process: &&snapshot::Process| {
+            process.worker.as_ref().is_none_or(|on| *on == worker.id)
+        };
+        let started: Vec<&snapshot::Process> = processes
+            .iter()
+            .filter(here)
+            .filter(|process| process.started())
+            .collect();
+        let mut waiting: Vec<&snapshot::Process> = processes
+            .iter()
+            .filter(here)
+            .filter(|process| process.state == ProcessState::Waiting)
+            .collect();
+        waiting.sort_by_cached_key(|process| {
+            (Reverse(key(process)), process.arrival, process.id.clone())
+        });
+        let all: u64 = started
+            .iter()
+            .chain(waiting.iter())
+            .map(|process| demand(process))
+            .sum();
+        if all <= room {
+            self.lift();
+            return None;
+        }
+        self.released
+            .retain(|id| waiting.iter().any(|process| process.id == *id));
+        let mut used: u64 = started.iter().map(|process| demand(process)).sum::<u64>()
+            + waiting
+                .iter()
+                .filter(|process| self.released.contains(&process.id))
+                .map(|process| demand(process))
+                .sum::<u64>();
+        let mut none_yet = started.is_empty() && self.released.is_empty();
+        for process in &waiting {
+            if self.released.contains(&process.id) {
+                continue;
+            }
+            let wants = demand(process);
+            if !none_yet && used.saturating_add(wants) > room {
+                break;
+            }
+            self.released.push(process.id.clone());
+            used = used.saturating_add(wants);
+            none_yet = false;
+        }
+        let more = waiting
+            .iter()
+            .any(|process| !self.released.contains(&process.id));
+        self.write(&processes);
+        more.then(|| now.saturating_add(RECHECK_NS))
     }
 }
 

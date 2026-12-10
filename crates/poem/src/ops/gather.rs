@@ -24,7 +24,16 @@ pub fn embed_concat(ids: &Value, table: &Weight, vocab: u32) -> Value {
 
 pub fn embed(ids: &Value, table: &Weight, vocab: u32) -> Value {
     let r = ids.rec();
-    let y = r.fresh(tensor(ids.rows(), table.dim(1), table.compute_dtype()));
+    let out_rows = match ids.ty() {
+        Ty::Tensor { shape, .. } => match shape.as_slice() {
+            [Dim::Tokens, Dim::Const(k)] if *k > 1 => {
+                Dim::TokensTimes(u32::try_from(*k).expect("embed fan"))
+            }
+            _ => ids.rows(),
+        },
+        _ => ids.rows(),
+    };
+    let y = r.fresh(tensor(out_rows, table.dim(1), table.compute_dtype()));
     r.push(
         Gather::Embed {
             ids: ids.id(),
@@ -67,22 +76,28 @@ pub fn embed_weighted(ids: &Value, weights: &Value, table: &Weight, vocab: u32) 
     y
 }
 
-pub fn split_qkv(packed: &Value, q_width: u32, kv_width: u32) -> (Value, Value, Value) {
-    let r = packed.rec();
-    let q = r.fresh(tensor(packed.rows(), q_width, packed.dtype()));
-    let k = r.fresh(tensor(packed.rows(), kv_width, packed.dtype()));
-    let v = r.fresh(tensor(packed.rows(), kv_width, packed.dtype()));
+pub fn split_cols(x: &Value, widths: &[u32]) -> Vec<Value> {
+    let r = x.rec();
+    let outs: Vec<Value> = widths
+        .iter()
+        .map(|&w| r.fresh(tensor(x.rows(), w, x.dtype())))
+        .collect();
     r.push(
-        Gather::SplitQkv {
-            packed: packed.id(),
-            q_width,
-            kv_width,
-            q: q.id(),
-            k: k.id(),
-            v: v.id(),
+        Gather::SplitCols {
+            x: x.id(),
+            widths: widths.to_vec(),
+            outs: outs.iter().map(Value::id).collect(),
         },
-        &[packed],
+        &[x],
     );
+    outs
+}
+
+pub fn split_qkv(packed: &Value, q_width: u32, kv_width: u32) -> (Value, Value, Value) {
+    let mut outs = split_cols(packed, &[q_width, kv_width, kv_width]);
+    let v = outs.pop().unwrap();
+    let k = outs.pop().unwrap();
+    let q = outs.pop().unwrap();
     (q, k, v)
 }
 
@@ -119,43 +134,73 @@ pub fn split_qkv_padded(
     (q, k, v)
 }
 
+pub fn split_heads(x: &Value, heads: u32, left_dim: u32, right_dim: u32) -> (Value, Value) {
+    let r = x.rec();
+    let (left_w, right_w) = if r.is_pattern()
+        && (crate::pattern::Attr::is_u32_sentinel(heads)
+            || crate::pattern::Attr::is_u32_sentinel(left_dim)
+            || crate::pattern::Attr::is_u32_sentinel(right_dim))
+    {
+        (x.width() / 2, x.width() / 2)
+    } else {
+        let heads64 = u64::from(heads);
+        (
+            heads64.saturating_mul(u64::from(left_dim)),
+            heads64.saturating_mul(u64::from(right_dim)),
+        )
+    };
+    let left = r.fresh(tensor(x.rows(), left_w, x.dtype()));
+    let right = r.fresh(tensor(x.rows(), right_w, x.dtype()));
+    r.push(
+        Gather::SplitHeads {
+            x: x.id(),
+            heads,
+            left_dim,
+            right_dim,
+            left: left.id(),
+            right: right.id(),
+        },
+        &[x],
+    );
+    (left, right)
+}
+
 pub fn split_q_gate(packed: &Value, head_dim: u32) -> (Value, Value) {
     let r = packed.rec();
-    let head_dim64 = u64::from(head_dim);
-    let half = packed.width() / (2 * head_dim64) * head_dim64;
-    let q = r.fresh(tensor(packed.rows(), half, packed.dtype()));
-    let gate = r.fresh(tensor(packed.rows(), half, packed.dtype()));
-    r.push(
-        Gather::SplitQGate {
-            packed: packed.id(),
-            head_dim,
-            q: q.id(),
-            gate: gate.id(),
-        },
-        &[packed],
-    );
-    (q, gate)
+    let heads = if r.is_pattern() {
+        crate::pattern::Attr::ANY_U32
+    } else {
+        let head_dim64 = u64::from(head_dim);
+        (packed.width() / (2 * head_dim64)) as u32
+    };
+    split_heads(packed, heads, head_dim, head_dim)
 }
 
 pub fn split_rows(x: &Value, width: u32) -> (Value, Value) {
     let r = x.rec();
+    if r.is_pattern() && crate::pattern::Attr::is_u32_sentinel(width) {
+        let rest = x.width().saturating_sub(u64::from(width));
+        let left = r.fresh(tensor(x.rows(), width, x.dtype()));
+        let right = r.fresh(tensor(x.rows(), rest, x.dtype()));
+        r.push(
+            Gather::SplitCols {
+                x: x.id(),
+                widths: vec![width, crate::pattern::Attr::ANY_U32],
+                outs: vec![left.id(), right.id()],
+            },
+            &[x],
+        );
+        return (left, right);
+    }
     let rest = x.width().checked_sub(u64::from(width)).unwrap_or_else(|| {
         panic!(
             "split_rows at {width} of a {}-wide row: the split is past the row",
             x.width()
         )
     });
-    let left = r.fresh(tensor(x.rows(), width, x.dtype()));
-    let right = r.fresh(tensor(x.rows(), rest, x.dtype()));
-    r.push(
-        Gather::SplitRows {
-            x: x.id(),
-            width,
-            left: left.id(),
-            right: right.id(),
-        },
-        &[x],
-    );
+    let mut outs = split_cols(x, &[width, rest as u32]);
+    let right = outs.pop().unwrap();
+    let left = outs.pop().unwrap();
     (left, right)
 }
 
@@ -251,21 +296,6 @@ pub fn group_first(x: &Value, csr: &Value, groups: &Value, lanes: &Value) -> Val
     y
 }
 
-pub fn select(table: &Value, layer: u32, width: u32) -> Value {
-    let r = table.rec();
-    let y = r.fresh(tensor(table.rows(), width, table.dtype()));
-    r.push(
-        Gather::Select {
-            table: table.id(),
-            layer,
-            width,
-            y: y.id(),
-        },
-        &[table],
-    );
-    y
-}
-
 pub fn pool_rows(x: &Value, side: u32) -> Value {
     let r = x.rec();
     let y = r.fresh(x.ty().clone());
@@ -319,21 +349,6 @@ pub fn scatter_live_rows(src: &Value, routes: &Value, y: &Value) -> Value {
     let y_out = r.fresh(y.ty().clone());
     r.push(
         Gather::ScatterLiveRows {
-            src: src.id(),
-            routes: routes.id(),
-            y: y.id(),
-            y_out: y_out.id(),
-        },
-        &[src, routes, y],
-    );
-    y_out
-}
-
-pub fn scatter_rows(src: &Value, routes: &Value, y: &Value) -> Value {
-    let r = y.rec();
-    let y_out = r.fresh(y.ty().clone());
-    r.push(
-        Gather::ScatterRows {
             src: src.id(),
             routes: routes.id(),
             y: y.id(),
@@ -467,32 +482,131 @@ pub fn ngram_ids(
     ngram_ids
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ngram_ids_chunked(
-    ids: &Value,
-    state: ValueId,
-    eos: u32,
-    mults: &[u64],
-    primes: &[u64],
-    offsets: &[u64],
-    heads_per_ngram: u32,
-    map: Option<&Weight>,
-) -> Value {
-    let r = ids.rec();
-    let ngram_ids = r.fresh(tensor(ids.rows(), primes.len() as u64, Dtype::I32));
-    r.push(
-        Gather::NgramIdsChunked {
-            ids: ids.id(),
-            state,
-            eos,
-            mults: mults.to_vec(),
-            primes: primes.to_vec(),
-            offsets: offsets.to_vec(),
-            heads_per_ngram,
-            map: map.map(|w| r.weight(w)),
-            ngram_ids: ngram_ids.id(),
-        },
-        &[ids],
+/// Zero-copy Rank-N reshape of trailing static dimensions (`[rows, d1, ..., dk]`).
+/// Shares `x`'s `ValueId` with 0 IR nodes, 0 Arena bytes, and 0 kernel launches.
+#[must_use]
+pub fn reshape(x: &Value, dims: &[u64]) -> Value {
+    x.with_static_dims(dims)
+}
+
+/// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
+#[must_use]
+pub fn slice(x: &Value, offset: u32, width: u32) -> Value {
+    assert!(width > 0, "`gather.slice` width must be > 0");
+    assert!(
+        u64::from(offset) + u64::from(width) <= x.width(),
+        "`gather.slice` range {}..{} exceeds input row width {}",
+        offset,
+        u64::from(offset) + u64::from(width),
+        x.width()
     );
-    ngram_ids
+    let r = x.rec();
+    let y = r.fresh(tensor(x.rows(), u64::from(width), x.dtype()));
+    r.push(
+        Gather::Slice {
+            x: x.id(),
+            offset,
+            width,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+/// Permutes the static trailing dimensions of a Rank-N rowed tensor `[rows, d0, d1, ...]`.
+/// Accepts either a trailing-only permutation of length `rank - 1` (e.g. `[1, 0]` on `[T, H, D]`)
+/// or a full-rank permutation with `perm[0] == 0` (e.g. `[0, 2, 1]`). Identity returns `x` zero-copy.
+#[must_use]
+pub fn transpose(x: &Value, perm: &[u8]) -> Value {
+    let static_dims = x.static_dims();
+    let n = static_dims.len();
+    assert!(
+        n >= 2,
+        "`gather.transpose` requires at least 2 static trailing dimensions, got {:?}",
+        x.shape()
+    );
+    let trailing: Vec<u8> = if perm.len() == n {
+        perm.to_vec()
+    } else if perm.len() == n + 1 && perm[0] == 0 {
+        perm[1..]
+            .iter()
+            .map(|&p| {
+                assert!(
+                    p >= 1,
+                    "`gather.transpose` cannot move the leading row axis"
+                );
+                p - 1
+            })
+            .collect()
+    } else {
+        panic!(
+            "`gather.transpose` perm {perm:?} does not match static trailing rank {n} of {:?}",
+            x.shape()
+        );
+    };
+    let mut seen = vec![false; n];
+    for &p in &trailing {
+        let idx = usize::from(p);
+        assert!(
+            idx < n && !seen[idx],
+            "`gather.transpose` invalid permutation {perm:?}"
+        );
+        seen[idx] = true;
+    }
+    if trailing
+        .iter()
+        .enumerate()
+        .all(|(i, &p)| usize::from(p) == i)
+    {
+        return x.clone();
+    }
+    let dims_u32: Vec<u32> = static_dims
+        .iter()
+        .map(|&d| u32::try_from(d).expect("transpose static dim exceeds u32"))
+        .collect();
+    let mut out_shape = Vec::with_capacity(1 + n);
+    out_shape.push(x.rows());
+    for &p in &trailing {
+        out_shape.push(Dim::Const(static_dims[usize::from(p)]));
+    }
+    let r = x.rec();
+    let y = r.fresh(poem_ir::Ty::Tensor {
+        shape: out_shape,
+        dtype: x.dtype(),
+    });
+    r.push(
+        Gather::Transpose {
+            x: x.id(),
+            dims: dims_u32,
+            perm: trailing,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+/// Floor atom: element-wise codebook LUT lookup `y[i] = table[indices[i]]`
+/// over a 1D codebook `table` (`<= 256` entries, e.g., NF4/FP4/ternary).
+pub fn codebook_lut(indices: &Value, table: &Weight) -> Value {
+    assert!(
+        table.shape.len() == 1 && table.shape[0] <= 256,
+        "`gather.codebook_lut` expects 1D codebook of <= 256 entries, got {:?}",
+        table.shape
+    );
+    let r = indices.rec();
+    let y = r.fresh(poem_ir::Ty::Tensor {
+        shape: indices.shape().to_vec(),
+        dtype: table.compute_dtype(),
+    });
+    r.push(
+        Gather::CodebookLut {
+            indices: indices.id(),
+            table: r.weight(table),
+            y: y.id(),
+        },
+        &[indices],
+    );
+    y
 }

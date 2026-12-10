@@ -16,7 +16,7 @@
 //! silently skipped. (A trap would say nothing: a PLEX 1.1 policy has no
 //! WASI, so its panic message reaches no one.)
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Pause;
@@ -75,4 +75,4 @@ fn whole(process: &str, name: &str) -> Result<Option<i64>, String> {
     }
 }
 
-plex::export!(Pause);
+policy::export!(Pause);

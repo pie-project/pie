@@ -1,0 +1,162 @@
+# Attention primitives shared across decoder families:
+# paged attention (`attend`, `attend_mla`, `merge_lse`, `logit_softcap`)
+# and MLA/indexer helpers (`mla_latents`, `mla_latents_rope`,
+# `index_layernorm_rope`, `index_rope`).
+
+load("//lib/norm.poem", "layernorm", "rmsnorm")
+
+_LN_2 = 0.6931471805599453
+_LOG2_E = 1.4426950408889634
+
+def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
+    """Merges two `(output, base-2 lse)` attention streams with finite guards."""
+    a, b = o1.cast(dtype.f32), o2.cast(dtype.f32)
+    big = fill_like(lse1, 3.0e38)
+    f1, f2 = lse1.abs().lt(big), lse2.abs().lt(big)
+    mx = lse1.max(lse2)
+    ln2 = fill_like(lse1, _LN_2)
+    w1, w2 = ((lse1 - mx) * ln2).exp(), ((lse2 - mx) * ln2).exp()
+    total = w1 + w2
+    inv = total.recip()
+    merged = a * (w1 * inv) + b * (w2 * inv)
+    o = f2.select(f1.select(merged, b), a).cast(o1.dtype)
+    lm = mx + total.log() * fill_like(lse1, _LOG2_E)
+    lse = f2.select(f1.select(lm, lse2), lse1)
+    return (o, lse)
+
+def sink(o, lse, sink_w, head_dim):
+    """Rescales attention output `o` by per-head learned sink logits `sink_w`."""
+    big = fill_like(lse, 3.0e38)
+    finite = lse.abs().lt(big)
+    diff = lse * fill_like(lse, _LN_2) - sink_w
+    r = finite.select(diff.sigmoid(), fill_like(lse, 1.0))
+    return (o.cast(dtype.f32) * r).cast(o.dtype)
+
+def logit_softcap(x, cap):
+    """Softcaps logits via `cap * tanh(x / cap)`."""
+    return ops.elemwise.scale(cap, ops.elemwise.scale(1.0 / cap, x).tanh())
+
+def mla_latents(kv_a, norm, eps, kv_lora_rank):
+    """Splits `kv_a` into RMS-normed compressed latent `kv_c` and `k_pe`."""
+    kv_c_raw, k_pe = ops.gather.split_cols(kv_a, kv_lora_rank)
+    kv_c = rmsnorm(kv_c_raw, norm, eps)
+    return (kv_c, k_pe)
+
+def mla_latents_rope(kv_a, positions, norm, eps, kv_lora_rank, rope_dim, theta):
+    """Splits `kv_a` into RMS-normed `kv_c` and partial-RoPE-rotated `k_pe`."""
+    kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, kv_lora_rank)
+    kv_c = rmsnorm(kv_c_raw, norm, eps)
+    k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, theta, rotary.partial(rope_dim))
+    return (kv_c, k_pe)
+
+def index_rope(q, positions, heads, head_dim, rope_dim, theta):
+    """Interleaved RoPE over leading `rope_dim` channels of `heads` indexer heads."""
+    cols = iota_like(q, heads * head_dim)
+    in_head = cols % head_dim
+    pair = in_head // 2.0
+    odd = in_head % 2.0
+    neg_scale = (-2.0 / rope_dim) if rope_dim != 0 else float("-inf")
+    inv_freq = fill_like(q, theta).pow(pair * neg_scale)
+    ang = positions.cast(dtype.f32) * inv_freq
+    mate_col = odd.select(cols - 1.0, cols + 1.0)
+    qf = q.cast(dtype.f32)
+    qc, ms = qf * ang.cos(), qf.gather_cols(mate_col) * ang.sin()
+    turned = odd.select(qc + ms, qc - ms)
+    return in_head.lt(rope_dim).select(turned, qf).cast(q.dtype)
+
+def index_layernorm_rope(k, positions, norm, eps, bias, rope_dim, theta):
+    """LayerNorm followed by single-head interleaved indexer RoPE."""
+    normed = layernorm(k, norm, bias, eps)
+    return index_rope(normed, positions, 1, k.width, rope_dim, theta)
+
+def _paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, mask, causal, selection, ratio, per_head):
+    use_lse = sinks != None and selection == None
+    res = ops.attn.paged(
+        q, p, pages, window, head_dim, kv_heads, sm_scale,
+        lse = use_lse,
+        mask = mask,
+        causal = causal,
+        selection = selection,
+        ratio = ratio if selection != None else None,
+        per_head = per_head and selection != None,
+    )
+    if use_lse:
+        o, lse = res
+        return sink(o, lse, sinks, head_dim)
+    return res
+
+def attend(
+        q,
+        inputs,
+        kv,
+        q_heads,
+        kv_heads,
+        head_dim,
+        sm_scale,
+        window = None,
+        sinks = None,
+        causal = None,
+        mask = False,
+        selection = None,
+        ratio = None,
+        per_head = False,
+        scores = False):
+    """Unified paged attention with optional non-causal arm, sinks, selection, and score capture."""
+    if selection != None and sinks != None:
+        fail("attend: attends a selection without sinks; no kernel folds both")
+    if selection != None and ratio == None:
+        fail("attend: `selection` requires `ratio`")
+    pages = inputs.kv(kv)
+    wide = (~causal) if causal != None else None
+    arms = []
+    if wide != None:
+        q_arms, q_rest = q.partition([wide])
+        q_wide = q_arms[0]
+        in_arms, in_rest = inputs.partition([wide])
+        in_wide = in_arms[0]
+        if q_wide.possible():
+            p = ops.attn.plan(in_wide, q_heads, kv_heads, head_dim, window)
+            arms.append(_paged_sunk(q_wide, p, pages, window, head_dim, kv_heads, sm_scale, sinks, None, False, None, None, False))
+        masks = inputs.whole_mask() if mask else None
+        if q_rest.possible():
+            p = ops.attn.plan(in_rest, q_heads, kv_heads, head_dim, window)
+            sel = selection.partition([wide])[1] if selection != None else None
+            arms.append(_paged_sunk(q_rest, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, sel, ratio, per_head))
+    else:
+        masks = inputs.whole_mask() if mask else None
+        if q.possible():
+            p = ops.attn.plan(inputs, q_heads, kv_heads, head_dim, window)
+            arms.append(_paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, selection, ratio, per_head))
+    o = arms[0] if len(arms) == 1 else merge(arms)
+    if scores:
+        ops.attn.capture_scores(q, inputs, kv, q_heads, kv_heads, head_dim, sm_scale, 32)
+    return o
+
+def attend_mla(
+        q,
+        q_pe,
+        inputs,
+        kv,
+        heads,
+        kv_lora_rank,
+        sm_scale,
+        window = None,
+        selection = None,
+        sinks = None,
+        prefill_only = False):
+    """Unified absorbed MLA paged attention (backend/regime chooses decode vs. prefill)."""
+    pages = inputs.kv(kv)
+    if selection == None and sinks != None:
+        fail("attend_mla: sinks require a selection")
+    eff_window = None if selection != None else window
+    p = ops.attn.mla_plan(inputs, heads, kv_lora_rank)
+    res = ops.attn.mla_paged(
+        q, p, q_pe, pages, heads, kv_lora_rank, sm_scale,
+        window = eff_window,
+        lse = sinks != None,
+        selection = selection,
+    )
+    if sinks != None:
+        scored, lse = res
+        return sink(scored, lse, sinks, kv_lora_rank)
+    return res

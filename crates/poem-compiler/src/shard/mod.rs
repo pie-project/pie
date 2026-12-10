@@ -4,7 +4,10 @@
 //! value needs where an op wants it whole.
 //!
 //! Every value is replicated, split across the ranks along its last axis, or
-//! a partial sum each rank holds a term of. A block of heads fewer than the
+//! a partial sum each rank holds a term of: any sum, or one whose terms do
+//! not overlap, each routed row held by the rank holding its expert and zero
+//! on the others (a select over a bank the ranks cut by its experts). A
+//! block of heads fewer than the
 //! ranks is cut once per head, each head then held by a group of ranks in a
 //! row (the kv heads of grouped-query attention, whose query heads the ranks
 //! split one more level). An op's rule (`rules.rs`) says which of these it
@@ -20,7 +23,7 @@ mod tests;
 use std::collections::BTreeMap;
 
 use poem_ir::{
-    CacheRow, Collective, Def, Dim, Node, Operands, Operation, Shard, Trace, Ty, ValueDecl, ValueId,
+    CacheRow, Collective, Def, Dim, Node, Operands, Operation, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +43,13 @@ enum Dist {
     Split(Vec<Block>),
     /// Each rank holds one term of a sum.
     Partial,
+    /// A partial sum whose terms do not overlap: each row is one of
+    /// `routes`' picks, held by the rank holding its expert and zero on the
+    /// others. Reduced as a partial sum is; an op that maps zero to zero
+    /// keeps it so.
+    Disjoint {
+        routes: ValueId,
+    },
 }
 
 /// A block of a split value's last axis: its whole width, and how many ways
@@ -66,10 +76,32 @@ impl Dist {
             _ => true,
         }
     }
+
+    /// Whether each rank holds a term of a sum, its terms disjoint or not.
+    fn sums(&self) -> bool {
+        matches!(self, Dist::Partial | Dist::Disjoint { .. })
+    }
+
+    /// Held as a sum reads it: a disjoint sum is the partial sum it is.
+    fn summed(self) -> Dist {
+        match self {
+            Dist::Disjoint { .. } => Dist::Partial,
+            other => other,
+        }
+    }
 }
 
-/// The trace each of `world` ranks runs.
+/// The trace each of `world` ranks runs on the default TP communicator.
 pub fn shard(trace: Trace, world: u32) -> Result<Trace, Unshardable> {
+    shard_with_comm(trace, world, poem_ir::CommId::DEFAULT_TP)
+}
+
+/// The trace each of `world` ranks runs, stamping `comm` on all inserted TP collectives.
+pub fn shard_with_comm(
+    trace: Trace,
+    world: u32,
+    comm: poem_ir::CommId,
+) -> Result<Trace, Unshardable> {
     if world == 1 {
         return Ok(trace);
     }
@@ -79,7 +111,7 @@ pub fn shard(trace: Trace, world: u32) -> Result<Trace, Unshardable> {
         world,
         why,
     };
-    let mut pass = Pass::new(trace, world);
+    let mut pass = Pass::new(trace, world, comm);
     pass.propagate().map_err(unshardable)?;
     pass.finish().map_err(unshardable)
 }
@@ -113,7 +145,7 @@ pub struct Distribution {
 pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardable> {
     let name = trace.name.clone();
     let values = trace.values.len();
-    let mut pass = Pass::new(trace, world);
+    let mut pass = Pass::new(trace, world, poem_ir::CommId::DEFAULT_TP);
     pass.propagate().map_err(|why| Unshardable {
         trace: name,
         world,
@@ -123,7 +155,7 @@ pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardabl
         .iter()
         .map(|d| match d {
             None | Some(Dist::Whole) => Held::Whole,
-            Some(Dist::Partial) => Held::Partial,
+            Some(Dist::Partial | Dist::Disjoint { .. }) => Held::Partial,
             Some(Dist::Split(blocks)) => {
                 Held::Split(blocks.iter().map(|b| (b.width, b.parts)).collect())
             }
@@ -149,6 +181,7 @@ pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardabl
 
 struct Pass {
     world: u32,
+    comm: poem_ir::CommId,
     trace: Trace,
     dists: Vec<Option<Dist>>,
     /// Each node of the input trace, rewritten for one rank, the ops a
@@ -159,19 +192,43 @@ struct Pass {
     /// The ops the rule being applied lands before its node.
     pending: Vec<Operation>,
     whole: BTreeMap<ValueId, ValueId>,
+    readers: Vec<u32>,
 }
 
 impl Pass {
-    fn new(trace: Trace, world: u32) -> Pass {
+    fn new(trace: Trace, world: u32, comm: poem_ir::CommId) -> Pass {
         let n = trace.nodes.len();
+        let mut readers = vec![0u32; trace.values.len()];
+        let mut buf = Vec::new();
+        for node in &trace.nodes {
+            buf.clear();
+            node.op.inputs(&mut buf);
+            for v in &buf {
+                readers[v.0 as usize] = readers[v.0 as usize].saturating_add(1);
+            }
+        }
+        for decl in &trace.values {
+            if let Def::Merge(arms) = &decl.def {
+                for (arm, _) in arms {
+                    readers[arm.0 as usize] = readers[arm.0 as usize].saturating_add(1);
+                }
+            }
+        }
+        for out in &trace.outputs {
+            for v in out.values() {
+                readers[v.0 as usize] = readers[v.0 as usize].saturating_add(1);
+            }
+        }
         Pass {
             world,
+            comm,
             dists: vec![None; trace.values.len()],
             nodes: vec![None; n],
             before: vec![Vec::new(); n],
             after: vec![Vec::new(); n],
             pending: Vec::new(),
             whole: BTreeMap::new(),
+            readers,
             trace,
         }
     }
@@ -181,8 +238,16 @@ impl Pass {
     fn propagate(&mut self) -> Result<(), String> {
         for at in 0..self.trace.nodes.len() {
             let node = self.trace.nodes[at].clone();
-            if matches!(node.op, Operation::Collective(_)) {
-                return Err("the trace already states a collective".into());
+            if matches!(
+                &node.op,
+                Operation::Collective(c) if c.is_tp_reduce()
+            ) {
+                return Err("the trace already states a tensor-parallel collective".into());
+            }
+            let mut op_ins = Vec::new();
+            node.op.inputs(&mut op_ins);
+            for v in op_ins {
+                self.reconcile_merge(v)?;
             }
             let (op, outs) = rules::apply(self, &node.op)?;
             let mut ids = Vec::new();
@@ -194,16 +259,28 @@ impl Pass {
                 self.before[at].push(Node {
                     op,
                     guard: node.guard.clone(),
-                    layer: node.layer,
                 });
             }
             self.nodes[at] = Some(Node { op, ..node });
+        }
+        // A plan's head counts follow the attention that reads it, held only
+        // now.
+        for at in 0..self.nodes.len() {
+            let Some(node) = &self.nodes[at] else {
+                continue;
+            };
+            if let Some(op) = rules::scale_plan(self, &node.op)?
+                && let Some(node) = &mut self.nodes[at]
+            {
+                node.op = op;
+            }
         }
         // Every rank holds every output whole.
         for o in 0..self.trace.outputs.len() {
             let ids: Vec<ValueId> = self.trace.outputs[o].values().collect();
             let mut whole = Vec::with_capacity(ids.len());
             for id in ids {
+                self.reconcile_merge(id)?;
                 whole.push(if self.dist(id)? == Dist::Whole {
                     id
                 } else {
@@ -216,15 +293,52 @@ impl Pass {
         }
         for v in 0..self.trace.values.len() {
             if matches!(self.trace.values[v].def, Def::Merge(_)) {
+                self.reconcile_merge(ValueId(v as u32))?;
                 self.dists[v] = Some(self.dist(ValueId(v as u32))?);
             }
         }
         Ok(())
     }
 
+    /// If `v` is a `Def::Merge` whose arms do not share one distribution,
+    /// reduce/gather every non-`Whole` arm via [`Self::whole`] so all arms
+    /// are `Dist::Whole` (reusing any collective already emitted for an arm).
+    fn reconcile_merge(&mut self, v: ValueId) -> Result<(), String> {
+        let arms = match &self.trace.values[v.0 as usize].def {
+            Def::Merge(arms) => arms.clone(),
+            _ => return Ok(()),
+        };
+        for &(arm, _) in &arms {
+            self.reconcile_merge(arm)?;
+        }
+        let mut first: Option<Dist> = None;
+        let mut mixed = false;
+        for &(arm, _) in &arms {
+            let d = self.dist(arm)?;
+            match &first {
+                Some(f) if *f != d => {
+                    mixed = true;
+                    break;
+                }
+                _ => first = Some(d),
+            }
+        }
+        if !mixed {
+            return Ok(());
+        }
+        let mut updated = Vec::with_capacity(arms.len());
+        for (arm, guard) in arms {
+            let whole = self.whole(arm)?;
+            updated.push((whole, guard));
+        }
+        self.trace.values[v.0 as usize].def = Def::Merge(updated);
+        self.dists[v.0 as usize] = Some(Dist::Whole);
+        Ok(())
+    }
+
     fn dist(&self, v: ValueId) -> Result<Dist, String> {
         match &self.trace.values[v.0 as usize].def {
-            Def::Input(_) | Def::Weight(_) | Def::Cache(_) => Ok(Dist::Whole),
+            Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => Ok(Dist::Whole),
             Def::Op(_) => self.dists[v.0 as usize]
                 .clone()
                 .ok_or_else(|| format!("value {} is read before it is made", v.0)),
@@ -244,14 +358,21 @@ impl Pass {
         }
     }
 
-    /// How the ranks split weight `v`: the axis and its blocks.
+    /// How the ranks split weight or bank `v`: the axis and its blocks.
     fn weight_cut(&self, v: ValueId) -> Result<Option<(u32, Vec<Block>)>, String> {
-        let Def::Weight(p) = self.trace.values[v.0 as usize].def else {
-            return Ok(None);
+        let (name, shard) = match self.trace.values[v.0 as usize].def {
+            Def::Weight(p) => {
+                let param = &self.trace.params[p as usize];
+                (&param.name, &param.shard)
+            }
+            Def::Bank(b) => {
+                let bank = &self.trace.banks[b as usize];
+                (&bank.name, &bank.shard)
+            }
+            _ => return Ok(None),
         };
-        let param = &self.trace.params[p as usize];
-        match &param.shard {
-            Shard::Cut {
+        match shard {
+            Split::Cut {
                 axis,
                 segments,
                 heads,
@@ -262,17 +383,16 @@ impl Pass {
                     .map(|(i, width)| {
                         Ok(Block {
                             width: *width,
-                            parts: Shard::parts(heads.get(i).copied(), u64::from(self.world))
-                                .map_err(|why| format!("`{}`: {why}", param.name))?,
+                            parts: Split::parts(heads.get(i).copied(), u64::from(self.world))
+                                .map_err(|why| format!("`{name}`: {why}"))?,
                         })
                     })
                     .collect::<Result<_, String>>()?;
                 Ok(Some((*axis, blocks)))
             }
-            Shard::Replicated => Ok(None),
-            Shard::Inferred => Err(format!(
-                "`{}` leaves its cut to inference, which has not run",
-                param.name
+            Split::Replicated => Ok(None),
+            Split::Inferred => Err(format!(
+                "`{name}` leaves its cut to inference, which has not run"
             )),
         }
     }
@@ -287,7 +407,7 @@ impl Pass {
                 name,
                 planes,
                 head_dim,
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             } => kv_parts(planes, *head_dim, u64::from(self.world))
                 .map(Some)
@@ -303,6 +423,20 @@ impl Pass {
             ins.clear();
             node.op.inputs(&mut ins);
             ins.contains(&plan) && ins.iter().any(|v| self.cache_split(*v) == Some(true))
+        })
+    }
+
+    /// Whether an op reading `plan` reads a share the ranks split: an
+    /// attention holding a rank's share of its heads.
+    fn planned_heads_split(&self, plan: ValueId) -> bool {
+        let mut ins = Vec::new();
+        self.trace.nodes.iter().any(|node| {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            ins.contains(&plan)
+                && ins
+                    .iter()
+                    .any(|v| matches!(self.dists[v.0 as usize], Some(Dist::Split(_))))
         })
     }
 
@@ -329,7 +463,10 @@ impl Pass {
     }
 
     fn is_weight(&self, v: ValueId) -> bool {
-        matches!(self.trace.values[v.0 as usize].def, Def::Weight(_))
+        matches!(
+            self.trace.values[v.0 as usize].def,
+            Def::Weight(_) | Def::Bank(_)
+        )
     }
 
     fn cache_split(&self, v: ValueId) -> Option<bool> {
@@ -339,10 +476,10 @@ impl Pass {
         Some(matches!(
             &self.trace.caches[c as usize],
             CacheRow::Kv {
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             } | CacheRow::State {
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             }
         ))
@@ -370,6 +507,17 @@ impl Pass {
         id
     }
 
+    /// Whether `v` was already made whole by an earlier collective (`self.whole`).
+    fn already_whole(&self, v: ValueId) -> bool {
+        self.whole.contains_key(&v)
+    }
+
+    #[allow(dead_code)]
+    fn is_folded_whole(&self, v: ValueId) -> bool {
+        self.whole.contains_key(&v)
+            && matches!(self.dists.get(v.0 as usize), Some(Some(Dist::Partial)))
+    }
+
     /// `v` made whole on every rank: itself, or the output of the
     /// collective that follows the op that made it.
     fn whole(&mut self, v: ValueId) -> Result<ValueId, String> {
@@ -380,9 +528,82 @@ impl Pass {
         if let Some(seen) = self.whole.get(&v) {
             return Ok(*seen);
         }
-        let Def::Op(at) = self.trace.values[v.0 as usize].def else {
-            return Err(format!("value {} is held {dist:?} and no op makes it", v.0));
+        let (at, guard, is_direct_op) = match &self.trace.values[v.0 as usize].def {
+            Def::Op(at) => (*at, self.trace.nodes[*at as usize].guard.clone(), true),
+            Def::Merge(arms) => {
+                // Place the collective right after the last producing op of any
+                // merge arm, under the disjunction of the arms' guards (which
+                // collapses to `Guard::Always` for complementary `adp / ~adp`
+                // merges, yielding a single unguarded AllReduce).
+                fn last_op(trace: &Trace, id: ValueId) -> Option<u32> {
+                    match &trace.values.get(id.0 as usize)?.def {
+                        Def::Op(n) => Some(*n),
+                        Def::Merge(arms) => {
+                            arms.iter().filter_map(|(a, _)| last_op(trace, *a)).max()
+                        }
+                        _ => None,
+                    }
+                }
+                let Some(at) = arms
+                    .iter()
+                    .filter_map(|(a, _)| last_op(&self.trace, *a))
+                    .max()
+                else {
+                    return Err(format!(
+                        "value {} is a {dist:?} merge and no op makes any arm",
+                        v.0
+                    ));
+                };
+                let joined = arms
+                    .iter()
+                    .map(|(_, g)| g.clone())
+                    .reduce(poem_ir::Guard::or)
+                    .unwrap_or(poem_ir::Guard::Always);
+                let guard = if joined.equivalent(&poem_ir::Guard::Always) {
+                    poem_ir::Guard::Always
+                } else {
+                    joined
+                };
+                (at, guard, false)
+            }
+            _ => {
+                return Err(format!("value {} is held {dist:?} and no op makes it", v.0));
+            }
         };
+        // When reducing a single-use widening cast of a narrower partial sum
+        // (e.g. `Cast(o: Bf16 -> F32)` inside `residual_add`), reduce the
+        // narrower source *before* the cast so NVLink moves half the bytes and
+        // `residual_add_rmsnorm` stays contiguous for fusion.
+        if is_direct_op
+            && dist.sums()
+            && self.readers.get(v.0 as usize).copied() == Some(1)
+            && let Some(Node {
+                op: Operation::Elemwise(poem_ir::Elemwise::Cast { x: raw, y }),
+                ..
+            }) = self.nodes.get(at as usize).and_then(|n| n.as_ref())
+            && *y == v
+        {
+            let raw = *raw;
+            let bits = |id: ValueId| match &self.trace.values[id.0 as usize].ty {
+                Ty::Tensor { dtype, .. } => Some(dtype.bits()),
+                Ty::Struct(_) => None,
+            };
+            if self.dist(raw).is_ok_and(|d| d.sums())
+                && matches!((bits(raw), bits(v)), (Some(a), Some(b)) if a < b)
+            {
+                let raw_whole = self.whole(raw)?;
+                if let Some(Node {
+                    op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. }),
+                    ..
+                }) = self.nodes[at as usize].as_mut()
+                {
+                    *x = raw_whole;
+                }
+                self.dists[v.0 as usize] = Some(Dist::Whole);
+                self.whole.insert(v, v);
+                return Ok(v);
+            }
+        }
         let out = ValueId(self.trace.values.len() as u32);
         self.trace.values.push(ValueDecl {
             def: Def::Op(u32::MAX),
@@ -390,12 +611,17 @@ impl Pass {
         });
         self.dists.push(Some(Dist::Whole));
         let op = match dist {
-            Dist::Partial => Collective::AllReduce {
+            Dist::Partial | Dist::Disjoint { .. } => Collective::AllReduce {
                 buf: v,
                 buf_out: out,
+                comm: self.comm,
             },
             Dist::Split(blocks) if blocks.len() == 1 && dist.is_even(self.world) => {
-                Collective::AllGather { x: v, y: out }
+                Collective::AllGather {
+                    x: v,
+                    y: out,
+                    comm: self.comm,
+                }
             }
             Dist::Split(blocks) => {
                 return Err(format!(
@@ -405,12 +631,9 @@ impl Pass {
             }
             Dist::Whole => unreachable!(),
         };
-        let guard = self.trace.nodes[at as usize].guard.clone();
-        let layer = self.trace.nodes[at as usize].layer;
         self.after[at as usize].push(Node {
             op: Operation::Collective(op),
             guard,
-            layer,
         });
         self.whole.insert(v, out);
         Ok(out)
@@ -457,7 +680,7 @@ impl Pass {
         // Each param's cut extent, whole and one rank's share.
         let mut shares = vec![None; self.trace.params.len()];
         for (at, param) in self.trace.params.iter_mut().enumerate() {
-            if let Shard::Cut {
+            if let Split::Cut {
                 axis,
                 segments,
                 heads,
@@ -465,13 +688,32 @@ impl Pass {
             {
                 let whole: u64 = segments.iter().sum();
                 for (i, segment) in segments.iter_mut().enumerate() {
-                    let parts = Shard::parts(heads.get(i).copied(), world)
+                    let parts = Split::parts(heads.get(i).copied(), world)
                         .map_err(|why| format!("`{}`: {why}", param.name))?;
                     *segment = split(*segment, parts, &param.name)?;
                 }
                 let local: u64 = segments.iter().sum();
                 param.shape[*axis as usize] = local;
                 shares[at] = Some((*axis as usize, whole, local));
+            }
+        }
+        let mut bank_shares = vec![None; self.trace.banks.len()];
+        for (at, bank) in self.trace.banks.iter_mut().enumerate() {
+            if let Split::Cut {
+                axis,
+                segments,
+                heads,
+            } = &mut bank.shard
+            {
+                let whole: u64 = segments.iter().sum();
+                for (i, segment) in segments.iter_mut().enumerate() {
+                    let parts = Split::parts(heads.get(i).copied(), world)
+                        .map_err(|why| format!("`{}`: {why}", bank.name))?;
+                    *segment = split(*segment, parts, &bank.name)?;
+                }
+                let local: u64 = segments.iter().sum();
+                bank.shape[*axis as usize] = local;
+                bank_shares[at] = Some((*axis as usize, whole, local));
             }
         }
         for (v, decl) in self.trace.values.iter_mut().enumerate() {
@@ -497,6 +739,13 @@ impl Pass {
                         *extent = *extent * local / whole;
                     }
                 }
+                (Def::Bank(b), _) => {
+                    if let Some((axis, whole, local)) = bank_shares[*b as usize]
+                        && let Some(Dim::Const(extent)) = shape.get_mut(axis)
+                    {
+                        *extent = *extent * local / whole;
+                    }
+                }
                 _ => {}
             }
         }
@@ -506,7 +755,7 @@ impl Pass {
                     name,
                     planes,
                     head_dim,
-                    shard: Shard::Cut { segments, .. },
+                    shard: Split::Cut { segments, .. },
                     ..
                 } => {
                     let parts = kv_parts(planes, *head_dim, world)
@@ -519,7 +768,7 @@ impl Pass {
                 CacheRow::State {
                     name,
                     slab,
-                    shard: Shard::Cut { axis, segments, .. },
+                    shard: Split::Cut { axis, segments, .. },
                     ..
                 } => {
                     let extent = &mut slab[*axis as usize];
@@ -543,7 +792,7 @@ fn kv_parts(planes: &[u64], head_dim: u32, world: u64) -> Result<u64, String> {
         .map(|plane| (head_dim > 0 && plane.is_multiple_of(head_dim)).then(|| plane / head_dim))
         .min()
         .flatten();
-    Shard::parts(heads, world)
+    Split::parts(heads, world)
 }
 
 fn split(whole: u64, world: u64, name: &str) -> Result<u64, String> {

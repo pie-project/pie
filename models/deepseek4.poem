@@ -1,0 +1,2085 @@
+# DeepSeek-V4: V4.1-Flash (CSA2, Single-Pass mHC, Engram) and its
+# eight-layer miniature; V4-Flash (with its MTP head or not) and its
+# miniature; V4-Pro and its five-layer, sixteen-expert miniature; and the
+# small V4 base.
+
+load("//lib/attn.poem", "merge_lse", "sink")
+load("//lib/elemwise.poem", "ple_gate", "residual_add")
+load(
+    "//lib/hyper.poem",
+    "hc_collapse",
+    "hc_expand",
+    "hc_fold",
+    "hc_gates",
+    "hc_project",
+    "hc_rmsnorm_f32",
+)
+load("//lib/peft.poem", "residual_lora")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("//lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
+
+TEMPLATE = template("deepseek")
+TOKENIZER = tokenizer(markers = [["<｜end▁of▁sentence｜>", "<|EOT|>"]])
+
+SPECS = [
+    spec(
+        "dsv41-flash",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        drafters = ["dspark"],
+        arch = "deepseek_v4",
+        layers = 40,
+        vocab = 129280,
+        schema = [
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            # The release's experts as stored (MXFP4) beside u4g64 projections
+            # widened from its fp8, the Engram tables kept MXFP8 as released:
+            # a few rows a token, read where they are held.
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
+            # ... with DSpark's head beside it.
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16, drafter = "dspark"),
+            # V4.1's release as DeepSeek serves it: MXFP8 projections (32x32 blocks)
+            # and MXFP4 experts, each against e4m3 activations in 1x32 blocks.
+            schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
+            schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.nvfp4),
+            # DSpark, DeepSeek's draft head, beside the release's own serving format.
+            schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.nvfp4, drafter = "dspark"),
+        ],
+        variant = "v41",
+        hidden = 5120,
+        heads = 64,
+        head_dim = 512,
+        q_lora = 1280,
+        kv_latent = 512,
+        o_groups = 8,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 10000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        index_heads = 32,
+        index_head_dim = 128,
+        index_top_k = 512,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        experts = 384,
+        top_k = 6,
+        moe_inter = 2304,
+        shared_inter = 2304,
+        renorm = True,
+        scaling = 1.5,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-20,
+        ratios = [0, 0] + [2] * 18 + [1] * 20,
+        kv_sources = [2, 8, 14, 20],
+        index_sources = [2, 8, 14, 20, 24, 28, 32, 36],
+        engram_layers = [1, 14],
+        engram_ngram = 4,
+        engram_heads = 8,
+        engram_head_dim = 256,
+        engram_base_vocab = 16000000,
+        engram_compressed_vocab = 99092,
+        engram_pad = 2,
+        # First decoder layer of the Causal Encoder-Decoder, whose pool and index
+        # keys (projected from the encoder's last hidden states) the decoder reads.
+        decoder = 20,
+        # DSpark: three draft stages over a block of five rows (an anchor and four
+        # noise tokens), each stage's 128 experts taken three a row, and a rank-256
+        # Markov head over the drafts.
+        dspark_targets = [37, 38, 39],
+        dspark_stages = 3,
+        dspark_block = 5,
+        dspark_noise = 128799,
+        dspark_experts = 128,
+        dspark_top_k = 3,
+        dspark_rank = 256,
+    ),
+    # The release truncated to its first eight layers, every expert and Engram
+    # table as released.
+    spec(
+        "dsv41-flash-trunc8",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "deepseek_v4",
+        layers = 8,
+        vocab = 129280,
+        schema = [
+            schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
+        ],
+        variant = "v41",
+        hidden = 5120,
+        heads = 64,
+        head_dim = 512,
+        q_lora = 1280,
+        kv_latent = 512,
+        o_groups = 8,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 10000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        index_heads = 32,
+        index_head_dim = 128,
+        index_top_k = 512,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        experts = 384,
+        top_k = 6,
+        moe_inter = 2304,
+        shared_inter = 2304,
+        renorm = True,
+        scaling = 1.5,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-20,
+        ratios = [0, 0, 2, 2, 2, 2, 2, 2],
+        kv_sources = [2],
+        index_sources = [2],
+        engram_layers = [1],
+        engram_ngram = 4,
+        engram_heads = 8,
+        engram_head_dim = 256,
+        engram_base_vocab = 16000000,
+        engram_compressed_vocab = 99092,
+        engram_pad = 2,
+        decoder = None,
+        dspark_targets = [],
+        dspark_stages = 3,
+        dspark_block = 5,
+        dspark_noise = 128799,
+        dspark_experts = 128,
+        dspark_top_k = 3,
+        dspark_rank = 256,
+    ),
+    # Source layers 0,1,2,3,20,21,24,25 of the release, so every layer kind is
+    # present once, with 16 of the 384 experts and an Engram table hashed at
+    # base 20 000 instead of 16 000 000.
+    spec(
+        "dsv41-flash-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        drafters = ["dspark"],
+        arch = "deepseek_v4",
+        layers = 8,
+        vocab = 129280,
+        schema = [
+            schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.nvfp4),
+            schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.nvfp4, drafter = "dspark"),
+        ],
+        variant = "v41",
+        hidden = 5120,
+        heads = 64,
+        head_dim = 512,
+        q_lora = 1280,
+        kv_latent = 512,
+        o_groups = 8,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 10000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        index_heads = 32,
+        index_head_dim = 128,
+        index_top_k = 512,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        experts = 16,
+        top_k = 6,
+        moe_inter = 2304,
+        shared_inter = 2304,
+        renorm = True,
+        scaling = 1.5,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-20,
+        ratios = [0, 0, 2, 2, 1, 1, 1, 1],
+        kv_sources = [2, 4],
+        index_sources = [2, 4, 6],
+        engram_layers = [1],
+        engram_ngram = 4,
+        engram_heads = 8,
+        engram_head_dim = 256,
+        engram_base_vocab = 20000,
+        engram_compressed_vocab = 99092,
+        engram_pad = 2,
+        decoder = 4,
+        dspark_targets = [5, 6, 7],
+        dspark_stages = 3,
+        dspark_block = 5,
+        dspark_noise = 128799,
+        dspark_experts = 16,
+        dspark_top_k = 3,
+        dspark_rank = 256,
+    ),
+    spec(
+        "dsv4-flash",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        drafters = ["mtp"],
+        arch = "deepseek_v4",
+        layers = 43,
+        vocab = 129280,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            # DeepSeek's reference precision: fp8 projections and fp4 experts each
+            # read e4m3 activations in 1x128 blocks (W8A8 and W4A8).
+            schema(weights = [dtype.fp8b128a8, dtype.mxfp4a8], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u2g64, dtype.mxfp4], kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = [dtype.u4g64, dtype.u2g64], kv = dtype.bf16),
+            # DeepSeek's fp8 rows (FlashMLA's fp8_ds_mla), the kv vLLM serves V4 at.
+            schema(weights = [dtype.fp8b128a8, dtype.mxfp4a8], kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+        ],
+        variant = "v4_flash",
+        hidden = 4096,
+        pool = [None, None] + [4 if l % 2 == 0 else 128 for l in range(2, 43)],
+        num_hash_layers = 3,
+        heads = 64,
+        head_dim = 512,
+        q_lora = 1024,
+        kv_latent = 512,
+        o_groups = 8,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 10000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 512,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        experts = 256,
+        top_k = 6,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        renorm = True,
+        scaling = 1.5,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-6,
+        draft_experts = 256,
+    ),
+    spec(
+        "dsv4-flash-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        drafters = ["mtp"],
+        arch = "deepseek_v4",
+        layers = 5,
+        vocab = 129280,
+        schema = [
+            schema(weights = [dtype.u4g64, dtype.u2g64, dtype.mxfp4], kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = [dtype.u4g64, dtype.u2g64], kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.fp8b128a8, dtype.mxfp4a8], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            # fp8 projections against bf16 activations, each block's exponent as
+            # its f32 factor (a TPU: no FP8 product), beside mxfp4 experts.
+            schema(weights = [dtype.e4m3tile128, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.fp8b128a8, dtype.mxfp4a8], kv = dtype.e4m3),
+        ],
+        variant = "v4_flash",
+        hidden = 4096,
+        pool = [None, None, 4, 128, 4],
+        num_hash_layers = 3,
+        heads = 64,
+        head_dim = 512,
+        q_lora = 1024,
+        kv_latent = 512,
+        o_groups = 8,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 10000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 512,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        experts = 16,
+        top_k = 6,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        renorm = True,
+        scaling = 1.5,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-6,
+        draft_experts = 256,
+    ),
+    # V4-Pro: V4-Flash wider and deeper, its first two layers pooling at 128
+    # rather than attending over the window alone.
+    spec(
+        "dsv4-pro",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "deepseek_v4",
+        layers = 61,
+        vocab = 129280,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+        ],
+        variant = "v4_flash",
+        hidden = 7168,
+        pool = [128, 128] + [4 if l % 2 == 0 else 128 for l in range(2, 61)],
+        num_hash_layers = 3,
+        heads = 128,
+        head_dim = 512,
+        q_lora = 1536,
+        kv_latent = 512,
+        o_groups = 16,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 10000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 1024,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        experts = 384,
+        top_k = 6,
+        moe_inter = 3072,
+        shared_inter = 3072,
+        renorm = True,
+        scaling = 2.5,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-6,
+        draft_experts = 256,
+    ),
+    # Source layers 0-4: the two hash-routed layers pooling at 128, the third
+    # hash-routed layer with its indexer, then a bias-routed layer of each ratio.
+    spec(
+        "dsv4-pro-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "deepseek_v4",
+        layers = 5,
+        vocab = 129280,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+        ],
+        variant = "v4_flash",
+        hidden = 7168,
+        pool = [128, 128, 4, 128, 4],
+        num_hash_layers = 3,
+        heads = 128,
+        head_dim = 512,
+        q_lora = 1536,
+        kv_latent = 512,
+        o_groups = 16,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 10000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 1024,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        experts = 16,
+        top_k = 6,
+        moe_inter = 3072,
+        shared_inter = 3072,
+        renorm = True,
+        scaling = 2.5,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-6,
+        draft_experts = 256,
+    ),
+    spec(
+        "dsv4-base",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "deepseek_v4",
+        layers = 6,
+        vocab = 129280,
+        variant = "v4_base",
+        hidden = 2048,
+        dense_layers = 1,
+        pool = [1, 2, 4, None, None, None],
+        heads = 16,
+        head_dim = 128,
+        q_lora = 768,
+        o_lora = 512,
+        rope_dim = 64,
+        theta = 10000.0,
+        window = 2048,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        dense_inter = 5632,
+        experts = 64,
+        top_k = 6,
+        moe_inter = 1024,
+        renorm = False,
+        scaling = 2.5,
+        swiglu_limit = 7.0,
+        norm_eps = 1e-5,
+    ),
+]
+
+# Submodules: manifold hyper-connection mix and collapse head, compressed KV
+# pool and indexer, window/pool multi-latent attention, Engram conditional
+# memory, clamped SwiGLU and DeepSeekMoE blocks, decoder layer, MTP and DSpark
+# draft heads.
+
+def hc_mix(c, dynamic = True):
+    """Per-sublayer hyper-connection mix weights over `c.streams` streams."""
+    width = 2 * c.streams + c.streams * c.streams
+    s = struct(
+        scale = weight([3], dtype.f32),
+        base = weight([width], dtype.f32),
+        dynamic = weight([width, c.streams * c.hidden], dtype.f32) if dynamic else None,
+    )
+
+    def forward(s, streams, single_pass = False, prev = None):
+        normed = hc_rmsnorm_f32(streams, c.norm_eps)
+        if s.dynamic != None:
+            mixed = hc_project(normed, s.dynamic, c.streams)
+        else:
+            mixed, _ = ops.gather.split_cols(normed, width)
+        if not single_pass:
+            x, post_mix, comb_mix = hc_gates(
+                mixed,
+                streams,
+                s.scale,
+                s.base,
+                c.streams,
+                c.gate_eps,
+                c.alpha,
+                c.sinkhorn,
+            )
+            return x, post_mix, comb_mix, prev
+        _, post_mix, comb_mix = hc_gates(
+            mixed,
+            streams,
+            s.scale,
+            s.base,
+            c.streams,
+            c.gate_eps,
+            c.alpha,
+            c.sinkhorn,
+        )
+        if prev != None:
+            x, _, _ = hc_gates(
+                prev.mixes,
+                streams,
+                prev.scale,
+                prev.base,
+                c.streams,
+                c.gate_eps,
+                c.alpha,
+                c.sinkhorn,
+            )
+        else:
+            x, _ = ops.gather.split_cols(streams, c.hidden)
+        return x, post_mix, comb_mix, struct(mixes = mixed, scale = s.scale, base = s.base)
+
+    return module(s, forward)
+
+def hc_head(c):
+    """Mix that collapses `c.streams` streams into one hidden row."""
+    s = struct(
+        base = weight([c.streams], dtype.f32),
+        dynamic = linear(c.streams * c.hidden, c.streams, dtype.f32),
+        scale = weight([1], dtype.f32),
+    )
+
+    def forward(s, streams):
+        normed = hc_rmsnorm_f32(streams, c.norm_eps)
+        mixed = hc_project(normed, s.dynamic, c.streams)
+        return hc_collapse(mixed, streams, s.scale, s.base, c.streams, c.gate_eps)
+
+    return module(s, forward)
+
+def pool_compressor(hidden, entries, norm_w, w_dt, ratio, eps, has_gate = True, has_ape = True):
+    """Compresses `ratio` token rows into one pooled latent entry."""
+    s = struct(
+        wkv = linear(hidden, entries, w_dt),
+        wgate = linear(hidden, entries, w_dt) if has_gate else None,
+        ape = weight([ratio, entries], dtype.f32) if has_ape else None,
+        norm = rmsnorm(norm_w, eps = eps),
+    )
+
+    def forward(s, x, pages, write_page, write_offset, bpos, breq):
+        if s.wgate != None:
+            state_kv = s.wkv(x)
+            state_score = s.wgate(x)
+            ops.attn.pool_state_write(state_kv, state_score, pages, write_page, write_offset, norm_w, ratio)
+            pooled = ops.attn.pool_gather(bpos, breq, pages, s.ape, norm_w, ratio, dtype.bf16)
+            return s.norm(pooled)
+        return s.norm(s.wkv(x))
+
+    return module(s, forward)
+
+def kv_pool(entries, compressor, ratio, head_dim):
+    """Compressed key-value pool state and optional compressor."""
+    s = struct(
+        entries = entries,
+        compressor = compressor,
+    )
+
+    def forward(s, x, pages, write_page, write_offset, bpos, breq):
+        if s.compressor != None:
+            return s.compressor(x, pages, write_page, write_offset, bpos, breq)
+        return ops.attn.pool_gather(bpos, breq, pages, None, head_dim, ratio, dtype.bf16)
+
+    return module(s, forward)
+
+def pool_indexer(c, q_dt, w_dt, keys, ratio, owner, has_compressor = False):
+    """Sparse top-k pool key indexer (V4 compressed keys or CSA2 shared keys)."""
+    idx_w = c.index_heads * c.index_head_dim
+    s = struct(
+        wq_b = linear(c.q_lora, idx_w, q_dt),
+        weights_proj = linear(c.hidden, c.index_heads, w_dt),
+        compressor = (
+            pool_compressor(
+                c.hidden,
+                2 * c.index_head_dim,
+                c.index_head_dim,
+                w_dt,
+                ratio,
+                c.norm_eps,
+                has_gate = True,
+                has_ape = True,
+            )
+            if has_compressor
+            else None
+        ),
+        wk = linear(c.kv_latent, c.index_head_dim) if owner and not has_compressor else None,
+        k_norm = rmsnorm(c.index_head_dim, eps = c.norm_eps) if owner and not has_compressor else None,
+        keys = keys,
+    )
+
+    def forward(s, x, q_a, inputs, positions, bpos = None, breq = None, brope = None, latent = None):
+        def rotate(t, pos):
+            return ops.elemwise.rope(
+                t,
+                pos,
+                c.index_head_dim,
+                c.compress_theta,
+                rotary.last(
+                    c.rope_dim,
+                    interleaved = True,
+                    inverse = False,
+                    yarn = yarn(
+                        factor = 16.0,
+                        beta_fast = 32.0,
+                        beta_slow = 1.0,
+                        original_max_position = 65536,
+                    ),
+                ),
+            )
+
+        if latent != None:
+            # CSA2: index keys are a projection of the compressed latent before rotation.
+            k = rotate(s.k_norm(s.wk(latent)), brope)
+            ops.attn.pool_kv_append(
+                k,
+                bpos,
+                breq,
+                inputs.kv(s.keys),
+                inputs.write_page(s.keys),
+                inputs.write_offset(s.keys),
+            )
+            return None
+
+        kv_keys = inputs.kv(s.keys)
+        if s.compressor != None:
+            wp = inputs.write_page(s.keys)
+            wo = inputs.write_offset(s.keys)
+            k = rotate(s.compressor(x, kv_keys, wp, wo, bpos, breq), brope)
+            ops.attn.pool_kv_append(k, bpos, breq, kv_keys, wp, wo)
+        q = rotate(s.wq_b(q_a), positions)
+        weights = s.weights_proj(x)
+        return ops.attn.index_topk(q, weights, kv_keys, c.index_heads, c.index_head_dim, c.index_top_k, ratio)
+
+    return module(s, forward)
+
+def attention(
+        c,
+        q_dt,
+        w_dt,
+        norm_dt,
+        window_dt,
+        kv_width,
+        o_groups,
+        theta,
+        use_yarn,
+        q_head_norm,
+        ratio,
+        pool_mod,
+        pool_owner,
+        indexer_mod,
+        selection_mode,
+        window_sink = None):
+    """Multi-latent attention over a sliding window and optional compressed pool."""
+    q_w = c.heads * c.head_dim
+    o_out = o_groups * c.o_lora
+    o_in = q_w // o_groups
+    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
+    s = struct(
+        q_down = linear(c.hidden, c.q_lora, q_dt),
+        q_norm = rmsnorm(c.q_lora, norm_dt, eps = c.norm_eps),
+        q_up = linear(c.q_lora, q_w, q_dt),
+        kv_down = linear(c.hidden, kv_width, q_dt),
+        kv_norm = rmsnorm(kv_width, norm_dt, eps = c.norm_eps),
+        o_down = linear(o_in, o_out, w_dt),
+        o_up = linear(o_out, c.hidden, q_dt),
+        sink = weight([c.heads], norm_dt),
+        kv = state([tokens, kv_width], window_dt),
+        pool = pool_mod,
+        indexer = indexer_mod,
+    )
+
+    def forward(s, x, rows, selection, narrow = False, replays = False, kv_only = False):
+        inputs = rows.inputs
+        pos = rows.positions
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+
+        def rotate(t, p, inverse = False):
+            scaling = (
+                yarn(
+                    factor = 16.0,
+                    beta_fast = 32.0,
+                    beta_slow = 1.0,
+                    original_max_position = 65536,
+                )
+                if use_yarn
+                else None
+            )
+            return ops.elemwise.rope(
+                t,
+                p,
+                c.head_dim,
+                theta,
+                rotary.last(c.rope_dim, interleaved = True, inverse = inverse, yarn = scaling),
+            )
+
+        if kv_only:
+            plane = rotate(s.kv_norm(s.kv_down(x)), pos)
+            ops.attn.kv_append(plane, None, pages, write_page, write_offset)
+            return None
+
+        def write_pool_sources(src_x, bpos, breq, brope):
+            latent = s.pool(src_x, pages, write_page, write_offset, bpos, breq)
+            if s.indexer != None and s.indexer.wk != None:
+                s.indexer(src_x, None, inputs, pos, bpos = bpos, breq = breq, brope = brope, latent = latent)
+            pooled = rotate(latent, brope)
+            ops.attn.pool_kv_append(
+                pooled,
+                bpos,
+                breq,
+                inputs.kv(s.pool.entries),
+                inputs.write_page(s.pool.entries),
+                inputs.write_offset(s.pool.entries),
+            )
+
+        floor = rows.floor if replays else None
+        plan = rows.replay_plan if replays else rows.plan
+        bpos, breq, brope = None, None, None
+
+        if narrow:
+            if s.pool == None or not pool_owner:
+                fail("a decoder's first layer writes the pool its layers read")
+            bpos, breq, brope = ops.attn.pool_boundary(pos, inputs.row_valid(), ratio)
+            write_pool_sources(x, bpos, breq, brope)
+            # Every later op of the decoder reads x or what it leads to: the
+            # rows of encoder-only lanes go no further.
+            x = x.on(~fact.encode)
+
+        q_a = s.q_norm(s.q_down(x))
+        q = s.q_up(q_a)
+        if q_head_norm:
+            q = rmsnorm_no_scale(q, c.head_dim, c.norm_eps)
+        q = rotate(q, pos)
+
+        plane = rotate(s.kv_norm(s.kv_down(x)), pos)
+        ops.attn.kv_append(plane, None, pages, write_page, write_offset)
+
+        if s.pool != None:
+            entries = inputs.kv(s.pool.entries)
+            row_valid = inputs.row_valid()
+            request_of_token = inputs.request_of_token()
+            # Each layer finds its own pool's boundaries (cheaper than holding
+            # them across layers). A CSA2 layer reading its source's pool closes none.
+            own_index = selection_mode == "own" and s.indexer.compressor != None
+            if not narrow and (pool_owner or own_index):
+                bpos, breq, brope = ops.attn.pool_boundary(pos, row_valid, ratio)
+
+            if pool_owner and not narrow:
+                write_pool_sources(x, bpos, breq, brope)
+
+            if selection_mode == "own":
+                if s.indexer.compressor != None:
+                    picked = s.indexer(x, q_a, inputs, pos, bpos = bpos, breq = breq, brope = brope)
+                else:
+                    picked = s.indexer(x, q_a, inputs, pos)
+                selection = struct(picked = picked, top_k = c.index_top_k)
+            elif selection_mode == "shared" and selection == None:
+                fail("a CSA2 Reuse Mode layer follows a layer that ranked")
+
+            # The window's attention runs beside the pool's, where a backend
+            # may land the two, their merge and the sinks as one.
+            o, lse = ops.attn.paged(
+                q,
+                plan,
+                pages,
+                c.window,
+                c.head_dim,
+                rows.kv_heads,
+                sm_scale,
+                lse = True,
+                floor = floor,
+            )
+            if selection_mode != "none":
+                po, plse = ops.attn.pool_lse(
+                    q,
+                    pos,
+                    request_of_token,
+                    entries,
+                    ratio,
+                    c.heads,
+                    c.head_dim,
+                    sm_scale,
+                    selection = selection.picked,
+                    top_k = selection.top_k,
+                )
+            else:
+                po, plse = ops.attn.pool_lse(q, pos, request_of_token, entries, ratio, c.heads, c.head_dim, sm_scale)
+            o, lse = merge_lse(o, lse, po, plse, c.heads, c.head_dim)
+        elif window_sink != None:
+            # A DSpark stage: every row of a block reads the window that ends
+            # at the block's last, the whole block bidirectionally, its sinks in.
+            o = ops.attn.window_sink(
+                q,
+                rows.ends,
+                inputs.request_of_token(),
+                pages,
+                s.sink,
+                window_sink,
+                c.head_dim,
+                sm_scale,
+            )
+        else:
+            if floor != None:
+                fail("a replaying layer pools")
+            o, lse = ops.attn.paged(
+                q,
+                plan,
+                pages,
+                c.window,
+                c.head_dim,
+                rows.kv_heads,
+                sm_scale,
+                lse = True,
+            )
+
+        if window_sink == None:
+            o = sink(o, lse, s.sink, c.head_dim)
+        o = rotate(o, pos, inverse = True)
+
+        if o_groups > 1:
+            routes = ops.linear.group_routes(o, o_groups)
+            o = ops.linear.matmul_grouped(o, s.o_down, routes, o_groups)
+        else:
+            o = s.o_down(o)
+        o = s.o_up(o)
+        return o, x, selection
+
+    return module(s, forward)
+
+def engram_memory(c, layer_idx, table_dt, proj_dt):
+    """Engram conditional n-gram memory writing hashed memories into the streams."""
+    which = c.engram_layers.index(layer_idx)
+    i64_max = 9223372036854775807
+    seen = []
+    primes = []
+    offsets = []
+    for mod_idx in range(len(c.engram_layers)):
+        total = 0
+        for _ in range(c.engram_ngram - 1):
+            current = c.engram_base_vocab - 1
+            for _ in range(c.engram_heads):
+                current = prime_after(current)
+                for _ in range(1000000):
+                    if current not in seen:
+                        break
+                    current = prime_after(current)
+                seen.append(current)
+                if mod_idx == which:
+                    primes.append(current)
+                    offsets.append(total)
+                    total += current
+    bound = max(i64_max // max(c.engram_compressed_vocab, 1) // 2, 1)
+    mults = [v * 2 + 1 for v in numpy_integers(10007 * layer_idx, bound, c.engram_ngram)]
+    table_rows = 0
+    for p in primes:
+        table_rows += p
+    cols = (c.engram_ngram - 1) * c.engram_heads
+
+    s = struct(
+        table = weight([table_rows, c.engram_head_dim], table_dt),
+        wkv = linear(cols * c.engram_head_dim, (c.streams + 1) * c.hidden, proj_dt),
+        q_weight = weight([c.streams, c.hidden]),
+        k_weight = weight([c.streams, c.hidden]),
+        # The last `ngram - 1` tokens a lane read.
+        ids_state = state([c.engram_ngram - 1], dtype.i32),
+    )
+
+    def forward(s, streams, ids, inputs, token_map):
+        st = inputs.state(s.ids_state)
+        grams = ops.gather.ngram_ids(
+            ids,
+            st,
+            c.engram_pad,
+            mults,
+            primes,
+            offsets,
+            c.engram_heads,
+            token_map,
+        )
+        fetched = ops.gather.embed_concat(grams, s.table, table_rows)
+        kv = s.wkv(fetched)
+        key, value = ops.gather.split_cols(kv, c.streams * c.hidden)
+        key = rmsnorm_grouped_plus_one(key, s.k_weight, c.hidden, c.norm_eps)
+        query = rmsnorm_grouped_plus_one(streams, s.q_weight, c.hidden, c.norm_eps)
+        gated = ple_gate(key, query, value, c.streams)
+        return residual_add(gated, streams)
+
+    return module(s, forward)
+
+def clamped_swiglu(hidden, inter, w_dt, limit):
+    """Clamped SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+    s = struct(
+        gate = linear(hidden, inter, w_dt),
+        up = linear(hidden, inter, w_dt),
+        down = linear(inter, hidden, w_dt),
+    )
+
+    def forward(s, x, _ids = None, _streams = None, _following = None):
+        return s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x), limit = limit))
+
+    return module(s, forward)
+
+def routed_mlp(c, w_dt):
+    """Routed SwiGLU MoE block for the small V4 base (no shared expert)."""
+    s = struct(
+        router = linear(c.hidden, c.experts, w_dt),
+        bias = weight([c.experts], w_dt),
+        gate = expert_bank(c.experts, c.moe_inter, c.hidden, w_dt),
+        up = expert_bank(c.experts, c.moe_inter, c.hidden, w_dt),
+        down = expert_bank(c.experts, c.hidden, c.moe_inter, w_dt),
+    )
+
+    def forward(s, x, _ids = None, _streams = None, _following = None):
+        routes, weights = ops.linear.moe_route(
+            s.router(x),
+            c.experts,
+            c.top_k,
+            routing.sqrt_softplus(renormalize = c.renorm, scaling = c.scaling),
+            bias = s.bias,
+        )
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k)
+        up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k)
+        act = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
+        return ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), weights)
+
+    return module(s, forward)
+
+def moe_flash(c, experts, top_k, is_hash, gate_dt, up_dt, down_dt, shared_dt, single_pass = False):
+    """DeepSeekMoE block with hash or bias routing beside a clamped SwiGLU shared expert."""
+    s = struct(
+        router = linear(c.hidden, experts),
+        tid2eid = weight([c.vocab, top_k], dtype.i64) if is_hash else None,
+        bias = None if is_hash else weight([experts], dtype.f32),
+        gate_up = struct(
+            gate = expert_bank(experts, c.moe_inter, c.hidden, gate_dt),
+            up = expert_bank(experts, c.moe_inter, c.hidden, up_dt),
+        ),
+        down = expert_bank(experts, c.hidden, c.moe_inter, down_dt),
+        shared = clamped_swiglu(c.hidden, c.shared_inter, shared_dt, c.swiglu_limit),
+    )
+
+    def forward(s, x, ids, streams, following):
+        if s.bias != None:
+            hint = None
+            if (not single_pass and following != None and hasattr(following.mlp, "shared")
+                    and following.mlp.bias != None):
+                hx, _, _, _ = following.mlp_mix(streams)
+                hx = following.mlp_norm(hx)
+                hint = ops.linear.moe_route(
+                    following.mlp.router(hx),
+                    following.mlp.bias.shape[0],
+                    16,
+                    routing.predict(),
+                    bias = following.mlp.bias,
+                )[0]
+            routes, weights = ops.linear.moe_route(
+                s.router(x),
+                experts,
+                top_k,
+                routing.sqrt_softplus(renormalize = c.renorm, scaling = c.scaling),
+                bias = s.bias,
+                hint = hint,
+            )
+        else:
+            routes, weights = ops.linear.moe_route(
+                s.router(x),
+                experts,
+                top_k,
+                routing.hash(c.vocab, renormalize = c.renorm, scaling = c.scaling),
+                ids = ids,
+                table = s.tid2eid,
+            )
+        shared = s.shared(x)
+        if s.down.precision != s.down.dtype:
+            # DeepSeek's expert weighs its activations before its down leg
+            # quantizes them, and sums its routes and the shared expert in f32.
+            act = glu(
+                ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
+                gating.swiglu(),
+                up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
+                weights = weights,
+                limit = c.swiglu_limit,
+            )
+            return ops.linear.sum_add(ops.linear.indexed_matmul(act, s.down, routes, top_k), shared)
+        act = glu(
+            ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
+            gating.swiglu(),
+            up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
+            limit = c.swiglu_limit,
+        )
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), weights)
+        return residual_add(shared, routed)
+
+    return module(s, forward)
+
+def decoder_layer(
+        c,
+        attn_mod,
+        mlp_mod,
+        norm_dt,
+        dynamic_mix = True,
+        has_norms = True,
+        single_pass = False,
+        has_dspark = False,
+        engram_mod = None):
+    """Hyper-connected decoder layer: attention (LoRA-adapted), MLP, optional Engram."""
+    s = struct(
+        attn_mix = hc_mix(c, dynamic = dynamic_mix),
+        attn_norm = rmsnorm(c.hidden, norm_dt, eps = c.norm_eps) if has_norms else None,
+        mlp_norm = rmsnorm(c.hidden, norm_dt, eps = c.norm_eps) if has_norms else None,
+        attn = attn_mod,
+        mlp_mix = hc_mix(c, dynamic = dynamic_mix),
+        mlp = mlp_mod,
+        lora = residual_lora(c.hidden),
+        engram = engram_mod,
+    )
+
+    def forward(s, rows, streams, trail, following = None, narrow = False, replays = False):
+        x, post_mix, comb_mix, mix = s.attn_mix(streams, single_pass = single_pass, prev = trail.mix)
+        if s.attn_norm != None:
+            x = s.attn_norm(x)
+        o, x, selection = s.attn(x, rows, trail.selection, narrow = narrow, replays = replays)
+        if narrow and has_dspark:
+            # The streams are the trunk's lanes', not every lane's: they
+            # narrow with the rows explicitly.
+            replayed = ~fact.encode
+            streams = streams.on(replayed)
+            post_mix = post_mix.on(replayed)
+            comb_mix = comb_mix.on(replayed)
+            if mix != None:
+                mix = struct(mixes = mix.mixes.on(replayed), scale = mix.scale, base = mix.base)
+        o = s.lora(x, o)
+        if replays:
+            # The correction lands on every row it is read for: a replaying
+            # layer's, the decoder's (a DSpark deployment's trunk's).
+            if has_dspark:
+                o = o.on(~fact.switch("block_draft", "on"))
+            o = o.on(~fact.encode)
+        streams = hc_fold(o, streams, post_mix, comb_mix)
+
+        x, post_mix, comb_mix, mix = s.mlp_mix(streams, single_pass = single_pass, prev = mix)
+        if s.mlp_norm != None:
+            x = s.mlp_norm(x)
+        # The next layer's predicted experts, where the backend streams them.
+        f = s.mlp(x, rows.ids, streams, following if rows.inputs.route_hints() else None)
+        streams = hc_fold(f, streams, post_mix, comb_mix)
+        return streams, struct(mix = mix, selection = selection)
+
+    return module(s, forward)
+
+def mtp_head(c, window_dt):
+    """V4-Flash multi-token prediction draft head over trunk streams and logits."""
+    bf = dtype.bf16
+    s = struct(
+        enorm = rmsnorm(c.hidden, bf, eps = c.norm_eps),
+        hnorm = rmsnorm_head(c.hidden, bf, eps = c.norm_eps),
+        e_proj = linear(c.hidden, c.hidden, bf),
+        h_proj = linear(c.hidden, c.streams * c.hidden, bf),
+        block = decoder_layer(
+            c,
+            attention(
+                c,
+                q_dt = bf,
+                w_dt = bf,
+                norm_dt = bf,
+                window_dt = window_dt,
+                kv_width = c.kv_latent,
+                o_groups = c.o_groups,
+                theta = c.theta,
+                use_yarn = False,
+                q_head_norm = True,
+                ratio = None,
+                pool_mod = None,
+                pool_owner = False,
+                indexer_mod = None,
+                selection_mode = "none",
+            ),
+            moe_flash(
+                c,
+                experts = c.draft_experts,
+                top_k = c.top_k,
+                is_hash = False,
+                gate_dt = dtype.mxfp4,
+                up_dt = dtype.mxfp4,
+                down_dt = dtype.mxfp4,
+                shared_dt = bf,
+            ),
+            norm_dt = bf,
+        ),
+        hc_head = hc_head(c),
+        norm = rmsnorm(c.hidden, bf, eps = c.norm_eps),
+    )
+
+    def forward(s, embed_mod, head_mod, rows, streams, logits):
+        inputs = rows.inputs
+        drafted = inputs.on(fact.drafts)
+        plan = ops.attn.plan(drafted, c.heads, rows.kv_heads, c.head_dim, c.window)
+        hidden = ops.gather.rows(streams, inputs.readout_rows()).on(fact.drafts)
+        positions = rows.positions.on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
+
+        e = hc_expand(s.e_proj(s.enorm(embed_mod(token))), c.streams)
+        h = s.hnorm(hidden)
+        routes = ops.linear.group_routes(h, c.streams)
+        h = ops.linear.matmul_grouped(h, s.h_proj, routes, c.streams)
+        fused = residual_add(e, h)
+
+        draft_rows = struct(
+            inputs = drafted,
+            plan = plan,
+            positions = positions,
+            ids = token,
+            kv_heads = rows.kv_heads,
+            floor = None,
+            replay_plan = None,
+        )
+        out, _ = s.block(draft_rows, fused, struct(mix = None, selection = None))
+        y = s.norm(s.hc_head(out))
+        proposal = ops.linear.lm_head(ops.gather.rows(y, drafted.readout_rows()), head_mod)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal]))
+        draft_depth(1)
+
+    return module(s, forward)
+
+def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
+    """V4.1 DSpark block draft head (`mtp.*` in the release) and Markov readout."""
+    stages = [
+        decoder_layer(
+            c,
+            attention(
+                c,
+                q_dt = q_dt,
+                w_dt = w_dt,
+                norm_dt = None,
+                window_dt = window_dt,
+                kv_width = c.kv_latent,
+                o_groups = c.o_groups,
+                theta = c.theta,
+                use_yarn = False,
+                q_head_norm = False,
+                ratio = 0,
+                pool_mod = None,
+                pool_owner = False,
+                indexer_mod = None,
+                selection_mode = "none",
+                window_sink = c.window + c.dspark_block,
+            ),
+            moe_flash(
+                c,
+                experts = c.dspark_experts,
+                top_k = c.dspark_top_k,
+                is_hash = False,
+                gate_dt = banks_dt,
+                up_dt = banks_dt,
+                down_dt = banks_dt,
+                shared_dt = q_dt,
+                single_pass = True,
+            ),
+            norm_dt = None,
+            single_pass = True,
+            has_dspark = True,
+        )
+        for _ in range(c.dspark_stages)
+    ]
+    s = struct(
+        main_proj = linear(c.hidden * len(c.dspark_targets), c.hidden, q_dt),
+        main_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        stages = stages,
+        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        markov_embed = embed(c.vocab, c.dspark_rank),
+        markov_head = linear(c.dspark_rank, c.vocab),
+    )
+
+    def forward(s, embed_mod, head_mod, inputs, rows, taps, trunk_x):
+        # Each stage's window keys at the trunk's rows from the tapped inputs.
+        main = s.main_norm(s.main_proj(ops.gather.concat_cols(taps)))
+        for st in s.stages:
+            st.attn(main, rows, None, kv_only = True)
+
+        # Each row's lane's last key: a drafted block's rows read the window
+        # that ends at the block's last, however its rows are laid out.
+        ends = ops.attn.kv_ends(inputs.request_of_token(), inputs.kv(s.stages[0].attn.kv))
+
+        drafting = fact.switch("block_draft", "on")
+        drafted = inputs.on(drafting)
+        d_ids = drafted.tokens()
+        d_streams = hc_expand(embed_mod(d_ids), c.streams)
+        block_rows = struct(
+            inputs = drafted,
+            plan = None,
+            positions = drafted.positions(),
+            ids = d_ids,
+            kv_heads = rows.kv_heads,
+            floor = None,
+            replay_plan = None,
+            ends = ends.on(drafting),
+        )
+        trail = struct(mix = None, selection = None)
+        for st in s.stages:
+            d_streams, trail = st(block_rows, d_streams, trail)
+        if trail.mix != None:
+            dy, _, _ = hc_gates(
+                trail.mix.mixes,
+                d_streams,
+                trail.mix.scale,
+                trail.mix.base,
+                c.streams,
+                c.gate_eps,
+                c.alpha,
+                c.sinkhorn,
+            )
+        else:
+            dy, _ = ops.gather.split_cols(d_streams, c.hidden)
+
+        x = merge([s.norm(dy), trunk_x])
+        x = ops.gather.rows(x, inputs.readout_rows())
+        logits = ops.linear.lm_head(x, head_mod)
+
+        block_drafter(
+            logits,
+            rows = c.dspark_block,
+            mask_token = c.dspark_noise,
+            proposals_from = 0,
+        )
+        read = lambda v: ops.gather.rows(v, inputs.readout_rows()).on(drafting)
+        biased, picks = ops.sampling.markov_walk(
+            logits.on(drafting),
+            read(inputs.tokens()),
+            read(inputs.positions()),
+            read(ends),
+            s.markov_embed,
+            s.markov_head,
+            c.dspark_block,
+        )
+        output("mtp.logits", biased)
+        output("mtp.drafts", picks)
+        return merge([biased, logits.on(~drafting)])
+
+    return module(s, forward)
+
+# Root model: DeepSeek-V4 (Base, Flash, Pro) and V4.1-Flash (CSA2, Single-Pass
+# mHC, Engram, Causal Encoder-Decoder bounded replay, and DSpark).
+
+def model(c, deploy):
+    if deploy.kv == dtype.e4m3:
+        kv_cfg = struct(window = kv_rows.fp8_mla576, pool = kv_rows.fp8_mla576, keys = dtype.bf16)
+    elif deploy.kv == dtype.nvfp4:
+        kv_cfg = struct(window = kv_rows.mx8, pool = kv_rows.nv4, keys = kv_rows.fp4_keys)
+    else:
+        kv_cfg = struct(window = deploy.kv, pool = deploy.kv, keys = deploy.kv)
+
+    single_pass = c.variant == "v41"
+    decoder = c.decoder if single_pass else None
+    dspark_targets = c.dspark_targets if single_pass else []
+    kv_width = c.heads * c.head_dim if c.variant == "v4_base" else c.kv_latent
+    kvh = kv_width // c.head_dim
+
+    if c.variant == "v4_base":
+        if deploy.weights != [dtype.bf16] or deploy.drafter != None:
+            fail("{} does not ship {}".format(c.id, deploy))
+        w_dt = dtype.bf16
+
+        def base_layer(l):
+            ratio = c.pool[l]
+            pool_mod = (
+                kv_pool(state([tokens // ratio, c.head_dim], kv_cfg.pool), None, ratio, c.head_dim)
+                if ratio != None
+                else None
+            )
+            return decoder_layer(
+                c,
+                attention(
+                    c,
+                    q_dt = w_dt,
+                    w_dt = w_dt,
+                    norm_dt = w_dt,
+                    window_dt = kv_cfg.window,
+                    kv_width = kv_width,
+                    o_groups = 1,
+                    theta = c.theta,
+                    use_yarn = False,
+                    q_head_norm = True,
+                    ratio = ratio,
+                    pool_mod = pool_mod,
+                    pool_owner = ratio != None,
+                    indexer_mod = None,
+                    selection_mode = "none",
+                ),
+                clamped_swiglu(c.hidden, c.dense_inter, w_dt, c.swiglu_limit) if l < c.dense_layers else routed_mlp(c, w_dt),
+                norm_dt = w_dt,
+                dynamic_mix = False,
+                has_norms = False,
+            )
+
+        n_layers = deploy.layers or c.layers
+        s = struct(
+            embed = embed(c.vocab, c.hidden, w_dt),
+            head = None,
+            hc_head = None,
+            layers = [base_layer(l) for l in range(n_layers)],
+            replay = None,
+            final_norm = rmsnorm(c.hidden, w_dt, eps = c.norm_eps),
+            mtp = None,
+            token_map = None,
+            dspark = None,
+        )
+
+    elif c.variant == "v4_flash":
+        if deploy.weights == [dtype.bf16] and deploy.drafter == None:
+            w_dt, quant = dtype.bf16, None
+            banks_at = lambda l: (dtype.bf16, dtype.bf16, dtype.bf16)
+        elif deploy.weights == [dtype.bf16, dtype.mxfp4] and deploy.drafter in [None, "mtp"]:
+            w_dt, quant = dtype.bf16, None
+            banks_at = lambda l: (dtype.mxfp4, dtype.mxfp4, dtype.mxfp4)
+        elif deploy.weights == [dtype.fp8b128a8, dtype.mxfp4a8] and deploy.drafter == None:
+            w_dt, quant = dtype.bf16, dtype.fp8b128a8
+            banks_at = lambda l: (dtype.mxfp4a8, dtype.mxfp4a8, dtype.mxfp4a8)
+        elif deploy.weights == [dtype.e4m3tile128, dtype.mxfp4] and deploy.drafter == None:
+            w_dt, quant = dtype.bf16, dtype.e4m3tile128
+            banks_at = lambda l: (dtype.mxfp4, dtype.mxfp4, dtype.mxfp4)
+        elif ((deploy.weights == [dtype.u4g64, dtype.u2g64] and deploy.drafter == None)
+              or (deploy.weights == [dtype.u4g64, dtype.u2g64, dtype.mxfp4] and deploy.drafter == "mtp")):
+            w_dt, quant = dtype.u4g64, None
+            banks_at = lambda l: (dtype.u2g64 if l == c.layers - 1 else dtype.u2g32, dtype.u2g64, dtype.u2g64)
+        else:
+            fail("{} does not ship {}".format(c.id, deploy))
+
+        dense = compute(w_dt)
+        q_dt = quant if quant != None else w_dt
+
+        def flash_layer(l):
+            ratio = c.pool[l]
+            has_indexer = ratio == 4
+            pool_mod = None
+            if ratio != None:
+                entries = 2 * c.kv_latent if has_indexer else c.kv_latent
+                pool_mod = kv_pool(
+                    state([tokens // ratio, c.head_dim], kv_cfg.pool),
+                    pool_compressor(
+                        c.hidden,
+                        entries,
+                        c.kv_latent,
+                        w_dt,
+                        ratio,
+                        c.norm_eps,
+                        has_gate = True,
+                        has_ape = True,
+                    ),
+                    ratio,
+                    c.head_dim,
+                )
+            ix_mod = (
+                pool_indexer(
+                    c,
+                    q_dt = q_dt,
+                    w_dt = w_dt,
+                    keys = state([tokens // ratio, c.index_head_dim], kv_cfg.keys),
+                    ratio = ratio,
+                    owner = True,
+                    has_compressor = True,
+                )
+                if has_indexer
+                else None
+            )
+            gate_dt, up_dt, down_dt = banks_at(l)
+            return decoder_layer(
+                c,
+                attention(
+                    c,
+                    q_dt = q_dt,
+                    w_dt = w_dt,
+                    norm_dt = dense,
+                    window_dt = kv_cfg.window,
+                    kv_width = kv_width,
+                    o_groups = c.o_groups,
+                    theta = c.compress_theta if ratio != None else c.theta,
+                    use_yarn = ratio != None,
+                    q_head_norm = True,
+                    ratio = ratio,
+                    pool_mod = pool_mod,
+                    pool_owner = ratio != None,
+                    indexer_mod = ix_mod,
+                    selection_mode = "own" if has_indexer else "none",
+                ),
+                moe_flash(
+                    c,
+                    experts = c.experts,
+                    top_k = c.top_k,
+                    is_hash = l < c.num_hash_layers,
+                    gate_dt = gate_dt,
+                    up_dt = up_dt,
+                    down_dt = down_dt,
+                    shared_dt = q_dt,
+                ),
+                norm_dt = dense,
+            )
+
+        n_layers = deploy.layers or c.layers
+        s = struct(
+            embed = embed(c.vocab, c.hidden, w_dt),
+            head = linear(c.hidden, c.vocab, w_dt),
+            hc_head = hc_head(c),
+            layers = [flash_layer(l) for l in range(n_layers)],
+            replay = None,
+            final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+            mtp = mtp_head(c, kv_cfg.window) if deploy.drafter == "mtp" else None,
+            token_map = None,
+            dspark = None,
+        )
+
+    else:
+        table_dt = None
+        if deploy.weights == [dtype.u4g64] and deploy.drafter == None:
+            w_dt, quant, banks_dt = dtype.u4g64, None, dtype.u4g64
+        elif deploy.weights == [dtype.bf16, dtype.mxfp4] and deploy.drafter == None:
+            w_dt, quant, banks_dt = dtype.bf16, None, dtype.mxfp4
+        elif deploy.weights == [dtype.u4g64, dtype.mxfp4] and deploy.drafter in [None, "dspark"]:
+            w_dt, quant, banks_dt, table_dt = dtype.u4g64, None, dtype.mxfp4, dtype.mxfp8
+        elif (deploy.weights == [dtype.fp8b32a8g32, dtype.mxfp4a8g32]
+              and deploy.drafter in [None, "dspark"]):
+            w_dt, quant, banks_dt = dtype.bf16, dtype.fp8b32a8g32, dtype.mxfp4a8g32
+        else:
+            fail("{} does not ship {}".format(c.id, deploy))
+
+        dense = compute(w_dt)
+        q_dt = quant if quant != None else w_dt
+        has_dspark = deploy.drafter == "dspark"
+        n_layers = deploy.layers or c.layers
+        # Each KV source's pool, an entry every `ratio` positions, and its index
+        # keys: the layers after it up to the next source read them.
+        pools = {src_l: state([tokens // c.ratios[src_l], c.head_dim], kv_cfg.pool) for src_l in c.kv_sources if src_l < n_layers}
+        index_keys = {src_l: state([tokens // c.ratios[src_l], c.index_head_dim], kv_cfg.keys) for src_l in c.kv_sources if src_l < n_layers}
+
+        def v41_layer(l):
+            ratio = c.ratios[l]
+            if ratio == 0:
+                csa = "swa"
+            elif l in c.kv_sources:
+                csa = "full"
+            elif l in c.index_sources:
+                csa = "reindex"
+            else:
+                csa = "reuse"
+            kv_of = None
+            for src_l in c.kv_sources:
+                if src_l <= l and (kv_of == None or src_l > kv_of):
+                    kv_of = src_l
+            owner = kv_of == l
+            pool_mod = None
+            if ratio > 0:
+                if kv_of == None:
+                    fail("layer {} compresses at ratio {} but no KV source precedes it".format(l, ratio))
+                comp = (
+                    pool_compressor(
+                        c.hidden,
+                        c.kv_latent,
+                        c.kv_latent,
+                        None,
+                        ratio,
+                        c.norm_eps,
+                        has_gate = ratio > 1,
+                        has_ape = False,
+                    )
+                    if owner
+                    else None
+                )
+                pool_mod = kv_pool(pools[kv_of], comp, ratio, c.head_dim)
+            ix_mod = (
+                pool_indexer(
+                    c,
+                    q_dt = q_dt,
+                    w_dt = None,
+                    keys = index_keys[kv_of],
+                    ratio = ratio,
+                    owner = owner,
+                    has_compressor = False,
+                )
+                if csa in ["full", "reindex"]
+                else None
+            )
+            selection_mode = {"swa": "none", "full": "own", "reindex": "own", "reuse": "shared"}[csa]
+            engram_mod = (
+                engram_memory(c, l, table_dt or (dtype.mxfp8 if quant != None else dense), q_dt)
+                if l in c.engram_layers
+                else None
+            )
+            return decoder_layer(
+                c,
+                attention(
+                    c,
+                    q_dt = q_dt,
+                    w_dt = w_dt,
+                    norm_dt = None,
+                    window_dt = kv_cfg.window,
+                    kv_width = kv_width,
+                    o_groups = c.o_groups,
+                    theta = c.compress_theta if ratio > 0 else c.theta,
+                    use_yarn = ratio > 0,
+                    q_head_norm = False,
+                    ratio = ratio,
+                    pool_mod = pool_mod,
+                    pool_owner = owner,
+                    indexer_mod = ix_mod,
+                    selection_mode = selection_mode,
+                ),
+                moe_flash(
+                    c,
+                    experts = c.experts,
+                    top_k = c.top_k,
+                    is_hash = False,
+                    gate_dt = banks_dt,
+                    up_dt = banks_dt,
+                    down_dt = banks_dt,
+                    shared_dt = q_dt,
+                    single_pass = True,
+                ),
+                norm_dt = None,
+                single_pass = True,
+                has_dspark = has_dspark,
+                engram_mod = engram_mod,
+            )
+
+        s = struct(
+            embed = embed(c.vocab, c.hidden),
+            head = linear(c.hidden, c.vocab),
+            hc_head = None,
+            layers = [v41_layer(l) for l in range(n_layers)],
+            # The causal encoder-decoder's replay mark: where a lane's replay floor stands.
+            replay = state([1], dtype.i32) if decoder != None else None,
+            final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+            mtp = None,
+            token_map = weight([c.vocab], dtype.i64) if c.engram_layers else None,
+            dspark = dspark_head(c, w_dt, q_dt, banks_dt, kv_cfg.window) if has_dspark else None,
+        )
+
+    def forward(s, inputs):
+        def summed(streams):
+            y, rest = ops.gather.split_cols(streams, c.hidden)
+            for _ in range(1, c.streams - 1):
+                stream, rest = ops.gather.split_cols(rest, c.hidden)
+                y = residual_add(stream, y)
+            return residual_add(rest, y)
+
+        # A DSpark deployment's drafted blocks run its stages alone: the trunk
+        # runs every other lane, its plans and tokens theirs.
+        if s.dspark != None:
+            switch("block_draft", ["off", "on"])
+        trunk = inputs.on(~fact.switch("block_draft", "on")) if s.dspark != None else inputs
+        positions = inputs.positions()
+        plan = ops.attn.plan(trunk, c.heads, kvh, c.head_dim, c.window)
+        ids = inputs.tokens()
+        if s.dspark != None:
+            ids = ids.on(~fact.switch("block_draft", "on"))
+        streams = hc_expand(s.embed(ids), c.streams)
+        floor = None
+        replay_plan = None
+        if decoder != None:
+            skipped = fact.encode
+            enc_pos = positions.on(~fact.switch("block_draft", "on")) if s.dspark != None else positions
+            ops.attn.replay_floor(enc_pos.on(skipped), s.replay, True)
+            floor = ops.attn.replay_floor(enc_pos.on(~skipped), s.replay, False)
+            # The decoder's rows are its own classes': a plan of their own.
+            replayed = trunk.on(~fact.encode)
+            replay_plan = ops.attn.plan(replayed, c.heads, kvh, c.head_dim, c.window)
+        rows = struct(
+            inputs = inputs,
+            plan = plan,
+            positions = positions,
+            ids = ids,
+            kv_heads = kvh,
+            floor = floor,
+            replay_plan = replay_plan,
+        )
+
+        def block(l, layer, carried):
+            streams, trail, taps = carried
+            if layer.engram != None:
+                streams = layer.engram(streams, ids, inputs, s.token_map)
+            if s.dspark != None and l in dspark_targets:
+                # DSpark reads its target layers' inputs, the streams averaged.
+                taps = taps + [summed(streams) * f32(1.0 / c.streams)]
+            following = s.layers[l + 1] if l + 1 < len(s.layers) else None
+            decoding = decoder != None and l >= decoder
+            streams, trail = layer(
+                rows,
+                streams,
+                trail,
+                following = following,
+                narrow = decoder != None and l == decoder,
+                replays = decoding,
+            )
+            return streams, trail, taps
+
+        trail = struct(mix = None, selection = None)
+        taps = []
+        for l, layer in enumerate(s.layers):
+            streams, trail, taps = block(l, layer, (streams, trail, taps))
+
+        if s.hc_head != None:
+            y = s.hc_head(streams)
+        elif single_pass:
+            if trail.mix != None:
+                y, _, _ = hc_gates(
+                    trail.mix.mixes,
+                    streams,
+                    trail.mix.scale,
+                    trail.mix.base,
+                    c.streams,
+                    c.gate_eps,
+                    c.alpha,
+                    c.sinkhorn,
+                )
+            else:
+                y, _ = ops.gather.split_cols(streams, c.hidden)
+        else:
+            y = summed(streams)
+        x = s.final_norm(y)
+        if s.dspark != None:
+            logits = s.dspark(s.embed, s.head, inputs, rows, taps, x)
+        else:
+            x = ops.gather.rows(x, inputs.readout_rows())
+            logits = ops.linear.lm_head(x, s.head if s.head != None else s.embed)
+            if s.mtp != None:
+                s.mtp(s.embed, s.head, rows, streams, logits)
+        output("logits", logits)
+
+    return module(s, forward)
+
+# How a DeepSeek-V4 checkpoint is laid out. V4.1-Flash: its per-expert
+# release layout, or MLX's stacked one. V4-Flash, V4-Pro and the base: the
+# release layout (dense planes bf16, or fp8 beside `.scale` exponents), an
+# `--aux` artifact, mlx, transformers' deepseek-v3 or GGUF names; the flash
+# spellings share names, so a reading tells them apart.
+
+def checkpoints(m):
+    c = m.spec
+    affine = [dtype.u4g64, dtype.u8g64, dtype.u4g32, dtype.u2g32, dtype.u2g64, dtype.u2g128]
+
+    def one(w, name):
+        return struct(weight = w, names = [name], axis = None)
+
+    def many(w, axis, names):
+        return struct(weight = w, names = names, axis = axis)
+
+    def read_bank(reads, w, parts):
+        """A routed bank `[experts, rows, cols]` from one plane per expert, at
+        whatever representation the file stores them: bf16 rows are stacked,
+        MLX affine trios by the affine reader, and MXFP4 codes (`w.weight` nibble
+        pairs beside `w.scale` e8m0 exponents) with their exponents."""
+        rows, cols = w.shape[1], w.shape[2]
+        if w.dtype == dtype.mxfp4:
+            codes = []
+            scales = []
+            for part in parts:
+                stem = part[:-len(".weight")] if part.endswith(".weight") else part
+                scale = stem + ".scale"
+                if not has(scale):
+                    fail("`{}`: `{}` is read as MXFP4 codes, whose exponents are stored beside it as `{}`, and the checkpoint holds none".format(w.name, part, scale))
+                codes.append(src(part).transmute([1, rows, cols], encoding(dtype.mxfp4)))
+                scales.append(src(scale).transmute([1, rows, cols // 32], encoding(dtype.e8m0)))
+            reads.extend([
+                tensor(w.name, concat(0, codes), encoding(dtype.mxfp4)),
+                tensor(scales_name(w.name), concat(0, scales), encoding(dtype.e8m0), shape = scales_shape(w), scaling = w),
+            ])
+        elif w.dtype in affine:
+            reads.read_stack(w, [[part] for part in parts])
+        else:
+            reads.read_expr(w, concat(0, [src(part).transmute([1, rows, cols], encoding(w.dtype)) for part in parts]))
+
+    def layer_reads(w, n, reads):
+        for mix, tag in [(w.attn_mix, "attn_hc"), (w.mlp_mix, "ffn_hc")]:
+            reads.append(one(mix.scale, n(tag + ".scale")))
+            reads.append(one(mix.base, n(tag + ".base")))
+            if mix.dynamic != None:
+                reads.append(one(mix.dynamic, n(tag + ".fn")))
+        if w.attn_norm != None:
+            reads.append(one(w.attn_norm.w, n("attn_norm.weight")))
+        if w.mlp_norm != None:
+            reads.append(one(w.mlp_norm.w, n("ffn_norm.weight")))
+        at = w.attn
+        reads.append(one(at.q_down, n("attn.wq_a.weight")))
+        reads.append(one(at.q_norm.w, n("attn.q_norm.weight")))
+        reads.append(one(at.q_up, n("attn.wq_b.weight")))
+        reads.append(one(at.kv_down, n("attn.wkv.weight")))
+        reads.append(one(at.kv_norm.w, n("attn.kv_norm.weight")))
+        reads.append(one(at.o_down, n("attn.wo_a.weight")))
+        reads.append(one(at.o_up, n("attn.wo_b.weight")))
+        reads.append(one(at.sink, n("attn.attn_sink")))
+        if at.pool != None and at.pool.compressor != None:
+            comp = at.pool.compressor
+            reads.append(one(comp.wkv, n("attn.compressor.wkv.weight")))
+            if comp.wgate != None:
+                reads.append(one(comp.wgate, n("attn.compressor.wgate.weight")))
+            if comp.ape != None:
+                reads.append(one(comp.ape, n("attn.compressor.ape")))
+            reads.append(one(comp.norm.w, n("attn.compressor.norm.weight")))
+        ix = at.indexer
+        if ix != None:
+            reads.append(one(ix.wq_b, n("attn.indexer.wq_b.weight")))
+            reads.append(one(ix.weights_proj, n("attn.indexer.weights_proj.weight")))
+            if ix.compressor != None:
+                comp = ix.compressor
+                reads.append(one(comp.wkv, n("attn.indexer.compressor.wkv.weight")))
+                if comp.wgate != None:
+                    reads.append(one(comp.wgate, n("attn.indexer.compressor.wgate.weight")))
+                if comp.ape != None:
+                    reads.append(one(comp.ape, n("attn.indexer.compressor.ape")))
+                reads.append(one(comp.norm.w, n("attn.indexer.compressor.norm.weight")))
+        f = w.mlp
+        if hasattr(f, "shared"):
+            reads.append(one(f.router, n("ffn.gate.weight")))
+            if f.tid2eid != None:
+                reads.append(one(f.tid2eid, n("ffn.gate.tid2eid")))
+            else:
+                reads.append(one(f.bias, n("ffn.gate.e_score_correction_bias")))
+            reads.append(one(f.gate_up.gate, n("ffn.switch_mlp.gate_proj.weight")))
+            reads.append(one(f.gate_up.up, n("ffn.switch_mlp.up_proj.weight")))
+            reads.append(one(f.down, n("ffn.switch_mlp.down_proj.weight")))
+            reads.append(one(f.shared.gate, n("ffn.shared_experts.gate_proj.weight")))
+            reads.append(one(f.shared.up, n("ffn.shared_experts.up_proj.weight")))
+            reads.append(one(f.shared.down, n("ffn.shared_experts.down_proj.weight")))
+
+    def mlx_reads(m):
+        reads = [one(m.embed, "model.embed_tokens.weight")]
+        if m.head != None:
+            reads.append(one(m.head, "lm_head.weight"))
+        reads.append(one(m.final_norm.w, "model.norm.weight"))
+        if m.hc_head != None:
+            reads.append(one(m.hc_head.base, "model.hc_head.base"))
+            reads.append(one(m.hc_head.dynamic, "model.hc_head.fn"))
+            reads.append(one(m.hc_head.scale, "model.hc_head.scale"))
+        for l, w in enumerate(m.layers):
+            layer_reads(w, lambda s: "model.layers.{}.{}".format(l, s), reads)
+        if m.mtp != None:
+            mtp = m.mtp
+            reads.append(one(mtp.enorm.w, "aux.enorm.weight"))
+            reads.append(one(mtp.hnorm.w, "aux.hnorm.weight"))
+            reads.append(one(mtp.e_proj, "aux.e_proj.weight"))
+            reads.append(many(mtp.h_proj, 0, ["aux.h_proj.weight"] * c.streams))
+            layer_reads(mtp.block, lambda s: "aux.decoder." + s, reads)
+            reads.append(one(mtp.hc_head.base, "aux.hc_head.base"))
+            reads.append(one(mtp.hc_head.dynamic, "aux.hc_head.fn"))
+            reads.append(one(mtp.hc_head.scale, "aux.hc_head.scale"))
+            reads.append(one(mtp.norm.w, "aux.norm.weight"))
+        return reads
+
+    def concat_expr(w, axis, names):
+        parts = [
+            src(name).transmute([-1, -1, c.hidden], encoding(w.dtype)) if len(w.shape) == 3 else src(name)
+            for name in names
+        ]
+        return concat(axis, parts)
+
+    def land(reads, r):
+        if r.axis == None:
+            reads.read(r.weight, r.names[0])
+        elif r.weight.dtype in affine:
+            reads.read_concat(r.weight, r.names)
+        else:
+            reads.read_expr(r.weight, concat_expr(r.weight, r.axis, r.names))
+
+    def flash_mlx(reads, m):
+        for r in mlx_reads(m):
+            land(reads, r)
+
+    def own_with_aux(reads, m):
+        if m.mtp == None:
+            fail("this row declares no draft head, so there is no overlay to land on an artifact")
+        for r in mlx_reads(m):
+            if all([name.startswith("aux.") for name in r.names]):
+                land(reads, r)
+            else:
+                reads.read_own(r.weight)
+
+    def compressor_reads(reads, comp, at):
+        reads.read(comp.wkv, at + ".wkv.weight")
+        if comp.wgate != None:
+            reads.read(comp.wgate, at + ".wgate.weight")
+        if comp.ape != None:
+            reads.read(comp.ape, at + ".ape")
+        reads.read(comp.norm.w, at + ".norm.weight")
+
+    def head_reads(reads, h, at):
+        reads.read(h.base, at + "hc_head_base")
+        reads.read(h.dynamic, at + "hc_head_fn")
+        reads.read(h.scale, at + "hc_head_scale")
+
+    def release_layer(reads, w, at):
+        n = lambda s: at + s
+        for mix, tag in [(w.attn_mix, "attn"), (w.mlp_mix, "ffn")]:
+            reads.read(mix.scale, n("hc_{}_scale".format(tag)))
+            reads.read(mix.base, n("hc_{}_base".format(tag)))
+            if mix.dynamic != None:
+                reads.read(mix.dynamic, n("hc_{}_fn".format(tag)))
+        if w.attn_norm != None:
+            reads.read(w.attn_norm.w, n("attn_norm.weight"))
+        if w.mlp_norm != None:
+            reads.read(w.mlp_norm.w, n("ffn_norm.weight"))
+        a = w.attn
+        reads.read(a.q_down, n("attn.wq_a.weight"))
+        reads.read(a.q_norm.w, n("attn.q_norm.weight"))
+        reads.read(a.q_up, n("attn.wq_b.weight"))
+        reads.read(a.kv_down, n("attn.wkv.weight"))
+        reads.read(a.kv_norm.w, n("attn.kv_norm.weight"))
+        reads.read(a.o_down, n("attn.wo_a.weight"))
+        reads.read(a.o_up, n("attn.wo_b.weight"))
+        reads.read(a.sink, n("attn.attn_sink"))
+        if a.pool != None and a.pool.compressor != None:
+            compressor_reads(reads, a.pool.compressor, n("attn.compressor"))
+        ix = a.indexer
+        if ix != None:
+            reads.read(ix.wq_b, n("attn.indexer.wq_b.weight"))
+            reads.read(ix.weights_proj, n("attn.indexer.weights_proj.weight"))
+            if ix.compressor != None:
+                compressor_reads(reads, ix.compressor, n("attn.indexer.compressor"))
+        f = w.mlp
+        if not hasattr(f, "shared"):
+            fail("the release layout holds DeepSeekMoE blocks only")
+        reads.read(f.router, n("ffn.gate.weight"))
+        if f.tid2eid != None:
+            reads.read(f.tid2eid, n("ffn.gate.tid2eid"))
+        else:
+            reads.read(f.bias, n("ffn.gate.bias"))
+        num_experts = f.down.shape[0]
+        expert = lambda e, leg: n("ffn.experts.{}.{}.weight".format(e, leg))
+        read_bank(reads, f.gate_up.gate, [expert(e, "w1") for e in range(num_experts)])
+        read_bank(reads, f.gate_up.up, [expert(e, "w3") for e in range(num_experts)])
+        read_bank(reads, f.down, [expert(e, "w2") for e in range(num_experts)])
+        reads.read(f.shared.gate, n("ffn.shared_experts.w1.weight"))
+        reads.read(f.shared.up, n("ffn.shared_experts.w3.weight"))
+        reads.read(f.shared.down, n("ffn.shared_experts.w2.weight"))
+
+    def release(reads, m):
+        reads.read(m.embed, "embed.weight")
+        if m.head != None:
+            reads.read(m.head, "head.weight")
+        reads.read(m.final_norm.w, "norm.weight")
+        if m.hc_head != None:
+            head_reads(reads, m.hc_head, "")
+        for l, w in enumerate(m.layers):
+            release_layer(reads, w, "layers.{}.".format(l))
+        if m.mtp != None:
+            mtp = m.mtp
+            if not has("mtp.0.e_proj.weight"):
+                fail("this deployment declares a draft head, and the checkpoint holds no `mtp.0.`")
+            reads.read(mtp.enorm.w, "mtp.0.enorm.weight")
+            reads.read(mtp.hnorm.w, "mtp.0.hnorm.weight")
+            reads.read(mtp.e_proj, "mtp.0.e_proj.weight")
+            # one projection the hyper-connection streams share, read once a stream
+            reads.read_expr(mtp.h_proj, concat(0, [src("mtp.0.h_proj.weight")] * c.streams))
+            release_layer(reads, mtp.block, "mtp.0.")
+            head_reads(reads, mtp.hc_head, "mtp.0.")
+            reads.read(mtp.norm.w, "mtp.0.norm.weight")
+
+    def v41_block(reads, w, n, mlx, bank = read_bank):
+        at = w.attn
+        for mix, tag in [(w.attn_mix, "attn"), (w.mlp_mix, "ffn")]:
+            name = lambda plane: n("{}_hc.{}".format(tag, plane)) if mlx else n("hc_{}_{}".format(tag, plane))
+            reads.read(mix.scale, name("scale"))
+            reads.read(mix.base, name("base"))
+            if mix.dynamic != None:
+                reads.read(mix.dynamic, name("fn"))
+        if w.attn_norm != None:
+            reads.read(w.attn_norm.w, n("attn_norm.weight"))
+        if w.mlp_norm != None:
+            reads.read(w.mlp_norm.w, n("ffn_norm.weight"))
+
+        reads.read(at.q_down, n("attn.wq_a.weight"))
+        reads.read(at.q_norm.w, n("attn.q_norm.weight"))
+        reads.read(at.q_up, n("attn.wq_b.weight"))
+        reads.read(at.kv_down, n("attn.wkv.weight"))
+        reads.read(at.kv_norm.w, n("attn.kv_norm.weight"))
+        reads.read(at.o_down, n("attn.wo_a.weight"))
+        reads.read(at.o_up, n("attn.wo_b.weight"))
+        reads.read(at.sink, n("attn.attn_sink"))
+
+        if at.pool != None and at.pool.compressor != None:
+            comp = at.pool.compressor
+            reads.read(comp.wkv, n("attn.compressor.wkv.weight"))
+            if comp.wgate != None:
+                reads.read(comp.wgate, n("attn.compressor.wgate.weight"))
+            reads.read(comp.norm.w, n("attn.compressor.norm.weight"))
+        ix = at.indexer
+        if ix != None:
+            reads.read(ix.wq_b, n("attn.indexer.wq_b.weight"))
+            reads.read(ix.weights_proj, n("attn.indexer.weights_proj.weight"))
+            if ix.wk != None:
+                reads.read(ix.wk, n("attn.indexer.wk.weight"))
+                reads.read(ix.k_norm.w, n("attn.indexer.k_norm.weight"))
+
+        f = w.mlp
+        if not hasattr(f, "shared"):
+            fail("every V4.1 layer is a DeepSeekMoE block")
+        reads.read(f.router, n("ffn.gate.weight"))
+        if f.bias == None:
+            fail("V4.1 routes by bias-corrected scores on every layer")
+        reads.read(f.bias, n("ffn.gate.e_score_correction_bias" if mlx else "ffn.gate.bias"))
+        num_experts = f.down.shape[0]
+        expert = lambda e, leg: n("ffn.experts.{}.{}.weight".format(e, leg))
+        if mlx:
+            reads.read(f.gate_up.gate, n("ffn.switch_mlp.gate_proj.weight"))
+            reads.read(f.gate_up.up, n("ffn.switch_mlp.up_proj.weight"))
+            reads.read(f.down, n("ffn.switch_mlp.down_proj.weight"))
+        else:
+            bank(reads, f.gate_up.gate, [expert(e, "w1") for e in range(num_experts)])
+            bank(reads, f.gate_up.up, [expert(e, "w3") for e in range(num_experts)])
+            bank(reads, f.down, [expert(e, "w2") for e in range(num_experts)])
+        reads.read(f.shared.gate, n("ffn.shared_experts.gate_proj.weight" if mlx else "ffn.shared_experts.w1.weight"))
+        reads.read(f.shared.up, n("ffn.shared_experts.up_proj.weight" if mlx else "ffn.shared_experts.w3.weight"))
+        reads.read(f.shared.down, n("ffn.shared_experts.down_proj.weight" if mlx else "ffn.shared_experts.w2.weight"))
+
+        if w.engram != None:
+            e = w.engram
+            reads.read(e.table, n("engram.embed.weight"))
+            reads.read(e.wkv, n("engram.wkv.weight"))
+            # The gate's normalisations carry `weight + 1`.
+            reads.read_over(e.q_weight, n("engram.q_weight"), lambda x: x.bias(-1.0))
+            reads.read_over(e.k_weight, n("engram.k_weight"), lambda x: x.bias(-1.0))
+
+    def owned(reads):
+        """`reads` for the planes an artifact already holds: each weight as the
+        artifact lays it, whatever the release named it."""
+        legs = {}
+
+        def own(w, name = None, over = None):
+            # The join a weight is a leg of, if any.
+            j = joined(w.name)
+            if j == None:
+                reads.read_own(w)
+                return
+            # A joined weight's legs are held once, as the join.
+            legs[w.name] = w
+            if all([leg in legs for leg in j.legs]):
+                reads.read_own(join([legs[leg] for leg in j.legs], j.name, axis = j.axis))
+
+        return struct(read = own, read_over = own)
+
+    def read_v41(reads, m, mlx, onto = False):
+        # Onto an artifact, the trunk is the artifact's own and only the head
+        # is read (from its overlay).
+        trunk = owned(reads) if onto else reads
+        bank = (lambda r, w, parts: r.read(w)) if onto else read_bank
+        trunk.read(m.embed, "model.embed_tokens.weight" if mlx else "embed.weight")
+        if m.head != None:
+            trunk.read(m.head, "lm_head.weight" if mlx else "head.weight")
+        trunk.read(m.final_norm.w, "model.norm.weight" if mlx else "norm.weight")
+        if m.token_map != None:
+            if not onto and not has("engram.token_map"):
+                fail("`{}`: Engram hashes tokenizer-compressed ids, and this checkpoint carries no `engram.token_map`; write it beside the weights first (bench/engram_token_map.py in pie-project/benchmarks builds it)".format(m.token_map.name))
+            trunk.read(m.token_map, "engram.token_map")
+
+        for l, w in enumerate(m.layers):
+            v41_block(trunk, w, lambda s: ("model.layers.{}.{}" if mlx else "layers.{}.{}").format(l, s), mlx, bank)
+
+        ds = m.dspark
+        if ds != None:
+            if mlx:
+                fail("the DSpark head is read from DeepSeek's release only")
+            # The head in the release itself, or overlaid onto an artifact
+            # (`--aux`, its planes under `aux.`).
+            mtp = "mtp" if has("mtp.0.main_proj.weight") else "aux.mtp"
+            if not has(mtp + ".0.main_proj.weight"):
+                fail("this deployment declares a DSpark head, and the checkpoint holds no `mtp.0.main_proj`")
+            reads.read(ds.main_proj, mtp + ".0.main_proj.weight")
+            reads.read(ds.main_norm.w, mtp + ".0.main_norm.weight")
+            for st_idx, w in enumerate(ds.stages):
+                v41_block(reads, w, lambda name: "{}.{}.{}".format(mtp, st_idx, name), False)
+            last = len(ds.stages) - 1
+            reads.read(ds.norm.w, "{}.{}.norm.weight".format(mtp, last))
+            reads.read(ds.markov_embed, "{}.{}.markov_head.embed.weight".format(mtp, last))
+            reads.read(ds.markov_head, "{}.{}.markov_head.head.weight".format(mtp, last))
+
+    def v41_mlx(reads, m):
+        if not has("model.layers.0.ffn.switch_mlp.gate_proj.weight"):
+            fail("no stacked MLX V4.1 expert bank in model.layers")
+        read_v41(reads, m, True)
+
+    def huggingface(reads, m):
+        if m.mtp != None:
+            fail("this deployment declares a draft head, which only the flash mlx reading (with an `--aux` overlay) lands")
+        reads.read(m.embed, "model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.norm.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda s: "model.layers.{}.{}".format(l, s)
+            at = w.attn
+            reads.read(w.attn_mix.scale, n("hc_attn_scale"))
+            reads.read(w.attn_mix.base, n("hc_attn_base"))
+            reads.read(w.mlp_mix.scale, n("hc_mlp_scale"))
+            reads.read(w.mlp_mix.base, n("hc_mlp_base"))
+            reads.read(at.q_down, n("self_attn.q_a_proj.weight"))
+            reads.read(at.q_norm.w, n("self_attn.q_a_layernorm.weight"))
+            reads.read(at.q_up, n("self_attn.q_b_proj.weight"))
+            reads.read(at.kv_down, n("self_attn.kv_a_proj_with_mqa.weight"))
+            reads.read(at.kv_norm.w, n("self_attn.kv_a_layernorm.weight"))
+            reads.read(at.o_down, n("self_attn.o_a_proj.weight"))
+            reads.read(at.o_up, n("self_attn.o_b_proj.weight"))
+            reads.read(at.sink, n("self_attn.sinks"))
+            f = w.mlp
+            if not hasattr(f, "router"):
+                reads.read(f.gate, n("mlp.gate_proj.weight"))
+                reads.read(f.up, n("mlp.up_proj.weight"))
+                reads.read(f.down, n("mlp.down_proj.weight"))
+            elif not hasattr(f, "shared"):
+                num_experts = f.down.shape[0]
+                reads.read(f.router, n("mlp.gate.weight"))
+                reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
+                for leg, half in [(f.gate, "gate_proj"), (f.up, "up_proj")]:
+                    reads.read_expr(leg, concat(0, [
+                        src(n("mlp.experts.{}.{}.weight".format(e, half))).transmute(
+                            [1, leg.shape[1], leg.shape[2]],
+                            encoding(leg.dtype),
+                        )
+                        for e in range(num_experts)
+                    ]))
+                reads.read_expr(f.down, concat(0, [
+                    src(n("mlp.experts.{}.down_proj.weight".format(e))).transmute(
+                        [1, f.down.shape[1], f.down.shape[2]],
+                        encoding(f.down.dtype),
+                    )
+                    for e in range(num_experts)
+                ]))
+            else:
+                fail("a flash deployment cannot read the deepseek-v3 huggingface layout; its artifact is the mlx one (`model.hc_head.base`)")
+
+    def gguf(reads, m):
+        if m.mtp != None:
+            fail("this deployment declares a draft head and no gguf spelling of one is settled")
+        reads.read(m.embed, "token_embd.weight")
+        reads.read(m.final_norm.w, "output_norm.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda s: "blk.{}.{}".format(l, s)
+            at = w.attn
+            reads.read(w.attn_mix.scale, n("hc_attn_scale.weight"))
+            reads.read(w.attn_mix.base, n("hc_attn_base.weight"))
+            reads.read(w.mlp_mix.scale, n("hc_mlp_scale.weight"))
+            reads.read(w.mlp_mix.base, n("hc_mlp_base.weight"))
+            reads.read(at.q_down, n("attn_q_a.weight"))
+            reads.read(at.q_norm.w, n("attn_q_a_norm.weight"))
+            reads.read(at.q_up, n("attn_q_b.weight"))
+            reads.read(at.kv_down, n("attn_kv_a_mqa.weight"))
+            reads.read(at.kv_norm.w, n("attn_kv_a_norm.weight"))
+            reads.read(at.o_down, n("attn_o_a.weight"))
+            reads.read(at.o_up, n("attn_o_b.weight"))
+            reads.read(at.sink, n("attn_sinks"))
+            f = w.mlp
+            if not hasattr(f, "router"):
+                reads.read(f.gate, n("ffn_gate.weight"))
+                reads.read(f.up, n("ffn_up.weight"))
+                reads.read(f.down, n("ffn_down.weight"))
+            elif not hasattr(f, "shared"):
+                reads.read(f.router, n("ffn_gate_inp.weight"))
+                reads.read(f.bias, n("exp_probs_b.bias"))
+                reads.read(f.gate, n("ffn_gate_exps.weight"))
+                reads.read(f.up, n("ffn_up_exps.weight"))
+                reads.read(f.down, n("ffn_down_exps.weight"))
+            else:
+                fail("a flash deployment has no gguf layout")
+
+    if c.variant == "v41":
+        return [
+            checkpoint(
+                "hf",
+                map = [],
+                recognizes = lambda chk: has("embed.weight"),
+                extra = lambda reads, m: read_v41(reads, m, False),
+            ),
+            checkpoint(
+                "mlx",
+                map = [],
+                recognizes = lambda chk: has("model.layers.0.ffn.switch_mlp.gate_proj.weight"),
+                extra = v41_mlx,
+            ),
+            # An artifact with DSpark's head overlaid (`pie model import --aux`).
+            checkpoint(
+                "hf",
+                map = [],
+                recognizes = lambda chk: has("aux.mtp.0.main_proj.weight") and not has("embed.weight"),
+                extra = lambda reads, m: read_v41(reads, m, False, onto = True),
+            ),
+        ]
+    return [
+        checkpoint(
+            "hf",
+            map = [],
+            recognizes = lambda chk: has("embed.weight"),
+            extra = release,
+        ),
+        checkpoint("hf", map = [], extra = own_with_aux),
+        checkpoint("mlx", map = [], extra = flash_mlx),
+        checkpoint("hf", map = [], extra = huggingface),
+        checkpoint("gguf", map = [], recognizes = lambda chk: has("token_embd.weight"), extra = gguf),
+    ]

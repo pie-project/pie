@@ -24,7 +24,7 @@ use starlark_derive::{starlark_module, starlark_value};
 
 use crate::star::values::DtypeValue;
 use checkpoint::contract::{Expr, TensorContract, TensorType};
-use checkpoint::types::Encoding;
+use checkpoint::types::{Encoding, RepackLayout};
 
 /// One read a format states.
 pub(crate) enum Read {
@@ -262,7 +262,52 @@ fn expr_methods(builder: &mut MethodsBuilder) {
             strides[k] = strides[k + 1] * shape[k + 1];
         }
         let out: Vec<i64> = axes.iter().map(|&a| shape[a as usize]).collect();
+        // Fast O(1)-AST path for memory-order-preserving axis shuffles (e.g.
+        // `[C, 3, 3, 1]` -> `[C, 1, 3, 3]`): only size-1 axes move, no flip.
+        if flip.is_empty() {
+            let non_unit_order = axes.iter().map(|&a| a as usize).filter(|&a| shape[a] > 1);
+            let is_identity = non_unit_order
+                .clone()
+                .zip(non_unit_order.skip(1))
+                .all(|(a, b)| a < b);
+            if is_identity {
+                if out == shape {
+                    return Ok(this.clone());
+                }
+                return Ok(ExprValue(
+                    this.0
+                        .clone()
+                        .transmute(TensorType::new(out, encoding.0.clone())),
+                ));
+            }
+        }
         let total: i64 = shape.iter().product();
+        // Fast O(1)-AST path for large 2D matrix transposes (and `[1, R, C] -> [1, C, R]`)
+        // on dense raw encodings: uses `RepackLayout::Transposed` instead of
+        // materializing a huge `R * C` element-index gather table. Small transposes
+        // stay byte-run `Gather` so raw HF checkpoints boot directly without requiring
+        // an offline `.zt` repack.
+        if flip.is_empty() && matches!(encoding.0, Encoding::Raw(_)) && total > 1_048_576 {
+            if rank == 2 && axes == [1, 0] {
+                return Ok(ExprValue(this.0.clone().repack(
+                    RepackLayout::Transposed,
+                    TensorType::new(vec![shape[1], shape[0]], encoding.0.clone()),
+                )));
+            }
+            if rank == 3 && shape[0] == 1 && axes == [0, 2, 1] {
+                let enc = encoding.0.clone();
+                return Ok(ExprValue(
+                    this.0
+                        .clone()
+                        .transmute(TensorType::new(vec![shape[1], shape[2]], enc.clone()))
+                        .repack(
+                            RepackLayout::Transposed,
+                            TensorType::new(vec![shape[2], shape[1]], enc.clone()),
+                        )
+                        .transmute(TensorType::new(vec![1, shape[2], shape[1]], enc)),
+                ));
+            }
+        }
         let mut indices = Vec::with_capacity(usize::try_from(total)?);
         let mut at = vec![0i64; rank];
         for _ in 0..total {
@@ -429,10 +474,13 @@ thread_local! {
     /// The weights the compiler lays out tiled for the deployment being read.
     pub(crate) static TILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The cuts the compiler inferred for the deployment being read.
-    pub(crate) static CUTS: RefCell<Vec<(String, crate::Shard)>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static CUTS: RefCell<Vec<(String, crate::Split)>> = const { RefCell::new(Vec::new()) };
     /// Set while a deployment's formats are recognized without its lowering
     /// (`Package::may_read`): whether anything read the lowering.
     pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Set whenever `joined(...)` is queried during an import probe so the
+    /// caller knows whether the lowering's join list could affect source lookups.
+    pub(crate) static JOINED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A read of the deployment's lowering: noted where a recognition runs
@@ -448,13 +496,13 @@ fn lowering_read() {
 /// `w` as the deployment being read cuts it: as it states, else as the
 /// compiler inferred, else whole.
 pub(crate) fn resolved(mut w: Weight) -> Weight {
-    if w.shard == crate::Shard::Inferred {
+    if w.shard == crate::Split::Inferred {
         lowering_read();
         w.shard = CUTS.with(|cuts| {
             cuts.borrow()
                 .iter()
                 .find(|(name, _)| *name == w.name)
-                .map_or(crate::Shard::Replicated, |(_, cut)| cut.clone())
+                .map_or(crate::Split::Replicated, |(_, cut)| cut.clone())
         });
     }
     w
@@ -639,26 +687,45 @@ impl<'v> StarlarkValue<'v> for StatedValue {}
 
 #[starlark_module]
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
-    /// A format named `name`: `read(reads)` states what lands where, and
-    /// `recognizes(checkpoint)`, if given, tells a checkpoint of it apart
-    /// (without one, reading is the test); `states` is what a checkpoint of
-    /// it states of the model.
-    fn format<'v>(
+    /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
+    /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
+    /// paths via `//pie/codec.poem`'s `mapped`, optionally guarded by
+    /// `recognizes(checkpoint)`, asserting `states` (a list of `config`/
+    /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
+    /// optionally calling `extra(reads, m)` for bespoke tails.
+    fn checkpoint<'v>(
         #[starlark(require = pos)] name: &str,
-        #[starlark(require = named)] read: Value<'v>,
+        #[starlark(require = named, default = UnpackList::default())] map: UnpackList<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] recognizes: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = UnpackList::default())] states: UnpackList<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] states: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] extra: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = "refuse")] quantized: &str,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
+        if !matches!(name, "hf" | "gguf" | "mlx") {
+            anyhow::bail!(
+                "checkpoint format kind must be \"hf\", \"gguf\", or \"mlx\", not {name:?}"
+            );
+        }
         let recognizes = match recognizes {
+            NoneOr::Other(f) => f,
+            NoneOr::None => Value::new_none(),
+        };
+        let states = match states {
+            NoneOr::Other(v) => v,
+            NoneOr::None => Value::new_none(),
+        };
+        let extra = match extra {
             NoneOr::Other(f) => f,
             NoneOr::None => Value::new_none(),
         };
         Ok(heap.alloc(AllocStruct([
             ("name", heap.alloc(name)),
-            ("read", read),
+            ("map", heap.alloc(map.items)),
             ("recognizes", recognizes),
-            ("states", heap.alloc(states.items)),
+            ("states", states),
+            ("extra", extra),
+            ("quantized", heap.alloc(quantized)),
         ])))
     }
 
@@ -697,6 +764,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         lowering_read();
+        JOINED_READ.with(|j| j.set(true));
         Ok(JOINS.with(|joins| {
             joins
                 .borrow()
@@ -723,13 +791,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         let legs = legs
             .items
             .iter()
-            .map(|leg| {
-                leg.downcast_ref::<crate::star::values::WeightValue>()
-                    .map(|w| resolved(w.0.clone()))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("a join's leg is a weight, not {}", leg.get_type())
-                    })
-            })
+            .map(|leg| crate::star::values::weight(*leg).map(resolved))
             .collect::<anyhow::Result<Vec<_>>>()?;
         crate::Weight::joined_along(name, &legs, Some(axis))
             .map(crate::star::values::WeightValue)

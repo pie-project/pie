@@ -7,8 +7,8 @@ use poem_ir::{Dtype, Platform, canon};
 
 const ID: &str = "llama31-8b";
 
-fn traced(forward: &str) -> poem_ir::Trace {
-    replacing(ID, "forward", forward)
+fn traced(replacement: &str) -> poem_ir::Trace {
+    replacing(ID, "model", replacement)
         .unwrap_or_else(|why| panic!("{why}"))
         .trace(ID, &one_rank(Dtype::Bf16, Dtype::Bf16), ID, Platform::Cuda)
         .unwrap_or_else(|why| panic!("{why:#}"))
@@ -17,53 +17,60 @@ fn traced(forward: &str) -> poem_ir::Trace {
 /// Llama 3's forward with its dispatch written by hand, its attention plans
 /// made after the embedding rather than before it.
 const PLANS_LATER: &str = r#"
-def forward(m, inputs):
-    ([input_d], input_p) = inputs.partition([fact.single_token()])
-    mask = inputs.mask()
-    positions = inputs.positions()
-    scaling = rope_scaling({
-        "rope_type": "llama3",
-        "factor": m.rope.factor,
-        "low_freq_factor": m.rope.low_freq_factor,
-        "high_freq_factor": m.rope.high_freq_factor,
-        "original_max_position_embeddings": m.rope.original_max_position,
-    })
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
-    plans = struct(
-        p = ops.attn.plan_prefill(input_p, m.q_heads, m.kv_heads, m.head_dim, None),
-        d = ops.attn.plan_decode(input_d, m.q_heads, m.kv_heads, m.head_dim, None),
-    )
-    routes = inputs.adapter_routes()
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", _rmsnorm = "rmsnorm")
 
-    def block(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, m.eps)
-        o = attention_by_hand(x, inputs, m, plans, mask, positions, scaling, w)
-        adapted = fact.has(fact.Adapter)
-        o = ops.linear.lora_correct(x.on(adapted), w.lora_a, w.lora_b, routes, o.on(adapted))
-        y = ops.elemwise.residual_add(o, y)
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, m.eps)
-        f = ops.linear.matmul(ops.linear.glu(ops.linear.matmul(x, w.gate), gating.swiglu(), up = ops.linear.matmul(x, w.up)), w.down)
-        return ops.elemwise.residual_add(f, y)
+def model(c, deploy):
+    base = whole_model(c, deploy)
+    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
 
-    y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    logits = ops.linear.lm_head(x, m.head)
-    draft_self(logits)
-    output("logits", logits)
+    def attention_by_hand(x, inputs, plan, mask, positions, scaling, w):
+        a = w.attn
+        pages = inputs.kv(a.kv)
+        d = c.head_dim
+        q, k, v = ops.linear.matmul(x, a.q), ops.linear.matmul(x, a.k), ops.linear.matmul(x, a.v)
+        q, k = ops.elemwise.rope(q, positions, d, c.theta, rotary.full(), k = k, scaling = scaling)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(a.kv), inputs.write_offset(a.kv))
 
-def attention_by_hand(x, inputs, m, plans, mask, positions, scaling, w):
-    pages = inputs.kv(w.kv)
-    d = m.head_dim
-    q, k, v = ops.linear.matmul(x, w.q), ops.linear.matmul(x, w.k), ops.linear.matmul(x, w.v)
-    q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k, scaling = scaling)
-    ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
+        o = ops.attn.paged(q, plan, pages, None, d, c.kv_heads, sm_scale, mask = mask)
+        ops.attn.capture_scores(q, inputs, a.kv, c.q_heads, c.kv_heads, d, sm_scale, observe = 32)
+        y = ops.linear.matmul(o, a.o)
+        adapted = fact.adapter
+        h = ops.linear.matmul(o.on(adapted), a.o.lora_a)
+        delta = ops.linear.matmul(h, a.o.lora_b)
+        return merge([residual_add(delta, y.on(adapted)), y.on(~adapted)])
 
-    o = branch(q, [
-        (fact.single_token(), lambda q: ops.attn.decode(q, plans.d, pages, None, d, m.sm_scale, mask = mask)),
-    ], otherwise = lambda q: ops.attn.prefill(q, plans.p, pages, None, d, m.kv_heads, m.sm_scale, mask = mask))
-    ops.attn.capture_scores(q, inputs, w.kv, m.q_heads, m.kv_heads, d, m.sm_scale, observe = 32)
-    return ops.linear.matmul(o, w.o)
+    def forward(s, inputs):
+        mask = inputs.mask()
+        positions = inputs.positions()
+        scaling = rope_scaling({
+            "rope_type": "llama3",
+            "factor": c.rope_factor,
+            "low_freq_factor": c.rope_low_freq_factor,
+            "high_freq_factor": c.rope_high_freq_factor,
+            "original_max_position_embeddings": c.rope_original_max_position,
+        })
+        y = ops.gather.embed(inputs.tokens(), s.embed, c.vocab)
+        plan = ops.attn.plan(inputs, c.q_heads, c.kv_heads, c.head_dim, None)
+
+        for w in s.layers:
+            x = _rmsnorm(y, w.attn_norm.w, c.eps)
+            o = attention_by_hand(x, inputs, plan, mask, positions, scaling, w)
+            y = residual_add(o, y)
+            x = _rmsnorm(y, w.mlp_norm.w, c.eps)
+            f = ops.linear.matmul(glu(ops.linear.matmul(x, w.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, w.mlp.up)), w.mlp.down)
+            y = residual_add(f, y)
+        x = _rmsnorm(y, s.final_norm.w, c.eps)
+        x = ops.gather.rows(x, inputs.readout_rows())
+        logits = ops.linear.lm_head(x, s.head)
+        proposal = logits.on(fact.drafts)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+        draft_depth(1)
+        output("logits", logits)
+
+    return module(base, forward)
 "#;
 
 #[test]
@@ -84,8 +91,8 @@ fn a_trace_is_the_same_whatever_order_it_was_recorded_in() {
 
     // The final norm at another epsilon is another computation.
     let unlike = traced(&PLANS_LATER.replace(
-        "x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)",
-        "x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps * 2.0)",
+        "x = _rmsnorm(y, s.final_norm.w, c.eps)",
+        "x = _rmsnorm(y, s.final_norm.w, c.eps * 2.0)",
     ));
     let why = canon::difference(&stock, &unlike).expect("a changed op is a changed trace");
     assert!(

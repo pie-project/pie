@@ -85,6 +85,45 @@ pub enum Error {
         unit: u32,
         nodes: core::ops::Range<u32>,
     },
+    #[error(
+        "cover {cover} spans node {node} whose execution phase or guard class mask differs from \
+         the cover's opening node"
+    )]
+    HeterogeneousCover { cover: u32, node: u32 },
+    #[error(
+        "unfused view op `{op}` at node {node} materializes {bytes_per_row} bytes/row \
+         outside any fused Cover (denied by --deny-unfused-views)"
+    )]
+    MaterializedView {
+        node: u32,
+        op: &'static str,
+        bytes_per_row: u64,
+    },
+    #[error(
+        "zero-cliff weight materialization rejected at node {node}: weight-only subgraph over \
+         {weights:?} ({estimated_bytes} B) is neither claimed by a kernel Cover nor \
+         load-time constant-evaluated (pass `--allow-weight-expand` if HBM permits)"
+    )]
+    UncoveredWeightMaterialization {
+        node: u32,
+        weights: Vec<String>,
+        estimated_bytes: u64,
+    },
+    #[error(
+        "uncovered Tier-2 extern op `{symbol}` at node {node}: every `extern.call` node MUST be \
+         claimed by a `may_decline = False` Cover from a loaded kernel pack"
+    )]
+    UncoveredExtern { node: u32, symbol: String },
+    #[error(
+        "cover {cover} spanning critical op `{op}` at node {node} may decline at runtime: \
+         covers over `extern.call`, `collective.*`, and dequant primitives MUST be total with \
+         `may_decline = False`"
+    )]
+    DeclinableCriticalCover {
+        cover: u32,
+        node: u32,
+        op: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -23,8 +23,8 @@ struct HfTokenizerJson {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HfModel {
-    #[serde(rename = "type")]
-    model_type: String,
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
     vocab: HashMap<String, u32>,
     #[serde(default)]
     merges: Vec<serde_json::Value>,
@@ -75,16 +75,105 @@ pub fn from_file(path: &Path) -> Result<Tokenizer> {
 pub fn from_slice(json: &[u8]) -> Result<Tokenizer> {
     let probe: serde_json::Value =
         serde_json::from_slice(json).context("parsing tokenizer JSON")?;
-    if probe
+    match probe
         .get("model")
         .and_then(|m| m.get("type"))
         .and_then(serde_json::Value::as_str)
-        == Some("Unigram")
     {
-        return unigram_from_value(&probe);
+        Some("Unigram") => return unigram_from_value(&probe),
+        Some("WordPiece") => return wordpiece_from_value(&probe),
+        _ => {}
     }
     let hf: HfTokenizerJson = serde_json::from_slice(json).context("parsing tokenizer JSON")?;
     from_hf(hf)
+}
+
+fn wordpiece_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
+    let model = root
+        .get("model")
+        .context("tokenizer JSON states no model")?;
+    let vocab_obj = model
+        .get("vocab")
+        .and_then(serde_json::Value::as_object)
+        .context("WordPiece model requires a `vocab` object")?;
+    let mut vocab: HashMap<String, u32> = HashMap::with_capacity(vocab_obj.len());
+    for (piece, id_val) in vocab_obj {
+        let id = id_val
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .with_context(|| format!("invalid WordPiece vocab id for {piece:?}"))?;
+        vocab.insert(piece.clone(), id);
+    }
+    let unk_token = model
+        .get("unk_token")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("[UNK]");
+    let unk_id = vocab
+        .get(unk_token)
+        .copied()
+        .with_context(|| format!("WordPiece unk_token {unk_token:?} missing from vocab"))?;
+    let prefix = model
+        .get("continuing_subword_prefix")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("##")
+        .to_string();
+    let max_input_chars = model
+        .get("max_input_chars_per_word")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(100, |v| v as usize);
+
+    let (clean_text, handle_chinese_chars, strip_accents, lowercase) = match root.get("normalizer")
+    {
+        Some(n) if node_type(n) == "BertNormalizer" => {
+            let clean = n
+                .get("clean_text")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let chinese = n
+                .get("handle_chinese_chars")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let lower = n
+                .get("lowercase")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let strip = n
+                .get("strip_accents")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(lower);
+            (clean, chinese, strip, lower)
+        }
+        None => (false, false, false, false),
+        Some(v) if v.is_null() => (false, false, false, false),
+        Some(v) => bail!("unsupported WordPiece normalizer: {}", node_type(v)),
+    };
+
+    let cleanup = root
+        .get("decoder")
+        .and_then(|d| d.get("cleanup"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+
+    let mut bpe = BpeTable::from_vocab_and_merges(&vocab, &[], false)?;
+    let added_tokens = added_tokens_of(root)?;
+    for token in &added_tokens {
+        bpe.insert_added(token.content.as_bytes().to_vec(), token.id)?;
+    }
+
+    Tokenizer::new(
+        bpe,
+        Pipeline::WordPiece {
+            prefix,
+            unk_id,
+            max_input_chars,
+            clean_text,
+            handle_chinese_chars,
+            strip_accents,
+            lowercase,
+            cleanup,
+        },
+        added_tokens,
+    )
 }
 
 fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
@@ -151,21 +240,42 @@ fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
     let pre = root
         .get("pre_tokenizer")
         .context("a Unigram tokenizer states a Metaspace pre-tokenizer")?;
+    let meta = if node_type(pre) == "Metaspace" {
+        pre
+    } else if node_type(pre) == "Sequence" {
+        let nodes = sequence_children(pre, "pretokenizers")?;
+        ensure!(
+            nodes.len() == 2
+                && matches!(node_type(nodes[0]), "WhitespaceSplit" | "Whitespace")
+                && node_type(nodes[1]) == "Metaspace",
+            "unsupported Unigram pre-tokenizer Sequence"
+        );
+        nodes[1]
+    } else {
+        bail!(
+            "unsupported Unigram pre-tokenizer: {}",
+            pre.get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("(none)")
+        );
+    };
+    let prepend_always = meta
+        .get("prepend_scheme")
+        .and_then(serde_json::Value::as_str)
+        == Some("always")
+        || (meta.get("prepend_scheme").is_none()
+            && meta
+                .get("add_prefix_space")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true));
     ensure!(
-        pre.get("type").and_then(serde_json::Value::as_str) == Some("Metaspace"),
-        "unsupported Unigram pre-tokenizer: {}",
-        pre.get("type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("(none)")
+        prepend_always,
+        "only `prepend_scheme = \"always\"` (or legacy `add_prefix_space = true`) is served; \
+         this states prepend_scheme={:?} add_prefix_space={:?}",
+        meta.get("prepend_scheme"),
+        meta.get("add_prefix_space")
     );
-    ensure!(
-        pre.get("prepend_scheme")
-            .and_then(serde_json::Value::as_str)
-            == Some("always"),
-        "only `prepend_scheme = \"always\"` is served; this states {:?}",
-        pre.get("prepend_scheme")
-    );
-    Ok(pre
+    Ok(meta
         .get("replacement")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("\u{2581}")
@@ -179,6 +289,9 @@ fn unigram_template_tail(
     let Some(post) = root.get("post_processor") else {
         return Ok(None);
     };
+    if post.is_null() {
+        return Ok(None);
+    }
     ensure!(
         post.get("type").and_then(serde_json::Value::as_str) == Some("TemplateProcessing"),
         "unsupported post-processor: {:?}",
@@ -188,9 +301,19 @@ fn unigram_template_tail(
         .get("single")
         .and_then(serde_json::Value::as_array)
         .context("a TemplateProcessing states a `single` template")?;
+    if single.len() == 3
+        && single[0].get("SpecialToken").is_some()
+        && single[1].get("Sequence").is_some()
+        && single[2].get("SpecialToken").is_some()
+    {
+        // Encoder-style `[<s>, sequence, </s>]` (e.g., XLM-RoBERTa / E5 / BGE-M3):
+        // special wrapping is supplied by the prompt template / caller.
+        return Ok(None);
+    }
     ensure!(
         single.len() == 2 && single[0].get("Sequence").is_some(),
-        "only a `[sequence, special]` template is served; this states {} piece(s)",
+        "only a `[sequence, special]` or `[special, sequence, special]` template is served; \
+         this states {} piece(s)",
         single.len()
     );
     let name = single[1]
@@ -238,16 +361,24 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
         .collect::<Result<Vec<_>>>()?;
     let mut bpe =
         BpeTable::from_vocab_and_merges(&hf.model.vocab, &merge_pairs, profile.raw_byte_keys)?;
-    if matches!(&profile.pipeline, Pipeline::ByteFallbackReplace { .. }) {
-        ensure!(
-            bpe.has_complete_byte_fallback(),
-            "byte-fallback profile requires all 256 <0xNN> tokens"
-        );
-    } else {
-        ensure!(
-            bpe.has_all_byte_atoms(),
-            "byte-level profile requires all 256 byte atoms"
-        );
+    match &profile.pipeline {
+        Pipeline::ByteFallbackReplace { unk_token_id, .. } => {
+            ensure!(
+                bpe.has_complete_byte_fallback()
+                    || (!bpe.has_any_high_byte_fallback() && unk_token_id.is_some()),
+                "byte-fallback profile requires all 256 <0xNN> tokens"
+            );
+        }
+        Pipeline::ByteLevelRegex { .. } => {
+            ensure!(
+                bpe.has_all_byte_atoms(),
+                "byte-level profile requires all 256 byte atoms"
+            );
+        }
+        Pipeline::CharBpe { .. }
+        | Pipeline::WordPiece { .. }
+        | Pipeline::Unigram { .. }
+        | Pipeline::RawChar => {}
     }
 
     let mut hf_added_tokens = hf.added_tokens;
@@ -275,8 +406,24 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
             "unsupported added-token single_word flag for {:?}",
             token.content
         );
+        let invariant_under_normalizer = match &profile.pipeline {
+            Pipeline::ByteLevelRegex {
+                nfc,
+                collapse_whitespace,
+                lowercase,
+                ..
+            } => {
+                (!nfc || token.content.is_ascii())
+                    && (!collapse_whitespace || !token.content.chars().any(char::is_whitespace))
+                    && (!lowercase || token.content.chars().all(|c| !c.is_uppercase()))
+            }
+            Pipeline::ByteFallbackReplace {
+                normalizer_from, ..
+            } => !token.content.contains(normalizer_from.as_str()),
+            _ => false,
+        };
         ensure!(
-            !token.normalized || !profile.normalizes_text,
+            !token.normalized || !profile.normalizes_text || invariant_under_normalizer,
             "normalized added token {:?} is unsupported with an active normalizer",
             token.content
         );
@@ -294,11 +441,12 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
 }
 
 fn validate_model_basics(model: &HfModel) -> Result<()> {
-    ensure!(
-        model.model_type == "BPE",
-        "unsupported model type: {}",
-        model.model_type
-    );
+    let model_type = match model.model_type.as_deref() {
+        Some(ty) => ty,
+        None if !model.merges.is_empty() => "BPE",
+        None => bail!("missing model type"),
+    };
+    ensure!(model_type == "BPE", "unsupported model type: {model_type}");
     ensure!(!model.vocab.is_empty(), "BPE vocabulary is empty");
     ensure!(model.dropout.is_none(), "BPE dropout is unsupported");
     ensure!(
@@ -307,13 +455,6 @@ fn validate_model_basics(model: &HfModel) -> Result<()> {
             .as_deref()
             .is_none_or(str::is_empty),
         "continuing_subword_prefix is unsupported"
-    );
-    ensure!(
-        model
-            .end_of_word_suffix
-            .as_deref()
-            .is_none_or(str::is_empty),
-        "end_of_word_suffix is unsupported"
     );
     Ok(())
 }
@@ -395,15 +536,25 @@ fn resolve_unk_token_id(model: &HfModel) -> Result<u32> {
 }
 
 fn compile_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
-    let Some(pre_tokenizer) = hf.pre_tokenizer.as_ref() else {
+    let Some(pre_tokenizer) = hf.pre_tokenizer.as_ref().filter(|v| !v.is_null()) else {
+        if !hf.model.byte_fallback
+            && hf
+                .normalizer
+                .as_ref()
+                .is_none_or(|v| v.is_null() || is_empty_sequence(v, "normalizers"))
+        {
+            return compile_char_bpe_profile(hf);
+        }
         return compile_sentencepiece_profile(hf);
     };
-    if is_byte_level_sequence(pre_tokenizer) {
+    if is_byte_level_sequence(pre_tokenizer) || node_type(pre_tokenizer) == "ByteLevel" {
         compile_byte_level_profile(hf)
     } else if node_type(pre_tokenizer) == "Split" {
         compile_byte_fallback_profile(hf)
     } else if node_type(pre_tokenizer) == "Metaspace" {
         compile_metaspace_profile(hf)
+    } else if matches!(node_type(pre_tokenizer), "Whitespace" | "WhitespaceSplit") {
+        compile_char_bpe_profile(hf)
     } else {
         bail!(
             "unsupported pre_tokenizer profile: {}",
@@ -430,26 +581,47 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
         .normalizer
         .as_ref()
         .context("missing Prepend + Replace normalizer")?;
-    let normalizers = sequence_children(normalizer, "normalizers")?;
-    ensure!(
-        normalizers.len() == 2,
-        "sentencepiece normalizer must be Prepend + Replace"
-    );
-    ensure!(
-        node_type(normalizers[0]) == "Prepend",
-        "first sentencepiece normalizer must be Prepend"
-    );
-    let prepend = normalizers[0]
-        .get("prepend")
-        .and_then(serde_json::Value::as_str)
-        .context("Prepend normalizer requires a prepend string")?;
-    ensure!(
-        node_type(normalizers[1]) == "Replace",
-        "second sentencepiece normalizer must be Replace"
-    );
+    // A lone Replace is the one-node sequence `[Replace]`.
+    let mut normalizers = if node_type(normalizer) == "Replace" {
+        vec![normalizer]
+    } else {
+        sequence_children(normalizer, "normalizers")?
+    };
+    if normalizers
+        .first()
+        .is_some_and(|n| node_type(n) == "Precompiled")
+    {
+        normalizers.remove(0);
+    }
+
+    let (dummy_prefix, replace_node) = if normalizers.len() == 2 {
+        ensure!(
+            node_type(normalizers[0]) == "Prepend",
+            "first sentencepiece normalizer must be Prepend"
+        );
+        let prepend = normalizers[0]
+            .get("prepend")
+            .and_then(serde_json::Value::as_str)
+            .context("Prepend normalizer requires a prepend string")?;
+        ensure!(
+            node_type(normalizers[1]) == "Replace",
+            "second sentencepiece normalizer must be Replace"
+        );
+        let to = normalizers[1]
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .context("Replace normalizer requires content")?;
+        ensure!(prepend == to, "Prepend must inject the Replace marker");
+        (DummyPrefix::EverySegment, normalizers[1])
+    } else if normalizers.len() == 1 && node_type(normalizers[0]) == "Replace" {
+        (DummyPrefix::None, normalizers[0])
+    } else {
+        bail!("sentencepiece normalizer must be [Precompiled?, Prepend?, Replace]");
+    };
+
     let normalizer_from =
-        string_pattern(normalizers[1]).context("Replace normalizer requires a String pattern")?;
-    let normalizer_to = normalizers[1]
+        string_pattern(replace_node).context("Replace normalizer requires a String pattern")?;
+    let normalizer_to = replace_node
         .get("content")
         .and_then(serde_json::Value::as_str)
         .context("Replace normalizer requires content")?;
@@ -457,12 +629,23 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
         normalizer_from == " " && normalizer_from != normalizer_to,
         "sentencepiece Replace normalizer must map a space to a marker"
     );
-    ensure!(
-        prepend == normalizer_to,
-        "Prepend must inject the Replace marker"
-    );
 
-    validate_sentencepiece_decoder(hf, normalizer_from, normalizer_to)?;
+    let strip_decoder_marker = if dummy_prefix == DummyPrefix::None {
+        let decoder = hf
+            .decoder
+            .as_ref()
+            .context("missing sentencepiece decoder")?;
+        let decoders = sequence_children(decoder, "decoders")?;
+        ensure!(
+            decoders.len() == 3,
+            "sentencepiece Replace-only decoder must contain Replace, ByteFallback, Fuse"
+        );
+        validate_fallback_decoder_head(&decoders, normalizer_from, normalizer_to)?;
+        false
+    } else {
+        validate_sentencepiece_decoder(hf, normalizer_from, normalizer_to)?;
+        true
+    };
 
     let unk_token_id = resolve_unk_token_id(&hf.model)?;
 
@@ -471,8 +654,8 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
             normalizer_from: normalizer_from.to_string(),
             normalizer_to: normalizer_to.to_string(),
             unk_token_id: Some(unk_token_id),
-            dummy_prefix: DummyPrefix::EverySegment,
-            strip_decoder_marker: true,
+            dummy_prefix,
+            strip_decoder_marker,
         },
         raw_byte_keys: false,
         normalizes_text: true,
@@ -496,6 +679,15 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     match hf.normalizer.as_ref() {
         None => {}
         Some(value) if value.is_null() => {}
+        Some(value) if node_type(value) == "Sequence" => {
+            for node in sequence_children(value, "normalizers")? {
+                ensure!(
+                    matches!(node_type(node), "Precompiled" | "Strip" | "Replace"),
+                    "unsupported metaspace normalizer step: {}",
+                    node_type(node)
+                );
+            }
+        }
         Some(value) => bail!("unsupported metaspace normalizer: {}", node_type(value)),
     }
 
@@ -512,23 +704,28 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
         .get("prepend_scheme")
         .and_then(serde_json::Value::as_str)
         .context("Metaspace requires prepend_scheme")?;
-    ensure!(
-        prepend_scheme == "first",
-        "unsupported Metaspace prepend_scheme: {prepend_scheme}"
-    );
-    ensure!(
-        pre_tokenizer
-            .get("split")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false),
-        "Metaspace.split must be false"
-    );
+    let dummy_prefix = match prepend_scheme {
+        "first" => DummyPrefix::FirstSegment,
+        "always" => DummyPrefix::EverySegment,
+        other => bail!("unsupported Metaspace prepend_scheme: {other}"),
+    };
     ensure!(
         pre_tokenizer.get("add_prefix_space").is_none(),
         "legacy Metaspace add_prefix_space is unsupported"
     );
 
-    validate_sentencepiece_decoder(hf, " ", replacement)?;
+    let decoder = hf.decoder.as_ref().context("missing metaspace decoder")?;
+    if node_type(decoder) == "Metaspace" {
+        ensure!(
+            decoder
+                .get("replacement")
+                .and_then(serde_json::Value::as_str)
+                == Some(replacement),
+            "Metaspace decoder replacement must match pre-tokenizer"
+        );
+    } else {
+        validate_sentencepiece_decoder(hf, " ", replacement)?;
+    }
 
     let unk_token_id = resolve_unk_token_id(&hf.model)?;
 
@@ -537,7 +734,7 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
             normalizer_from: " ".to_string(),
             normalizer_to: replacement.to_string(),
             unk_token_id: Some(unk_token_id),
-            dummy_prefix: DummyPrefix::FirstSegment,
+            dummy_prefix,
             strip_decoder_marker: true,
         },
         raw_byte_keys: false,
@@ -554,68 +751,128 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
         !hf.model.fuse_unk,
         "byte-level profile cannot enable fuse_unk"
     );
-    ensure!(
-        hf.model.unk_token.is_none(),
-        "byte-level profile cannot define unk_token"
-    );
+    let end_of_word_suffix = hf
+        .model
+        .end_of_word_suffix
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    let nfc = match hf.normalizer.as_ref() {
-        None => false,
-        Some(value) if value.is_null() => false,
-        Some(value) if node_type(value) == "NFC" => true,
-        Some(value) if is_empty_sequence(value, "normalizers") => false,
-        Some(value) => bail!("unsupported byte-level normalizer: {}", node_type(value)),
-    };
+    let (nfc, collapse_whitespace, lowercase) =
+        parse_byte_level_normalizer(hf.normalizer.as_ref())?;
+
+    const GPT2_BYTE_LEVEL_PATTERN: &str =
+        r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+    const PUNCT_CONTIGUOUS_PATTERN: &str = r"[\p{P}!-/:-@\[-\x60{-~]+";
+    const PUNCT_ISOLATED_PATTERN: &str = r"[\p{P}!-/:-@\[-\x60{-~]";
 
     let pre_tokenizer = hf.pre_tokenizer.as_ref().context("missing pre_tokenizer")?;
-    let nodes = sequence_children(pre_tokenizer, "pretokenizers")?;
-    ensure!(
-        nodes.len() >= 2,
-        "byte-level profile requires Split + ByteLevel"
-    );
-    let byte_level = nodes
-        .last()
-        .context("missing final ByteLevel pre-tokenizer")?;
-    ensure!(
-        node_type(byte_level) == "ByteLevel",
-        "ByteLevel must be the final pre-tokenizer"
-    );
-    ensure!(
-        byte_level
-            .get("use_regex")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false),
-        "ByteLevel.use_regex must be false"
-    );
-    ensure!(
-        byte_level
-            .get("add_prefix_space")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false),
-        "ByteLevel.add_prefix_space must be false"
-    );
-
-    let mut splitters = Vec::with_capacity(nodes.len() - 1);
-    for node in &nodes[..nodes.len() - 1] {
+    let splitters = if node_type(pre_tokenizer) == "ByteLevel" {
+        // Standalone ByteLevel pre-tokenizer (GPT-2, Pythia, GPT-NeoX, BART, Phi-2).
+        // HF `tokenizers` defaults `use_regex` to `true` with the canonical GPT-2 regex.
         ensure!(
-            node_type(node) == "Split",
-            "unsupported pre-tokenizer: {}",
-            node_type(node)
+            pre_tokenizer
+                .get("use_regex")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            "standalone ByteLevel pre-tokenizer requires use_regex=true"
         );
-        let behavior = node.get("behavior").and_then(serde_json::Value::as_str);
-        let invert = node.get("invert").and_then(serde_json::Value::as_bool) == Some(true);
-        let keep_gaps = match (behavior, invert) {
-            (Some("Isolated"), false) => true,
-            (Some("Removed"), true) => false,
-            _ => bail!("unsupported Split profile: behavior={behavior:?} invert={invert}"),
-        };
-        let pattern = regex_pattern(node).context("Split must contain a Regex pattern")?;
-        splitters.push(Splitter {
-            regex: fancy_regex::Regex::new(pattern)
-                .with_context(|| format!("compiling Split regex: {pattern}"))?,
-            keep_gaps,
-        });
-    }
+        ensure!(
+            pre_tokenizer
+                .get("add_prefix_space")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false),
+            "ByteLevel.add_prefix_space must be false"
+        );
+        vec![Splitter {
+            regex: fancy_regex::Regex::new(GPT2_BYTE_LEVEL_PATTERN)
+                .context("compiling GPT-2 ByteLevel regex")?,
+            keep_gaps: true,
+        }]
+    } else {
+        let nodes = sequence_children(pre_tokenizer, "pretokenizers")?;
+        ensure!(
+            nodes.len() >= 2,
+            "byte-level profile requires Split + ByteLevel"
+        );
+        let mut saw_byte_level = false;
+        let mut splitters = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            match node_type(node) {
+                "ByteLevel" => {
+                    ensure!(!saw_byte_level, "duplicate ByteLevel pre-tokenizer");
+                    saw_byte_level = true;
+                    ensure!(
+                        node.get("add_prefix_space")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(false),
+                        "ByteLevel.add_prefix_space must be false"
+                    );
+                    if node
+                        .get("use_regex")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true)
+                    {
+                        splitters.push(Splitter {
+                            regex: fancy_regex::Regex::new(GPT2_BYTE_LEVEL_PATTERN)
+                                .context("compiling GPT-2 ByteLevel regex")?,
+                            keep_gaps: true,
+                        });
+                    }
+                }
+                "Split" => {
+                    let behavior = node.get("behavior").and_then(serde_json::Value::as_str);
+                    let invert =
+                        node.get("invert").and_then(serde_json::Value::as_bool) == Some(true);
+                    let keep_gaps = match (behavior, invert) {
+                        (Some("Isolated"), false) => true,
+                        (Some("Removed"), true) => false,
+                        _ => bail!(
+                            "unsupported Split profile: behavior={behavior:?} invert={invert}"
+                        ),
+                    };
+                    let pattern =
+                        regex_pattern(node).context("Split must contain a Regex pattern")?;
+                    splitters.push(Splitter {
+                        regex: fancy_regex::Regex::new(pattern)
+                            .with_context(|| format!("compiling Split regex: {pattern}"))?,
+                        keep_gaps,
+                    });
+                }
+                "Punctuation" => {
+                    ensure!(
+                        !saw_byte_level,
+                        "Punctuation after ByteLevel is unsupported"
+                    );
+                    let pattern = match node.get("behavior").and_then(serde_json::Value::as_str) {
+                        Some("Contiguous") => PUNCT_CONTIGUOUS_PATTERN,
+                        Some("Isolated") => PUNCT_ISOLATED_PATTERN,
+                        other => bail!("unsupported Punctuation behavior: {other:?}"),
+                    };
+                    splitters.push(Splitter {
+                        regex: fancy_regex::Regex::new(pattern)
+                            .context("compiling Punctuation regex")?,
+                        keep_gaps: true,
+                    });
+                }
+                "Digits" => {
+                    let individual = node
+                        .get("individual_digits")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let pattern = if individual { r"\p{N}" } else { r"\p{N}+" };
+                    splitters.push(Splitter {
+                        regex: fancy_regex::Regex::new(pattern)
+                            .context("compiling Digits regex")?,
+                        keep_gaps: true,
+                    });
+                }
+                other => bail!("unsupported pre-tokenizer: {other}"),
+            }
+        }
+        ensure!(saw_byte_level, "missing ByteLevel pre-tokenizer");
+        splitters
+    };
 
     let decoder = hf.decoder.as_ref().context("missing byte-level decoder")?;
     ensure!(
@@ -626,15 +883,134 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     Ok(CompiledProfile {
         pipeline: Pipeline::ByteLevelRegex {
             nfc,
+            collapse_whitespace,
+            lowercase,
             splitters,
             bpe_mode: if hf.model.ignore_merges {
                 BpeMode::PreferWholeToken
             } else {
                 BpeMode::Merge
             },
+            end_of_word_suffix,
         },
         raw_byte_keys: true,
-        normalizes_text: nfc,
+        normalizes_text: nfc || collapse_whitespace || lowercase,
+    })
+}
+
+fn parse_byte_level_normalizer(
+    normalizer: Option<&serde_json::Value>,
+) -> Result<(bool, bool, bool)> {
+    match normalizer {
+        None => Ok((false, false, false)),
+        Some(value) if value.is_null() => Ok((false, false, false)),
+        Some(value) if node_type(value) == "NFC" => Ok((true, false, false)),
+        Some(value) if is_empty_sequence(value, "normalizers") => Ok((false, false, false)),
+        Some(value) if node_type(value) == "Sequence" => {
+            let nodes = sequence_children(value, "normalizers")?;
+            let mut nfc = false;
+            let mut collapse_whitespace = false;
+            let mut lowercase = false;
+            let mut stage = 0u8;
+            for node in nodes {
+                match node_type(node) {
+                    "NFC" if stage <= 1 && !nfc => {
+                        nfc = true;
+                        stage = 1;
+                    }
+                    "Replace"
+                        if stage <= 2
+                            && !collapse_whitespace
+                            && regex_pattern(node) == Some(r"\s+")
+                            && node.get("content").and_then(serde_json::Value::as_str)
+                                == Some(" ") =>
+                    {
+                        collapse_whitespace = true;
+                        stage = 2;
+                    }
+                    "Lowercase" if stage <= 3 && !lowercase => {
+                        lowercase = true;
+                        stage = 3;
+                    }
+                    other => bail!("unsupported byte-level normalizer step: {other}"),
+                }
+            }
+            Ok((nfc, collapse_whitespace, lowercase))
+        }
+        Some(value) => bail!("unsupported byte-level normalizer: {}", node_type(value)),
+    }
+}
+
+fn compile_char_bpe_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
+    ensure!(
+        !hf.model.byte_fallback,
+        "char BPE profile cannot enable byte_fallback"
+    );
+    ensure!(
+        !hf.model.fuse_unk,
+        "char BPE profile cannot enable fuse_unk"
+    );
+    ensure!(
+        !hf.model.ignore_merges,
+        "char BPE profile cannot ignore merges"
+    );
+    ensure!(
+        hf.model
+            .end_of_word_suffix
+            .as_deref()
+            .is_none_or(str::is_empty),
+        "char BPE profile does not support end_of_word_suffix"
+    );
+    match hf.normalizer.as_ref() {
+        None => {}
+        Some(value) if value.is_null() => {}
+        Some(value) if is_empty_sequence(value, "normalizers") => {}
+        Some(value) => bail!("unsupported char BPE normalizer: {}", node_type(value)),
+    }
+
+    let splitters = match hf.pre_tokenizer.as_ref().filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(pre_tokenizer) => {
+            let pattern = match node_type(pre_tokenizer) {
+                "Whitespace" => r"\w+|[^\w\s]+",
+                "WhitespaceSplit" => r"[^\s]+",
+                other => bail!("unsupported char BPE pre-tokenizer: {other}"),
+            };
+            vec![Splitter {
+                regex: fancy_regex::Regex::new(pattern)
+                    .context("compiling char BPE splitter regex")?,
+                keep_gaps: false,
+            }]
+        }
+    };
+
+    let join_with_space = match hf.decoder.as_ref() {
+        None => !splitters.is_empty(),
+        Some(value) if value.is_null() => !splitters.is_empty(),
+        Some(value) => bail!("unsupported char BPE decoder: {}", node_type(value)),
+    };
+
+    let unk_token_id = hf
+        .model
+        .unk_token
+        .as_ref()
+        .map(|token| {
+            hf.model
+                .vocab
+                .get(token)
+                .copied()
+                .with_context(|| format!("unknown unk_token {token:?}"))
+        })
+        .transpose()?;
+
+    Ok(CompiledProfile {
+        pipeline: Pipeline::CharBpe {
+            splitters,
+            unk_token_id,
+            join_with_space,
+        },
+        raw_byte_keys: false,
+        normalizes_text: false,
     })
 }
 
@@ -754,8 +1130,7 @@ fn is_byte_level_sequence(value: &serde_json::Value) -> bool {
         && value
             .get("pretokenizers")
             .and_then(serde_json::Value::as_array)
-            .and_then(|nodes| nodes.last())
-            .is_some_and(|node| node_type(node) == "ByteLevel")
+            .is_some_and(|nodes| nodes.iter().any(|node| node_type(node) == "ByteLevel"))
 }
 
 fn is_empty_sequence(value: &serde_json::Value, key: &str) -> bool {

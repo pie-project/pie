@@ -10,10 +10,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FORWARDS = [("runtime", "worker"), ("worker", "pie")]
+FORWARDS = [("runtime", "server"), ("server", "pie"), ("pool", "pie-pool")]
 # `feature -> why it is not forwarded`; an entry that stops being true fails.
 EXCUSED = {
-    ("worker", "pie"): {
+    ("server", "pie"): {
         "net": "the CLI always links a gateway; `standalone`, which `pie` depends on, turns it on",
         "standalone": "`pie` depends on it unconditionally; it is no flag for the CLI to offer",
     },

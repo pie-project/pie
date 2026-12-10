@@ -6,8 +6,8 @@ place.
 
     PIE_HOME=/tmp/pie-test python3 tests/handles/cluster.py --log-dir /tmp/c
 
-Build `pie` and `working-set-handles` first; PIE_HOME needs config.toml and the
-model imported.
+Build `pie`, `pie-controller`, `pie-gateway` and `working-set-handles` first;
+PIE_HOME needs config.toml and the model imported.
 """
 import argparse, asyncio, os, re, signal, socket, subprocess, sys, time
 from pathlib import Path
@@ -19,7 +19,7 @@ from pie_client.client import HandleError
 
 BIN = ROOT / "target/release"
 HOME = Path(os.environ["PIE_HOME"])
-EX = ROOT / "examples/target/wasm32-wasip3/release"
+EX = ROOT / "inferlets/target/wasm32-wasip3/release"
 PROMPT = list(range(1000, 1060))
 a = argparse.ArgumentParser()
 a.add_argument("--log-dir", required=True)
@@ -85,7 +85,7 @@ async def main():
     workers = {}
     for i in range(2):
         cfg = worker_config(i, f"127.0.0.1:{ctl}", f"127.0.0.1:{gw_w}", f"127.0.0.1:{port()}")
-        workers[i] = spawn(f"worker{i}", [BIN / "pie-worker", "--metrics-listen", f"127.0.0.1:{port()}"], cfg)
+        workers[i] = spawn(f"worker{i}", [BIN / "pie", "--metrics-listen", f"127.0.0.1:{port()}", "serve"], cfg)
         await asyncio.sleep(25)  # one at a time: each sizes itself by what the device has free
     try:
         uri = f"ws://127.0.0.1:{gw}"

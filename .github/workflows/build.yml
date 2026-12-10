@@ -84,18 +84,22 @@ jobs:
           manylinux: ${{ matrix.target.container && 'true' || 'false' }}
           cache-key: build-${{ matrix.target.label }}
       - shell: bash
-        run: cargo build --profile release-min --target ${{ matrix.target.triple }} -p pie --features ${{ matrix.target.features }}
+        run: |
+          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie --features ${{ matrix.target.features }}
+          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie-controller -p pie-gateway -p pie-pool
       - name: Package and upload
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/release-min"
+          bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            asset="pie-${{ matrix.target.label }}.zip"; 7z a "$asset" "$bin/pie.exe"
+            asset="pie-${{ matrix.target.label }}.zip"
+            7z a "$asset" "$bin/pie.exe" "$bin/pie-controller.exe" "$bin/pie-gateway.exe" "$bin/pie-pool.exe"
           else
-            asset="pie-${{ matrix.target.label }}.tar.gz"; tar -C "$bin" -czf "$asset" pie
+            asset="pie-${{ matrix.target.label }}.tar.gz"
+            tar -C "$bin" -czf "$asset" pie pie-controller pie-gateway pie-pool
           fi
           ls -la "$asset"
           bash scripts/ci/release.sh upload "${{ inputs.tag }}" "$asset"
@@ -140,7 +144,8 @@ jobs:
         run: |
           PIE_VERSION="${{ inputs.tag }}" PIE_FLAVOR="${{ runner.os == 'macOS' && 'metal' || 'wgpu' }}" bash scripts/install.sh
           export PATH="$HOME/.local/bin:$PATH"
-          pie --version && pie doctor || true
+          pie --version && pie-controller --version && pie-gateway --version && pie-pool --version
+          pie doctor || true
           pie language list
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -149,6 +154,9 @@ jobs:
           ./scripts/install.ps1
           $env:PATH = "$env:LOCALAPPDATA\Pie\bin;$env:PATH"
           pie --version
+          pie-controller --version
+          pie-gateway --version
+          pie-pool --version
           pie language list
 
   notes:

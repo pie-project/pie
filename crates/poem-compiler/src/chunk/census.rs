@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use poem_ir::{
-    Attn, CacheRow, Conv, Def, Dim, Dtype, Gather, KvRows, Operands, Operation, Shard, Ssm, Trace,
+    Attn, CacheRow, Conv, Def, Dim, Dtype, Gather, KvRows, Operands, Operation, Split, Ssm, Trace,
     Ty, ValueId,
 };
 
@@ -69,7 +69,7 @@ pub struct TokenRow {
     pub window: Option<u32>,
     /// The positions a compressed pool folds into one entry (1: none).
     pub ratio: u32,
-    pub shard: Shard,
+    pub shard: Split,
 }
 
 impl TokenRow {
@@ -86,7 +86,7 @@ pub struct FixedRow {
     pub layer: Option<u32>,
     pub bytes: u64,
     pub atom: Atom,
-    pub shard: Shard,
+    pub shard: Split,
 }
 
 /// What one rs row buffers, as an engine lays it in an rs-list slot of
@@ -272,11 +272,8 @@ const POOL_ELEMENT: u64 = 2;
 pub fn pooled(trace: &Trace) -> Vec<(u32, u64)> {
     let mut rows: Vec<(u32, u64)> = Vec::new();
     for node in &trace.nodes {
-        // A gather, or one the compressor's fused op holds.
-        let gather = match &node.op {
-            Operation::Attn(a) => a,
-            Operation::Fused(poem_ir::Fused::PoolCompress { gather, .. }) => &**gather,
-            _ => continue,
+        let Operation::Attn(gather) = &node.op else {
+            continue;
         };
         let Attn::PoolGather {
             pages,
@@ -314,8 +311,10 @@ struct Read {
 
 fn readers(trace: &Trace) -> Vec<Read> {
     let mut out = vec![Read::default(); trace.caches.len()];
+    let mut first_node: Vec<Option<u32>> = vec![None; trace.caches.len()];
     let mut inputs = Vec::new();
-    for node in &trace.nodes {
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
         inputs.clear();
         node.op.inputs(&mut inputs);
         for value in &inputs {
@@ -325,8 +324,8 @@ fn readers(trace: &Trace) -> Vec<Read> {
             let Some(read) = out.get_mut(*row as usize) else {
                 continue;
             };
-            if read.layer.is_none() {
-                read.layer = node.layer;
+            if first_node[*row as usize].is_none() {
+                first_node[*row as usize] = Some(at);
             }
             if let Some(ratio) = ratio_of(&node.op) {
                 read.ratio = lcm(read.ratio.max(1), ratio.max(1));
@@ -346,45 +345,39 @@ fn readers(trace: &Trace) -> Vec<Read> {
             }
         }
     }
+    // Assign each referenced cache row a dense, strictly monotonic topological
+    // group index ordered by its first-use node in `trace.nodes`.
+    let mut order: Vec<u32> = first_node.iter().copied().flatten().collect();
+    order.sort_unstable();
+    order.dedup();
+    for (read, first) in out.iter_mut().zip(first_node) {
+        if let Some(at) = first
+            && let Ok(rank) = order.binary_search(&at)
+        {
+            read.layer = u32::try_from(rank).ok();
+        }
+    }
     out
 }
 
 /// The atom contract of an op kind over the state rows it reads.
 fn contract_of(op: &Operation) -> Option<Contract> {
     Some(match op {
-        Operation::Ssm(
-            Ssm::GatedDelta { .. }
-            | Ssm::GatedDeltaChunked { .. }
-            | Ssm::Kda { .. }
-            | Ssm::KdaChunked { .. }
-            | Ssm::Mamba2 { .. }
-            | Ssm::Mamba2Chunked { .. },
-        ) => Contract::Heads,
-        Operation::Ssm(
-            Ssm::CausalConv1d { .. }
-            | Ssm::CausalConv1dChunked { .. }
-            | Ssm::ShortConv { .. }
-            | Ssm::ShortConvChunked { .. },
-        ) => Contract::Channels,
-        Operation::Conv(Conv::Conv3d { .. } | Conv::CacheStore { .. }) => Contract::Frames,
-        Operation::Gather(Gather::NgramIds { .. } | Gather::NgramIdsChunked { .. }) => {
-            Contract::Whole
+        Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. }) => {
+            Contract::Heads
         }
+        Operation::Ssm(Ssm::CausalConv1d { .. }) => Contract::Channels,
+        Operation::Conv(Conv::Conv3d { .. } | Conv::CacheStore { .. }) => Contract::Frames,
+        Operation::Gather(Gather::NgramIds { .. }) => Contract::Whole,
         Operation::Attn(Attn::ReplayFloor { .. }) => Contract::Whole,
         Operation::Attn(_) => Contract::Tokens,
-        Operation::Fused(_) => return None,
         _ => Contract::Whole,
     })
 }
 
 fn conv_input(op: &Operation) -> Option<ValueId> {
     match op {
-        Operation::Ssm(
-            Ssm::CausalConv1d { x, .. }
-            | Ssm::CausalConv1dChunked { x, .. }
-            | Ssm::ShortConv { x, .. }
-            | Ssm::ShortConvChunked { x, .. },
-        ) => Some(*x),
+        Operation::Ssm(Ssm::CausalConv1d { x, .. }) => Some(*x),
         _ => None,
     }
 }
@@ -393,7 +386,6 @@ fn conv_input(op: &Operation) -> Option<ValueId> {
 fn ratio_of(op: &Operation) -> Option<u32> {
     match op {
         Operation::Attn(attn) => attn_ratio(attn),
-        Operation::Fused(poem_ir::Fused::PoolAttention { pool, .. }) => attn_ratio(pool),
         _ => None,
     }
 }
@@ -408,7 +400,7 @@ fn attn_ratio(attn: &Attn) -> Option<u32> {
 }
 
 /// The cuttable axis of a state row, if every reader agrees on one.
-fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Shard) -> Atom {
+fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Split) -> Atom {
     let [contract] = read.contracts.as_slice() else {
         return Atom::whole(bytes);
     };
@@ -426,7 +418,7 @@ fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Shard) -> Atom {
     };
     let extent = slab[axis].max(1);
     let grain = match shard {
-        Shard::Cut { axis: cut, .. } if *cut as usize == axis => gcd(extent, MOST_RANKS),
+        Split::Cut { axis: cut, .. } if *cut as usize == axis => gcd(extent, MOST_RANKS),
         _ => 1,
     };
     Atom {
@@ -464,7 +456,6 @@ fn rs_rows(
             defined.insert(out.0, at);
         }
     }
-    let op_of = |id: ValueId| defined.get(&id.0).map(|n| &trace.nodes[*n].op);
     // The prompt convs the rs buffer covers (`crate::rs::buffered_convs`,
     // the rule every backend's rs layout reads), by their output: a
     // recurrence's planes start with its conv's input, and a conv no
@@ -480,13 +471,14 @@ fn rs_rows(
         _ => None,
     };
     let mut recurrences = Vec::new();
-    let mut windows: Vec<(u32, ValueId, Option<u32>)> = Vec::new();
+    let mut windows: Vec<(u32, ValueId)> = Vec::new();
     for (at, node) in trace.nodes.iter().enumerate() {
+        let fallback_group = u32::try_from(at).ok();
         if let Some(conv) = buffered
             .iter()
             .find(|conv| conv.node == at && conv.feeds == crate::rs::Feeds::Alone)
         {
-            recurrences.push((vec![(conv.x, None)], conv.state, node.layer));
+            recurrences.push((vec![(conv.x, None)], conv.state, fallback_group));
             continue;
         }
         match &node.op {
@@ -498,7 +490,7 @@ fn rs_rows(
             // (`crate::rs::gdn_scalars_bytes`), keyed by the gate prep's
             // output: the `[b | a]` plane stays for a reader that recomputes
             // them.
-            Operation::Ssm(Ssm::GatedDeltaChunked {
+            Operation::Ssm(Ssm::GatedDelta {
                 qkv,
                 gates,
                 state,
@@ -508,11 +500,8 @@ fn rs_rows(
                 v_heads,
                 v_dim,
                 ..
-            }) => {
-                let ba = match op_of(*gates) {
-                    Some(Operation::Ssm(Ssm::GdnGates { ba, .. })) => Some(*ba),
-                    _ => None,
-                };
+            }) if !crate::regime::is_step_arm(trace, node) => {
+                let ba = poem_ir::gdn_gates_of(trace, *gates).map(|(_, m)| m.ba);
                 if let Some((x, ba)) = conv_x(*qkv).zip(ba) {
                     let mut planes = vec![(x, None), (ba, None)];
                     if rs_corrected {
@@ -522,13 +511,13 @@ fn rs_rows(
                             planes.push((*gates, Some(crate::rs::gdn_scalars_bytes(*v_heads))));
                         }
                     }
-                    recurrences.push((planes, *state, node.layer));
+                    recurrences.push((planes, *state, fallback_group));
                 }
             }
             // With `rs_corrected` a KDA row keeps its keys (the conv
             // output's key plane, bf16) and its corrected values (f32), as
             // a gated-delta row does.
-            Operation::Ssm(Ssm::KdaChunked {
+            Operation::Ssm(Ssm::Kda {
                 mixed,
                 f,
                 b,
@@ -537,7 +526,7 @@ fn rs_rows(
                 heads,
                 head_dim,
                 ..
-            }) => {
+            }) if !crate::regime::is_step_arm(trace, node) => {
                 if let Some(x) = conv_x(*mixed) {
                     let mut planes = vec![(x, None), (*f, None), (*b, None)];
                     if rs_corrected {
@@ -545,21 +534,21 @@ fn rs_rows(
                         planes.push((*mixed, Some(width * RS_ELEMENT)));
                         planes.push((*y, Some(width * 4)));
                     }
-                    recurrences.push((planes, *state, node.layer));
+                    recurrences.push((planes, *state, fallback_group));
                 }
             }
             // A Mamba-2 layer replays its conv's input and its step sizes;
             // its gate `z` reads only the rows a fire lands. With
             // `rs_corrected` a row keeps its convolved `x | B` (the conv
             // output but its `C`), which its decode step reads it by.
-            Operation::Ssm(Ssm::Mamba2Chunked {
+            Operation::Ssm(Ssm::Mamba2 {
                 xbc,
                 dt,
                 state,
                 groups,
                 state_dim,
                 ..
-            }) => {
+            }) if !crate::regime::is_step_arm(trace, node) => {
                 if let Some(x) = conv_x(*xbc) {
                     let mut planes = vec![(x, None), (*dt, None)];
                     if rs_corrected {
@@ -567,16 +556,14 @@ fn rs_rows(
                         let xb = xbc_width.saturating_sub(u64::from(groups * state_dim));
                         planes.push((*xbc, Some(xb * RS_ELEMENT)));
                     }
-                    recurrences.push((planes, *state, node.layer));
+                    recurrences.push((planes, *state, fallback_group));
                 }
             }
-            Operation::Gather(
-                Gather::NgramIds { ids, state, .. } | Gather::NgramIdsChunked { ids, state, .. },
-            ) => {
+            Operation::Gather(Gather::NgramIds { ids, state, .. }) => {
                 if let Some(row) = cache(*state)
                     && !windows.iter().any(|(seen, ..)| *seen == row)
                 {
-                    windows.push((row, *ids, node.layer));
+                    windows.push((row, *ids));
                 }
             }
             _ => {}
@@ -585,10 +572,6 @@ fn rs_rows(
     let mut rows = Vec::new();
     let mut push = |planes: Vec<RsPlane>, state: Option<u32>, layer: Option<u32>, shard| {
         let id = RowId::Rs(u32::try_from(rows.len()).unwrap_or(u32::MAX));
-        let layer = state
-            .and_then(|row| readers.get(row as usize))
-            .and_then(|r| r.layer)
-            .or(layer);
         rows.push((
             TokenRow {
                 id,
@@ -601,7 +584,8 @@ fn rs_rows(
             RsRow { state, planes },
         ));
     };
-    for (values, state, layer) in recurrences {
+    let mut max_recurrence_layer: Option<u32> = None;
+    for (values, state, fallback_layer) in recurrences {
         let mut planes = Vec::with_capacity(values.len());
         let mut width = 0u64;
         for (value, bytes) in values {
@@ -613,22 +597,33 @@ fn rs_rows(
             planes.push(RsPlane { value, bytes });
         }
         let row = cache(state);
+        let layer = row
+            .and_then(|row| readers.get(row as usize))
+            .and_then(|r| r.layer)
+            .or(fallback_layer);
+        if let Some(l) = layer {
+            max_recurrence_layer = Some(max_recurrence_layer.map_or(l, |cur| cur.max(l)));
+        }
         // The rs planes are cut as the recurrence's own state is: as many
         // parts as its heads let the ranks cut.
         let shard = match row.and_then(|row| trace.caches.get(row as usize)) {
-            Some(CacheRow::State { shard, .. }) if *shard != Shard::Replicated => Shard::Cut {
+            Some(CacheRow::State { shard, .. }) if *shard != Split::Replicated => Split::Cut {
                 axis: 1,
                 segments: vec![width],
                 heads: match shard {
-                    Shard::Cut { heads, .. } => heads.clone(),
+                    Split::Cut { heads, .. } => heads.clone(),
                     _ => Vec::new(),
                 },
             },
-            _ => Shard::Replicated,
+            _ => Split::Replicated,
         };
         push(planes, row, layer, shard);
     }
-    for (row, ids, layer) in windows {
+    // N-gram id windows sort after every buffered recurrence row in the rs list
+    // while keeping `Option<u32>` layer order strictly non-decreasing (matching
+    // both `store::rs::Buffers::reserve` and layer-major rs-list invariants).
+    let mut next_window_layer = max_recurrence_layer.map_or(0, |l| l.saturating_add(1));
+    for (row, ids) in windows {
         let element = match trace.values.get(ids.0 as usize).map(|d| &d.ty) {
             Some(Ty::Tensor { dtype, .. }) => elem_bytes(*dtype),
             _ => None,
@@ -637,11 +632,13 @@ fn rs_rows(
             .zip(element)
             .map(|(w, e)| w * e)
             .ok_or(ChunkError::UnsizedRs)?;
+        let layer = Some(next_window_layer);
+        next_window_layer = next_window_layer.saturating_add(1);
         push(
             vec![RsPlane { value: ids, bytes }],
             Some(row),
             layer,
-            Shard::Replicated,
+            Split::Replicated,
         );
     }
     Ok(rows)

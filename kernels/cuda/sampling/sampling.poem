@@ -1,0 +1,264 @@
+# CUDA Sampling Kernel Manifest (`kernels/cuda/sampling/sampling.poem`).
+# Direct Tier-1 primitive dispatch for `sampling.argmax`, `sampling.top_k`,
+# `sampling.markov_walk`, and `sampling.selector_walk`.
+
+def _align16(n):
+    return ((n + 15) // 16) * 16
+
+# 1. sampling.argmax
+def _argmax(call, dev):
+    rows = call.rows("x")
+    width = call.cols("x")
+    depth = call.cols("y")
+    column = call.attr("column", 0)
+    if rows <= 0 or width <= 0 or depth <= 0 or column < 0 or column >= depth:
+        return None
+    if call.dtype("y") != dtype.i32 or call.rows("y") != rows:
+        return None
+    t = "::pie::bf16" if call.dtype("x") == dtype.bf16 else "float"
+    return launch(
+        source = "topk.cu",
+        entry = "::pie::sampling::argmax<{}>".format(t),
+        grid = [rows, 1, 1],
+        block = [1024, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("y", offset = False),
+            width,
+            depth,
+            ATTR("column"),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "sampling.argmax",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["column"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _argmax),
+        variant(when = {"x.dtype": dtype.f32}, configure = _argmax),
+    ],
+)
+
+# 2. sampling.top_k
+def _top_k(call, dev):
+    k = call.attr("k", 8)
+    if k != 8 and k != 16:
+        return None
+    rows = call.rows("x")
+    width = call.cols("x")
+    if rows <= 0 or width <= 0:
+        return None
+    if call.rows("values") != rows or call.cols("values") != k or call.dtype("values") != dtype.f32:
+        return None
+    if call.rows("indices") != rows or call.cols("indices") != k or call.dtype("indices") != dtype.i32:
+        return None
+    t = "::pie::bf16" if call.dtype("x") == dtype.bf16 else "float"
+    return launch(
+        source = "topk.cu",
+        entry = "::pie::sampling::topk<{}, {}>".format(t, k),
+        grid = [rows, 1, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("values", offset = False),
+            OUT("indices", offset = False),
+            width,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "sampling.top_k",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["values", "indices"],
+    attrs = ["k"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _top_k),
+        variant(when = {"x.dtype": dtype.f32}, configure = _top_k),
+    ],
+)
+
+# 3. sampling.markov_walk
+def _markov_walk(call, dev):
+    # `step` uses mma_m16n8k16 + cp.async + 101376 B dynamic shared memory.
+    step_smem = (128 + 32) * (256 + 8) * 2 + 32 * (128 + 4) * 4
+    if dev.sm_major < 8 or dev.max_smem_optin < step_smem:
+        return None
+    readouts = call.rows("logits")
+    vocab = call.cols("logits")
+    steps = call.attr("block", 0)
+    if readouts <= 0 or vocab <= 0 or steps <= 0 or steps > 64:
+        return None
+    logits_dt = call.dtype("logits")
+    if call.dtype("biased") != logits_dt or call.rows("biased") != readouts or call.cols("biased") != vocab:
+        return None
+    if call.dtype("picks") != dtype.i32 or call.rows("picks") != readouts:
+        return None
+    if call.dtype("embed") != dtype.bf16 or call.dtype("head") != dtype.bf16:
+        return None
+    if call.cols("embed") != 256 or call.cols("head") != 256 or call.rows("head") != vocab:
+        return None
+    if call.dtype("tokens") != dtype.i32 or call.rows("tokens") != readouts:
+        return None
+    if call.dtype("positions") != dtype.i32 or call.rows("positions") != readouts:
+        return None
+    if call.dtype("ends") != dtype.i32 or call.rows("ends") != readouts:
+        return None
+
+    off_keys = _align16(readouts * 256 * 2)
+    off_lists = _align16(off_keys + readouts * 8)
+    off_depth = _align16(off_lists + readouts * steps * 4)
+    off_counts = _align16(off_depth + readouts * 4)
+    scratch_bytes = _align16(off_counts + steps * 4)
+
+    step_entry = "pie_markov_step_bf16" if logits_dt == dtype.bf16 else "pie_markov_step_f32"
+    gather_blocks = (readouts + 7) // 8
+    tile_blocks = (vocab + 127) // 128
+    pick_blocks = (readouts + 127) // 128
+
+    passes = [
+        launch(
+            source = "markov_walk.cu",
+            entry = "pie_markov_plan",
+            grid = [1, 1, 1],
+            block = [1024, 1, 1],
+            args = [
+                IN("positions", offset = False),
+                IN("ends", offset = False),
+                readouts,
+                steps,
+                SCRATCH,
+            ],
+        ),
+    ]
+    for s in range(steps):
+        passes.append(
+            launch(
+                source = "markov_walk.cu",
+                entry = "pie_markov_gather",
+                grid = [gather_blocks, 1, 1],
+                block = [256, 1, 1],
+                args = [
+                    IN("tokens", offset = False),
+                    IN("embed", offset = False),
+                    SCRATCH,
+                    readouts,
+                    steps,
+                    s,
+                ],
+            )
+        )
+        passes.append(
+            launch(
+                source = "markov_walk.cu",
+                entry = step_entry,
+                grid = [tile_blocks, 1, 1],
+                block = [256, 1, 1],
+                smem = step_smem,
+                args = [
+                    IN("logits", offset = False),
+                    IN("head", offset = False),
+                    OUT("biased", offset = False),
+                    SCRATCH,
+                    readouts,
+                    vocab,
+                    steps,
+                    s,
+                ],
+            )
+        )
+    passes.append(
+        launch(
+            source = "markov_walk.cu",
+            entry = "pie_markov_picks",
+            grid = [pick_blocks, 1, 1],
+            block = [128, 1, 1],
+            args = [
+                SCRATCH,
+                OUT("picks", offset = False),
+                readouts,
+                steps,
+            ],
+        )
+    )
+    return plan(passes = passes, scratch_bytes = scratch_bytes)
+
+kernel(
+    "sampling.markov_walk",
+    target = "cuda",
+    stage = "pre",
+    ins = ["logits", "tokens", "positions", "ends", "embed", "head"],
+    outs = ["biased", "picks"],
+    attrs = ["block"],
+    variants = [
+        variant(when = {"logits.dtype": dtype.bf16}, configure = _markov_walk),
+        variant(when = {"logits.dtype": dtype.f32}, configure = _markov_walk),
+    ],
+)
+
+# 4. sampling.selector_walk
+def _selector_walk(call, dev):
+    first = call.attr("first", 0)
+    lanes = call.attr("lanes", 0)
+    if first < 0 or first > 1 or lanes <= 0:
+        return None
+    k = call.cols("cand")
+    rows = call.rows("cand")
+    rank = call.cols("pred")
+    vocab = call.rows("pred")
+    if k <= 0 or k > 16 or rows <= 0 or rank <= 0 or vocab <= 0:
+        return None
+    if call.dtype("cand") != dtype.i32 or call.dtype("unary") != dtype.f32:
+        return None
+    if call.dtype("tokens") != dtype.i32 or call.dtype("picks") != dtype.i32:
+        return None
+    if call.dtype("succ") != dtype.bf16 or call.cols("succ") != rank or call.rows("succ") != vocab:
+        return None
+    if call.rows("unary") != rows or call.cols("unary") != k:
+        return None
+    if call.rows("tokens") != rows or call.rows("picks") != rows:
+        return None
+    has_hp = 1 if call.has("hp") else 0
+    if has_hp and (call.dtype("hp") != dtype.bf16 or call.cols("hp") != rank or call.rows("hp") != rows):
+        return None
+    return launch(
+        source = "selector_walk.cu",
+        entry = "::pie::sampling::selector_walk<::pie::bf16>",
+        grid = [lanes, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("cand", offset = False),
+            RAGGED_INDPTR("cand"),
+            IN("unary", offset = False),
+            IN("hp", offset = False) if has_hp else IN("pred", offset = False),
+            IN("tokens", offset = False),
+            IN("pred", offset = False),
+            IN("succ", offset = False),
+            OUT("picks", offset = False),
+            k,
+            rank,
+            vocab,
+            has_hp,
+            first,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "sampling.selector_walk",
+    target = "cuda",
+    stage = "pre",
+    ins = ["cand", "unary", "hp", "tokens", "pred", "succ"],
+    outs = ["picks"],
+    attrs = ["first", "lanes"],
+    variants = [
+        variant(when = {"pred.dtype": dtype.bf16}, configure = _selector_walk),
+    ],
+)

@@ -61,6 +61,9 @@ pub struct Plane {
 
 impl Plane {
     fn heads_per_rank(&self, ranks: u32) -> u32 {
+        if self.heads == 0 {
+            return 0;
+        }
         (self.heads / ranks.max(1)).max(1)
     }
 
@@ -68,6 +71,9 @@ impl Plane {
     /// across ranks (and a rank of a group wider than the heads holds a copy
     /// of one).
     fn head_of(&self, ranks: u32, rank: u32, local: u32) -> u32 {
+        if self.heads == 0 {
+            return 0;
+        }
         if self.heads >= ranks {
             rank * self.heads_per_rank(ranks) + local
         } else {
@@ -80,6 +86,128 @@ impl Plane {
             * self.heads_per_rank(ranks) as usize
             * self.head_dim as usize
             * self.elem_bytes as usize
+    }
+}
+
+/// Which kind of per-layer state a shard holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LayerKind {
+    /// Full KV cache layer (keys + values).
+    FullKv,
+    /// Sliding-window KV cache layer.
+    WindowedKv { window: u32 },
+    /// Compressed MLA latent plane (single replicated plane, 0 V-heads).
+    Latent,
+    /// Fixed-size recurrent state (SSM / conv / GDN / KDA / Mamba-2).
+    Recurrent,
+}
+
+/// How a layer's heads/planes are distributed across TP ranks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlaneDistribution {
+    /// Heads split across TP ranks (`total_heads == 0` denotes an absent plane, e.g. MLA V).
+    HeadSharded { total_heads: u32 },
+    /// Replicated whole on every TP rank (e.g. MLA latent plane).
+    Replicated,
+}
+
+/// Memory axis order within a KV page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HeadOrder {
+    /// `[token, head, dim]`
+    Nhd,
+    /// `[head, token, dim]`
+    Hnd,
+}
+
+/// Element packing for a state plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlanePacking {
+    /// Uncompressed dense elements (e.g. `bf16` = 16, `fp8` = 8).
+    Dense { elem_bits: u32 },
+    /// Block-quantized rows with inline scales (e.g. `KvU4`).
+    BlockScaled { block_elems: u32, row_bytes: u32 },
+}
+
+/// Physical layout of one layer's state plane.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LayerLayout {
+    pub kind: LayerKind,
+    pub distribution: PlaneDistribution,
+    pub head_dim: u32,
+    pub order: HeadOrder,
+    pub packing: PlanePacking,
+}
+
+/// Physical wire & page geometry of one shard's state, orthogonal to compute
+/// kernel identity ([`crate::NumericsClass`]).
+///
+/// Two shards whose `ShardLayout`s are [`Self::wire_compatible`] can exchange
+/// KV/recurrent state directly (resharding across `ranks`) even when they run
+/// different kernel schedules (e.g., disaggregated Prefill vs. Decode).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ShardLayout {
+    pub ranks: u32,
+    pub page_tokens: u32,
+    pub layers: Vec<LayerLayout>,
+}
+
+impl ShardLayout {
+    /// Whether `other` holds the exact same physical state (possibly sharded
+    /// across a different TP `ranks` count).
+    #[must_use]
+    pub fn wire_compatible(&self, other: &ShardLayout) -> bool {
+        self.page_tokens == other.page_tokens && self.layers == other.layers
+    }
+
+    /// Lower a dense NHD `ShardLayout` into a [`PageLayout`] for [`reshard`],
+    /// mapping [`PlaneDistribution::Replicated`] to `heads = 1` and
+    /// `HeadSharded { total_heads: 0 }` (MLA absent V plane) to `heads = 0`.
+    #[must_use]
+    pub fn to_page_layout(&self) -> Option<PageLayout> {
+        let mut planes = Vec::with_capacity(self.layers.len() * 2);
+        for layer in &self.layers {
+            if layer.order != HeadOrder::Nhd {
+                return None;
+            }
+            let PlanePacking::Dense { elem_bits } = layer.packing else {
+                return None;
+            };
+            if elem_bits == 0 || !elem_bits.is_multiple_of(8) {
+                return None;
+            }
+            let elem_bytes = elem_bits / 8;
+            let heads = match layer.distribution {
+                PlaneDistribution::HeadSharded { total_heads } => total_heads,
+                PlaneDistribution::Replicated => 1,
+            };
+            match layer.kind {
+                LayerKind::FullKv | LayerKind::WindowedKv { .. } => {
+                    planes.push(Plane {
+                        heads,
+                        head_dim: layer.head_dim,
+                        elem_bytes,
+                    });
+                    planes.push(Plane {
+                        heads,
+                        head_dim: layer.head_dim,
+                        elem_bytes,
+                    });
+                }
+                LayerKind::Latent | LayerKind::Recurrent => {
+                    planes.push(Plane {
+                        heads,
+                        head_dim: layer.head_dim,
+                        elem_bytes,
+                    });
+                }
+            }
+        }
+        Some(PageLayout {
+            ranks: self.ranks,
+            page_tokens: self.page_tokens,
+            planes,
+        })
     }
 }
 
@@ -142,6 +270,9 @@ pub fn reshard(
         let mut plane_at_dst = 0usize;
         let mut plane_at_src = 0usize;
         for plane in &to.planes {
+            if plane.heads == 0 {
+                continue;
+            }
             let head = plane.head_dim as usize * plane.elem_bytes as usize;
             let (src_heads, dst_heads) = (
                 plane.heads_per_rank(from.ranks) as usize,
@@ -249,5 +380,48 @@ mod tests {
         let mut other = layout(1);
         other.planes[0].head_dim = 4;
         assert!(reshard(&fill(&layout(1), 1), 1, &layout(1), &other).is_err());
+    }
+
+    #[test]
+    fn mla_zero_v_heads_and_replicated_latent_reshard_without_panic() {
+        let mla = |ranks: u32| ShardLayout {
+            ranks,
+            page_tokens: 2,
+            layers: vec![
+                LayerLayout {
+                    kind: LayerKind::Latent,
+                    distribution: PlaneDistribution::Replicated,
+                    head_dim: 4,
+                    order: HeadOrder::Nhd,
+                    packing: PlanePacking::Dense { elem_bits: 16 },
+                },
+                // Absent V plane (0 heads) must neither allocate nor divide by zero.
+                LayerLayout {
+                    kind: LayerKind::Recurrent,
+                    distribution: PlaneDistribution::HeadSharded { total_heads: 0 },
+                    head_dim: 4,
+                    order: HeadOrder::Nhd,
+                    packing: PlanePacking::Dense { elem_bits: 16 },
+                },
+            ],
+        };
+        let s1 = mla(1);
+        let s4 = mla(4);
+        assert!(s1.wire_compatible(&s4));
+        let p1 = s1.to_page_layout().expect("dense NHD converts");
+        let p4 = s4.to_page_layout().expect("dense NHD converts");
+        assert_eq!(p1.planes[1].heads, 0);
+        assert_eq!(p1.bytes(2), 2 * 2 * 4 * 2);
+        let src: Vec<u8> = (0..p1.bytes(2) as u8).collect();
+        let replicated =
+            reshard(&src, 2, &p1, &p4).expect("reshards replicated latent + 0-head plane");
+        assert_eq!(replicated.len(), p4.bytes(2));
+        // Every destination rank holds an identical copy of the latent plane.
+        for rank in 0..4 {
+            let chunk = &replicated[rank * src.len()..(rank + 1) * src.len()];
+            assert_eq!(chunk, src.as_slice());
+        }
+        let back = reshard(&replicated, 2, &p4, &p1).expect("reshards back to 1 rank");
+        assert_eq!(back, src);
     }
 }

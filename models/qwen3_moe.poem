@@ -9,64 +9,251 @@
 # 30B-A3B-2507's, so an import reads it as that unless told `--deployment
 # qwen3-coder-30b-a3b-...`.
 
-load("//pie/codec.poem", "mapped")
-load("//lib/adapters.poem", "banks", "corrected")
-load("//lib/blocks.poem", "attention")
-load("//lib/spoken.poem", "QWEN_STOP")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "attention", "rmsnorm")
 
-CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
+TEMPLATE_CHATML = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 # Qwen3-Coder: no thinking block, its calls XML.
-CODER = template("qwen3_coder")
-TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<|im_start|>"]])
+TEMPLATE_CODER = template("qwen3_coder")
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
 
-def qwen3(id, layers, mini = False, spoken = CHATML):
-    return model(id, mini = mini, template = spoken, tokenizer = TOKENIZER, arch = "qwen3_moe", layers = layers, vocab = 151936)
-
-MODELS = [
-    qwen3("qwen3-30b-a3b", layers = 48),
-    qwen3("qwen3-30b-a3b-2507", layers = 48),
-    qwen3("qwen3-30b-a3b-mini", layers = 4, mini = True),
-    qwen3("qwen3-235b-a22b", layers = 94),
-    qwen3("qwen3-235b-a22b-2507", layers = 94),
-    qwen3("qwen3-235b-a22b-2507-mini", layers = 4, mini = True),
-    qwen3("qwen3-coder-480b-a35b", layers = 62, spoken = CODER),
-    qwen3("qwen3-coder-480b-a35b-mini", layers = 4, mini = True, spoken = CODER),
-    qwen3("qwen3-coder-30b-a3b", layers = 48, spoken = CODER),
+SPECS = [
+    spec(
+        "qwen3-30b-a3b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 48,
+        vocab = 151936,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 4,
+        head_dim = 128,
+        experts = 128,
+        top_k = 8,
+        inter = 768,
+        theta = 1000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-30b-a3b-2507",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 48,
+        vocab = 151936,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 4,
+        head_dim = 128,
+        experts = 128,
+        top_k = 8,
+        inter = 768,
+        theta = 10000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-30b-a3b-mini",
+        mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 4,
+        vocab = 151936,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 4,
+        head_dim = 128,
+        experts = 16,
+        top_k = 8,
+        inter = 768,
+        theta = 1000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-235b-a22b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 94,
+        vocab = 151936,
+        hidden = 4096,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 128,
+        experts = 128,
+        top_k = 8,
+        inter = 1536,
+        theta = 1000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-235b-a22b-2507",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 94,
+        vocab = 151936,
+        hidden = 4096,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 128,
+        experts = 128,
+        top_k = 8,
+        inter = 1536,
+        theta = 5000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-235b-a22b-2507-mini",
+        mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 4,
+        vocab = 151936,
+        hidden = 4096,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 128,
+        experts = 16,
+        top_k = 8,
+        inter = 1536,
+        theta = 5000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-coder-480b-a35b",
+        template = TEMPLATE_CODER,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 62,
+        vocab = 151936,
+        hidden = 6144,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        experts = 160,
+        top_k = 8,
+        inter = 2560,
+        theta = 10000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-coder-480b-a35b-mini",
+        mini = True,
+        template = TEMPLATE_CODER,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 4,
+        vocab = 151936,
+        hidden = 6144,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        experts = 16,
+        top_k = 8,
+        inter = 2560,
+        theta = 10000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-coder-30b-a3b",
+        template = TEMPLATE_CODER,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_moe",
+        layers = 48,
+        vocab = 151936,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 4,
+        head_dim = 128,
+        experts = 128,
+        top_k = 8,
+        inter = 768,
+        theta = 10000000.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
 ]
-
-BF = dtype.bf16
-U4 = dtype.u4g64
-F8 = dtype.e4m3tile128a8
-NV4 = dtype.nvfp4a4
-NV4W = dtype.nvfp4
-
-def rows(id, mini = False):
-    """A model's rows: as released, Qwen's FP8, quantized to u4 at import,
-    and modelopt's NVFP4 (projections against bf16 activations, experts
-    against NVFP4 ones, or bf16 where no GEMM quantizes them)."""
-    out = [
-        deployment(id, weights = BF, kv = BF),
-        deployment(id, weights = F8, kv = BF),
-        deployment(id, weights = F8, kv = dtype.e4m3),
-        deployment(id, weights = [NV4W, NV4], kv = BF),
-        deployment(id, weights = [NV4W, NV4], kv = dtype.e4m3),
-        deployment(id, weights = [NV4W, NV4W], kv = BF),
-    ]
-    if not mini:
-        out.append(deployment(id, weights = U4, kv = BF))
-    return out
-
-DEPLOYMENTS = (
-    rows("qwen3-30b-a3b") +
-    rows("qwen3-30b-a3b-2507") +
-    rows("qwen3-30b-a3b-mini", mini = True) +
-    rows("qwen3-235b-a22b") +
-    rows("qwen3-235b-a22b-2507") +
-    rows("qwen3-235b-a22b-2507-mini", mini = True) +
-    rows("qwen3-coder-480b-a35b") +
-    rows("qwen3-coder-480b-a35b-mini", mini = True) +
-    rows("qwen3-coder-30b-a3b")
-)
 
 # The weights of Qwen 3 MoE: per layer an RMS norm, the q, k and v
 # projections with per-head q and k norms, the output projection, an RMS
@@ -76,173 +263,99 @@ DEPLOYMENTS = (
 # norms, the router, the embedding and the head stay bf16 under a release's
 # FP8 or NVFP4. Each layer also has the LoRA banks the host registers.
 
-def dims(hidden, layers, q_heads, kv_heads, experts, inter, theta):
-    return struct(
-        hidden = hidden,
-        layers = layers,
-        q_heads = q_heads,
-        kv_heads = kv_heads,
-        head_dim = 128,
-        experts = experts,
-        top_k = 8,
-        inter = inter,
-        vocab = 151936,
-        theta = theta,
-        norm_eps = 1e-6,
+def layer(c, n_experts, proj, experts_dt, kv):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj, kv, c.theta, eps = c.eps, qk_norm = "head", adapted = True),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        router = linear(c.hidden, n_experts),
+        gate = expert_bank(n_experts, c.inter, c.hidden, experts_dt),
+        up = expert_bank(n_experts, c.inter, c.hidden, experts_dt),
+        down = expert_bank(n_experts, c.hidden, c.inter, experts_dt),
     )
 
-A3B = dict(hidden = 2048, q_heads = 32, kv_heads = 4, inter = 768)
-A22B = dict(hidden = 4096, q_heads = 64, kv_heads = 4, inter = 1536)
-A35B = dict(hidden = 6144, q_heads = 96, kv_heads = 8, inter = 2560)
-
-DIMS = {
-    "qwen3-30b-a3b": dims(layers = 48, experts = 128, theta = 1000000.0, **A3B),
-    "qwen3-30b-a3b-2507": dims(layers = 48, experts = 128, theta = 10000000.0, **A3B),
-    "qwen3-30b-a3b-mini": dims(layers = 4, experts = 16, theta = 1000000.0, **A3B),
-    "qwen3-235b-a22b": dims(layers = 94, experts = 128, theta = 1000000.0, **A22B),
-    "qwen3-235b-a22b-2507": dims(layers = 94, experts = 128, theta = 5000000.0, **A22B),
-    "qwen3-235b-a22b-2507-mini": dims(layers = 4, experts = 16, theta = 5000000.0, **A22B),
-    "qwen3-coder-30b-a3b": dims(layers = 48, experts = 128, theta = 10000000.0, **A3B),
-    "qwen3-coder-480b-a35b": dims(layers = 62, experts = 160, theta = 10000000.0, **A35B),
-    "qwen3-coder-480b-a35b-mini": dims(layers = 4, experts = 16, theta = 10000000.0, **A35B),
-}
-
-# A release whose planes a deployment keeps as released, its tables bf16.
-RELEASED = [dtype.e4m3tile128a8, dtype.nvfp4, dtype.nvfp4a4]
-
-def layout(id, deploy):
-    r = roles(deploy, "proj", "experts")
-    proj, experts = r.proj, r.experts
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(id))
-    table = dtype.bf16 if proj in RELEASED else proj
-    d = DIMS[id]
-    # The first layers and experts of the whole model, at full width.
-    if deploy.layers or deploy.experts:
-        d = dims(d.hidden, deploy.layers or d.layers, d.q_heads, d.kv_heads, deploy.experts or d.experts, d.inter, d.theta)
-    hidden, hd = d.hidden, d.head_dim
-    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
-
-    def layer(l):
-        lora_a, lora_b = banks(hidden)
-        return struct(
-            attn_norm = weight([hidden]),
-            q = weight([q_width, hidden], proj),
-            k = weight([kv_width, hidden], proj),
-            v = weight([kv_width, hidden], proj),
-            o = weight([hidden, q_width], proj),
-            q_norm = weight([hd]),
-            k_norm = weight([hd]),
-            mlp_norm = weight([hidden]),
-            router = weight([d.experts, hidden]),
-            gate = weight([d.experts, d.inter, hidden], experts),
-            up = weight([d.experts, d.inter, hidden], experts),
-            down = weight([d.experts, hidden, d.inter], experts),
-            # Its keys and values, two planes of its kv heads a token.
-            kv = state([tokens, 2, d.kv_heads, hd], deploy.kv),
-            lora_a = lora_a,
-            lora_b = lora_b,
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        y = residual_add(o, y)
+        x = s.mlp_norm(y)
+        experts, weights = ops.linear.moe_route(s.router(x), n_experts, c.top_k, routing.softmax())
+        gate = ops.linear.indexed_matmul(x, s.gate, experts, c.top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, experts, c.top_k))
+        return residual_add(
+            ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, experts, c.top_k), weights),
+            y,
         )
 
-    return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        q_width = q_width,
-        experts = d.experts,
-        top_k = d.top_k,
-        inter = d.inter,
-        theta = d.theta,
-        eps = d.norm_eps,
-        sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = weight([d.vocab, hidden], table),
-        head = weight([d.vocab, hidden], table),
-        layers = [layer(l) for l in range(d.layers)],
-        final_norm = weight([hidden]),
+    return module(s, forward)
+
+def model(c, deploy):
+    r = roles(deploy, "proj", "experts")
+    proj, experts_dt = r.proj, r.experts
+    # A release whose planes a deployment keeps as released, its tables bf16.
+    released = [dtype.e4m3tile128a8, dtype.nvfp4, dtype.nvfp4a4]
+    table = dtype.bf16 if proj in released else proj
+    n_layers = deploy.layers or c.layers
+    n_experts = deploy.experts or c.experts
+    s = struct(
+        embed = embed(c.vocab, c.hidden, table),
+        head = linear(c.hidden, c.vocab, table),
+        layers = [layer(c, n_experts, proj, experts_dt, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
     )
 
-# How a Qwen 3 MoE checkpoint is read: transformers' safetensors under
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for blk in s.layers:
+            y = blk(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# How a Qwen 3 MoE checkpoint is read: Hugging Face safetensors under
 # `model.`, each expert apart, as released (bf16), as Qwen releases it in FP8
 # (e4m3 codes beside 128-square block factors), or as modelopt exports it in
 # NVFP4 (codes, e4m3 scales a 16, a tensor scale and an input scale a leg);
 # recognized by its per-head q norm and its first expert, and checked against
 # its config.
 
-def configured(m):
+def checkpoints(m):
+    c = m.spec
     return [
-        config("hidden_size", m.hidden),
-        config("vocab_size", m.vocab),
-        config("num_attention_heads", m.q_heads),
-        config("num_key_value_heads", m.kv_heads),
-        config("head_dim", m.head_dim),
-        config("num_hidden_layers", len(m.layers)),
-        config("moe_intermediate_size", m.inter),
-        config("num_experts", m.experts),
-        config("num_experts_per_tok", m.top_k),
-        config("rms_norm_eps", m.eps),
-        config("rope_theta", m.theta),
+        checkpoint(
+            "hf",
+            recognizes = lambda checkpoint: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.q_heads,
+                "num_key_value_heads": c.kv_heads,
+                "head_dim": c.head_dim,
+                "num_hidden_layers": len(m.layers),
+                "moe_intermediate_size": c.inter,
+                "num_experts": m.layers[0].gate.shape[0],
+                "num_experts_per_tok": c.top_k,
+                "rms_norm_eps": c.eps,
+                "rope_theta": c.theta,
+            },
+            map = [
+                ("model.embed_tokens.weight", "embed"),
+                ("model.norm.weight", "final_norm.w"),
+                ("lm_head.weight", "head"),
+                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
+                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+                ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm.w"),
+                ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm.w"),
+                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
+                ("model.layers.{l}.mlp.gate.weight", "layers.{l}.router"),
+                ("model.layers.{l}.mlp.experts.{e}.gate_proj.weight", "layers.{l}.gate"),
+                ("model.layers.{l}.mlp.experts.{e}.up_proj.weight", "layers.{l}.up"),
+                ("model.layers.{l}.mlp.experts.{e}.down_proj.weight", "layers.{l}.down"),
+            ],
+        ),
     ]
-
-def formats(m):
-    return [format(
-        "transformers",
-        recognizes = lambda checkpoint: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
-        read = lambda reads: mapped(reads, m, TRANSFORMERS),
-        states = configured(m),
-    )]
-
-TRANSFORMERS = [
-    ("model.embed_tokens.weight", "embed"),
-    ("model.norm.weight", "final_norm"),
-    ("lm_head.weight", "head"),
-    ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-    ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-    ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-    ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-    ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-    ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
-    ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
-    ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
-    ("model.layers.{l}.mlp.gate.weight", "layers.{l}.router"),
-    ("model.layers.{l}.mlp.experts.{e}.gate_proj.weight", "layers.{l}.gate"),
-    ("model.layers.{l}.mlp.experts.{e}.up_proj.weight", "layers.{l}.up"),
-    ("model.layers.{l}.mlp.experts.{e}.down_proj.weight", "layers.{l}.down"),
-]
-
-# The forward of Qwen 3 MoE: pre-norm layers of full grouped-query attention,
-# its q and k RMS-normed per head and rotated in full (neox halves), and a
-# routed MLP: the router's softmax picks `top_k` experts, their weights
-# renormalized over the pick. A row with an adapter adds its LoRA correction
-# to the attention's output.
-
-def forward(m, inputs):
-    positions = inputs.positions()
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
-    routes = inputs.adapter_routes()
-
-    def block(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, m.eps)
-        o = attention(x, inputs, m, w, positions, qk_norm = "head")
-        y = ops.elemwise.residual_add(corrected(x, o, w, routes), y)
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, m.eps)
-        return ops.elemwise.residual_add(moe(x, m, w), y)
-
-    y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    output("logits", ops.linear.lm_head(x, m.head))
-
-def moe(x, m, w):
-    """`m.top_k` of `m.experts`, weighted by the router's softmax over them."""
-    experts, weights = ops.linear.moe_route(
-        ops.linear.matmul(x, w.router),
-        m.experts,
-        m.top_k,
-        routing.softmax(),
-    )
-
-    gate = ops.linear.moe_matmul_select(x, w.gate, experts, m.top_k)
-    hidden = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, w.up, experts, m.top_k))
-    return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, w.down, experts, m.top_k), weights)

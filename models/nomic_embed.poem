@@ -1,0 +1,338 @@
+# Modern Bidirectional Embedding Encoders (`nomic-ai/nomic-embed-text-v1.5`,
+# `Snowflake/snowflake-arctic-embed-l-v2.0`, `Alibaba-NLP/gte-multilingual-base`):
+# post-LayerNorm bidirectional Transformer with unmasked paged self-attention,
+# NeoX RoPE (Nomic theta=1000 SwiGLU; GTE theta=160000 linear-scaled GeGLU) or
+# learned XLM-RoBERTa positions (Arctic-Embed-L v2.0 GELU), emitting
+# L2-normalized `"embeddings"` at `readout_rows()`.
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/nn.poem", "layernorm", "swiglu")
+
+TEMPLATE = template("raw", stop = ["[SEP]", "</s>"])
+TOKENIZER_BERT = tokenizer(markers = [["[CLS]", "[SEP]"]])
+TOKENIZER_SPM = tokenizer(markers = [["<s>", "</s>"]])
+
+SPECS = [
+    spec(
+        "nomic-embed-text-v1.5",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER_BERT,
+        arch = "nomic_embed",
+        layers = 12,
+        vocab = 30528,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 2048,
+        pos_offset = 0,
+        rotary = True,
+        theta = 1000.0,
+        rope_factor = 0.0,
+        qkv_packed = True,
+        qkv_bias = False,
+        mlp_kind = "swiglu",
+        down_bias = False,
+        eps = 1e-12,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "snowflake-arctic-embed-l-v2.0",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER_SPM,
+        arch = "nomic_embed",
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 8194,
+        pos_offset = 2,
+        rotary = False,
+        theta = 0.0,
+        rope_factor = 0.0,
+        qkv_packed = False,
+        qkv_bias = True,
+        mlp_kind = "gelu",
+        down_bias = True,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gte-multilingual-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER_SPM,
+        arch = "nomic_embed",
+        layers = 12,
+        vocab = 250048,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 8192,
+        pos_offset = 0,
+        rotary = True,
+        theta = 160000.0,
+        rope_factor = 1.0671404006768237,
+        qkv_packed = True,
+        qkv_bias = True,
+        mlp_kind = "geglu_packed",
+        down_bias = True,
+        eps = 1e-12,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "nomic-embed-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER_BERT,
+        arch = "nomic_embed",
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        max_pos = 2048,
+        pos_offset = 0,
+        rotary = True,
+        theta = 1000.0,
+        rope_factor = 0.0,
+        qkv_packed = True,
+        qkv_bias = False,
+        mlp_kind = "swiglu",
+        down_bias = False,
+        eps = 1e-12,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+]
+
+# Submodules: L2 row normalization, packed-up-gate GeGLU / exact GELU FFN,
+# bidirectional paged self-attention with optional RoPE, and post-LN encoder layer.
+
+def l2_normalize(x):
+    """Row-wise L2 normalization in F32 with epsilon guard."""
+    xf = x.cast(dtype.f32)
+    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
+    return (xf * inv).cast(x.dtype)
+
+def geglu_packed_mlp(hidden, inter, proj, down_bias):
+    """GTE packed `[up | gate]` GeGLU MLP with exact erf GELU."""
+    s = struct(
+        up_gate = linear(hidden, 2 * inter, proj),
+        down = linear(inter, hidden, proj, bias = down_bias),
+    )
+
+    def forward(s, x):
+        up, gate = ops.gather.split_cols(s.up_gate(x), inter)
+        gated = (ops.elemwise.gelu(gate, False).cast(dtype.f32) * up.cast(dtype.f32)).cast(up.dtype)
+        return s.down(gated)
+
+    return module(s, forward)
+
+def gelu_mlp(hidden, inter, proj, down_bias):
+    """Standard two-layer exact-GELU feed-forward block."""
+    s = struct(
+        fc1 = linear(hidden, inter, proj, bias = True),
+        fc2 = linear(inter, hidden, proj, bias = down_bias),
+    )
+
+    def forward(s, x):
+        return s.fc2(ops.elemwise.gelu(s.fc1(x), False))
+
+    return module(s, forward)
+
+def bidirectional_attention(c, proj, kv):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    if c.qkv_packed:
+        s = struct(
+            qkv = linear(c.hidden, 3 * c.hidden, proj, bias = c.qkv_bias),
+            o = linear(c.hidden, c.hidden, proj, bias = c.qkv_bias),
+            kv = kv,
+        )
+    else:
+        s = struct(
+            q = linear(c.hidden, c.hidden, proj, bias = c.qkv_bias),
+            k = linear(c.hidden, c.hidden, proj, bias = c.qkv_bias),
+            v = linear(c.hidden, c.hidden, proj, bias = c.qkv_bias),
+            o = linear(c.hidden, c.hidden, proj, bias = c.qkv_bias),
+            kv = kv,
+        )
+
+    def forward(s, x, inputs, positions, scaling):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
+        if c.qkv_packed:
+            q, k, v = ops.gather.split_qkv(s.qkv(x), c.hidden, c.hidden)
+        else:
+            q, k, v = s.q(x), s.k(x), s.v(x)
+        if c.rotary:
+            q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k, scaling = scaling)
+        pages = inputs.kv(s.kv)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        a = ops.attn.paged(q, plan, pages, None, hd, c.heads, sm_scale, causal = False)
+        return s.o(a)
+
+    return module(s, forward)
+
+def encoder_layer(c, proj, kv):
+    if c.mlp_kind == "swiglu":
+        mlp = swiglu(c.hidden, c.inter, proj, bias = c.down_bias)
+    elif c.mlp_kind == "geglu_packed":
+        mlp = geglu_packed_mlp(c.hidden, c.inter, proj, c.down_bias)
+    elif c.mlp_kind == "gelu":
+        mlp = gelu_mlp(c.hidden, c.inter, proj, c.down_bias)
+    else:
+        fail("nomic_embed: unknown mlp_kind `{}`".format(c.mlp_kind))
+
+    s = struct(
+        attn = bidirectional_attention(c, proj, kv),
+        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        mlp = mlp,
+        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        y = s.attn_norm(residual_add(s.attn(y, inputs, positions, scaling), y))
+        return s.mlp_norm(residual_add(s.mlp(y), y))
+
+    return module(s, forward)
+
+# Root model: Modern bidirectional embedding encoders.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = dtype.bf16 if (proj == dtype.u8g64 or proj == dtype.u4g64) else proj
+    pos_len = c.max_pos - c.pos_offset
+    n_layers = deploy.layers or c.layers
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim], deploy.kv)
+    rope_cfg = {"rope_type": "linear", "factor": c.rope_factor} if (c.rotary and c.rope_factor > 0.0) else None
+
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, dense_dt),
+        pos_embed = None if c.rotary else weight([pos_len, c.hidden], dense_dt),
+        tok_type_bias = weight([c.hidden], dense_dt),
+        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        layers = [encoder_layer(c, proj, kv()) for _ in range(n_layers)],
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        scaling = rope_scaling(rope_cfg)
+        y = s.word_embed(inputs.tokens())
+        if s.pos_embed != None:
+            y = residual_add(y, ops.gather.embed(positions, s.pos_embed, pos_len))
+        y = s.emb_norm(add_bias(s.tok_type_bias, y))
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        output("embeddings", l2_normalize(x))
+
+    return module(s, forward)
+
+# Checkpoints: NomicBertModel (`emb_ln.*`, `encoder.layers.{l}.attn.Wqkv`,
+# `mlp.{fc11,fc12,fc2}`), Alibaba GteModel (`new.embeddings.*`,
+# `new.encoder.layer.{l}.attention.{qkv_proj,o_proj}`, `mlp.{up_gate_proj,down_proj}`),
+# and Snowflake Arctic-Embed-L v2.0 XLMRobertaModel (`embeddings.*`,
+# `encoder.layer.{l}.attention.self.*`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read(reads, m):
+        if has("emb_ln.weight"):
+            reads.read(m.word_embed, "embeddings.word_embeddings.weight")
+            tt_key = "embeddings.token_type_embeddings.weight"
+            reads.read_expr(m.tok_type_bias, src(tt_key).slice(0, 0, 1).transmute([c.hidden], stored(tt_key)))
+            reads.read(m.emb_norm.w, "emb_ln.weight")
+            reads.read(m.emb_norm.bias, "emb_ln.bias")
+            for l, w in enumerate(m.layers):
+                n = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
+                reads.read(w.attn.qkv, n("attn.Wqkv.weight"))
+                reads.read(w.attn.o, n("attn.out_proj.weight"))
+                reads.read(w.attn_norm.w, n("norm1.weight"))
+                reads.read(w.attn_norm.bias, n("norm1.bias"))
+                reads.read(w.mlp.up, n("mlp.fc11.weight"))
+                reads.read(w.mlp.gate, n("mlp.fc12.weight"))
+                reads.read(w.mlp.down, n("mlp.fc2.weight"))
+                reads.read(w.mlp_norm.w, n("norm2.weight"))
+                reads.read(w.mlp_norm.bias, n("norm2.bias"))
+        elif has("new.embeddings.word_embeddings.weight"):
+            reads.read(m.word_embed, "new.embeddings.word_embeddings.weight")
+            tt_key = "new.embeddings.token_type_embeddings.weight"
+            reads.read_expr(m.tok_type_bias, src(tt_key).slice(0, 0, 1).transmute([c.hidden], stored(tt_key)))
+            reads.read(m.emb_norm.w, "new.embeddings.LayerNorm.weight")
+            reads.read(m.emb_norm.bias, "new.embeddings.LayerNorm.bias")
+            for l, w in enumerate(m.layers):
+                n = lambda leaf: "new.encoder.layer.{}.{}".format(l, leaf)
+                reads.read(w.attn.qkv.w, n("attention.qkv_proj.weight"))
+                reads.read(w.attn.qkv.bias, n("attention.qkv_proj.bias"))
+                reads.read(w.attn.o.w, n("attention.o_proj.weight"))
+                reads.read(w.attn.o.bias, n("attention.o_proj.bias"))
+                reads.read(w.attn_norm.w, n("attn_ln.weight"))
+                reads.read(w.attn_norm.bias, n("attn_ln.bias"))
+                reads.read(w.mlp.up_gate, n("mlp.up_gate_proj.weight"))
+                reads.read(w.mlp.down.w, n("mlp.down_proj.weight"))
+                reads.read(w.mlp.down.bias, n("mlp.down_proj.bias"))
+                reads.read(w.mlp_norm.w, n("mlp_ln.weight"))
+                reads.read(w.mlp_norm.bias, n("mlp_ln.bias"))
+        else:
+            reads.read(m.word_embed, "embeddings.word_embeddings.weight")
+            pos_key = "embeddings.position_embeddings.weight"
+            reads.read_expr(m.pos_embed, src(pos_key).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
+            tt_key = "embeddings.token_type_embeddings.weight"
+            reads.read_expr(m.tok_type_bias, src(tt_key).slice(0, 0, 1).transmute([c.hidden], stored(tt_key)))
+            reads.read(m.emb_norm.w, "embeddings.LayerNorm.weight")
+            reads.read(m.emb_norm.bias, "embeddings.LayerNorm.bias")
+            for l, w in enumerate(m.layers):
+                n = lambda leaf: "encoder.layer.{}.{}".format(l, leaf)
+                reads.read(w.attn.q.w, n("attention.self.query.weight"))
+                reads.read(w.attn.q.bias, n("attention.self.query.bias"))
+                reads.read(w.attn.k.w, n("attention.self.key.weight"))
+                reads.read(w.attn.k.bias, n("attention.self.key.bias"))
+                reads.read(w.attn.v.w, n("attention.self.value.weight"))
+                reads.read(w.attn.v.bias, n("attention.self.value.bias"))
+                reads.read(w.attn.o.w, n("attention.output.dense.weight"))
+                reads.read(w.attn.o.bias, n("attention.output.dense.bias"))
+                reads.read(w.attn_norm.w, n("attention.output.LayerNorm.weight"))
+                reads.read(w.attn_norm.bias, n("attention.output.LayerNorm.bias"))
+                reads.read(w.mlp.fc1.w, n("intermediate.dense.weight"))
+                reads.read(w.mlp.fc1.bias, n("intermediate.dense.bias"))
+                reads.read(w.mlp.fc2.w, n("output.dense.weight"))
+                reads.read(w.mlp.fc2.bias, n("output.dense.bias"))
+                reads.read(w.mlp_norm.w, n("output.LayerNorm.weight"))
+                reads.read(w.mlp_norm.bias, n("output.LayerNorm.bias"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                (has("emb_ln.weight") and has("encoder.layers.0.attn.Wqkv.weight"))
+                or (has("new.embeddings.word_embeddings.weight") and has("new.encoder.layer.0.attention.qkv_proj.weight"))
+                or (has("embeddings.word_embeddings.weight") and has("encoder.layer.0.attention.self.query.weight"))
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.heads,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "max_position_embeddings": c.max_pos,
+                "layer_norm_eps": c.eps,
+            },
+            extra = read,
+        ),
+    ]

@@ -3,7 +3,6 @@ use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Output, Platform, RuntimeInput, StructKind, Trace, Ty,
     ValueDecl, ValueId,
 };
-use poem_ir::{NormAxis, NormWeight};
 
 pub(crate) struct Build {
     pub(crate) trace: Trace,
@@ -55,13 +54,17 @@ impl Build {
                     name: "state".to_string(),
                     slab: vec![1],
                     dtype: Dtype::Bf16,
-                    shard: poem_ir::Shard::Replicated,
+                    shard: poem_ir::Split::Replicated,
                 }],
                 values: Vec::new(),
                 nodes: Vec::new(),
                 outputs: Vec::new(),
                 drafter: None,
                 inputs: Vec::new(),
+                covers: Vec::new(),
+                cover_hints: Vec::new(),
+                banks: Vec::new(),
+                ragged_axes: Vec::new(),
             },
             inputs: 0,
         }
@@ -85,34 +88,14 @@ impl Build {
     pub(crate) fn op(&mut self, x: ValueId, width: u64, guard: Guard) -> ValueId {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), act(width));
-        self.push(
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
-            guard,
-        );
+        self.push(Elemwise::Cast { x, y }.into(), guard);
         y
     }
 
     pub(crate) fn shaped(&mut self, x: ValueId, ty: Ty, guard: Guard) -> ValueId {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), ty);
-        self.push(
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
-            guard,
-        );
+        self.push(Elemwise::Cast { x, y }.into(), guard);
         y
     }
 
@@ -121,9 +104,9 @@ impl Build {
         let last_page_len = self.input(1);
         let kv_len = self.input(1);
         let node = self.trace.nodes.len() as u32;
-        let plan = self.value(Def::Op(node), Ty::Struct(StructKind::AttnDecodePlan));
+        let plan = self.value(Def::Op(node), Ty::Struct(StructKind::AttnPlan));
         self.push(
-            Attn::PlanDecode {
+            Attn::Plan {
                 kv_indptr,
                 kv_indices,
                 last_page_len,
@@ -145,17 +128,20 @@ impl Build {
         let node = self.trace.nodes.len() as u32;
         let o = self.value(Def::Op(node), act(4));
         self.push(
-            Attn::Decode {
+            Attn::Paged {
                 q,
                 plan,
                 cache,
                 mask: None,
                 window: None,
                 head_dim: 4,
+                kv_heads: 1,
+                causal: true,
                 sm_scale: 1.0,
                 o,
                 selection: None,
                 bias: None,
+                floor: None,
                 selected: None,
                 rel: None,
                 lse: None,
@@ -192,7 +178,6 @@ impl Build {
         self.trace.outputs.push(Output {
             name: "logits".to_string(),
             value: v,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });
@@ -200,10 +185,6 @@ impl Build {
     }
 
     fn push(&mut self, op: poem_ir::Operation, guard: Guard) {
-        self.trace.nodes.push(Node {
-            op,
-            guard,
-            layer: None,
-        });
+        self.trace.nodes.push(Node { op, guard });
     }
 }

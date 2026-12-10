@@ -1,0 +1,50 @@
+[package]
+name = "tune"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Device-profile tuning, check-estimate harnesses, and backend-specific model sizing helpers for pie."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "tune"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { version = "1.0", optional = true }
+checkpoint = { path = "../checkpoint", default-features = false }
+engine = { path = "../engine" }
+poem = { package = "pie-poem", path = "../poem", optional = true }
+poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+profile = { package = "pie-profile", path = "../profile" }
+runtime = { path = "../runtime", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+
+backend-cuda = { path = "../backend-cuda", optional = true, default-features = false }
+backend-metal = { path = "../backend-metal", optional = true }
+backend-vulkan = { path = "../backend-vulkan", optional = true }
+backend-wgpu = { path = "../backend-wgpu", optional = true }
+backend-xla = { path = "../backend-xla", optional = true }
+backend-cerebras = { path = "../backend-cerebras", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+backend-metal = { path = "../backend-metal", optional = true }
+
+[features]
+default = []
+cuda = ["backend-cuda", "backend-cuda/cuda"]
+rocm = ["backend-cuda", "backend-cuda/rocm"]
+backend-cuda = ["dep:backend-cuda", "dep:poem"]
+metal = ["dep:backend-metal", "dep:anyhow", "dep:runtime"]
+vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan", "dep:runtime"]
+wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu", "dep:runtime"]
+xla = ["dep:backend-xla"]
+cerebras = ["dep:backend-cerebras"]
+
+[lints]
+workspace = true

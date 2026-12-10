@@ -49,7 +49,7 @@ impl Platform {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Shard {
+pub enum Split {
     #[default]
     Replicated,
     Cut {
@@ -67,7 +67,7 @@ pub enum Shard {
     Inferred,
 }
 
-impl Shard {
+impl Split {
     /// How many ways the ranks cut a segment of `heads` heads (none stated:
     /// every rank's own share): `world`, or the head count when there are
     /// fewer heads than ranks, each head then held by `world / heads` ranks.
@@ -79,13 +79,6 @@ impl Shard {
             Some(h) => Err(format!("{h} heads do not split {world} ways")),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum ParamSource {
-    #[default]
-    Checkpoint,
-    Registered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -114,10 +107,8 @@ pub enum ParamPlacement {
 pub struct Param {
     pub name: String,
     pub shape: Vec<u64>,
-    pub shard: Shard,
+    pub shard: Split,
     pub dtype: Dtype,
-    #[serde(default)]
-    pub source: ParamSource,
     #[serde(default)]
     pub layout: ParamLayout,
     #[serde(default)]
@@ -143,22 +134,20 @@ pub struct ExpertSlots {
 /// ones. A page of `p` positions holds `p` data rows, then `p` scale rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KvRows {
-    /// V4's (FlashMLA's `fp8_ds_mla`): 448 e4m3 codes under one ue8m0
-    /// exponent a 64, then the 64 rotated dims in bf16; 576 data bytes and
-    /// 8 scale bytes (seven exponents and a zero).
-    V4,
-    /// V4.1's window: 512 e4m3 codes under one ue8m0 exponent a 32; 512
-    /// data bytes and 16 scale bytes.
+    /// FlashMLA `fp8_ds_mla`: 448 e4m3 codes under one ue8m0 exponent per 64,
+    /// then 64 rotated dims in bf16; 576 data bytes and 8 scale bytes.
+    Fp8Mla576,
+    /// MXFP8 compressed rows: 512 e4m3 codes under one ue8m0 exponent per 32;
+    /// 512 data bytes and 16 scale bytes.
     Mx8,
-    /// V4.1's compressed rows: 512 e2m1 codes (two a byte, the lower dim in
-    /// the low nibble) under one e4m3 scale a 16; 256 data bytes and 32
-    /// scale bytes.
+    /// NVFP4 compressed rows: 512 e2m1 codes (two a byte, lower dim in the
+    /// low nibble) under one e4m3 scale per 16; 256 data bytes and 32 scale bytes.
     Nv4,
-    /// V4.1's FP4 index keys: 128 e2m1 codes under one ue8m0 exponent a 32;
+    /// FP4 index keys: 128 e2m1 codes under one ue8m0 exponent per 32;
     /// 64 data bytes and 4 scale bytes.
     Fp4Keys,
-    /// vLLM's standard fp8 rows (an MLA latent and its rotated dims): each
-    /// of `width` columns e4m3 under one scale of 1, a byte a column and no
+    /// Standard FP8 e4m3 rows (an MLA latent and its rotated dims): each
+    /// of `width` columns e4m3 under unit scale, a byte a column and no
     /// scale bytes.
     Fp8 { width: u32 },
 }
@@ -168,7 +157,7 @@ impl KvRows {
     #[must_use]
     pub const fn data(self) -> u64 {
         match self {
-            Self::V4 => 576,
+            Self::Fp8Mla576 => 576,
             Self::Mx8 => 512,
             Self::Nv4 => 256,
             Self::Fp4Keys => 64,
@@ -180,7 +169,7 @@ impl KvRows {
     #[must_use]
     pub const fn scales(self) -> u64 {
         match self {
-            Self::V4 => 8,
+            Self::Fp8Mla576 => 8,
             Self::Mx8 => 16,
             Self::Nv4 => 32,
             Self::Fp4Keys => 4,
@@ -220,7 +209,7 @@ pub enum CacheRow {
         /// `Cut { axis: 0, .. }` when every plane holds heads the ranks
         /// split between them.
         #[serde(default)]
-        shard: Shard,
+        shard: Split,
         /// The block-scaled rows a u8 plane holds, a position's row each:
         /// the element format the deployment declares, fixed at compile
         /// time. `None` for planes of `dtype`'s own elements.
@@ -233,17 +222,16 @@ pub enum CacheRow {
         dtype: Dtype,
         /// The slab axis the ranks split between them, if any.
         #[serde(default)]
-        shard: Shard,
+        shard: Split,
     },
 }
 
-/// A value the model reads out to its guest under `name`. `layer` is the
-/// layer it was written in; `grid` lays out a voxel output's own clips.
+/// A value the model reads out to its guest under `name`. `grid` lays out a
+/// voxel output's own clips.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     pub name: String,
     pub value: ValueId,
-    pub layer: Option<u32>,
     #[serde(default)]
     pub grid: Option<ValueId>,
     /// How one entry's `width` values factor, outermost first (each run
@@ -268,7 +256,43 @@ impl Output {
 pub struct Node {
     pub op: Operation,
     pub guard: Guard,
-    pub layer: Option<u32>,
+}
+
+/// Semantic role of a multi-slot [`Def::Bank`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BankKind {
+    /// Tier-2 streamed MoE expert collection.
+    Experts,
+    /// Dynamic per-request PEFT adapter bank (LoRA / DoRA / IA3 / VeRA).
+    Adapter,
+}
+
+/// Multi-slot indexed weight bank declared in [`Trace::banks`] and referenced
+/// by [`Def::Bank`]. Static checkpoint weights live in [`Trace::params`] /
+/// [`Def::Weight`]. All banks are read-only and reloadable from host/storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankDecl {
+    pub name: String,
+    pub shape: Vec<u64>,
+    pub dtype: Dtype,
+    pub shard: Split,
+    pub kind: BankKind,
+}
+
+/// Model-declared named ragged row axis (`0..MAX_RAGGED_AXES`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RaggedAxisDecl {
+    pub id: crate::AxisId,
+    pub name: String,
+}
+
+/// Provenance hint emitted by a Stage-0 scheme `module` tagging its contiguous
+/// node span with an expected `.piepack` Cover role for $O(1)$ anchoring and
+/// pinpoint miss diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CoverHint {
+    pub role: String,
+    pub nodes: core::ops::Range<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -288,18 +312,47 @@ pub struct Trace {
     /// Indexed by [`crate::RuntimeInput::Guest`] id.
     #[serde(default)]
     pub inputs: Vec<GuestInput>,
+    /// Contiguous laminar tree of backend kernel claims over `nodes`
+    /// (Poem 3.0 Axiom 1; empty when unannotated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<crate::cover::Cover>,
+    /// Provenance hints attached by Stage-0 scheme modules (Poem v3.5 §5.2).
+    #[serde(default)]
+    pub cover_hints: Vec<CoverHint>,
+    /// Multi-slot indexed banks referenced by [`Def::Bank`] (Poem v3.5 §3).
+    #[serde(default)]
+    pub banks: Vec<BankDecl>,
+    /// Model-declared named ragged row axes (`AxisId(u8)`, Poem v3.5 §6.2).
+    #[serde(default)]
+    pub ragged_axes: Vec<RaggedAxisDecl>,
 }
 
 impl Trace {
-    /// The model's decoder layers: one past the deepest layer a node states,
-    /// 0 where none states one.
+    /// Approximate decoder depth: the number of distinct sequence-mixer
+    /// blocks (attention / SSM recurrences, deduplicating mutually-exclusive
+    /// regime arms that read the same primary input) in `self`.
     #[must_use]
     pub fn decoder_layers(&self) -> u32 {
-        self.nodes
-            .iter()
-            .filter_map(|n| n.layer)
-            .max()
-            .map_or(0, |l| l + 1)
+        use crate::ops::{Attn, Ssm};
+        let mut seen: Vec<(u8, ValueId)> = Vec::new();
+        for node in &self.nodes {
+            let key = match &node.op {
+                Operation::Attn(
+                    Attn::Paged { q, .. }
+                    | Attn::Dense { q, .. }
+                    | Attn::Ragged { q, .. }
+                    | Attn::MlaPaged { q, .. },
+                ) => (0u8, *q),
+                Operation::Ssm(Ssm::GatedDelta { qkv, .. }) => (1u8, *qkv),
+                Operation::Ssm(Ssm::Kda { mixed, .. }) => (2u8, *mixed),
+                Operation::Ssm(Ssm::Mamba2 { xbc, .. }) => (3u8, *xbc),
+                _ => continue,
+            };
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+        u32::try_from(seen.len()).unwrap_or(u32::MAX)
     }
 }
 

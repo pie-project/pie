@@ -216,16 +216,12 @@ fn every_row_traces_on_every_platform_with_the_caches_and_readouts_it_states() {
                 "{deployment}: the encoder's `hidden` alone"
             );
             if deployment == TURBO {
-                let taps: BTreeSet<Option<u32>> = plan
-                    .outputs
-                    .iter()
-                    .filter(|s| s.name == "hidden")
-                    .map(|s| s.layer)
-                    .collect();
-                assert!(
-                    taps.contains(&Some(model::TE_LAYERS - 1)),
-                    "the encoder tap is the residual leaving layer {}: {taps:?}",
-                    model::TE_LAYERS - 1
+                let hidden_outs: Vec<_> =
+                    plan.outputs.iter().filter(|s| s.name == "hidden").collect();
+                assert_eq!(
+                    hidden_outs.len(),
+                    1,
+                    "the encoder emits one `hidden` tap output"
                 );
             }
         }
@@ -235,18 +231,10 @@ fn every_row_traces_on_every_platform_with_the_caches_and_readouts_it_states() {
 fn the_readings_state_their_readouts_and_the_sinusoid() {
     for deployment in ROWS {
         let plan = trace(deployment, Platform::Cuda);
-        let sinusoids: Vec<(u32, f32, bool, f32)> = plan
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.op {
-                Operation::Elemwise(Elemwise::Sinusoid {
-                    dim,
-                    max_period,
-                    flip_sin_cos,
-                    scale,
-                    ..
-                }) => Some((*dim, *max_period, *flip_sin_cos, *scale)),
-                _ => None,
+        let sinusoids: Vec<(u32, f32, bool, f32)> = (0..plan.nodes.len())
+            .filter_map(|i| {
+                poem_ir::decode_sinusoid_prefix(&plan.nodes[i..])
+                    .map(|(_, m)| (m.dim, m.max_period, m.flip_sin_cos, m.scale))
             })
             .collect();
         assert_eq!(
@@ -366,7 +354,7 @@ fn the_refiners_attend_within_a_lane_and_the_trunk_within_the_group() {
             .filter(|node| {
                 matches!(
                     &node.op,
-                    Operation::Attn(Attn::Prefill {
+                    Operation::Attn(Attn::Paged {
                         mask: None,
                         selection: None,
                         bias: None,
@@ -449,19 +437,109 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
         let d = dims(deployment);
         let ty = |id: ValueId| plan.values[id.0 as usize].ty.clone();
         let (mut lane_scales, mut row_pads) = (0usize, 0usize);
-        for node in &plan.nodes {
-            let Operation::Elemwise(Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                ..
-            }) = &node.op
-            else {
+        let mut i = 0;
+        while i < plan.nodes.len() {
+            let matched = if let Some(
+                [
+                    poem_ir::Node {
+                        op:
+                            Operation::Gather(poem_ir::Gather::Rows {
+                                x: m,
+                                rows: lanes,
+                                y: mr,
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: mc, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Fill {
+                                like,
+                                value,
+                                width: 1,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Add,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { .. }),
+                        ..
+                    },
+                ],
+            ) = plan.nodes.get(i..i + 7)
+                && mc == mr
+                && like == xf
+                && *value == 1.0
+            {
+                Some((*x, *m, Some(*lanes), poem::ModulateForm::Scale, 7usize))
+            } else if let Some(
+                [
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Gather(poem_ir::Gather::SplitCols { x: m, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Fill {
+                                like,
+                                value,
+                                width: 1,
+                                ..
+                            }),
+                        ..
+                    },
+                    _,
+                    _,
+                    _,
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { .. }),
+                        ..
+                    },
+                ],
+            ) = plan.nodes.get(i..i + 9)
+                && like == xf
+                && *value == 1.0
+            {
+                Some((*x, *m, None, poem::ModulateForm::ScaleShift, 9usize))
+            } else {
+                None
+            };
+            let Some((x, m, lane_of_row, form, step)) = matched else {
+                i += 1;
                 continue;
             };
+            i += step;
             assert_eq!(
-                ty(*x),
+                ty(x),
                 Ty::Tensor {
                     shape: vec![Dim::Tokens, Dim::Const(u64::from(d.dim))],
                     dtype: Dtype::Bf16,
@@ -470,9 +548,9 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
             match lane_of_row {
                 Some(lanes) => {
                     lane_scales += 1;
-                    assert_eq!(*form, poem::ModulateForm::Scale);
+                    assert_eq!(form, poem::ModulateForm::Scale);
                     assert_eq!(
-                        ty(*m),
+                        ty(m),
                         Ty::Tensor {
                             shape: vec![Dim::Lanes, Dim::Const(u64::from(d.dim))],
                             dtype: Dtype::F32,
@@ -487,9 +565,9 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
                 }
                 None => {
                     row_pads += 1;
-                    assert_eq!(*form, poem::ModulateForm::ScaleShift);
+                    assert_eq!(form, poem::ModulateForm::ScaleShift);
                     assert_eq!(
-                        ty(*m),
+                        ty(m),
                         Ty::Tensor {
                             shape: vec![Dim::Tokens, Dim::Const(u64::from(2 * d.dim))],
                             dtype: Dtype::F32,
@@ -507,17 +585,14 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
         );
 
         let mut folds = 0usize;
-        for node in &plan.nodes {
-            if !matches!(
-                &node.op,
-                Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. })
-            ) {
-                continue;
+        for w in plan.nodes.windows(7) {
+            if let Some(m) = poem_ir::decode_gated_residual_add(w) {
+                assert_eq!(
+                    plan.values[m.y.0 as usize].ty, plan.values[m.y_out.0 as usize].ty,
+                    "a gated fold preserves its residual's type"
+                );
+                folds += 1;
             }
-            let mut pairs = Vec::new();
-            poem::Operands::aliases(&node.op, &mut pairs);
-            assert_eq!(pairs.len(), 1, "a gated fold is in place on its residual");
-            folds += 1;
         }
         assert_eq!(folds, 2 * modulated, "{deployment}");
     }

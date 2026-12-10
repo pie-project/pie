@@ -12,9 +12,7 @@ fn the_full_row_emits_the_gather_the_planner_keys_on() {
     let mut tables: Vec<(String, Vec<u64>)> = Vec::new();
     for node in &trace.nodes {
         match &node.op {
-            Operation::Gather(
-                Gather::NgramIds { primes, .. } | Gather::NgramIdsChunked { primes, .. },
-            ) => heads.push(primes.len()),
+            Operation::Gather(Gather::NgramIds { primes, .. }) => heads.push(primes.len()),
             Operation::Gather(Gather::Embed {
                 table,
                 weights: None,
@@ -34,8 +32,8 @@ fn the_full_row_emits_the_gather_the_planner_keys_on() {
 
     assert_eq!(
         heads,
-        vec![16, 16],
-        "the two hasher arms of one fire, sixteen hashed heads each — \
+        vec![16],
+        "the unified hasher of one fire, sixteen hashed heads — \
          `Plan::of` reads the head count off `primes.len()` and seats that many \
          rows per fired token"
     );

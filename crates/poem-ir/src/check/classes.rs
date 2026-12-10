@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use crate::check::V;
-use crate::ops::{Attn, Conv, Fused, Gather, Ssm};
+use crate::ops::{Attn, Conv, Gather, Ssm};
 use crate::{Def, Guard, Operands, Operation, Trace, ValueId};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Class {
     pub words: Vec<u64>,
     pub live: Vec<u32>,
@@ -18,7 +20,7 @@ impl Class {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClassSet {
     words: Vec<u64>,
 }
@@ -72,7 +74,7 @@ impl ClassSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassTable {
     pub classes: Vec<Class>,
     pub node_mask: Vec<ClassSet>,
@@ -187,7 +189,7 @@ pub fn fact_width(trace: &Trace) -> usize {
         .iter()
         .filter_map(|decl| match &decl.def {
             Def::Merge(arms) => Some(arms),
-            Def::Op(_) | Def::Input(_) | Def::Weight(_) | Def::Cache(_) => None,
+            Def::Op(_) | Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => None,
         })
         .flatten()
         .map(|(_, cond)| cond);
@@ -228,9 +230,48 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
         }
     }
 
+    let mut switch_masks: Vec<(u64, bool)> = trace
+        .facts
+        .switches
+        .iter()
+        .filter_map(|decl| {
+            let mut mask = 0u64;
+            for (bit, fact) in trace.facts.table.iter().enumerate() {
+                if bit < facts
+                    && matches!(fact, crate::Fact::Switch { name, .. } if name == &decl.name)
+                {
+                    mask |= 1u64 << bit;
+                }
+            }
+            let present = mask.count_ones() as usize;
+            (present > 0).then_some((mask, present == decl.values.len()))
+        })
+        .collect();
+    // Partitioned `ScalarAxis` intervals are strictly 1-hot (K + 1 states, never 2^K).
+    for axis in &trace.facts.scalar_axes {
+        let mut mask = 0u64;
+        for (bit, fact) in trace.facts.table.iter().enumerate() {
+            if bit < facts
+                && matches!(fact, crate::Fact::ScalarInterval { field, .. } if *field == axis.field)
+            {
+                mask |= 1u64 << bit;
+            }
+        }
+        let present = mask.count_ones() as usize;
+        if present > 0 {
+            switch_masks.push((mask, present == axis.intervals()));
+        }
+    }
+
     let mut classes: Vec<Class> = Vec::new();
     let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
     for word in 0..1u64 << facts {
+        if switch_masks.iter().any(|&(mask, all_declared)| {
+            let count = (word & mask).count_ones();
+            if all_declared { count != 1 } else { count > 1 }
+        }) {
+            continue;
+        }
         let mut signature = vec![0u64; guards.len().div_ceil(64)];
         for (g, cond) in guards.iter().enumerate() {
             if cond.holds(word) {
@@ -260,6 +301,28 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
     let mut faults = Vec::new();
     let mut ins: Vec<ValueId> = Vec::new();
 
+    // Top-level covers whose nodes all share the same guard execute atomically
+    // as a single fused kernel, so demanding any output of the cover in class `c`
+    // demands the entire cover span in class `c` (preserving homogeneous
+    // `node_mask` across multi-output covers while still rejecting malformed
+    // covers whose nodes carry distinct guards or phases).
+    let cover_of = crate::cover::cover_of_node(&trace.covers, trace.nodes.len());
+    let uniform_cover_span: Vec<Option<(usize, usize)>> = cover_of
+        .iter()
+        .map(|cid| {
+            let cid = (*cid)?;
+            let span = &trace.covers[cid.0 as usize].span;
+            let s = span.start as usize;
+            let e = (span.end as usize).min(trace.nodes.len());
+            if s >= e {
+                return None;
+            }
+            let g0 = &trace.nodes[s].guard;
+            let same_guard = trace.nodes[s..e].iter().all(|n| &n.guard == g0);
+            same_guard.then_some((s, e))
+        })
+        .collect();
+
     for (c, class) in classes.iter().enumerate() {
         let word = class.word();
         let mut walk = Walk {
@@ -269,6 +332,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             value: vec![false; trace.values.len()],
             stack: Vec::new(),
             ins: &mut ins,
+            uniform_cover_span: &uniform_cover_span,
         };
 
         for &j in &class.live {
@@ -294,7 +358,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             }
             walk.value[id.0 as usize] = true;
             match &decl.def {
-                Def::Input(_) | Def::Weight(_) | Def::Cache(_) => {}
+                Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => {}
                 Def::Op(i) => {
                     let i = *i as usize;
                     if trace.nodes.get(i).is_some_and(|n| n.guard.holds(word)) {
@@ -357,6 +421,7 @@ struct Walk<'a> {
     value: Vec<bool>,
     stack: Vec<ValueId>,
     ins: &'a mut Vec<ValueId>,
+    uniform_cover_span: &'a [Option<(usize, usize)>],
 }
 
 impl Walk<'_> {
@@ -364,11 +429,22 @@ impl Walk<'_> {
         if self.node[node] {
             return;
         }
-        self.node[node] = true;
-        node_mask[node].insert(self.class);
-        self.ins.clear();
-        self.trace.nodes[node].op.inputs(self.ins);
-        self.stack.extend(self.ins.iter().copied());
+        let span = self
+            .uniform_cover_span
+            .get(node)
+            .copied()
+            .flatten()
+            .unwrap_or((node, node + 1));
+        for k in span.0..span.1 {
+            if self.node[k] {
+                continue;
+            }
+            self.node[k] = true;
+            node_mask[k].insert(self.class);
+            self.ins.clear();
+            self.trace.nodes[k].op.inputs(self.ins);
+            self.stack.extend(self.ins.iter().copied());
+        }
     }
 }
 
@@ -401,47 +477,25 @@ fn writes_cache(op: &Operation) -> bool {
         Operation::Attn(op) => match op {
             Attn::KvAppend { .. }
             | Attn::MlaKvAppend { .. }
-            | Attn::IndexKvAppend { .. }
             | Attn::PoolKvAppend { .. }
             | Attn::PoolStateWrite { .. } => true,
             Attn::ReplayFloor { .. } => true,
-            Attn::PlanDecode { .. }
-            | Attn::PlanPrefill { .. }
-            | Attn::Decode { .. }
-            | Attn::Prefill { .. }
+            Attn::Plan { .. }
+            | Attn::Paged { .. }
             | Attn::Dense { .. }
             | Attn::Ragged { .. }
             | Attn::Voxel { .. }
             | Attn::ScoreCapture { .. }
             | Attn::ScorePages { .. }
-            | Attn::Sink { .. }
-            | Attn::MergeLse { .. }
             | Attn::MlaPlan { .. }
-            | Attn::MlaLatents { .. }
-            | Attn::MlaLatentsRope { .. }
-            | Attn::MlaSplitQB { .. }
             | Attn::MlaAbsorbQ { .. }
             | Attn::MlaAbsorbOut { .. }
-            | Attn::MlaDecode {
-                selection: None, ..
-            }
-            | Attn::MlaPrefill {
-                selection: None, ..
-            }
-            | Attn::MlaDecode {
-                selection: Some(_), ..
-            }
-            | Attn::MlaPrefill {
-                selection: Some(_), ..
-            }
+            | Attn::MlaPaged { .. }
             | Attn::KvEnds { .. }
             | Attn::WindowSink { .. }
-            | Attn::IndexLayernormRope { .. }
-            | Attn::IndexRope { .. }
             | Attn::IndexTopk { .. }
             | Attn::IndexBlockMean { .. }
-            | Attn::PoolBoundary { decode: true, .. }
-            | Attn::PoolBoundary { decode: false, .. }
+            | Attn::PoolBoundary { .. }
             | Attn::PoolGather { .. }
             | Attn::PoolLse {
                 selection: None, ..
@@ -450,33 +504,25 @@ fn writes_cache(op: &Operation) -> bool {
                 selection: Some(_), ..
             } => false,
         },
-        Operation::Fused(op) => matches!(
-            op,
-            Fused::QkvFusedQknormRopeVnormWrite { .. }
-                | Fused::RopeYarnAppend { .. }
-                | Fused::NormRopeLastAppend { .. }
-                | Fused::PoolCompress { .. }
-                | Fused::NormRopePair { .. }
-                | Fused::SplitRopeYarnAppend { .. }
-                | Fused::QGateNormRopeAppend {
-                    intermediates: crate::ops::fused::Intermediates::Unwritten,
-                    ..
-                }
-                | Fused::Anchored { cache: Some(_), .. }
-                | Fused::Epilogue { cache: Some(_), .. }
-        ),
         Operation::Conv(op) => match op {
             Conv::Conv3d { cache, .. } => cache.is_some(),
             Conv::CacheStore { .. } => true,
             _ => false,
         },
-        Operation::Gather(Gather::NgramIds { .. } | Gather::NgramIdsChunked { .. }) => true,
+        Operation::Gather(Gather::NgramIds { .. }) => true,
+        // A pipeline edge is a wire message both ends take in step: the
+        // receiver consumes it whether or not its own nodes read the value,
+        // so a recv is a root in every class its guard holds, as the send is.
+        Operation::Collective(crate::Collective::Send { .. } | crate::Collective::Recv { .. }) => {
+            true
+        }
         Operation::Linear(_)
         | Operation::Elemwise(_)
         | Operation::Gather(_)
         | Operation::Collective(_)
-        | Operation::Sampling(_) => false,
-        Operation::Ssm(op) => !matches!(op, Ssm::DynConv { .. } | Ssm::GdnGates { .. }),
+        | Operation::Sampling(_)
+        | Operation::Extern(_) => false,
+        Operation::Ssm(op) => !matches!(op, Ssm::DynConv { .. }),
     }
 }
 
@@ -573,13 +619,17 @@ mod tests {
                         name: "state".to_string(),
                         slab: vec![1],
                         dtype: crate::Dtype::Bf16,
-                        shard: crate::trace::Shard::Replicated,
+                        shard: crate::trace::Split::Replicated,
                     }],
                     values: Vec::new(),
                     nodes: Vec::new(),
                     outputs: Vec::new(),
                     drafter: None,
                     inputs: Vec::new(),
+                    covers: Vec::new(),
+                    cover_hints: Vec::new(),
+                    banks: Vec::new(),
+                    ragged_axes: Vec::new(),
                 },
                 inputs: 0,
             }
@@ -613,16 +663,13 @@ mod tests {
             let node = self.trace.nodes.len() as u32;
             let y = self.value(Def::Op(node));
             self.trace.nodes.push(Node {
-                op: Elemwise::Act {
-                    scale: Some(2.0),
+                op: Elemwise::Unary {
                     x,
-                    x_out: y,
-                    s: None,
-                    act: poem_ir::ActFn::Identity,
+                    op: poem_ir::UnaryOp::Silu,
+                    y,
                 }
                 .into(),
                 guard,
-                layer: None,
             });
             y
         }
@@ -641,7 +688,21 @@ mod tests {
                 }
                 .into(),
                 guard,
-                layer: None,
+            });
+            self.trace.nodes.len() - 1
+        }
+
+        fn recv(&mut self, tag: u32, guard: Guard) -> usize {
+            let node = self.trace.nodes.len() as u32;
+            let y = self.value(Def::Op(node));
+            self.trace.nodes.push(Node {
+                op: crate::Operation::Collective(crate::Collective::Recv {
+                    comm: crate::CommId(1),
+                    src_stage: 0,
+                    tag,
+                    y,
+                }),
+                guard,
             });
             self.trace.nodes.len() - 1
         }
@@ -654,7 +715,6 @@ mod tests {
             self.trace.outputs.push(crate::Output {
                 name: "logits".to_string(),
                 value: v,
-                layer: None,
                 grid: None,
                 planes: Vec::new(),
             });
@@ -672,6 +732,7 @@ mod tests {
         a_gap_in_the_arms_is_uncovered_and_names_the_word();
         two_arms_holding_at_once_are_ambiguous();
         a_cache_write_is_its_own_root_and_an_unread_op_is_dead();
+        a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds();
         a_bound_every_arm_implies_holds_though_one_arm_drops_it();
     }
 
@@ -749,6 +810,41 @@ mod tests {
         );
     }
 
+    /// A pipeline stage's recv consumes its wire message in step with the
+    /// sender's send, so a recv whose value this stage never reads (a value
+    /// read only under another class, or none) still runs wherever its guard
+    /// holds: dropping it would leave the next recv to take this message.
+    fn a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds() {
+        let mut b = Build::new();
+        b.trace
+            .facts
+            .declare("mode", &["a", "b"])
+            .expect("valid switch");
+        let ga = b.trace.facts.switch("mode", "a");
+        let gb = b.trace.facts.switch("mode", "b");
+        let q = b.input();
+        let unread = b.recv(2, Guard::Always);
+        let read = b.recv(3, Guard::Always);
+        let ya = b.op(ValueId(b.trace.values.len() as u32 - 1), ga.clone());
+        let yb = b.op(q, gb.clone());
+        let m = b.merge(&[(ya, ga), (yb, gb)]);
+        b.out(m);
+
+        let classes = b.resolve().expect("one arm per class");
+        assert_eq!(classes.classes.len(), 2);
+        for class in 0..classes.classes.len() {
+            assert!(
+                classes.node_mask[unread].contains(class),
+                "the unread recv takes its message in class {class}"
+            );
+            assert!(
+                classes.node_mask[read].contains(class),
+                "and so does the recv only class a reads, in class {class}"
+            );
+        }
+        assert!(!classes.dead.contains(&(unread as u32)));
+    }
+
     fn a_cache_write_is_its_own_root_and_an_unread_op_is_dead() {
         let mut b = Build::new();
         let q = b.input();
@@ -763,5 +859,64 @@ mod tests {
         assert!(classes.node_mask[append].contains(0));
         assert!(classes.node_mask[0].contains(0));
         assert_eq!(classes.dead, vec![2]);
+    }
+
+    #[test]
+    fn switch_decl_filters_impossible_multi_hot_and_empty_words() {
+        let mut b = Build::new();
+        b.trace
+            .facts
+            .declare("mode", &["a", "b", "c"])
+            .expect("valid switch");
+        let ga = b.trace.facts.switch("mode", "a");
+        let gb = b.trace.facts.switch("mode", "b");
+        let gc = b.trace.facts.switch("mode", "c");
+        let q = b.input();
+        let a = b.op(q, ga.clone());
+        let bv = b.op(q, gb.clone());
+        let c = b.op(q, gc.clone());
+        let m = b.merge(&[(a, ga), (bv, gb), (c, gc)]);
+        b.out(m);
+
+        // Without SwitchDecl filtering, 0b000 is Uncovered and 0b011/101/110/111 are Ambiguous.
+        let classes = b
+            .resolve()
+            .expect("exact one-hot switch merge resolves cleanly");
+        assert_eq!(classes.classes.len(), 3);
+        let words: Vec<u64> = classes
+            .classes
+            .iter()
+            .flat_map(|cl| cl.words.iter().copied())
+            .collect();
+        assert_eq!(words, vec![0b001, 0b010, 0b100]);
+    }
+
+    #[test]
+    fn switch_decl_subset_allows_zero_hot_but_skips_multi_hot() {
+        let mut b = Build::new();
+        b.trace
+            .facts
+            .declare("mode", &["a", "b", "c"])
+            .expect("valid switch");
+        let ga = b.trace.facts.switch("mode", "a");
+        let gb = b.trace.facts.switch("mode", "b");
+        let rest = Guard::and(!ga.clone(), !gb.clone());
+        let q = b.input();
+        let a = b.op(q, ga.clone());
+        let bv = b.op(q, gb.clone());
+        let c = b.op(q, rest.clone());
+        let m = b.merge(&[(a, ga), (bv, gb), (c, rest)]);
+        b.out(m);
+
+        let classes = b
+            .resolve()
+            .expect("subset switch resolves without multi-hot 0b11");
+        assert_eq!(classes.classes.len(), 3);
+        let words: Vec<u64> = classes
+            .classes
+            .iter()
+            .flat_map(|cl| cl.words.iter().copied())
+            .collect();
+        assert_eq!(words, vec![0b00, 0b01, 0b10]);
     }
 }

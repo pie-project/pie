@@ -26,6 +26,7 @@ dtype = { package = "pie-dtype", version = "0.6.0", path = "../dtype", default-f
 serde = { version = "1.0", default-features = false, features = [
     "alloc",
     "derive",
+    "rc",
 ], optional = true }
 
 [lints]

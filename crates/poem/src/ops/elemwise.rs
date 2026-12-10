@@ -1,349 +1,51 @@
 use super::*;
-use poem_ir::{GateHeads, NormAxis, NormWeight, ResidualGate, Turn};
+use poem_ir::Turn;
 
+pub use super::compat::elemwise::{
+    ModulateForm, add_bias, copy, gated_residual_add, hadamard, hadamard_plain, hadamard_signed,
+    hc_collapse, hc_expand, hc_fold, hc_gates, hc_project, hc_rmsnorm_f32, layernorm_no_scale,
+    modulate, residual_add, rmsnorm, rmsnorm_no_scale, rmsnorm_per_head, rmsnorm_per_head_plus_one,
+    sinusoid,
+};
 pub use poem_ir::ops::elemwise::Yarn;
 
 pub use crate::rope::RopeScaling;
 
 use crate::Recorder;
 
-pub fn rmsnorm(x: &Value, weight: &Weight, eps: f32) -> Value {
+fn binary_as(x: &Value, y: &Value, op: poem_ir::BinaryOp, dtype: Dtype) -> Value {
     let r = x.rec();
-    let y = r.fresh(x.ty().clone());
+    let mut ty = broadcast_ty(x, y, op);
+    if let Ty::Tensor { dtype: dt, .. } = &mut ty {
+        *dt = dtype;
+    }
+    let z = r.fresh(ty);
     r.push(
-        Elemwise::Rmsnorm {
+        Elemwise::Binary {
             x: x.id(),
-            weight: NormWeight::Scale(r.weight(weight)),
-            eps,
             y: y.id(),
-            axis: NormAxis::Row,
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn rmsnorm_per_head(x: &Value, weight: &Weight, head_dim: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::Scale(r.weight(weight)),
-            axis: NormAxis::Head(head_dim),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn rmsnorm_plus_one(x: &Value, weight: &Weight, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::PlusOne(r.weight(weight)),
-            eps,
-            y: y.id(),
-            axis: NormAxis::Row,
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn rmsnorm_per_head_plus_one(x: &Value, weight: &Weight, head_dim: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::PlusOne(r.weight(weight)),
-            axis: NormAxis::Head(head_dim),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn rmsnorm_no_scale(x: &Value, head_dim: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            axis: NormAxis::Head(head_dim),
-            eps,
-            y: y.id(),
-            weight: NormWeight::None,
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn layernorm_no_scale(x: &Value, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Layernorm {
-            x: x.id(),
-            eps,
-            y: y.id(),
-            weight: None,
-            bias: None,
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn layernorm(x: &Value, weight: &Weight, bias: &Weight, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Layernorm {
-            x: x.id(),
-            weight: Some(r.weight(weight)),
-            bias: Some(r.weight(bias)),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn clamp_learned(x: &Value, lo: &Weight, hi: &Weight) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Clamp {
-            x: x.id(),
-            lo: Some(r.weight(lo)),
-            hi: Some(r.weight(hi)),
-            x_out: x_out.id(),
-            bounds: poem_ir::Bounds::Learned,
-        },
-        &[x],
-    );
-    x_out
-}
-
-pub fn clamp(x: &Value, lo: f32, hi: f32) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Clamp {
-            x: x.id(),
-            x_out: x_out.id(),
-            lo: None,
-            hi: None,
-            bounds: poem_ir::Bounds::Fixed { lo, hi },
-        },
-        &[x],
-    );
-    x_out
-}
-
-pub fn rmsnorm_gated(
-    x: &Value,
-    gate: &Value,
-    weight: Option<&Weight>,
-    head_dim: u32,
-    eps: f32,
-    act: GateActivation,
-) -> Value {
-    let r = x.rec();
-    let y = r.fresh(gate.ty().clone());
-    r.push(
-        Elemwise::RmsnormGated {
-            x: x.id(),
-            gate: gate.id(),
-            weight: weight.map(|w| r.weight(w)),
-            head_dim,
-            eps,
-            act,
-            y: y.id(),
-        },
-        &[x, gate],
-    );
-    y
-}
-
-pub fn rmsnorm_gated_by(x: &Value, gate: &Value, weight: &Weight, heads: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(gate.ty().clone());
-    r.push(
-        Elemwise::RmsnormGatedBy {
-            x: x.id(),
-            gate: gate.id(),
-            weight: r.weight(weight),
-            heads,
-            eps,
-            y: y.id(),
-        },
-        &[x, gate],
-    );
-    y
-}
-
-pub fn rmsnorm_grouped_plus_one(x: &Value, weight: &Weight, group: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::PlusOne(r.weight(weight)),
-            axis: NormAxis::Group(group),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn residual_add(x: &Value, y: &Value) -> Value {
-    let r = x.rec();
-    let y_out = r.fresh(y.ty().clone());
-    r.push(
-        Elemwise::ResidualAdd {
-            x: x.id(),
-            gate: None,
-            y: y.id(),
-            y_out: y_out.id(),
+            z: z.id(),
+            op,
         },
         &[x, y],
     );
-    y_out
-}
-
-pub fn copy(x: &Value) -> Value {
-    mul_scalar(0.5, &add(x, x))
-}
-
-pub fn add_bias(bias: &Weight, out: &Value) -> Value {
-    let r = out.rec();
-    let out_out = r.fresh(out.ty().clone());
-    r.push(
-        Elemwise::AddBias {
-            bias: r.weight(bias),
-            out: out.id(),
-            out_out: out_out.id(),
-        },
-        &[out],
-    );
-    out_out
-}
-
-pub fn snake(x: &Value, alpha: &Weight, beta: &Weight) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Snake {
-            x: x.id(),
-            alpha: r.weight(alpha),
-            beta: r.weight(beta),
-            x_out: x_out.id(),
-        },
-        &[x],
-    );
-    x_out
-}
-
-pub fn standardize(x: &Value, bias: &Weight, scale: &Weight) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Standardize {
-            x: x.id(),
-            bias: r.weight(bias),
-            scale: r.weight(scale),
-            x_out: x_out.id(),
-        },
-        &[x],
-    );
-    x_out
+    z
 }
 
 pub fn mul_scalar(s: f32, x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            scale: Some(s),
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            act: poem_ir::ActFn::Identity,
-        },
-        &[x],
-    );
-    x_out
+    let k = fill(x, s);
+    binary_as(x, &k, poem_ir::BinaryOp::Mul, x.dtype())
 }
 
 pub fn silu_scaled(s: f32, x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            scale: Some(s),
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            act: poem_ir::ActFn::Silu,
-        },
-        &[x],
-    );
-    x_out
+    let k = fill(x, s);
+    let scaled = binary_as(x, &k, poem_ir::BinaryOp::Mul, x.dtype());
+    unary(&scaled, poem_ir::UnaryOp::Silu)
 }
 
 pub fn scale(s: &Weight, x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            s: Some(r.weight(s)),
-            x: x.id(),
-            x_out: x_out.id(),
-            scale: None,
-            act: poem_ir::ActFn::Identity,
-        },
-        &[x],
-    );
-    x_out
-}
-
-pub fn res_blend(
-    prefix: &Value,
-    blocks: &[Value],
-    norm: &Weight,
-    eps: f32,
-    proj: &Weight,
-) -> Value {
-    let r = prefix.rec();
-    let y = r.fresh(prefix.ty().clone());
-    let mut ins: Vec<&Value> = Vec::with_capacity(1 + blocks.len());
-    ins.push(prefix);
-    ins.extend(blocks);
-    r.push(
-        Elemwise::ResBlend {
-            prefix: prefix.id(),
-            blocks: blocks.iter().map(Value::id).collect(),
-            weight: r.weight(norm),
-            eps,
-            proj: r.weight(proj),
-            y: y.id(),
-        },
-        &ins,
-    );
-    y
+    let sw = x.rec().weight_value(s);
+    binary_as(x, &sw, poem_ir::BinaryOp::Mul, x.dtype())
 }
 
 /// `q`'s heads, and `k`'s where given, turned by their `positions` as
@@ -406,403 +108,6 @@ pub fn rope(
     (q_out, k_out)
 }
 
-pub fn gate_sigmoid_mul(x: &Value, gate: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::GateSigmoidMul {
-            x: x.id(),
-            gate: gate.id(),
-            heads: None,
-            x_out: x_out.id(),
-        },
-        &[x, gate],
-    );
-    x_out
-}
-
-pub fn gate_sigmoid_mul_heads(x: &Value, gate: &Value, head_dim: u32, scale: f32) -> Value {
-    assert!(head_dim > 0, "a head is at least one channel wide");
-    assert!(
-        x.width().is_multiple_of(u64::from(head_dim)),
-        "x is {} wide, not a whole number of {head_dim}-wide heads",
-        x.width()
-    );
-    assert_eq!(
-        gate.width(),
-        x.width() / u64::from(head_dim),
-        "one gate logit per head"
-    );
-    assert_eq!(gate.rows(), x.rows(), "the gate is per row");
-    assert_eq!(
-        gate.dtype(),
-        x.dtype(),
-        "the gate rides the rectangle's dtype"
-    );
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::GateSigmoidMul {
-            x: x.id(),
-            gate: gate.id(),
-            heads: Some(GateHeads { head_dim, scale }),
-            x_out: x_out.id(),
-        },
-        &[x, gate],
-    );
-    x_out
-}
-
-pub fn hc_expand(x: &Value, streams: u32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(tensor(x.rows(), x.width() * u64::from(streams), x.dtype()));
-    r.push(
-        Elemwise::HcExpand {
-            x: x.id(),
-            streams,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn hc_rmsnorm_f32(streams: &Value, eps: f32) -> Value {
-    let r = streams.rec();
-    let y = r.fresh(tensor(streams.rows(), streams.width(), Dtype::F32));
-    r.push(
-        Elemwise::HcRmsnormF32 {
-            streams: streams.id(),
-            eps,
-            y: y.id(),
-        },
-        &[streams],
-    );
-    y
-}
-
-pub fn hc_project(normed: &Value, dynamic: &Weight, stream_count: u32) -> Value {
-    let r = normed.rec();
-    let count = u64::from(stream_count);
-    let mix_hc = 2 * count + count * count;
-    assert!(
-        dynamic.dim(0) == mix_hc || dynamic.dim(0) == 2 * count || dynamic.dim(0) == count,
-        "`{}` lands {} rows; a {stream_count}-stream mix row is {mix_hc} wide ({} without \
-         its combine), and a trunk collapse row is {count}",
-        dynamic.name,
-        dynamic.dim(0),
-        2 * count,
-    );
-    let mixes = r.fresh(tensor(normed.rows(), dynamic.dim(0), Dtype::F32));
-    r.push(
-        Elemwise::HcProject {
-            normed: normed.id(),
-            weight: r.weight(dynamic),
-            stream_count,
-            mixes: mixes.id(),
-        },
-        &[normed],
-    );
-    mixes
-}
-
-pub fn hc_gates(
-    normed: &Value,
-    streams: &Value,
-    scale: &Weight,
-    base: &Weight,
-    stream_count: u32,
-    gate_eps: f32,
-    alpha: f32,
-    sinkhorn: u32,
-) -> (Value, Value, Value) {
-    gates(
-        normed,
-        streams,
-        scale,
-        base,
-        stream_count,
-        gate_eps,
-        alpha,
-        sinkhorn,
-        true,
-    )
-}
-
-/// `hc_gates` in the independent form: the mix row is the pre and post logits
-/// alone, the post gate carries `gate_eps` as the pre gate does, and the
-/// combine landed is the identity, so a fold adds each stream to itself.
-#[allow(clippy::too_many_arguments)]
-pub fn hc_gates_independent(
-    mixes: &Value,
-    streams: &Value,
-    scale: &Weight,
-    base: &Weight,
-    stream_count: u32,
-    gate_eps: f32,
-    alpha: f32,
-) -> (Value, Value, Value) {
-    gates(
-        mixes,
-        streams,
-        scale,
-        base,
-        stream_count,
-        gate_eps,
-        alpha,
-        0,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn gates(
-    normed: &Value,
-    streams: &Value,
-    scale: &Weight,
-    base: &Weight,
-    stream_count: u32,
-    gate_eps: f32,
-    alpha: f32,
-    sinkhorn: u32,
-    comb: bool,
-) -> (Value, Value, Value) {
-    let r = normed.rec();
-    let count = u64::from(stream_count);
-    let x = r.fresh(tensor(
-        streams.rows(),
-        streams.width() / count,
-        streams.dtype(),
-    ));
-    let post_mix = r.fresh(tensor(streams.rows(), count, Dtype::F32));
-    let comb_mix = r.fresh(tensor(streams.rows(), count * count, Dtype::F32));
-    r.push(
-        Elemwise::HcGates {
-            normed: normed.id(),
-            streams: streams.id(),
-            scale: r.weight(scale),
-            base: r.weight(base),
-            stream_count,
-            gate_eps,
-            alpha,
-            sinkhorn,
-            comb,
-            x: x.id(),
-            post_mix: post_mix.id(),
-            comb_mix: comb_mix.id(),
-        },
-        &[normed, streams],
-    );
-    (x, post_mix, comb_mix)
-}
-
-pub fn hc_collapse(
-    mixes: &Value,
-    streams: &Value,
-    scale: &Weight,
-    base: &Weight,
-    stream_count: u32,
-    hc_eps: f32,
-) -> Value {
-    let r = mixes.rec();
-    let count = u64::from(stream_count);
-    let y = r.fresh(tensor(
-        streams.rows(),
-        streams.width() / count,
-        streams.dtype(),
-    ));
-    r.push(
-        Elemwise::HcCollapse {
-            mixes: mixes.id(),
-            streams: streams.id(),
-            scale: r.weight(scale),
-            base: r.weight(base),
-            stream_count,
-            hc_eps,
-            y: y.id(),
-        },
-        &[mixes, streams],
-    );
-    y
-}
-
-pub fn hc_fold(x: &Value, streams: &Value, post_mix: &Value, comb_mix: &Value) -> Value {
-    let r = x.rec();
-    let y = r.fresh(streams.ty().clone());
-    r.push(
-        Elemwise::HcFold {
-            x: x.id(),
-            streams: streams.id(),
-            post_mix: post_mix.id(),
-            comb_mix: comb_mix.id(),
-            y: y.id(),
-        },
-        &[x, streams, post_mix, comb_mix],
-    );
-    y
-}
-
-pub fn hc_mix(gates: &Value, normed: &Value, streams: u32) -> Value {
-    let r = gates.rec();
-    let y = r.fresh(tensor(
-        normed.rows(),
-        normed.width() / u64::from(streams),
-        normed.dtype(),
-    ));
-    r.push(
-        Elemwise::HcMix {
-            gates: gates.id(),
-            normed: normed.id(),
-            streams,
-            y: y.id(),
-        },
-        &[gates, normed],
-    );
-    y
-}
-
-pub fn hc_inject(o: &Value, gates: &Value, streams: u32, hyper: &Value) -> Value {
-    let r = o.rec();
-    let hyper_out = r.fresh(hyper.ty().clone());
-    r.push(
-        Elemwise::HcInject {
-            o: o.id(),
-            gates: gates.id(),
-            streams,
-            hyper: hyper.id(),
-            hyper_out: hyper_out.id(),
-        },
-        &[o, gates, hyper],
-    );
-    hyper_out
-}
-
-pub fn ple_gate(key: &Value, query: &Value, value: &Value, streams: u32) -> Value {
-    let r = key.rec();
-    let y = r.fresh(key.ty().clone());
-    r.push(
-        Elemwise::PleGate {
-            key: key.id(),
-            query: query.id(),
-            value: value.id(),
-            streams,
-            y: y.id(),
-        },
-        &[key, query, value],
-    );
-    y
-}
-
-pub fn modulate(x: &Value, m: &Value, lane_of_row: Option<&Value>, form: ModulateForm) -> Value {
-    let r = x.rec();
-    assert_eq!(
-        m.width(),
-        form.slices() * x.width(),
-        "a {form:?} modulation of a {}-wide row wants a {}-wide vector, not {}",
-        x.width(),
-        form.slices() * x.width(),
-        m.width()
-    );
-    match lane_of_row {
-        Some(lanes) => {
-            assert_eq!(m.rows(), Dim::Lanes, "a lane-broadcast vector is per lane");
-            assert_eq!(
-                lanes.rows(),
-                x.rows(),
-                "the lane map is over the rows it maps"
-            );
-        }
-        None => assert_eq!(
-            m.rows(),
-            x.rows(),
-            "a per-row vector shares the rows it modulates"
-        ),
-    }
-    let y = r.fresh(x.ty().clone());
-    let mut ins = vec![x, m];
-    ins.extend(lane_of_row);
-    r.push(
-        Elemwise::Modulate {
-            x: x.id(),
-            m: m.id(),
-            lane_of_row: lane_of_row.map(Value::id),
-            form,
-            y: y.id(),
-        },
-        &ins,
-    );
-    y
-}
-
-pub fn gated_residual_add(
-    r_in: &Value,
-    g: &Value,
-    y: &Value,
-    lane_of_row: Option<&Value>,
-) -> Value {
-    let r = r_in.rec();
-    assert_eq!(
-        r_in.ty(),
-        y.ty(),
-        "the stream and what joins it share a type"
-    );
-    assert_eq!(g.width(), r_in.width(), "one gate per column");
-    match lane_of_row {
-        Some(lanes) => {
-            assert_eq!(g.rows(), Dim::Lanes, "a lane-broadcast gate is per lane");
-            assert_eq!(
-                lanes.rows(),
-                r_in.rows(),
-                "the lane map is over the rows it maps"
-            );
-        }
-        None => assert_eq!(
-            g.rows(),
-            r_in.rows(),
-            "a per-row gate shares the rows it gates"
-        ),
-    }
-    let r_out = r.fresh(r_in.ty().clone());
-    let mut ins = vec![r_in, g, y];
-    ins.extend(lane_of_row);
-    r.push(
-        Elemwise::ResidualAdd {
-            x: y.id(),
-            gate: Some(ResidualGate {
-                g: g.id(),
-                lane_of_row: lane_of_row.map(Value::id),
-            }),
-            y: r_in.id(),
-            y_out: r_out.id(),
-        },
-        &ins,
-    );
-    r_out
-}
-
-pub fn sinusoid(t: &Value, dim: u32, max_period: f32, flip_sin_cos: bool, scale: f32) -> Value {
-    let r = t.rec();
-    assert_eq!(t.width(), 1, "a timestep is one scalar per row");
-    assert_eq!(t.dtype(), Dtype::F32, "timesteps are fp32");
-    assert!(
-        dim > 0 && dim.is_multiple_of(2),
-        "a sinusoid of {dim} has no equal halves"
-    );
-    let y = r.fresh(tensor(t.rows(), dim, Dtype::F32));
-    r.push(
-        Elemwise::Sinusoid {
-            t: t.id(),
-            dim,
-            max_period,
-            flip_sin_cos,
-            scale,
-            y: y.id(),
-        },
-        &[t],
-    );
-    y
-}
-
 pub fn relative_bucket_bias(
     r: &Recorder,
     embedding: &Weight,
@@ -855,178 +160,117 @@ pub fn relative_bucket_bias(
 }
 
 pub fn silu(x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Silu,
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Silu)
 }
 
 pub fn gelu(x: &Value, tanh: bool) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Gelu { tanh },
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Gelu { tanh })
 }
 
 pub fn tanh(x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Tanh,
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Tanh)
 }
 
 pub fn sqrt(x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Sqrt,
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Sqrt)
 }
 
-/// A blockwise Hadamard (butterfly FWHT) over the last dim. `block` is the
-/// power-of-two transform size; each contiguous `block`-vector is turned by the
-/// normalized Sylvester Hadamard matrix. When `signs` is `Some`, its ±1 entries
-/// multiply the activation on load, before the butterfly — the Randomized
-/// Hadamard `H·S`; the sign vector repeats block-wise if it is wider than one
-/// block.
-pub fn hadamard(x: &Value, block: u32, signs: Option<&Value>) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    let mut ins: Vec<&Value> = vec![x];
-    if let Some(s) = signs {
-        ins.push(s);
+fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
+    if let Some(mut ty) = voxel_meet(x, y) {
+        if op.is_cmp()
+            && let Ty::Tensor { dtype, .. } = &mut ty
+        {
+            *dtype = Dtype::F32;
+        }
+        return ty;
     }
-    r.push(
-        Elemwise::Hadamard {
-            x: x.id(),
-            x_out: x_out.id(),
-            block,
-            signs: signs.map(Value::id),
+    let (
+        Ty::Tensor {
+            shape: sx,
+            dtype: dx,
         },
-        &ins,
-    );
-    x_out
-}
-
-/// A pure blockwise Hadamard, with no sign diagonal.
-pub fn hadamard_plain(x: &Value, block: u32) -> Value {
-    hadamard(x, block, None)
-}
-
-/// The Randomized Hadamard `H·(S·x)` with the ±1 sign diagonal `S` supplied as a
-/// parameter bank (a registered/checkpoint [`Weight`]) rather than a live value.
-/// The signs multiply the activation BEFORE the butterfly, matching the fork's
-/// `MUL(input, prism.hadamard.signs.<W>)` → `MUL_MAT(prism.hadamard.<block>, …)`
-/// chain exactly. The sign bank's element type must equal the activation's
-/// compute dtype (`±1` is exact in both `bf16` and `f32`).
-pub fn hadamard_signed(x: &Value, block: u32, signs: &Weight) -> Value {
-    let r = x.rec();
-    // A parameter bank is resolved from the op's `ValueId` field (as `matmul`
-    // and `scale` resolve their weights) — it has no producer, so it does not
-    // ride the `ins` scheduling list.
-    let signs_id = r.weight(signs);
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Hadamard {
-            x: x.id(),
-            x_out: x_out.id(),
-            block,
-            signs: Some(signs_id),
+        Ty::Tensor {
+            shape: sy,
+            dtype: dy,
         },
-        &[x],
-    );
-    x_out
-}
-
-/// Muse Spark's post-norm and residual gate (`elemwise.norm_gate`):
-/// `x` times `scale` (rounded), RMS-normed unscaled, and with `res` and its
-/// `gate` the residual's gated sum; else the norm alone.
-/// With `next` (`weight, eps, plus_one`), also the norm the next sublayer
-/// reads over the output, landed in the same pass.
-pub fn norm_gate(
-    x: &Value,
-    scale: Option<&Weight>,
-    res: Option<(&Value, &Weight)>,
-    eps: f32,
-    temperature: f32,
-    next: Option<(&Weight, f32, bool)>,
-) -> (Value, Option<Value>) {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    let z = next.map(|_| r.fresh(x.ty().clone()));
-    let mut ins = vec![x];
-    if let Some((stream, _)) = res {
-        assert_eq!(
-            stream.ty(),
+    ) = (x.ty(), y.ty())
+    else {
+        panic!("a {op:?}'s operands must be tensors");
+    };
+    let dtype = if op.is_cmp() || *dx == Dtype::F32 || *dy == Dtype::F32 {
+        Dtype::F32
+    } else {
+        assert_eq!(dx, dy, "a {op:?}'s non-f32 operands share a dtype");
+        *dx
+    };
+    let shape = match (sx.as_slice(), sy.as_slice()) {
+        // Exact match
+        (a, b) if a == b => a.to_vec(),
+        // [rows, W] with [rows, G] (G == 1 or W % G == 0)
+        ([rx, Dim::Const(wx)], [ry, Dim::Const(wy)]) if rx == ry => {
+            if *wx == *wy || *wy == 1 || (*wy > 0 && wx % wy == 0) {
+                vec![*rx, Dim::Const(*wx)]
+            } else if *wx == 1 || (*wx > 0 && wy % wx == 0) {
+                vec![*rx, Dim::Const(*wy)]
+            } else {
+                panic!("cannot broadcast widths {wx} and {wy} for {op:?}");
+            }
+        }
+        // MoE routed rows `[TokensTimes(k), W]` scaled by route weights `[Tokens, k]`.
+        ([Dim::TokensTimes(k), Dim::Const(wx)], [Dim::Tokens, Dim::Const(k2)])
+            if *k2 == u64::from(*k) =>
+        {
+            vec![Dim::TokensTimes(*k), Dim::Const(*wx)]
+        }
+        // MTP readout-rowed / token-rowed residual add: keeps the first operand's rows (y).
+        (
+            [rx @ (Dim::Tokens | Dim::Readouts), Dim::Const(wx)],
+            [Dim::Tokens | Dim::Readouts, Dim::Const(wy)],
+        ) if wx == wy => {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        // [rows, W] with [rows] (also [Readouts, W] with [Tokens] positions)
+        ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)])
+            if rx == ry || matches!((rx, ry), (Dim::Readouts, Dim::Tokens)) =>
+        {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        // [rows, W] with [W] or [1] weight row (also [rows, 1] with [W] -> [rows, W])
+        ([rx, Dim::Const(1)], [Dim::Const(wy)]) | ([Dim::Const(wy)], [rx, Dim::Const(1)]) => {
+            vec![*rx, Dim::Const(*wy)]
+        }
+        ([rx, Dim::Const(wx)], [Dim::Const(wy)]) | ([Dim::Const(wy)], [rx, Dim::Const(wx)])
+            if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
+        {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        // [rows, W] with [1, W] or [1, 1] or [G, D] (G * D == W) weight row
+        ([rx, Dim::Const(wx)], [Dim::Const(1), Dim::Const(wy)])
+        | ([Dim::Const(1), Dim::Const(wy)], [rx, Dim::Const(wx)])
+            if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
+        {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        ([rx, Dim::Const(wx)], [Dim::Const(g), Dim::Const(d)])
+        | ([Dim::Const(g), Dim::Const(d)], [rx, Dim::Const(wx)])
+            if g.checked_mul(*d) == Some(*wx) =>
+        {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        // [rows] with [1] weight scalar
+        ([rx], [Dim::Const(1)]) | ([Dim::Const(1)], [rx]) => vec![*rx],
+        _ => panic!(
+            "cannot broadcast shapes {:?} and {:?} for {op:?}",
             x.ty(),
-            "the residual and the normed row share a type"
-        );
-        ins.push(stream);
-    }
-    r.push(
-        Elemwise::NormGate {
-            x: x.id(),
-            scale: scale.map(|s| r.weight(s)),
-            res: res.map(|(stream, _)| stream.id()),
-            gate: res.map(|(_, gate)| r.weight(gate)),
-            eps,
-            temperature,
-            next: next
-                .zip(z.as_ref())
-                .map(|((w, eps, plus_one), z)| poem_ir::NormNext {
-                    weight: r.weight(w),
-                    eps,
-                    plus_one,
-                    y: z.id(),
-                }),
-            y: y.id(),
-        },
-        &ins,
-    );
-    (y, z)
+            y.ty()
+        ),
+    };
+    Ty::Tensor { shape, dtype }
 }
 
 fn binary(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Value {
     let r = x.rec();
-    let z = r.fresh(voxel_meet(x, y).unwrap_or_else(|| {
-        assert_eq!(x.ty(), y.ty(), "a {op:?}'s operands share a type");
-        x.ty().clone()
-    }));
+    let z = r.fresh(broadcast_ty(x, y, op));
     r.push(
         Elemwise::Binary {
             x: x.id(),
@@ -1066,6 +310,44 @@ pub fn mul(x: &Value, y: &Value) -> Value {
     binary(x, y, poem_ir::BinaryOp::Mul)
 }
 
+/// Elementwise multiplication of `[rows, dim]` activation `x` by a 1D `[dim]`
+/// per-request adapter bank (`Def::Bank`), lowered as `Gather::Rows` indexed
+/// by the trace's implicit `RuntimeInput::AdapterRoutes` followed by `Mul`.
+pub fn adapter_scale(x: &Value, bank: &AdapterWeight) -> Value {
+    assert_eq!(
+        bank.shape.len(),
+        1,
+        "`{}` is {:?}; `ops.elemwise.mul` reads a 1D `[dim]` adapter scale bank",
+        bank.name,
+        bank.shape,
+    );
+    assert_eq!(
+        bank.shape[0],
+        x.width(),
+        "`{}` scales {}-wide rows and the input is {}-wide",
+        bank.name,
+        bank.shape[0],
+        x.width(),
+    );
+    let r = x.rec();
+    let routes = r.adapter_routes_for(x);
+    let gathered = r.fresh(tensor(x.rows(), bank.shape[0], bank.dtype));
+    r.push(
+        Gather::Rows {
+            x: r.adapter_bank(bank),
+            rows: routes.id(),
+            y: gathered.id(),
+        },
+        &[&routes],
+    );
+    let scale = if bank.dtype == x.dtype() {
+        gathered
+    } else {
+        cast(&gathered, x.dtype())
+    };
+    binary(x, &scale, poem_ir::BinaryOp::Mul)
+}
+
 pub fn add(x: &Value, y: &Value) -> Value {
     binary(x, y, poem_ir::BinaryOp::Add)
 }
@@ -1077,6 +359,346 @@ pub fn div(x: &Value, y: &Value) -> Value {
 /// `x - y·floor(x / y)`, element by element: floored, as Python's `%`.
 pub fn mod_(x: &Value, y: &Value) -> Value {
     binary(x, y, poem_ir::BinaryOp::Mod)
+}
+
+pub fn sub(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Sub)
+}
+
+pub fn max(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Max)
+}
+
+pub fn min(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Min)
+}
+
+pub fn pow(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Pow)
+}
+
+pub fn gt(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Gt)
+}
+
+pub fn ge(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Ge)
+}
+
+pub fn eq(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Eq)
+}
+
+pub fn ne(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Ne)
+}
+
+pub fn lt(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Lt)
+}
+
+pub fn le(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Le)
+}
+
+/// Lift a declared weight into a broadcastable [`Value`] (no IR node emitted).
+pub fn weight_val(like: &Value, w: &Weight) -> Value {
+    like.rec().weight_value(w)
+}
+
+/// Out-of-place elementwise unary operation.
+pub fn unary(x: &Value, op: poem_ir::UnaryOp) -> Value {
+    let r = x.rec();
+    let y = r.fresh(x.ty().clone());
+    r.push(
+        Elemwise::Unary {
+            x: x.id(),
+            op,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+pub fn exp(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Exp)
+}
+
+pub fn log(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Log)
+}
+
+pub fn recip(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Recip)
+}
+
+pub fn sin(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Sin)
+}
+
+pub fn cos(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Cos)
+}
+
+pub fn rsqrt(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Rsqrt)
+}
+
+pub fn erf(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Erf)
+}
+
+pub fn floor(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Floor)
+}
+
+pub fn neg(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Neg)
+}
+
+pub fn abs(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Abs)
+}
+
+pub fn sign(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Sign)
+}
+
+pub fn sigmoid(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Sigmoid)
+}
+
+pub fn unary_silu(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Silu)
+}
+
+pub fn unary_gelu(x: &Value, tanh: bool) -> Value {
+    unary(x, poem_ir::UnaryOp::Gelu { tanh })
+}
+
+pub fn unary_sqrt(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Sqrt)
+}
+
+pub fn fill_any(like: &Value) -> Value {
+    fill(like, f32::from_bits(crate::pattern::Attr::ANY_F32))
+}
+
+/// `cond != 0 ? when_true : when_false`, element by element (supports broadcasting).
+pub fn select(cond: &Value, when_true: &Value, when_false: &Value) -> Value {
+    let r = when_true.rec();
+    let ab_ty = broadcast_ty(when_true, when_false, poem_ir::BinaryOp::Add);
+    let out_ty = match (&ab_ty, cond.ty()) {
+        (Ty::Tensor { shape: sab, dtype }, Ty::Tensor { shape: sc, .. }) => {
+            let shape = match (sab.as_slice(), sc.as_slice()) {
+                ([ra, Dim::Const(wa)], [rc, Dim::Const(wc)]) if ra == rc && *wa == 1 && *wc > 1 => {
+                    vec![*ra, Dim::Const(*wc)]
+                }
+                _ => sab.clone(),
+            };
+            Ty::Tensor {
+                shape,
+                dtype: *dtype,
+            }
+        }
+        _ => ab_ty,
+    };
+    let y = r.fresh(out_ty);
+    r.push(
+        Elemwise::Select {
+            cond: cond.id(),
+            a: when_true.id(),
+            b: when_false.id(),
+            y: y.id(),
+        },
+        &[cond, when_true, when_false],
+    );
+    y
+}
+
+/// Constant scalar `value` as `[rows(like), 1]` f32 (broadcasts across any width).
+pub fn fill(like: &Value, value: f32) -> Value {
+    fill_width(like, 1, value)
+}
+
+/// Constant scalar `value` as `[rows(like), width]` f32.
+pub fn fill_width(like: &Value, width: u32, value: f32) -> Value {
+    let r = like.rec();
+    let y = r.fresh(tensor(like.rows(), u64::from(width), Dtype::F32));
+    r.push(
+        Elemwise::Fill {
+            like: like.id(),
+            width,
+            value,
+            y: y.id(),
+        },
+        &[like],
+    );
+    y
+}
+
+/// Convert `x` to `dtype` (a real copy when `dtype == x.dtype()`).
+pub fn cast(x: &Value, dtype: Dtype) -> Value {
+    let r = x.rec();
+    let ty = match x.ty() {
+        Ty::Tensor { shape, .. } => Ty::Tensor {
+            shape: shape.clone(),
+            dtype,
+        },
+        other => panic!("cast expects a tensor, got {other:?}"),
+    };
+    let y = r.fresh(ty);
+    r.push(
+        Elemwise::Cast {
+            x: x.id(),
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+/// Reduce `x` along `axis` in f32.
+pub fn reduce(x: &Value, op: poem_ir::ReduceOp, axis: poem_ir::ReduceAxis) -> Value {
+    let r = x.rec();
+    let out_width = match axis {
+        poem_ir::ReduceAxis::Row => 1,
+        poem_ir::ReduceAxis::Head(d) => {
+            if r.is_pattern() && !x.width().is_multiple_of(u64::from(d.max(1))) {
+                1
+            } else {
+                assert!(
+                    d > 0 && x.width().is_multiple_of(u64::from(d)),
+                    "reduce Head({d}) does not divide width {}",
+                    x.width()
+                );
+                x.width() / u64::from(d)
+            }
+        }
+        poem_ir::ReduceAxis::Stride(s) => {
+            if r.is_pattern() && !x.width().is_multiple_of(u64::from(s.max(1))) {
+                1
+            } else {
+                assert!(
+                    s > 0 && x.width().is_multiple_of(u64::from(s)),
+                    "reduce Stride({s}) does not divide width {}",
+                    x.width()
+                );
+                u64::from(s)
+            }
+        }
+    };
+    let y = r.fresh(tensor(x.rows(), out_width, Dtype::F32));
+    r.push(
+        Elemwise::Reduce {
+            x: x.id(),
+            op,
+            axis,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+pub fn reduce_sum(x: &Value, axis: poem_ir::ReduceAxis) -> Value {
+    reduce(x, poem_ir::ReduceOp::Sum, axis)
+}
+
+pub fn reduce_max(x: &Value, axis: poem_ir::ReduceAxis) -> Value {
+    reduce(x, poem_ir::ReduceOp::Max, axis)
+}
+
+pub fn reduce_min(x: &Value, axis: poem_ir::ReduceAxis) -> Value {
+    reduce(x, poem_ir::ReduceOp::Min, axis)
+}
+
+pub fn reduce_sum_row(x: &Value) -> Value {
+    reduce_sum(x, poem_ir::ReduceAxis::Row)
+}
+
+pub fn reduce_max_row(x: &Value) -> Value {
+    reduce_max(x, poem_ir::ReduceAxis::Row)
+}
+
+pub fn reduce_min_row(x: &Value) -> Value {
+    reduce_min(x, poem_ir::ReduceAxis::Row)
+}
+
+pub fn reduce_sum_head(x: &Value, head_dim: u32) -> Value {
+    reduce_sum(x, poem_ir::ReduceAxis::Head(head_dim))
+}
+
+pub fn reduce_max_head(x: &Value, head_dim: u32) -> Value {
+    reduce_max(x, poem_ir::ReduceAxis::Head(head_dim))
+}
+
+pub fn reduce_sum_stride(x: &Value, stride: u32) -> Value {
+    reduce_sum(x, poem_ir::ReduceAxis::Stride(stride))
+}
+
+/// Column index `0..width` as f32 (`[rows(like), width]`).
+pub fn iota(like: &Value, width: u32) -> Value {
+    let r = like.rec();
+    let y = r.fresh(tensor(like.rows(), u64::from(width), Dtype::F32));
+    r.push(
+        Elemwise::Iota {
+            like: like.id(),
+            width,
+            y: y.id(),
+        },
+        &[like],
+    );
+    y
+}
+
+/// In-row gather: `y[r, c] = x[r, u32(at[r, c])]`.
+pub fn peer(x: &Value, at: &Value) -> Value {
+    let r = x.rec();
+    assert!(
+        x.rows() == at.rows() || matches!((x.rows(), at.rows()), (Dim::Tokens, Dim::Readouts)),
+        "peer rows match: {:?} vs {:?}",
+        x.rows(),
+        at.rows(),
+    );
+    let y = r.fresh(tensor(at.rows(), at.width(), x.dtype()));
+    r.push(
+        Elemwise::Peer {
+            x: x.id(),
+            at: at.id(),
+            y: y.id(),
+        },
+        &[x, at],
+    );
+    y
+}
+
+/// Floor atom: unpack `bits`-wide packed lanes (`1`, `2`, `4`, or `8`) from
+/// each `U8`/`U32` word of `x` into `F32` lanes (sign-extended when `signed`).
+pub fn bit_unpack(x: &Value, bits: u32, signed: bool) -> Value {
+    assert!(
+        matches!(bits, 1 | 2 | 4 | 8),
+        "`elemwise.bit_unpack` supports 1, 2, 4, or 8 bits, got {bits}"
+    );
+    let word_bits: u64 = match x.dtype() {
+        Dtype::U8 => 8,
+        Dtype::U32 => 32,
+        other => panic!("`elemwise.bit_unpack` expects U8 or U32 packed words, got {other:?}"),
+    };
+    let lanes = word_bits / u64::from(bits);
+    let r = x.rec();
+    let y = r.fresh(tensor(x.rows(), x.width() * lanes, Dtype::F32));
+    r.push(
+        Elemwise::BitUnpack {
+            x: x.id(),
+            bits: bits as u8,
+            signed,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
 }
 
 pub fn rope_axes(

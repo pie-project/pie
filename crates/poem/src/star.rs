@@ -10,16 +10,22 @@ mod forward;
 mod generative;
 mod layout;
 mod manifest;
+mod module;
 mod ops;
 mod ops_by_hand;
 mod package;
 mod paths;
+pub mod pattern;
 mod run;
+pub mod schema;
 mod state;
 mod values;
 
 pub use manifest::{Manifest, Model, Published, Template, Tokenizer, dtype_of, precision_of};
 pub use package::Package;
-pub use paths::renamed;
+pub use paths::{AliasOf, aliases, renamed};
 pub use run::{Deploy, ImageSpec};
+pub use schema::{
+    AxisRegistry, InstantiatedPackage, Rejection, Schema, SchemaField, SchemaType, SchemaVal,
+};
 pub use values::{precision_word, word};

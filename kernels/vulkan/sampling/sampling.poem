@@ -1,0 +1,41 @@
+# Vulkan SPIR-V Sampling Kernel Manifest (`kernels/vulkan/sampling/sampling.poem`).
+# Direct Tier-1 primitive dispatch for `sampling.argmax`, aligned 1:1 with
+# `kernels/vulkan/sampling/argmax.slang`.
+
+def _vk_argmax(call, dev):
+    rows = call.rows("x")
+    width = call.cols("x")
+    depth = call.cols("y")
+    column = call.attr("column", 0)
+    if rows <= 0 or width <= 0 or depth <= 0 or column < 0 or column >= depth:
+        return None
+    if call.dtype("y") != dtype.i32 or call.rows("y") != rows:
+        return None
+    entry = "sampling_argmax_bf16" if call.dtype("x") == dtype.bf16 else "sampling_argmax_f32"
+    return launch(
+        source = "sampling/argmax.slang",
+        entry = entry,
+        grid = [1, rows, 1],
+        block = [256, 1, 1],
+        smem = 2048,
+        args = [
+            IN("x"),
+            OUT("y"),
+            i32_val(width),
+            i32_val(depth),
+            i32_val(column),
+        ],
+    )
+
+kernel(
+    "sampling.argmax",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["column"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_argmax),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_argmax),
+    ],
+)

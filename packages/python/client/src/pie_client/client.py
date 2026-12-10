@@ -153,12 +153,12 @@ class Process:
         await self.client.terminate_process(self.process_id)
 
 
-HANDLE_CODES = ("unknown", "dead", "quota", "in_use", "invalid")
+HANDLE_CODES = ("unknown", "dead", "quota", "snapshot_budget", "in_use", "invalid")
 
 
 class HandleError(Exception):
     """A handle op or launch was refused. `code` says how: `unknown`, `dead`,
-    `quota`, `in_use` or `invalid`."""
+    `quota`, `snapshot_budget`, `in_use` or `invalid`."""
 
     def __init__(self, message: str, code: str | None = None):
         super().__init__(message)
@@ -677,7 +677,7 @@ class PieClient:
         await self._handle_op({"op": "delete_snapshot", "snapshot": snapshot})
 
     async def list_snapshots(self, prefix: str = "") -> list[dict]:
-        """Each snapshot under `prefix`: its name, tokens and bytes."""
+        """Each snapshot under `prefix`: its name, tokens, bytes and `last_used` (Unix milliseconds)."""
         answer = await self._handle_op({"op": "list_snapshots", "prefix": prefix})
         return answer["snapshots"]
 

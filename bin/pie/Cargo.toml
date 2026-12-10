@@ -1,0 +1,81 @@
+[package]
+name = "pie"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Primary Pie CLI (`pie`): model serving (`serve`, `shard`), inferlet execution, and local artifact/diagnostics commands."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[[bin]]
+name = "pie"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["backend-cuda", "artifact/cuda", "server/cuda", "tune/cuda"]
+rocm = ["backend-cuda", "artifact/rocm", "server/rocm", "tune/rocm"]
+# backend-cuda is built in, under `cuda` or `rocm`.
+backend-cuda = ["artifact/backend-cuda", "server/backend-cuda", "tune/backend-cuda"]
+metal = ["artifact/metal", "server/metal", "tune/metal"]
+vulkan = ["artifact/vulkan", "server/vulkan", "tune/vulkan"]
+wgpu = ["artifact/wgpu", "server/wgpu", "tune/wgpu"]
+xla = ["artifact/xla", "server/xla", "tune/xla"]
+cerebras = ["artifact/cerebras", "server/cerebras", "tune/cerebras"]
+profile-fire = ["server/profile-fire"]
+# Test fills of memory nothing should read; for a golden run of a release build.
+test-slot-fill = ["server/test-slot-fill"]
+# A test seam: `PIE_TEST_DEVICE_FAULT_AT` faults the CUDA device mid-serve
+# (`tests/device_fault_exit.rs`). No served build turns it on.
+fault-injection = ["server/fault-injection"]
+# Reads peers' kv in place over NIXL (needs NIXL_PREFIX at build).
+nixl = ["server/nixl"]
+
+[dependencies]
+anyhow = "1.0"
+artifact = { path = "../../crates/artifact" }
+builtins = { path = "../../crates/builtins" }
+checkpoint = { path = "../../crates/checkpoint" }
+clap = { version = "4.6", features = ["derive"] }
+client = { package = "pie-client", path = "../../crates/client" }
+controller = { path = "../../crates/controller" }
+daemon = { path = "../../crates/daemon" }
+engine = { path = "../../crates/engine" }
+fabric = { path = "../../crates/fabric", features = ["client", "links"] }
+flate2 = "1"
+gateway = { path = "../../crates/gateway" }
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+pie-kernel-abi = { path = "../../crates/kernel-abi" }
+poem = { package = "pie-poem", path = "../../crates/poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
+poem-exec = { package = "pie-poem-exec", path = "../../crates/poem-exec" }
+poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
+profile = { package = "pie-profile", path = "../../crates/profile" }
+runtime = { path = "../../crates/runtime" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1.0"
+server = { path = "../../crates/server", default-features = false, features = ["standalone"] }
+shard = { path = "../../crates/shard" }
+tar = "0.4"
+tokio = { version = "1.53", features = ["full"] }
+toml = "1.1"
+tracing = "0.1"
+tune = { path = "../../crates/tune" }
+
+[dev-dependencies]
+backend-cpu = { path = "../../crates/backend-cpu" }
+comm = { path = "../../crates/comm" }
+pool = { path = "../../crates/pool" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+state = { path = "../../crates/state" }
+tempfile = "3"
+transport = { path = "../../crates/transport", features = ["tcp"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

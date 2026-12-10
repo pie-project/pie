@@ -1,0 +1,21 @@
+[package]
+name = "policy"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Unified Pie policy guest SDK (default) and Wasmtime host (`host` feature) for pie:policy@0.2.0"
+
+[features]
+default = ["guest"]
+guest = ["dep:wit-bindgen"]
+host = ["dep:wasmtime", "dep:serde", "dep:serde_json", "dep:imbl"]
+
+[dependencies]
+wit-bindgen = { version = "0.58", default-features = false, features = ["macros", "realloc"], optional = true }
+wasmtime = { version = "49.0.2", default-features = false, features = ["runtime", "std", "cranelift", "component-model", "parallel-compilation"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+imbl = { version = "5", optional = true }
+
+[lints]
+

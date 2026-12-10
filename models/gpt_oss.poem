@@ -1,48 +1,25 @@
 # gpt-oss 20B (with a DFlash drafter or without), its five-layer,
 # sixteen-expert miniature, and 120B.
 
-load("//lib/adapters.poem", "banks", "corrected")
-load("//lib/dflash.poem", "bind_aux", "arm", "block_rows", "plant_readout", "tap", dflash_declare = "declare", dflash_head = "head")
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/peft.poem", "lora")
+load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
-HARMONY = template("harmony")
+TEMPLATE = template("harmony")
 TOKENIZER = tokenizer(markers = [["<|endoftext|>", "<|return|>", "<|call|>"]])
 
-MODELS = [
-    model("gptoss-20b", template = HARMONY, tokenizer = TOKENIZER, drafters = ["dflash"], arch = "gptoss", layers = 24, vocab = 201088),
-    model("gptoss-20b-mini", mini = True, template = HARMONY, tokenizer = TOKENIZER, arch = "gptoss", layers = 5, vocab = 201088),
-    model("gptoss-120b-mini-e64", mini = True, template = HARMONY, tokenizer = TOKENIZER, arch = "gptoss", layers = 36, vocab = 201088),
-    model("gptoss-120b", template = HARMONY, tokenizer = TOKENIZER, arch = "gptoss", layers = 36, vocab = 201088),
-]
-
-DEPLOYMENTS = [
-    deployment("gptoss-20b", weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16, drafter = "dflash"),
-    deployment("gptoss-20b", weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
-    deployment("gptoss-20b", weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-    deployment("gptoss-20b-mini", weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-    deployment("gptoss-20b-mini", weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
-    deployment("gptoss-120b-mini-e64", weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-    deployment("gptoss-120b", weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-    deployment("gptoss-120b-mini-e64", weights = [dtype.u4g32, dtype.mxfp4], kv = dtype.bf16),
-    deployment("gptoss-120b", weights = [dtype.u4g32, dtype.mxfp4], kv = dtype.bf16),
-    # Keys and values e4m3 under a unit scale, as vLLM's Blackwell recipe
-    # serves gpt-oss.
-    deployment("gptoss-20b", weights = [dtype.bf16, dtype.mxfp4], kv = dtype.e4m3),
-    deployment("gptoss-120b", weights = [dtype.bf16, dtype.mxfp4], kv = dtype.e4m3),
-]
-
-# The drafter published apart from the model it drafts for.
-PUBLISHED = [
-    published(target = "mlx-community/gpt-oss-20b-MXFP4-Q4", head = "z-lab/gpt-oss-20b-DFlash", drafter = "dflash", deployment = "gptoss-20b-dflash-u4g64-mxfp4-kv-bf16"),
-]
-
-# The weights of gpt-oss: attention with sinks, every other layer over a
-# sliding window, YaRN rope, and routed experts with biases, their banks
-# stored as the second dtype of a deployment's weights.
-
-def dims(layers = 24, experts = 32):
-    return struct(
+SPECS = [
+    spec(
+        "gptoss-20b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        drafters = ["dflash"],
+        arch = "gptoss",
+        layers = 24,
+        vocab = 201088,
         hidden = 2880,
-        layers = layers,
         q_heads = 64,
         kv_heads = 8,
         head_dim = 64,
@@ -53,360 +30,531 @@ def dims(layers = 24, experts = 32):
         yarn_attention_factor = 1.3465736,
         yarn_original_max_position = 4096,
         window = 128,
-        experts = experts,
+        experts = 32,
         top_k = 4,
         inter = 2880,
         swiglu_limit = 7.0,
         swiglu_alpha = 1.702,
-        vocab = 201088,
         norm_eps = 1e-5,
-    )
-
-DIMS = {
-    "gptoss-20b": dims(),
-    "gptoss-20b-mini": dims(layers = 5, experts = 16),
-    "gptoss-120b-mini-e64": dims(layers = 36, experts = 64),
-    "gptoss-120b": dims(layers = 36, experts = 128),
-}
-
-DFLASH_20B = dflash_head(
-    taps = [1, 6, 11, 16, 21],
-    windows = [None] * 8,
-    q_heads = 64,
-    kv_heads = 8,
-    head_dim = 64,
-    inter = 7680,
-    theta = 150000.0,
-    block = 8,
-    mask_token = 200000,
-    attn_bias = True,
-)
-
-WINDOWED = 0
-FULL = 1
-
-# An expert's width is cut in MXFP4 blocks of 32, and padded to whole tiles
-# of 128 the fused expert kernels take when it does not split in blocks.
-BLOCK = 32
-TILE = 128
-
-def inter(iw, tp):
-    """An expert's width as `tp` ranks hold it: the checkpoint's, or zero-padded
-    when its blocks do not split `tp` ways; a zero gate and up row yields a zero
-    SwiGLU, and a zero down column adds nothing."""
-    if (iw // BLOCK) % tp == 0:
-        return iw
-    tile = tp * TILE
-    return (iw + tile - 1) // tile * tile
-
-def layout(id, deploy):
-    if deploy.drafter != None and deploy.drafter != "dflash":
-        fail("{} drafts with dflash or nothing, not {}".format(id, deploy.drafter))
-    d = DIMS[id]
-    if deploy.layers or deploy.experts:
-        d = dims(deploy.layers or d.layers, deploy.experts or d.experts)
-    r = roles(deploy, "weights", "experts", exact = True)
-    weights, experts = r.weights, r.experts
-    dense = compute(weights)
-    router = dtype.u8g64 if weights in [dtype.u4g64, dtype.u4g32] else weights
-    hidden = d.hidden
-    hd = d.head_dim
-    q_w = d.q_heads * hd
-    kv_w = d.kv_heads * hd
-    iw = inter(d.inter, deploy.tp)
-
-    def layer(l):
-        norm = lambda s, cols: weight([cols])
-        lora_a, lora_b = banks(hidden)
-        return struct(
-            attn = struct(
-                reading = WINDOWED if l % 2 == 0 else FULL,
-                q = weight([q_w, hidden], weights),
-                k = weight([kv_w, hidden], weights),
-                v = weight([kv_w, hidden], weights),
-                q_bias = weight([q_w]),
-                k_bias = weight([kv_w]),
-                v_bias = weight([kv_w]),
-                o_proj = weight([hidden, q_w], weights),
-                o_bias = weight([hidden]),
-                sinks = weight([d.q_heads]),
-                kv = state([tokens, 2, d.kv_heads, hd], deploy.kv),
-            ),
-            attn_norm = norm("attn_norm", hidden),
-            attn_norm_eps = d.norm_eps,
-            mlp_norm = norm("mlp_norm", hidden),
-            mlp_norm_eps = d.norm_eps,
-            mlp = struct(
-                experts = d.experts,
-                top_k = d.top_k,
-                inter = iw,
-                swiglu_limit = d.swiglu_limit,
-                swiglu_alpha = d.swiglu_alpha,
-                router = weight([d.experts, hidden], router),
-                router_bias = weight([d.experts]),
-                gate = weight([d.experts, iw, hidden], experts),
-                gate_bias = weight([d.experts, iw]),
-                up = weight([d.experts, iw, hidden], experts),
-                up_bias = weight([d.experts, iw]),
-                down = weight([d.experts, hidden, iw], experts),
-                down_bias = weight([d.experts, hidden]),
-            ),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-
-    head = weight([d.vocab, hidden], weights)
-    return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        window = d.window,
-        sm_scale = f32(1.0 / f32(sqrt(hd))),
-        rope = struct(
-            theta = d.theta,
-            factor = d.yarn_factor,
-            beta_fast = d.yarn_beta_fast,
-            beta_slow = d.yarn_beta_slow,
-            attention_factor = d.yarn_attention_factor,
-            original_max_position = d.yarn_original_max_position,
+        dflash = struct(
+            taps = [1, 6, 11, 16, 21],
+            blocks = 8,
+            q_heads = 64,
+            kv_heads = 8,
+            head_dim = 64,
+            inter = 7680,
+            theta = 150000.0,
+            block = 8,
+            mask_token = 200000,
+            proposals_from = 1,
         ),
-        embed = weight([d.vocab, hidden], weights),
-        head = head,
-        layers = [layer(l) for l in range(d.layers)],
-        final_norm = weight([hidden]),
-        final_norm_eps = d.norm_eps,
-        dflash = dflash_declare(DFLASH_20B, "aux", hidden, d.vocab, d.norm_eps, weights, dense, kv = deploy.kv)
-            if deploy.drafter == "dflash" else None,
+        schema = [
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16, drafter = "dflash"),
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            # Keys and values e4m3 under a unit scale, as vLLM's Blackwell recipe
+            # serves gpt-oss.
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.e4m3),
+        ],
+    ),
+    spec(
+        "gptoss-20b-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gptoss",
+        layers = 5,
+        vocab = 201088,
+        hidden = 2880,
+        q_heads = 64,
+        kv_heads = 8,
+        head_dim = 64,
+        theta = 150000.0,
+        yarn_factor = 32.0,
+        yarn_beta_fast = 32.0,
+        yarn_beta_slow = 1.0,
+        yarn_attention_factor = 1.3465736,
+        yarn_original_max_position = 4096,
+        window = 128,
+        experts = 16,
+        top_k = 4,
+        inter = 2880,
+        swiglu_limit = 7.0,
+        swiglu_alpha = 1.702,
+        norm_eps = 1e-5,
+        dflash = None,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gptoss-120b-mini-e64",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gptoss",
+        layers = 36,
+        vocab = 201088,
+        hidden = 2880,
+        q_heads = 64,
+        kv_heads = 8,
+        head_dim = 64,
+        theta = 150000.0,
+        yarn_factor = 32.0,
+        yarn_beta_fast = 32.0,
+        yarn_beta_slow = 1.0,
+        yarn_attention_factor = 1.3465736,
+        yarn_original_max_position = 4096,
+        window = 128,
+        experts = 64,
+        top_k = 4,
+        inter = 2880,
+        swiglu_limit = 7.0,
+        swiglu_alpha = 1.702,
+        norm_eps = 1e-5,
+        dflash = None,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.u4g32, dtype.mxfp4], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gptoss-120b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gptoss",
+        layers = 36,
+        vocab = 201088,
+        hidden = 2880,
+        q_heads = 64,
+        kv_heads = 8,
+        head_dim = 64,
+        theta = 150000.0,
+        yarn_factor = 32.0,
+        yarn_beta_fast = 32.0,
+        yarn_beta_slow = 1.0,
+        yarn_attention_factor = 1.3465736,
+        yarn_original_max_position = 4096,
+        window = 128,
+        experts = 128,
+        top_k = 4,
+        inter = 2880,
+        swiglu_limit = 7.0,
+        swiglu_alpha = 1.702,
+        norm_eps = 1e-5,
+        dflash = None,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.u4g32, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.e4m3),
+        ],
+    ),
+]
+
+# The drafter published apart from the model it drafts for.
+PUBLISHED = [
+    published(
+        target = "mlx-community/gpt-oss-20b-MXFP4-Q4",
+        head = "z-lab/gpt-oss-20b-DFlash",
+        drafter = "dflash",
+        deployment = "gptoss-20b-dflash-u4g64-mxfp4-kv-bf16",
+    ),
+]
+
+# Submodules: biased GQA with sinks and YaRN rope (alternating windowed/full),
+# biased routed experts with clamped SwiGLU-alpha, LoRA-adapted decoder layer,
+# and DFlash block drafter.
+
+def attention(c, windowed, weights, kv):
+    """Biased attention with sinks over YaRN rope, windowed on even layers."""
+    hd = c.head_dim
+    q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    win = c.window if windowed else None
+    rotation = rotary.yarn(
+        yarn(
+            factor = c.yarn_factor,
+            beta_fast = c.yarn_beta_fast,
+            beta_slow = c.yarn_beta_slow,
+            original_max_position = c.yarn_original_max_position,
+        ),
+        attention_factor = c.yarn_attention_factor,
     )
+    s = struct(
+        q = linear(c.hidden, q_w, weights, bias = True),
+        k = linear(c.hidden, kv_w, weights, bias = True),
+        v = linear(c.hidden, kv_w, weights, bias = True),
+        o_proj = lora(linear(q_w, c.hidden, weights, bias = True)),
+        sinks = weight([c.q_heads]),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, trunk_inputs, positions):
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotation, k = k)
+        ops.attn.kv_append(k, v, pages, write_page, write_offset)
+
+        # Each lane by its kind, the sinks folded in; a full layer's scores
+        # are read out.
+        a = attend(
+            q, trunk_inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale,
+            window = win, sinks = s.sinks, mask = True, scores = not windowed,
+        )
+        return s.o_proj(a)
+
+    return module(s, forward)
+
+def moe(c, experts, iw, router_dt, experts_dt):
+    """Softmax-routed experts with per-expert biases and clamped SwiGLU-alpha."""
+    s = struct(
+        router = linear(c.hidden, experts, router_dt, bias = True),
+        gate = expert_bank(experts, iw, c.hidden, experts_dt),
+        gate_bias = weight([experts, iw]),
+        up = expert_bank(experts, iw, c.hidden, experts_dt),
+        up_bias = weight([experts, iw]),
+        down = expert_bank(experts, c.hidden, iw, experts_dt),
+        down_bias = weight([experts, c.hidden]),
+    )
+
+    def forward(s, x):
+        routes, scores = ops.linear.moe_route(s.router(x), experts, c.top_k, routing.softmax())
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k, bias = s.gate_bias)
+        up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k, bias = s.up_bias)
+        act = glu(gate, gating.swiglu_alpha(c.swiglu_alpha), up = up, limit = c.swiglu_limit)
+        routed = ops.linear.indexed_matmul(act, s.down, routes, c.top_k)
+        return moe_bias_sum(ops.linear.weighted_sum(routed, scores), s.down_bias, routes, scores)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, experts, iw, weights, router_dt, experts_dt, kv):
+    """Pre-norm decoder layer: alternating windowed/full sunk GQA (LoRA-adapted)
+    and biased MXFP4 routed experts."""
+    s = struct(
+        attn = attention(c, l % 2 == 0, weights, kv),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = moe(c, experts, iw, router_dt, experts_dt),
+    )
+
+    def forward(s, y, inputs, trunk_inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, trunk_inputs, positions)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def dflash_attention(c, d, weights, kv):
+    """DFlash biased GQA with plus-one per-head q/k norms over paged `kv`."""
+    dq, dkv, hd = d.q_heads, d.kv_heads, d.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(c.hidden, dq * hd, weights, bias = True),
+        k_proj = linear(c.hidden, dkv * hd, weights, bias = True),
+        v_proj = linear(c.hidden, dkv * hd, weights, bias = True),
+        o_proj = linear(dq * hd, c.hidden, weights, bias = True),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions, block_inputs = None):
+        if block_inputs == None:
+            k, v = s.k_proj(x), s.v_proj(x)
+            k = s.k_norm(k)
+            k = ops.elemwise.rope(k, positions, hd, d.theta, rotary.partial(hd))
+            ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+            return None
+
+        plan = ops.attn.plan(block_inputs, dq, dkv, hd, None)
+        q, k, v = s.q_proj(x), s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.partial(hd), k = k)
+        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, dkv, sm_scale, causal = False)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def dflash_block(c, d, weights, kv):
+    """One DFlash draft block: plus-one pre-norm biased GQA + SwiGLU MLP."""
+    s = struct(
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        attn = dflash_attention(c, d, weights, kv),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = swiglu(c.hidden, d.inter, weights),
+    )
+
+    def forward(s, h, inputs, block_inputs, positions):
+        h = residual_add(s.attn(s.mixer_norm(h), inputs, positions, block_inputs = block_inputs), h)
+        return residual_add(s.mlp(s.mlp_norm(h)), h)
+
+    return module(s, forward)
+
+def dflash_drafter(c, d, weights, kv_dt):
+    """DFlash block drafter fusing tapped trunk residuals into draft hidden states."""
+    s = struct(
+        fc = [linear(c.hidden, c.hidden, weights) for _ in range(len(d.taps))],
+        hidden_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        blocks = [
+            dflash_block(c, d, weights, state([tokens, 2, d.kv_heads, d.head_dim], kv_dt))
+            for _ in range(d.blocks)
+        ],
+        norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+    )
+
+    def forward(s, inputs, fused, h_block, block_draft):
+        h_ctx = s.hidden_norm(fused)
+        ctx_positions = inputs.positions().on(~block_draft)
+        for b in s.blocks:
+            b.attn(h_ctx, inputs, ctx_positions)
+
+        input_block = inputs.on(block_draft)
+        block_positions = inputs.positions().on(block_draft)
+        h = h_block
+        for b in s.blocks:
+            h = b(h, inputs, input_block, block_positions)
+        return s.norm(h)
+
+    return module(s, forward)
+
+# Root model: gpt-oss language model (with optional DFlash drafter).
+
+def model(c, deploy):
+    layers = deploy.layers or c.layers
+    experts = deploy.experts or c.experts
+    r = roles(deploy, "weights", "experts", exact = True)
+    weights, experts_dt = r.weights, r.experts
+    router_dt = dtype.u8g64 if weights in [dtype.u4g64, dtype.u4g32] else weights
+
+    # An expert's width is cut in MXFP4 blocks of 32, and padded to whole tiles
+    # of 128 the fused expert kernels take when it does not split in blocks;
+    # a zero gate and up row yields a zero SwiGLU, and a zero down column adds nothing.
+    if (c.inter // 32) % deploy.tp == 0:
+        iw = c.inter
+    else:
+        tile = deploy.tp * 128
+        iw = (c.inter + tile - 1) // tile * tile
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, weights),
+        head = linear(c.hidden, c.vocab, weights),
+        layers = [
+            decoder_layer(
+                l, c, experts, iw, weights, router_dt, experts_dt,
+                state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv),
+            )
+            for l in range(layers)
+        ],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        dflash = dflash_drafter(c, c.dflash, weights, deploy.kv) if deploy.drafter == "dflash" else None,
+    )
+
+    def forward(s, inputs):
+        dr = s.dflash
+        if dr != None:
+            switch("block_draft", ["off", "on"])
+            block_draft = fact.switch("block_draft", "on")
+            trunk_inputs = inputs.on(~block_draft)
+        else:
+            block_draft = None
+            trunk_inputs = inputs
+        positions = trunk_inputs.positions()
+        y = s.embed(inputs.tokens())
+        h_block = None
+        if dr != None:
+            h_block = y.on(block_draft)
+            y = y.on(~block_draft)
+
+        tapped = None
+        for l, layer in enumerate(s.layers):
+            y = layer(y, inputs, trunk_inputs, positions)
+            if dr != None and l in c.dflash.taps:
+                part = dr.fc[c.dflash.taps.index(l)](y)
+                tapped = part if tapped == None else residual_add(part, tapped)
+
+        x = s.final_norm(y)
+        if dr != None:
+            hb = dr(inputs, tapped, h_block, block_draft)
+            x = merge([hb, x])
+        x = ops.gather.rows(x, inputs.readout_rows())
+        logits = ops.linear.lm_head(x, s.head)
+        if dr != None:
+            block_drafter(
+                logits,
+                rows = c.dflash.block,
+                mask_token = c.dflash.mask_token,
+                proposals_from = c.dflash.proposals_from,
+            )
+            dlogits = logits.on(block_draft)
+            output("mtp.logits", dlogits)
+            output("mtp.drafts", ops.sampling.argmax([dlogits]))
+        output("logits", logits)
+
+    return module(s, forward)
 
 # How a gpt-oss checkpoint is laid out. transformers banks each layer's
 # experts as `gate_up_proj_blocks` bytes; mlx_lm splits them into
 # `gate_proj`/`up_proj`/`down_proj` words.
 
-TRANSFORMERS = dtype.u8
-MLX = dtype.u32
-BANK_ROWS = 1
+def checkpoints(m):
+    c = m.spec
+    hf_codes = dtype.u8
+    mlx_codes = dtype.u32
+    bank_rows = 1
 
-def formats(m):
+    def stored_as(w, plane, want):
+        if stored(plane) != raw(want):
+            fail("`{}`: `{}` is stored {}, and this spelling of the bank carries it as raw {}".format(
+                w.name, plane, stored(plane), want))
+
+    def bank_planes(w, blocks, scales, codes, lay):
+        stored_as(w, blocks, codes)
+        stored_as(w, scales, dtype.u8)
+        e8m0 = encoding(dtype.e8m0)
+        return [
+            tensor(w.name, lay(src(blocks).transmute(w.shape, grouped(w))), grouped(w)),
+            tensor(
+                scales_name(w.name),
+                lay(src(scales).transmute(scales_shape(w), e8m0)),
+                e8m0,
+                shape = scales_shape(w),
+                scaling = w,
+            ),
+        ]
+
+    def banked_split(w, stems, codes):
+        legs = len(stems)
+
+        def leg(whole):
+            cut = list(whole)
+            cut[bank_rows] = cut[bank_rows] // legs
+            return cut
+
+        e8m0 = encoding(dtype.e8m0)
+        code_legs = []
+        scale_legs = []
+        for stem in stems:
+            weight_ = stem + ".weight"
+            scales = stem + ".scales"
+            stored_as(w, weight_, codes)
+            stored_as(w, scales, dtype.u8)
+            code_legs.append(src(weight_).transmute(leg(w.shape), grouped(w)))
+            scale_legs.append(src(scales).transmute(leg(scales_shape(w)), e8m0))
+        join_legs = lambda parts: parts[0] if len(parts) == 1 else concat(bank_rows, parts)
+        return [
+            tensor(w.name, join_legs(code_legs), grouped(w)),
+            tensor(scales_name(w.name), join_legs(scale_legs), e8m0, shape = scales_shape(w), scaling = w),
+        ]
+
+    def deinterleaved(e, rows):
+        return concat(bank_rows, [e.stride(bank_rows, 0, rows, 2), e.stride(bank_rows, 1, rows, 2)])
+
+    def bind_aux(d, reads, norm):
+        """Read DFlash weights from `aux.` checkpoint namespace."""
+        reads.read_expr(d.hidden_norm.w, norm("aux.hidden_norm.weight"))
+        span = d.fc[0].shape[1]
+        for i, bank in enumerate(d.fc):
+            reads.read_expr(bank, src("aux.fc.weight").slice(1, span * i, span))
+        for l, block in enumerate(d.blocks):
+            n = lambda leaf: "aux.layers.{}.{}".format(l, leaf)
+            a = block.attn
+            reads.read_expr(block.mixer_norm.w, norm(n("input_layernorm.weight")))
+            for proj, leaf in [(a.q_proj, "q_proj"), (a.k_proj, "k_proj"), (a.v_proj, "v_proj"), (a.o_proj, "o_proj")]:
+                reads.read(proj.w, n("self_attn.{}.weight".format(leaf)))
+                reads.read(proj.bias, n("self_attn.{}.bias".format(leaf)))
+            reads.read_expr(a.q_norm.w, norm(n("self_attn.q_norm.weight")))
+            reads.read_expr(a.k_norm.w, norm(n("self_attn.k_norm.weight")))
+            reads.read_expr(block.mlp_norm.w, norm(n("post_attention_layernorm.weight")))
+            reads.read(block.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(block.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(block.mlp.down, n("mlp.down_proj.weight"))
+        reads.read_expr(d.norm.w, norm("aux.norm.weight"))
+
+    def configured(m):
+        """The shape a transformers configuration states of this model."""
+        return [
+            config("hidden_size", c.hidden),
+            config("vocab_size", c.vocab),
+            config("num_attention_heads", c.q_heads),
+            config("num_key_value_heads", c.kv_heads),
+            config("head_dim", c.head_dim),
+            config("num_hidden_layers", len(m.layers), or_deeper = True),
+            config("rms_norm_eps", c.norm_eps),
+            config("sliding_window", c.window),
+            config("num_local_experts", m.layers[0].mlp.gate.shape[0], or_deeper = True),
+            config("rope_theta", c.theta),
+        ]
+
+    def read(reads, m, codes):
+        reads.read(m.embed, "model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.norm.weight")
+        reads.read(m.head, "lm_head.weight")
+        for l, layer in enumerate(m.layers):
+            ck = lambda what: "model.layers.{}.{}".format(l, what)
+            attn = layer.attn
+            mlp = layer.mlp
+            reads.read(layer.attn_norm.w, ck("input_layernorm.weight"))
+            reads.read(layer.mlp_norm.w, ck("post_attention_layernorm.weight"))
+            for x in ["q", "k", "v"]:
+                proj = getattr(attn, x)
+                reads.read(proj.w, ck("self_attn.{}_proj.weight".format(x)))
+                reads.read(proj.bias, ck("self_attn.{}_proj.bias".format(x)))
+            reads.read(attn.o_proj.w, ck("self_attn.o_proj.weight"))
+            reads.read(attn.o_proj.bias, ck("self_attn.o_proj.bias"))
+            reads.read(attn.sinks, ck("self_attn.sinks"))
+            reads.read(mlp.router.w, ck("mlp.router.weight"))
+            reads.read(mlp.router.bias, ck("mlp.router.bias"))
+            if codes == hf_codes:
+                # Each expert's gate and up rows interleaved, a gate row first.
+                rows = mlp.gate.shape[1]
+                legs = joined(mlp.gate.name)
+                if legs == None or legs.legs != [mlp.gate.name, mlp.up.name]:
+                    fail("`{}` interleaves the gate and up rows, which the compiler does not join here; no reading takes one leg's rows apart".format(ck("mlp.experts.gate_up_proj_blocks")))
+                reads.extend(bank_planes(
+                    join([mlp.gate, mlp.up], legs.name, axis = bank_rows),
+                    ck("mlp.experts.gate_up_proj_blocks"),
+                    ck("mlp.experts.gate_up_proj_scales"),
+                    codes,
+                    lambda e: deinterleaved(e, rows),
+                ))
+                bias = src(ck("mlp.experts.gate_up_proj_bias"))
+                reads.read_expr(mlp.gate_bias, bias.stride(bank_rows, 0, rows, 2))
+                reads.read_expr(mlp.up_bias, bias.stride(bank_rows, 1, rows, 2))
+                reads.extend(bank_planes(
+                    mlp.down,
+                    ck("mlp.experts.down_proj_blocks"),
+                    ck("mlp.experts.down_proj_scales"),
+                    codes,
+                    lambda e: e,
+                ))
+                reads.read(mlp.down_bias, ck("mlp.experts.down_proj_bias"))
+            else:
+                for bank, bias, leg in [(mlp.gate, mlp.gate_bias, "gate_proj"), (mlp.up, mlp.up_bias, "up_proj")]:
+                    reads.extend(banked_split(bank, [ck("mlp.experts." + leg)], codes))
+                    reads.read(bias, ck("mlp.experts.{}.bias".format(leg)))
+                reads.extend(banked_split(mlp.down, [ck("mlp.experts.down_proj")], codes))
+                reads.read(mlp.down_bias, ck("mlp.experts.down_proj.bias"))
+        if m.dflash != None:
+            bind_aux(m.dflash, reads, lambda name: src(name).bias(-1.0))
+
     codes = lambda probe, want: lambda checkpoint: has(probe) and stored(probe) == raw(want)
     return [
-        format(
-            "transformers",
-            recognizes = codes("model.layers.0.mlp.experts.gate_up_proj_blocks", TRANSFORMERS),
-            read = lambda reads: read(m, reads, TRANSFORMERS),
+        checkpoint(
+            "hf",
+            recognizes = codes("model.layers.0.mlp.experts.gate_up_proj_blocks", hf_codes),
+            extra = lambda reads, m: read(reads, m, hf_codes),
             states = configured(m),
         ),
-        format(
-            "mlx_lm",
-            recognizes = codes("model.layers.0.mlp.experts.gate_proj.weight", MLX),
-            read = lambda reads: read(m, reads, MLX),
+        checkpoint(
+            "mlx",
+            recognizes = codes("model.layers.0.mlp.experts.gate_proj.weight", mlx_codes),
+            extra = lambda reads, m: read(reads, m, mlx_codes),
             states = configured(m),
         ),
     ]
-
-def configured(m):
-    """The shape a transformers configuration states of this model."""
-    return [
-        config("hidden_size", m.hidden),
-        config("vocab_size", m.vocab),
-        config("num_attention_heads", m.q_heads),
-        config("num_key_value_heads", m.kv_heads),
-        config("head_dim", m.head_dim),
-        config("num_hidden_layers", len(m.layers), or_deeper = True),
-        config("rms_norm_eps", m.final_norm_eps),
-        config("sliding_window", m.window),
-        config("num_local_experts", m.layers[0].mlp.experts, or_deeper = True),
-        config("rope_theta", m.rope.theta),
-    ]
-
-def read(m, reads, codes):
-    reads.read(m.embed, "model.embed_tokens.weight")
-    reads.read(m.final_norm, "model.norm.weight")
-    reads.read(m.head, "lm_head.weight")
-    for l, layer in enumerate(m.layers):
-        ck = lambda what: "model.layers.{}.{}".format(l, what)
-        attn = layer.attn
-        mlp = layer.mlp
-        reads.read(layer.attn_norm, ck("input_layernorm.weight"))
-        reads.read(layer.mlp_norm, ck("post_attention_layernorm.weight"))
-        for x in ["q", "k", "v"]:
-            reads.read(getattr(attn, x), ck("self_attn.{}_proj.weight".format(x)))
-            reads.read(getattr(attn, x + "_bias"), ck("self_attn.{}_proj.bias".format(x)))
-        reads.read(attn.o_proj, ck("self_attn.o_proj.weight"))
-        reads.read(attn.o_bias, ck("self_attn.o_proj.bias"))
-        reads.read(attn.sinks, ck("self_attn.sinks"))
-        reads.read(mlp.router, ck("mlp.router.weight"))
-        reads.read(mlp.router_bias, ck("mlp.router.bias"))
-        if codes == TRANSFORMERS:
-            # Each expert's gate and up rows interleaved, a gate row first.
-            rows = mlp.inter
-            legs = joined(mlp.gate.name)
-            if legs == None or legs.legs != [mlp.gate.name, mlp.up.name]:
-                fail("`{}` interleaves the gate and up rows, which the compiler does not join here; no reading takes one leg's rows apart".format(ck("mlp.experts.gate_up_proj_blocks")))
-            reads.extend(bank_planes(
-                join([mlp.gate, mlp.up], legs.name, axis = BANK_ROWS),
-                ck("mlp.experts.gate_up_proj_blocks"),
-                ck("mlp.experts.gate_up_proj_scales"),
-                codes,
-                lambda e: deinterleaved(e, rows),
-            ))
-            bias = src(ck("mlp.experts.gate_up_proj_bias"))
-            reads.read_expr(mlp.gate_bias, bias.stride(BANK_ROWS, 0, rows, 2))
-            reads.read_expr(mlp.up_bias, bias.stride(BANK_ROWS, 1, rows, 2))
-            reads.extend(bank_planes(
-                mlp.down,
-                ck("mlp.experts.down_proj_blocks"),
-                ck("mlp.experts.down_proj_scales"),
-                codes,
-                lambda e: e,
-            ))
-            reads.read(mlp.down_bias, ck("mlp.experts.down_proj_bias"))
-        else:
-            for bank, bias, leg in [(mlp.gate, mlp.gate_bias, "gate_proj"), (mlp.up, mlp.up_bias, "up_proj")]:
-                reads.extend(banked_split(bank, [ck("mlp.experts." + leg)], codes))
-                reads.read(bias, ck("mlp.experts.{}.bias".format(leg)))
-            reads.extend(banked_split(mlp.down, [ck("mlp.experts.down_proj")], codes))
-            reads.read(mlp.down_bias, ck("mlp.experts.down_proj.bias"))
-    if m.dflash != None:
-        bind_aux(m.dflash, reads, lambda name: src(name).bias(-1.0))
-
-def stored_as(w, plane, want):
-    if stored(plane) != raw(want):
-        fail("`{}`: `{}` is stored {}, and this spelling of the bank carries it as raw {}".format(
-            w.name, plane, stored(plane), want))
-
-def bank_planes(w, blocks, scales, codes, lay):
-    stored_as(w, blocks, codes)
-    stored_as(w, scales, dtype.u8)
-    e8m0 = encoding(dtype.e8m0)
-    return [
-        tensor(w.name, lay(src(blocks).transmute(w.shape, grouped(w))), grouped(w)),
-        tensor(
-            scales_name(w.name),
-            lay(src(scales).transmute(scales_shape(w), e8m0)),
-            e8m0,
-            shape = scales_shape(w),
-            scaling = w,
-        ),
-    ]
-
-def banked_split(w, stems, codes):
-    legs = len(stems)
-
-    def leg(whole):
-        cut = list(whole)
-        cut[BANK_ROWS] = cut[BANK_ROWS] // legs
-        return cut
-
-    e8m0 = encoding(dtype.e8m0)
-    code_legs = []
-    scale_legs = []
-    for stem in stems:
-        weight_ = stem + ".weight"
-        scales = stem + ".scales"
-        stored_as(w, weight_, codes)
-        stored_as(w, scales, dtype.u8)
-        code_legs.append(src(weight_).transmute(leg(w.shape), grouped(w)))
-        scale_legs.append(src(scales).transmute(leg(scales_shape(w)), e8m0))
-    joined = lambda legs: legs[0] if len(legs) == 1 else concat(BANK_ROWS, legs)
-    return [
-        tensor(w.name, joined(code_legs), grouped(w)),
-        tensor(scales_name(w.name), joined(scale_legs), e8m0, shape = scales_shape(w), scaling = w),
-    ]
-
-def deinterleaved(e, rows):
-    return concat(BANK_ROWS, [e.stride(BANK_ROWS, 0, rows, 2), e.stride(BANK_ROWS, 1, rows, 2)])
-
-# The forward of gpt-oss: biased attention with sinks over YaRN rope, every
-# other layer windowed, then experts with clamped SwiGLU; and with a DFlash
-# drafter, the block it drafts.
-
-def forward(m, inputs):
-    dr = m.dflash
-    if dr != None:
-        switch("block_draft", ["off", "on"])
-    trunk_inputs = inputs.on(~block_rows(dr)) if dr != None else inputs
-    positions = trunk_inputs.positions()
-    d = m.head_dim
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
-    h_block = None
-    if dr != None:
-        h_block = y.on(block_rows(dr))
-        y = y.on(~block_rows(dr))
-    routes = inputs.adapter_routes()
-
-    def block(l, w, carried):
-        y, tapped = carried
-        at = w.attn
-        pages = inputs.kv(at.kv)
-        write_page = inputs.write_page(at.kv)
-        write_offset = inputs.write_offset(at.kv)
-
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, w.attn_norm_eps)
-        q = ops.elemwise.add_bias(at.q_bias, ops.linear.matmul(x, at.q))
-        k = ops.elemwise.add_bias(at.k_bias, ops.linear.matmul(x, at.k))
-        v = ops.elemwise.add_bias(at.v_bias, ops.linear.matmul(x, at.v))
-
-        rope = m.rope
-        q, k = ops.elemwise.rope(
-            q,
-            positions,
-            d,
-            rope.theta,
-            rotary.yarn(
-                yarn(
-                    factor = rope.factor,
-                    beta_fast = rope.beta_fast,
-                    beta_slow = rope.beta_slow,
-                    original_max_position = rope.original_max_position,
-                ),
-                attention_factor = rope.attention_factor,
-            ),
-            k = k,
-        )
-        ops.attn.kv_append(k, v, pages, write_page, write_offset)
-
-        r = at.reading
-        win = m.window if r == WINDOWED else None
-        # Each lane by its kind, the sinks folded in; a full layer's scores
-        # are read out.
-        a = ops.attn.attend(q, trunk_inputs, at.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win,
-                            sinks = at.sinks, mask = True, scores = r == FULL)
-
-        o = ops.elemwise.add_bias(at.o_bias, ops.linear.matmul(a, at.o_proj))
-        o = corrected(x, o, w, routes)
-        y = ops.elemwise.residual_add(o, y)
-
-        e = w.mlp
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
-        experts, weights = ops.linear.moe_route(
-            ops.elemwise.add_bias(e.router_bias, ops.linear.matmul(x, e.router)),
-            e.experts,
-            e.top_k,
-            routing.softmax(),
-        )
-        gate = ops.linear.moe_matmul_select(x, e.gate, experts, e.top_k, bias = e.gate_bias)
-        up = ops.linear.moe_matmul_select(x, e.up, experts, e.top_k, bias = e.up_bias)
-        act = ops.linear.glu(gate, gating.swiglu_alpha(e.swiglu_alpha), up = up, limit = e.swiglu_limit)
-        routed = ops.linear.moe_matmul_select(act, e.down, experts, e.top_k)
-        f = ops.linear.moe_weighted_sum(routed, weights)
-        f = ops.linear.moe_bias_sum(f, e.down_bias, experts, weights)
-        y = ops.elemwise.residual_add(f, y)
-        if dr != None:
-            tapped = tap(dr, l, y, tapped)
-        return (y, tapped)
-
-    y, tapped = inputs.fold_layers(m.layers, (y, None), block)
-
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
-    hb = None
-    if dr != None:
-        hb = arm(dr, inputs, tapped, h_block, block_rows(dr))
-        x = merge([hb, x])
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    logits = ops.linear.lm_head(x, m.head)
-    if dr != None:
-        plant_readout(dr, logits, inputs, x, block_rows(dr))
-    output("logits", logits)

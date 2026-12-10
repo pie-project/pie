@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract, Visibility};
-use poem::{Dtype, Param, ParamSource, Platform, Shard};
+use poem::{Dtype, Param, Platform, Split};
 
 const GROUP: u64 = 32;
 
@@ -228,12 +228,7 @@ fn one_entry_per_plan_param_under_the_plans_own_names() {
 
     for one in stated() {
         let supply = published(&one.contract);
-        let demand: BTreeSet<&str> = one
-            .params
-            .iter()
-            .filter(|p| p.source == ParamSource::Checkpoint)
-            .map(|p| p.name.as_str())
-            .collect();
+        let demand: BTreeSet<&str> = one.params.iter().map(|p| p.name.as_str()).collect();
         let named: BTreeSet<&str> = supply.keys().copied().collect();
         for name in demand.symmetric_difference(&named) {
             faults.push(format!(
@@ -268,8 +263,8 @@ fn a_cut_param_carries_a_shard_per_leg() {
             };
             let found = nodes(&entry.expr, &|expr| matches!(expr, Expr::Shard { .. }));
             let want = match &param.shard {
-                Shard::Replicated | Shard::Inferred => 0,
-                Shard::Cut { segments, .. } => segments.len(),
+                Split::Replicated | Split::Inferred => 0,
+                Split::Cut { segments, .. } => segments.len(),
             };
             if found != want {
                 faults.push(format!(
@@ -291,8 +286,8 @@ fn a_replicated_param_reads_its_own_name_and_nothing_else() {
         let supply = published(&one.contract);
         for param in &one.params {
             match param.shard {
-                Shard::Cut { .. } => continue,
-                Shard::Replicated | Shard::Inferred => {}
+                Split::Cut { .. } => continue,
+                Split::Replicated | Split::Inferred => {}
             }
             let Some(entry) = supply.get(param.name.as_str()) else {
                 continue;
@@ -332,7 +327,7 @@ fn a_declared_shape_is_the_whole_tensors() {
                     match &param.shard {
                         // A block of heads fewer than the ranks is held whole
                         // by each of a group of them.
-                        Shard::Cut {
+                        Split::Cut {
                             axis,
                             segments,
                             heads,
@@ -340,12 +335,12 @@ fn a_declared_shape_is_the_whole_tensors() {
                             .iter()
                             .enumerate()
                             .map(|(i, segment)| {
-                                let parts = Shard::parts(heads.get(i).copied(), u64::from(one.tp))
+                                let parts = Split::parts(heads.get(i).copied(), u64::from(one.tp))
                                     .expect("a cut the sharding pass took");
                                 i64::try_from(segment * parts).expect("an extent no i64 holds")
                             })
                             .sum(),
-                        Shard::Cut { .. } | Shard::Replicated | Shard::Inferred => extent,
+                        Split::Cut { .. } | Split::Replicated | Split::Inferred => extent,
                     }
                 })
                 .collect();
@@ -411,9 +406,7 @@ fn a_bank_the_checkpoint_ships_unquantized_is_cast_on_the_way_in() {
 
         let supply = published(&contract);
         for param in &trace.params {
-            if param.source != ParamSource::Checkpoint {
-                continue;
-            }
+            let _ = &param.name;
             let Some(stem) = param.name.strip_suffix(".scales") else {
                 if !supply.contains_key(param.name.as_str()) {
                     faults.push(format!(

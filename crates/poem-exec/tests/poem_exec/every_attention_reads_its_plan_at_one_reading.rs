@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use poem::Platform;
 use poem_exec::store::kv::{reads, row_of, width_of};
-use poem_ir::{Attn, Fused, Operation};
+use poem_ir::{Attn, Operation};
 
 #[test]
 fn every_attention_reads_its_plan_at_one_reading_minimax() {
@@ -20,13 +20,11 @@ fn every_attention_reads_its_plan_at_one_reading_minimax() {
 
     let mut heads: BTreeMap<usize, u32> = BTreeMap::new();
     for node in &trace.nodes {
-        let attn = match &node.op {
-            Operation::Attn(attn) => attn,
-            Operation::Fused(Fused::LseSink { attn, .. }) => attn,
-            _ => continue,
+        let Operation::Attn(attn) = &node.op else {
+            continue;
         };
         let cache = match attn {
-            Attn::Prefill { cache, .. } | Attn::Decode { cache, .. } => *cache,
+            Attn::Paged { cache, .. } => *cache,
             _ => continue,
         };
         if row_of(&trace, cache).is_none() {

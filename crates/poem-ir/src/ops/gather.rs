@@ -27,26 +27,18 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
-    SplitQkv {
+    /// Interleaved per-head split of `x` (`[rows, heads * (left_dim + right_dim)]`)
+    /// into `left` (`[rows, heads * left_dim]`) and `right` (`[rows, heads * right_dim]`).
+    SplitHeads {
         #[input]
-        packed: ValueId,
-        q_width: u32,
-        kv_width: u32,
+        x: ValueId,
+        heads: u32,
+        left_dim: u32,
+        right_dim: u32,
         #[output]
-        q: ValueId,
+        left: ValueId,
         #[output]
-        k: ValueId,
-        #[output]
-        v: ValueId,
-    },
-    SplitQGate {
-        #[input]
-        packed: ValueId,
-        head_dim: u32,
-        #[output]
-        q: ValueId,
-        #[output]
-        gate: ValueId,
+        right: ValueId,
     },
     /// A packed row of `heads[0]` query heads and `heads[1]` key and value
     /// heads, queries and keys `widths[0]` wide and values `widths[1]`, cut
@@ -64,14 +56,13 @@ pub enum Gather {
         #[output]
         v: ValueId,
     },
-    SplitRows {
+    /// Contiguous N-way column split of `x` into `outs` of widths `widths`.
+    SplitCols {
         #[input]
         x: ValueId,
-        width: u32,
+        widths: Vec<u32>,
         #[output]
-        left: ValueId,
-        #[output]
-        right: ValueId,
+        outs: Vec<ValueId>,
     },
     /// `[rows, 1]` f32: `csr[g + 1] - csr[g]` for `g = groups[lanes[row]]`.
     GroupRows {
@@ -114,24 +105,25 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
-    /// Layer `layer`'s `width` columns of a stacked table.
-    Select {
+    /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
+    /// Folds into `SynthRegion` when aligned; emits `CompileReport::MaterializedView` otherwise.
+    Slice {
         #[input]
-        table: ValueId,
-        layer: u32,
+        x: ValueId,
+        offset: u32,
         width: u32,
         #[output]
         y: ValueId,
     },
-    ScatterRows {
+    /// Permutes static trailing dimensions `dims` (within each row) by `perm`.
+    /// Emits `CompileReport::MaterializedView` when materialized outside a fused `Cover`.
+    Transpose {
         #[input]
-        src: ValueId,
-        #[input(I32)]
-        routes: ValueId,
-        #[input]
+        x: ValueId,
+        dims: Vec<u32>,
+        perm: Vec<u8>,
+        #[output]
         y: ValueId,
-        #[output(alias = y)]
-        y_out: ValueId,
     },
     ScatterLiveRows {
         #[input]
@@ -222,24 +214,15 @@ pub enum Gather {
         #[output(I32)]
         ngram_ids: ValueId,
     },
-    /// [`Gather::NgramIds`] over a prompt's rows.
-    NgramIdsChunked {
-        #[input(I32)]
-        ids: ValueId,
-        /// The window of each lane's last ids the hashes span.
-        #[input(CACHE)]
-        state: ValueId,
-        eos: u32,
-        mults: Vec<u64>,
-        primes: Vec<u64>,
-        offsets: Vec<u64>,
-        heads_per_ngram: u32,
-        /// An i64 table the ids are mapped through before hashing (Engram's
-        /// tokenizer-compressed ids); the window keeps raw ids.
+    /// Floor atom: element-wise codebook LUT gather `y[i] = table[indices[i]]`
+    /// over a small 1D codebook (`<= 256` entries, e.g. NF4/FP4/ternary).
+    CodebookLut {
         #[input]
-        map: Option<ValueId>,
-        #[output(I32)]
-        ngram_ids: ValueId,
+        indices: ValueId,
+        #[input]
+        table: ValueId,
+        #[output]
+        y: ValueId,
     },
 }
 

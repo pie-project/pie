@@ -10,6 +10,9 @@ use crate::{AddedToken, BpeMode, Pipeline, Splitter, Tokenizer};
 const KIMI_TIKTOKEN_REGEX: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const KIMI_RESERVED_SPECIAL_TOKENS: u32 = 256;
 
+const QWEN4_TIKTOKEN_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN4_RESERVED_SPECIAL_TOKENS: u32 = 276;
+
 #[derive(Clone, Copy)]
 struct TiktokenProfile {
     split_regex: &'static str,
@@ -19,6 +22,11 @@ struct TiktokenProfile {
 const KIMI_PROFILE: TiktokenProfile = TiktokenProfile {
     split_regex: KIMI_TIKTOKEN_REGEX,
     reserved_special_tokens: KIMI_RESERVED_SPECIAL_TOKENS,
+};
+
+const QWEN4_PROFILE: TiktokenProfile = TiktokenProfile {
+    split_regex: QWEN4_TIKTOKEN_REGEX,
+    reserved_special_tokens: QWEN4_RESERVED_SPECIAL_TOKENS,
 };
 
 pub fn from_file(path: &Path) -> Result<Tokenizer> {
@@ -95,11 +103,14 @@ pub fn from_str(ranks: &str, config_json: &[u8], label: &str) -> Result<Tokenize
         bpe,
         Pipeline::ByteLevelRegex {
             nfc: false,
+            collapse_whitespace: false,
+            lowercase: false,
             splitters: vec![Splitter {
                 regex: split_regex,
                 keep_gaps: true,
             }],
             bpe_mode: BpeMode::PreferWholeToken,
+            end_of_word_suffix: None,
         },
         added_tokens,
     )
@@ -191,11 +202,12 @@ fn parse_config(data: &[u8], label: &str) -> Result<(TiktokenTokenizerConfig, Ti
 
     let profile = match (config.tokenizer_class.as_deref(), implementation) {
         (Some("TikTokenTokenizer"), Some("tokenization_kimi.TikTokenTokenizer")) => KIMI_PROFILE,
+        (Some("Qwen4Tokenizer"), _) => QWEN4_PROFILE,
         _ => {
             bail!(
                 "unsupported tiktoken tokenizer in the tokenizer_config.json beside {label}: \
                  rank files require a format-specific split regex; recognized profiles: \
-                 Kimi K2/K2.5"
+                 Kimi K2/K2.5, Qwen4"
             )
         }
     };
@@ -285,6 +297,67 @@ mod tests {
                 Specials::Skip
             ),
             "h<|tool|>"
+        );
+    }
+
+    #[test]
+    fn qwen4_loader_matches_split_and_special_token_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().join("tiktoken.model");
+        let mut rank_bytes = (0u16..=255)
+            .map(|byte| vec![byte as u8])
+            .collect::<Vec<_>>();
+        rank_bytes.extend([b"12".to_vec(), b"123".to_vec()]);
+        let mut model = String::new();
+        for (rank, bytes) in rank_bytes.iter().enumerate() {
+            model.push_str(&format!(
+                "{} {rank}\n",
+                BASE64_STANDARD.encode(bytes.as_slice())
+            ));
+        }
+        std::fs::write(&model_path, model).unwrap();
+
+        let base_vocab_size = rank_bytes.len() as u32;
+        let mut added_tokens = serde_json::Map::new();
+        added_tokens.insert(
+            base_vocab_size.to_string(),
+            serde_json::json!({"content": "<|endoftext|>", "special": true}),
+        );
+        added_tokens.insert(
+            (base_vocab_size + 1).to_string(),
+            serde_json::json!({"content": "<|im_start|>", "special": true}),
+        );
+        added_tokens.insert(
+            (base_vocab_size + 2).to_string(),
+            serde_json::json!({"content": "<|im_end|>", "special": true}),
+        );
+        let config = serde_json::json!({
+            "tokenizer_class": "Qwen4Tokenizer",
+            "auto_map": {
+                "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", null]
+            },
+            "added_tokens_decoder": added_tokens
+        });
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+
+        let tokenizer = from_file(&model_path).unwrap();
+        assert_eq!(tokenizer.split_regex(), Some(QWEN4_TIKTOKEN_REGEX));
+        assert_eq!(
+            tokenizer.vocab_size(),
+            (base_vocab_size + QWEN4_RESERVED_SPECIAL_TOKENS) as usize
+        );
+        // Qwen4 splits digits individually (\p{N}), unlike Kimi (\p{N}{1,3}).
+        assert_eq!(
+            tokenizer.encode("123"),
+            vec![b'1' as u32, b'2' as u32, b'3' as u32]
+        );
+        assert_eq!(
+            tokenizer.encode("<|im_start|>1<|im_end|>"),
+            vec![base_vocab_size + 1, b'1' as u32, base_vocab_size + 2]
         );
     }
 }

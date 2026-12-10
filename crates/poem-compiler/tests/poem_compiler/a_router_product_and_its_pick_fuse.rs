@@ -1,10 +1,33 @@
-use poem_ir::{Fused, Linear, Operation, Platform, RouteScore, Trace};
+use std::collections::BTreeMap;
 
-/// The routes a trace picks off its logits by score (softmax, sigmoid,
-/// sqrt-softplus), its hashed ones, and its fused router products.
+use poem_ir::{Linear, Operation, Platform, RouteScore, Trace};
+
+fn has_route_cover(c: &poem_ir::Cover) -> bool {
+    c.candidates.iter().any(|cand| {
+        cand.call
+            .as_ref()
+            .is_some_and(|b| b.symbol == "fused.matmul_moe_route")
+    })
+}
+
+/// The routes a trace picks off its logits by score (uncovered), its hashed
+/// ones, and its covered router products.
 fn routes(trace: &Trace) -> (usize, usize, usize) {
-    let (mut scored, mut hashed, mut fused) = (0, 0, 0);
-    for node in &trace.nodes {
+    let mut covered_nodes = vec![false; trace.nodes.len()];
+    let mut fused = 0usize;
+    for c in &trace.covers {
+        if has_route_cover(c) {
+            fused += 1;
+            for i in c.span.start..c.span.end {
+                covered_nodes[i as usize] = true;
+            }
+        }
+    }
+    let (mut scored, mut hashed) = (0, 0);
+    for (i, node) in trace.nodes.iter().enumerate() {
+        if covered_nodes[i] {
+            continue;
+        }
         match &node.op {
             Operation::Linear(Linear::MoeRoute {
                 score: RouteScore::Hash { .. },
@@ -15,35 +38,30 @@ fn routes(trace: &Trace) -> (usize, usize, usize) {
                     RouteScore::Softmax | RouteScore::Sigmoid { .. } | RouteScore::SqrtSoftplus { .. },
                 ..
             }) => scored += 1,
-            Operation::Fused(Fused::MatmulMoeRoute { .. }) => fused += 1,
             _ => {}
         }
     }
     (scored, hashed, fused)
 }
 
-/// Every scored route of DeepSeek-V4 (its bias-routed layers), Qwen3-MoE
-/// and Kimi-K3 (896 experts, past what the fused kernel stages: it is
-/// formed all the same, and the backend runs the two) folds with the
-/// router's product into one op; a hashed route stays apart. The fused
-/// traces still check.
 #[test]
 fn a_router_product_and_its_pick_fuse() {
-    let rules = poem_compiler::fuse::rules::forming(&["fused.matmul_moe_route"]);
+    let catalog = poem_compiler::kernels::catalog_for_symbols(&["fused.matmul_moe_route"]);
     let mut hashed_kept = 0;
     let mut widest = 0;
-    for package in ["deepseek_v4", "qwen3_moe", "kimi_k3"] {
+    for package in ["deepseek4", "qwen3_moe", "kimi_k3"] {
         let mut rows = 0;
         for d in poem_compiler::catalog::deployments().filter(|d| d.package.name() == package) {
             let Ok(trace) = d.try_trace(Platform::Cuda) else {
                 continue;
             };
             let (scored, hashed, _) = routes(&trace);
-            let fused = poem_compiler::fuse::fuse(trace, &rules);
+            let fused =
+                poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
             assert_eq!(
                 routes(&fused),
                 (0, hashed, scored),
-                "{}: every scored route folds, no hashed one",
+                "{}: every scored route forms a cover, no hashed one",
                 d.name
             );
             if let Err(faults) = poem_ir::check(&fused) {
@@ -51,11 +69,16 @@ fn a_router_product_and_its_pick_fuse() {
             }
             hashed_kept += hashed;
             widest = fused
-                .nodes
+                .covers
                 .iter()
-                .filter_map(|node| match &node.op {
-                    Operation::Fused(Fused::MatmulMoeRoute { experts, .. }) => Some(*experts),
-                    _ => None,
+                .filter(|c| has_route_cover(c))
+                .filter_map(|c| {
+                    fused.nodes[c.span.start as usize..c.span.end as usize]
+                        .iter()
+                        .find_map(|n| match &n.op {
+                            Operation::Linear(Linear::MoeRoute { experts, .. }) => Some(*experts),
+                            _ => None,
+                        })
                 })
                 .fold(widest, u32::max);
             rows += usize::from(scored > 0);

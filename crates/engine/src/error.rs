@@ -12,6 +12,12 @@ pub enum Error {
     #[error("invalid submission: {0}")]
     Invalid(String),
 
+    /// A logical VM page or record is no longer resident on the shard (evicted or
+    /// unallocated). Distinct from [`Self::Exhausted`], which indicates physical
+    /// capacity pressure while the shard may still hold the logical entry.
+    #[error("{kind} {id} is not resident (evicted or unallocated)")]
+    NotResident { kind: &'static str, id: u32 },
+
     #[error("{what} {id} is closed")]
     Closed { what: &'static str, id: u64 },
 
@@ -31,6 +37,18 @@ pub enum Error {
     /// or written: the runtime moves that state and submits again.
     #[error("impossible submission: {reason}")]
     Placement { chunks: Vec<u32>, reason: String },
+
+    /// The device budget does not hold the load: what it needs beside the
+    /// weights that stay on the device (`needed` bytes) against what the
+    /// budget leaves it (`room`). A sizing refusal at start-up, never a
+    /// fault of serving, and never retryable: the same load under the same
+    /// budget meets it again.
+    #[error("does not fit in device memory: {detail}")]
+    DoesNotFit {
+        needed: u64,
+        room: u64,
+        detail: String,
+    },
 
     #[error("load failed: {0}")]
     Load(String),

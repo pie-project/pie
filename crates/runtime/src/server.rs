@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
-use client_api::message::{ClientMessage, ServerMessage as WireServerMessage};
+use client::message::{ClientMessage, ServerMessage as WireServerMessage};
 use dashmap::DashMap;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 
@@ -123,10 +123,17 @@ pub async fn recv_messages(
         return Ok(out);
     }
 
-    match crate::rt::time::timeout(Duration::from_millis(max_wait_ms), receiver.recv()).await {
-        Ok(Some(first)) => out.push(first),
-        Ok(None) => return Ok(out),
-        Err(_) => return Ok(out),
+    if max_wait_ms == u64::MAX {
+        match receiver.recv().await {
+            Some(first) => out.push(first),
+            None => return Ok(out),
+        }
+    } else {
+        match crate::rt::time::timeout(Duration::from_millis(max_wait_ms), receiver.recv()).await {
+            Ok(Some(first)) => out.push(first),
+            Ok(None) => return Ok(out),
+            Err(_) => return Ok(out),
+        }
     }
 
     while out.len() < max_messages {
@@ -146,7 +153,7 @@ static CLIENT_SERVICES: LazyLock<ServiceMap<ClientId, SessionMessage>> =
 /// Where a process's end left its handles. A session gone by now drops them.
 pub(crate) fn handles_settled(
     client_id: ClientId,
-    settled: Vec<(client_api::HandleName, crate::handle::Landing)>,
+    settled: Vec<(client::HandleName, crate::handle::Landing)>,
 ) {
     let _ = CLIENT_SERVICES.send(&client_id, SessionMessage::HandlesSettled(settled));
 }
@@ -155,8 +162,8 @@ pub(crate) fn handles_settled(
 #[cfg(test)]
 pub(crate) fn hear_handles_settled(
     client_id: ClientId,
-) -> mpsc::UnboundedReceiver<Vec<(client_api::HandleName, crate::handle::Landing)>> {
-    struct Hearing(mpsc::UnboundedSender<Vec<(client_api::HandleName, crate::handle::Landing)>>);
+) -> mpsc::UnboundedReceiver<Vec<(client::HandleName, crate::handle::Landing)>> {
+    struct Hearing(mpsc::UnboundedSender<Vec<(client::HandleName, crate::handle::Landing)>>);
 
     impl ServiceHandler for Hearing {
         type Message = SessionMessage;
@@ -243,7 +250,7 @@ enum SessionMessage {
         name: Option<String>,
     },
     ClientRequest(ClientMessage),
-    HandlesSettled(Vec<(client_api::HandleName, crate::handle::Landing)>),
+    HandlesSettled(Vec<(client::HandleName, crate::handle::Landing)>),
     /// A turn was cancelled: if its frame is still waiting, it never runs.
     Forget(u32),
     ReceiveFile {
@@ -324,6 +331,14 @@ impl Session {
     }
 }
 
+/// Whether session `client_id` was closed, so its outbox is gone
+/// ([`close_session`], its cleanup, a boot's reset): every close takes the
+/// outbox out of [`SESSION_OUTBOX`], so a closed sink whose outbox is still
+/// filed there is not a close but a fault.
+pub fn session_closed(client_id: ClientId) -> bool {
+    !SESSION_OUTBOX.contains_key(&client_id)
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.cleanup();
@@ -337,7 +352,7 @@ impl ServiceHandler for Session {
         match msg {
             SessionMessage::ClientRequest(client_msg) => {
                 if client_msg.uses_handles() && self.must_wait(&client_msg) {
-                    if self.waiting.len() < client_api::MAX_WAITING_HANDLE_FRAMES {
+                    if self.waiting.len() < client::MAX_WAITING_HANDLE_FRAMES {
                         self.waiting.push_back(client_msg);
                     } else if let Some(corr_id) = client_msg.corr_id() {
                         let why = "quota: too many frames wait on lent handles".to_string();
@@ -411,17 +426,22 @@ impl Session {
             .any(|name| self.blocked(&ahead, *name))
     }
 
-    fn blocked(
-        &self,
-        ahead: &HashSet<client_api::HandleName>,
-        name: client_api::HandleName,
-    ) -> bool {
+    fn blocked(&self, ahead: &HashSet<client::HandleName>, name: client::HandleName) -> bool {
         ahead.contains(&name) || self.handles.lent(name)
     }
 
     async fn send(&self, msg: WireServerMessage) {
         if self.out_tx.send(msg).await.is_err() {
-            tracing::error!("inproc session sink closed for client {}", self.id);
+            if session_closed(self.id) {
+                // The client went (a disconnect, a cancel, a drain): what
+                // its session still had to say has no one to hear it.
+                tracing::debug!("inproc session sink closed for client {}", self.id);
+            } else {
+                tracing::error!(
+                    "inproc session sink closed for client {} while the session is open",
+                    self.id
+                );
+            }
         }
     }
 
@@ -591,7 +611,7 @@ mod tests {
     use super::*;
     use crate::inferlet::process::probe::{self, Seen};
 
-    fn launch_on(corr_id: u32, name: client_api::HandleName) -> ClientMessage {
+    fn launch_on(corr_id: u32, name: client::HandleName) -> ClientMessage {
         ClientMessage::LaunchProcess {
             corr_id,
             inferlet: "chat".into(),
@@ -600,7 +620,7 @@ mod tests {
             props: Default::default(),
             session: None,
             files: Default::default(),
-            handles: client_api::Handles::from([("ws".to_string(), name)]),
+            handles: client::Handles::from([("ws".to_string(), name)]),
             returns: Default::default(),
             cluster_props: Default::default(),
             executors: Vec::new(),
@@ -619,22 +639,44 @@ mod tests {
         );
         session
             .handles
-            .apply(vec![client_api::HandleOp::New {
+            .apply(vec![client::HandleOp::New {
                 name: 1,
-                kind: client_api::HandleKind::WorkingSet,
+                kind: client::HandleKind::WorkingSet,
             }])
             .await;
         let lease = session
             .handles
             .lend(
                 9,
-                client_api::Handles::from([("ws".to_string(), 1)]),
-                client_api::Handles::new(),
+                client::Handles::from([("ws".to_string(), 1)]),
+                client::Handles::new(),
                 None,
             )
             .unwrap();
         std::mem::forget(lease);
         (session, rx)
+    }
+
+    /// A sink closed by a session's close is a client that went, not a fault;
+    /// one whose outbox is still filed closed under an open session.
+    #[test]
+    fn a_closed_session_s_sink_is_a_departure_and_an_open_one_s_a_fault() {
+        const OPEN: ClientId = 4_000_000_001;
+        const CLOSED: ClientId = 4_000_000_002;
+        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
+        SESSION_OUTBOX.insert(OPEN, Arc::new(TokioMutex::new(rx)));
+        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
+        SESSION_OUTBOX.insert(CLOSED, Arc::new(TokioMutex::new(rx)));
+        close_session(CLOSED);
+        assert!(
+            session_closed(CLOSED),
+            "a closed session's sink is a departure"
+        );
+        assert!(
+            !session_closed(OPEN),
+            "an open session's sink closing is a fault"
+        );
+        SESSION_OUTBOX.remove(&OPEN);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -692,11 +734,11 @@ mod tests {
         let (mut session, _rx) = lent_session().await;
         let stat = |corr_id, name| ClientMessage::Handles {
             corr_id,
-            ops: vec![client_api::HandleOp::Stat { name }],
+            ops: vec![client::HandleOp::Stat { name }],
         };
         let fork = ClientMessage::Handles {
             corr_id: 7,
-            ops: vec![client_api::HandleOp::Fork { name: 2, from: 1 }],
+            ops: vec![client::HandleOp::Fork { name: 2, from: 1 }],
         };
         session.handle(SessionMessage::ClientRequest(fork)).await;
         assert_eq!(session.waiting.len(), 1, "it reads what is lent");
@@ -719,7 +761,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn frames_waiting_on_a_handle_are_bounded() {
         let (mut session, mut rx) = lent_session().await;
-        for corr_id in 0..client_api::MAX_WAITING_HANDLE_FRAMES as u32 {
+        for corr_id in 0..client::MAX_WAITING_HANDLE_FRAMES as u32 {
             session
                 .handle(SessionMessage::ClientRequest(launch_on(corr_id, 1)))
                 .await;
@@ -727,7 +769,7 @@ mod tests {
         session
             .handle(SessionMessage::ClientRequest(launch_on(9999, 1)))
             .await;
-        assert_eq!(session.waiting.len(), client_api::MAX_WAITING_HANDLE_FRAMES);
+        assert_eq!(session.waiting.len(), client::MAX_WAITING_HANDLE_FRAMES);
         let WireServerMessage::Response {
             corr_id,
             ok,

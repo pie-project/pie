@@ -1,6 +1,6 @@
 use poem_ir::{
-    ClassSet, ClassTable, Def, Dim, Dtype, Operands, RowAxis, RuntimeInput, StructKind, Trace, Ty,
-    ValueId,
+    ClassSet, ClassTable, CoverId, Def, Dim, Dtype, Elemwise, Operands, Operation, Platform,
+    RowAxis, RuntimeInput, StructKind, Trace, Ty, ValueId,
 };
 
 use crate::budget::Budgets;
@@ -39,6 +39,11 @@ impl RowExpr {
             Dim::ImagesPlus(k) => RowExpr::ImagesPlus(k),
             Dim::Voxels => RowExpr::Voxels(1, 1),
             Dim::VoxelsScaled(n, d) => RowExpr::Voxels(n, d),
+            Dim::Ragged { axis, num, den } => match axis.0 {
+                1 => RowExpr::Patches,
+                2 => RowExpr::Voxels(num, den),
+                _ => RowExpr::Tokens,
+            },
             Dim::Clips => RowExpr::Clips,
             Dim::ClipsPlus(k) => RowExpr::ClipsPlus(k),
             // Some of the fire's lanes: at most its lanes.
@@ -219,7 +224,14 @@ pub struct Span {
 pub struct Concurrency {
     region_of: Vec<u32>,
     pairs: Vec<(u32, u32)>,
-    paired: Vec<((u32, u32), (u32, u32))>,
+    /// Disjoint `(nodes.start, nodes.end)` intervals of regions participating
+    /// in at least one concurrent pair, sorted ascending by `start`.
+    active_bounds: Vec<(u32, u32)>,
+    /// Symmetric adjacency bitsets over `active_bounds` (`R` bits per active region).
+    adj: Vec<Vec<u64>>,
+    /// Inclusive node bounding box `(min_start, max_end - 1)` across all
+    /// concurrent peers of each active region.
+    peer_bounds: Vec<(u32, u32)>,
 }
 
 impl Concurrency {
@@ -228,7 +240,9 @@ impl Concurrency {
         Concurrency {
             region_of: map_regions(regions, nodes),
             pairs: Vec::new(),
-            paired: Vec::new(),
+            active_bounds: Vec::new(),
+            adj: Vec::new(),
+            peer_bounds: Vec::new(),
         }
     }
 
@@ -245,17 +259,60 @@ impl Concurrency {
             .collect();
         pairs.sort_unstable();
         pairs.dedup();
-        let bounds = |r: u32| {
+
+        let bounds = |r: u32| -> (u32, u32) {
             let region = regions
                 .get(r as usize)
                 .expect("a fork pair names a region of this template");
             (region.nodes.start, region.nodes.end)
         };
-        let paired = pairs.iter().map(|&(a, b)| (bounds(a), bounds(b))).collect();
+
+        // Collect all non-empty regions appearing in at least one pair, ordered
+        // by node start so `reach()` locates touched regions in O(log R).
+        let mut active_regions: Vec<(u32, u32, u32)> = Vec::new();
+        for &(a, b) in &pairs {
+            let (as_, ae) = bounds(a);
+            let (bs, be) = bounds(b);
+            if as_ < ae && bs < be {
+                active_regions.push((as_, ae, a));
+                active_regions.push((bs, be, b));
+            }
+        }
+        active_regions.sort_unstable();
+        active_regions.dedup_by_key(|entry| entry.2);
+
+        let r_count = active_regions.len();
+        let active_bounds: Vec<(u32, u32)> =
+            active_regions.iter().map(|&(s, e, _)| (s, e)).collect();
+        let mut region_idx: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::with_capacity(r_count);
+        for (i, &(_, _, reg)) in active_regions.iter().enumerate() {
+            region_idx.insert(reg, i);
+        }
+
+        let words = r_count.div_ceil(64);
+        let mut adj: Vec<Vec<u64>> = vec![vec![0u64; words]; r_count];
+        let mut peer_bounds: Vec<(u32, u32)> = vec![(u32::MAX, 0); r_count];
+        for &(a, b) in &pairs {
+            let (Some(&ia), Some(&ib)) = (region_idx.get(&a), region_idx.get(&b)) else {
+                continue;
+            };
+            adj[ia][ib / 64] |= 1u64 << (ib % 64);
+            adj[ib][ia / 64] |= 1u64 << (ia % 64);
+            let (as_, ae) = active_bounds[ia];
+            let (bs, be) = active_bounds[ib];
+            peer_bounds[ia].0 = peer_bounds[ia].0.min(bs);
+            peer_bounds[ia].1 = peer_bounds[ia].1.max(be - 1);
+            peer_bounds[ib].0 = peer_bounds[ib].0.min(as_);
+            peer_bounds[ib].1 = peer_bounds[ib].1.max(ae - 1);
+        }
+
         Concurrency {
             region_of: map_regions(regions, nodes),
             pairs,
-            paired,
+            active_bounds,
+            adj,
+            peer_bounds,
         }
     }
 
@@ -272,47 +329,87 @@ impl Concurrency {
         &self.pairs
     }
 
-    /// Which fork pairs' two sides `span` meets, as bitsets: two spans
-    /// overlap when they touch, or when one meets a pair's side and the other
-    /// meets the other. Computed once per span, so a placement's every
-    /// overlap test is a few words of AND rather than a walk of the pairs.
+    /// Which concurrent regions `span` meets (`touched`) and the union of all
+    /// regions concurrent with them (`peers`), as compact region-indexed
+    /// bitsets (`R` bits instead of `|pairs|` bits). Two spans overlap when
+    /// they touch, or when `peers` of one intersects `touched` of the other.
     #[must_use]
     pub fn reach(&self, span: Span) -> Reach {
-        let words = self.paired.len().div_ceil(64);
-        let (mut one, mut two) = (vec![0u64; words], vec![0u64; words]);
-        for (i, &(a, b)) in self.paired.iter().enumerate() {
-            let bit = 1u64 << (i % 64);
-            if meets(a, span) {
-                one[i / 64] |= bit;
-            }
-            if meets(b, span) {
-                two[i / 64] |= bit;
-            }
+        if self.active_bounds.is_empty() {
+            return Reach {
+                span,
+                touched: Vec::new(),
+                peers: Vec::new(),
+                peer_span: None,
+            };
         }
-        Reach { span, one, two }
+        let lo = self
+            .active_bounds
+            .partition_point(|&(_, end)| end <= span.first);
+        let hi = self
+            .active_bounds
+            .partition_point(|&(start, _)| start <= span.last);
+        if lo >= hi {
+            return Reach {
+                span,
+                touched: Vec::new(),
+                peers: Vec::new(),
+                peer_span: None,
+            };
+        }
+        let words = self.active_bounds.len().div_ceil(64);
+        let mut touched = vec![0u64; words];
+        let mut peers = vec![0u64; words];
+        let mut peer_lo = u32::MAX;
+        let mut peer_hi = 0u32;
+        for i in lo..hi {
+            touched[i / 64] |= 1u64 << (i % 64);
+            for (dst, &src) in peers.iter_mut().zip(&self.adj[i]) {
+                *dst |= src;
+            }
+            let (p_lo, p_hi) = self.peer_bounds[i];
+            peer_lo = peer_lo.min(p_lo);
+            peer_hi = peer_hi.max(p_hi);
+        }
+        let peer_span = (peer_lo <= peer_hi).then_some(Span {
+            first: peer_lo,
+            last: peer_hi,
+        });
+        Reach {
+            span,
+            touched,
+            peers,
+            peer_span,
+        }
     }
 }
 
-/// A span with the fork-pair sides it meets ([`Concurrency::reach`]).
+/// A span with the concurrent regions it meets and their peers ([`Concurrency::reach`]).
 #[derive(Debug, Clone)]
 pub struct Reach {
     span: Span,
-    one: Vec<u64>,
-    two: Vec<u64>,
+    touched: Vec<u64>,
+    peers: Vec<u64>,
+    peer_span: Option<Span>,
 }
 
 impl Reach {
     #[must_use]
     pub fn overlaps(&self, other: &Reach) -> bool {
-        let across = |a: &[u64], b: &[u64]| a.iter().zip(b).any(|(x, y)| x & y != 0);
-        touching(self.span, other.span)
-            || across(&self.one, &other.two)
-            || across(&self.two, &other.one)
+        if touching(self.span, other.span) {
+            return true;
+        }
+        let Some(p) = self.peer_span else {
+            return false;
+        };
+        if other.touched.is_empty() || !touching(p, other.span) {
+            return false;
+        }
+        self.peers
+            .iter()
+            .zip(&other.touched)
+            .any(|(x, y)| x & y != 0)
     }
-}
-
-fn meets((start, end): (u32, u32), span: Span) -> bool {
-    start <= span.last && span.first < end
 }
 
 fn map_regions(regions: &[Region], nodes: usize) -> Vec<u32> {
@@ -331,6 +428,7 @@ fn map_regions(regions: &[Region], nodes: usize) -> Vec<u32> {
 pub enum Placement {
     Runtime(RuntimeInput),
     Param(u32),
+    Bank(u32),
     Cache(u32),
     Arena {
         offset: u64,
@@ -350,6 +448,9 @@ pub enum Placement {
         width: Dim,
         dtype: Dtype,
     },
+    /// An SSA intermediate strictly contained inside a class-total [`poem_ir::Cover`]
+    /// that never escapes `cover.span` (0 Arena bytes; Poem 3.0 Axiom 1).
+    Elided,
 }
 
 impl Placement {
@@ -359,10 +460,12 @@ impl Placement {
             Placement::Arena { bytes, .. } => *bytes,
             Placement::Runtime(_)
             | Placement::Param(_)
+            | Placement::Bank(_)
             | Placement::Cache(_)
             | Placement::Alias(_)
             | Placement::Struct(_)
-            | Placement::Capture { .. } => 0,
+            | Placement::Capture { .. }
+            | Placement::Elided => 0,
         }
     }
 
@@ -377,12 +480,27 @@ pub struct Extent {
     pub bytes: u64,
 }
 
+/// Ephemeral scratch buffer statically carved in the Arena for one [`Cover`],
+/// live strictly over `cover.span` (reusing dead Arena bytes across layers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverScratchSlot {
+    pub cover: CoverId,
+    pub offset: u64,
+    pub bytes: u64,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArenaMap {
     pub placements: Vec<Placement>,
     pub spans: Vec<Option<Span>>,
     pub live_in: Vec<ClassSet>,
+    pub cover_scratch: Vec<CoverScratchSlot>,
     pub bytes: u64,
+    /// The classes the carve kept (`carve_for_classes`: a value live only
+    /// in others is elided), `None` for a carve over every class. A fire of
+    /// a class outside it reads values it does not hold.
+    pub classes: Option<ClassSet>,
 }
 
 /// An arena slot: the value it holds, the nodes it is live over, and where.
@@ -406,6 +524,19 @@ impl ArenaMap {
     #[must_use]
     pub fn root(&self, value: ValueId) -> ValueId {
         root(&self.placements, value)
+    }
+
+    /// Returns the statically carved ephemeral Arena scratch extent for `cover`,
+    /// if any candidate active under this Arena's budget requested scratch bytes.
+    #[must_use]
+    pub fn cover_scratch(&self, cover: CoverId) -> Option<Extent> {
+        self.cover_scratch
+            .iter()
+            .find(|s| s.cover == cover)
+            .map(|s| Extent {
+                offset: s.offset,
+                bytes: s.bytes,
+            })
     }
 
     #[must_use]
@@ -624,43 +755,181 @@ pub(crate) fn carve(
     classes: &ClassTable,
     conc: &Concurrency,
 ) -> Result<ArenaMap, Error> {
+    carve_filtered(trace, budgets, classes, conc, None)
+}
+
+/// Carve an Arena map restricted strictly to `active` classes (e.g., decode-only
+/// classes `active ⊆ decoding`): any intermediate buffer live exclusively in
+/// inactive classes (such as chunked prefill arms) is skipped (`0 B` allocated).
+pub(crate) fn carve_for_classes(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+    active: &ClassSet,
+) -> Result<ArenaMap, Error> {
+    carve_filtered(trace, budgets, classes, conc, Some(active))
+}
+
+/// Returns `(blind_1d_bytes, shared_2d_bytes)` for evaluating 2D Class Aliasing.
+pub fn carve_blind_vs_shared(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+) -> Result<(u64, u64), Error> {
     let mut placements = rectangles(trace, budgets, classes)?;
-    fold_in_place(trace, &mut placements)?;
+    fold_in_place(trace, classes, &mut placements)?;
     fold_merges(trace, &mut placements)?;
+    flatten(&mut placements);
+    fold_dead_pointwise_in_place(trace, conc, &mut placements);
     flatten(&mut placements);
     let (mut spans, live_in) = lives(trace, &placements, classes);
     outlive_the_region(trace, conc, &mut spans);
-
     let stacks = stacks(trace, &placements);
+    let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, None);
     let mut conservative = placements.clone();
+    let mut scratch_blind = cover_scratch_init.clone();
     let blind = place(
         &mut conservative,
+        &mut scratch_blind,
         &spans,
         &live_in,
         &stacks,
         conc,
         Columns::PerValue,
     );
+    let mut scratch_shared = cover_scratch_init;
     let shared = place(
         &mut placements,
+        &mut scratch_shared,
         &spans,
         &live_in,
         &stacks,
         conc,
         Columns::Shared,
     );
-    let (placements, bytes) = if shared < blind {
-        (placements, shared)
+    Ok((blind, shared))
+}
+
+fn carve_filtered(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+    active: Option<&ClassSet>,
+) -> Result<ArenaMap, Error> {
+    let mut placements = rectangles(trace, budgets, classes)?;
+    fold_in_place(trace, classes, &mut placements)?;
+    fold_merges(trace, &mut placements)?;
+    flatten(&mut placements);
+    fold_dead_pointwise_in_place(trace, conc, &mut placements);
+    flatten(&mut placements);
+    let (mut spans, live_in) = lives(trace, &placements, classes);
+    outlive_the_region(trace, conc, &mut spans);
+    if let Some(active) = active {
+        for ((placement, span), live) in placements.iter_mut().zip(&mut spans).zip(&live_in) {
+            if live.disjoint(active) && placement.is_arena() {
+                *placement = Placement::Elided;
+                *span = None;
+            }
+        }
+    }
+
+    let stacks = stacks(trace, &placements);
+    let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, active);
+    let mut conservative = placements.clone();
+    let mut scratch_blind = cover_scratch_init.clone();
+    let blind = place(
+        &mut conservative,
+        &mut scratch_blind,
+        &spans,
+        &live_in,
+        &stacks,
+        conc,
+        Columns::PerValue,
+    );
+    let mut scratch_shared = cover_scratch_init;
+    let shared = place(
+        &mut placements,
+        &mut scratch_shared,
+        &spans,
+        &live_in,
+        &stacks,
+        conc,
+        Columns::Shared,
+    );
+    let (placements, cover_scratch, bytes) = if shared < blind {
+        (placements, scratch_shared, shared)
     } else {
-        (conservative, blind)
+        (conservative, scratch_blind, blind)
     };
 
     Ok(ArenaMap {
         placements,
         spans,
         live_in,
+        cover_scratch,
         bytes,
+        classes: active.cloned(),
     })
+}
+
+/// Collects ephemeral Arena scratch requirements for every [`poem_ir::Cover`]
+/// active under `budgets.tokens.max_tokens` (and optional `active` class set).
+///
+/// For `arena_forked` (`narrow` budget), `RealizeGuard::BucketRange` arms whose
+/// `min_rows > budgets.tokens.max_tokens` are automatically excluded, keeping
+/// prefill-only scratch out of decode-only Arenas.
+fn collect_cover_scratch(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    active: Option<&ClassSet>,
+) -> Vec<CoverScratchSlot> {
+    let max_rows = budgets.tokens.max_tokens;
+    let mut out = Vec::new();
+    for (ci, cover) in trace.covers.iter().enumerate() {
+        if cover.span.is_empty() {
+            continue;
+        }
+        if let Some(active_set) = active {
+            let mut cover_classes = ClassSet::default();
+            for j in cover.span.start..cover.span.end {
+                if let Some(mask) = classes.node_mask.get(j as usize) {
+                    widen(&mut cover_classes, mask);
+                }
+            }
+            if !cover_classes.is_empty() && cover_classes.disjoint(active_set) {
+                continue;
+            }
+        }
+        let mut max_bytes = 0u64;
+        for cand in &cover.candidates {
+            if !cand.guard.active_within_rows(max_rows) {
+                continue;
+            }
+            let arm_rows = match cand.guard {
+                poem_ir::RealizeGuard::BucketRange {
+                    max_rows: Some(hi), ..
+                } => max_rows.min(hi),
+                _ => max_rows,
+            };
+            max_bytes = max_bytes.max(cand.scratch.ephemeral_for_rows(arm_rows));
+        }
+        if max_bytes > 0 {
+            out.push(CoverScratchSlot {
+                cover: CoverId(ci as u32),
+                offset: 0,
+                bytes: max_bytes,
+                span: Span {
+                    first: cover.span.start,
+                    last: cover.span.end.saturating_sub(1),
+                },
+            });
+        }
+    }
+    out
 }
 
 fn rectangles(
@@ -669,15 +938,20 @@ fn rectangles(
     classes: &ClassTable,
 ) -> Result<Vec<Placement>, Error> {
     let carved = voxel_carve(trace, classes);
+    let elided = poem_ir::cover::elided_values(trace, classes);
     trace
         .values
         .iter()
         .enumerate()
         .map(|(id, decl)| {
             let value = ValueId(id as u32);
+            if elided[id] {
+                return Ok(Placement::Elided);
+            }
             match &decl.def {
                 Def::Input(which) => Ok(Placement::Runtime(*which)),
                 Def::Weight(i) => Ok(Placement::Param(*i)),
+                Def::Bank(i) => Ok(Placement::Bank(*i)),
                 Def::Cache(i) => Ok(Placement::Cache(*i)),
                 Def::Op(_) | Def::Merge(_) => match &decl.ty {
                     Ty::Struct(kind) => Ok(Placement::Struct(*kind)),
@@ -731,6 +1005,11 @@ fn rectangles(
 }
 
 fn rect(shape: &[Dim]) -> Result<(RowExpr, u64), Unrectangled> {
+    // A vector of no runtime axis (a weight cast to f32, a per-head table)
+    // is one row of its width, so it broadcasts over rows as a weight does.
+    if let [Dim::Const(n)] = shape {
+        return Ok((RowExpr::Const(1), *n));
+    }
     let rows = shape
         .first()
         .copied()
@@ -748,6 +1027,7 @@ fn rect(shape: &[Dim]) -> Result<(RowExpr, u64), Unrectangled> {
             | Dim::ImagesPlus(_)
             | Dim::Voxels
             | Dim::VoxelsScaled(..)
+            | Dim::Ragged { .. }
             | Dim::Clips
             | Dim::ClipsPlus(_)
             | Dim::Readouts
@@ -888,14 +1168,16 @@ pub fn elem_bytes(dtype: Dtype) -> Option<u64> {
     }
 }
 
-fn fold_in_place(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error> {
-    let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();
-    for node in &trace.nodes {
-        pairs.clear();
-        node.op.aliases(&mut pairs);
-        for (out, overwritten) in &pairs {
-            share(placements, Share::InPlace, *overwritten, *out)?;
+fn fold_in_place(
+    trace: &Trace,
+    classes: &ClassTable,
+    placements: &mut [Placement],
+) -> Result<(), Error> {
+    for (out, overwritten) in poem_ir::cover::effective_aliases(trace, classes) {
+        if matches!(placements.get(out.0 as usize), Some(Placement::Elided)) {
+            continue;
         }
+        share(placements, Share::InPlace, overwritten, out)?;
     }
     Ok(())
 }
@@ -911,6 +1193,140 @@ fn fold_merges(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error>
         }
     }
     Ok(())
+}
+
+/// Folds uncovered 1:1 pointwise `Elemwise::Unary` and `Elemwise::Binary` ops
+/// in place onto a dead last-use `Placement::Arena` operand of identical
+/// `(bytes, rows, width, dtype)` so retired in-place activations (`Elemwise::Act`)
+/// do not double peak arena memory when unfused.
+///
+/// Skipped on `Platform::Wgpu` (WebGPU validation rejects binding the same
+/// storage buffer as both read-only and read-write in one dispatch).
+fn fold_dead_pointwise_in_place(trace: &Trace, conc: &Concurrency, placements: &mut [Placement]) {
+    if trace.platform == Platform::Wgpu {
+        return;
+    }
+    let n_vals = placements.len();
+    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+
+    // Track per-root readers, writers, and output membership across the trace.
+    let mut is_output = vec![false; n_vals];
+    for output in &trace.outputs {
+        for v in core::iter::once(output.value).chain(output.grid) {
+            let r = root(placements, v);
+            if let Some(slot) = is_output.get_mut(r.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    // Also mark values touched by any Merge (already aliased to their merge root,
+    // so checking `r_out == out` plus `writers[r_out].len() == 1` protects merges).
+    let mut readers: Vec<Vec<u32>> = vec![Vec::new(); n_vals];
+    let mut writers: Vec<Vec<u32>> = vec![Vec::new(); n_vals];
+    let mut buf = Vec::new();
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let at = at as u32;
+        buf.clear();
+        node.op.inputs(&mut buf);
+        for &v in &buf {
+            let r = root(placements, v);
+            if let Some(list) = readers.get_mut(r.0 as usize) {
+                list.push(at);
+            }
+        }
+        buf.clear();
+        node.op.outputs(&mut buf);
+        for &v in &buf {
+            let r = root(placements, v);
+            if let Some(list) = writers.get_mut(r.0 as usize) {
+                list.push(at);
+            }
+        }
+    }
+
+    let same_arena_rect = |placements: &[Placement], a: ValueId, b: ValueId| -> bool {
+        match (placements.get(a.0 as usize), placements.get(b.0 as usize)) {
+            (
+                Some(Placement::Arena {
+                    bytes: ab,
+                    rows: ar,
+                    width: aw,
+                    dtype: ad,
+                    ..
+                }),
+                Some(Placement::Arena {
+                    bytes: bb,
+                    rows: br,
+                    width: bw,
+                    dtype: bd,
+                    ..
+                }),
+            ) => (ab, ar, aw, ad) == (bb, br, bw, bd),
+            _ => false,
+        }
+    };
+
+    let is_scalar_or_weight = |v: ValueId| -> bool {
+        match trace.values.get(v.0 as usize).map(|d| &d.def) {
+            Some(Def::Weight(_)) => true,
+            Some(Def::Op(def_node)) => matches!(
+                trace.nodes.get(*def_node as usize).map(|n| &n.op),
+                Some(Operation::Elemwise(Elemwise::Fill { .. }))
+            ),
+            _ => false,
+        }
+    };
+
+    for (at, node) in trace.nodes.iter().enumerate() {
+        if cover_of[at].is_some() {
+            continue;
+        }
+        let (out, src): (ValueId, ValueId) = match &node.op {
+            Operation::Elemwise(Elemwise::Unary {
+                x,
+                y,
+                op: poem_ir::UnaryOp::Tanh,
+            }) => (*y, *x),
+            Operation::Elemwise(Elemwise::Binary {
+                x,
+                y,
+                z,
+                op: poem_ir::BinaryOp::Mul,
+            }) if is_scalar_or_weight(*y) => (*z, *x),
+            _ => continue,
+        };
+        let r_out = root(placements, out);
+        if r_out != out || !placements[out.0 as usize].is_arena() {
+            continue;
+        }
+        if writers[out.0 as usize].len() != 1 || writers[out.0 as usize][0] != at as u32 {
+            continue;
+        }
+        let j = at as u32;
+        let reg_j = conc.region_of(j);
+        let r_src = root(placements, src);
+        if r_src == r_out || is_output[r_src.0 as usize] {
+            continue;
+        }
+        if !same_arena_rect(placements, r_src, r_out) {
+            continue;
+        }
+        let src_dead_after_j = readers[r_src.0 as usize]
+            .iter()
+            .all(|&k| k <= j && conc.region_of(k) == reg_j)
+            && writers[r_src.0 as usize]
+                .iter()
+                .all(|&w| w < j && conc.region_of(w) == reg_j);
+        if !src_dead_after_j {
+            continue;
+        }
+        placements[out.0 as usize] = Placement::Alias(r_src);
+        let out_readers = core::mem::take(&mut readers[out.0 as usize]);
+        let out_writers = core::mem::take(&mut writers[out.0 as usize]);
+        readers[r_src.0 as usize].extend(out_readers);
+        writers[r_src.0 as usize].extend(out_writers);
+        is_output[r_src.0 as usize] |= is_output[out.0 as usize];
+    }
 }
 
 fn share(
@@ -1042,14 +1458,40 @@ fn lives(
     let mut live_in: Vec<ClassSet> = vec![ClassSet::default(); placements.len()];
     let mut touched: Vec<ValueId> = Vec::new();
 
+    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
     for (at, node) in trace.nodes.iter().enumerate() {
         let at = at as u32;
         let mask = &classes.node_mask[at as usize];
         touched.clear();
         node.op.inputs(&mut touched);
         node.op.outputs(&mut touched);
-        for value in &touched {
-            touch(placements, &mut spans, &mut live_in, *value, at, mask);
+        if let Some(extra) = poem_ir::cover::implicit_runtime_input(trace, &node.op) {
+            touched.push(extra);
+        }
+        if let Some(cid) = cover_of[at as usize] {
+            let span = &trace.covers[cid.0 as usize].span;
+            for value in &touched {
+                touch(
+                    placements,
+                    &mut spans,
+                    &mut live_in,
+                    *value,
+                    span.start,
+                    mask,
+                );
+                touch(
+                    placements,
+                    &mut spans,
+                    &mut live_in,
+                    *value,
+                    span.end - 1,
+                    mask,
+                );
+            }
+        } else {
+            for value in &touched {
+                touch(placements, &mut spans, &mut live_in, *value, at, mask);
+            }
         }
     }
 
@@ -1155,13 +1597,13 @@ fn align(bytes: u64) -> u64 {
     bytes.div_ceil(BIND_ALIGN) * BIND_ALIGN
 }
 
-/// The slots of each output written at several layers, in the order it was
-/// written: one plane, a layer after another. An output whose layers differ
-/// in shape, or share a slot, is left to its slots.
+/// The slots of each output written more than once under the same name, in the
+/// order it was written: one plane, one emission after another. An output whose
+/// emissions differ in shape, or share a slot, is left to its slots.
 fn stacks(trace: &Trace, placements: &[Placement]) -> Vec<Vec<usize>> {
     let mut names: Vec<&str> = Vec::new();
     for output in &trace.outputs {
-        if output.layer.is_some() && !names.contains(&output.name.as_str()) {
+        if !names.contains(&output.name.as_str()) {
             names.push(&output.name);
         }
     }
@@ -1171,7 +1613,7 @@ fn stacks(trace: &Trace, placements: &[Placement]) -> Vec<Vec<usize>> {
             let slots: Vec<usize> = trace
                 .outputs
                 .iter()
-                .filter(|output| output.name == name && output.layer.is_some())
+                .filter(|output| output.name == name)
                 .map(|output| root(placements, output.value).0 as usize)
                 .collect();
             let first = placements.get(*slots.first()?)?;
@@ -1200,6 +1642,7 @@ fn pitch_and_bytes(slot: &Placement) -> Option<(RowExpr, u64, Dtype, u64)> {
 
 fn place(
     placements: &mut [Placement],
+    cover_scratch: &mut [CoverScratchSlot],
     spans: &[Option<Span>],
     live_in: &[ClassSet],
     stacks: &[Vec<usize>],
@@ -1241,8 +1684,8 @@ fn place(
                 size: slot * stack.len() as u64,
                 span: spans[stack[0]].expect("`spans` answers every arena slot"),
                 classes: ClassSet::default(),
-                pitch: None,
                 members: Vec::with_capacity(stack.len()),
+                scratch_slot: None,
             };
             for (layer, id) in stack.iter().enumerate() {
                 let span = spans[*id].expect("`spans` answers every arena slot");
@@ -1255,19 +1698,108 @@ fn place(
         })
         .collect();
     columns.extend(gather(placements, live_in, &order, mode));
+    // Add per-cover ephemeral scratch slots (sorted largest first so big
+    // scratch allocations pack tightly and non-overlapping layers reuse offsets).
+    let mut scratch_cols: Vec<Column> = cover_scratch
+        .iter()
+        .enumerate()
+        .map(|(si, slot)| Column {
+            size: align(slot.bytes),
+            span: slot.span,
+            classes: ClassSet::default(),
+            members: Vec::new(),
+            scratch_slot: Some(si),
+        })
+        .collect();
+    scratch_cols.sort_by(|a, b| {
+        b.size
+            .cmp(&a.size)
+            .then(a.span.first.cmp(&b.span.first))
+            .then(a.scratch_slot.cmp(&b.scratch_slot))
+    });
+    columns.extend(scratch_cols);
 
+    const BUCKET: u32 = 256;
+    const MAX_BUCKETS_PER_SPAN: usize = 4;
     let mut placed: Vec<(u64, u64, Reach)> = Vec::with_capacity(columns.len());
+    let mut seen_gen: Vec<u32> = Vec::with_capacity(columns.len());
+    let mut stamp: u32 = 0;
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    let mut wide: Vec<usize> = Vec::new();
     let mut blockers: Vec<(u64, u64)> = Vec::new();
     let mut bytes = 0u64;
     for column in &columns {
         let reach = conc.reach(column.span);
+        let b0 = (column.span.first / BUCKET) as usize;
+        let b1 = (column.span.last / BUCKET) as usize;
         blockers.clear();
-        blockers.extend(
-            placed
-                .iter()
-                .filter(|(_, _, live)| live.overlaps(&reach))
-                .map(|(at, size, _)| (*at, at + size)),
-        );
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen_gen.fill(0);
+            stamp = 1;
+        }
+        if let Some(ps) = reach.peer_span {
+            let pb0 = (ps.first / BUCKET) as usize;
+            let pb1 = (ps.last / BUCKET) as usize;
+            if b0 < buckets.len() {
+                let end_b = b1.min(buckets.len() - 1);
+                for bucket in &buckets[b0..=end_b] {
+                    for &idx in bucket {
+                        if seen_gen[idx] == stamp {
+                            continue;
+                        }
+                        seen_gen[idx] = stamp;
+                        let (at, size, ref live) = placed[idx];
+                        if live.overlaps(&reach) {
+                            blockers.push((at, at + size));
+                        }
+                    }
+                }
+            }
+            if pb0 < buckets.len() {
+                let end_pb = pb1.min(buckets.len() - 1);
+                for bucket in &buckets[pb0..=end_pb] {
+                    for &idx in bucket {
+                        if seen_gen[idx] == stamp {
+                            continue;
+                        }
+                        seen_gen[idx] = stamp;
+                        let (at, size, ref live) = placed[idx];
+                        if live.overlaps(&reach) {
+                            blockers.push((at, at + size));
+                        }
+                    }
+                }
+            }
+            for &idx in &wide {
+                let (at, size, ref live) = placed[idx];
+                if live.overlaps(&reach) {
+                    blockers.push((at, at + size));
+                }
+            }
+        } else {
+            if b0 < buckets.len() {
+                let end_b = b1.min(buckets.len() - 1);
+                for bucket in &buckets[b0..=end_b] {
+                    for &idx in bucket {
+                        if seen_gen[idx] == stamp {
+                            continue;
+                        }
+                        seen_gen[idx] = stamp;
+                        let (at, size, ref live) = placed[idx];
+                        if touching(live.span, reach.span) {
+                            blockers.push((at, at + size));
+                        }
+                    }
+                }
+            }
+            for &idx in &wide {
+                let (at, size, ref live) = placed[idx];
+                if touching(live.span, reach.span) {
+                    blockers.push((at, at + size));
+                }
+            }
+        }
         blockers.sort_unstable();
         let mut at = 0u64;
         for (from, to) in &blockers {
@@ -1276,13 +1808,29 @@ fn place(
             }
             at = at.max(*to);
         }
-        for (id, within) in &column.members {
-            let Placement::Arena { offset, .. } = &mut placements[*id] else {
-                unreachable!("only arena placements are gathered into columns")
-            };
-            *offset = at + within;
+        if let Some(si) = column.scratch_slot {
+            cover_scratch[si].offset = at;
+        } else {
+            for (id, within) in &column.members {
+                let Placement::Arena { offset, .. } = &mut placements[*id] else {
+                    unreachable!("only arena placements are gathered into columns")
+                };
+                *offset = at + within;
+            }
         }
+        let idx = placed.len();
         placed.push((at, column.size, reach));
+        seen_gen.push(0);
+        if b1.saturating_sub(b0) < MAX_BUCKETS_PER_SPAN {
+            if b1 >= buckets.len() {
+                buckets.resize_with(b1 + 1, Vec::new);
+            }
+            for bucket in &mut buckets[b0..=b1] {
+                bucket.push(idx);
+            }
+        } else {
+            wide.push(idx);
+        }
         bytes = bytes.max(at + column.size);
     }
     bytes
@@ -1298,9 +1846,10 @@ struct Column {
     size: u64,
     span: Span,
     classes: ClassSet,
-    pitch: Option<(RowExpr, u64, Dtype)>,
     /// Each slot, and where it sits inside the column.
     members: Vec<(usize, u64)>,
+    /// When `Some(si)`, this column places `cover_scratch[si]` rather than SSA values.
+    scratch_slot: Option<usize>,
 }
 
 fn gather(
@@ -1310,34 +1859,45 @@ fn gather(
     mode: Columns,
 ) -> Vec<Column> {
     let mut columns: Vec<Column> = Vec::with_capacity(order.len());
+    let mut by_key: std::collections::HashMap<(RowExpr, u64, Dtype, u64), Vec<usize>> =
+        std::collections::HashMap::new();
     for (size, span, id) in order {
         let pitch = pitch_of(&placements[*id]);
         let classes = &live_in[*id];
-        let joined = match (mode, pitch) {
-            (Columns::Shared, Some(pitch)) if !classes.is_empty() => {
-                columns.iter_mut().find(|column| {
-                    column.pitch == Some(pitch)
-                        && column.size == *size
-                        && touching(column.span, *span)
-                        && column.classes.disjoint(classes)
+        let joined_idx = match (mode, pitch) {
+            (Columns::Shared, Some(p)) if !classes.is_empty() => {
+                by_key.get(&(p.0, p.1, p.2, *size)).and_then(|indices| {
+                    indices.iter().copied().find(|&cidx| {
+                        let column = &columns[cidx];
+                        touching(column.span, *span) && column.classes.disjoint(classes)
+                    })
                 })
             }
             _ => None,
         };
-        match joined {
-            Some(column) => {
+        match joined_idx {
+            Some(cidx) => {
+                let column = &mut columns[cidx];
                 column.span.first = column.span.first.min(span.first);
                 column.span.last = column.span.last.max(span.last);
                 widen(&mut column.classes, classes);
                 column.members.push((*id, 0));
             }
-            None => columns.push(Column {
-                size: *size,
-                span: *span,
-                classes: classes.clone(),
-                pitch,
-                members: vec![(*id, 0)],
-            }),
+            None => {
+                let cidx = columns.len();
+                columns.push(Column {
+                    size: *size,
+                    span: *span,
+                    classes: classes.clone(),
+                    members: vec![(*id, 0)],
+                    scratch_slot: None,
+                });
+                if mode == Columns::Shared
+                    && let Some(p) = pitch
+                {
+                    by_key.entry((p.0, p.1, p.2, *size)).or_default().push(cidx);
+                }
+            }
         }
     }
     columns
@@ -1362,7 +1922,6 @@ mod tests {
     use crate::fixture::{Build, fact};
     use crate::region;
     use poem_ir::{Guard, resolve_classes};
-    use poem_ir::{NormAxis, NormWeight};
 
     fn budget() -> Budgets {
         Budgets::of(crate::Budget::new(4, 16))
@@ -1465,16 +2024,8 @@ mod tests {
             },
         );
         b.trace.nodes.push(poem_ir::Node {
-            op: poem_ir::ops::Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
+            op: poem_ir::ops::Elemwise::Cast { x, y }.into(),
             guard: Guard::Always,
-            layer: None,
         });
         b.out(y);
 
@@ -1508,6 +2059,181 @@ mod tests {
                 holds: o,
                 shares: p,
             }),
+        );
+    }
+
+    #[test]
+    fn cover_elides_internal_intermediates_enforces_alias_intersection_and_stays_atomic() {
+        use poem_ir::{Binding, Cover, Elemwise, ExecCapability, Realization, RealizeGuard};
+
+        let mut b = Build::new();
+        let x = b.input(64);
+        let y = b.op(x, 64, Guard::Always); // node 0: produces arena tensor y
+        let z = b.value(Def::Op(1), crate::fixture::act(64));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Elemwise::Rope {
+                q: y,
+                k: None,
+                positions: x,
+                head_dim: 64,
+                theta: 10000.0,
+                turn: poem_ir::Turn::Full { interleaved: false },
+                freqs: None,
+                q_out: z,
+                k_out: None,
+            }
+            .into(),
+            guard: Guard::Always,
+        }); // node 1: aliases (z, y)
+        let out = b.op(z, 64, Guard::Always); // node 2: consumes z -> out
+        b.out(out);
+
+        // Baseline without covers: z aliases y, y is in Arena, out is in Arena.
+        let classes = resolve_classes(&b.trace).expect("resolves");
+        let regions = region::coalesce(&b.trace, &classes).expect("coalesces");
+        let conc = Concurrency::sequential(&regions, b.trace.nodes.len());
+        let plain = carve(&b.trace, &budget(), &classes, &conc).expect("plain carves");
+        assert!(matches!(
+            plain.placements[z.0 as usize],
+            Placement::Alias(_)
+        ));
+
+        // Add an unconditional Cover over 1..3 (ResidualAdd + Rmsnorm) whose
+        // realization forbids aliasing (aliases: []) and does not export z.
+        b.trace.covers.push(Cover {
+            span: 1..3,
+            children: vec![],
+            ins: vec![x, y],
+            outs: vec![out],
+            candidates: vec![Realization {
+                guard: RealizeGuard::Unconditional,
+                mode: ExecCapability::CaptureSafe,
+                binding: Binding::SynthRegion(0x9999),
+                may_decline: false,
+                scratch: Default::default(),
+                aliases: vec![],
+                layout_reqs: vec![],
+                synth: None,
+                call: None,
+                cost_us: 1.5,
+            }],
+        });
+
+        // 1. Region coalescing never breaks inside Cover::span even when a break
+        // is requested at node 2.
+        let forced_breaks: std::collections::BTreeSet<u32> = [2u32].into_iter().collect();
+        let covered_regions =
+            region::coalesce_breaking(&b.trace, &classes, &forced_breaks).expect("coalesces");
+        assert!(
+            covered_regions
+                .iter()
+                .any(|r| r.nodes.start <= 1 && r.nodes.end >= 3),
+            "cover 1..3 must remain inside one region: {covered_regions:?}"
+        );
+
+        // 2. Arena elides internal intermediate z (0 bytes) and does NOT fold z into y.
+        let covered_conc = Concurrency::sequential(&covered_regions, b.trace.nodes.len());
+        let covered = carve(&b.trace, &budget(), &classes, &covered_conc).expect("covered carves");
+        assert_eq!(covered.placements[z.0 as usize], Placement::Elided);
+        assert_eq!(covered.placements[z.0 as usize].bytes(), 0);
+        assert!(covered.placements[out.0 as usize].bytes() > 0);
+    }
+
+    #[test]
+    fn dual_arena_carves_bucket_scoped_cover_scratch_and_reuses_across_layers() {
+        use poem_ir::{Binding, BindingId, Cover, ExecCapability, Realization, RealizeGuard};
+        let mut b = Build::new();
+        let inp = b.input(64);
+        let x = b.op(inp, 64, Guard::Always);
+        let y = b.op(x, 64, Guard::Always);
+        let z = b.op(y, 64, Guard::Always);
+        b.out(z);
+
+        // Two sequential non-overlapping covers (node 1 and node 2), each with
+        // decode arm (1..=64 -> 4 KiB) and prefill arm (65.. -> 1 MiB).
+        for (ci, (in_v, out_v)) in [(x, y), (y, z)].into_iter().enumerate() {
+            let n = (ci + 1) as u32;
+            b.trace.covers.push(Cover {
+                span: n..(n + 1),
+                children: vec![],
+                ins: vec![in_v],
+                outs: vec![out_v],
+                candidates: vec![
+                    Realization {
+                        guard: RealizeGuard::BucketRange {
+                            min_rows: 1,
+                            max_rows: Some(64),
+                        },
+                        mode: ExecCapability::CaptureSafe,
+                        binding: Binding::Pack(BindingId(0)),
+                        may_decline: false,
+                        scratch: poem_ir::ScratchSpec {
+                            ephemeral_bytes: 4096,
+                            ..Default::default()
+                        },
+                        aliases: vec![],
+                        layout_reqs: vec![],
+                        synth: None,
+                        call: None,
+                        cost_us: 1.0,
+                    },
+                    Realization {
+                        guard: RealizeGuard::BucketRange {
+                            min_rows: 65,
+                            max_rows: None,
+                        },
+                        mode: ExecCapability::CaptureSafe,
+                        binding: Binding::Pack(BindingId(1)),
+                        may_decline: false,
+                        scratch: poem_ir::ScratchSpec {
+                            ephemeral_bytes: 1024 * 1024,
+                            ..Default::default()
+                        },
+                        aliases: vec![],
+                        layout_reqs: vec![],
+                        synth: None,
+                        call: None,
+                        cost_us: 4.0,
+                    },
+                ],
+            });
+        }
+
+        let classes = resolve_classes(&b.trace).expect("classes");
+        let regions = region::coalesce(&b.trace, &classes).expect("regions");
+        let conc = Concurrency::sequential(&regions, b.trace.nodes.len());
+
+        // Full prefill arena (max_tokens = 256): allocates 1 MiB scratch, reused across both covers!
+        let mut prefill_budget = budget();
+        prefill_budget.tokens.max_tokens = 256;
+        let full = carve(&b.trace, &prefill_budget, &classes, &conc).expect("full");
+        let s0 = full.cover_scratch(CoverId(0)).expect("cover 0 scratch");
+        let s1 = full.cover_scratch(CoverId(1)).expect("cover 1 scratch");
+        assert_eq!(s0.bytes, 1024 * 1024);
+        assert_eq!(s1.bytes, 1024 * 1024);
+        assert_eq!(
+            s0.offset, s1.offset,
+            "non-overlapping covers must reuse Arena scratch"
+        );
+
+        // Decode-only arena (max_tokens = 64): skips the 1 MiB prefill arm completely!
+        let mut decode_budget = budget();
+        decode_budget.tokens.max_tokens = 64;
+        decode_budget.tokens.max_lanes = 64;
+        decode_budget.tokens.buckets.retain(|&b| b <= 64);
+        let narrow = carve(&b.trace, &decode_budget, &classes, &conc).expect("narrow");
+        let d0 = narrow
+            .cover_scratch(CoverId(0))
+            .expect("decode cover 0 scratch");
+        let d1 = narrow
+            .cover_scratch(CoverId(1))
+            .expect("decode cover 1 scratch");
+        assert_eq!(d0.bytes, 4096);
+        assert_eq!(d1.bytes, 4096);
+        assert_eq!(d0.offset, d1.offset);
+        assert!(
+            narrow.bytes < 1024 * 1024,
+            "decode arena must not allocate prefill scratch"
         );
     }
 }

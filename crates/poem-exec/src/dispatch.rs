@@ -1,6 +1,4 @@
-use poem_ir::{
-    Attn, Collective, Conv, Elemwise, Fused, Gather, Linear, Node, Operation, Sampling, Ssm,
-};
+use poem_ir::{Attn, Collective, Conv, Elemwise, Gather, Linear, Node, Operation, Sampling, Ssm};
 
 use crate::error::KernelError;
 
@@ -33,7 +31,19 @@ pub trait DispatchSsm {
 }
 
 pub trait DispatchFused {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError>;
+    /// Attempt to execute a laminar [`poem_ir::Cover`]'s same-span realizations.
+    ///
+    /// Return `Ok(true)` if one of `cover.candidates` handled `cover.span`, or
+    /// `Ok(false)` to descend the laminar tree to `cover.children` and uncovered
+    /// primitive leaves (Poem 3.0 Axiom 1).
+    fn cover(
+        &mut self,
+        _trace: &poem_ir::Trace,
+        _cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        Ok(false)
+    }
 }
 
 pub trait DispatchConv {
@@ -45,6 +55,9 @@ pub trait DispatchProbe {
     fn enter(&mut self, _node: &Node) {}
 
     fn probe(&mut self, _node: &Node) {}
+
+    /// After a node or cover ending at exclusive node index `node_end` finishes.
+    fn reached(&mut self, _node_end: u32) {}
 }
 
 pub trait Dispatch:
@@ -69,8 +82,14 @@ pub trait Dispatch:
             Operation::Collective(op) => DispatchCollective::dispatch(self, op),
             Operation::Sampling(op) => DispatchSampling::dispatch(self, op),
             Operation::Ssm(op) => DispatchSsm::dispatch(self, op),
-            Operation::Fused(op) => DispatchFused::dispatch(self, op),
             Operation::Conv(op) => DispatchConv::dispatch(self, op),
+            Operation::Extern(op) => Err(KernelError::Backend {
+                op: "extern.call",
+                detail: format!(
+                    "uncovered Tier-2 extern op `{}` reached primitive dispatch",
+                    op.symbol()
+                ),
+            }),
         };
         if outcome.is_ok() {
             self.probe(node);

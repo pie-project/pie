@@ -24,7 +24,7 @@
     if (!server.running || server.url !== "pie://local") throw new Error(`running=${server.running} url=${server.url}`);
 
     // Named by its directory: `text-completion-py.py`.
-    const program = await server.install(new URL("../../examples/text-completion-py/main.py", location.href));
+    const program = await server.install(new URL("../../inferlets/text-completion-py/main.py", location.href));
     log(`installed ${program}`);
 
     const client = await server.connect();

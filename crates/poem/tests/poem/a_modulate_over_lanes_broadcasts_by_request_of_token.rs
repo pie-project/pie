@@ -75,35 +75,63 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
         "no kv row, and the lane map was still readable"
     );
 
-    let sinusoid = trace
-        .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::Sinusoid { t, y, dim, .. }) => Some((*t, *y, *dim)),
-            _ => None,
-        })
+    let sinusoid = (0..trace.nodes.len())
+        .find_map(|i| poem_ir::decode_sinusoid_prefix(&trace.nodes[i..]).map(|(_, m)| m))
         .expect("the timestep is embedded");
-    assert_eq!(ty(&trace, sinusoid.0), tensor(Dim::Lanes, 1, Dtype::F32));
+    assert_eq!(ty(&trace, sinusoid.t), tensor(Dim::Lanes, 1, Dtype::F32));
     assert_eq!(
-        ty(&trace, sinusoid.1),
+        ty(&trace, sinusoid.y),
         tensor(Dim::Lanes, u64::from(FREQ), Dtype::F32)
     );
-    assert_eq!(sinusoid.2, FREQ);
+    assert_eq!(sinusoid.dim, FREQ);
 
     let modulate = trace
         .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                y,
-            }) => Some((*x, *m, *lane_of_row, *form, *y)),
+        .windows(10)
+        .find_map(|w| match w {
+            [
+                poem_ir::Node {
+                    op:
+                        Operation::Gather(poem_ir::Gather::Rows {
+                            x: m,
+                            rows: lanes,
+                            y: mr,
+                        }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                    ..
+                },
+            ] if sp == mr && like == xf && *value == 1.0 => {
+                Some((*x, *m, Some(*lanes), ModulateForm::ScaleShift, *y))
+            }
             _ => None,
         })
-        .expect("the modulation is one node");
+        .expect("the modulation is lowered to pure math");
     assert_eq!(modulate.3, ModulateForm::ScaleShift);
     assert_eq!(
         ty(&trace, modulate.1),
@@ -132,52 +160,59 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
 
     let fold = trace
         .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::ResidualAdd {
-                gate: Some(poem_ir::ResidualGate { g, lane_of_row }),
-                y,
-                y_out,
-                ..
-            }) => Some((*y, *g, *lane_of_row, *y_out)),
-            _ => None,
-        })
-        .expect("the gated fold is one node");
-    assert_eq!(fold.2, Some(lanes), "the gate broadcasts by the same map");
+        .windows(7)
+        .find_map(poem_ir::decode_gated_residual_add)
+        .expect("the gated fold is 7 nodes");
     assert_eq!(
-        ty(&trace, fold.1),
+        fold.lane_of_row,
+        Some(lanes),
+        "the gate broadcasts by the same map"
+    );
+    assert_eq!(
+        ty(&trace, fold.g),
         tensor(Dim::Lanes, u64::from(WIDTH), Dtype::F32)
     );
-    let mut pairs = Vec::new();
-    poem_ir::Operands::aliases(
-        &trace
-            .nodes
-            .iter()
-            .find(|n| {
-                matches!(
-                    n.op,
-                    Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. })
-                )
-            })
-            .unwrap()
-            .op,
-        &mut pairs,
-    );
-    assert_eq!(pairs, vec![(fold.3, fold.0)], "in place on the stream");
+    assert_eq!(ty(&trace, fold.y_out), ty(&trace, fold.y));
 }
 
 fn a_per_token_vector_names_no_lane_map() {
     let trace = trace_hybrid("adaln", &AdaLn(By::Token), Platform::Cuda);
     let (x, m, lanes) = trace
         .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::Modulate {
-                x, m, lane_of_row, ..
-            }) => Some((*x, *m, *lane_of_row)),
+        .windows(9)
+        .find_map(|w| match w {
+            [
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: m, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
+            ] if like == xf && *value == 1.0 => Some((*x, *m, None::<poem_ir::ValueId>)),
             _ => None,
         })
-        .expect("the modulation is one node");
+        .expect("the modulation is lowered to pure math");
     assert_eq!(lanes, None);
     assert_eq!(
         ty(&trace, m),

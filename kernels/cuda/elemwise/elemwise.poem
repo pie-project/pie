@@ -1,0 +1,3448 @@
+# CUDA Elementwise Kernel Manifest (`kernels/cuda/elemwise/elemwise.poem`).
+# Phases K1 + K2: Tier-1 load-time `configure(call, dev)` + runtime NVRTC JIT
+# of `norm.cu` and `elemwise_k2.cu` for all single-pass elementwise/norm/activation/merge covers.
+
+load("//lib/attn.poem", "merge_lse")
+load(
+    "//lib/elemwise.poem",
+    "add_bias",
+    "clamp",
+    "clamp_learned",
+    "gate_sigmoid_mul",
+    "gate_sigmoid_mul_heads",
+    "gated_residual_add",
+    "message_mix",
+    "modulate",
+    "ple_gate",
+    "residual_add",
+    "snake",
+)
+load(
+    "//lib/hyper.poem",
+    "hc_collapse",
+    "hc_fold",
+    "hc_gates",
+    "hc_gates_independent",
+    "hc_inject",
+    "hc_mix",
+    "hc_project",
+    "hc_rmsnorm_f32",
+)
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add", "relu2")
+load(
+    "//lib/norm.poem",
+    "l2_clip",
+    "layernorm",
+    "layernorm_no_scale",
+    "norm_gate",
+    "rmsnorm",
+    "rmsnorm_gated",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+    "standardize",
+)
+
+W = 64
+
+def _norm(p, x, wname, plus_one):
+    w = p.weight(wname, [W])
+    eps = p.any_f32()
+    if plus_one:
+        return rmsnorm_plus_one(x, w, eps)
+    return rmsnorm(x, w, eps)
+
+def _pat_rmsnorm(kind):
+    def trace(p):
+        x = p.rows("x", W)
+        eps = p.f32("eps")
+        if kind == "plus_one_row":
+            y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
+        elif kind == "plus_one_head":
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+        elif kind == "scaled_row":
+            y = rmsnorm(x, p.weight("weight", [W]), eps)
+        elif kind == "scaled_head":
+            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+        else:
+            y = rmsnorm_no_scale(x, p.u32("d"), eps)
+        p.export("y", y)
+    return trace
+
+def _pat_rmsnorm_bare_row(p):
+    x = p.rows("x", W)
+    xf = x.cast(dtype.f32)
+    ss = (xf * xf).sum_row()
+    y = (xf * (ss * fill_like(ss, p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
+    p.export("y", y)
+
+def _pat_rmsnorm_gated(weighted, act):
+    def trace(p):
+        p.free("value")
+        p.free("axis")
+        x = p.rows("x", W)
+        gate = p.rows("gate", W)
+        w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
+        y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
+        p.export("y", y)
+    return trace
+
+def _pat_layernorm(weighted):
+    def trace(p):
+        p.free("value")
+        x = p.rows("x", W)
+        if weighted:
+            y = layernorm(x, p.weight("weight", [W]), p.weight("bias", [W]), 1e-5)
+        else:
+            y = layernorm_no_scale(x, 1e-5)
+        p.export("y", y)
+    return trace
+
+def _pat_norm_gate(scaled, gated, next_plus_one):
+    def trace(p):
+        p.free("value")
+        x = p.rows("x", W)
+        scale = p.weight("scale", [W]) if scaled else None
+        res = p.rows("res", W) if gated else None
+        gate = p.weight("gate", [W], precision = dtype.f32) if gated else None
+        if next_plus_one != None:
+            next_w = p.weight("next_weight", [W])
+            y, z = norm_gate(
+                x, scale, res, gate, 1e-5, 1.0, (next_w, 1e-5), next_plus_one = next_plus_one
+            )
+            p.export("y", y)
+            p.export("z", z)
+        else:
+            y = norm_gate(x, scale, res, gate, 1e-5, 1.0, None)
+            p.export("y", y)
+    return trace
+
+def _pat_res_add_gated_lane(p):
+    r_in = p.rows("y", W)
+    g = p.tensor("g", ["lanes", W], dtype.f32)
+    x = p.rows("x", W)
+    lanes = p.indices("lane_of_row")
+    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+
+def _pat_res_add_gated_row(p):
+    r_in = p.rows("y", W)
+    g = p.rows("g", W)
+    x = p.rows("x", W)
+    p.export("y_out", gated_residual_add(r_in, g, x, None))
+
+def _pat_res_add_plain(p):
+    x = p.rows("x", W)
+    y = p.rows("y", W)
+    p.export("y_out", residual_add(x, y))
+
+def _pat_layer_scale_add(p):
+    x = p.rows("x", W)
+    ls = p.weight("ls", [W])
+    y = p.rows("y", W)
+    p.export("y_out", residual_add((x.cast(dtype.f32) * ls).cast(x.dtype), y))
+
+def _pat_residual_add_rmsnorm(plus_one):
+    def trace(p):
+        p.free("value")
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+    return trace
+
+def _pat_l2_clip(scaled):
+    def trace(p):
+        x = p.rows("x", W)
+        scale = p.weight("scale", [W]) if scaled else None
+        y = l2_clip(x, p.u32("d"), p.f32("threshold"), scale = scale)
+        p.export("y", y)
+    return trace
+
+def _pat_add_bias(p):
+    y_out = add_bias(p.weight("bias", [W]), p.rows("out", W))
+    p.export("y_out", y_out)
+
+def _pat_clamp_fixed(p):
+    x = p.rows("x", W)
+    y = clamp(x, p.f32("lo"), p.f32("hi"))
+    p.export("y", y)
+
+def _pat_clamp_learned(p):
+    x = p.rows("x", W)
+    y = clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
+    p.export("y", y)
+
+def _pat_standardize(p):
+    x = p.rows("x", W)
+    y = standardize(x, p.weight("bias", [W]), p.weight("scale", [W]))
+    p.export("y", y)
+
+def _pat_snake(p):
+    x = p.rows("x", W)
+    y = snake(x, p.weight("alpha", [W]), p.weight("beta", [W]))
+    p.export("y", y)
+
+def _pat_ple_gate(p):
+    p.free("axis")
+    p.free("width")
+    p.free("value")
+    key = p.rows("key", 4 * W)
+    query = p.rows("query", 4 * W)
+    value = p.rows("value", W)
+    y = ple_gate(key, query, value, 4)
+    p.export("y", y)
+
+def _pat_gate_sigmoid_plain(p):
+    x = p.rows("x", W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul(x, gate))
+
+def _pat_gate_sigmoid_heads(p):
+    p.free("value")
+    x = p.rows("x", 4 * W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul_heads(x, gate, 4, 1.0))
+
+def _pat_modulate(form, slices, by_lane):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        x = p.rows("x", W)
+        m_width = slices * W
+        if by_lane:
+            m = p.tensor("m", ["lanes", m_width], dtype.f32)
+            lanes = p.indices("lane_of_row")
+        else:
+            m = p.rows("m", m_width)
+            lanes = None
+        y = modulate(x, m, lanes, form)
+        p.export("y", y)
+    return trace
+
+_MOD_ALTS = []
+for _form, _slices in [("scale_shift", 2), ("scale", 1), ("tanh_gate", 1)]:
+    for _by_lane in [True, False]:
+        _MOD_ALTS.append(_pat_modulate(_form, _slices, _by_lane))
+
+def _pat_softcap(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        scaled = ops.elemwise.scale(p.f32("inv_cap"), x)
+        p.name("scaled", scaled)
+        t = ops.elemwise.tanh(scaled)
+        p.name("tanh", t)
+        y_out = ops.elemwise.scale(p.f32("cap"), t)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_relu2(p):
+    x = p.rows("x", W)
+    p.export("y", relu2(x))
+
+def _pat_message_mix(p):
+    y = message_mix(p.rows("h", W), p.rows("m", W), p.rows("forget", W), p.rows("gain", W))
+    p.export("y", y)
+
+def _pat_hc_fold_pre(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    streams = hc_fold(
+        p.rows("x", W),
+        p.rows("residual", 4 * W),
+        p.rows("post_in", 4),
+        p.rows("comb_in", 16),
+    )
+    p.export("folded", streams)
+    normed = hc_rmsnorm_f32(streams, p.f32("mix_eps"))
+    p.name("normed", normed)
+    mixes = hc_project(normed, p.weight("plane", [24, 4 * W]), 4)
+    p.name("mixes", mixes)
+    x, post, comb = hc_gates(
+        mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.name("pre", x)
+    p.export("post", post)
+    p.export("comb", comb)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    p.export("y", y)
+
+def _pat_hc_pre(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    streams = p.rows("streams", 4 * W)
+    normed = hc_rmsnorm_f32(streams, p.f32("mix_eps"))
+    p.name("normed", normed)
+    mixes = hc_project(normed, p.weight("plane", [24, 4 * W]), 4)
+    p.name("mixes", mixes)
+    x, post, comb = hc_gates(
+        mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.name("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    p.export("y", y)
+
+def _pat_hc_gates_norm(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    mixes = p.tensor("mixes", ["tokens", 24], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    x, post, comb = hc_gates(
+        mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.name("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    p.export("y", y)
+
+def _pat_hc_gates_combined(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    mixes = p.tensor("mixes", ["tokens", 24], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    x, post, comb = hc_gates(
+        mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.export("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+
+def _pat_hc_gates_independent(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    mixes = p.tensor("mixes", ["tokens", 8], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    x, post, comb = hc_gates_independent(
+        mixes, streams, p.weight("scale", [2]), p.weight("base", [8]), 4, 1e-6, 2.0
+    )
+    p.export("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+
+def _pat_hc_prenorm_project(p):
+    p.free("value")
+    normed = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    p.name("normed", normed)
+    mixes = hc_project(normed, p.weight("weight", [24, W]), 4)
+    p.export("mixes", mixes)
+
+def _pat_hc_rmsnorm_f32(p):
+    p.free("value")
+    y = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    p.export("y", y)
+
+def _pat_hc_collapse(p):
+    p.free("axis")
+    p.free("value")
+    mixes = p.tensor("mixes", ["tokens", 4], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    y = hc_collapse(
+        mixes, streams, p.weight("scale", [1]), p.weight("base", [4]), 4, p.f32("hc_eps")
+    )
+    p.export("y", y)
+
+def _pat_hc_fold(p):
+    p.free("value")
+    p.free("width")
+    y = hc_fold(
+        p.rows("x", W),
+        p.rows("streams", 4 * W),
+        p.rows("post_mix", 4),
+        p.rows("comb_mix", 16),
+    )
+    p.export("y", y)
+
+def _pat_hc_mix(p):
+    p.free("axis")
+    p.free("value")
+    gates = p.rows("gates", 4 * W)
+    normed = p.rows("normed", 4 * W)
+    y = hc_mix(gates, normed, 4)
+    p.export("y", y)
+
+def _pat_hc_inject(p):
+    p.free("width")
+    p.free("value")
+    o = p.rows("o", W)
+    gates = p.rows("gates", 4)
+    hyper = p.rows("hyper", 4 * W)
+    y = hc_inject(o, gates, 4, hyper)
+    p.export("y", y)
+
+def _pat_glu(act, act_kind, packed, weighted, limit):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        if packed:
+            if weighted:
+                x = p.tensor("packed", ["tokens2", 2 * W], dtype.bf16)
+            else:
+                x = p.rows("packed", 2 * W)
+            up = None
+            inter = W
+        else:
+            x = p.rows("gate", W)
+            up = p.rows("up", W)
+            inter = None
+        w = p.tensor("weights", ["tokens", 2], dtype.f32) if weighted else None
+        y = glu(x, act, inter, up, w, limit)
+        p.export("y", y)
+    return trace
+
+_GLU_ACTS = [
+    ("swiglu", gating.swiglu()),
+    ("swiglu_alpha", gating.swiglu_alpha(1.702)),
+    ("geglu_tanh", gating.geglu_tanh()),
+    ("situ_cap", gating.situ(2.0, up_cap = 10.0)),
+    ("situ", gating.situ(2.0, up_cap = None)),
+]
+
+_GLU_ALTS = []
+for _weighted in [True, False]:
+    for _packed in [True, False]:
+        for _limit in [7.0, None]:
+            for _kind, _act in _GLU_ACTS:
+                if _limit != None and _kind not in ["swiglu", "swiglu_alpha"]:
+                    continue
+                if _weighted and not _packed:
+                    continue
+                _GLU_ALTS.append(_pat_glu(_act, _kind, _packed, _weighted, _limit))
+
+def _pat_moe_sigmoid_gate_add(gate_w):
+    def trace(p):
+        y = moe_sigmoid_gate_add(
+            p.rows("routed", W), p.rows("shared", W), p.rows("gate", gate_w)
+        )
+        p.export("y", y)
+    return trace
+
+def _pat_norm_rope_last_bare(p):
+    p.free("value")
+    p.free("interleaved")
+    p.free("inverse")
+    p.free("yarn")
+    d = p.u32("head_dim")
+    y = rmsnorm_no_scale(p.rows("x", W), d, 1e-5)
+    p.name("y", y)
+    q_out = ops.elemwise.rope(
+        y, p.indices("positions"), d, p.f32("theta"), rotary.last(p.u32("rotary_dim"))
+    )
+    p.export("q_out", q_out)
+
+def _pat_norm_rope_last_scaled(p):
+    p.free("value")
+    p.free("interleaved")
+    p.free("inverse")
+    p.free("yarn")
+    d = p.u32("head_dim")
+    x = p.rows("x", W)
+    p.require("x", req(cols_eq_attr = "head_dim"))
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    p.name("y", y)
+    q_out = ops.elemwise.rope(
+        y, p.indices("positions"), d, p.f32("theta"), rotary.last(p.u32("rotary_dim"))
+    )
+    p.export("q_out", q_out)
+
+def _pat_norm_rope_pair(p):
+    p.free("interleaved")
+    p.free("inverse")
+    p.free("yarn")
+    p.free("value")
+    positions = p.indices("positions")
+    rotary_dim = p.u32("rotary_dim")
+    d = p.u32("head_dim")
+    theta = p.f32("theta")
+    qn = rmsnorm_no_scale(p.rows("q", W), d, 1e-5)
+    p.name("q_y", qn)
+    q = ops.elemwise.rope(qn, positions, d, theta, rotary.last(rotary_dim))
+    p.export("q_out", q)
+    kv = p.rows("kv", W)
+    p.require("kv", req(cols_eq_attr = "head_dim"))
+    kn = rmsnorm(kv, p.weight("weight", [W]), 1e-5)
+    k = ops.elemwise.rope(kn, positions, d, theta, rotary.last(rotary_dim))
+    p.name("kv_y", k)
+    ops.attn.kv_append(k, None, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+
+def _pat_norm_rope_last_append(u8_cache):
+    def trace(p):
+        p.free("interleaved")
+        p.free("inverse")
+        p.free("yarn")
+        p.free("value")
+        positions = p.indices("positions")
+        x = p.rows("x", W)
+        p.require("x", req(cols_eq_attr = "head_dim"))
+        y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+        k = ops.elemwise.rope(
+            y, positions, p.u32("head_dim"), p.f32("theta"), rotary.last(p.u32("rotary_dim"))
+        )
+        p.name("y", k)
+        cache = p.cache("cache")
+        if u8_cache:
+            p.require("cache", req(cache_dtype = dtype.u8))
+        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1), p.rows("write_offset", 1))
+    return trace
+
+def _pat_merge_lse(p):
+    p.free("value")
+    o1 = p.rows("o1", 4 * W)
+    lse1 = p.tensor("lse1", ["tokens", 4], dtype.f32)
+    o2 = p.rows("o2", 4 * W)
+    lse2 = p.tensor("lse2", ["tokens", 4], dtype.f32)
+    o, lse = merge_lse(o1, lse1, o2, lse2, 4, W)
+    p.export("o", o)
+    p.export("lse", lse)
+
+pattern_def(
+    symbol = "fused.rmsnorm",
+    patterns = [
+        _pat_rmsnorm("plus_one_row"),
+        _pat_rmsnorm("plus_one_head"),
+        _pat_rmsnorm("scaled_row"),
+        _pat_rmsnorm("scaled_head"),
+        _pat_rmsnorm("bare_head"),
+        _pat_rmsnorm_bare_row,
+    ],
+    ins = ["x", "weight"],
+    outs = ["y"],
+    attrs = ["plus_one", "eps", "axis", "head_dim"],
+    priority = 20,
+)
+
+pattern_def(
+    symbol = "fused.residual_add",
+    patterns = [_pat_res_add_gated_lane, _pat_res_add_gated_row, _pat_res_add_plain],
+    ins = ["x", "y", "g", "lane_of_row"],
+    outs = ["y_out"],
+    attrs = ["gated", "by_lane"],
+    priority = 370,
+)
+
+pattern_def(
+    symbol = "fused.layer_scale_add",
+    patterns = [_pat_layer_scale_add],
+    ins = ["x", "ls", "y"],
+    outs = ["y_out"],
+    priority = 380,
+)
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm",
+    patterns = [_pat_residual_add_rmsnorm(False), _pat_residual_add_rmsnorm(True)],
+    ins = ["x", "y", "weight"],
+    outs = ["y_out", "out"],
+    attrs = ["plus_one", "eps"],
+    priority = 380,
+)
+
+pattern_def(
+    symbol = "fused.softcap",
+    patterns = [_pat_softcap(False), _pat_softcap(True)],
+    ins = ["x"],
+    outs = ["y_out"],
+    attrs = ["cap"],
+    priority = 530,
+)
+
+pattern_def(
+    symbol = "fused.relu2",
+    patterns = [_pat_relu2],
+    ins = ["x"],
+    outs = ["y"],
+    priority = 70,
+)
+
+pattern_def(
+    symbol = "fused.clamp",
+    patterns = [_pat_clamp_fixed, _pat_clamp_learned],
+    ins = ["x", "lo", "hi"],
+    outs = ["y"],
+    attrs = ["lo", "hi"],
+    priority = 480,
+)
+
+pattern_def(
+    symbol = "fused.add_bias",
+    patterns = [_pat_add_bias],
+    ins = ["out", "bias"],
+    outs = ["y_out"],
+    priority = 430,
+)
+
+pattern_def(
+    symbol = "fused.layernorm",
+    patterns = [_pat_layernorm(True), _pat_layernorm(False)],
+    ins = ["x", "weight", "bias"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 130,
+)
+
+pattern_def(
+    symbol = "fused.rmsnorm_gated",
+    patterns = [
+        _pat_rmsnorm_gated(True, "silu"),
+        _pat_rmsnorm_gated(True, "sigmoid"),
+        _pat_rmsnorm_gated(False, "silu"),
+        _pat_rmsnorm_gated(False, "sigmoid"),
+    ],
+    ins = ["x", "gate", "weight"],
+    outs = ["y"],
+    attrs = ["eps", "head_dim", "act"],
+    priority = 120,
+)
+
+pattern_def(
+    symbol = "fused.gate_sigmoid_mul",
+    patterns = [_pat_gate_sigmoid_plain, _pat_gate_sigmoid_heads],
+    ins = ["x", "gate"],
+    outs = ["y"],
+    attrs = ["per_head", "scale"],
+    priority = 90,
+)
+
+pattern_def(
+    symbol = "fused.standardize",
+    patterns = [_pat_standardize],
+    ins = ["x", "bias", "scale"],
+    outs = ["y"],
+    priority = 470,
+)
+
+pattern_def(
+    symbol = "fused.snake",
+    patterns = [_pat_snake],
+    ins = ["x", "alpha", "beta"],
+    outs = ["y"],
+    priority = 460,
+)
+
+pattern_def(
+    symbol = "fused.moe_sigmoid_gate_add",
+    patterns = [_pat_moe_sigmoid_gate_add(1), _pat_moe_sigmoid_gate_add(W)],
+    ins = ["routed", "shared", "gate"],
+    outs = ["y"],
+    attrs = ["scalar_gate"],
+    priority = 65,
+)
+
+pattern_def(
+    symbol = "fused.merge_lse",
+    patterns = [_pat_merge_lse],
+    ins = ["o1", "lse1", "o2", "lse2"],
+    outs = ["o", "lse"],
+    attrs = ["heads", "head_dim"],
+    priority = 150,
+)
+
+pattern_def(
+    symbol = "fused.glu",
+    patterns = _GLU_ALTS,
+    ins = ["packed", "gate", "up", "weights"],
+    outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter"],
+    priority = 550,
+)
+
+pattern_def(
+    symbol = "fused.hc_rmsnorm_f32",
+    patterns = [_pat_hc_rmsnorm_f32],
+    ins = ["streams"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 180,
+)
+
+pattern_def(
+    symbol = "fused.hc_mix",
+    patterns = [_pat_hc_mix],
+    ins = ["gates", "normed"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 500,
+)
+
+pattern_def(
+    symbol = "fused.hc_inject",
+    patterns = [_pat_hc_inject],
+    ins = ["o", "gates", "hyper"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 490,
+)
+
+pattern_def(
+    symbol = "fused.ple_gate",
+    patterns = [_pat_ple_gate],
+    ins = ["key", "query", "value"],
+    outs = ["y"],
+    attrs = ["streams", "hidden"],
+    priority = 450,
+)
+
+pattern_def(
+    symbol = "fused.modulate",
+    patterns = _MOD_ALTS,
+    ins = ["x", "m", "lane_of_row"],
+    outs = ["y"],
+    attrs = ["form", "by_lane"],
+    priority = 55,
+)
+
+pattern_def(
+    symbol = "fused.l2_clip",
+    patterns = [_pat_l2_clip(True), _pat_l2_clip(False)],
+    ins = ["x", "scale"],
+    outs = ["y"],
+    attrs = ["threshold", "axis", "head_dim"],
+    priority = 25,
+)
+
+pattern_def(
+    symbol = "fused.message_mix",
+    patterns = [_pat_message_mix],
+    ins = ["h", "m", "forget", "gain"],
+    outs = ["y"],
+    priority = 470,
+)
+
+pattern_def(
+    symbol = "fused.hc_gates",
+    patterns = [_pat_hc_gates_combined, _pat_hc_gates_independent],
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["x", "post", "comb"],
+    priority = 190,
+)
+
+pattern_def(
+    symbol = "fused.hc_gates_norm",
+    patterns = [_pat_hc_gates_norm],
+    ins = ["mixes", "streams", "scale", "base", "weight"],
+    outs = ["post", "comb", "y"],
+    priority = 200,
+)
+
+pattern_def(
+    symbol = "fused.hc_fold",
+    patterns = [_pat_hc_fold],
+    ins = ["x", "streams", "post_mix", "comb_mix"],
+    outs = ["y"],
+    priority = 160,
+)
+
+pattern_def(
+    symbol = "fused.hc_collapse",
+    patterns = [_pat_hc_collapse],
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["y"],
+    priority = 170,
+)
+
+pattern_def(
+    symbol = "fused.hc_prenorm_project",
+    patterns = [_pat_hc_prenorm_project],
+    ins = ["streams", "weight"],
+    outs = ["mixes"],
+    priority = 210,
+)
+
+pattern_def(
+    symbol = "fused.hc_pre",
+    patterns = [_pat_hc_pre],
+    ins = ["streams", "plane", "scale", "base", "weight"],
+    outs = ["post", "comb", "y"],
+    priority = 230,
+)
+
+pattern_def(
+    symbol = "fused.hc_fold_pre",
+    patterns = [_pat_hc_fold_pre],
+    ins = ["x", "residual", "post_in", "comb_in", "plane", "scale", "base", "weight"],
+    outs = ["folded", "post", "comb", "y"],
+    priority = 240,
+)
+
+pattern_def(
+    symbol = "fused.norm_gate",
+    patterns = [
+        _pat_norm_gate(True, True, False),
+        _pat_norm_gate(True, True, True),
+        _pat_norm_gate(False, True, False),
+        _pat_norm_gate(False, True, True),
+        _pat_norm_gate(True, True, None),
+        _pat_norm_gate(False, True, None),
+        _pat_norm_gate(True, False, None),
+    ],
+    ins = ["x", "scale", "res", "gate", "next_weight"],
+    outs = ["y", "z"],
+    priority = 110,
+)
+
+pattern_def(
+    symbol = "fused.norm_rope",
+    form = "last",
+    patterns = [_pat_norm_rope_last_bare, _pat_norm_rope_last_scaled],
+    ins = ["x", "positions", "weight"],
+    outs = ["q_out"],
+    priority = 270,
+)
+
+pattern_def(
+    symbol = "fused.norm_rope_last_append",
+    form = "rows",
+    patterns = [_pat_norm_rope_last_append(True)],
+    ins = ["x", "weight", "positions", "cache", "write_page", "write_offset"],
+    outs = [],
+    priority = 280,
+)
+
+pattern_def(
+    symbol = "fused.norm_rope_pair",
+    patterns = [_pat_norm_rope_pair],
+    ins = ["q", "kv", "weight", "positions", "cache", "write_page", "write_offset"],
+    outs = ["q_out"],
+    priority = 310,
+)
+
+def _block_for(width):
+    if width <= 64:
+        return 64
+    if width <= 128:
+        return 128
+    return 256
+
+# 1. fused.rmsnorm (Phase K1)
+def _rmsnorm_bf16(call, dev):
+    width = call.cols("x")
+    hd_attr = call.attr("head_dim")
+    head_dim = width if hd_attr == None else hd_attr
+    if head_dim <= 0 or width % head_dim != 0:
+        return None
+    heads = width // head_dim
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    has_weight = 1 if call.has("weight") else 0
+    weight_width = call.cols("weight") if has_weight else head_dim
+    weight_is_f32 = 1 if (has_weight and call.dtype("weight") == dtype.f32) else 0
+    eps = call.attr("eps", 1e-5)
+
+    # Where the device profile asks for row-vectorized norms
+    # (`kernel.elemwise.rows_vec`), the same kernels and reduction order the
+    # crate path used there: a whole row a block in 16-byte runs, or a
+    # 128/256-wide head a warp. Tensor-parallel ranks then sum as before.
+    if dev.rows_vec and has_weight and not weight_is_f32:
+        if heads == 1:
+            runs = (width + 2047) // 2048
+            if width > 256 and width % 8 == 0 and runs <= 4:
+                runs = 1 if runs == 1 else (2 if runs == 2 else 4)
+                return launch(
+                    source = "norm.cu",
+                    entry = "::pie::elemwise::rmsnorm_runs<::pie::bf16, {}, {}>".format(
+                        runs,
+                        "true" if plus_one else "false",
+                    ),
+                    grid = [call.bucket_rows, 1, 1],
+                    block = [256, 1, 1],
+                    programmatic = True,
+                    args = [
+                        IN("x"),
+                        IN("weight", offset = False),
+                        OUT("y"),
+                        width,
+                        width,
+                        width,
+                        eps,
+                        WINDOW,
+                    ],
+                )
+        elif (head_dim == 128 or head_dim == 256) and weight_width == head_dim:
+            units = call.bucket_rows * heads
+            return launch(
+                source = "norm.cu",
+                entry = "::pie::elemwise::rmsnorm_in_warp<::pie::bf16, {}, {}>".format(
+                    head_dim // 32,
+                    "true" if plus_one else "false",
+                ),
+                grid = [(units + 7) // 8, 1, 1],
+                block = [256, 1, 1],
+                args = [
+                    IN("x"),
+                    IN("weight", offset = False),
+                    OUT("y"),
+                    units,
+                    eps,
+                    heads,
+                    WINDOW,
+                ],
+            )
+
+    vecs = (head_dim + 7) // 8
+    block_x = 32 if vecs <= 32 else (64 if vecs <= 64 else (128 if vecs <= 128 else 256))
+    if has_weight and not weight_is_f32 and (head_dim % 8 == 0) and head_dim <= 2048:
+        return launch(
+            source = "norm_k1.cu",
+            entry = "pie_rmsnorm_fast_bf16",
+            grid = [call.bucket_rows, heads, 1],
+            block = [block_x, 1, 1],
+            programmatic = True,
+            args = [
+                IN("x"),
+                IN("weight", offset = False),
+                OUT("y"),
+                WINDOW,
+                LIVE_ROWS,
+                width,
+                head_dim,
+                weight_width,
+                eps,
+                1.0 if plus_one else 0.0,
+            ],
+        )
+    return launch(
+        source = "norm_k1.cu",
+        entry = "pie_rmsnorm_bf16",
+        grid = [call.bucket_rows, heads, 1],
+        block = [block_x, 1, 1],
+        args = [
+            IN("x"),
+            IN("weight", offset = False) if has_weight else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            width,
+            head_dim,
+            weight_width,
+            eps,
+            plus_one,
+            has_weight,
+            weight_is_f32,
+        ],
+    )
+
+kernel(
+    "fused.rmsnorm",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rmsnorm_bf16),
+    ],
+)
+
+# 2. fused.residual_add (plain bf16/f32 & gated bf16)
+def _residual_add_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    if call.attr("gated", False):
+        has_lanes = call.has("lane_of_row")
+        g_is_f32 = 1 if (call.has("g") and call.dtype("g") == dtype.f32) else 0
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_gated_residual_add_bf16",
+            grid = [call.bucket_rows, 1, 1],
+            block = [_block_for(w), 1, 1],
+            args = [
+                IN("x"),
+                IN("y"),
+                IN("g", offset = not has_lanes),
+                IN("lane_of_row") if has_lanes else NULL_PTR,
+                OUT("y_out"),
+                WINDOW,
+                LIVE_ROWS,
+                w,
+                g_is_f32,
+            ],
+        )
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_residual_add_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), IN("y"), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+    )
+
+def _residual_add_f32(call, dev):
+    if call.attr("gated", False):
+        return None
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_residual_add_f32",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), IN("y"), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+    )
+
+kernel(
+    "fused.residual_add",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _residual_add_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _residual_add_f32),
+    ],
+)
+
+# 2b. fused.layer_scale_add (bf16 x/y, f32 per-channel scale)
+def _layer_scale_add_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0 or call.dtype("ls") != dtype.f32:
+        return None
+    if w % 8 == 0:
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_layer_scale_add_bf16_v8",
+            grid = [(call.bucket_rows + 7) // 8, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), IN("ls", offset = False), IN("y"), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+        )
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_layer_scale_add_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), IN("ls", offset = False), IN("y"), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+    )
+
+kernel(
+    "fused.layer_scale_add",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _layer_scale_add_bf16),
+    ],
+)
+
+# 3. fused.residual_add_rmsnorm (bf16, standard & plus_one, in-place & out-of-place)
+def _residual_add_rmsnorm_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    eps = call.attr("eps", 1e-5)
+    weight_is_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
+    runs = (w + 2047) // 2048
+    if dev.rows_vec and call.has("weight") and not weight_is_f32 and w > 256 and w % 8 == 0 and runs <= 4:
+        # The crate path's row-vectorized residual norm (see `_rmsnorm_bf16`).
+        runs = 1 if runs == 1 else (2 if runs == 2 else 4)
+        return launch(
+            source = "norm.cu",
+            entry = "::pie::elemwise::residual_rmsnorm_runs<{}, {}>".format(
+                runs,
+                "true" if plus_one else "false",
+            ),
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            programmatic = True,
+            args = [
+                OUT("y_out"),
+                IN("x"),
+                IN("weight", offset = False),
+                OUT("out"),
+                w,
+                eps,
+                WINDOW,
+            ],
+        )
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_residual_add_rmsnorm_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [
+            IN("x"),
+            IN("y"),
+            IN("weight", offset = False),
+            OUT("y_out"),
+            OUT("out"),
+            WINDOW,
+            LIVE_ROWS,
+            w,
+            eps,
+            plus_one,
+            weight_is_f32,
+        ],
+    )
+
+kernel(
+    "fused.residual_add_rmsnorm",
+    target = "cuda",
+    stage = "post_anchor",
+    unconditional = False,
+    inplace = {"y_out": "y"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _residual_add_rmsnorm_bf16),
+    ],
+)
+
+# 4. fused.softcap
+def _softcap_bf16(call, dev):
+    w = call.cols("x")
+    cap = call.attr("cap", 30.0)
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_softcap_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), OUT("y_out"), WINDOW, LIVE_ROWS, w, cap],
+    )
+
+def _softcap_f32(call, dev):
+    w = call.cols("x")
+    cap = call.attr("cap", 30.0)
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_softcap_f32",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), OUT("y_out"), WINDOW, LIVE_ROWS, w, cap],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _softcap_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _softcap_f32),
+    ],
+)
+
+# 5. fused.relu2 (handles both `[Tokens, W]` and MoE `[TokensTimes(top_k), W]` via `call.fan`)
+def _relu2_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_relu2_bf16",
+        grid = [call.bucket_rows * call.fan, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, call.fan],
+    )
+
+def _relu2_f32(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_relu2_f32",
+        grid = [call.bucket_rows * call.fan, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, call.fan],
+    )
+
+kernel(
+    "fused.relu2",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _relu2_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _relu2_f32),
+    ],
+)
+
+# 6. fused.clamp (fixed & learned)
+def _clamp_bf16(call, dev):
+    w = call.cols("x")
+    lo_attr = call.attr("lo")
+    hi_attr = call.attr("hi")
+    if lo_attr != None and hi_attr != None:
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_clamp_fixed_bf16",
+            grid = [call.bucket_rows, 1, 1],
+            block = [_block_for(w), 1, 1],
+            args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, lo_attr, hi_attr],
+        )
+    if call.has("lo") and call.has("hi"):
+        is_f32 = 1 if call.dtype("lo") == dtype.f32 else 0
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_clamp_learned_bf16",
+            grid = [call.bucket_rows, 1, 1],
+            block = [_block_for(w), 1, 1],
+            args = [IN("x"), IN("lo", offset = False), IN("hi", offset = False), OUT("y"), WINDOW, LIVE_ROWS, w, is_f32],
+        )
+    return None
+
+kernel(
+    "fused.clamp",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _clamp_bf16),
+    ],
+)
+
+# 7. fused.add_bias
+def _add_bias_bf16(call, dev):
+    w = call.cols("out")
+    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_add_bias_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, LIVE_ROWS, w, bias_is_f32],
+    )
+
+def _add_bias_f32(call, dev):
+    w = call.cols("out")
+    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_add_bias_f32",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, LIVE_ROWS, w, bias_is_f32],
+    )
+
+kernel(
+    "fused.add_bias",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"out.dtype": dtype.bf16}, configure = _add_bias_bf16),
+        variant(when = {"out.dtype": dtype.f32}, configure = _add_bias_f32),
+    ],
+)
+
+# 8. fused.layernorm
+def _layernorm_bf16(call, dev):
+    w = call.cols("x")
+    has_w = 1 if call.has("weight") else 0
+    has_b = 1 if call.has("bias") else 0
+    w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
+    b_f32 = 1 if (has_b and call.dtype("bias") == dtype.f32) else 0
+    eps = call.attr("eps", 1e-5)
+    if w % 8 == 0 and w <= 576:
+        rows_per_cta = 8
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_layernorm_warp_bf16",
+            grid = [(call.bucket_rows + rows_per_cta - 1) // rows_per_cta, 1, 1],
+            block = [rows_per_cta * 32, 1, 1],
+            args = [
+                IN("x"),
+                IN("weight", offset = False) if has_w else NULL_PTR,
+                IN("bias", offset = False) if has_b else NULL_PTR,
+                OUT("y"),
+                WINDOW,
+                LIVE_ROWS,
+                w,
+                eps,
+                has_w,
+                has_b,
+                w_f32,
+                b_f32,
+            ],
+        )
+    # Past those, a warp a row with the row in its registers, where the row
+    # is whole runs of 256 columns and fits them; a block a row otherwise.
+    warp = w % 256 == 0 and w > 576 and w <= 2048
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_layernorm_bf16_warp" if warp else "pie_layernorm_bf16",
+        grid = [(call.bucket_rows + 7) // 8 if warp else call.bucket_rows, 1, 1],
+        block = [256 if warp else _block_for(w), 1, 1],
+        args = [
+            IN("x"),
+            IN("weight", offset = False) if has_w else NULL_PTR,
+            IN("bias", offset = False) if has_b else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            w,
+            eps,
+            has_w,
+            has_b,
+            w_f32,
+            b_f32,
+        ],
+    )
+
+kernel(
+    "fused.layernorm",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _layernorm_bf16),
+    ],
+)
+
+# 9. fused.rmsnorm_gated
+def _rmsnorm_gated_bf16(call, dev):
+    w = call.cols("x")
+    hd = call.attr("head_dim", w)
+    if hd <= 0 or w % hd != 0:
+        return None
+    heads = w // hd
+    eps = call.attr("eps", 1e-5)
+    act = call.attr("act", "silu")
+    sigmoid_gate = 1 if act == "sigmoid" else 0
+    x_is_f32 = 1 if call.dtype("x") == dtype.f32 else 0
+    has_w = 1 if call.has("weight") else 0
+    w_is_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
+    w_width = call.cols("weight") if has_w else hd
+    pdl = call.tuning("pdl", False)
+    if hd <= 256 and hd % 4 == 0:
+        warps_per_cta = 8
+        total_heads = call.bucket_rows * heads
+        grid_x = (total_heads + warps_per_cta - 1) // warps_per_cta
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_rmsnorm_gated_warp_bf16",
+            grid = [grid_x, 1, 1],
+            block = [warps_per_cta * 32, 1, 1],
+            programmatic = pdl,
+            args = [
+                IN("x"),
+                IN("gate"),
+                IN("weight", offset = False) if has_w else NULL_PTR,
+                OUT("y"),
+                WINDOW,
+                LIVE_ROWS,
+                w,
+                hd,
+                eps,
+                sigmoid_gate,
+                x_is_f32,
+                has_w,
+                w_is_f32,
+                w_width,
+            ],
+        )
+    block_x = _block_for(hd)
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_rmsnorm_gated_bf16",
+        grid = [call.bucket_rows, heads, 1],
+        block = [block_x, 1, 1],
+        programmatic = pdl,
+        args = [
+            IN("x"),
+            IN("gate"),
+            IN("weight", offset = False) if has_w else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            w,
+            hd,
+            eps,
+            sigmoid_gate,
+            x_is_f32,
+            has_w,
+            w_is_f32,
+            w_width,
+        ],
+    )
+
+kernel(
+    "fused.rmsnorm_gated",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"gate.dtype": dtype.bf16}, configure = _rmsnorm_gated_bf16),
+    ],
+)
+
+# 10. fused.gate_sigmoid_mul
+def _gate_sigmoid_mul_bf16(call, dev):
+    w = call.cols("x")
+    gw = call.cols("gate")
+    per_head = 1 if call.attr("per_head", False) else 0
+    scale = call.attr("scale", 1.0)
+    vecs = (w + 7) // 8
+    block_x = _block_for(w) if per_head else (32 if vecs <= 32 else (64 if vecs <= 64 else (128 if vecs <= 128 else 256)))
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_gate_sigmoid_mul_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [block_x, 1, 1],
+        programmatic = call.tuning("pdl", False),
+        args = [IN("x"), IN("gate"), OUT("y"), WINDOW, LIVE_ROWS, w, gw, per_head, scale],
+    )
+
+kernel(
+    "fused.gate_sigmoid_mul",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _gate_sigmoid_mul_bf16),
+    ],
+)
+
+# 11. fused.standardize
+def _standardize_bf16(call, dev):
+    w = call.cols("x")
+    p_f32 = 1 if call.dtype("bias") == dtype.f32 else 0
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_standardize_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), IN("bias", offset = False), IN("scale", offset = False), OUT("y"), WINDOW, LIVE_ROWS, w, p_f32],
+    )
+
+kernel(
+    "fused.standardize",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _standardize_bf16),
+    ],
+)
+
+# 12. fused.snake
+def _snake_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_snake_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("x"), IN("alpha", offset = False), IN("beta", offset = False), OUT("y"), WINDOW, LIVE_ROWS, w],
+    )
+
+kernel(
+    "fused.snake",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _snake_bf16),
+    ],
+)
+
+# 13. fused.moe_sigmoid_gate_add
+def _moe_sigmoid_gate_add_bf16(call, dev):
+    w = call.cols("routed")
+    gw = call.cols("gate")
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_moe_sigmoid_gate_add_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), WINDOW, LIVE_ROWS, w, gw],
+    )
+
+kernel(
+    "fused.moe_sigmoid_gate_add",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _moe_sigmoid_gate_add_bf16),
+    ],
+)
+
+# 14. fused.merge_lse
+def _merge_lse_bf16(call, dev):
+    heads = call.attr("heads", 1)
+    hd = call.attr("head_dim", 64)
+    if heads <= 0 or hd <= 0:
+        return None
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_merge_lse_bf16",
+        grid = [call.bucket_rows, heads, 1],
+        block = [_block_for(hd), 1, 1],
+        args = [
+            IN("o1"),
+            IN("lse1"),
+            IN("o2"),
+            IN("lse2"),
+            OUT("o"),
+            OUT("lse") if call.has("lse") else NULL_PTR,
+            WINDOW,
+            LIVE_ROWS,
+            heads,
+            hd,
+        ],
+    )
+
+kernel(
+    "fused.merge_lse",
+    target = "cuda",
+    stage = "pre",
+    unconditional = False,
+    variants = [
+        variant(when = {"o1.dtype": dtype.bf16}, configure = _merge_lse_bf16),
+    ],
+)
+
+# 15. fused.glu (swiglu, swiglu_alpha, geglu_tanh, situ; packed or split; optional weights)
+def _glu_bf16(call, dev):
+    act = call.attr("act", "swiglu")
+    act_kind = 0 if act == "swiglu" else (1 if act == "swiglu_alpha" else (2 if act == "geglu_tanh" else 3))
+    is_packed = 1 if call.has("packed") else 0
+    has_weights = call.has("weights")
+    inter = call.attr("inter", call.cols("y"))
+    if inter <= 0:
+        return None
+    param_attr = call.attr("param")
+    param = 1.0 if param_attr == None else param_attr
+    up_cap_attr = call.attr("up_cap")
+    up_cap = 0.0 if up_cap_attr == None else up_cap_attr
+    limit_attr = call.attr("limit")
+    has_limit = 0 if limit_attr == None else 1
+    limit = 0.0 if limit_attr == None else limit_attr
+    return launch(
+        source = "elemwise_k2.cu",
+        entry = "pie_glu_bf16",
+        grid = [call.bucket_rows * call.fan, 1, 1],
+        block = [_block_for(inter), 1, 1],
+        args = [
+            IN("packed") if is_packed else NULL_PTR,
+            NULL_PTR if is_packed else IN("gate"),
+            NULL_PTR if is_packed else IN("up"),
+            IN("weights") if has_weights else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            call.fan,
+            inter,
+            act_kind,
+            is_packed,
+            has_limit,
+            param,
+            up_cap,
+            limit,
+        ],
+    )
+
+kernel(
+    "fused.glu",
+    target = "cuda",
+    stage = "post_anchor",
+    unconditional = True,
+    variants = [
+        variant(when = {"y.dtype": dtype.bf16}, configure = _glu_bf16),
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Phase K3: Hyper-Connection, PLE Gate & AdaLN Modulate (`hc_k3.cu`)
+# ---------------------------------------------------------------------------
+
+# 16. fused.hc_rmsnorm_f32
+def _hc_rmsnorm_f32(call, dev):
+    w = call.cols("streams")
+    if w <= 0:
+        return None
+    eps = call.attr("eps", 1e-6)
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_hc_rmsnorm_f32",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("streams"), OUT("y"), WINDOW, LIVE_ROWS, w, eps],
+    )
+
+kernel(
+    "fused.hc_rmsnorm_f32",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"streams.dtype": dtype.bf16}, configure = _hc_rmsnorm_f32),
+    ],
+)
+
+# 17. fused.hc_mix
+def _hc_mix_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    total = call.cols("normed")
+    if streams <= 0 or total % streams != 0:
+        return None
+    hidden = total // streams
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_hc_mix_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(hidden), 1, 1],
+        args = [IN("gates"), IN("normed"), OUT("y"), WINDOW, LIVE_ROWS, hidden, streams],
+    )
+
+kernel(
+    "fused.hc_mix",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"normed.dtype": dtype.bf16}, configure = _hc_mix_bf16),
+    ],
+)
+
+# 18. fused.hc_inject
+def _hc_inject_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.cols("o")
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_hc_inject_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(hidden * streams), 1, 1],
+        args = [IN("o"), IN("gates"), IN("hyper"), OUT("y"), WINDOW, LIVE_ROWS, hidden, streams],
+    )
+
+kernel(
+    "fused.hc_inject",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"o.dtype": dtype.bf16}, configure = _hc_inject_bf16),
+    ],
+)
+
+# 19. fused.ple_gate
+def _ple_gate_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.attr("hidden", call.cols("value"))
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_ple_gate_bf16",
+        grid = [call.bucket_rows, streams, 1],
+        block = [_block_for(hidden), 1, 1],
+        args = [IN("key"), IN("query"), IN("value"), OUT("y"), WINDOW, LIVE_ROWS, hidden, streams],
+    )
+
+kernel(
+    "fused.ple_gate",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"value.dtype": dtype.bf16}, configure = _ple_gate_bf16),
+    ],
+)
+
+# 20. fused.modulate
+def _modulate_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    form_str = call.attr("form", "scale_shift")
+    form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
+    has_lanes = call.has("lane_of_row")
+    m_is_f32 = 1 if (call.has("m") and call.dtype("m") == dtype.f32) else 0
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_modulate_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [
+            IN("x"),
+            IN("m", offset = not has_lanes),
+            IN("lane_of_row") if has_lanes else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            w,
+            form,
+            m_is_f32,
+        ],
+    )
+
+kernel(
+    "fused.modulate",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _modulate_bf16),
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Tier-1 Direct Primitives (`elemwise.*`)
+# ---------------------------------------------------------------------------
+
+def _bf16_f16_f32(dt):
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    if dt == dtype.f32:
+        return "float"
+    return None
+
+def _elem_bytes(dt):
+    if dt == dtype.bf16 or dt == dtype.f16:
+        return 2
+    if dt == dtype.f32 or dt == dtype.i32 or dt == dtype.u32:
+        return 4
+    if dt == dtype.u8 or dt == dtype.i8 or dt == dtype.e4m3 or dt == dtype.e8m0:
+        return 1
+    if dt == dtype.i64:
+        return 8
+    return 0
+
+# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, last, yarn)
+def _elemwise_rope(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+        return None
+    mode = call.attr("mode", "")
+    rows = call.rows("q")
+    q_width = call.cols("q")
+    head_dim = call.attr("head_dim", 0)
+    if rows <= 0 or q_width <= 0 or head_dim <= 0 or q_width % head_dim != 0:
+        return None
+    if call.rows("positions") < rows:
+        return None
+    num_q_heads = q_width // head_dim
+    has_k = call.has("k")
+
+    if mode == "full":
+        if not has_k or call.dtype("k") != dtype.bf16:
+            return None
+        k_width = call.cols("k")
+        if k_width % head_dim != 0 or head_dim % 2 != 0:
+            return None
+        num_kv_heads = k_width // head_dim
+        half = head_dim // 2
+        if half <= 0:
+            return None
+        pairs = half if half <= 4096 else 0
+        per_block = 1 if half >= 256 else (256 // half)
+        total_heads = num_q_heads + num_kv_heads
+        if total_heads <= 0:
+            return None
+        interleaved = 1 if call.attr("interleaved", False) else 0
+        return launch(
+            source = "cuda/elemwise/rope.cu",
+            entry = "::pie::elemwise::rope_full<::pie::false_type::value, false>",
+            grid = [rows, (total_heads + per_block - 1) // per_block, 1],
+            block = [256, 1, 1],
+            smem = pairs * 8,
+            args = [
+                IN("q", offset = False),
+                IN("k", offset = False),
+                IN("positions", offset = False),
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                ATTR("theta"),
+                u32_val(interleaved),
+                pairs,
+                per_block,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                0,
+                0,
+                u64_val(0),
+                WINDOW,
+            ],
+        )
+
+    if mode == "partial":
+        rotary_dim = call.attr("rotary_dim", 0)
+        span = call.attr("span", 0)
+        if rotary_dim <= 0 or span <= 0:
+            return None
+        if has_k:
+            if call.dtype("k") != dtype.bf16 or call.cols("k") % head_dim != 0:
+                return None
+            num_kv_heads = call.cols("k") // head_dim
+            k_arg = IN("k", offset = False)
+        else:
+            num_kv_heads = 0
+            k_arg = IN("q", offset = False)
+        return launch(
+            source = "cuda/elemwise/rope.cu",
+            entry = "::pie::elemwise::rope_partial<::pie::bf16>",
+            grid = [rows, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("q", offset = False),
+                k_arg,
+                IN("positions", offset = False),
+                0,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                rotary_dim,
+                span,
+                ATTR("theta"),
+                WINDOW,
+            ],
+        )
+
+    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split":
+        if not has_k or call.dtype("k") != dtype.bf16:
+            return None
+        k_width = call.cols("k")
+        if k_width % head_dim != 0 or head_dim % 2 != 0:
+            return None
+        rotary_dim = call.attr("rotary_dim", 0)
+        if rotary_dim <= 0 or rotary_dim > head_dim:
+            return None
+        if call.cols("positions") != 3 or call.rows("positions") < rows:
+            return None
+        s0 = call.attr("s0", 0)
+        s1 = call.attr("s1", 0)
+        s2 = call.attr("s2", 0)
+        if s0 < 0 or s1 < 0 or s2 < 0 or (s0 + s1 + s2) > (head_dim // 2):
+            return None
+        num_kv_heads = k_width // head_dim
+        entry = (
+            "::pie::elemwise::rope_mrope<::pie::bf16>"
+            if mode == "mrope_interleaved"
+            else (
+                "::pie::elemwise::rope_mrope_split<::pie::bf16>"
+                if mode == "mrope_split"
+                else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
+            )
+        )
+        return launch(
+            source = "cuda/elemwise/rope.cu",
+            entry = entry,
+            grid = [rows, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("q", offset = False),
+                IN("k", offset = False),
+                IN("positions", offset = False),
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                rotary_dim,
+                ATTR("theta"),
+                s0,
+                s1,
+                s2,
+                WINDOW,
+            ],
+        )
+
+    if mode == "last":
+        if has_k:
+            return None
+        rotary_dim = call.attr("rotary_dim", 0)
+        if rotary_dim <= 0 or rotary_dim > head_dim:
+            return None
+        inverse = 1 if call.attr("inverse", False) else 0
+        interleaved = 1 if call.attr("interleaved", False) else 0
+        half = rotary_dim // 2
+        if (
+            call.tuning("rows_vec", True)
+            and half > 0
+            and half <= 256
+            and rotary_dim % 8 == 0
+            and head_dim % 8 == 0
+            and call.attr("aligned16", False)
+        ):
+            heads_per_block = 256 // (half // 4)
+            if heads_per_block < 1:
+                heads_per_block = 1
+            return launch(
+                source = "cuda/elemwise/rope.cu",
+                entry = "::pie::elemwise::rope_partial_last_vec",
+                grid = [rows, (num_q_heads + heads_per_block - 1) // heads_per_block, 1],
+                block = [256, 1, 1],
+                smem = half * 8,
+                programmatic = True,
+                args = [
+                    IN("q", offset = False),
+                    IN("positions", offset = False),
+                    num_q_heads,
+                    head_dim,
+                    rotary_dim,
+                    ATTR("theta"),
+                    u32_val(inverse),
+                    u32_val(interleaved),
+                    ATTR("factor"),
+                    ATTR("low_dim"),
+                    ATTR("high_dim"),
+                    heads_per_block,
+                    WINDOW,
+                ],
+            )
+        if half > 0 and half <= 256:
+            heads_per_block = 8
+            return launch(
+                source = "cuda/elemwise/rope.cu",
+                entry = "::pie::elemwise::rope_partial_last_spread",
+                grid = [rows, (num_q_heads + heads_per_block - 1) // heads_per_block, 1],
+                block = [256, 1, 1],
+                smem = half * 8,
+                args = [
+                    IN("q", offset = False),
+                    IN("positions", offset = False),
+                    num_q_heads,
+                    head_dim,
+                    rotary_dim,
+                    ATTR("theta"),
+                    u32_val(inverse),
+                    u32_val(interleaved),
+                    ATTR("factor"),
+                    ATTR("low_dim"),
+                    ATTR("high_dim"),
+                    heads_per_block,
+                    WINDOW,
+                ],
+            )
+        return launch(
+            source = "cuda/elemwise/rope.cu",
+            entry = "::pie::elemwise::rope_partial_last",
+            grid = [rows, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("q", offset = False),
+                IN("q", offset = False),
+                IN("positions", offset = False),
+                num_q_heads,
+                0,
+                head_dim,
+                rotary_dim,
+                ATTR("theta"),
+                u32_val(inverse),
+                u32_val(interleaved),
+                ATTR("factor"),
+                ATTR("low_dim"),
+                ATTR("high_dim"),
+                WINDOW,
+            ],
+        )
+
+    if mode == "yarn":
+        if not has_k or call.dtype("k") != dtype.bf16:
+            return None
+        k_width = call.cols("k")
+        if k_width % head_dim != 0 or head_dim % 2 != 0:
+            return None
+        num_kv_heads = k_width // head_dim
+        half = head_dim // 2
+        if half <= 0:
+            return None
+        pairs = half if half <= 4096 else 0
+        per_block = 1 if half >= 256 else (256 // half)
+        total_heads = num_q_heads + num_kv_heads
+        if total_heads <= 0:
+            return None
+        interleaved = 1 if call.attr("interleaved", False) else 0
+        return launch(
+            source = "cuda/elemwise/rope.cu",
+            entry = "::pie::elemwise::rope_yarn",
+            grid = [rows, (total_heads + per_block - 1) // per_block, 1],
+            block = [256, 1, 1],
+            smem = pairs * 8,
+            args = [
+                IN("q", offset = False),
+                IN("k", offset = False),
+                IN("positions", offset = False),
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                ATTR("theta"),
+                ATTR("factor"),
+                ATTR("low_dim"),
+                ATTR("high_dim"),
+                ATTR("attention_factor"),
+                u32_val(interleaved),
+                per_block,
+                pairs,
+                WINDOW,
+            ],
+        )
+
+    return None
+
+kernel(
+    "elemwise.rope",
+    target = "cuda",
+    stage = "pre",
+    ins = ["q", "k", "positions"],
+    outs = ["q_out", "k_out"],
+    attrs = [
+        "mode",
+        "head_dim",
+        "rotary_dim",
+        "span",
+        "theta",
+        "interleaved",
+        "inverse",
+        "s0",
+        "s1",
+        "s2",
+        "factor",
+        "low_dim",
+        "high_dim",
+        "attention_factor",
+        "aligned16",
+    ],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _elemwise_rope),
+    ],
+)
+
+# 22. elemwise.rope_axes
+def _elemwise_rope_axes(call, dev):
+    dt = call.dtype("x")
+    t = "::pie::bf16" if dt == dtype.bf16 else ("::pie::f16" if dt == dtype.f16 else None)
+    if t == None or call.dtype("y") != dt or call.dtype("positions") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    head_dim = call.attr("head_dim", 0)
+    rotary_dim = call.attr("rotary_dim", 0)
+    form = call.attr("form", -1)
+    if head_dim <= 0 or head_dim % 2 != 0:
+        return None
+    if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
+        return None
+    if width % head_dim != 0 or form < 0 or form > 3:
+        return None
+    heads = width // head_dim
+    axes = call.cols("positions")
+    if axes <= 0 or axes > 4 or call.rows("positions") < rows:
+        return None
+    dims = [
+        call.attr("d0", 0),
+        call.attr("d1", 0),
+        call.attr("d2", 0),
+        call.attr("d3", 0),
+    ]
+    if form == 3:
+        if rotary_dim != head_dim:
+            return None
+        span = 0
+        for a in range(axes):
+            if dims[a] != dims[0]:
+                return None
+            span = span + dims[a]
+        row_w = heads * rotary_dim
+        if span <= 0 or span > row_w or (row_w - span) % 2 != 0:
+            return None
+    else:
+        spanned = 0
+        for a in range(4):
+            if a >= axes:
+                if dims[a] != 0:
+                    return None
+            else:
+                if dims[a] <= 0 or dims[a] % 2 != 0:
+                    return None
+                spanned = spanned + dims[a]
+        if spanned != rotary_dim:
+            return None
+    return launch(
+        source = "cuda/elemwise/rope.cu",
+        entry = "::pie::elemwise::rope_axes<{}, {}>".format(t, form),
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("positions", offset = False),
+            OUT("y", offset = False),
+            axes,
+            dims[0],
+            dims[1],
+            dims[2],
+            dims[3],
+            ATTR("t0"),
+            ATTR("t1"),
+            ATTR("t2"),
+            ATTR("t3"),
+            rotary_dim,
+            head_dim,
+            heads,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "elemwise.rope_axes",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "positions"],
+    outs = ["y"],
+    attrs = [
+        "d0",
+        "d1",
+        "d2",
+        "d3",
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "form",
+        "rotary_dim",
+        "head_dim",
+    ],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _elemwise_rope_axes),
+        variant(when = {"x.dtype": dtype.f16}, configure = _elemwise_rope_axes),
+    ],
+)
+
+# 23. elemwise.relative_bucket_bias
+def _elemwise_relative_bucket_bias(call, dev):
+    dt = call.dtype("embedding")
+    t = "::pie::bf16" if dt == dtype.bf16 else ("float" if dt == dtype.f32 else None)
+    if t == None or call.dtype("y") != dtype.f32:
+        return None
+    heads = call.rows("y")
+    max_len = call.attr("max_len", 0)
+    num_buckets = call.attr("num_buckets", 0)
+    bidirectional = 1 if call.attr("bidirectional", False) else 0
+    if heads <= 0 or max_len <= 0 or num_buckets <= 0:
+        return None
+    span = 2 * max_len - 1
+    if call.cols("y") != span:
+        return None
+    emb_rows = call.rows("embedding")
+    emb_stride = call.cols("embedding")
+    if emb_rows < num_buckets or emb_stride < heads:
+        return None
+    if heads > 2147483647 // span:
+        return None
+    cells = heads * span
+    return launch(
+        source = "cuda/elemwise/posenc.cu",
+        entry = "::pie::elemwise::relative_bucket_bias<{}>".format(t),
+        grid = [(cells + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("embedding", offset = False),
+            OUT("y", offset = False),
+            heads,
+            span,
+            max_len,
+            emb_stride,
+            num_buckets,
+            bidirectional,
+            ATTR("log_ratio"),
+        ],
+    )
+
+kernel(
+    "elemwise.relative_bucket_bias",
+    target = "cuda",
+    stage = "pre",
+    ins = ["embedding"],
+    outs = ["y"],
+    attrs = ["max_len", "num_buckets", "bidirectional", "log_ratio"],
+    variants = [
+        variant(when = {"embedding.dtype": dtype.bf16}, configure = _elemwise_relative_bucket_bias),
+        variant(when = {"embedding.dtype": dtype.f32}, configure = _elemwise_relative_bucket_bias),
+    ],
+)
+
+# 24. elemwise.unary
+def _elemwise_unary(call, dev):
+    dt = call.dtype("x")
+    t = _bf16_f16_f32(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") < rows or call.cols("x") != width:
+        return None
+    if rows > 2147483647 // width:
+        return None
+    n = rows * width
+    blocks = (n + 255) // 256
+    op = call.attr("op", "")
+    if op == "gelu_tanh":
+        fan = call.attr("fan", 1)
+        if fan <= 0:
+            return None
+        return launch(
+            source = "cuda/linear/glu.cu",
+            entry = "::pie::linear::act<{}, false>".format(t),
+            grid = [blocks, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("x", offset = False),
+                OUT("y", offset = False),
+                u64_val(n),
+                u32_val(width),
+                u32_val(fan),
+                WINDOW,
+            ],
+        )
+    act = -1
+    if op == "silu":
+        act = 0
+    elif op == "tanh":
+        act = 1
+    elif op == "sqrt":
+        act = 2
+    elif op == "gelu_erf":
+        act = 3
+    else:
+        return None
+    return launch(
+        source = "cuda/elemwise/pointwise.cu",
+        entry = "::pie::elemwise::activation<{}, {}>".format(t, act),
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("y", offset = False),
+            u64_val(n),
+            u32_val(width),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "elemwise.unary",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["op", "fan"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _elemwise_unary),
+        variant(when = {"x.dtype": dtype.f16}, configure = _elemwise_unary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _elemwise_unary),
+    ],
+)
+
+# 25. elemwise.binary
+def _elemwise_binary(call, dev):
+    dt = call.dtype("x")
+    t = _bf16_f16_f32(dt)
+    if t == None or call.dtype("y") != dt or call.dtype("z") != dt:
+        return None
+    rows = call.rows("z")
+    width = call.cols("z")
+    if rows <= 0 or width <= 0:
+        return None
+    if call.rows("x") != rows or call.cols("x") != width or call.rows("y") != rows or call.cols("y") != width:
+        return None
+    if rows > 2147483647 // width:
+        return None
+    op = call.attr("op", "")
+    op_id = -1
+    if op == "add":
+        op_id = 0
+    elif op == "mul":
+        op_id = 1
+    elif op == "div":
+        op_id = 2
+    elif op == "mod":
+        op_id = 3
+    else:
+        return None
+    n = rows * width
+    return launch(
+        source = "cuda/elemwise/pointwise.cu",
+        entry = "::pie::elemwise::binary<{}, {}>".format(t, op_id),
+        grid = [(n + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("y", offset = False),
+            OUT("z", offset = False),
+            u64_val(n),
+            u32_val(width),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "elemwise.binary",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "y"],
+    outs = ["z"],
+    attrs = ["op"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _elemwise_binary),
+        variant(when = {"x.dtype": dtype.f16}, configure = _elemwise_binary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _elemwise_binary),
+    ],
+)
+
+# 26. elemwise.cast
+def _elemwise_cast(call, dev):
+    src_dt = call.dtype("x")
+    dst_dt = call.dtype("y")
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    if src_dt == dst_dt:
+        elem = _elem_bytes(src_dt)
+        if elem <= 0 or width > 2147483647 // elem:
+            return None
+        width_bytes = width * elem
+        wide = 1 if (width_bytes % 16 == 0 and call.attr("aligned16", False)) else 0
+        per = (width_bytes // 16) if wide else width_bytes
+        if per <= 0 or rows > 2147483647 // per:
+            return None
+        threads = rows * per
+        return launch(
+            source = "cuda/gather/rows.cu",
+            entry = "::pie::gather::concat_cols",
+            grid = [(threads + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("x", offset = False),
+                OUT("y", offset = False),
+                u32_val(rows),
+                u32_val(width_bytes),
+                u32_val(width_bytes),
+                u32_val(0),
+                u32_val(wide),
+            ],
+        )
+    if src_dt == dtype.f32 and (dst_dt == dtype.bf16 or dst_dt == dtype.f16):
+        if rows > 2147483647 // width:
+            return None
+        n = rows * width
+        t = "::pie::bf16" if dst_dt == dtype.bf16 else "::pie::f16"
+        return launch(
+            source = "cuda/linear/cast.cu",
+            entry = "::pie::linear::cast_f32_to<{}>".format(t),
+            grid = [(n + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("x", offset = False),
+                OUT("y", offset = False),
+                u64_val(n),
+            ],
+        )
+    return None
+
+kernel(
+    "elemwise.cast",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.f16}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.f32}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.i32}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.u32}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.u8}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.i8}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.e4m3}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.e8m0}, configure = _elemwise_cast),
+        variant(when = {"x.dtype": dtype.i64}, configure = _elemwise_cast),
+    ],
+)
+
+# fused.l2_clip (Inkling 2's query, key and relative-feature clips)
+def _l2_clip_bf16(call, dev):
+    w = call.cols("x")
+    hd = call.attr("head_dim")
+    threshold = call.attr("threshold")
+    if hd == None or threshold == None or hd <= 0 or w % hd != 0:
+        return None
+    scaled = call.has("scale")
+    if scaled and call.dtype("scale") != dtype.bf16:
+        return None
+    return launch(
+        source = "inkling.cu",
+        entry = "pie_l2_clip_bf16",
+        grid = [call.bucket_rows, w // hd, 1],
+        block = [32, 1, 1],
+        args = [IN("x"), IN("scale", offset = False) if scaled else IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, hd, threshold, 1 if scaled else 0],
+    )
+
+kernel(
+    "fused.l2_clip",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _l2_clip_bf16)],
+)
+
+# fused.message_mix (Inkling 2's loop message gate)
+def _message_mix(call, dev):
+    w = call.cols("h")
+    if w <= 0 or call.dtype("forget") != dtype.bf16 or call.dtype("gain") != dtype.bf16:
+        return None
+    return launch(
+        source = "inkling.cu",
+        entry = "pie_message_mix",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("h"), IN("m"), IN("forget"), IN("gain"), OUT("y"), WINDOW, LIVE_ROWS, w],
+    )
+
+kernel(
+    "fused.message_mix",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"h.dtype": dtype.bf16}, configure = _message_mix)],
+)
+
+# ---------------------------------------------------------------------------
+# Step 4: Hyper-Connections, NormGate & NormRoPE Covers
+# ---------------------------------------------------------------------------
+
+def _a(call, name, idx_s, default):
+    v = call.attr(name)
+    if v != None:
+        return v
+    v = call.attr(idx_s)
+    if v != None:
+        return v
+    v = call.attr("attr" + idx_s)
+    if v != None:
+        return v
+    return default
+
+def _cdiv(a, b):
+    return (a + b - 1) // b
+
+def _is_pow2(n):
+    return n > 0 and (n & (n - 1)) == 0
+
+def _log2(x):
+    e = 0.0
+    v = x * 1.0
+    for _ in range(64):
+        if v >= 2.0:
+            v = v * 0.5
+            e = e + 1.0
+        elif v < 1.0:
+            v = v * 2.0
+            e = e - 1.0
+        else:
+            break
+    y = (v - 1.0) / (v + 1.0)
+    y2 = y * y
+    ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
+    return e + ln_v / 0.6931471805599453
+
+def _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, beta_fast, beta_slow, orig_max_pos):
+    if yarn_factor == None or yarn_factor <= 1.0:
+        return (1.0, 0.0, 0.0)
+    if beta_fast == None or beta_slow == None or orig_max_pos == None or orig_max_pos <= 0 or theta <= 1.0:
+        return None
+    ln2 = 0.6931471805599453
+    two_pi = 6.283185307179586
+    ln_theta = _log2(theta) * ln2
+    c_fast = rotary_dim * (_log2(orig_max_pos / (beta_fast * two_pi)) * ln2) / (2.0 * ln_theta)
+    c_slow = rotary_dim * (_log2(orig_max_pos / (beta_slow * two_pi)) * ln2) / (2.0 * ln_theta)
+    fl = int(c_fast)
+    if c_fast < fl:
+        fl = fl - 1
+    low = float(fl)
+    if low < 0.0:
+        low = 0.0
+    ce = int(c_slow)
+    if c_slow > ce:
+        ce = ce + 1
+    high = float(ce)
+    max_pair = float(rotary_dim // 2 - 1)
+    if high > max_pair:
+        high = max_pair
+    if high < low:
+        high = low
+    return (float(yarn_factor), low, high)
+
+def _hc_ty(dt):
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    return None
+
+# 1. fused.hc_gates (`elemwise/hc.cu` — `hc_gates_split`, `hc_gates_warp`, `hc_gates`)
+def _fused_hc_gates(call, dev):
+    dt = call.dtype("streams")
+    t = _hc_ty(dt)
+    if t == None or call.dtype("mixes") != dtype.f32 or call.dtype("x") != dt:
+        return None
+    independent = _a(call, "independent", "0", False)
+    comb = not independent
+    streams = _a(call, "streams", "1", 0)
+    gate_eps = _a(call, "gate_eps", "2", 1e-6)
+    alpha = _a(call, "alpha", "3", 2.0)
+    sinkhorn = _a(call, "sinkhorn", "4", 20)
+    rows = call.bucket_rows
+    hidden = call.cols("x")
+    wide = call.cols("streams")
+    if rows <= 0 or hidden <= 0 or streams <= 0 or streams > 8 or wide != streams * hidden:
+        return None
+    mix_hc = (2 * streams + streams * streams) if comb else (2 * streams)
+    if call.cols("mixes") != mix_hc:
+        return None
+    if comb and streams * streams <= 32:
+        sms = dev.sm_count if dev.sm_count > 0 else 132
+        want = 2 * sms
+        vec8 = call.tuning("hc_tile", False) and (hidden % 8 == 0)
+        columns = hidden // 8 if vec8 else hidden
+        slices = min(max(_cdiv(want, rows), 1), max(_cdiv(columns, 256), 1))
+        entry = (
+            "::pie::elemwise::hc_gates_split<{}, 256>".format(t)
+            if vec8
+            else "::pie::elemwise::hc_gates_warp<{}, 256>".format(t)
+        )
+        grid_y = (slices + 1) if vec8 else slices
+        return launch(
+            source = "cuda/elemwise/hc.cu",
+            entry = entry,
+            grid = [rows, grid_y, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("mixes", offset = False),
+                IN("scale", offset = False),
+                IN("base", offset = False),
+                IN("streams", offset = False),
+                OUT("post", offset = False),
+                OUT("comb", offset = False),
+                OUT("x", offset = False),
+                i32_val(streams),
+                i32_val(hidden),
+                f32_val(gate_eps),
+                f32_val(alpha),
+                i32_val(sinkhorn),
+                WINDOW,
+            ],
+        )
+    return launch(
+        source = "cuda/elemwise/hc.cu",
+        entry = "::pie::elemwise::hc_gates<{}, 256>".format(t),
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("mixes", offset = False),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams", offset = False),
+            OUT("post", offset = False),
+            OUT("comb", offset = False),
+            OUT("x", offset = False),
+            i32_val(streams),
+            i32_val(hidden),
+            f32_val(gate_eps),
+            f32_val(alpha),
+            i32_val(sinkhorn),
+            u32_val(1 if comb else 0),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.hc_gates",
+    target = "cuda",
+    stage = "pre",
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["x", "post", "comb"],
+    variants = [
+        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_gates),
+        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_gates),
+    ],
+)
+
+# 2. fused.hc_gates_norm (`elemwise/hc.cu::hc_gates_norm`)
+def _fused_hc_gates_norm(call, dev):
+    dt = call.dtype("streams")
+    t = _hc_ty(dt)
+    if t == None or call.dtype("mixes") != dtype.f32 or call.dtype("weight") != dt or call.dtype("y") != dt:
+        return None
+    streams = _a(call, "streams", "0", 0)
+    gate_eps = _a(call, "gate_eps", "1", 1e-6)
+    alpha = _a(call, "alpha", "2", 2.0)
+    sinkhorn = _a(call, "sinkhorn", "3", 20)
+    norm_eps = _a(call, "norm_eps", "4", 1e-5)
+    rows = call.bucket_rows
+    hidden = call.cols("y")
+    wide = call.cols("streams")
+    if rows <= 0 or hidden <= 0 or hidden % 256 != 0:
+        return None
+    per = hidden // 256
+    if per < 1 or per > 16 or streams <= 0 or streams * streams > 32:
+        return None
+    if wide != streams * hidden or call.cols("mixes") != 2 * streams + streams * streams:
+        return None
+    threads = 1024 if hidden % 1024 == 0 else 256
+    return launch(
+        source = "cuda/elemwise/hc.cu",
+        entry = "::pie::elemwise::hc_gates_norm<{}, {}, false, {}, false>".format(t, per, threads),
+        grid = [rows, 2, 1],
+        block = [threads, 1, 1],
+        programmatic = call.tuning("pdl", False),
+        args = [
+            IN("mixes", offset = False),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams", offset = False),
+            OUT("post", offset = False),
+            OUT("comb", offset = False),
+            IN("weight", offset = False),
+            OUT("y", offset = False),
+            i32_val(streams),
+            f32_val(gate_eps),
+            f32_val(alpha),
+            i32_val(sinkhorn),
+            f32_val(norm_eps),
+            i32_val(1),
+            i32_val(wide),
+            f32_val(0.0),
+            NULL_PTR,
+            NULL_PTR,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.hc_gates_norm",
+    target = "cuda",
+    stage = "pre",
+    ins = ["mixes", "streams", "scale", "base", "weight"],
+    outs = ["post", "comb", "y"],
+    variants = [
+        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_gates_norm),
+        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_gates_norm),
+    ],
+)
+
+# 3. fused.hc_fold (`elemwise/hc.cu` — `hc_fold_rows4`, `hc_fold_vec8`, `hc_fold`)
+def _fused_hc_fold(call, dev):
+    dt = call.dtype("x")
+    t = _hc_ty(dt)
+    if t == None or call.dtype("streams") != dt or call.dtype("y") != dt:
+        return None
+    if call.dtype("post_mix") != dtype.f32 or call.dtype("comb_mix") != dtype.f32:
+        return None
+    rows = call.bucket_rows
+    hidden = call.cols("x")
+    wide = call.cols("streams")
+    if rows <= 0 or hidden <= 0 or wide <= 0 or wide % hidden != 0 or call.cols("y") != wide:
+        return None
+    fan = wide // hidden
+    if fan < 1 or fan > 8:
+        return None
+    if call.tuning("hc_mma", False) and rows >= 128 and fan == 4 and hidden % 8 == 0:
+        return launch(
+            source = "cuda/elemwise/hc.cu",
+            entry = "::pie::elemwise::hc_fold_rows4<{}>".format(t),
+            grid = [rows, 1, 1],
+            block = [128, 1, 1],
+            args = [
+                IN("x", offset = False),
+                IN("streams", offset = False),
+                IN("post_mix", offset = False),
+                IN("comb_mix", offset = False),
+                OUT("y", offset = False),
+                i32_val(rows),
+                i32_val(hidden),
+                WINDOW,
+            ],
+        )
+    vec8 = call.tuning("hc_tile", False) and hidden % 8 == 0
+    width = hidden // 8 if vec8 else hidden
+    lanes = rows * width
+    entry = "::pie::elemwise::hc_fold_vec8<{}>".format(t) if vec8 else "::pie::elemwise::hc_fold<{}>".format(t)
+    return launch(
+        source = "cuda/elemwise/hc.cu",
+        entry = entry,
+        grid = [_cdiv(lanes, 256), 1, 1],
+        block = [256, 1, 1],
+        programmatic = call.tuning("pdl", False) and vec8,
+        args = [
+            IN("x", offset = False),
+            IN("streams", offset = False),
+            IN("post_mix", offset = False),
+            IN("comb_mix", offset = False),
+            OUT("y", offset = False),
+            i32_val(rows),
+            i32_val(fan),
+            i32_val(hidden),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.hc_fold",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "streams", "post_mix", "comb_mix"],
+    outs = ["y"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_hc_fold),
+        variant(when = {"x.dtype": dtype.f16}, configure = _fused_hc_fold),
+    ],
+)
+
+# 4. fused.hc_collapse (`elemwise/hc.cu::hc_head_postprocess`)
+def _fused_hc_collapse(call, dev):
+    dt = call.dtype("streams")
+    t = _hc_ty(dt)
+    if t == None or call.dtype("mixes") != dtype.f32 or call.dtype("y") != dt:
+        return None
+    streams = _a(call, "streams", "0", 0)
+    hc_eps = _a(call, "hc_eps", "1", 1e-6)
+    rows = call.bucket_rows
+    hidden = call.cols("y")
+    wide = call.cols("streams")
+    if rows <= 0 or hidden <= 0 or streams <= 0 or streams > 8 or wide != streams * hidden:
+        return None
+    if call.cols("mixes") != streams:
+        return None
+    return launch(
+        source = "cuda/elemwise/hc.cu",
+        entry = "::pie::elemwise::hc_head_postprocess<{}, 256>".format(t),
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("mixes", offset = False),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams", offset = False),
+            OUT("y", offset = False),
+            i32_val(streams),
+            i32_val(hidden),
+            f32_val(hc_eps),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.hc_collapse",
+    target = "cuda",
+    stage = "pre",
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["y"],
+    variants = [
+        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_collapse),
+        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_collapse),
+    ],
+)
+
+# 5. fused.hc_prenorm_project (`elemwise/hc_project.cu` — tile + MMA + fold)
+def _hc_prenorm_fold_pass(partial_arg, mix_hc, rows, slices, fan, eps):
+    if slices <= 4:
+        return launch(
+            source = "cuda/elemwise/hc_project.cu",
+            entry = "::pie::elemwise::hc_prenorm_project_fold_rows",
+            grid = [_cdiv(rows, 256), 1, 1],
+            block = [256, 1, 1],
+            args = [
+                partial_arg,
+                OUT("mixes", offset = False),
+                i32_val(mix_hc),
+                i32_val(rows),
+                i32_val(slices),
+                i32_val(fan),
+                f32_val(eps),
+                WINDOW,
+            ],
+        )
+    return launch(
+        source = "cuda/elemwise/hc_project.cu",
+        entry = "::pie::elemwise::hc_prenorm_project_fold",
+        grid = [_cdiv(rows * mix_hc, 8), 1, 1],
+        block = [256, 1, 1],
+        args = [
+            partial_arg,
+            OUT("mixes", offset = False),
+            i32_val(mix_hc),
+            i32_val(rows),
+            i32_val(slices),
+            i32_val(fan),
+            f32_val(eps),
+            WINDOW,
+        ],
+    )
+
+def _fused_hc_prenorm_project(call, dev):
+    if call.dtype("weight") != dtype.f32 or call.dtype("mixes") != dtype.f32:
+        return None
+    eps = _a(call, "eps", "0", 1e-6)
+    streams = _a(call, "streams", "1", 0)
+    rows = call.bucket_rows
+    fan = call.cols("streams")
+    mix_hc = call.cols("mixes")
+    if rows <= 0 or fan <= 0 or fan % 64 != 0 or call.cols("weight") != fan:
+        return None
+    if mix_hc <= 0 or mix_hc > 24 or streams <= 0 or streams > 8:
+        return None
+    sms = dev.sm_count if dev.sm_count > 0 else 132
+    wide = rows >= 128
+
+    if wide and call.tuning("hc_mma", False):
+        split_bytes = _cdiv(48 * fan * 2, 16) * 16
+        p0 = launch(
+            source = "cuda/elemwise/hc_project.cu",
+            entry = "::pie::elemwise::hc_fn_split",
+            grid = [_cdiv(24 * fan, 4 * 256), 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("weight", offset = False),
+                SCRATCH,
+                i32_val(fan),
+                i32_val(mix_hc),
+            ],
+        )
+        row_blocks = _cdiv(rows, 256)
+        want = 4 * sms
+        slices = min(min(max(_cdiv(want, row_blocks), 1), max(fan // 1024, 1)), max(65536 // rows, 1))
+        slice_k = _cdiv(_cdiv(fan, slices), 64) * 64
+        slices = _cdiv(fan, slice_k)
+        out_arg = SCRATCH_AT(split_bytes) if slices > 1 else OUT("mixes", offset = False)
+        smem = 2 * (256 + 48) * (64 + 8) * 2
+        p1 = launch(
+            source = "cuda/elemwise/hc_project.cu",
+            entry = "::pie::elemwise::hc_prenorm_project_mma_t<2, 8>",
+            grid = [row_blocks, slices, 1],
+            block = [128, 1, 1],
+            smem = smem,
+            args = [
+                IN("streams", offset = False),
+                SCRATCH,
+                out_arg,
+                i32_val(fan),
+                i32_val(mix_hc),
+                i32_val(rows),
+                i32_val(slice_k),
+                f32_val(eps),
+                WINDOW,
+            ],
+        )
+        if slices == 1:
+            return plan(passes = [p0, p1], scratch_bytes = split_bytes)
+        partial_bytes = slices * rows * (mix_hc + 1) * 4
+        p2 = _hc_prenorm_fold_pass(SCRATCH_AT(split_bytes), mix_hc, rows, slices, fan, eps)
+        return plan(passes = [p0, p1, p2], scratch_bytes = split_bytes + partial_bytes)
+
+    floor = 512 if wide else (128 if rows <= 32 else 256)
+    br = 64 if wide else 32
+    kg = 4 if wide else 8
+    kt = 64
+    stages = 2
+    row_blocks = _cdiv(rows, br)
+    want = 2 * sms
+    slices = min(min(max(_cdiv(want, row_blocks), 1), max(fan // floor, 1)), max(8192 // rows, 1))
+    slice_k = _cdiv(_cdiv(fan, slices), kt) * kt
+    slices = _cdiv(fan, slice_k)
+    tiles_smem = stages * (br * (kt + 8) * 2 + 24 * (kt + 4) * 4)
+    fold_smem = (kg - 1) * br * (24 + 4) * 4
+    smem = tiles_smem if tiles_smem >= fold_smem else fold_smem
+    out_arg = SCRATCH if slices > 1 else OUT("mixes", offset = False)
+    p1 = launch(
+        source = "cuda/elemwise/hc_project.cu",
+        entry = "::pie::elemwise::hc_prenorm_project_tile<{}, {}, {}, {}>".format(br, kg, kt, stages),
+        grid = [row_blocks, slices, 1],
+        block = [br * kg, 1, 1],
+        smem = smem,
+        programmatic = call.tuning("pdl", False),
+        args = [
+            IN("streams", offset = False),
+            IN("weight", offset = False),
+            out_arg,
+            i32_val(fan),
+            i32_val(mix_hc),
+            i32_val(rows),
+            i32_val(slice_k),
+            f32_val(eps),
+            WINDOW,
+        ],
+    )
+    if slices == 1:
+        return p1
+    p2 = _hc_prenorm_fold_pass(SCRATCH, mix_hc, rows, slices, fan, eps)
+    return plan(passes = [p1, p2], scratch_bytes = slices * rows * (mix_hc + 1) * 4)
+
+kernel(
+    "fused.hc_prenorm_project",
+    target = "cuda",
+    stage = "pre",
+    ins = ["streams", "weight"],
+    outs = ["mixes"],
+    variants = [
+        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_prenorm_project),
+    ],
+)
+
+# 6. fused.hc_pre (`hc_project.cu` tile + `hc.cu::hc_gates_norm` via SCRATCH, decode rows < 128)
+def _fused_hc_pre(call, dev):
+    if call.dtype("plane") != dtype.f32 or call.dtype("weight") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    mix_eps = _a(call, "mix_eps", "0", 1e-6)
+    streams = _a(call, "streams", "1", 0)
+    gate_eps = _a(call, "gate_eps", "2", 1e-6)
+    alpha = _a(call, "alpha", "3", 2.0)
+    sinkhorn = _a(call, "sinkhorn", "4", 20)
+    norm_eps = _a(call, "norm_eps", "5", 1e-5)
+    rows = call.bucket_rows
+    if rows <= 0 or rows >= 128:
+        return None
+    hidden = call.cols("y")
+    fan = call.cols("streams")
+    if hidden <= 0 or hidden % 256 != 0:
+        return None
+    per = hidden // 256
+    if per < 1 or per > 16 or streams <= 0 or streams * streams > 32:
+        return None
+    if fan != streams * hidden or fan % 64 != 0 or call.cols("plane") != fan:
+        return None
+    mix_hc = 2 * streams + streams * streams
+    if mix_hc > 24:
+        return None
+    sms = dev.sm_count if dev.sm_count > 0 else 132
+    floor = 128 if rows <= 32 else 256
+    br = 32
+    kg = 8
+    kt = 64
+    stages = 2
+    row_blocks = _cdiv(rows, br)
+    want = 2 * sms
+    slices = min(min(max(_cdiv(want, row_blocks), 1), max(fan // floor, 1)), max(8192 // rows, 1))
+    slice_k = _cdiv(_cdiv(fan, slices), kt) * kt
+    slices = _cdiv(fan, slice_k)
+    tiles_smem = stages * (br * (kt + 8) * 2 + 24 * (kt + 4) * 4)
+    fold_smem = (kg - 1) * br * (24 + 4) * 4
+    smem = tiles_smem if tiles_smem >= fold_smem else fold_smem
+    pdl_on = call.tuning("pdl", False)
+    p1 = launch(
+        source = "cuda/elemwise/hc_project.cu",
+        entry = "::pie::elemwise::hc_prenorm_project_tile<32, 8, 64, 2>",
+        grid = [row_blocks, slices, 1],
+        block = [256, 1, 1],
+        smem = smem,
+        programmatic = pdl_on,
+        args = [
+            IN("streams", offset = False),
+            IN("plane", offset = False),
+            SCRATCH,
+            i32_val(fan),
+            i32_val(mix_hc),
+            i32_val(rows),
+            i32_val(slice_k),
+            f32_val(mix_eps),
+            WINDOW,
+        ],
+    )
+    threads = 1024 if hidden % 1024 == 0 else 256
+    partial_s = "true" if slices > 1 else "false"
+    p2 = launch(
+        source = "cuda/elemwise/hc.cu",
+        entry = "::pie::elemwise::hc_gates_norm<::pie::bf16, {}, {}, {}, false>".format(per, partial_s, threads),
+        grid = [rows, 2, 1],
+        block = [threads, 1, 1],
+        programmatic = pdl_on,
+        args = [
+            SCRATCH,
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams", offset = False),
+            OUT("post", offset = False),
+            OUT("comb", offset = False),
+            IN("weight", offset = False),
+            OUT("y", offset = False),
+            i32_val(streams),
+            f32_val(gate_eps),
+            f32_val(alpha),
+            i32_val(sinkhorn),
+            f32_val(norm_eps),
+            i32_val(slices),
+            i32_val(fan),
+            f32_val(mix_eps if slices > 1 else 0.0),
+            NULL_PTR,
+            NULL_PTR,
+            WINDOW,
+        ],
+    )
+    scratch_bytes = (
+        slices * rows * (mix_hc + 1) * 4
+        if slices > 1
+        else max(rows, call.rows("streams")) * mix_hc * 4
+    )
+    return plan(passes = [p1, p2], scratch_bytes = scratch_bytes)
+
+kernel(
+    "fused.hc_pre",
+    target = "cuda",
+    stage = "pre",
+    ins = ["streams", "plane", "scale", "base", "weight"],
+    outs = ["post", "comb", "y"],
+    variants = [
+        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_pre),
+    ],
+)
+
+# 6b. fused.hc_fold_pre (`elemwise/hc_sm100.cu::pie_hc_fold_pre_tc5` — SM100 6-TMA + ZEROED_SCRATCH + PDL)
+def _fused_hc_fold_pre(call, dev):
+    if not dev.tcgen05:
+        return None
+    if (
+        call.dtype("x") != dtype.bf16
+        or call.dtype("residual") != dtype.bf16
+        or call.dtype("folded") != dtype.bf16
+        or call.dtype("weight") != dtype.bf16
+        or call.dtype("y") != dtype.bf16
+        or call.dtype("post_in") != dtype.f32
+        or call.dtype("comb_in") != dtype.f32
+        or call.dtype("plane") != dtype.f32
+    ):
+        return None
+    mix_eps = _a(call, "mix_eps", "0", 1e-6)
+    streams = _a(call, "streams", "1", 0)
+    gate_eps = _a(call, "gate_eps", "2", 1e-6)
+    alpha = _a(call, "alpha", "3", 2.0)
+    sinkhorn = _a(call, "sinkhorn", "4", 20)
+    norm_eps = _a(call, "norm_eps", "5", 1e-5)
+    rows = call.bucket_rows
+    mega_from = call.tuning("hc_mega_from", 43)
+    mega_until = call.tuning("hc_mega_until", 1120)
+    if rows <= 0 or mega_until <= 0 or rows < mega_from or rows > mega_until:
+        return None
+    hidden = call.cols("y")
+    if streams != 4 or hidden <= 0 or hidden % 1024 != 0:
+        return None
+    wide = 4 * hidden
+    if (
+        call.cols("x") != hidden
+        or call.cols("residual") != wide
+        or call.cols("folded") != wide
+        or call.cols("post_in") != 4
+        or call.cols("comb_in") != 16
+        or call.rows("plane") != 24
+        or call.cols("plane") != wide
+        or call.rows("weight") * call.cols("weight") != hidden
+    ):
+        return None
+    mega_smem = 3 * (32768 + 8192 + 12288 + 12288) + 2 * 10240 + 8192 + 1024
+    if dev.max_smem_optin < mega_smem:
+        return None
+    sms = dev.sm_count if dev.sm_count > 0 else 148
+    blocks = _cdiv(rows, 128)
+    most = min(max(hidden // 32 // 2, 1), 64)
+    splits = min(max(_cdiv(4 * sms, blocks), 1), most)
+    grid = min(max(blocks * splits, rows), sms)
+    part_bytes = blocks * splits * 128 * 32 * 4
+    maps_bytes = grid * 5 * 128
+    scratch_bytes = part_bytes + maps_bytes
+    zeroed_bytes = (8 + blocks) * 4
+
+    map_fn = TMA_MAP("plane", 0, [hidden, 24, 4], [32, 24, 4], [4 * hidden * 4, hidden * 4], dtype.f32, 0)
+    map_x = TMA_MAP("x", 0, [hidden, rows], [32, 128], [hidden * 2], dtype.bf16, 64)
+    map_res = TMA_MAP("residual", 0, [hidden, rows, 4], [32, 128, 4], [4 * hidden * 2, hidden * 2], dtype.bf16, 64)
+    map_out = TMA_MAP("folded", 0, [hidden, rows, 4], [32, 128, 4], [4 * hidden * 2, hidden * 2], dtype.bf16, 64)
+    map_post = TMA_MAP("post_in", 0, [4, rows], [4, 128], [4 * 4], dtype.f32, 0)
+    map_comb = TMA_MAP("comb_in", 0, [16, rows], [16, 128], [16 * 4], dtype.f32, 0)
+
+    return launch(
+        source = "cuda/elemwise/hc_sm100.cu",
+        entry = "::pie::elemwise::pie_hc_fold_pre_tc5<{}, false>".format(hidden),
+        grid = [grid, 1, 1],
+        block = [480, 1, 1],
+        smem = mega_smem,
+        max_dynamic_smem = mega_smem,
+        arch_accelerated = True,
+        programmatic = call.tuning("pdl", False),
+        scratch_bytes = scratch_bytes,
+        zeroed_bytes = zeroed_bytes,
+        args = [
+            map_fn,
+            map_x,
+            map_res,
+            map_out,
+            map_post,
+            map_comb,
+            IN("x", offset = False),
+            IN("residual", offset = False),
+            IN("post_in", offset = False),
+            IN("comb_in", offset = False),
+            OUT("folded", offset = False),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            OUT("post", offset = False),
+            OUT("comb", offset = False),
+            IN("weight", offset = False),
+            OUT("y", offset = False),
+            NULL_PTR,
+            NULL_PTR,
+            SCRATCH,
+            ZEROED_SCRATCH,
+            SCRATCH_AT(part_bytes),
+            WINDOW,
+            i32_val(rows),
+            i32_val(splits),
+            i32_val(sinkhorn),
+            f32_val(mix_eps),
+            f32_val(gate_eps),
+            f32_val(alpha),
+            f32_val(norm_eps),
+        ],
+    )
+
+kernel(
+    "fused.hc_fold_pre",
+    target = "cuda",
+    stage = "post_anchor",
+    ins = ["x", "residual", "post_in", "comb_in", "plane", "scale", "base", "weight"],
+    outs = ["folded", "post", "comb", "y"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_hc_fold_pre),
+    ],
+)
+
+# 7. fused.norm_gate (`elemwise/modulate.cu` — `norm_gate_rows` + `norm_gate`)
+def _fused_norm_gate(call, dev):
+    dt = call.dtype("x")
+    t = _hc_ty(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    has_res = call.has("res")
+    has_gate = call.has("gate")
+    if has_res != has_gate:
+        return None
+    if has_gate and call.dtype("gate") != dtype.f32:
+        return None
+    has_scale = call.has("scale")
+    has_next = call.has("next_weight") and call.has("z")
+    eps = _a(call, "eps", "0", 1e-6)
+    temperature = _a(call, "temperature", "1", 1.0)
+    next_eps_v = _a(call, "next_eps", "2", 0.0)
+    next_eps = next_eps_v if next_eps_v != None else 0.0
+    next_plus_one = _a(call, "next_plus_one", "3", False)
+    width = call.cols("y")
+    if width <= 0 or width % 8 != 0:
+        return None
+    threads = width // 8
+    if (not _is_pow2(threads)) or threads < 32 or threads > 1024:
+        return None
+    fan = call.fan
+    rows = call.bucket_rows * fan
+    if rows <= 0:
+        return None
+    tail_s = "true" if has_next else "false"
+    scale_arg = IN("scale", offset = False) if has_scale else NULL_PTR
+    res_arg = IN("res", offset = False) if has_res else NULL_PTR
+    gate_arg = IN("gate", offset = False) if has_gate else NULL_PTR
+    next_w_arg = IN("next_weight", offset = False) if has_next else NULL_PTR
+    z_arg = OUT("z", offset = False) if has_next else NULL_PTR
+    base_args = [
+        IN("x", offset = False),
+        scale_arg,
+        res_arg,
+        gate_arg,
+        OUT("y", offset = False),
+        f32_val(eps),
+        f32_val(temperature),
+        i32_val(fan),
+        next_w_arg,
+        f32_val(next_eps),
+        i32_val(1 if (has_next and next_plus_one) else 0),
+        z_arg,
+    ]
+    if rows >= 8192:
+        return launch(
+            source = "cuda/elemwise/modulate.cu",
+            entry = "::pie::elemwise::norm_gate_rows<{}, {}, {}, 16>".format(t, threads, tail_s),
+            grid = [_cdiv(rows, 16), 1, 1],
+            block = [threads, 1, 1],
+            args = base_args + [i32_val(rows), WINDOW],
+        )
+    return launch(
+        source = "cuda/elemwise/modulate.cu",
+        entry = "::pie::elemwise::norm_gate<{}, {}, {}>".format(t, threads, tail_s),
+        grid = [rows, 1, 1],
+        block = [threads, 1, 1],
+        args = base_args + [WINDOW],
+    )
+
+kernel(
+    "fused.norm_gate",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "scale", "res", "gate", "next_weight"],
+    outs = ["y", "z"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_norm_gate),
+        variant(when = {"x.dtype": dtype.f16}, configure = _fused_norm_gate),
+    ],
+)
+
+# 8. fused.norm_rope (`elemwise/norm_rope.cu::norm_rope_last`)
+def _strided_blocks(dev, units):
+    sms = dev.sm_count if dev.sm_count > 0 else 148
+    resident = sms * 8
+    b = _cdiv(units, 8)
+    if b > resident:
+        b = resident
+    if b < 1:
+        b = 1
+    return b
+
+def _fused_norm_rope(call, dev):
+    if call.dtype("positions") != dtype.i32 or call.dtype("q_out") != dtype.bf16:
+        return None
+    if not call.tuning("rows_vec", dev.rows_vec):
+        return None
+    rotated = _a(call, "rotated", "0", "last")
+    if rotated != "last":
+        return None
+    head_dim = _a(call, "head_dim", "1", 0)
+    rotary_dim = _a(call, "rotary_dim", "2", 0)
+    theta = _a(call, "theta", "4", 10000.0)
+    eps = _a(call, "eps", "5", 1e-6)
+    interleaved = _a(call, "interleaved", "6", False)
+    inverse = _a(call, "inverse", "7", False)
+    yarn_factor = _a(call, "yarn_factor", "8", None)
+    yarn_bf = _a(call, "yarn_beta_fast", "9", None)
+    yarn_bs = _a(call, "yarn_beta_slow", "10", None)
+    yarn_omp = _a(call, "yarn_orig_max_pos", "11", None)
+    if (not interleaved) or head_dim not in (128, 256, 512):
+        return None
+    per = head_dim // 32
+    if rotary_dim <= 0 or rotary_dim > min(head_dim, 128) or rotary_dim % min(per, 8) != 0:
+        return None
+    width = call.cols("q_out")
+    if width <= 0 or width % head_dim != 0:
+        return None
+    weighted = call.has("weight")
+    if weighted and call.dtype("weight") != dtype.bf16:
+        return None
+    yarn = _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
+    if yarn == None:
+        return None
+    heads = width // head_dim
+    rows = call.bucket_rows
+    units = rows * heads
+    if units <= 0:
+        return None
+    weighted_s = "true" if weighted else "false"
+    return launch(
+        source = "cuda/elemwise/norm_rope.cu",
+        entry = "::pie::elemwise::norm_rope_last<{}, {}, false>".format(per, weighted_s),
+        grid = [_strided_blocks(dev, units), 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("weight", offset = False) if weighted else NULL_PTR,
+            OUT("q_out", offset = False),
+            IN("positions", offset = False),
+            i32_val(units),
+            i32_val(heads),
+            f32_val(eps),
+            i32_val(rotary_dim),
+            f32_val(theta),
+            u32_val(1 if inverse else 0),
+            f32_val(yarn[0]),
+            f32_val(yarn[1]),
+            f32_val(yarn[2]),
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            i32_val(0),
+            u64_val(0),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.norm_rope",
+    form = "last",
+    target = "cuda",
+    stage = "post_chain",
+    ins = ["x", "positions", "weight"],
+    outs = ["q_out"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_norm_rope),
+    ],
+)
+
+# 9. fused.norm_rope_last_append (`elemwise/norm_rope.cu::norm_rope_last<16, true, true>`)
+def _is_fp8_ds_cache(call):
+    return (
+        call.attr("kv_keys_dtype", "") == "u8"
+        and (not call.attr("kv_layout_hnd", False))
+        and call.attr("kv_seq_stride", 0) == 584
+        and call.attr("kv_page_size", 0) > 0
+        and call.attr("kv_page_size", 0) % 2 == 0
+        and call.attr("kv_page_stride_k_elems", 0) > 0
+    )
+
+def _fused_norm_rope_last_append(call, dev):
+    if call.dtype("weight") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+        return None
+    if not call.tuning("rows_vec", dev.rows_vec):
+        return None
+    if not _is_fp8_ds_cache(call):
+        return None
+    head_dim = _a(call, "head_dim", "0", 0)
+    rotary_dim = _a(call, "rotary_dim", "1", 0)
+    theta = _a(call, "theta", "2", 10000.0)
+    eps = _a(call, "eps", "3", 1e-6)
+    interleaved = _a(call, "interleaved", "4", False)
+    inverse = _a(call, "inverse", "5", False)
+    yarn_factor = _a(call, "yarn_factor", "6", None)
+    yarn_bf = _a(call, "yarn_beta_fast", "7", None)
+    yarn_bs = _a(call, "yarn_beta_slow", "8", None)
+    yarn_omp = _a(call, "yarn_orig_max_pos", "9", None)
+    if (not interleaved) or head_dim != 512 or call.cols("x") != 512:
+        return None
+    if rotary_dim <= 0 or rotary_dim > 128 or rotary_dim % 8 != 0:
+        return None
+    yarn = _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
+    if yarn == None:
+        return None
+    rows = call.bucket_rows
+    if rows <= 0:
+        return None
+    scratch_rows = max(rows, call.rows("x"))
+    return launch(
+        source = "cuda/elemwise/norm_rope.cu",
+        entry = "::pie::elemwise::norm_rope_last<16, true, true>",
+        grid = [_strided_blocks(dev, rows), 1, 1],
+        block = [256, 1, 1],
+        scratch_bytes = scratch_rows * 512 * 2,
+        args = [
+            IN("x", offset = False),
+            IN("weight", offset = False),
+            SCRATCH,
+            IN("positions", offset = False),
+            i32_val(rows),
+            i32_val(1),
+            f32_val(eps),
+            i32_val(rotary_dim),
+            f32_val(theta),
+            u32_val(1 if inverse else 0),
+            f32_val(yarn[0]),
+            f32_val(yarn[1]),
+            f32_val(yarn[2]),
+            KV_K("cache"),
+            IN("write_page", offset = False),
+            IN("write_offset", offset = False),
+            IN_AUX("cache", 7),
+            i32_val(call.attr("kv_page_size", 0)),
+            u64_val(call.attr("kv_page_stride_k_elems", 0)),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.norm_rope_last_append",
+    form = "rows",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "weight", "positions", "cache", "write_page", "write_offset"],
+    outs = [],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_norm_rope_last_append),
+    ],
+)
+
+# 10. fused.norm_rope_pair (`elemwise/norm_rope.cu::norm_rope_pair<QPER, true>`)
+def _fused_norm_rope_pair(call, dev):
+    if call.dtype("kv") != dtype.bf16 or call.dtype("weight") != dtype.bf16 or call.dtype("positions") != dtype.i32 or call.dtype("q_out") != dtype.bf16:
+        return None
+    if not call.tuning("rows_vec", dev.rows_vec):
+        return None
+    if not _is_fp8_ds_cache(call):
+        return None
+    q_head_dim = _a(call, "head_dim", "0", 0)
+    rotary_dim = _a(call, "rotary_dim", "1", 0)
+    theta = _a(call, "theta", "2", 10000.0)
+    q_eps = _a(call, "q_eps", "3", 1e-6)
+    kv_eps = _a(call, "kv_eps", "4", q_eps)
+    interleaved = _a(call, "interleaved", "5", False)
+    inverse = _a(call, "inverse", "6", False)
+    yarn_factor = _a(call, "yarn_factor", "7", None)
+    yarn_bf = _a(call, "yarn_beta_fast", "8", None)
+    yarn_bs = _a(call, "yarn_beta_slow", "9", None)
+    yarn_omp = _a(call, "yarn_orig_max_pos", "10", None)
+    if (not interleaved) or inverse or q_head_dim not in (128, 256, 512) or call.cols("kv") != 512:
+        return None
+    qper = q_head_dim // 32
+    if rotary_dim <= 0 or rotary_dim > min(128, q_head_dim) or rotary_dim % min(qper, 8) != 0:
+        return None
+    q_width = call.cols("q_out")
+    if q_width <= 0 or q_width % q_head_dim != 0:
+        return None
+    yarn = _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
+    if yarn == None:
+        return None
+    q_heads = q_width // q_head_dim
+    rows = call.bucket_rows
+    q_units = rows * q_heads
+    kv_units = rows
+    units = q_units + kv_units
+    if units <= 0:
+        return None
+    scratch_rows = max(rows, call.rows("kv"))
+    return launch(
+        source = "cuda/elemwise/norm_rope.cu",
+        entry = "::pie::elemwise::norm_rope_pair<{}, true>".format(qper),
+        grid = [_strided_blocks(dev, units), 1, 1],
+        block = [256, 1, 1],
+        scratch_bytes = scratch_rows * 512 * 2,
+        args = [
+            IN("q", offset = False),
+            OUT("q_out", offset = False),
+            i32_val(q_units),
+            i32_val(q_heads),
+            f32_val(q_eps),
+            IN("kv", offset = False),
+            IN("weight", offset = False),
+            SCRATCH,
+            i32_val(kv_units),
+            f32_val(kv_eps),
+            IN("positions", offset = False),
+            i32_val(rotary_dim),
+            f32_val(theta),
+            f32_val(yarn[0]),
+            f32_val(yarn[1]),
+            f32_val(yarn[2]),
+            KV_K("cache"),
+            IN("write_page", offset = False),
+            IN("write_offset", offset = False),
+            IN_AUX("cache", 7),
+            i32_val(call.attr("kv_page_size", 0)),
+            u64_val(call.attr("kv_page_stride_k_elems", 0)),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.norm_rope_pair",
+    target = "cuda",
+    stage = "pre",
+    ins = ["q", "kv", "weight", "positions", "cache", "write_page", "write_offset"],
+    outs = ["q_out"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _fused_norm_rope_pair),
+    ],
+)

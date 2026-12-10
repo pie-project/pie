@@ -20,10 +20,10 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use client_api::Props;
-use plex_host::host::{Config, Counter, Delta, Host};
-use plex_host::runtime::wit::Tier as WitTier;
-use plex_host::tables::{Subject, Value};
+use ::policy::host::{Config, Counter, Delta, Host};
+use ::policy::runtime::wit::Tier as WitTier;
+use ::policy::tables::{Subject, Value};
+use client::Props;
 
 use super::{By, Event, Outcome, retention, schedule};
 use crate::inferlet::process::{self, ProcessId};
@@ -35,10 +35,10 @@ const WORKER: &str = "self";
 
 /// The columns the worker enacts (`Config.supported`).
 const SUPPORTED: &[&str] = &[
-    plex_host::tables::SCHEDULE_PRIORITY,
-    plex_host::tables::SCHEDULE_HOLD,
-    plex_host::tables::RETENTION_PRIORITY,
-    plex_host::tables::RETENTION_TIERS,
+    ::policy::tables::SCHEDULE_PRIORITY,
+    ::policy::tables::SCHEDULE_HOLD,
+    ::policy::tables::RETENTION_PRIORITY,
+    ::policy::tables::RETENTION_TIERS,
 ];
 
 static EVENTS: crate::slot::Slot<Sender<Event>> = crate::slot::Slot::new();
@@ -123,6 +123,7 @@ pub(crate) fn reset() {
     super::schedule::install(None);
     super::retention::reset();
     super::grants::withdraw();
+    super::budgets::withdraw();
     super::withdraw_published();
 }
 
@@ -290,7 +291,7 @@ struct Port {
 #[allow(clippy::type_complexity)]
 fn rows<K, V, R, W>(
     column: usize,
-    delta: plex_host::host::ColumnDelta<K, V>,
+    delta: ::policy::host::ColumnDelta<K, V>,
     key: impl Fn(K) -> Option<R>,
     value: impl Fn(V) -> W,
 ) -> (Vec<(R, Option<W>)>, Option<Option<W>>) {
@@ -411,15 +412,16 @@ impl Port {
                     .map(|session| format!("{}/{session}", arrival.tenant));
                 let max_tokens = arrival
                     .props
-                    .get(client_api::props::MAX_TOKENS)
+                    .get(client::props::MAX_TOKENS)
                     .and_then(|v| v.as_u64())
                     .and_then(|v| u32::try_from(v).ok());
+                let prompt_tokens = arrival_prompt_tokens(&arrival.props);
                 host.arrived(
                     &id.to_string(),
                     session.clone(),
                     Some(arrival.tenant),
                     Some(WORKER.to_string()),
-                    None,
+                    prompt_tokens,
                     max_tokens,
                     hints(&arrival.props),
                     0,
@@ -533,9 +535,25 @@ impl Port {
                 let held = (self.cache.owns)(id);
                 tracing::debug!(target: "pie::plex", %id, held, "exited");
                 if held {
-                    // What it left in the cache outlives it.
+                    // What it left in the cache outlives it: register just this
+                    // process's retained working set in O(1) instead of rescanning
+                    // the entire KV cache on every exit (periodic `put_working_sets`
+                    // on `host.due()` reconciles the full set).
+                    let session = proc.session.clone();
                     self.retained.insert(id, proc.session);
-                    self.put_working_sets();
+                    let tokens = u32::try_from(proc.rows).unwrap_or(u32::MAX);
+                    if tokens > 0 {
+                        self.host.put_working_set(
+                            &id.to_string(),
+                            None,
+                            None,
+                            session,
+                            tokens,
+                            0,
+                            vec![(WORKER.to_string(), WitTier::Device, tokens)],
+                        );
+                        self.put.insert(id);
+                    }
                     self.host.retained(&id.to_string(), WORKER);
                 }
             }
@@ -609,7 +627,7 @@ impl Port {
             }
             Event::SessionProps(session, changes) => {
                 let current = self.sessions.remove(&session).unwrap_or_default();
-                let (merged, names) = match client_api::props::merge(&current, changes) {
+                let (merged, names) = match client::props::merge(&current, changes) {
                     Ok(merged) => merged,
                     Err(why) => {
                         tracing::warn!(%session, %why, "session props refused");
@@ -702,6 +720,12 @@ impl Port {
             Subject::Worker(WORKER.to_string()),
             "pie/starts-spread",
             Some(Value::Boolean(spread)),
+        );
+        let state = crate::planner::lane_state_pages().saturating_mul(page);
+        self.host.attr(
+            Subject::Worker(WORKER.to_string()),
+            "pie/lane-state-tokens",
+            Some(Value::Int(i64::try_from(state).unwrap_or(i64::MAX))),
         );
         self.host.put_worker(
             WORKER,
@@ -860,6 +884,18 @@ impl Port {
 
 /// A port with no stores behind it, for tests that run a built-in policy
 /// over reports and read what it committed from the installed tables.
+
+/// A request's prompt length as its props state it before the inferlet
+/// runs: its token ids counted, else its text at about four bytes a token.
+fn arrival_prompt_tokens(props: &Props) -> Option<u32> {
+    if let Some(ids) = client::props::prompt_tokens(props) {
+        return u32::try_from(ids.len()).ok();
+    }
+    [client::props::RAW_PROMPT, client::props::PROMPT]
+        .iter()
+        .find_map(|name| props.get(*name).and_then(|v| v.as_str()))
+        .map(|text| (text.len() as f64 * client::props::TOKENS_PER_BYTE).ceil() as u32)
+}
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -1355,7 +1391,7 @@ mod tests {
     /// refuses the second by name.
     #[test]
     fn every_built_in_policy_loads_and_imports_no_cluster_writes() {
-        use plex_host::tables::COLUMNS;
+        use ::policy::tables::COLUMNS;
         let mut loaded = Vec::new();
         for builtin in builtins::policies() {
             match manual().load(builtin.name, builtin.component) {

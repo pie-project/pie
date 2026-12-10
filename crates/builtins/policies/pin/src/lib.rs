@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use cluster_defaults::{Defaults, named, wake};
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Pin {
@@ -22,4 +22,4 @@ impl Policy for Pin {
     }
 }
 
-plex::export!(Pin);
+policy::export!(Pin);

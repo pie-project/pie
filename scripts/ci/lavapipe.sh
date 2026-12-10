@@ -27,7 +27,7 @@ echo "== pie with the $engine engine"
 cargo build --release -p pie --features "$engine"
 pie=./target/release/pie
 echo "== inferlets (wasm32-wasip3)"
-(cd examples && cargo build -q --release -p text-completion -p naive-baseline)
+(cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
 
 echo "== import"
 "$pie" model import "$work/snapshot" --deployment qwen35-tiny-u4g64-kv-bf16 --keep-source
@@ -82,8 +82,8 @@ curl -fsS -X POST "$http/v1/chat/completions" -H 'content-type: application/json
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
   echo "== a Python and a JavaScript inferlet, under their language components"
   for language in python javascript; do "$pie" language install "$PIE_LANGUAGES_DIR/pie-language-$language.tar.gz"; done
-  "$pie" inferlet install examples/text-completion-py/main.py
-  "$pie" inferlet install examples/text-completion-js/index.js
+  "$pie" inferlet install inferlets/text-completion-py/main.py
+  "$pie" inferlet install inferlets/text-completion-js/index.js
   for name in text-completion-py text-completion-js; do
     uv run --project packages/python/client python scripts/ci/launch.py "$ws" "$name" | tee /dev/stderr | grep -q '^ok' || exit 1
   done

@@ -1,0 +1,270 @@
+# Cerebras CSL Spatial Elementwise Kernel Manifest (`kernels/cerebras/elemwise/elemwise.poem`).
+# Tier-1 `configure(call, dev)` aligned 1:1 with real CSL PE functions in `kernels/cerebras/`.
+
+load("//lib/elemwise.poem", "gated_residual_add", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load(
+    "//lib/norm.poem",
+    "layernorm",
+    "layernorm_no_scale",
+    "rmsnorm",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+)
+
+W = 64
+
+def _pat_rmsnorm(kind):
+    def trace(p):
+        x = p.rows("x", W)
+        eps = p.f32("eps")
+        if kind == "plus_one_row":
+            y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
+        elif kind == "plus_one_head":
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+        elif kind == "scaled_row":
+            y = rmsnorm(x, p.weight("weight", [W]), eps)
+        elif kind == "scaled_head":
+            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+        else:
+            y = rmsnorm_no_scale(x, p.u32("d"), eps)
+        p.export("y", y)
+    return trace
+
+def _pat_rmsnorm_bare_row(p):
+    x = p.rows("x", W)
+    xf = x.cast(dtype.f32)
+    ss = (xf * xf).sum_row()
+    y = (xf * (ss * fill_like(ss, p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
+    p.export("y", y)
+
+def _pat_layernorm(weighted):
+    def trace(p):
+        p.free("value")
+        x = p.rows("x", W)
+        if weighted:
+            y = layernorm(x, p.weight("weight", [W]), p.weight("bias", [W]), 1e-5)
+        else:
+            y = layernorm_no_scale(x, 1e-5)
+        p.export("y", y)
+    return trace
+
+def _pat_res_add_gated_lane(p):
+    r_in = p.rows("y", W)
+    g = p.tensor("g", ["lanes", W], dtype.f32)
+    x = p.rows("x", W)
+    lanes = p.indices("lane_of_row")
+    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+
+def _pat_res_add_gated_row(p):
+    r_in = p.rows("y", W)
+    g = p.rows("g", W)
+    x = p.rows("x", W)
+    p.export("y_out", gated_residual_add(r_in, g, x, None))
+
+def _pat_res_add_plain(p):
+    x = p.rows("x", W)
+    y = p.rows("y", W)
+    p.export("y_out", residual_add(x, y))
+
+def _pat_softcap(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        scaled = ops.elemwise.scale(p.f32("inv_cap"), x)
+        p.name("scaled", scaled)
+        t = ops.elemwise.tanh(scaled)
+        p.name("tanh", t)
+        y_out = ops.elemwise.scale(p.f32("cap"), t)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_glu(act, act_kind, packed, weighted, limit):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        if packed:
+            if weighted:
+                x = p.tensor("packed", ["tokens2", 2 * W], dtype.bf16)
+            else:
+                x = p.rows("packed", 2 * W)
+            up = None
+            inter = W
+        else:
+            x = p.rows("gate", W)
+            up = p.rows("up", W)
+            inter = None
+        w = p.tensor("weights", ["tokens", 2], dtype.f32) if weighted else None
+        y = glu(x, act, inter, up, w, limit)
+        p.export("y", y)
+    return trace
+
+_GLU_ACTS = [
+    ("swiglu", gating.swiglu()),
+    ("swiglu_alpha", gating.swiglu_alpha(1.702)),
+    ("geglu_tanh", gating.geglu_tanh()),
+    ("situ_cap", gating.situ(2.0, up_cap = 10.0)),
+    ("situ", gating.situ(2.0, up_cap = None)),
+]
+
+_GLU_ALTS = []
+for _weighted in [True, False]:
+    for _packed in [True, False]:
+        for _limit in [7.0, None]:
+            for _kind, _act in _GLU_ACTS:
+                if _limit != None and _kind not in ["swiglu", "swiglu_alpha"]:
+                    continue
+                if _weighted and not _packed:
+                    continue
+                _GLU_ALTS.append(_pat_glu(_act, _kind, _packed, _weighted, _limit))
+
+pattern_def(
+    symbol = "fused.rmsnorm",
+    patterns = [
+        _pat_rmsnorm("plus_one_row"),
+        _pat_rmsnorm("plus_one_head"),
+        _pat_rmsnorm("scaled_row"),
+        _pat_rmsnorm("scaled_head"),
+        _pat_rmsnorm("bare_head"),
+        _pat_rmsnorm_bare_row,
+    ],
+    ins = ["x", "weight"],
+    outs = ["y"],
+    attrs = ["plus_one", "eps", "axis", "head_dim"],
+    priority = 20,
+)
+
+pattern_def(
+    symbol = "fused.residual_add",
+    patterns = [_pat_res_add_gated_lane, _pat_res_add_gated_row, _pat_res_add_plain],
+    ins = ["x", "y", "g", "lane_of_row"],
+    outs = ["y_out"],
+    attrs = ["gated", "by_lane"],
+    priority = 370,
+)
+
+pattern_def(
+    symbol = "fused.glu",
+    patterns = _GLU_ALTS,
+    ins = ["packed", "gate", "up", "weights"],
+    outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter"],
+    priority = 550,
+)
+
+pattern_def(
+    symbol = "fused.softcap",
+    patterns = [_pat_softcap(False), _pat_softcap(True)],
+    ins = ["x"],
+    outs = ["y_out"],
+    attrs = ["cap"],
+    priority = 530,
+)
+
+pattern_def(
+    symbol = "fused.layernorm",
+    patterns = [_pat_layernorm(True), _pat_layernorm(False)],
+    ins = ["x", "weight", "bias"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 130,
+)
+
+def _csl_rmsnorm(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    return launch(
+        source = "../prim/math.csl",
+        entry = "rsqrt",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), w, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.rmsnorm",
+    target = "cerebras",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_rmsnorm)],
+)
+
+def _csl_residual_add(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "../prim/cpe.csl",
+        entry = "combinec",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("x"), IN("y"), OUT("y_out"), w],
+    )
+
+kernel(
+    "fused.residual_add",
+    target = "cerebras",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_residual_add)],
+)
+
+def _csl_glu(call, dev):
+    inter = call.attr("inter", call.cols("y"))
+    if inter <= 0:
+        return None
+    act = call.attr("act", "swiglu")
+    entry = "gelu" if act == "geglu_tanh" else "vsilu"
+    return launch(
+        source = "act.csl",
+        entry = entry,
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), inter],
+    )
+
+kernel(
+    "fused.glu",
+    target = "cerebras",
+    stage = "post_anchor",
+    unconditional = True,
+    variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _csl_glu)],
+)
+
+def _csl_softcap(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "act.csl",
+        entry = "vexp",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("x"), OUT("y_out"), w, call.attr("cap", 30.0)],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "cerebras",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_softcap)],
+)
+
+def _csl_layernorm(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "../prim/math.csl",
+        entry = "rsqrt",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, IN("bias", offset = False) if call.has("bias") else NULL_PTR, OUT("y"), w, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.layernorm",
+    target = "cerebras",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_layernorm)],
+)

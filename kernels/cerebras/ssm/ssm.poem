@@ -1,0 +1,44 @@
+# Cerebras CSL Spatial SSM Kernel Manifest (`kernels/cerebras/ssm/ssm.poem`).
+
+load("//lib/ssm.poem", "gdn_gates")
+
+W = 64
+
+def _pat_gdn_gates(p):
+    p.free("width")
+    p.free("widths")
+    gates = gdn_gates(
+        p.rows("ba", 2 * W), p.weight("dt_bias", [W]), p.weight("a_log", [W])
+    )
+    p.export("gates", gates)
+
+pattern_def(
+    symbol = "fused.gdn_gates",
+    patterns = [_pat_gdn_gates],
+    ins = ["ba", "dt_bias", "a_log"],
+    outs = ["gates"],
+    priority = 420,
+)
+
+def _csl_gdn_gates(call, dev):
+    v_heads = call.cols("ba") // 2
+    if v_heads <= 0:
+        return None
+    return launch(
+        source = "gdn.csl",
+        entry = "update",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("ba"), IN("dt_bias", offset = False), IN("a_log", offset = False), OUT("gates"), v_heads],
+    )
+
+kernel(
+    "fused.gdn_gates",
+    target = "cerebras",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"ba.dtype": dtype.bf16}, configure = _csl_gdn_gates),
+        variant(when = {"ba.dtype": dtype.f32}, configure = _csl_gdn_gates),
+    ],
+)

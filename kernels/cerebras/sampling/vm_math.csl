@@ -1,0 +1,171 @@
+// wafer/ops/vm_math.csl: the eta VM's arithmetic: musl's logf, FreeBSD's expf (Fork 3's), as the
+// host's libm answers them, and the wafer's Gumbel noise (engine-cerebras vm/noise.rs).
+
+// musl's logf.
+const NEG_INF: f32 = @bitcast(f32, @as(u32, 0xff800000));
+noinline fn logf(v: f32) f32 {
+  if (!(v > 0.0)) { return if (v == 0.0) NEG_INF else @bitcast(f32, @as(u32, 0x7fc00000)); }
+  var ix: u32 = @bitcast(u32, v);
+  var k: i32 = 0;
+  if (ix < 0x00800000) { k = -25; ix = @bitcast(u32, v * 33554432.0); }
+  ix = ix + (0x3f800000 - 0x3f3504f3);
+  k = k + @as(i32, ix >> 23) - 0x7f;
+  ix = (ix & 0x007fffff) + 0x3f3504f3;
+  const f = @bitcast(f32, ix) - 1.0;
+  const s = f / (2.0 + f);
+  const z = s * s;
+  const w = z * z;
+  const t1 = w * (0.40000972152 + w * 0.24279078841);
+  const t2 = z * (0.66666662693 + w * 0.28498786688);
+  const r = t2 + t1;
+  const hfsq = 0.5 * f * f;
+  const dk = @as(f32, k);
+  return s * (hfsq + r) + dk * 9.0580006145e-06 - hfsq + f + dk * 6.9313812256e-01;
+}
+
+// FreeBSD's expf (Fork 3's).
+noinline fn scale2(y: f32, k: i32) f32 {
+  var kk: i32 = k;
+  var v: f32 = y;
+  while (kk > 100) { v = v * 1.2676506e30; kk -= 100; }
+  while (kk < -100) { v = v * 7.888609e-31; kk += 100; }
+  if (kk >= -126) { return v * @bitcast(f32, @as(u32, kk + 127) << 23); }
+  return v * 1.1754944e-38 * @bitcast(f32, @as(u32, kk + 126 + 127) << 23);
+}
+noinline fn expf(v: f32) f32 {
+  var x: f32 = v;
+  const hx: u32 = @bitcast(u32, x) & 0x7fffffff;
+  const neg = x < 0.0;
+  if (hx >= 0x42b17218) {
+    if (hx > 0x7f800000) { return x; }
+    if (x > 88.72168) { return @bitcast(f32, @as(u32, 0x7f800000)); }
+    if (x < -103.97208) { return 0.0; }
+  }
+  var k: i32 = 0;
+  var hi: f32 = 0.0;
+  var lo: f32 = 0.0;
+  if (hx > 0x3eb17218) {
+    if (hx < 0x3F851592) {
+      hi = if (neg) x + 6.9314575195e-01 else x - 6.9314575195e-01;
+      lo = if (neg) -1.4286067653e-06 else 1.4286067653e-06;
+      k = if (neg) -1 else 1;
+    } else {
+      k = @as(i32, 1.4426950216 * x + (if (neg) -0.5 else 0.5));
+      const t0 = @as(f32, k);
+      hi = x - t0 * 6.9314575195e-01;
+      lo = t0 * 1.4286067653e-06;
+    }
+    x = hi - lo;
+  } else if (hx < 0x39000000) {
+    return 1.0 + x;
+  }
+  const tt = x * x;
+  const c = x - tt * (1.6666625440e-1 + tt * -2.7667332906e-3);
+  if (k == 0) { return 1.0 - ((x * c) / (c - 2.0) - x); }
+  const y = 1.0 - ((lo - (x * c) / (2.0 - c)) - hi);
+  return scale2(y, k);
+}
+
+// The wafer's own Gumbel noise (engine-cerebras vm/noise.rs, op for op): not eta-ir's rng, as good a
+// draw for u32 multiplies and f32 ops. lowbias32; a pass's seed; ln by its exponent and the atanh
+// series of its mantissa (the tables' builder); -ln(-ln u) at an id, by a quantile table.
+const PHI32: u32 = 0x9E3779B9;
+noinline fn mix32(v: u32) u32 {
+  var x: u32 = v;
+  x ^= x >> 16;
+  x = x * 0x7feb352d;
+  x ^= x >> 15;
+  x = x * 0x846ca68b;
+  x ^= x >> 16;
+  return x;
+}
+noinline fn seed32(key: u32, ctr: u32) u32 { return mix32(key ^ mix32(ctr + PHI32)); }
+noinline fn fln(x: f32) f32 {
+  const b = @bitcast(u32, x);
+  var e: i32 = @as(i32, (b >> 23) & 0xff) - 127;
+  var m = @bitcast(f32, (b & 0x007fffff) | 0x3f800000);
+  if (m > 1.4142135) { m = m * 0.5; e = e + 1; }
+  const s = (m - 1.0) / (m + 1.0);
+  const z = s * s;
+  const series = 2.0 * s * (1.0 + z * (0.33333334 + z * (0.2 + z * 0.14285715)));
+  return @as(f32, e) * 0.6931472 + series;
+}
+// ln by a table (vm/noise.rs ln_fast): T[j] = ln c, R[j] = 1 / c at c = 1 + (j - 64) / 128,
+// built once by noise_init; the mantissa folded to 1 + t, ln c + q - q^2 / 2 at q = (t - (j -
+// 64) / 128) R[j].
+var lnt = @zeros([128]f32);
+var lnr = @zeros([128]f32);
+// The quantile table (vm/noise.rs quantiles): -ln(-ln(k / 256)) at k in [8, 248].
+var qt = @zeros([257]f32);
+fn noise_init() void {
+  ln_init();
+  var j: u16 = 8;
+  while (j <= 248) : (j += 1) { qt[j] = -fln(-fln(@as(f32, j) * 0.00390625)); }
+}
+// The ln table alone (fln_fast's: a PE with no noise)
+fn ln_init() void {
+  var j: u16 = 0;
+  while (j < 128) : (j += 1) {
+    const c = 1.0 + (@as(f32, j) - 64.0) * 0.0078125;
+    lnt[j] = fln(c);
+    lnr[j] = 1.0 / c;
+  }
+}
+noinline fn fln_fast(x: f32) f32 {
+  const b = @bitcast(u32, x);
+  var e: i32 = @as(i32, (b >> 23) & 0xff) - 127;
+  var m = @bitcast(f32, (b & 0x007fffff) | 0x3f800000);
+  if (m > 1.4142135) { m = m * 0.5; e = e + 1; }
+  const t = m - 1.0;
+  const j = @as(u16, t * 128.0 + 64.5);
+  const q = (t - (@as(f32, j) - 64.0) * 0.0078125) * lnr[j];
+  return @as(f32, e) * 0.6931472 + (lnt[j] + (q - 0.5 * q * q));
+}
+// The noise at an id: in the body (u's top 8 bits in [8, 248)) the quantile table's line, in
+// the tails -ln(-ln u) by the table's ln.
+noinline fn noise32(seed: u32, id: u32) f32 {
+  const h = mix32(seed + id * PHI32);
+  const k = @as(u16, h >> 24);
+  if (k >= 8 and k < 248) {
+    const f = @as(f32, @as(u16, (h >> 8) & 0xffff)) * 0.0000152587890625;
+    return qt[k] + f * (qt[k + 1] - qt[k]);
+  }
+  var u = (@as(f32, h >> 8) + 0.5) * (1.0 / 16777216.0);
+  if (u > 0.99999994) { u = 0.99999994; }
+  return -fln_fast(-fln_fast(u));
+}
+
+// A uniform in (0, 1) at an id (vm/noise.rs uniform), a standard normal (Box-Muller over the
+// uniforms at 2 id and 2 id + 1).
+const mlib = @import_module("<math>");
+noinline fn uniform32(seed: u32, id: u32) f32 {
+  var u = (@as(f32, mix32(seed + id * PHI32) >> 8) + 0.5) * (1.0 / 16777216.0);
+  if (u > 0.99999994) { u = 0.99999994; }
+  return u;
+}
+noinline fn normal32(seed: u32, id: u32) f32 {
+  const ua = uniform32(seed, id * 2);
+  const ub = uniform32(seed, id * 2 + 1);
+  return mlib.sqrt_f32(-2.0 * fln_fast(ua)) * cosf(6.2831855 * ub);
+}
+// sin (q = 0) or cos (q = 1) of x: x less the nearest k pi/2 (Cody-Waite), the quadrant's
+// polynomial (Taylor to r^9 on |r| <= pi/4)
+noinline fn sincos(x: f32, q: u32) f32 {
+  const kf = floorf(x * 0.63661975 + 0.5);
+  const r = (x - kf * 1.5707963) + kf * 4.3711388e-8;
+  const k = @as(u32, @bitcast(u32, @as(i32, kf))) + q;
+  const z = r * r;
+  var v: f32 = 0.0;
+  if ((k & 1) == 0) { v = r + r * z * (-0.16666667 + z * (0.0083333333 + z * (-0.00019841270 + z * 2.7557319e-6))); }
+  else { v = 1.0 + z * (-0.5 + z * (0.041666667 + z * (-0.0013888889 + z * 2.4801587e-5))); }
+  return if ((k & 2) != 0) -v else v;
+}
+fn sinf(x: f32) f32 { return sincos(x, 0); }
+fn cosf(x: f32) f32 { return sincos(x, 1); }
+noinline fn sqrtf(x: f32) f32 { return mlib.sqrt_f32(x); }
+// floor (|x| >= 2^23, or NaN: itself)
+noinline fn floorf(x: f32) f32 {
+  if (!(x > -8388608.0 and x < 8388608.0)) { return x; }
+  const t = @as(f32, @as(i32, x));
+  return if (t > x) t - 1.0 else t;
+}

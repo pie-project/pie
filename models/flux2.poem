@@ -1,0 +1,988 @@
+# FLUX.2 ([klein] 4B / 9B with Qwen3 text encoders, and FLUX.2 [dev] with
+# Mistral-Small-3.1 text encoder), their shared 2D VAE, and miniatures.
+
+load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "layernorm_no_scale", "standardize")
+
+TEMPLATE = template("chatml", thinking = True, generation_suffix = "<think>\n\n</think>\n\n", stop = ["<|im_end|>", "<|endoftext|>"])
+TEMPLATE_MISTRAL = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+TOKENIZER_MISTRAL = tokenizer(markers = [["</s>", "<s>"]])
+
+SPECS = [
+    spec(
+        "flux2-klein-4b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "flux_2",
+        layers = 27,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 3072,
+        heads = 24,
+        head_dim = 128,
+        inter = 9216,
+        context_in = 7680,
+        double_blocks = 5,
+        single_blocks = 20,
+        guidance_embeds = False,
+        steps = 4,
+        te_hidden = 2560,
+        te_vocab = 151936,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 9728,
+        te_theta = 1000000.0,
+        te_eps = 1e-6,
+        te_qk_norm = True,
+        te_taps = [9, 18, 27],
+        te_project = True,
+        vae_blocks = [128, 256, 512, 512],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+    ),
+    spec(
+        "flux2-klein-9b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "flux_2",
+        layers = 27,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 4096,
+        heads = 32,
+        head_dim = 128,
+        inter = 12288,
+        context_in = 12288,
+        double_blocks = 8,
+        single_blocks = 24,
+        guidance_embeds = False,
+        steps = 4,
+        te_hidden = 4096,
+        te_vocab = 151936,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 12288,
+        te_theta = 1000000.0,
+        te_eps = 1e-6,
+        te_qk_norm = True,
+        te_taps = [9, 18, 27],
+        te_project = True,
+        vae_blocks = [128, 256, 512, 512],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+    ),
+    spec(
+        "flux2-dev",
+        template = TEMPLATE_MISTRAL,
+        tokenizer = TOKENIZER_MISTRAL,
+        arch = "flux_2",
+        layers = 30,
+        vocab = 131072,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 6144,
+        heads = 48,
+        head_dim = 128,
+        inter = 18432,
+        context_in = 15360,
+        double_blocks = 8,
+        single_blocks = 48,
+        guidance_embeds = True,
+        steps = 50,
+        te_hidden = 5120,
+        te_vocab = 131072,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 32768,
+        te_theta = 1000000000.0,
+        te_eps = 1e-5,
+        te_qk_norm = False,
+        te_taps = [10, 20, 30],
+        te_project = True,
+        vae_blocks = [128, 256, 512, 512],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+    ),
+    spec(
+        "flux2-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "flux_2",
+        layers = 4,
+        vocab = 0,
+        dim = 256,
+        heads = 2,
+        head_dim = 128,
+        inter = 768,
+        context_in = 192,
+        double_blocks = 2,
+        single_blocks = 2,
+        guidance_embeds = True,
+        steps = 4,
+        te_hidden = 192,
+        te_vocab = 151936,
+        te_q_heads = 2,
+        te_kv_heads = 2,
+        te_head_dim = 128,
+        te_inter = 384,
+        te_theta = 1000000.0,
+        te_eps = 1e-6,
+        te_qk_norm = True,
+        te_taps = [2],
+        te_project = False,
+        vae_blocks = [32, 32, 32, 32],
+        vae_layers_per_block = 1,
+        vae_groups = 8,
+    ),
+    spec(
+        "flux2-mini-gqa",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "flux_2",
+        layers = 4,
+        vocab = 0,
+        dim = 256,
+        heads = 2,
+        head_dim = 128,
+        inter = 768,
+        context_in = 192,
+        double_blocks = 2,
+        single_blocks = 2,
+        guidance_embeds = True,
+        steps = 4,
+        te_hidden = 256,
+        te_vocab = 151936,
+        te_q_heads = 4,
+        te_kv_heads = 2,
+        te_head_dim = 128,
+        te_inter = 384,
+        te_theta = 1000000.0,
+        te_eps = 1e-6,
+        te_qk_norm = True,
+        te_taps = [1, 2, 3],
+        te_project = True,
+        vae_blocks = [32, 32, 32, 32],
+        vae_layers_per_block = 1,
+        vae_groups = 8,
+    ),
+]
+
+# Submodules: FLUX.2 double- and single-stream DiT blocks and denoiser,
+# Qwen3 text encoder with tapped layer projections, and 2D spatial VAE with
+# packed batch-normed latents.
+
+def embedder(dim, banks):
+    """Two-layer SiLU timestep or guidance embedder."""
+    s = struct(
+        linear_1 = linear(256, dim, banks),
+        linear_2 = linear(dim, dim, banks),
+    )
+
+    def forward(s, x):
+        return s.linear_2(ops.elemwise.silu(s.linear_1(x)))
+
+    return module(s, forward)
+
+def stream_attn(dim, head_dim, banks):
+    """One stream's QKV projection, per-head Q/K RMSNorm, 4-axis RoPE, and output projection."""
+    eps = 1e-6
+    rope_dims = [32, 32, 32, 32]
+    thetas = [2000.0] * 4
+    s = struct(
+        q = linear(dim, dim, banks),
+        k = linear(dim, dim, banks),
+        v = linear(dim, dim, banks),
+        q_norm = rmsnorm_head(head_dim, eps = eps),
+        k_norm = rmsnorm_head(head_dim, eps = eps),
+        out = linear(dim, dim, banks),
+    )
+
+    def forward(s, x, scale_shift, lanes, positions):
+        h = modulate(layernorm_no_scale(x, eps), scale_shift, lanes, "scale_shift")
+        q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
+        k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
+        return (q, k, s.v(h))
+
+    return module(s, forward)
+
+def gated_ffn(dim, inter, banks):
+    """Modulated SwiGLU feed-forward sublayer with fused gate/up projection."""
+    eps = 1e-6
+    s = struct(
+        linear_in = linear(dim, 2 * inter, banks),
+        linear_out = linear(inter, dim, banks),
+    )
+
+    def forward(s, x, scale_shift, gate, lanes):
+        h = modulate(layernorm_no_scale(x, eps), scale_shift, lanes, "scale_shift")
+        h = glu(s.linear_in(h), gating.swiglu(), inter)
+        return gated_residual_add(x, gate, s.linear_out(h), lanes)
+
+    return module(s, forward)
+
+def stream_side(dim, head_dim, inter, banks):
+    """One modality side (image or text) of a FLUX.2 double-stream block."""
+    s = struct(
+        attn = stream_attn(dim, head_dim, banks),
+        ff = gated_ffn(dim, inter, banks),
+    )
+
+    def forward(s, x, o, mods, lanes):
+        x = gated_residual_add(x, mods.attn_gate, s.attn.out(o), lanes)
+        return s.ff(x, mods.mlp_ss, mods.mlp_gate, lanes)
+
+    return module(s, forward)
+
+def double_block(c, banks):
+    """FLUX.2 double-stream block with joint text-image attention and per-stream FFNs."""
+    s = struct(
+        img = stream_side(c.dim, c.head_dim, c.inter, banks),
+        txt = stream_side(c.dim, c.head_dim, c.inter, banks),
+    )
+
+    def forward(s, carried, mod_txt, mod_img, lanes_txt, lanes_img, pos_txt, pos_img, text, attention):
+        txt, img = carried
+        tq, tk, tv = s.txt.attn(txt, mod_txt.attn_ss, lanes_txt, pos_txt)
+        iq, ik, iv = s.img.attn(img, mod_img.attn_ss, lanes_img, pos_img)
+        o = attention(merge([tq, iq]), merge([tk, ik]), merge([tv, iv]))
+        o_txt, o_img = o.on(text), o.on(~text)
+        txt = s.txt(txt, o_txt, mod_txt, lanes_txt)
+        img = s.img(img, o_img, mod_img, lanes_img)
+        return (txt, img)
+
+    return module(s, forward)
+
+def single_block(c, banks):
+    """FLUX.2 single-stream parallel attention + SwiGLU block."""
+    dim = c.dim
+    inter = c.inter
+    hd = c.head_dim
+    eps = 1e-6
+    rope_dims = [32, 32, 32, 32]
+    thetas = [2000.0] * 4
+    s = struct(
+        in_proj = linear(dim, 3 * dim + 2 * inter, banks),
+        q_norm = rmsnorm_head(hd, eps = eps),
+        k_norm = rmsnorm_head(hd, eps = eps),
+        out_attn = linear(dim, dim, banks),
+        out_mlp = linear(inter, dim, banks),
+    )
+
+    def forward(s, x, mod_single, lanes, positions, attention):
+        h = modulate(layernorm_no_scale(x, eps), mod_single.scale_shift, lanes, "scale_shift")
+        qkv, mlp = ops.gather.split_cols(s.in_proj(h), 3 * dim)
+        q, k, v = ops.gather.split_qkv(qkv, dim, dim)
+        q = ops.elemwise.rope_axes(s.q_norm(q), positions, rope_dims, thetas, "interleaved", hd, hd)
+        k = ops.elemwise.rope_axes(s.k_norm(k), positions, rope_dims, thetas, "interleaved", hd, hd)
+        o = attention(q, k, v)
+        a = s.out_attn(o)
+        f = s.out_mlp(glu(mlp, gating.swiglu(), inter))
+        return gated_residual_add(x, mod_single.gate, residual_add(a, f), lanes)
+
+    return module(s, forward)
+
+def denoiser(c, banks):
+    """FLUX.2 diffusion transformer over text, target image, and reference rows."""
+    dim = c.dim
+    hd = c.head_dim
+    in_ch = 128
+    vae_ch = 32
+    pack = 2
+    patch = [1, pack, pack]
+    rope_axes = 4
+    ref_stride = 10
+    eps = 1e-6
+    # 1/sqrt(128) as the reference rounds it, an ulp above the f32 quotient.
+    sm_scale = 0.08838835
+    s = struct(
+        reference_shift = weight([1], dtype.f32, values = [float(ref_stride)]),
+        x_embed = linear(in_ch, dim, banks),
+        context_embed = linear(c.context_in, dim, banks) if not c.te_project else None,
+        t_embed = embedder(dim, banks),
+        g_embed = embedder(dim, banks) if c.guidance_embeds else None,
+        mod_img = linear(dim, 6 * dim, banks),
+        mod_txt = linear(dim, 6 * dim, banks),
+        mod_single = linear(dim, 3 * dim, banks),
+        double = [double_block(c, banks) for _ in range(c.double_blocks)],
+        single = [single_block(c, banks) for _ in range(c.single_blocks)],
+        norm_out = linear(dim, 2 * dim, banks),
+        proj_out = linear(dim, in_ch, banks),
+    )
+
+    def forward(s, arm):
+        text, image = fact.switch("stream", "context"), fact.switch("stream", "latents")
+        txt_in, img_in = arm.on(text), arm.on(~text)
+
+        lanes = arm.request_of_token()
+        given = fact.switch("positions", "given")
+        reference = fact.switch("stream", "reference")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
+        ref = arm.on(reference)
+        k_ref = ref.input("reference", dtype.f32, "lane", 1)
+        # 10 · (k + 1): `k + k` makes the value the scale owns.
+        shift = add_bias(
+            s.reference_shift,
+            ops.elemwise.scale(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
+        )
+        t_ref, rest_ref = ops.gather.split_cols(cells.on(reference), 1)
+        t_ref = ops.elemwise.add(t_ref, ops.gather.rows(shift, ref.request_of_token()))
+        computed = merge([cells.on(~reference), ops.gather.concat_cols([t_ref, rest_ref])])
+        positions = merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
+
+        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+
+        def attention(q, k, v):
+            o = ops.attn.ragged(
+                ops.gather.pack_rows(q, joint.perm),
+                ops.gather.pack_rows(k, joint.perm),
+                ops.gather.pack_rows(v, joint.perm),
+                joint.csr,
+                joint.csr,
+                hd,
+                sm_scale,
+                group_block_diagonal(),
+            )
+            return ops.gather.unpack_rows(o, joint.perm)
+
+        def adaln_double(mods):
+            a_ss, rem = ops.gather.split_cols(mods, 2 * dim)
+            a_gate, rem = ops.gather.split_cols(rem, dim)
+            m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
+            return struct(attn_ss = a_ss, attn_gate = a_gate, mlp_ss = m_ss, mlp_gate = m_gate)
+
+        t = arm.input("timestep", dtype.f32, "lane", 1)
+        temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
+        if s.g_embed != None:
+            g = arm.input("guidance", dtype.f32, "lane", 1)
+            gemb = s.g_embed(sinusoid(g, 256, 10000.0, True, 1000.0))
+            temb = ops.elemwise.add(temb, gemb)
+        stemb = ops.elemwise.silu(temb)
+        mod_txt = adaln_double(s.mod_txt(stemb).on(text))
+        mod_img = adaln_double(s.mod_img(stemb).on(~text))
+        s_ss, s_gate = ops.gather.split_cols(s.mod_single(stemb), 2 * dim)
+        mod_single = struct(scale_shift = s_ss, gate = s_gate)
+        mod_out = s.norm_out(stemb)
+        lanes_txt, lanes_img = lanes.on(text), lanes.on(~text)
+        pos_txt, pos_img = positions.on(text), positions.on(~text)
+
+        if s.context_embed != None:
+            txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
+        else:
+            ctx = txt_in.input("context", dtype.bf16, "row", dim)
+            perm = txt_in.row_permutation()
+            txt = ops.gather.unpack_rows(ops.gather.pack_rows(ctx, perm), perm)
+        grid, tgrid = img_in.grid(), img_in.token_grid(patch)
+        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch)
+        img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
+
+        for b in s.double:
+            txt, img = b((txt, img), mod_txt, mod_img, lanes_txt, lanes_img, pos_txt, pos_img, text, attention)
+        x = merge([txt, img])
+        for b in s.single:
+            x = b(x, mod_single, lanes, positions, attention)
+
+        img_all = x.on(~text)
+        target, _ = img_all.on(image), img_all.on(~image)
+        _, mod_out = mod_out.on(text), mod_out.on(~text)
+        mod_out = mod_out.on(image)
+        lanes_target = lanes_img.on(image)
+        h = modulate(layernorm_no_scale(target, eps), mod_out, lanes_target, "scale_shift")
+        image_in = img_in.on(image)
+        velocity = ops.conv.unpatchify(
+            s.proj_out(h),
+            image_in.token_grid(patch),
+            patch,
+            image_in.grid(),
+        )
+        output("velocity", velocity)
+        return velocity
+
+    return module(s, forward)
+
+def qwen3_layer(c, banks, kv):
+    """Text-encoder transformer layer (Qwen3 with per-head Q/K RMSNorm, or Mistral3 without)."""
+    hidden = c.te_hidden
+    hd = c.te_head_dim
+    inter = c.te_inter
+    q_w = c.te_q_heads * hd
+    kv_w = c.te_kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    eps = c.te_eps
+    theta = c.te_theta
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = eps),
+        q = linear(hidden, q_w, banks),
+        k = linear(hidden, kv_w, banks),
+        v = linear(hidden, kv_w, banks),
+        o = linear(q_w, hidden, banks),
+        q_norm = rmsnorm_head(hd, eps = eps) if c.te_qk_norm else None,
+        k_norm = rmsnorm_head(hd, eps = eps) if c.te_qk_norm else None,
+        mlp_norm = rmsnorm(hidden, eps = eps),
+        mlp = swiglu(hidden, inter, banks),
+        kv = state([tokens, 2, c.te_kv_heads, hd], kv),
+    )
+
+    def forward(s, y, arm, plan, positions):
+        pages = arm.kv(s.kv)
+        x = s.attn_norm(y)
+        q = s.q_norm(s.q(x)) if s.q_norm != None else s.q(x)
+        k = s.k_norm(s.k(x)) if s.k_norm != None else s.k(x)
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def text_encoder(c, banks, kv):
+    """Qwen3 text encoder tapping `c.te_taps`, projecting and summing into context if configured."""
+    taps = c.te_taps
+    n_layers = taps[-1]
+    s = struct(
+        embed = embed(c.te_vocab, c.te_hidden, banks),
+        layers = [qwen3_layer(c, banks, kv) for _ in range(n_layers)],
+        proj = [linear(c.te_hidden, c.dim, banks) for _ in range(len(taps))] if c.te_project else None,
+    )
+
+    def forward(s, arm):
+        plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
+        positions = arm.positions()
+        y = s.embed(arm.tokens())
+        total = [None]
+        rows = []
+
+        def step(l, layer, y):
+            y = layer(y, arm, plan, positions)
+            if l + 1 in taps:
+                i = taps.index(l + 1)
+                last = i + 1 == len(taps)
+                if s.proj == None:
+                    rows.append(y)
+                    if last:
+                        output("hidden", rows[0] if len(rows) == 1 else ops.gather.concat_cols(rows))
+                else:
+                    part = s.proj[i](y)
+                    total[0] = part if total[0] == None else residual_add(part, total[0])
+                    if last:
+                        output("hidden", total[0])
+            return y
+
+        for l, layer in enumerate(s.layers):
+            y = step(l, layer, y)
+        return y
+
+    return module(s, forward)
+
+def group_norm(ch, groups):
+    """Spatial GroupNorm over a 2D/3D voxel grid with optional fused SiLU."""
+    eps = 1e-6
+    s = struct(
+        w = weight([ch], dtype.f32),
+        bias = weight([ch], dtype.f32),
+    )
+
+    def forward(s, x, grid, silu = False):
+        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
+
+    return module(s, forward)
+
+def vae_resnet(c_in, c_out, groups):
+    """2D GroupNorm-SiLU-Conv residual block."""
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    s = struct(
+        norm1 = group_norm(c_in, groups),
+        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
+        norm2 = group_norm(c_out, groups),
+        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
+        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
+        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
+        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
+        return ops.elemwise.add(skip, h)
+
+    return module(s, forward)
+
+def vae_mid_attn(ch, groups):
+    """Single-head spatial voxel self-attention inside the VAE mid block."""
+    sm_scale = f32(1.0 / f32(sqrt(ch)))
+    s = struct(
+        norm = group_norm(ch, groups),
+        q = linear(ch, ch, dtype.bf16, bias = True),
+        k = linear(ch, ch, dtype.bf16, bias = True),
+        v = linear(ch, ch, dtype.bf16, bias = True),
+        out = linear(ch, ch, dtype.bf16, bias = True),
+    )
+
+    def forward(s, x, grid):
+        h = s.norm(x, grid, False)
+        o = ops.attn.voxel(s.q(h), s.k(h), s.v(h), grid, sm_scale)
+        return ops.elemwise.add(x, s.out(o))
+
+    return module(s, forward)
+
+def vae_mid(ch, groups):
+    """VAE mid block: ResNet, spatial attention, ResNet."""
+    s = struct(
+        res0 = vae_resnet(ch, ch, groups),
+        attn = vae_mid_attn(ch, groups),
+        res1 = vae_resnet(ch, ch, groups),
+    )
+
+    def forward(s, x, grid):
+        h = s.res0(x, grid)
+        h = s.attn(h, grid)
+        return s.res1(h, grid)
+
+    return module(s, forward)
+
+def vae_up_block(c_prev, ch, n_resnets, has_upsample, groups):
+    """VAE decoder upsampling stage."""
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    resnets = []
+    cur = c_prev
+    for _ in range(n_resnets):
+        resnets.append(vae_resnet(cur, ch, groups))
+        cur = ch
+    s = struct(
+        resnets = resnets,
+        upsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if has_upsample else None,
+    )
+
+    def forward(s, h, grid):
+        for res in s.resnets:
+            h = res(h, grid)
+        if s.upsample != None:
+            up, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
+            h = s.upsample(up, grid, shape3)[0]
+        return (h, grid)
+
+    return module(s, forward)
+
+def vae_down_block(c_prev, ch, n_resnets, has_downsample, groups):
+    """VAE encoder downsampling stage."""
+    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    resnets = []
+    cur = c_prev
+    for _ in range(n_resnets):
+        resnets.append(vae_resnet(cur, ch, groups))
+        cur = ch
+    s = struct(
+        resnets = resnets,
+        downsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if has_downsample else None,
+    )
+
+    def forward(s, h, grid):
+        for res in s.resnets:
+            h = res(h, grid)
+        if s.downsample != None:
+            h, grid = s.downsample(h, grid, shape_down)
+        return (h, grid)
+
+    return module(s, forward)
+
+def vae_decoder(blocks, layers_per_block, groups):
+    """2D VAE decoder from post-quant latents to RGB pixels."""
+    vae_ch = 32
+    rgb = 3
+    top = blocks[-1]
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    up = []
+    c_prev = top
+    for i, ch in enumerate(reversed(blocks)):
+        up.append(vae_up_block(c_prev, ch, layers_per_block + 1, i + 1 < len(blocks), groups))
+        c_prev = ch
+    s = struct(
+        conv_in = conv3d(vae_ch, top, 9, dtype.bf16, bias = dtype.f32),
+        mid = vae_mid(top, groups),
+        up = up,
+        norm_out = group_norm(blocks[0], groups),
+        conv_out = conv3d(blocks[0], rgb, 9, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, z, grid):
+        h = s.conv_in(z, grid, shape3)[0]
+        h = s.mid(h, grid)
+        for b in s.up:
+            h, grid = b(h, grid)
+        h = s.norm_out(h, grid, True)
+        y = s.conv_out(h, grid, shape3)[0]
+        output("pixels", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def vae_encoder(blocks, layers_per_block, groups):
+    """2D VAE encoder from RGB pixels to pre-quant latents."""
+    vae_ch = 32
+    rgb = 3
+    top = blocks[-1]
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    down = []
+    c_prev = blocks[0]
+    for i, ch in enumerate(blocks):
+        down.append(vae_down_block(c_prev, ch, layers_per_block, i + 1 < len(blocks), groups))
+        c_prev = ch
+    s = struct(
+        conv_in = conv3d(rgb, blocks[0], 9, dtype.bf16, bias = dtype.f32),
+        down = down,
+        mid = vae_mid(top, groups),
+        norm_out = group_norm(top, groups),
+        conv_out = conv3d(top, 2 * vae_ch, 9, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb)
+        h = s.conv_in(x, grid, shape3)[0]
+        for b in s.down:
+            h, grid = b(h, grid)
+        h = s.mid(h, grid)
+        h = s.norm_out(h, grid, True)
+        return (s.conv_out(h, grid, shape3)[0], grid)
+
+    return module(s, forward)
+
+def vae(c):
+    """FLUX.2 VAE with packed per-channel batch normalization on its latents."""
+    in_ch = 128
+    vae_ch = 32
+    pack = 2
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    s = struct(
+        bn_zero = weight([in_ch]),
+        bn_scale = weight([in_ch]),
+        bn_rscale = weight([in_ch]),
+        bn_mean = weight([in_ch]),
+        quant_conv = conv3d(2 * vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
+        post_quant_conv = conv3d(vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
+        decoder = vae_decoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups),
+        encoder = vae_encoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups),
+    )
+
+    def forward(s, decode_arm, encode_arm):
+        # Decode: denormalize packed latents, post-quant conv, spatial decode.
+        dgrid = decode_arm.grid()
+        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch)
+        # The batch norm is per packed channel; the pack is also the input's fresh copy.
+        z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, pack, pack])
+        z = standardize(z, s.bn_zero, s.bn_scale)
+        z = add_bias(s.bn_mean, z)
+        z, dgrid = ops.conv.pixel_shuffle(z, dgrid, [1, pack, pack])
+        z = s.post_quant_conv(z, dgrid, shape1)[0]
+        s.decoder(z, dgrid)
+
+        # Encode: spatial encode, quant conv, normalize packed latents.
+        h, egrid = s.encoder(encode_arm)
+        mean = s.quant_conv(h, egrid, shape1)[0]
+        packed, egrid = ops.conv.pixel_unshuffle(mean, egrid, [1, pack, pack])
+        ez = standardize(packed, s.bn_mean, s.bn_rscale)
+        ez, egrid = ops.conv.pixel_shuffle(ez, egrid, [1, pack, pack])
+        output("pixels", ez, grid = egrid)
+
+    return module(s, forward)
+
+# Root model: FLUX.2 denoiser, Qwen3 text encoder, and 2D VAE.
+
+def model(c, deploy):
+    banks = roles(deploy, "banks", exact = True).banks
+    if c.heads * c.head_dim != c.dim:
+        fail("plain MHA over 128-wide heads: heads × 128 is the width")
+    s = struct(
+        dit = denoiser(c, banks),
+        te = text_encoder(c, banks, dtype.bf16),
+        vae = vae(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
+        switch("stream", ["context", "latents", "reference"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.te(reading("text"))
+        s.dit(reading("denoise"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
+
+    return module(s, forward)
+
+# Domain metadata: latent geometry and empirical flow-matching schedule.
+
+def generative(m):
+    c = m.spec
+
+    def empirical_mu(image_rows, steps):
+        a1, b1 = 8.73809524e-5, 1.89833333
+        a2, b2 = 0.00016927, 0.45666666
+        rows = float(image_rows)
+        if image_rows > 4300:
+            return f32(a2 * rows + b2)
+        m_200 = a2 * rows + b2
+        m_10 = a1 * rows + b1
+        a = (m_200 - m_10) / 190.0
+        b = m_200 - 200.0 * a
+        return f32(a * float(steps) + b)
+
+    def sigmas(image_rows, steps):
+        steps = max(steps, 1)
+        shift = exp(empirical_mu(image_rows, steps))
+        n = float(steps)
+        out = []
+        for i in range(steps):
+            sigma = 1.0 - float(i) * (1.0 - 1.0 / n) / max(n - 1.0, 1.0)
+            out.append(f32(shift / (shift + 1.0 / sigma - 1.0)))
+        return out
+
+    return generation(
+        latent = latent_space(
+            channels = 32,
+            spatial_compression = 8,
+            temporal_compression = 1,
+            first_frames = 1,
+        ),
+        schedule = schedule(
+            "flow",
+            shift = expf(empirical_mu(4096, c.steps)),
+            train_steps = 1000,
+            pinned_sigmas = sigmas(4096, c.steps),
+        ),
+    )
+
+# Checkpoints: a diffusers pipeline (`dit.`/`te.`/`vae.` prefixes) or, for a
+# transformer alone, a bare transformer state_dict.
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_biased(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def adaln_order(slices):
+        return {
+            3: [1, 0, 2],
+            6: [1, 0, 2, 4, 3, 5],
+        }[slices]
+
+    def reordered(e, order, width, axis = 0):
+        return concat(axis, [e.slice(axis, i * width, width) for i in order])
+
+    def modulation(reads, w, name, slices, dim):
+        reads.read_expr(w, reordered(src(name), adaln_order(slices), dim))
+
+    def column_block(reads, w, name, start, length):
+        held = stored(name)
+        want = encoding(w.dtype)
+        sliced = src(name).slice(1, start, length)
+        if held == want:
+            reads.read_expr(w, sliced)
+            return
+        staged = w.name + ".read"
+        reads.push(tensor(staged, sliced, held, shape = w.shape, internal = True))
+        reads.push(tensor(w.name, out(staged).cast(want), want, shape = w.shape))
+
+    def read_attn(reads, a, stem, qkv, norms, out_name):
+        n = lambda s: "{}.attn.{}.weight".format(stem, s)
+        for leg, s in zip([a.q, a.k, a.v], qkv):
+            reads.read(leg, n(s))
+        reads.read(a.q_norm.w, n(norms[0]))
+        reads.read(a.k_norm.w, n(norms[1]))
+        reads.read(a.out, n(out_name))
+
+    def read_swiglu(reads, ff, stem):
+        reads.read(ff.linear_in, stem + ".linear_in.weight")
+        reads.read(ff.linear_out, stem + ".linear_out.weight")
+
+    def read_dit(reads, dit, prefix):
+        dim = c.dim
+        w = lambda tail: prefix + tail + ".weight"
+        reads.read(dit.x_embed, w("x_embedder"))
+        if dit.context_embed != None:
+            reads.read(dit.context_embed, w("context_embedder"))
+        reads.read(dit.t_embed.linear_1, w("time_guidance_embed.timestep_embedder.linear_1"))
+        reads.read(dit.t_embed.linear_2, w("time_guidance_embed.timestep_embedder.linear_2"))
+        if dit.g_embed != None:
+            reads.read(dit.g_embed.linear_1, w("time_guidance_embed.guidance_embedder.linear_1"))
+            reads.read(dit.g_embed.linear_2, w("time_guidance_embed.guidance_embedder.linear_2"))
+
+        modulation(reads, dit.mod_img, w("double_stream_modulation_img.linear"), 6, dim)
+        modulation(reads, dit.mod_txt, w("double_stream_modulation_txt.linear"), 6, dim)
+        modulation(reads, dit.mod_single, w("single_stream_modulation.linear"), 3, dim)
+
+        for i, block in enumerate(dit.double):
+            stem = prefix + "transformer_blocks.{}".format(i)
+            read_attn(reads, block.img.attn, stem, ["to_q", "to_k", "to_v"], ["norm_q", "norm_k"], "to_out.0")
+            read_swiglu(reads, block.img.ff, stem + ".ff")
+            read_attn(
+                reads,
+                block.txt.attn,
+                stem,
+                ["add_q_proj", "add_k_proj", "add_v_proj"],
+                ["norm_added_q", "norm_added_k"],
+                "to_add_out",
+            )
+            read_swiglu(reads, block.txt.ff, stem + ".ff_context")
+
+        for i, block in enumerate(dit.single):
+            stem = prefix + "single_transformer_blocks.{}.attn".format(i)
+            reads.read(block.in_proj, stem + ".to_qkv_mlp_proj.weight")
+            reads.read(block.q_norm.w, stem + ".norm_q.weight")
+            reads.read(block.k_norm.w, stem + ".norm_k.weight")
+            out_w = stem + ".to_out.weight"
+            column_block(reads, block.out_attn, out_w, 0, dim)
+            column_block(reads, block.out_mlp, out_w, dim, c.inter)
+
+        reads.read(dit.norm_out, w("norm_out.linear"))
+        reads.read(dit.proj_out, w("proj_out"))
+
+    def read_te(reads, te):
+        prefix = "te.language_model.model." if has("te.language_model.model.embed_tokens.weight") else "te.model."
+        reads.read(te.embed, prefix + "embed_tokens.weight")
+        for l, w in enumerate(te.layers):
+            n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.q, n("self_attn.q_proj.weight"))
+            reads.read(w.k, n("self_attn.k_proj.weight"))
+            reads.read(w.v, n("self_attn.v_proj.weight"))
+            reads.read(w.o, n("self_attn.o_proj.weight"))
+            if w.q_norm != None:
+                reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
+                reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+        for i, w in enumerate(te.proj or []):
+            column_block(reads, w, "dit.context_embedder.weight", c.te_hidden * i, c.te_hidden)
+
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def conv_head(reads, cv, stem, rows_stored):
+        kernel = stem + ".weight"
+        natural = list(cv.w.shape)
+        natural[0] = rows_stored
+        rows = cv.w.shape[0]
+        reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows))
+        bias = stem + ".bias"
+        held = stored(bias)
+        want = encoding(cv.bias.dtype)
+        head = cv.bias.name + ".head"
+        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
+        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
+
+    def read_group_norm(reads, n, stem):
+        reads.read(n.w, stem + ".weight")
+        reads.read(n.bias, stem + ".bias")
+
+    def read_resnet(reads, r, stem):
+        read_group_norm(reads, r.norm1, stem + ".norm1")
+        read_conv(reads, r.conv1, stem + ".conv1")
+        read_group_norm(reads, r.norm2, stem + ".norm2")
+        read_conv(reads, r.conv2, stem + ".conv2")
+        if r.shortcut != None:
+            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
+
+    def read_mid(reads, mid, stem):
+        read_resnet(reads, mid.res0, stem + ".resnets.0")
+        a = mid.attn
+        n = lambda s: stem + ".attentions.0." + s
+        read_group_norm(reads, a.norm, n("group_norm"))
+        read_biased(reads, a.q, n("to_q"))
+        read_biased(reads, a.k, n("to_k"))
+        read_biased(reads, a.v, n("to_v"))
+        read_biased(reads, a.out, n("to_out.0"))
+        read_resnet(reads, mid.res1, stem + ".resnets.1")
+
+    def batch_norm(reads, v, mean, var):
+        bn_eps = 1e-4
+        held = stored(var)
+        shape = v.bn_scale.shape
+        var_eps = v.bn_scale.name + ".var_eps"
+        reads.push(tensor(var_eps, src(var).bias(bn_eps), held, shape = shape, internal = True))
+        for plane, op in [(v.bn_scale, "sqrt"), (v.bn_rscale, "rsqrt")]:
+            root = plane.name + ".of_var"
+            reads.push(tensor(root, out(var_eps).unary(op), held, shape = shape, internal = True))
+            want = encoding(plane.dtype)
+            reads.push(tensor(plane.name, out(root) if want == held else out(root).cast(want), want, shape = shape))
+        reads.read(v.bn_mean, mean)
+        want = encoding(v.bn_zero.dtype)
+        if want.raw == None:
+            fail("`{}`: a zero plane is stated raw, not {}".format(v.bn_zero.name, want))
+        shape = v.bn_zero.shape
+        reads.push(tensor(v.bn_zero.name, fill(0.0, shape, raw(want.raw)), want, shape = shape))
+
+    def read_vae(reads, v):
+        batch_norm(reads, v, "vae.bn.running_mean", "vae.bn.running_var")
+        read_conv(reads, v.post_quant_conv, "vae.post_quant_conv")
+        conv_head(reads, v.quant_conv, "vae.quant_conv", 64)
+
+        at = lambda tail: "vae." + tail
+        d = v.decoder
+        read_conv(reads, d.conv_in, at("decoder.conv_in"))
+        read_mid(reads, d.mid, at("decoder.mid_block"))
+        for i, up in enumerate(d.up):
+            for r, block in enumerate(up.resnets):
+                read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
+            if up.upsample != None:
+                read_conv(reads, up.upsample, at("decoder.up_blocks.{}.upsamplers.0.conv".format(i)))
+        read_group_norm(reads, d.norm_out, at("decoder.conv_norm_out"))
+        read_conv(reads, d.conv_out, at("decoder.conv_out"))
+
+        e = v.encoder
+        read_conv(reads, e.conv_in, at("encoder.conv_in"))
+        for i, down in enumerate(e.down):
+            for r, block in enumerate(down.resnets):
+                read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
+            if down.downsample != None:
+                read_conv(reads, down.downsample, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
+        read_mid(reads, e.mid, at("encoder.mid_block"))
+        read_group_norm(reads, e.norm_out, at("encoder.conv_norm_out"))
+        read_conv(reads, e.conv_out, at("encoder.conv_out"))
+
+    def read(reads, m, prefix):
+        read_dit(reads, m.dit, prefix)
+        if m.te != None:
+            read_te(reads, m.te)
+        if m.vae != None:
+            read_vae(reads, m.vae)
+
+    pipeline = lambda checkpoint: has_prefix("dit.")
+    found = [
+        checkpoint(
+            "hf",
+            recognizes = pipeline,
+            extra = lambda reads, m: read(reads, m, "dit."),
+        ),
+    ]
+    if m.te == None and m.vae == None:
+        found.append(
+            checkpoint(
+                "hf",
+                recognizes = lambda checkpoint: not pipeline(checkpoint),
+                extra = lambda reads, m: read(reads, m, ""),
+            ),
+        )
+    return found

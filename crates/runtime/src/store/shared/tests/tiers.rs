@@ -627,6 +627,18 @@ fn a_list_compaction_frees_whole_chunks_of_scattered_pages() {
         free_before + 2,
         "the chunks emptied stand free whole"
     );
+    // verify `cache_page_keys` reverse index was updated by real `commit_relocate`:
+    // evicting any relocated-from page ID must be a no-op (0 evicted), while all 6 cached pages
+    // remain reachable under their relocated-to page IDs.
+    for &old_id in &from {
+        if !to.contains(&old_id) {
+            assert_eq!(
+                kv.on_vm_evicted_pages(&[old_id]),
+                0,
+                "relocated-from page {old_id} must not remain in cache_page_keys"
+            );
+        }
+    }
     let run = kv.cached_run(&keys);
     assert_eq!(run.len(), 6);
     let mut chunks_now = HashSet::new();
@@ -642,6 +654,12 @@ fn a_list_compaction_frees_whole_chunks_of_scattered_pages() {
         );
     }
     assert_eq!(chunks_now.len(), 1, "every page in one chunk");
+    // And evicting a relocated-to page ID via `on_vm_evicted_pages` must find and drop the entry.
+    assert!(
+        kv.on_vm_evicted_pages(&[to[0]]) >= 1,
+        "relocated-to page {} must be indexed in cache_page_keys after commit_relocate",
+        to[0]
+    );
 }
 
 /// Idle cache whose pages interleave: a chunk opens by what holds its pages

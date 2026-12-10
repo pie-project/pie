@@ -1,7 +1,7 @@
 //! What the planes' defaults do, asked of every policy built on them.
 
-use plex_host::runtime::wit::Tier;
-use plex_host::tables::{
+use ::policy::runtime::wit::Tier;
+use ::policy::tables::{
     COLUMNS, PLACEMENT_HELPERS, PLACEMENT_WORKERS, REPLICATION_WORKERS, RETENTION_PRIORITY,
     RETENTION_TIERS, SCHEDULE_HOLD, SCHEDULE_PRIORITY, Value,
 };

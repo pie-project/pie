@@ -1,0 +1,22 @@
+[package]
+name = "pie-kernel-abi"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Stable C-ABI vtable (`PieKernelVtable`), borrowed backend handle view (`PieBackendHandles`), FFI panic guard, and `RTLD_LOCAL` shared-library / static-rlib plugin loader for drop-in Pie kernels."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "pie_kernel_abi"
+path = "src/lib.rs"
+
+[dependencies]
+thiserror = "2.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

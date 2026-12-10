@@ -41,6 +41,9 @@ pub struct ChannelCell {
     front_override: Option<Vec<u8>>,
     /// The cells the host has taken.
     taken: u64,
+    /// Sealed against post-seed host `put`/`set` once a read-only seeded
+    /// channel has committed its seed or been shared across pipelines/instances.
+    readonly_sealed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +123,7 @@ impl ChannelCell {
             poisoned: None,
             front_override: None,
             taken: 0,
+            readonly_sealed: false,
         }
     }
 
@@ -255,6 +259,11 @@ impl ChannelCell {
             writes,
             extern_dir: extern_binding.map(|(_, dir)| dir),
         });
+        if self.is_readonly_seeded_device()
+            && (self.taken_seed.is_some() || self.attachments.len() > 1)
+        {
+            self.readonly_sealed = true;
+        }
         Ok(())
     }
 
@@ -265,6 +274,27 @@ impl ChannelCell {
 
     pub fn endpoint(&self) -> Option<Arc<ChannelEndpoint>> {
         self.endpoint.clone()
+    }
+
+    /// Whether this channel is an immutable read-only device-only seeded channel
+    /// (e.g., persistent LoRA weight planes declared `HostRole::None, seeded: true`
+    /// with zero pass writes) that may safely be shared across concurrent
+    /// `Pipeline`s without host-mirror polling or writer races. Value-holding
+    /// `HostRole::Writer` channels are never included so host `set()` /
+    /// `front_override` updates and single-pipeline checks remain intact.
+    pub fn is_readonly_seeded_device(&self) -> bool {
+        self.seeded
+            && self.role == Some(HostRole::None)
+            && !self.attachments.iter().any(|a| a.writes)
+    }
+
+    /// Permanently seals a read-only seeded channel against any post-seed host
+    /// `put` or `set`, preventing cross-pipeline races or stale cached adapter
+    /// landings.
+    pub fn seal_readonly_seeded(&mut self) {
+        if self.is_readonly_seeded_device() {
+            self.readonly_sealed = true;
+        }
     }
 
     /// A fire that will move this device ring counts its moves here; the
@@ -360,6 +390,15 @@ impl ChannelCell {
                 got: native.len(),
             });
         }
+        if self.readonly_sealed || (self.is_readonly_seeded_device() && self.taken_seed.is_some()) {
+            return Err(ChannelError::WrongRole {
+                role: self.role.unwrap_or(HostRole::None),
+                op: "put",
+            });
+        }
+        if self.is_readonly_seeded_device() && !self.staged.is_empty() {
+            return Err(ChannelError::SeedAlreadyStaged);
+        }
         match self.role {
             None | Some(HostRole::Writer) => {}
             Some(role) => {
@@ -411,6 +450,12 @@ impl ChannelCell {
         }
         if let Some(reason) = &self.poisoned {
             return Err(ChannelError::Poisoned(reason.clone()));
+        }
+        if self.readonly_sealed || self.role == Some(HostRole::None) {
+            return Err(ChannelError::WrongRole {
+                role: self.role.unwrap_or(HostRole::None),
+                op: "set",
+            });
         }
 
         if let Some(endpoint) = self.endpoint.clone() {
@@ -655,6 +700,9 @@ impl ChannelCell {
     pub fn take_seed(&mut self) -> Result<Vec<u8>, ChannelError> {
         let seed = self.staged.pop_front().ok_or(ChannelError::MissingSeed)?;
         self.taken_seed = Some(seed.clone());
+        if self.is_readonly_seeded_device() {
+            self.readonly_sealed = true;
+        }
         Ok(seed)
     }
 
@@ -668,9 +716,15 @@ impl ChannelCell {
 
     pub fn commit_seed(&mut self) {
         if self.taken_seed.is_some() {
+            if self.is_readonly_seeded_device() {
+                self.readonly_sealed = true;
+            }
             return;
         }
         self.taken_seed = self.staged.pop_front();
+        if self.is_readonly_seeded_device() {
+            self.readonly_sealed = true;
+        }
         if self.role != Some(HostRole::Writer) {
             return;
         }

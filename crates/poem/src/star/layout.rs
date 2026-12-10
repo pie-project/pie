@@ -1,7 +1,7 @@
 //! What a layout may use: weights, dtypes and the arithmetic their shapes
 //! are written in.
 
-use crate::{Dtype, Precision, Weight};
+use crate::{AdapterWeight, Dtype, Precision, Weight};
 use std::cell::Cell;
 
 use starlark::environment::GlobalsBuilder;
@@ -14,7 +14,7 @@ use starlark::values::{Heap, Value};
 use starlark_derive::starlark_module;
 
 use crate::star::values::{
-    DtypeValue, PrecisionValue, WeightValue, precision, precision_word, word,
+    AdapterWeightValue, DtypeValue, PrecisionValue, WeightValue, precision, precision_word, word,
 };
 
 thread_local! {
@@ -35,6 +35,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] dtype: Option<Value<'v>>,
         #[starlark(require = named)] values: Option<UnpackList<UnpackFloat>>,
     ) -> anyhow::Result<WeightValue> {
+        crate::star::module::require_declare("weight")?;
         let stated = match dtype.filter(|d| !d.is_none()) {
             Some(dtype) => precision(dtype)?,
             None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
@@ -44,7 +45,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
         // A weight states no cut until the layout says otherwise; the
         // compiler infers it.
         let mut w = Weight {
-            shard: crate::Shard::Inferred,
+            shard: crate::Split::Inferred,
             ..Weight::at(String::new(), shape.items, stated)
         };
         if let Some(values) = values {
@@ -59,6 +60,53 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
             w.values = Some(values.items.iter().map(|v| v.0 as f32).collect());
         }
         Ok(WeightValue(w))
+    }
+
+    /// Declare a single-request adapter weight bank (`Def::Bank`,
+    /// `BankKind::Adapter`, reloadable) of logical shape
+    /// `[dim]` (1D scale vector) or `[out_dim, in_dim]` (2D projection), stored
+    /// in `dtype` (or the deployment's compute dtype when omitted).
+    fn adapter_weight<'v>(
+        #[starlark(require = pos)] shape: UnpackList<u64>,
+        #[starlark(require = pos, default = starlark::values::none::NoneOr::None)]
+        dtype: starlark::values::none::NoneOr<Value<'v>>,
+    ) -> anyhow::Result<AdapterWeightValue> {
+        crate::star::module::require_declare("adapter_weight")?;
+        if shape.items.is_empty() || shape.items.len() > 2 {
+            anyhow::bail!(
+                "an adapter_weight has 1D `[dim]` or 2D `[out_dim, in_dim]` shape, got {:?}",
+                shape.items
+            );
+        }
+        if shape.items.contains(&0) {
+            anyhow::bail!(
+                "an adapter_weight shape cannot contain 0, got {:?}",
+                shape.items
+            );
+        }
+        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
+            Some(dt) => {
+                let p = precision(dt)?;
+                if p.act.is_some() {
+                    anyhow::bail!(
+                        "an adapter_weight takes a compute dtype, not quantized precision `{}`",
+                        precision_word(p)
+                    );
+                }
+                p.dtype
+            }
+            None => COMPUTE.with(Cell::get).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "an adapter_weight states no dtype and its deployment computes in none"
+                )
+            })?,
+        };
+        Ok(AdapterWeightValue(AdapterWeight {
+            name: String::new(),
+            shape: shape.items,
+            dtype,
+            shard: crate::Split::Inferred,
+        }))
     }
 
     /// The deployment's stated dtypes named as the layout reads them: one

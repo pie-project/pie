@@ -3,6 +3,7 @@ pub mod canonical;
 pub mod contract;
 pub mod loader;
 mod unigram;
+mod wordpiece;
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
@@ -70,12 +71,53 @@ fn collapse_space_runs(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn collapse_whitespace_to_space(text: &str) -> Cow<'_, str> {
+    let mut needs_change = false;
+    let mut prev_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if ch != ' ' || prev_ws {
+                needs_change = true;
+                break;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+        }
+    }
+    if !needs_change {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_run = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !in_run {
+                out.push(' ');
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
 #[derive(Debug)]
 pub(crate) enum Pipeline {
     ByteLevelRegex {
         nfc: bool,
+        collapse_whitespace: bool,
+        lowercase: bool,
         splitters: Vec<Splitter>,
         bpe_mode: BpeMode,
+        end_of_word_suffix: Option<String>,
+    },
+    CharBpe {
+        splitters: Vec<Splitter>,
+        unk_token_id: Option<u32>,
+        join_with_space: bool,
     },
     ByteFallbackReplace {
         normalizer_from: String,
@@ -90,13 +132,26 @@ pub(crate) enum Pipeline {
         prepend_always: bool,
         eos_id: Option<u32>,
     },
+    WordPiece {
+        prefix: String,
+        unk_id: u32,
+        max_input_chars: usize,
+        clean_text: bool,
+        handle_chinese_chars: bool,
+        strip_accents: bool,
+        lowercase: bool,
+        cleanup: bool,
+    },
     RawChar,
 }
 
 impl Pipeline {
     fn grammar_token_bytes(&self, raw: Arc<[u8]>) -> Arc<[u8]> {
         match self {
-            Self::ByteLevelRegex { .. } | Self::RawChar => raw,
+            Self::ByteLevelRegex { .. }
+            | Self::CharBpe { .. }
+            | Self::WordPiece { .. }
+            | Self::RawChar => raw,
             Self::Unigram { replacement, .. } => {
                 replace_bytes(raw.as_ref(), replacement.as_bytes(), b" ").into()
             }
@@ -149,6 +204,7 @@ pub struct TokenizerDecoder {
     pending_utf8: Vec<u8>,
     fallback_run: Vec<u8>,
     strip_armed: bool,
+    emitted_any: bool,
 }
 
 impl Tokenizer {
@@ -212,6 +268,7 @@ impl Tokenizer {
             tokenizer: self.clone(),
             skip_special: specials == Specials::Skip,
             strip_armed: self.strips_decoder_marker(),
+            emitted_any: false,
             pending_utf8: Vec::new(),
             fallback_run: Vec::new(),
         }
@@ -273,6 +330,18 @@ impl Tokenizer {
             return;
         }
         match &self.pipeline {
+            Pipeline::ByteLevelRegex {
+                bpe_mode,
+                end_of_word_suffix: Some(suffix),
+                ..
+            } => bpe::bpe_encode_bytes_with_suffix(
+                piece.as_bytes(),
+                suffix.as_bytes(),
+                &self.bpe,
+                bpe_mode.prefer_whole_token(),
+                None,
+                ids,
+            ),
             Pipeline::ByteLevelRegex { bpe_mode, .. } => bpe::bpe_encode_bytes(
                 piece.as_bytes(),
                 &self.bpe,
@@ -281,23 +350,83 @@ impl Tokenizer {
                 None,
                 ids,
             ),
+            Pipeline::CharBpe { unk_token_id, .. } => {
+                bpe::bpe_encode_chars(piece, &self.bpe, false, false, *unk_token_id, ids)
+            }
             Pipeline::ByteFallbackReplace { unk_token_id, .. } => {
                 bpe::bpe_encode_chars(piece, &self.bpe, false, true, *unk_token_id, ids)
             }
             Pipeline::Unigram { scores, .. } => scores.encode(piece, ids),
+            Pipeline::WordPiece {
+                prefix,
+                unk_id,
+                max_input_chars,
+                ..
+            } => wordpiece::wordpiece_encode_word(
+                piece,
+                &self.bpe,
+                prefix,
+                *unk_id,
+                *max_input_chars,
+                ids,
+            ),
             Pipeline::RawChar => bpe::bpe_encode_chars(piece, &self.bpe, true, false, None, ids),
         }
     }
 
     fn encode_text(&self, text: &str, starts_input: bool, ids: &mut Vec<u32>) {
         match &self.pipeline {
-            Pipeline::ByteLevelRegex { nfc, splitters, .. } => {
+            Pipeline::ByteLevelRegex {
+                nfc,
+                collapse_whitespace,
+                lowercase,
+                splitters,
+                ..
+            } => {
                 let text = if *nfc && is_nfc_quick(text.chars()) != IsNormalized::Yes {
                     Cow::Owned(text.nfc().collect())
                 } else {
                     Cow::Borrowed(text)
                 };
+                let text = if *collapse_whitespace {
+                    match collapse_whitespace_to_space(&text) {
+                        Cow::Borrowed(_) => text,
+                        Cow::Owned(s) => Cow::Owned(s),
+                    }
+                } else {
+                    text
+                };
+                let text = if *lowercase {
+                    Cow::Owned(text.to_lowercase())
+                } else {
+                    text
+                };
                 self.split_regex_sequence(&text, splitters, ids);
+            }
+            Pipeline::CharBpe { splitters, .. } => {
+                if splitters.is_empty() {
+                    self.encode_piece(text, ids);
+                } else {
+                    self.split_regex_sequence(text, splitters, ids);
+                }
+            }
+            Pipeline::WordPiece {
+                clean_text,
+                handle_chinese_chars,
+                strip_accents,
+                lowercase,
+                ..
+            } => {
+                let normalized = wordpiece::bert_normalize(
+                    text,
+                    *clean_text,
+                    *handle_chinese_chars,
+                    *strip_accents,
+                    *lowercase,
+                );
+                for word in wordpiece::bert_pre_tokenize(&normalized) {
+                    self.encode_piece(word, ids);
+                }
             }
             Pipeline::ByteFallbackReplace {
                 normalizer_from,
@@ -438,10 +567,46 @@ impl Tokenizer {
                 let text = text.replace(replacement.as_str(), " ");
                 text.strip_prefix(' ').map_or(text.clone(), str::to_string)
             }
-            Pipeline::ByteLevelRegex { .. } | Pipeline::RawChar => {
+            Pipeline::WordPiece {
+                prefix, cleanup, ..
+            } => {
+                let joined = self.decode_space_joined(ids, skip_special);
+                let mut sep = String::with_capacity(1 + prefix.len());
+                sep.push(' ');
+                sep.push_str(prefix);
+                let unprefixed = joined.replace(&sep, "");
+                if *cleanup {
+                    wordpiece::wordpiece_decode_cleanup(unprefixed)
+                } else {
+                    unprefixed
+                }
+            }
+            Pipeline::CharBpe {
+                join_with_space: true,
+                ..
+            } => self.decode_space_joined(ids, skip_special),
+            Pipeline::ByteLevelRegex { .. } | Pipeline::CharBpe { .. } | Pipeline::RawChar => {
                 self.decode_raw(ids, skip_special)
             }
         }
+    }
+
+    fn decode_space_joined(&self, ids: &[u32], skip_special: bool) -> String {
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        let mut first = true;
+        for &id in ids {
+            if skip_special && self.special_token_ids.binary_search(&id).is_ok() {
+                continue;
+            }
+            if let Some(raw) = self.bpe.id_to_bytes(id) {
+                if !first {
+                    bytes.push(b' ');
+                }
+                first = false;
+                bytes.extend_from_slice(raw);
+            }
+        }
+        bytes_to_string(bytes)
     }
 
     fn decode_raw(&self, ids: &[u32], skip_special: bool) -> String {
@@ -589,7 +754,65 @@ impl TokenizerDecoder {
     pub fn feed(&mut self, ids: &[u32]) -> String {
         let mut output = Vec::with_capacity(ids.len() * 4);
         match &self.tokenizer.pipeline {
-            Pipeline::ByteLevelRegex { .. } | Pipeline::RawChar | Pipeline::Unigram { .. } => {
+            Pipeline::WordPiece {
+                prefix, cleanup, ..
+            } => {
+                for &id in ids {
+                    if self.skip_special
+                        && self.tokenizer.special_token_ids.binary_search(&id).is_ok()
+                    {
+                        continue;
+                    }
+                    if let Some(raw) = self.tokenizer.bpe.id_to_bytes(id) {
+                        if let Some(stripped) = raw.strip_prefix(prefix.as_bytes()) {
+                            self.pending_utf8.extend_from_slice(stripped);
+                        } else {
+                            let attach_no_space = *cleanup
+                                && matches!(
+                                    raw,
+                                    b"." | b"?"
+                                        | b"!"
+                                        | b","
+                                        | b"n't"
+                                        | b"'m"
+                                        | b"'s"
+                                        | b"'ve"
+                                        | b"'re"
+                                );
+                            if self.emitted_any && !attach_no_space {
+                                self.pending_utf8.push(b' ');
+                            }
+                            self.pending_utf8.extend_from_slice(raw);
+                        }
+                        self.emitted_any = true;
+                        drain_utf8(&mut self.pending_utf8, &mut output, false);
+                    }
+                }
+            }
+            Pipeline::CharBpe {
+                join_with_space: true,
+                ..
+            } => {
+                for &id in ids {
+                    if self.skip_special
+                        && self.tokenizer.special_token_ids.binary_search(&id).is_ok()
+                    {
+                        continue;
+                    }
+                    if let Some(raw) = self.tokenizer.bpe.id_to_bytes(id) {
+                        if self.emitted_any {
+                            self.pending_utf8.push(b' ');
+                        }
+                        self.emitted_any = true;
+                        self.pending_utf8.extend_from_slice(raw);
+                        drain_utf8(&mut self.pending_utf8, &mut output, false);
+                    }
+                }
+            }
+            Pipeline::ByteLevelRegex { .. }
+            | Pipeline::CharBpe { .. }
+            | Pipeline::RawChar
+            | Pipeline::Unigram { .. } => {
                 for &id in ids {
                     if self.skip_special
                         && self.tokenizer.special_token_ids.binary_search(&id).is_ok()
@@ -651,7 +874,11 @@ impl TokenizerDecoder {
     pub fn finish(&mut self) -> String {
         let mut output = Vec::new();
         match &self.tokenizer.pipeline {
-            Pipeline::ByteLevelRegex { .. } | Pipeline::RawChar | Pipeline::Unigram { .. } => {
+            Pipeline::ByteLevelRegex { .. }
+            | Pipeline::CharBpe { .. }
+            | Pipeline::WordPiece { .. }
+            | Pipeline::RawChar
+            | Pipeline::Unigram { .. } => {
                 drain_utf8(&mut self.pending_utf8, &mut output, true);
             }
             Pipeline::ByteFallbackReplace { .. } => {
@@ -665,6 +892,7 @@ impl TokenizerDecoder {
         self.pending_utf8.clear();
         self.fallback_run.clear();
         self.strip_armed = self.tokenizer.strips_decoder_marker();
+        self.emitted_any = false;
     }
 }
 

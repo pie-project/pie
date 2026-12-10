@@ -17,15 +17,15 @@ pub use intrinsics::{
     M2_INTRINSIC_TABLE_BUFFER, M2_INTRINSIC_TOP_BUFFER, M2_LOGITS_BUFFER,
     M3_INTRINSIC_TABLE_BUFFER, addressed_slot, fused_channel_ceiling, m2_output_buffer,
 };
-pub use nucleus::emit_grouped_nucleus;
+pub use nucleus::{emit_grouped_nucleus, grouped_nucleus_temporary_need};
 pub use preamble::RUNTIME_TEMPLATE;
 pub use streamed::{
     M4_STEP_CONSTANT, STEP_NODE, STEP_NODES, STEP_VIEW, StepKind, StepNodes, emit_streamed_region,
     is_streamed_select, reduce_dispatch_levels, reduce_levels, step_kind, step_node_table,
-    step_value, streamed_step, streamed_temporary_need,
+    step_value, streamed_step, streamed_temporary_needs,
 };
 pub use streamed_topk::{TOPK_ROW_BYTES, emit_streamed_topk, streamed_topk_temporary_need};
-pub use topk::emit_grouped_topk;
+pub use topk::{emit_grouped_topk, grouped_topk_temporary_need};
 pub use validate::validate_singleton_plan;
 
 /// The library forms Metal's emitters serve: the nucleus sampler over f32
@@ -37,7 +37,7 @@ pub const LIBRARY_FORMS: crate::plan::LibraryForms = crate::plan::LibraryForms {
     bf16_cut: false,
 };
 
-pub const METAL_M1_EMITTER_VERSION: u16 = 82;
+pub const METAL_M1_EMITTER_VERSION: u16 = 83;
 
 pub const METAL_M1_MAX_CHANNELS: usize = 29;
 

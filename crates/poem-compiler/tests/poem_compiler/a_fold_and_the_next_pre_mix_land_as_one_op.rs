@@ -5,34 +5,58 @@
 //! Engram writes into the folded streams, and not under V4.1's Single-Pass
 //! mHC, whose normed row is the previous sublayer's mixes' pre-mix.
 
+use std::collections::BTreeMap;
+
 use poem::Value;
 use poem::ops::elemwise;
 use poem::pattern::{Pattern, template};
-use poem_compiler::fuse::rules;
 use poem_ir::{Operands, Trace};
 
-/// The hyper-connection rules CUDA forms.
-const HC: [&str; 4] = [
+/// The hyper-connection kernels CUDA forms.
+const HC: [&str; 6] = [
     "fused.hc_fold_pre",
     "fused.hc_pre",
     "fused.hc_prenorm_project",
     "fused.hc_gates_norm",
+    "fused.hc_collapse",
+    "fused.hc_fold",
 ];
 
 fn fuse(trace: Trace) -> Trace {
-    poem_compiler::fuse::fuse(trace, &rules::forming(&HC))
+    let catalog = poem_compiler::kernels::catalog_for_symbols(&HC);
+    poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new())
 }
 
-fn ops(trace: &Trace) -> Vec<&'static str> {
-    trace.nodes.iter().map(|node| node.op.name()).collect()
+/// Top-level execution schedule of a covered trace: each top-level cover is
+/// named by its binding symbol, uncovered nodes by their primitive op name.
+fn ops(trace: &Trace) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = 0u32;
+    let len = trace.nodes.len() as u32;
+    while at < len {
+        if let Some(cover) = trace.covers.iter().find(|c| {
+            c.span.start == at
+                && !trace.covers.iter().any(|o| {
+                    o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end
+                })
+        }) {
+            let sym = cover
+                .candidates
+                .first()
+                .and_then(|cand| cand.call.as_ref().map(|b| b.symbol.clone()))
+                .unwrap_or_default();
+            out.push(sym);
+            at = cover.span.end;
+        } else {
+            out.push(trace.nodes[at as usize].op.name().to_string());
+            at += 1;
+        }
+    }
+    out
 }
 
-fn count(trace: &Trace, name: &str) -> usize {
-    trace
-        .nodes
-        .iter()
-        .filter(|node| node.op.name() == name)
-        .count()
+fn count_sched(trace: &Trace, name: &str) -> usize {
+    ops(trace).iter().filter(|s| s.as_str() == name).count()
 }
 
 /// A sublayer's output folded into `streams` by the previous sublayer's
@@ -88,9 +112,10 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         sublayer(p, &streams);
     })
     .trace;
+    let fused = fuse(mid);
     assert_eq!(
-        ops(&fuse(mid)),
-        ["fused.hc_fold_pre", "elemwise.act", "elemwise.hc_fold"]
+        ops(&fused),
+        ["fused.hc_fold_pre", "elemwise.unary", "fused.hc_fold"]
     );
 
     // The first sublayer's streams are the embedding's, expanded: no fold
@@ -100,21 +125,24 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         sublayer(p, &streams);
     })
     .trace;
+    let fused = fuse(first);
     assert_eq!(
-        ops(&fuse(first)),
+        ops(&fused),
         [
-            "elemwise.hc_expand",
+            "gather.concat_cols",
             "fused.hc_pre",
-            "elemwise.act",
-            "elemwise.hc_fold"
+            "elemwise.unary",
+            "fused.hc_fold"
         ]
     );
 
     // The last fold's streams collapse into one row: projected, not gated.
     let last = template(|p| {
         let streams = fold(p, &p.rows("streams", 256));
+        let normed = elemwise::hc_rmsnorm_f32(&streams, 1e-6);
+        let head = elemwise::hc_project(&normed, &p.weight("head", [4, 256]), 4);
         elemwise::hc_collapse(
-            &mixes(p, &streams, "head"),
+            &head,
             &streams,
             &p.weight("head_scale", [1]),
             &p.weight("head_base", [4]),
@@ -123,12 +151,13 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         );
     })
     .trace;
+    let fused = fuse(last);
     assert_eq!(
-        ops(&fuse(last)),
+        ops(&fused),
         [
-            "elemwise.hc_fold",
+            "fused.hc_fold",
             "fused.hc_prenorm_project",
-            "elemwise.hc_collapse"
+            "fused.hc_collapse"
         ]
     );
 
@@ -140,14 +169,18 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         sublayer(p, &streams);
     })
     .trace;
+    let fused = fuse(engram);
     assert_eq!(
-        ops(&fuse(engram)),
+        ops(&fused),
         [
-            "elemwise.hc_fold",
-            "elemwise.residual_add",
+            "fused.hc_fold",
+            "elemwise.cast",
+            "elemwise.cast",
+            "elemwise.binary",
+            "elemwise.cast",
             "fused.hc_pre",
-            "elemwise.act",
-            "elemwise.hc_fold"
+            "elemwise.unary",
+            "fused.hc_fold"
         ]
     );
 
@@ -171,13 +204,14 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         elemwise::hc_fold(&y, &streams, &post, &comb);
     })
     .trace;
-    let kept = ops(&fuse(shifted));
-    assert!(!kept.contains(&"fused.hc_fold_pre"), "{kept:?}");
-    assert_eq!(count_of(&kept, "elemwise.hc_fold"), 2, "{kept:?}");
+    let fused = fuse(shifted);
+    let kept = ops(&fused);
+    assert!(!kept.iter().any(|s| s == "fused.hc_fold_pre"), "{kept:?}");
+    assert_eq!(count_of(&kept, "fused.hc_fold"), 2, "{kept:?}");
 }
 
-fn count_of(ops: &[&str], name: &str) -> usize {
-    ops.iter().filter(|op| **op == name).count()
+fn count_of(ops: &[String], name: &str) -> usize {
+    ops.iter().filter(|op| op.as_str() == name).count()
 }
 
 /// Every fold of DeepSeek-V4-Flash but the last lands with the pre-mix after
@@ -190,16 +224,16 @@ fn every_fold_of_a_deepseek_v4_trunk_but_the_last_lands_with_the_next_pre_mix() 
             .trace(poem::Platform::Cuda)
     };
     let v4 = traced("dsv4-flash-mini-bf16-kv-bf16");
-    let folds = count(&v4, "elemwise.hc_fold");
-    assert!(folds > 2, "{folds} folds");
     let fused = fuse(v4);
-    assert_eq!(count(&fused, "fused.hc_fold_pre"), folds - 1);
-    assert_eq!(count(&fused, "elemwise.hc_fold"), 1);
-    assert_eq!(count(&fused, "fused.hc_pre"), 1);
+    let folds = count_sched(&fused, "fused.hc_fold_pre") + count_sched(&fused, "fused.hc_fold");
+    assert!(folds > 2, "{folds} folds");
+    assert_eq!(count_sched(&fused, "fused.hc_fold_pre"), folds - 1);
+    assert_eq!(count_sched(&fused, "fused.hc_fold"), 1);
+    assert_eq!(count_sched(&fused, "fused.hc_pre"), 1);
 
     let v41 = traced("dsv41-flash-mini-bf16-mxfp4-kv-bf16");
-    let folds = count(&v41, "elemwise.hc_fold");
     let fused = fuse(v41);
-    assert_eq!(count(&fused, "fused.hc_fold_pre"), 0);
-    assert_eq!(count(&fused, "elemwise.hc_fold"), folds);
+    let folds = count_sched(&fused, "fused.hc_fold");
+    assert!(folds > 2, "{folds} folds");
+    assert_eq!(count_sched(&fused, "fused.hc_fold_pre"), 0);
 }

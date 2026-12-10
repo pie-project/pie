@@ -28,25 +28,13 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
     for row in rows {
         for platform in PLATFORMS {
             let trace = row.trace(platform);
-            let sinks = count(&trace, |op| {
-                matches!(op, Operation::Attn(Attn::Sink { .. }))
-            });
-            let decode = count(&trace, |op| {
+            let sinks = (0..trace.nodes.len())
+                .filter(|&i| poem_ir::decode_sink_prefix(&trace.nodes[i..]).is_some())
+                .count();
+            let paged = count(&trace, |op| {
                 matches!(
                     op,
-                    Operation::Attn(Attn::Decode {
-                        mask: Some(_),
-                        selection: None,
-                        bias: None,
-                        lse: Some(_),
-                        ..
-                    })
-                )
-            });
-            let prefill = count(&trace, |op| {
-                matches!(
-                    op,
-                    Operation::Attn(Attn::Prefill {
+                    Operation::Attn(Attn::Paged {
                         mask: Some(_),
                         selection: None,
                         bias: None,
@@ -56,10 +44,9 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
                 )
             });
             assert!(
-                prefill > 0 && decode == prefill && sinks == 2 * prefill,
-                "{} on {platform:?}: {decode} decode and {prefill} prefill arm(s) reading \
-                 the masks with their log-sum-exp, against {sinks} sink(s); every layer \
-                 has two sunk arms (decode, prefill), both masked",
+                paged > 0 && sinks == paged,
+                "{} on {platform:?}: {paged} paged arm(s) reading the masks with their \
+                 log-sum-exp, against {sinks} sink(s)",
                 row.name
             );
             let captures = count(&trace, |op| {
@@ -67,8 +54,8 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
             });
             assert_eq!(
                 captures,
-                prefill / 2,
-                "{} on {platform:?}: {captures} score capture(s) for {prefill} layer(s); \
+                paged / 2,
+                "{} on {platform:?}: {captures} score capture(s) for {paged} layer(s); \
                  every full-attention layer (the odd ones) adds its scores to the row",
                 row.name
             );
@@ -82,4 +69,43 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
             }
         }
     }
+}
+
+#[test]
+fn gpt_oss_20b_forms_48_of_48_fused_lse_sink_covers_after_regime_desugar() {
+    let dep = poem_compiler::catalog::deployment("gptoss-20b-u4g64-mxfp4-kv-bf16")
+        .expect("gptoss-20b deployment");
+    let mut raw = dep.trace(Platform::Cuda);
+    let _ = poem_compiler::regime::desugar_with_defaults(&mut raw, &[]).expect("desugar");
+    let catalog = poem_compiler::kernels::builtin_catalog("cuda");
+    let locked = std::collections::BTreeMap::new();
+    let t = poem_compiler::fuse::select::annotate_specs_where(
+        raw,
+        &catalog,
+        |s| s.stage == poem_ir::KernelStage::Pre,
+        &locked,
+    );
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for c in &t.covers {
+        for r in &c.candidates {
+            if let Some(b) = &r.call {
+                *counts.entry(b.symbol.clone()).or_default() += 1;
+            }
+        }
+    }
+    let lse_sink = *counts.get("fused.lse_sink").unwrap_or(&0);
+    let moe_experts = *counts.get("fused.moe_experts").unwrap_or(&0);
+    let moe_select_glu = *counts.get("fused.moe_select_glu").unwrap_or(&0);
+    assert_eq!(
+        lse_sink, 48,
+        "every decode + prefill attention arm (24 layers x 2) must fuse into fused.lse_sink; counts={counts:?}"
+    );
+    assert_eq!(
+        moe_experts, 24,
+        "every MoE layer (24) must form fused.moe_experts; counts={counts:?}"
+    );
+    assert_eq!(
+        moe_select_glu, 24,
+        "every MoE layer (24) must form laminar child fused.moe_select_glu; counts={counts:?}"
+    );
 }

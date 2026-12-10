@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use axum::Router;
-use controller_api::GatewayInfo;
+use fabric::control::GatewayInfo;
+use fabric::gateway::Request;
 use ids::{ReqId, SessionId, WorkerId};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
-use worker_api::Request;
 
 use crate::admission::AdmissionDecision;
 use crate::blob::{BlobStore, GatewayOriginStore};
@@ -27,7 +27,7 @@ use crate::policy::By;
 use crate::route::RoutingHandle;
 use crate::session::{AdmitReject, DispatchFail, Facts, Sessions, TurnRouter};
 use crate::worker::WorkerRegistry;
-use controller_api::Outcome;
+use fabric::control::Outcome;
 
 pub use crate::controller::GatewayControl;
 
@@ -85,7 +85,7 @@ struct RouteBackend {
 impl RouteBackend {
     /// The cluster policies, for a launch while any run.
     fn router_for(&self, req: &Request) -> Option<&policy::Cluster> {
-        let launch = matches!(req.message, client_api::ClientMessage::LaunchProcess { .. });
+        let launch = matches!(req.message, client::ClientMessage::LaunchProcess { .. });
         Some(self.router.as_ref()).filter(|router| launch && router.active())
     }
 }
@@ -99,7 +99,7 @@ struct Located {
 }
 
 fn addressed(req: &Request) -> Option<&str> {
-    use client_api::ClientMessage::*;
+    use client::ClientMessage::*;
     match &req.message {
         AttachProcess { process_id, .. }
         | TerminateProcess { process_id, .. }
@@ -128,9 +128,15 @@ impl TurnRouter for RouteBackend {
     ) -> std::result::Result<WorkerId, DispatchFail> {
         let router = self.router_for(req);
         let placed: Request;
+        let is_launch = matches!(req.message, client::ClientMessage::LaunchProcess { .. });
         let (req, preferred) = match router {
             Some(router) => {
-                let (workers, cluster_props, executors) = router.placement(req);
+                let (workers, cluster_props, mut executors) = router.placement(req);
+                if is_launch && executors.is_empty() {
+                    executors = self
+                        .routing
+                        .select_prefill_executors(req.want_model.as_deref());
+                }
                 placed = Request {
                     cluster_props,
                     executors,
@@ -141,7 +147,22 @@ impl TurnRouter for RouteBackend {
             None => {
                 let located = &self.located.lock().unwrap().workers;
                 let preferred = addressed(req).and_then(|process| located.get(process).copied());
-                (req, preferred.map(Placed::Located))
+                if is_launch && req.executors.is_empty() {
+                    let executors = self
+                        .routing
+                        .select_prefill_executors(req.want_model.as_deref());
+                    if executors.is_empty() {
+                        (req, preferred.map(Placed::Located))
+                    } else {
+                        placed = Request {
+                            executors,
+                            ..req.clone()
+                        };
+                        (&placed, preferred.map(Placed::Located))
+                    }
+                } else {
+                    (req, preferred.map(Placed::Located))
+                }
             }
         };
         let worker = match preferred {
@@ -259,6 +280,20 @@ fn no_nagle(listener: TcpListener) -> impl axum::serve::Listener<Addr = std::net
 }
 
 impl Gateway {
+    /// Attaches an in-process worker link to this gateway (for `pie serve`).
+    pub fn attach_inproc(
+        &self,
+        server_half: fabric::gateway::GatewayInboundServerChannel,
+        wc_client: fabric::gateway::WorkerControlClient,
+    ) -> tokio::task::JoinHandle<()> {
+        worker::attach_inproc(
+            self.state.sessions.clone(),
+            self.state.workers.clone(),
+            server_half,
+            wc_client,
+        )
+    }
+
     pub async fn serve(self) -> Result<()> {
         axum::serve(no_nagle(self.listener), self.app)
             .await
@@ -307,9 +342,15 @@ pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3
 impl GatewayHandle {
     /// Stops taking connections and lets open streams finish, for up to
     /// [`SHUTDOWN_GRACE`]: a stream that does not end in that time is cut.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
+        self.shutdown_within(SHUTDOWN_GRACE).await;
+    }
+
+    /// Stops taking connections and lets open streams flush and close for up
+    /// to `grace` before aborting remaining tasks.
+    pub async fn shutdown_within(mut self, grace: std::time::Duration) {
         self.shutdown.notify_one();
-        if tokio::time::timeout(SHUTDOWN_GRACE, &mut self.serve_task)
+        if tokio::time::timeout(grace, &mut self.serve_task)
             .await
             .is_err()
         {
@@ -325,7 +366,8 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
     let routing_rx = control.routing_watch();
 
     let sink: Arc<dyn controller::DirectorySink> = Arc::new(control.clone());
-    let workers = WorkerRegistry::with_directory(Some(sink), control.directory_watch());
+    let workers =
+        WorkerRegistry::with_directory(Some(sink), control.directory_watch(), routing_rx.clone());
     let routing = RoutingHandle::new(routing_rx, workers.connected_watch());
     // This gateway's id, once registered: the cluster policies name its
     // processes by it.
@@ -406,7 +448,7 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
 }
 
 pub async fn run(config: Config) -> Result<GatewayHandle> {
-    let control = controller_api::ControllerLink::dial(&config.controller).await?;
+    let control = fabric::control::ControllerLink::dial(&config.controller).await?;
     run_with(config, control).await
 }
 

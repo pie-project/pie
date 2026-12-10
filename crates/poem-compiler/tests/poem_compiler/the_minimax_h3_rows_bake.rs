@@ -231,7 +231,7 @@ fn one_joint_read_per_block_and_one_lane_read_per_refiner() {
             .filter(|node| {
                 matches!(
                     &node.op,
-                    Operation::Attn(Attn::Prefill {
+                    Operation::Attn(Attn::Paged {
                         mask: None,
                         selection: None,
                         bias: None,
@@ -453,34 +453,65 @@ fn the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual() {
         let plan = trace(deployment, Platform::Cuda);
         let mut modulates = 0usize;
         let mut folds = 0usize;
-        for node in &plan.nodes {
-            match &node.op {
-                Operation::Elemwise(Elemwise::Modulate { m, lane_of_row, .. }) => {
-                    modulates += 1;
-                    assert!(
-                        lane_of_row.is_some(),
-                        "`{deployment}`: H3 modulates per LANE, broadcast by request_of_token"
-                    );
-                    let ty = &plan.values[m.0 as usize].ty;
-                    assert!(
-                        matches!(ty, Ty::Tensor { shape, dtype: Dtype::F32 }
-                            if matches!(shape.as_slice(), [Dim::Lanes, _])),
-                        "`{deployment}`: a lane-vector chain lands `[Lanes, ·]` f32, not {ty:?}"
-                    );
-                }
-                Operation::Elemwise(Elemwise::ResidualAdd {
-                    gate: Some(_),
-                    y: r,
-                    y_out: r_out,
+        for w in plan.nodes.windows(10) {
+            if let [
+                poem_ir::Node {
+                    op:
+                        Operation::Gather(poem_ir::Gather::Rows {
+                            x: m,
+                            rows: _,
+                            y: mr,
+                        }),
                     ..
-                }) => {
-                    folds += 1;
-                    assert_eq!(
-                        plan.values[r.0 as usize].ty, plan.values[r_out.0 as usize].ty,
-                        "`{deployment}`: a gated fold answers its residual's own rectangle"
-                    );
-                }
-                _ => {}
+                },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { y: xf, .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
+            ] = w
+                && sp == mr
+                && like == xf
+                && *value == 1.0
+            {
+                modulates += 1;
+                let ty = &plan.values[m.0 as usize].ty;
+                assert!(
+                    matches!(ty, Ty::Tensor { shape, dtype: Dtype::F32 }
+                        if matches!(shape.as_slice(), [Dim::Lanes, _])),
+                    "`{deployment}`: a lane-vector chain lands `[Lanes, ·]` f32, not {ty:?}"
+                );
+            }
+        }
+        for w in plan.nodes.windows(7) {
+            if let Some(m) = poem_ir::decode_gated_residual_add(w) {
+                folds += 1;
+                assert_eq!(
+                    plan.values[m.y.0 as usize].ty, plan.values[m.y_out.0 as usize].ty,
+                    "`{deployment}`: a gated fold answers its residual's own rectangle"
+                );
             }
         }
         assert_eq!(

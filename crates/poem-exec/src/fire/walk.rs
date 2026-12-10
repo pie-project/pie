@@ -34,6 +34,20 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
     let mut captured = false;
     let mut runs: Vec<MaskSpan> = Vec::new();
     let mut outs: Vec<poem_ir::ValueId> = Vec::new();
+    // Precompute O(1) root-cover entry table once per fire rather than
+    // rebuilding and linearly scanning `top_level_covers` per region/node.
+    let root_at: Vec<Option<poem_ir::CoverId>> = if trace.covers.is_empty() {
+        Vec::new()
+    } else {
+        let mut table = vec![None; trace.nodes.len()];
+        for cid in poem_ir::cover::top_level_covers(&trace.covers) {
+            let start = trace.covers[cid.0 as usize].span.start as usize;
+            if let Some(slot) = table.get_mut(start) {
+                *slot = Some(cid);
+            }
+        }
+        table
+    };
     let mut cut: Vec<(poem_ir::RowAxis, &poem_ir::ClassSet, Vec<MaskSpan>)> = Vec::new();
     for (index, region) in compiled.template().iter().enumerate() {
         match region.phase {
@@ -127,17 +141,17 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
                         matches!(
                             node.op,
                             Operation::Linear(
-                                poem_ir::Linear::MoeSelect {
+                                poem_ir::Linear::IndexedMatmul {
                                     bias: None,
                                     quantized: false,
                                     quant: None,
                                     ..
-                                } | poem_ir::Linear::MoeSelect {
+                                } | poem_ir::Linear::IndexedMatmul {
                                     bias: None,
                                     quantized: true,
                                     quant: None,
                                     ..
-                                } | poem_ir::Linear::MoeSelect {
+                                } | poem_ir::Linear::IndexedMatmul {
                                     bias: None,
                                     quantized: true,
                                     quant: Some(_),
@@ -160,26 +174,26 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
                 runs.get(launch).map_or(0, |span| span.rows)
             };
 
-            for node_at in region.nodes.clone() {
-                let node = node_at;
-                let Some(node) = trace.nodes.get(node as usize) else {
-                    return Err(Fault::NoSuchNode {
-                        node,
-                        nodes: trace.nodes.len(),
-                    }
-                    .into());
-                };
-                if !dispatches {
-                    continue;
-                }
-                if passes > 1 {
-                    sink.tail(node_at >= tail_start);
-                }
-                if rows == 0 && !runs_bare(node) && !received(compiled, node, &mut outs) {
-                    continue;
-                }
-                dispatch.exec(node)?;
-            }
+            walk_span(
+                trace,
+                compiled,
+                dispatch,
+                sink,
+                if root_at.is_empty() {
+                    None
+                } else {
+                    Some(&root_at)
+                },
+                &[],
+                region.nodes.clone(),
+                WalkCtx {
+                    rows,
+                    passes,
+                    tail_start,
+                    dispatches,
+                },
+                &mut outs,
+            )?;
         }
 
         if copy {
@@ -197,6 +211,101 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
         sink.region_end(region);
     }
 
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct WalkCtx {
+    rows: u32,
+    passes: u32,
+    tail_start: u32,
+    dispatches: bool,
+}
+
+/// Walks `range` through the laminar `covers` at the current tree level.
+/// Whenever `node_at` enters a cover `C` contained in `range`, invokes
+/// `DispatchFused::cover`: on `Ok(true)` the entire `C.span` is skipped in
+/// 1 launch; on `Ok(false)` execution descends recursively into `C.children`
+/// and uncovered primitive leaves.
+#[allow(clippy::too_many_arguments)]
+fn walk_span<D: Dispatch + Serve, S: Sink>(
+    trace: &Trace,
+    compiled: &CompiledModel,
+    dispatch: &mut D,
+    sink: &mut S,
+    root_at: Option<&[Option<poem_ir::CoverId>]>,
+    child_covers: &[poem_ir::CoverId],
+    range: std::ops::Range<u32>,
+    ctx: WalkCtx,
+    outs: &mut Vec<poem_ir::ValueId>,
+) -> Result<()> {
+    let mut node_at = range.start;
+    while node_at < range.end {
+        let matched = if !ctx.dispatches {
+            None
+        } else if let Some(table) = root_at {
+            table.get(node_at as usize).copied().flatten()
+        } else {
+            child_covers
+                .iter()
+                .copied()
+                .find(|&cid| trace.covers[cid.0 as usize].span.start == node_at)
+        };
+        if let Some(cid) = matched {
+            let cover = &trace.covers[cid.0 as usize];
+            if cover.span.end <= range.end {
+                let active = ctx.rows > 0
+                    || (cover.span.start..cover.span.end).any(|j| {
+                        trace
+                            .nodes
+                            .get(j as usize)
+                            .is_some_and(|n| runs_bare(n) || received(compiled, n, outs))
+                    });
+                if active {
+                    if ctx.passes > 1 {
+                        sink.tail(node_at >= ctx.tail_start);
+                    }
+                    if crate::dispatch::DispatchFused::cover(dispatch, trace, cover, ctx.rows)? {
+                        dispatch.reached(cover.span.end);
+                        node_at = cover.span.end;
+                        continue;
+                    }
+                    // Candidate realizations declined: descend the laminar tree!
+                    walk_span(
+                        trace,
+                        compiled,
+                        dispatch,
+                        sink,
+                        None,
+                        &cover.children,
+                        cover.span.clone(),
+                        ctx,
+                        outs,
+                    )?;
+                }
+                node_at = cover.span.end;
+                continue;
+            }
+        }
+
+        let Some(node) = trace.nodes.get(node_at as usize) else {
+            return Err(Fault::NoSuchNode {
+                node: node_at,
+                nodes: trace.nodes.len(),
+            }
+            .into());
+        };
+        if ctx.dispatches {
+            if ctx.passes > 1 {
+                sink.tail(node_at >= ctx.tail_start);
+            }
+            if ctx.rows > 0 || runs_bare(node) || received(compiled, node, outs) {
+                dispatch.exec(node)?;
+                dispatch.reached(node_at + 1);
+            }
+        }
+        node_at += 1;
+    }
     Ok(())
 }
 
@@ -441,6 +550,155 @@ mod tests {
             structure.0.events.len(),
             compiled.template().len() * 2,
             "every region is opened and closed under a filter that dispatches none of it"
+        );
+    }
+
+    /// Laminar `Cover` tree dispatch:
+    /// - Root `Cover(0..3)` accepted -> 1 cover call, 0 primitive ops;
+    /// - Root `Cover(0..3)` declined, child `Cover(0..2)` accepted -> child cover + leaf op 2;
+    /// - Both declined -> all 3 primitive ops `[0, 1, 2]`.
+    #[test]
+    fn laminar_cover_tree_accepts_descends_and_falls_through_to_primitives() {
+        use poem_ir::{
+            Binding, BindingId, Cover, CoverId, ExecCapability, Realization, RealizeGuard,
+        };
+
+        let mut b = Build::new();
+        let x = b.input(4);
+        let a = b.op(x, 4, Guard::Always); // node 0
+        let c = b.op(a, 4, Guard::Always); // node 1
+        let d = b.op(c, 4, Guard::Always); // node 2
+        b.out(d);
+
+        // Child Cover(0..2) nested strictly inside Root Cover(0..3).
+        b.trace.covers.push(Cover {
+            span: 0..2,
+            children: vec![],
+            ins: vec![x],
+            outs: vec![c],
+            candidates: vec![Realization {
+                guard: RealizeGuard::Dynamic { batch_dep: false },
+                mode: ExecCapability::CaptureSafe,
+                binding: Binding::Pack(BindingId(1)),
+                may_decline: true,
+                scratch: Default::default(),
+                aliases: vec![],
+                layout_reqs: vec![],
+                synth: None,
+                call: None,
+                cost_us: 1.5,
+            }],
+        });
+        b.trace.covers.push(Cover {
+            span: 0..3,
+            children: vec![CoverId(0)],
+            ins: vec![x],
+            outs: vec![d],
+            candidates: vec![Realization {
+                guard: RealizeGuard::Dynamic { batch_dep: false },
+                mode: ExecCapability::CaptureSafe,
+                binding: Binding::Pack(BindingId(0)),
+                may_decline: true,
+                scratch: Default::default(),
+                aliases: vec![],
+                layout_reqs: vec![],
+                synth: None,
+                call: None,
+                cost_us: 1.0,
+            }],
+        });
+        poem_ir::cover::verify_laminar(&b.trace.covers, b.trace.nodes.len()).expect("laminar");
+
+        let compiled = compile(&b.trace, &budget(), &DeviceProfile::default()).expect("bakes");
+        let descriptor = fire(&compiled, &[Lane::new(0, 4)]);
+
+        // 1. Root accepted: 1 cover launch, 0 primitive ops.
+        let mut d_root = MockDispatch::new(&b.trace);
+        d_root.accept_covers = vec![0..3, 0..2];
+        walk(
+            &b.trace,
+            &compiled,
+            &descriptor,
+            &mut d_root,
+            &mut EagerSink,
+            Filter::default(),
+        )
+        .expect("walks");
+        assert_eq!(d_root.covered, vec![0..3]);
+        assert!(d_root.nodes().is_empty());
+
+        // 2. Root declined -> descends into child Cover(0..2) + leaf primitive 2.
+        let mut d_child = MockDispatch::new(&b.trace);
+        d_child.accept_covers.push(0..2);
+        walk(
+            &b.trace,
+            &compiled,
+            &descriptor,
+            &mut d_child,
+            &mut EagerSink,
+            Filter::default(),
+        )
+        .expect("walks");
+        assert_eq!(d_child.covered, vec![0..2]);
+        assert_eq!(d_child.nodes(), vec![2]);
+
+        // 3. Both declined -> falls through to all primitive leaves [0, 1, 2].
+        let mut d_leaf = MockDispatch::new(&b.trace);
+        walk(
+            &b.trace,
+            &compiled,
+            &descriptor,
+            &mut d_leaf,
+            &mut EagerSink,
+            Filter::default(),
+        )
+        .expect("walks");
+        assert!(d_leaf.covered.is_empty());
+        assert_eq!(d_leaf.nodes(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn walk_many_covers_bench_and_correctness() {
+        let mut b = Build::new();
+        let mut cur = b.input(4);
+        // 400 alternating guarded nodes (creates ~400 regions) with 200 covers.
+        let n_pairs = 200u32;
+        for i in 0..n_pairs {
+            let a = b.op(cur, 4, Guard::Always);
+            let c = b.op(a, 4, Guard::Always);
+            let start = i * 2;
+            b.trace.covers.push(poem_ir::Cover {
+                span: start..(start + 2),
+                children: vec![],
+                ins: vec![cur],
+                outs: vec![c],
+                candidates: vec![],
+            });
+            cur = c;
+        }
+        b.out(cur);
+        let compiled = compile(&b.trace, &budget(), &DeviceProfile::default()).expect("bakes");
+        let descriptor = fire(&compiled, &[Lane::new(0, 4)]);
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let mut d = MockDispatch::new(&b.trace);
+            d.accept_covers = (0..n_pairs).map(|i| (i * 2)..(i * 2 + 2)).collect();
+            walk(
+                &b.trace,
+                &compiled,
+                &descriptor,
+                &mut d,
+                &mut EagerSink,
+                Filter::default(),
+            )
+            .expect("walks");
+            assert_eq!(d.covered.len(), n_pairs as usize);
+            assert!(d.nodes().is_empty());
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_secs() < 5,
+            "walk_many_covers took too long: {elapsed:?}"
         );
     }
 }

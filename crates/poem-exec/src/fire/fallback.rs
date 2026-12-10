@@ -2,10 +2,7 @@ use core::ops::Range;
 
 use crate::error::KernelError;
 use poem_compiler::{CompiledModel, Fallback, Phase, PqTree, Region};
-use poem_ir::{
-    CacheRow, ClassSet, Def, Dim, Dtype, GeomKind, Node, Operands, RowAxis, RuntimeInput, Trace,
-    Ty, ValueId,
-};
+use poem_ir::{ClassSet, Node, Operands, RowAxis, Trace, ValueId};
 
 #[must_use]
 pub fn answers(compiled: &CompiledModel, axis: RowAxis, nodes: Range<u32>) -> Vec<Fallback> {
@@ -132,59 +129,12 @@ pub fn operands(nodes: &[Node], region: &Region) -> Option<(Vec<ValueId>, Vec<Va
     Some((ins, outs))
 }
 
-/// What an engine's copy of a window carries beside the token rows of bf16
-/// and f32 it gathers and scatters back ([`copyable_mask`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Carries {
-    /// Each gathered row's mask (`RuntimeInput::Mask`), gathered with its
-    /// rows: the fire's masks are per row.
-    pub masks: bool,
-    /// Token rows of integers a region only reads (an adapter's routes),
-    /// gathered and never scattered back.
-    pub read_ints: bool,
-}
+pub use poem_compiler::copy::Carries;
 
-/// Whether `region` can run over a gathered copy of its lanes' rows: every
-/// operand a kv row, a per-lane page geometry, a struct, a constant, or a
-/// tensor of token rows the copy carries (`carries`).
+/// Whether `region` can run over a gathered copy of its lanes' rows
+/// ([`poem_compiler::copy::carried`]).
 fn copyable(trace: &Trace, region: &Region, carries: Carries) -> bool {
-    let Some((ins, outs)) = operands(&trace.nodes, region) else {
-        return false;
-    };
-    ins.iter()
-        .map(|id| (id, true))
-        .chain(outs.iter().map(|id| (id, false)))
-        .all(|(id, read)| copyable_operand(trace, *id, read, carries))
-}
-
-fn copyable_operand(trace: &Trace, id: poem_ir::ValueId, read: bool, carries: Carries) -> bool {
-    let Some(decl) = trace.values.get(id.0 as usize) else {
-        return false;
-    };
-    match &decl.def {
-        Def::Cache(c) => matches!(trace.caches.get(*c as usize), Some(CacheRow::Kv { .. })),
-        Def::Input(RuntimeInput::Geometry { kind }) => matches!(
-            kind,
-            GeomKind::Indptr | GeomKind::Indices | GeomKind::LastPageLen | GeomKind::KvLen
-        ),
-        Def::Input(RuntimeInput::Mask) => carries.masks,
-        _ => match &decl.ty {
-            Ty::Struct(_) => true,
-            Ty::Tensor { shape, dtype } => match shape.first() {
-                Some(Dim::Tokens) => {
-                    matches!(dtype, Dtype::Bf16 | Dtype::F32)
-                        || (read && carries.read_ints && matches!(dtype, Dtype::I32))
-                }
-                Some(Dim::TokensTimes(_)) => false,
-                Some(Dim::Const(_)) | None => true,
-                Some(Dim::Lanes | Dim::LanesPlus(_) | Dim::Capturing) => false,
-                Some(Dim::ContextTimes(_) | Dim::ContextPages) => false,
-                Some(Dim::Readouts) => false,
-                Some(Dim::Patches | Dim::Images | Dim::ImagesPlus(_)) => false,
-                Some(Dim::Voxels | Dim::VoxelsScaled(..) | Dim::Clips | Dim::ClipsPlus(_)) => false,
-            },
-        },
-    }
+    poem_compiler::copy::carried(trace, region.nodes.clone(), carries)
 }
 
 #[must_use]

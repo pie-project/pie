@@ -3,7 +3,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::channel::ChannelId;
-use crate::chunk::{ChunkFacts, ShapeId, SlotKind};
+use crate::chunk::{ChunkFacts, ChunkRun, ShapeId, SlotKind, SlotShape};
 use crate::error::{Error, Result};
 use crate::program::{InstanceId, ScratchPlace};
 
@@ -474,7 +474,7 @@ impl Lane {
         self.validate_for(Serves::NONE)
     }
 
-    pub fn validate_for(&self, serves: Serves) -> Result<()> {
+    pub fn validate_for(&self, serves: Serves<'_>) -> Result<()> {
         if !self.positions.is_empty() && self.positions.len() != self.tokens.len() {
             return Err(Error::Invalid(format!(
                 "lane in slot {} has {} positions for {} tokens",
@@ -543,7 +543,7 @@ impl Lane {
     /// that serves them as ring + buffer; the buffer starts at or below the
     /// lane's folded index after the fire; on a hybrid the rs fold is the
     /// same fold.
-    fn validate_window(&self, serves: Serves) -> Result<()> {
+    fn validate_window(&self, serves: Serves<'_>) -> Result<()> {
         let Some(window) = &self.window else {
             return Ok(());
         };
@@ -591,17 +591,19 @@ impl Lane {
         Ok(())
     }
 
-    fn validate_chunk_refs(&self, serves: Serves) -> Result<()> {
+    fn validate_chunk_refs(&self, serves: Serves<'_>) -> Result<()> {
         if self.tables.is_empty()
             && matches!(self.record, LaneRecord::Unstated)
             && self.slot_copies.is_empty()
             && self.window.is_none()
+            && self.rs_snapshots.is_empty()
         {
             return Ok(());
         }
-        if !serves.chunks {
+        let Some(facts) = serves.chunks else {
             return Err(Error::unsupported("engine", CHUNK_REFS_WITHOUT_CHUNKS));
-        }
+        };
+        self.validate_snapshot_chunks(facts)?;
         let shapes = self
             .tables
             .iter()
@@ -631,6 +633,40 @@ impl Lane {
         Ok(())
     }
 
+    /// Snapshots name each replayable fixed shape once, with distinct, usable refs.
+    fn validate_snapshot_chunks(&self, facts: &ChunkFacts) -> Result<()> {
+        let shapes = facts.shapes.iter().filter_map(|shape| match shape.kind {
+            SlotKind::Fixed { pieces } if shape.role.replayable() => Some((shape, pieces)),
+            _ => None,
+        });
+        for snap in &self.rs_snapshots {
+            let incomplete = || {
+                Error::Invalid(format!(
+                    "lane in slot {} snapshots at row {} without a complete record of distinct pieces",
+                    self.slot, snap.row
+                ))
+            };
+            if snap.fixed.is_empty() || snap.fixed.len() != shapes.clone().count() {
+                return Err(incomplete());
+            }
+            for (shape, pieces) in shapes.clone() {
+                let Some((_, refs)) = snap.fixed.iter().find(|(id, _)| *id == shape.id) else {
+                    return Err(incomplete());
+                };
+                if refs.len() != pieces as usize
+                    || refs
+                        .iter()
+                        .enumerate()
+                        .any(|(at, slot)| refs[..at].contains(slot))
+                {
+                    return Err(incomplete());
+                }
+                self.validate_slot_bounds(facts, shape, refs, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the lane's slot refs against the engine's chunks: each shape
     /// stated, of the kind its table says, each piece of a fixed shape
     /// named, every ref inside the pool (or the shape's pinned run) and off
@@ -638,6 +674,7 @@ impl Lane {
     /// lane's windowed layers stated exactly where the engine states them,
     /// its window buffer's base on a slot's first row.
     pub fn validate_chunks(&self, facts: &ChunkFacts) -> Result<()> {
+        self.validate_snapshot_chunks(facts)?;
         match (&self.window, facts.window_buffer()) {
             (Some(_), None) => {
                 return Err(Error::Invalid(format!(
@@ -709,7 +746,6 @@ impl Lane {
                     self.slot
                 )));
             };
-            let trims = table && shape.kind.window().is_some();
             if fixed == shape.kind.per_token() {
                 return Err(Error::Invalid(format!(
                     "lane in slot {} names {:?} shape {id} as {}",
@@ -718,25 +754,36 @@ impl Lane {
                     if fixed { "fixed" } else { "a table" }
                 )));
             }
-            let pool = shape.pinned.map_or(
-                crate::chunk::ChunkRun {
-                    first: 0,
-                    chunks: facts.total_chunks,
-                },
-                |pinned| pinned.device,
-            );
-            for &slot in refs {
-                if trims && slot == 0 {
-                    continue;
-                }
-                let chunk = shape.chunk_of(slot);
-                if !pool.contains(chunk) || facts.is_reserved(chunk) {
-                    return Err(Error::Invalid(format!(
-                        "lane in slot {} names slot {slot} of shape {id}, in chunk {chunk}, \
-                         which holds none of its slots",
-                        self.slot
-                    )));
-                }
+            self.validate_slot_bounds(facts, shape, refs, table && shape.kind.window().is_some())?;
+        }
+        Ok(())
+    }
+
+    fn validate_slot_bounds(
+        &self,
+        facts: &ChunkFacts,
+        shape: &SlotShape,
+        refs: &[u32],
+        allow_null: bool,
+    ) -> Result<()> {
+        let pool = shape.pinned.map_or(
+            ChunkRun {
+                first: 0,
+                chunks: facts.total_chunks,
+            },
+            |pinned| pinned.device,
+        );
+        for &slot in refs {
+            if allow_null && slot == 0 {
+                continue;
+            }
+            let chunk = shape.chunk_of(slot);
+            if !pool.contains(chunk) || facts.is_reserved(chunk) {
+                return Err(Error::Invalid(format!(
+                    "lane in slot {} names slot {slot} of shape {}, in chunk {chunk}, \
+                     which holds none of its slots",
+                    self.slot, shape.id
+                )));
             }
         }
         Ok(())
@@ -753,53 +800,44 @@ const RS_VERBS_WITHOUT_DEVICE_HALF: &str =
     "Lane::rs beyond RsVerb::Fold: this engine has no device half for it";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Serves {
+pub struct Serves<'a> {
     pub rs_verbs: bool,
     pub adapter_attachments: bool,
     pub rs_snapshots: u32,
-    /// The engine has loaded: it states [`crate::chunk::ChunkFacts`] and
-    /// reads a lane's slot tables.
-    pub chunks: bool,
+    /// The engine has loaded: the [`ChunkFacts`] it states, against which
+    /// it reads a lane's slot tables and snapshot records.
+    pub chunks: Option<&'a ChunkFacts>,
     /// The engine serves windowed layers as ring + buffer
     /// ([`crate::Capabilities::windowed_state`]): it reads [`Lane::window`].
     pub windowed_state: bool,
 }
 
-impl Serves {
-    pub const NONE: Serves = Serves {
+impl<'a> Serves<'a> {
+    pub const NONE: Serves<'a> = Serves {
         rs_verbs: false,
         adapter_attachments: false,
         rs_snapshots: 0,
-        chunks: false,
+        chunks: None,
         windowed_state: false,
     };
 
     #[must_use]
-    pub fn of(caps: &crate::Capabilities) -> Serves {
+    pub fn of(caps: &'a crate::Capabilities) -> Serves<'a> {
         Serves {
             rs_verbs: caps.rs_verbs,
             adapter_attachments: caps.adapter_attachments,
             rs_snapshots: caps.rs_snapshots,
-            chunks: true,
+            chunks: Some(&caps.chunks),
             windowed_state: caps.windowed_state,
         }
     }
 }
 
 /// The state after the lane's first `row` rows, landed in a record of its
-/// own: state slot `slot`, or, to an engine that states chunks, the fixed
-/// shape's slot ref of the record's first piece. `pieces` names every piece
-/// of that record, in piece order, where it takes more than one; empty, the
-/// record is `slot` alone. `fixed` names the record as [`Lane::fixed`]
-/// names a lane's, every fixed shape's slot refs, a piece each (an engine
-/// whose record spans two fixed shapes reads it; CONTRACT-BC 16).
+/// own. Each fixed shape names its slot refs in piece order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsSnapshot {
     pub row: u32,
-    pub slot: u32,
-    #[serde(default)]
-    pub pieces: Vec<u32>,
-    #[serde(default)]
     pub fixed: Vec<(ShapeId, Vec<u32>)>,
 }
 
@@ -1365,7 +1403,7 @@ impl StepMedia {
 pub struct StepVoxels {
     pub lane: u32,
     pub clips: Vec<[u32; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub payload: Vec<f32>,
 }
 
@@ -1412,14 +1450,14 @@ impl StepVoxels {
 pub struct Step {
     pub lanes: Vec<Lane>,
     pub attachments: Vec<Attachment>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub media: Vec<StepMedia>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub voxels: Vec<StepVoxels>,
     /// The stated shape the step is of (CONTRACT-BC 24), set by the runtime
     /// as it forms the step: always one of the load's stated set. `None`
     /// only on a fire built by hand (a test, a load stating no set).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub shape: Option<crate::shapes::FireShape>,
 }
 
@@ -1433,7 +1471,7 @@ impl Step {
         self.validate_for(Serves::NONE)
     }
 
-    pub fn validate_for(&self, serves: Serves) -> Result<()> {
+    pub fn validate_for(&self, serves: Serves<'_>) -> Result<()> {
         if self.lanes.is_empty() {
             return Err(Error::Invalid("a fire carries no lanes".into()));
         }
@@ -1564,7 +1602,7 @@ impl FrameSubmission {
         self.validate_for(Serves::NONE)
     }
 
-    pub fn validate_for(&self, serves: Serves) -> Result<()> {
+    pub fn validate_for(&self, serves: Serves<'_>) -> Result<()> {
         if self.steps.is_empty() {
             return Err(Error::Invalid("a frame carries no steps".into()));
         }
@@ -1599,7 +1637,7 @@ pub struct FrameTicket {
     /// The lanes step `steps.len()` of the submission refused for their
     /// own sake ([`Error::Lanes`]), where one did: the frame fired the
     /// steps before it alone, and it and every step after it never ran.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub refused: Vec<crate::LaneFault>,
 }
 
@@ -1628,7 +1666,7 @@ pub struct LaneReadout {
     pub rows: u32,
     pub width: u32,
     pub values: Vec<f32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub clips: Vec<[u32; 3]>,
 }
 
@@ -1656,11 +1694,74 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_names_every_fixed_shape_and_piece() {
+        use crate::chunk::{ChunkRun, Pinned, Reserved, ReservedRun, SlotRole, SlotShape};
+
+        let ring = ShapeId(4);
+        let state = ShapeId(1);
+        let shape = |id, role, pieces| SlotShape {
+            id,
+            kind: SlotKind::Fixed { pieces },
+            slot_bytes: 4096,
+            slots_per_chunk: 1,
+            sets_per_working_set: 1,
+            pinned: (id == ring).then_some(Pinned {
+                device: ChunkRun {
+                    first: 1,
+                    chunks: 1,
+                },
+                ..Pinned::default()
+            }),
+            rows: Vec::new(),
+            role,
+        };
+        let facts = ChunkFacts {
+            total_chunks: 10,
+            reserved: vec![ReservedRun {
+                first: 0,
+                chunks: 1,
+                what: Reserved::Null,
+            }],
+            shapes: vec![
+                shape(ring, SlotRole::Ring, 1),
+                shape(state, SlotRole::State, 2),
+            ],
+            ..ChunkFacts::default()
+        };
+        let serves = Serves {
+            rs_snapshots: 1,
+            chunks: Some(&facts),
+            ..Serves::NONE
+        };
+        let mut lane = Lane::decode(0, 0, 0, 0);
+        lane.tokens.push(1);
+        lane.rs_snapshots.push(RsSnapshot {
+            row: 1,
+            fixed: vec![(state, vec![2, 3]), (ring, vec![1])],
+        });
+        assert!(lane.validate_for(serves).is_ok());
+
+        for malformed in [
+            vec![(state, vec![2, 3])],
+            vec![(state, vec![2, 3]), (state, vec![4, 5])],
+            vec![(state, vec![2]), (ring, vec![1, 3])],
+            vec![(state, vec![2, 2]), (ring, vec![1])],
+            vec![(state, vec![0, 3]), (ring, vec![1])],
+            vec![(state, vec![2, 10]), (ring, vec![1])],
+            vec![(state, vec![2, 3]), (ring, vec![2])],
+        ] {
+            lane.rs_snapshots[0].fixed = malformed;
+            assert!(lane.validate_for(serves).is_err(), "{lane:?}");
+        }
+    }
+
+    #[test]
     fn a_lane_folds_its_windowed_and_recurrent_layers_once() {
+        let facts = ChunkFacts::default();
         let serves = Serves {
             windowed_state: true,
             rs_verbs: true,
-            chunks: true,
+            chunks: Some(&facts),
             ..Serves::NONE
         };
         let fold = WindowFold {

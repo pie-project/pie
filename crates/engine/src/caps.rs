@@ -22,7 +22,7 @@ pub struct DeviceFacts {
     pub library_forms: LibraryForms,
 }
 
-pub use eta_compiler::plan::LibraryForms;
+pub use eta_ir::artifact::LibraryForms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireLimits {
@@ -56,6 +56,22 @@ pub struct FireLimits {
     /// `[runtime] frame_dispatch_depth` is not stated (0: the runtime's own).
     #[serde(default)]
     pub dispatch_depth: u32,
+    /// The most images one fire's lanes carry across their media spans
+    /// (0: no bound). Stated from the engine's patch seat.
+    #[serde(default)]
+    pub max_images: u32,
+    /// The most patch rows one fire's lanes carry across their media spans
+    /// (0: no bound). Stated from the engine's patch seat.
+    #[serde(default)]
+    pub max_patch_rows: u32,
+    /// The most voxel clips one fire's lanes carry (0: no bound).
+    /// Stated from the engine's voxel seat.
+    #[serde(default)]
+    pub max_clips: u32,
+    /// The most voxel rows one fire's lanes carry (0: no bound).
+    /// Stated from the engine's voxel seat.
+    #[serde(default)]
+    pub max_voxel_rows: u32,
 }
 
 /// What a load states beside its chunk pool ([`ChunkFacts`], which holds
@@ -214,7 +230,7 @@ impl HostOps {
     /// `Port::Parents` read from a channel) reads its chosen beam's page
     /// list at its finish.
     #[must_use]
-    pub fn needed_by(package: &eta_compiler::codegen::launch::LaunchPackage) -> Vec<HostOp> {
+    pub fn needed_by(package: &eta_ir::artifact::LaunchPackage) -> Vec<HostOp> {
         let beam = package
             .ports
             .iter()
@@ -350,6 +366,10 @@ mod mixed_lanes {
                 max_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: 0,
+                max_images: 0,
+                max_patch_rows: 0,
+                max_clips: 0,
+                max_voxel_rows: 0,
             },
         )
     }

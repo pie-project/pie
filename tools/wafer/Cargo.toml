@@ -1,0 +1,38 @@
+[package]
+name = "pie-wafer"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Developer compiler, checkpoint staging, and benchmark harness tools for Cerebras wafer programs (wafer-compile, wafer-stage, wafer-bench)."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+publish = false
+
+[[bin]]
+name = "wafer-compile"
+path = "src/bin/wafer-compile.rs"
+
+[[bin]]
+name = "wafer-bench"
+path = "src/bin/wafer-bench.rs"
+
+[[bin]]
+name = "wafer-stage"
+path = "src/bin/wafer-stage.rs"
+
+[dependencies]
+backend-cerebras = { path = "../../crates/backend-cerebras" }
+backend-cpu = { path = "../../crates/backend-cpu" }
+checkpoint = { path = "../../crates/checkpoint" }
+engine = { path = "../../crates/engine" }
+poem = { package = "pie-poem", path = "../../crates/poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
+poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
+profile = { package = "pie-profile", path = "../../crates/profile" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+
+[lints]
+workspace = true

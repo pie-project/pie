@@ -37,6 +37,10 @@ pub struct ChannelRegistration {
     /// the engine then places the ring itself.
     #[serde(default)]
     pub slots: Vec<u32>,
+    /// Multi-chunk contiguous run `(first_logical, run_chunks)` when a device
+    /// channel's ring exceeds a single chunk's `slots_per_chunk`.
+    #[serde(default)]
+    pub chunks: Option<(u32, u32)>,
 }
 
 impl Default for ChannelRegistration {
@@ -51,6 +55,7 @@ impl Default for ChannelRegistration {
             capacity: 0,
             extern_name: Vec::new(),
             slots: Vec::new(),
+            chunks: None,
         }
     }
 }

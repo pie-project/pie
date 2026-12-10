@@ -67,30 +67,43 @@ fn bare_name(name: &str) -> String {
     }
 }
 
+async fn resolve_client_id(ctx: &mut ProcessCtx) -> Option<server::ClientId> {
+    if let Some(cached) = ctx.client_id_fast() {
+        return cached;
+    }
+    process::get_client_id(ctx.id()).await.ok().flatten()
+}
+
 async fn stream_out(ctx: &mut ProcessCtx, bytes: Vec<u8>, name: String) -> Result<()> {
     let process_id = ctx.id();
-    if let Ok(Some(client_id)) = process::get_client_id(process_id).await {
+    if let Some(client_id) = resolve_client_id(ctx).await {
         server::send_file(client_id, process_id, bytes.into(), Some(name))?;
     }
     Ok(())
 }
 
-/// `event` to process `process_id`'s client, if it has one.
-async fn deliver(process_id: process::ProcessId, event: &ProcessEvent, what: &str) {
-    if let Ok(Some(client_id)) = process::get_client_id(process_id).await
+/// `event` to process `ctx`'s client, if it has one.
+async fn deliver(ctx: &mut ProcessCtx, event: &ProcessEvent, what: &str) {
+    let process_id = ctx.id();
+    if let Some(client_id) = resolve_client_id(ctx).await
         && let Err(err) = server::send_event(client_id, process_id, event)
     {
-        tracing::warn!(client_id, process_id = %process_id, error = %err, "{what} delivery failed");
+        if server::session_closed(client_id) {
+            // Its client left (a disconnect, a cancel): no one to tell.
+            tracing::debug!(client_id, process_id = %process_id, error = %err, "{what} delivery failed");
+        } else {
+            tracing::warn!(client_id, process_id = %process_id, error = %err, "{what} delivery failed");
+        }
     }
 }
 
 impl pie::inferlet::session::Host for ProcessCtx {
     async fn set_props(&mut self, props: String) -> Result<Result<(), String>> {
-        let changes: client_api::Props = match serde_json::from_str(&props) {
+        let changes: client::Props = match serde_json::from_str(&props) {
             Ok(changes) => changes,
             Err(e) => return Ok(Err(format!("set-props: not a JSON object: {e}"))),
         };
-        let (merged, changed) = match client_api::props::merge(self.props(), changes) {
+        let (merged, changed) = match client::props::merge(self.props(), changes) {
             Ok(merged) => merged,
             Err(why) => return Ok(Err(format!("set-props: {why}"))),
         };
@@ -111,14 +124,14 @@ impl pie::inferlet::session::Host for ProcessCtx {
 
     async fn send(&mut self, message: String) -> Result<()> {
         crate::inferlet::process::gate::residency_gate(self).await?;
-        deliver(self.id(), &ProcessEvent::Message(message), "session.send").await;
+        deliver(self, &ProcessEvent::Message(message), "session.send").await;
         Ok(())
     }
 
     async fn send_file(&mut self, data: Vec<u8>, name: Option<String>) -> Result<()> {
         crate::inferlet::process::gate::residency_gate(self).await?;
         let process_id = self.id();
-        if let Ok(Some(client_id)) = process::get_client_id(process_id).await {
+        if let Some(client_id) = resolve_client_id(self).await {
             let name = name.as_deref().map(bare_name);
             server::send_file(client_id, process_id, data.into(), name)?;
         }

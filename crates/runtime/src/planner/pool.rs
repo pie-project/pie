@@ -1205,6 +1205,8 @@ pub struct RegistryPool {
     model: usize,
     engine: usize,
     suspend_capable: bool,
+    /// Shard-autonomous VM swap capacity (pages), when `VmPool` manages swap tiers.
+    vm_swap_pages: u32,
     /// The last count of reclaimable idle pages and when it was taken.
     reclaimable: parking_lot::Mutex<Option<(crate::rt::Instant, u32)>>,
     /// A shared pool's segment walker: what waiters are short reaches its
@@ -1306,9 +1308,15 @@ impl RegistryPool {
             model,
             engine,
             suspend_capable,
+            vm_swap_pages: 0,
             reclaimable: parking_lot::Mutex::new(None),
             shared: None,
         }
+    }
+
+    pub fn with_vm_swap_pages(mut self, vm_swap_pages: u32) -> Self {
+        self.vm_swap_pages = vm_swap_pages;
+        self
     }
 
     /// Grows a shared pool's segments for the pages waiters are short.
@@ -1366,12 +1374,21 @@ impl PoolPort for RegistryPool {
     }
 
     fn host_stats(&self) -> (u32, u32) {
+        if self.vm_swap_pages > 0 {
+            let used = self.with_kv_tagged("planner-host-stats", |kv| {
+                u32::try_from(kv.vm_suspended_total()).unwrap_or(u32::MAX)
+            });
+            return (self.vm_swap_pages.saturating_sub(used), self.vm_swap_pages);
+        }
         self.with_kv_tagged("planner-host-stats", |kv| {
             (kv.host_swap_available() as u32, kv.host_swap_capacity())
         })
     }
 
     fn disk_stats(&self) -> (u32, u32) {
+        if self.vm_swap_pages > 0 {
+            return (0, 0);
+        }
         self.with_kv_tagged("planner-disk-stats", |kv| {
             (
                 kv.disk_swap_available(crate::policy::retention::Installed) as u32,
@@ -1385,6 +1402,9 @@ impl PoolPort for RegistryPool {
     }
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
+        if self.vm_swap_pages > 0 {
+            return self.with_rs(|rs| rs.vm_swap_units(self.vm_swap_pages));
+        }
         let (free, total, disk) =
             self.with_rs(|rs| (rs.host_available(), rs.host_capacity(), rs.disk_slots()));
         // Where state parks on disk too (no host row free, no host tier on
@@ -1753,7 +1773,8 @@ impl PoolPort for RegistryPool {
         let disk_slack = (kv.guest_disk * chunk_bytes / per_chunk).saturating_sub(on_disk);
         let rs = self.rs_as_pages(self.with_rs(|rs| rs.census_units()));
         Some(CapacityCensus {
-            whole: (u64::from(state_chunks) + u64::from(host_chunks) + disk_chunks) * per_chunk,
+            whole: (u64::from(state_chunks) + u64::from(host_chunks) + disk_chunks) * per_chunk
+                + u64::from(self.vm_swap_pages),
             held: kv.held + pages(footprint) + u64::from(rs),
             slack: (slack + disk_slack) * per_chunk / chunk_bytes.max(1),
             idle: kv.idle,
@@ -1766,6 +1787,9 @@ impl PoolPort for RegistryPool {
         wanted: u32,
         may_move: crate::store::kv::MayMove<'_>,
     ) -> Option<crate::store::kv::ListCompaction> {
+        if self.vm_swap_pages > 0 || crate::store::vm::tracker(self.engine).is_some() {
+            return None;
+        }
         crate::store::registry::try_get(self.model, self.engine)?
             .shared
             .as_ref()?;
@@ -1878,7 +1902,10 @@ impl PoolPort for RegistryPool {
             let mut touched: Vec<u32> = Vec::new();
             for (pid, pages) in named.iter().zip(movable) {
                 for page in pages {
-                    let slot = pool.slot(list.pool, page.0);
+                    let Some(credit) = kv.credit_ref(page) else {
+                        continue;
+                    };
+                    let slot = pool.slot(list.pool, credit);
                     if let Some(physical) = pool.pool().physical(slot.chunk) {
                         let at = physical as usize;
                         if counts[at] == 0 {
@@ -1984,7 +2011,10 @@ impl PoolPort for RegistryPool {
         pids: &[ProcessId],
         order: &[ProcessId],
     ) -> bool {
-        if !self.suspend_capable {
+        if !self.suspend_capable
+            || self.vm_swap_pages > 0
+            || crate::store::vm::tracker(self.engine).is_some()
+        {
             return false;
         }
         let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
@@ -2357,7 +2387,10 @@ impl PoolPort for RegistryPool {
         order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
         wanted: usize,
     ) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable {
+        if !self.suspend_capable
+            || self.vm_swap_pages > 0
+            || crate::store::vm::tracker(self.engine).is_some()
+        {
             return None;
         }
         self.with_kv_tagged("planner-sweep", |kv| {
@@ -2381,7 +2414,10 @@ impl PoolPort for RegistryPool {
         order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
         wanted: usize,
     ) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable {
+        if !self.suspend_capable
+            || self.vm_swap_pages > 0
+            || crate::store::vm::tracker(self.engine).is_some()
+        {
             return None;
         }
         self.with_kv_tagged("planner-sweep", |kv| {
@@ -2399,7 +2435,10 @@ impl PoolPort for RegistryPool {
     }
 
     fn prepare_demote(&self, room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable {
+        if !self.suspend_capable
+            || self.vm_swap_pages > 0
+            || crate::store::vm::tracker(self.engine).is_some()
+        {
             return None;
         }
         self.with_kv_tagged("planner-demote", |kv| {
@@ -2411,7 +2450,10 @@ impl PoolPort for RegistryPool {
     }
 
     fn prepare_demote_chunks(&self, chunks: u32) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable {
+        if !self.suspend_capable
+            || self.vm_swap_pages > 0
+            || crate::store::vm::tracker(self.engine).is_some()
+        {
             return None;
         }
         self.with_kv_tagged("planner-demote", |kv| {
@@ -2423,7 +2465,10 @@ impl PoolPort for RegistryPool {
     }
 
     fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable {
+        if !self.suspend_capable
+            || self.vm_swap_pages > 0
+            || crate::store::vm::tracker(self.engine).is_some()
+        {
             return None;
         }
         self.with_kv_tagged("planner-demote", |kv| {
@@ -2444,7 +2489,10 @@ impl PoolPort for RegistryPool {
     }
 
     fn prepare_spill(&self, room: usize) -> Option<crate::store::kv::KvSpillTxn> {
-        if !self.suspend_capable {
+        if !self.suspend_capable
+            || self.vm_swap_pages > 0
+            || crate::store::vm::tracker(self.engine).is_some()
+        {
             return None;
         }
         self.with_kv_tagged("planner-spill", |kv| {

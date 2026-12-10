@@ -1,0 +1,24 @@
+[package]
+name = "pie-gateway"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Client-facing ingress and worker routing daemon for Pie."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[[bin]]
+name = "pie-gateway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+daemon = { path = "../../crates/daemon" }
+gateway = { path = "../../crates/gateway" }
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

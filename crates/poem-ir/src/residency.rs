@@ -2,7 +2,7 @@
 //! the ops that read each param.
 //!
 //! A param is **expert-streamable** when every op that reads it is a
-//! router-selected MoE op ([`Linear::MoeSelect`]'s bank, bias and input
+//! router-selected MoE op ([`Linear::IndexedMatmul`]'s bank, bias and input
 //! scales, [`Linear::MoeBiasSum`]'s bias, and the selects inside
 //! [`Fused::MoeSelectGlu`], [`Fused::MoeExperts`] and [`Fused::MoeMega`]):
 //! a fire reads only the experts its routes pick, so the atom is one expert
@@ -18,7 +18,7 @@
 //! of the rest stays resident with the rest.
 
 use crate::Operands;
-use crate::ops::{Fused, Gather, Linear, Operation};
+use crate::ops::{Gather, Linear, Operation};
 use crate::trace::{ParamPlacement, Trace};
 use crate::value::{BIASES, Def, Dim, GLOBAL_SCALES, INPUT_SCALES, SCALES, Ty, ValueId};
 
@@ -40,7 +40,8 @@ pub struct ExpertAtom {
     pub experts: u32,
     /// The most experts a token's route picks among those that read it.
     pub top_k: u32,
-    /// The layer of the first op that reads it, where the trace states one.
+    /// Topological group index of the first select that reads this bank
+    /// (dense `0, 1, …` in trace order, one per distinct `routes`).
     pub layer: Option<u32>,
     /// The routes the first select that reads it picks by: the banks one
     /// MoE layer's selects read share them, so an expert's whole FFN.
@@ -57,8 +58,8 @@ pub struct RowAtom {
     /// Whether every gather reads it through hashed n-gram ids
     /// ([`Gather::NgramIds`]) rather than a token's id itself.
     pub hashed: bool,
-    /// The layer of the first gather that reads it, where the trace states
-    /// one; `None` for a table read outside every layer.
+    /// Topological gather-site index of the first gather that reads this table
+    /// (dense `0, 1, …` in trace order, one per distinct first-reading gather node).
     pub layer: Option<u32>,
 }
 
@@ -85,7 +86,10 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
     let mut seen: Vec<Option<Residency>> = vec![None; trace.params.len()];
     let mut mixed = vec![false; trace.params.len()];
     let mut reads = Vec::new();
-    for node in &trace.nodes {
+    let mut expert_groups: Vec<ValueId> = Vec::new();
+    let mut row_first_node: Vec<Option<u32>> = vec![None; trace.params.len()];
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let at_u32 = u32::try_from(at).unwrap_or(u32::MAX);
         reads.clear();
         roles(trace, &node.op, &mut reads);
         for &(v, role) in &reads {
@@ -100,22 +104,36 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
                         || trace.params[p].shape.first().copied().unwrap_or(0),
                         |slots| u64::from(slots.experts),
                     );
+                    let group = expert_groups
+                        .iter()
+                        .position(|&r| r == routes)
+                        .unwrap_or_else(|| {
+                            let idx = expert_groups.len();
+                            expert_groups.push(routes);
+                            idx
+                        });
                     Residency::Expert(ExpertAtom {
                         experts: u32::try_from(experts).unwrap_or(0),
                         top_k,
-                        layer: node.layer,
+                        layer: u32::try_from(group).ok(),
                         routes,
                     })
                 }
                 Role::Rows {
                     ids_per_token,
                     hashed,
-                } => Residency::Rows(RowAtom {
-                    rows: trace.params[p].shape.first().copied().unwrap_or(0),
-                    ids_per_token,
-                    hashed,
-                    layer: node.layer,
-                }),
+                } => {
+                    let rows = trace.params[p].shape.first().copied().unwrap_or(0);
+                    if row_first_node[p].is_none() {
+                        row_first_node[p] = Some(at_u32);
+                    }
+                    Residency::Rows(RowAtom {
+                        rows,
+                        ids_per_token,
+                        hashed,
+                        layer: row_first_node[p],
+                    })
+                }
             };
             seen[p] = Some(match (seen[p], class) {
                 (None, class) => class,
@@ -177,31 +195,74 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
             }
         }
     }
+    // Any param declared `LayoutReq::DeviceResident` by a `Cover` stays resident
+    // on device rather than being host-streamed (Poem 3.0 Rev 2).
+    for (p, slot) in out.iter_mut().enumerate() {
+        if crate::cover::requires_device_resident(trace, p as u32) {
+            *slot = Residency::Resident;
+        }
+    }
+    // Re-densify `RowAtom.layer` over surviving `Residency::Rows` params by
+    // their first-reading gather node in trace order (`0, 1, …`) so tied or
+    // mixed tables that turned `Resident` do not leave gaps.
+    let mut row_order: Vec<u32> = out
+        .iter()
+        .filter_map(|r| match r {
+            Residency::Rows(atom) => atom.layer,
+            _ => None,
+        })
+        .collect();
+    row_order.sort_unstable();
+    row_order.dedup();
+    // Same re-densification for `ExpertAtom.layer` over surviving `Residency::Expert`
+    // params so promoted/resident expert banks do not leave gaps.
+    let mut expert_order: Vec<u32> = out
+        .iter()
+        .filter_map(|r| match r {
+            Residency::Expert(atom) => atom.layer,
+            _ => None,
+        })
+        .collect();
+    expert_order.sort_unstable();
+    expert_order.dedup();
+    for slot in &mut out {
+        match slot {
+            Residency::Rows(atom) => {
+                if let Some(node_at) = atom.layer
+                    && let Ok(rank) = row_order.binary_search(&node_at)
+                {
+                    atom.layer = u32::try_from(rank).ok();
+                }
+            }
+            Residency::Expert(atom) => {
+                if let Some(group) = atom.layer
+                    && let Ok(rank) = expert_order.binary_search(&group)
+                {
+                    atom.layer = u32::try_from(rank).ok();
+                }
+            }
+            Residency::Resident => {}
+        }
+    }
     out
 }
 
 /// The placement a param is served from: [`ParamPlacement::Host`] for the
-/// leading plane of a hashed table the model reads at its input, outside
-/// every layer, only through n-gram ids (a few rows a token out of a table
-/// no device should hold whole); everything else, its companions included,
-/// on the device.
+/// leading plane of a hashed n-gram table (read only through
+/// [`Gather::NgramIds`]: a few rows a token out of a table no device should
+/// hold whole); everything else, its companions included, on the device.
 ///
 /// This is the placement the packages once declared by hand (`.host()`),
 /// now inferred: it is narrower than [`Residency::Rows`], which a weight
-/// cache reads. A hashed table read inside a layer (DeepSeek-V4.1's Engram)
-/// and a table gathered by token ids alone (an untied embedding, Gemma's
-/// per-layer embeddings) are row-streamable but stay on the device here, as
-/// they always were.
+/// cache reads. A table gathered by token ids alone (an untied embedding,
+/// Gemma's per-layer embeddings) is row-streamable but stays on the device
+/// here, as it always was.
 #[must_use]
 pub fn placement(trace: &Trace, residency: &[Residency]) -> Vec<ParamPlacement> {
     let lead = leads(trace);
     (0..trace.params.len())
         .map(|p| match residency[p] {
-            Residency::Rows(RowAtom {
-                hashed: true,
-                layer: None,
-                ..
-            }) if lead[p] == p => ParamPlacement::Host,
+            Residency::Rows(RowAtom { hashed: true, .. }) if lead[p] == p => ParamPlacement::Host,
             _ => ParamPlacement::Device,
         })
         .collect()
@@ -248,14 +309,21 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
             }
         }
     };
-    let linear = |sink: &mut Vec<(ValueId, Role)>, op: &Linear| match op {
-        Linear::MoeSelect {
+    let linear = |sink: &mut Vec<(ValueId, Role)>, op: &Linear| {
+        if let Linear::IndexedMatmul {
             bank,
             bias,
             routes,
             input_scales,
             ..
-        } => {
+        } = op
+        {
+            if matches!(
+                trace.values.get(bank.0 as usize).map(|d| &d.def),
+                Some(Def::Bank(_))
+            ) {
+                return;
+            }
             let role = Role::Expert {
                 top_k: width(trace, *routes),
                 routes: *routes,
@@ -264,31 +332,35 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
                 give(sink, v, role);
             }
         }
-        Linear::MoeBiasSum { bias, routes, .. } => {
-            give(
-                sink,
-                *bias,
-                Role::Expert {
-                    top_k: width(trace, *routes),
-                    routes: *routes,
-                },
-            );
-        }
-        _ => {}
+    };
+    let is_moe_routes = |v: ValueId| {
+        matches!(
+            trace.values.get(v.0 as usize).map(|d| &d.def),
+            Some(Def::Op(n))
+                if matches!(
+                    trace.nodes.get(*n as usize).map(|n| &n.op),
+                    Some(Operation::Linear(Linear::MoeRoute { .. }))
+                )
+        )
     };
     match op {
         Operation::Linear(op) => linear(sink, op),
-        Operation::Fused(
-            Fused::MoeSelectGlu { select, .. }
-            | Fused::MoeExperts { select, .. }
-            | Fused::MoeMega { select, .. },
-        ) => {
-            linear(sink, select);
-            if let Operation::Fused(Fused::MoeExperts { down, .. } | Fused::MoeMega { down, .. }) =
-                op
-            {
-                linear(sink, down);
-            }
+        Operation::Gather(Gather::Embed {
+            ids,
+            weights: Some(_),
+            table,
+            scales: None,
+            concat: false,
+            ..
+        }) if is_moe_routes(*ids) => {
+            give(
+                sink,
+                *table,
+                Role::Expert {
+                    top_k: width(trace, *ids),
+                    routes: *ids,
+                },
+            );
         }
         Operation::Gather(Gather::Embed {
             ids,
@@ -310,16 +382,6 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
                 give(sink, v, role);
             }
         }
-        Operation::Fused(
-            Fused::EmbedScaleAdd { ids, table, .. } | Fused::EmbedScaleAddSelect { ids, table, .. },
-        ) => give(
-            sink,
-            *table,
-            Role::Rows {
-                ids_per_token: 1,
-                hashed: hashed(trace, *ids),
-            },
-        ),
         _ => {}
     }
 }
@@ -336,13 +398,13 @@ fn width(trace: &Trace, v: ValueId) -> u32 {
     }
 }
 
-/// Whether `ids` are hashed n-gram ids: made by [`Gather::NgramIds`] or
-/// [`Gather::NgramIdsChunked`], or merged from arms that each are.
+/// Whether `ids` are hashed n-gram ids: made by [`Gather::NgramIds`], or
+/// merged from arms that each are.
 fn hashed(trace: &Trace, ids: ValueId) -> bool {
     match &trace.values[ids.0 as usize].def {
         Def::Op(n) => matches!(
             trace.nodes[*n as usize].op,
-            Operation::Gather(Gather::NgramIds { .. } | Gather::NgramIdsChunked { .. })
+            Operation::Gather(Gather::NgramIds { .. })
         ),
         Def::Merge(arms) => !arms.is_empty() && arms.iter().all(|(arm, _)| hashed(trace, *arm)),
         _ => false,

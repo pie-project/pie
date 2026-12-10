@@ -1,9 +1,9 @@
 //! Vertical fusion into generated kernels: the elementwise and row ops a
 //! trace runs back to back, formed into chains and each lowered to a
-//! region (kernels-ir's [`Region`], a function of one row) that kernels-*
+//! region (poem-loop's [`Region`], a function of one row) that kernels-*
 //! `synth` builds one kernel for. The compiler hands over the region alone:
-//! whether a chain is one the row core schedules is kernels-ir's question
-//! ([`kernels_ir::schedule`]), and each backend prints its own kernel.
+//! whether a chain is one the row core schedules is poem-loop's question
+//! ([`poem_loop::schedule`]), and each backend prints its own kernel.
 //!
 //! **Forming** is conservative, as the fuse rules are: a chain is a run of
 //! ops, each one this module lowers, each reading a value an earlier op of
@@ -38,16 +38,15 @@
 
 use std::collections::BTreeMap;
 
-use kernels_ir::build::{self, Ops};
-use kernels_ir::{Binary, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
-    ActFn, BinaryOp, Bounds, Def, Dim, Dtype, Elemwise, Fused, Gather, GluAct, Linear,
-    ModulateForm, Node, NormAxis, NormWeight, Operands, Operation, RegionRead, ResidualGate,
-    RopeForm, Trace, Turn, Ty, ValueId,
+    BinaryOp, Def, Dim, Dtype, Elemwise, Gather, Operands, Operation, ReduceAxis, ReduceOp,
+    RopeForm, Trace, Turn, Ty, UnaryOp, ValueId,
 };
+use poem_loop::build::{self, Ops};
+use poem_loop::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 
 /// The most ops one chain holds.
-pub const MAX_CHAIN: usize = 8;
+pub const MAX_CHAIN: usize = 128;
 
 /// `gelu`'s tanh form: `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))`.
 const GELU_SQRT_2_OVER_PI: f32 = 0.797_884_6;
@@ -99,119 +98,6 @@ pub struct Out {
 /// meets a region it cannot launch.
 pub type Serves<'a> = &'a dyn Fn(&Region, &[In], &[Out]) -> bool;
 
-/// `trace` with each chain the row core schedules and `serves` takes
-/// replaced by one `fused.region` op, and the regions its ops name, by key
-/// ([`Region::key`]). Two chains of one region (a layer's and the next's)
-/// share one entry.
-#[must_use]
-pub fn fold(trace: Trace, serves: Serves<'_>) -> (Trace, BTreeMap<u64, Region>) {
-    let mut regions = BTreeMap::new();
-    let mut folded: Vec<(Vec<u32>, Fused)> = Vec::new();
-    for chain in chains(&trace, serves) {
-        let width = chain.region.width;
-        let reads: Vec<RegionRead> = chain
-            .ins
-            .iter()
-            .map(|input| RegionRead {
-                by: input.by.and_then(|by| {
-                    chain
-                        .ins
-                        .iter()
-                        .position(|held| held.value == by && held.each)
-                        .and_then(|k| u32::try_from(k).ok())
-                }),
-                from: input.from,
-            })
-            .collect();
-        let plain = reads.iter().all(|read| *read == RegionRead::default());
-        folded.push((
-            chain.nodes.clone(),
-            Fused::Region {
-                ins: chain.ins.iter().map(|input| input.value).collect(),
-                reads: if plain { Vec::new() } else { reads },
-                width,
-                key: chain.region.key(),
-                outs: chain.outs.iter().map(|out| out.value).collect(),
-            },
-        ));
-        regions.entry(chain.region.key()).or_insert(chain.region);
-    }
-    if folded.is_empty() {
-        return (trace, regions);
-    }
-    (super::search::compact(replace(trace, folded)), regions)
-}
-
-/// `trace` with each run's ops replaced by its op, landed where the run's
-/// last op was, under the run's guard and in the layer of its last op that
-/// has one (a fuse rule's match lands so too); the runs are apart.
-pub(super) fn replace(mut trace: Trace, runs: Vec<(Vec<u32>, Fused)>) -> Trace {
-    // Each node's run, and the run each run's last node lands.
-    let mut run_of: Vec<Option<usize>> = vec![None; trace.nodes.len()];
-    for (r, (nodes, _)) in runs.iter().enumerate() {
-        for &n in nodes {
-            run_of[n as usize] = Some(r);
-        }
-    }
-    let lasts: Vec<u32> = runs
-        .iter()
-        .map(|(nodes, _)| *nodes.last().expect("a run holds ops"))
-        .collect();
-    let layers: Vec<Option<u32>> = runs
-        .iter()
-        .map(|(nodes, _)| {
-            nodes
-                .iter()
-                .rev()
-                .find_map(|&n| trace.nodes[n as usize].layer)
-        })
-        .collect();
-    // Where each node lands: a run's ops all where its last lands.
-    let mut at_of: Vec<u32> = vec![0; trace.nodes.len()];
-    let mut landed_at = vec![0u32; runs.len()];
-    let mut next = 0u32;
-    for (n, run) in run_of.iter().enumerate() {
-        match run {
-            Some(r) if lasts[*r] as usize != n => {}
-            Some(r) => {
-                landed_at[*r] = next;
-                next += 1;
-            }
-            None => {
-                at_of[n] = next;
-                next += 1;
-            }
-        }
-    }
-    for (n, run) in run_of.iter().enumerate() {
-        if let Some(r) = run {
-            at_of[n] = landed_at[*r];
-        }
-    }
-    let mut ops: Vec<Option<Fused>> = runs.into_iter().map(|(_, op)| Some(op)).collect();
-    let mut nodes = Vec::with_capacity(next as usize);
-    for (n, node) in std::mem::take(&mut trace.nodes).into_iter().enumerate() {
-        match run_of[n] {
-            None => nodes.push(node),
-            Some(r) if lasts[r] as usize == n => nodes.push(Node {
-                op: Operation::Fused(ops[r].take().expect("a run lands once")),
-                guard: node.guard,
-                layer: layers[r],
-            }),
-            Some(_) => {}
-        }
-    }
-    for decl in &mut trace.values {
-        if let Def::Op(i) = &mut decl.def
-            && let Some(&to) = at_of.get(*i as usize)
-        {
-            *i = to;
-        }
-    }
-    trace.nodes = nodes;
-    trace
-}
-
 /// How far past a chain's first op its run is looked for.
 pub(super) const REACH: u32 = 64;
 
@@ -223,20 +109,61 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
     let mut out = Vec::new();
     let count = u32::try_from(trace.nodes.len()).unwrap_or(u32::MAX);
     let mut taken = vec![false; trace.nodes.len()];
-    for at in 0..count {
+    // Never walk into nodes already claimed by an earlier Cover (e.g. a
+    // `SynthAnchored` epilogue or multi-op pack rule), so chains terminate
+    // cleanly at cover boundaries instead of being dropped by `touches_cover`.
+    for c in &trace.covers {
+        for j in c.span.start..c.span.end {
+            if let Some(slot) = taken.get_mut(j as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let mut at = 0u32;
+    while at < count {
         if taken[at as usize] {
+            at += 1;
             continue;
         }
         let Some(row) = row_of(trace, at) else {
+            at += 1;
             continue;
         };
         // The run from `at`: each op that joins it, up to the first op that
         // reads what it computes and does not join it.
         let mut run = vec![at];
+        let first_guard = &trace.nodes[at as usize].guard;
+        let window_lo = at.saturating_sub(REACH);
+        let pull_producers = |seed: u32, run: &mut Vec<u32>| {
+            let mut stack = vec![seed];
+            let mut ins = Vec::new();
+            while let Some(cur) = stack.pop() {
+                ins.clear();
+                trace.nodes[cur as usize].op.inputs(&mut ins);
+                for &v in &ins {
+                    if let Def::Op(src) = trace.values[v.0 as usize].def
+                        && src >= window_lo
+                        && src < seed
+                        && !taken[src as usize]
+                        && !run.contains(&src)
+                        && run.len() + 1 < MAX_CHAIN
+                        && trace.nodes[src as usize].guard == *first_guard
+                        && (row_of(trace, src) == Some(row) || joins_narrow(trace, src, row))
+                    {
+                        run.push(src);
+                        stack.push(src);
+                    }
+                }
+            }
+        };
+        pull_producers(at, &mut run);
+        run.sort_unstable();
         let mut next = at + 1;
         while next < count && next <= at + REACH && run.len() < MAX_CHAIN {
             if !taken[next as usize] && joins(trace, &run, next, row) {
+                pull_producers(next, &mut run);
                 run.push(next);
+                run.sort_unstable();
             } else if reads_from(trace, &run, next) {
                 break;
             }
@@ -247,6 +174,13 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
                 taken[n as usize] = true;
             }
             out.push(chain);
+            // If `held` took a later sub-slice of `run` (leaving `at` untaken),
+            // retry from `at` so the prefix is not skipped.
+            if taken[at as usize] {
+                at += 1;
+            }
+        } else {
+            at += 1;
         }
     }
     // A run's chain may be a later part of it, and the next run's lie
@@ -255,21 +189,54 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
     out
 }
 
+/// Whether a lone op has no dedicated hand kernel and should lower directly
+/// onto the universal loop floor (1-op `Region`).
+fn needs_loop_floor(trace: &Trace, node: u32) -> bool {
+    match &trace.nodes[node as usize].op {
+        Operation::Elemwise(Elemwise::Unary { op, .. }) => !matches!(
+            op,
+            UnaryOp::Silu | UnaryOp::Gelu { .. } | UnaryOp::Tanh | UnaryOp::Sqrt
+        ),
+        Operation::Elemwise(
+            Elemwise::Select { .. }
+            | Elemwise::Fill { .. }
+            | Elemwise::Iota { .. }
+            | Elemwise::Peer { .. },
+        ) => true,
+        Operation::Elemwise(Elemwise::Cast { x, y }) => dtype_of(trace, *x) != dtype_of(trace, *y),
+        Operation::Elemwise(Elemwise::Binary { x, y, op, .. }) => {
+            !matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+            ) || trace.values[x.0 as usize].ty != trace.values[y.0 as usize].ty
+        }
+        _ => false,
+    }
+}
+
 /// The longest part of `run` (the latest of the longest, so a chain that
 /// ends in a norm keeps it, as the rules' matches do) that is a chain the
 /// backend serves: its ops lower, the ops between them keep their order,
 /// the row core schedules its region and `serves` takes it.
 fn held(trace: &Trace, run: &[u32], escapes: &Escapes, serves: Serves<'_>) -> Option<Chain> {
-    for len in (2..=run.len()).rev() {
+    let min_len = if run.iter().any(|&n| needs_loop_floor(trace, n)) {
+        1
+    } else {
+        2
+    };
+    for len in (min_len..=run.len()).rev() {
         for from in (0..=run.len() - len).rev() {
             let part = &run[from..from + len];
+            if part.len() == 1 && !needs_loop_floor(trace, part[0]) {
+                continue;
+            }
             if !keeps_order(trace, part) {
                 continue;
             }
             let Some(chain) = lower(trace, part, escapes) else {
                 continue;
             };
-            let fits = kernels_ir::schedule(&chain.region).is_ok()
+            let fits = poem_loop::schedule(&chain.region).is_ok()
                 && serves(&chain.region, &chain.ins, &chain.outs)
                 && lands_apart(trace, &chain);
             if fits {
@@ -387,13 +354,6 @@ fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
     if !lowers(op) && !(explicit && lowers_explicitly(op)) {
         return None;
     }
-    // A device scale is its first element: a region reads one of a weight
-    // of one element, and no other.
-    if let Operation::Elemwise(Elemwise::Act { s: Some(s), .. }) = op
-        && !matches!(form(trace, *s), Some(Form::One))
-    {
-        return None;
-    }
     // The rows are its outputs'; an input may be rows of another axis (a
     // readout's rows read beside the tokens'), row k read for row k, as
     // the op's own kernel reads it.
@@ -408,30 +368,64 @@ fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
         .map(|read| read.value)
         .collect::<Vec<_>>();
     ins.retain(|v| !parted.contains(v));
+    // (a fill of one column: its `like` gives its rows alone, not its width)
+    if matches!(op, Operation::Elemwise(Elemwise::Fill { width: 1, .. })) {
+        ins.clear();
+    }
     let mut rows: Option<Rows> = None;
     let mut width: Option<u64> = None;
+    let is_reduce = matches!(op, Operation::Elemwise(Elemwise::Reduce { .. }));
     for (v, output) in ins
         .into_iter()
         .map(|v| (v, false))
         .chain(outs.into_iter().map(|v| (v, true)))
     {
+        if is_reduce && output {
+            continue;
+        }
         let (dim, w) = match form(trace, v)? {
             Form::Rows { dim, width } => (Some(dim), width),
-            // a head's weight, every head reading it, is narrower than the
-            // row; a row's own width is its outputs'
-            Form::Shared { .. } | Form::One | Form::Each | Form::Table { .. } => continue,
+            // a head's weight or 1D broadcast intermediate, every head reading
+            // it, is narrower than the row; only inputs may be Shared/One/Table
+            // because a SynthRegion's outputs are always `Out::Rows`.
+            Form::Shared { .. } | Form::One | Form::Table { .. } if !output => continue,
+            Form::Shared { .. } | Form::One | Form::Table { .. } => return None,
+            Form::Each => continue,
         };
         if width.is_some_and(|held| held != w) {
             return None;
         }
         width = Some(w);
         if let Some(dim) = dim
-            && output
+            && (output || rows.is_none())
         {
             match rows {
-                Some(held) if held.dim != dim => return None,
+                Some(held) if output && held.dim != dim => return None,
                 _ => rows = Some(Rows { dim, width: w }),
             }
+        }
+    }
+    // (an op of one value a row alone, a score head's: rows one wide)
+    if rows.is_none() && width.is_none() {
+        let mut outs = Vec::new();
+        op.outputs(&mut outs);
+        let each = |v: &ValueId| match &trace.values[v.0 as usize].ty {
+            Ty::Tensor { shape, .. } => match shape.as_slice() {
+                [dim] | [dim, Dim::Const(1)] if !matches!(dim, Dim::Const(_)) => Some(dim.clone()),
+                _ => None,
+            },
+            Ty::Struct(_) => None,
+        };
+        // (not the positions' own scalars, a position's temperature: its readers' each-row
+        // scalars, read where they are)
+        if !is_reduce
+            && !outs.is_empty()
+            && outs.iter().all(|v| matches!(form(trace, *v), Some(Form::Each)))
+            && ins_of(op).iter().all(|v| matches!(form(trace, *v), Some(Form::Each | Form::One)))
+            && !ins_of(op).iter().any(|v| of_runtime(trace, *v, 64))
+            && let Some(dim) = each(&outs[0])
+        {
+            return Some(Rows { dim, width: 1 });
         }
     }
     // A weight is the row's width, or one head's of it.
@@ -479,7 +473,7 @@ impl Read {
 /// What `op` reads, over rows of `width`: each input as its own rows, but a
 /// modulation's vectors (scale, then shift, of a row twice as wide) and a
 /// residual's gate, each its row's or picked by the row's lane.
-pub(super) fn reads_of(op: &Operation, width: u32) -> Vec<Read> {
+pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
     let parted = |value: ValueId, by: Option<ValueId>, from: u32| Read {
         value,
         by,
@@ -488,43 +482,12 @@ pub(super) fn reads_of(op: &Operation, width: u32) -> Vec<Read> {
         elem: false,
     };
     match op {
-        Operation::Elemwise(Elemwise::Modulate {
-            x,
-            m,
-            lane_of_row,
-            form,
-            ..
-        }) => {
-            let mut reads = vec![Read::plain(*x), parted(*m, *lane_of_row, 0)];
-            if *form == ModulateForm::ScaleShift {
-                reads.push(parted(*m, *lane_of_row, width));
-            }
-            reads.extend(lane_of_row.map(Read::plain));
-            reads
-        }
-        Operation::Elemwise(Elemwise::ResidualAdd {
-            x,
-            gate: Some(ResidualGate { g, lane_of_row }),
-            y,
-            ..
-        }) => {
-            let mut reads = vec![
-                Read::plain(*y),
-                parted(*g, *lane_of_row, 0),
-                Read::plain(*x),
-            ];
-            reads.extend(lane_of_row.map(Read::plain));
-            reads
-        }
         Operation::Gather(Gather::Embed { ids, table, .. }) => {
             vec![parted(*table, Some(*ids), 0), Read::plain(*ids)]
         }
-        Operation::Gather(Gather::Select {
-            table,
-            layer,
-            width: part,
-            ..
-        }) => vec![parted(*table, None, layer.saturating_mul(*part))],
+        Operation::Gather(Gather::Slice { x, offset, .. }) => {
+            vec![parted(*x, None, *offset)]
+        }
         // a rotation over position axes: each axis's position, one element a row
         Operation::Elemwise(Elemwise::RopeAxes {
             x, positions, dims, ..
@@ -541,6 +504,34 @@ pub(super) fn reads_of(op: &Operation, width: u32) -> Vec<Read> {
             }
             reads
         }
+        // interleaved multimodal M-RoPE: three per-row `(t, h, w)` position axes
+        Operation::Elemwise(Elemwise::Rope {
+            q,
+            k,
+            positions,
+            turn:
+                Turn::Mrope {
+                    form: poem_ir::MropeForm::Interleaved,
+                    ..
+                },
+            ..
+        }) => {
+            let mut reads = vec![Read::plain(*q)];
+            if let Some(k) = k {
+                reads.push(Read::plain(*k));
+            }
+            for axis in 0..3u32 {
+                reads.push(Read {
+                    value: *positions,
+                    by: None,
+                    from: axis,
+                    half: false,
+                    elem: true,
+                });
+            }
+            reads
+        }
+        Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. }) => Vec::new(),
         _ => ins_of(op).into_iter().map(Read::plain).collect(),
     }
 }
@@ -549,23 +540,126 @@ pub(super) fn reads_of(op: &Operation, width: u32) -> Vec<Read> {
 /// two halves.
 fn reads_with(op: &Operation, width: u32, explicit: bool) -> Vec<Read> {
     match op {
-        Operation::Linear(Linear::Glu {
-            packed: Some(packed),
-            gate: None,
-            up: None,
-            intermediate,
-            ..
-        }) if explicit => [0, *intermediate]
-            .map(|from| Read {
-                value: *packed,
-                by: None,
-                from,
-                half: true,
-                elem: false,
-            })
-            .to_vec(),
+        Operation::Gather(Gather::SplitCols { x, widths, outs })
+            if explicit && outs.len() == 2 && widths.len() == 2 =>
+        {
+            [0, widths[0]]
+                .map(|from| Read {
+                    value: *x,
+                    by: None,
+                    from,
+                    half: true,
+                    elem: false,
+                })
+                .to_vec()
+        }
         _ => reads_of(op, width),
     }
+}
+
+/// Whether `node` is a scalar-shaped (`[rows, 1]`) or head-shaped op that
+/// operates purely on values computed inside a wider row chain (e.g. the
+/// `ss -> ms -> rsqrt` scalar spine of a pure-math norm).
+pub(super) fn joins_narrow(trace: &Trace, node: u32, row: Rows) -> bool {
+    let op = &trace.nodes[node as usize].op;
+    if !lowers(op) {
+        return false;
+    }
+    let each_same_dim = |v: ValueId| -> bool {
+        matches!(
+            &trace.values[v.0 as usize].ty,
+            Ty::Tensor { shape, .. } if shape.first() == Some(&row.dim)
+        )
+    };
+    let mut outs = Vec::new();
+    op.outputs(&mut outs);
+    if outs.is_empty() {
+        return false;
+    }
+    let outs_ok = outs.iter().all(|&v| match form(trace, v) {
+        Some(Form::Each) => each_same_dim(v),
+        Some(Form::Rows { dim, width }) => {
+            dim == row.dim && width > 0 && row.width.is_multiple_of(width)
+        }
+        _ => false,
+    });
+    if !outs_ok {
+        return false;
+    }
+    // Never pull a row-reduction over a DIFFERENT width into a wider chain
+    // (a width-128 `Reduce(Row)` output is `Form::Each`, which must never
+    // execute inside a width-4096 region!).
+    if let Operation::Elemwise(Elemwise::Reduce {
+        x,
+        axis: ReduceAxis::Row,
+        ..
+    }) = op
+    {
+        return matches!(
+            form(trace, *x),
+            Some(Form::Rows { dim, width }) if dim == row.dim && width == row.width
+        );
+    }
+    if matches!(
+        op,
+        Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. })
+    ) {
+        return true;
+    }
+    let mut ins = Vec::new();
+    op.inputs(&mut ins);
+    ins.iter().all(|&v| match form(trace, v) {
+        Some(Form::Each) => each_same_dim(v),
+        Some(Form::One) => true,
+        Some(Form::Shared { width }) => width > 0 && row.width.is_multiple_of(width),
+        Some(Form::Rows { dim, width }) => {
+            dim == row.dim && width > 0 && row.width.is_multiple_of(width)
+        }
+        _ => false,
+    })
+}
+
+/// Whether `node` is a pure generator (`Fill` / `Iota`) whose `like` input is
+/// already referenced or computed by `run`, so it can ride inside the chain
+/// as an inline `Op::Const` / `Op::Column` with zero extra memory traffic.
+/// Whether `v` is made from the tokens' positions (a resident each-row scalar the column roots
+/// take, no row a root holds), through ops of one value a row, within `depth` ops.
+fn of_runtime(trace: &Trace, v: ValueId, depth: u32) -> bool {
+    match trace.values.get(v.0 as usize).map(|d| &d.def) {
+        Some(Def::Input(poem_ir::RuntimeInput::Positions)) => true,
+        Some(Def::Input(_)) => false,
+        Some(Def::Op(n)) if depth > 0 => {
+            let mut ins = Vec::new();
+            trace.nodes[*n as usize].op.inputs(&mut ins);
+            ins.iter().any(|&i| {
+                matches!(form(trace, i), Some(Form::Each)) && of_runtime(trace, i, depth - 1)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn joins_generator(trace: &Trace, run: &[u32], node: u32) -> bool {
+    let like = match &trace.nodes[node as usize].op {
+        // (a fill of one column: a constant each row, whatever it is shaped like)
+        Operation::Elemwise(Elemwise::Fill { width: 1, y, .. })
+            if matches!(form(trace, *y), Some(Form::Each)) =>
+        {
+            return true;
+        }
+        Operation::Elemwise(Elemwise::Fill { like, .. } | Elemwise::Iota { like, .. }) => *like,
+        _ => return false,
+    };
+    let mut ids = Vec::new();
+    for &n in run {
+        ids.clear();
+        trace.nodes[n as usize].op.inputs(&mut ids);
+        trace.nodes[n as usize].op.outputs(&mut ids);
+        if ids.contains(&like) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `node` extends the run `run` over `row`: it lowers over the same
@@ -573,12 +667,12 @@ fn reads_with(op: &Operation, width: u32, explicit: bool) -> Vec<Read> {
 /// may be the next one's: a layer's last residual add and the next layer's
 /// input norm are one chain, as they are one fused op by a rule.
 fn joins(trace: &Trace, run: &[u32], node: u32, row: Rows) -> bool {
-    if row_of(trace, node) != Some(row) {
+    if row_of(trace, node) != Some(row) && !joins_narrow(trace, node, row) {
         return false;
     }
     let first = &trace.nodes[run[0] as usize];
     let next = &trace.nodes[node as usize];
-    next.guard == first.guard && reads_from(trace, run, node)
+    next.guard == first.guard && (reads_from(trace, run, node) || joins_generator(trace, run, node))
 }
 
 /// How a value a chain touches is laid out.
@@ -595,6 +689,21 @@ pub(super) enum Form {
     /// A weight's rows of `width`, each read where an id picks it (an
     /// embedding's table).
     Table { width: u64 },
+}
+
+pub(super) fn axes_of(trace: &Trace, v: ValueId) -> Option<u32> {
+    let decl = &trace.values[v.0 as usize];
+    let Ty::Tensor { shape, dtype } = &decl.ty else {
+        return None;
+    };
+    if matches!(decl.def, Def::Weight(_)) || !matches!(dtype, Dtype::I32 | Dtype::Bf16 | Dtype::F32)
+    {
+        return None;
+    }
+    match shape.as_slice() {
+        [dim, Dim::Const(n)] if !matches!(dim, Dim::Const(_)) && *n > 0 => u32::try_from(*n).ok(),
+        _ => None,
+    }
 }
 
 pub(super) fn form(trace: &Trace, v: ValueId) -> Option<Form> {
@@ -618,14 +727,16 @@ pub(super) fn form(trace: &Trace, v: ValueId) -> Option<Form> {
         return None;
     }
     match (shape.as_slice(), &decl.def) {
-        ([Dim::Const(1)], Def::Weight(_)) => Some(Form::One),
-        ([Dim::Const(width)], Def::Weight(_)) => Some(Form::Shared { width: *width }),
-        ([Dim::Const(_), Dim::Const(width)], Def::Weight(_)) => Some(Form::Table { width: *width }),
-        ([dim, Dim::Const(width)], _) if !matches!(dim, Dim::Const(_)) => Some(Form::Rows {
-            dim: *dim,
-            width: *width,
-        }),
-        _ => None,
+        ([Dim::Const(1)], _) => Some(Form::One),
+        ([Dim::Const(width)], _) => Some(Form::Shared { width: *width }),
+        (_, Def::Weight(_)) => decl
+            .ty
+            .table_shape()
+            .map(|(_, width)| Form::Table { width }),
+        _ => decl
+            .ty
+            .row_shape()
+            .map(|(dim, width)| Form::Rows { dim, width }),
     }
 }
 
@@ -642,15 +753,7 @@ pub(super) fn dtype_of(trace: &Trace, v: ValueId) -> Dtype {
 fn lowers(op: &Operation) -> bool {
     match op {
         Operation::Elemwise(e) => match e {
-            Elemwise::ResidualAdd { .. } => true,
-            // a modulation by its scale (and shift), not tanh's gate (a
-            // tanh the kernels take as `tanhf`)
-            Elemwise::Modulate { form, .. } => {
-                matches!(form, ModulateForm::ScaleShift | ModulateForm::Scale)
-            }
-            Elemwise::AddBias { .. } => true,
             Elemwise::Binary { .. } => true,
-            Elemwise::Rmsnorm { axis, .. } => matches!(axis, NormAxis::Row | NormAxis::Head(_)),
             // a rotation of q alone at the frequencies it states (`Last`'s
             // ramped by YaRN where given)
             Elemwise::Rope {
@@ -659,16 +762,15 @@ fn lowers(op: &Operation) -> bool {
                 turn,
                 ..
             } => matches!(turn, Turn::Partial { .. } | Turn::Last { .. }),
-            Elemwise::Layernorm { .. } => true,
-            Elemwise::Act { act, .. } => !matches!(act, ActFn::Gelu { tanh: false }),
-            Elemwise::Softcap { .. } => true,
-            Elemwise::GateSigmoidMul { heads, .. } => heads.is_none(),
-            Elemwise::Clamp { bounds, .. } => matches!(bounds, Bounds::Fixed { .. }),
-            // AttnRes's blend of a row's closed blocks and its prefix
-            Elemwise::ResBlend { .. } => true,
+            Elemwise::Unary { .. }
+            | Elemwise::Select { .. }
+            | Elemwise::Fill { .. }
+            | Elemwise::Cast { .. }
+            | Elemwise::Iota { .. }
+            | Elemwise::Peer { .. } => true,
+            Elemwise::Reduce { axis, .. } => matches!(axis, ReduceAxis::Row | ReduceAxis::Head(_)),
             _ => false,
         },
-        Operation::Fused(Fused::ResidualAddRmsnorm { .. }) => true,
         // an embedding's rows, read by token id (a dense table, no weights
         // or scales on its rows), and one layer's row of a stacked plane
         Operation::Gather(Gather::Embed {
@@ -677,7 +779,7 @@ fn lowers(op: &Operation) -> bool {
             concat: false,
             ..
         })
-        | Operation::Gather(Gather::Select { .. }) => true,
+        | Operation::Gather(Gather::Slice { .. }) => true,
         _ => false,
     }
 }
@@ -688,39 +790,17 @@ fn lowers_explicitly(op: &Operation) -> bool {
     matches!(
         op,
         Operation::Elemwise(Elemwise::RopeAxes {
-            form: RopeForm::Interleaved | RopeForm::Split | RopeForm::Neox,
+            form: RopeForm::Interleaved | RopeForm::Split | RopeForm::Neox | RopeForm::SplitLadder,
             ..
         }) | Operation::Elemwise(Elemwise::Rope {
             turn: Turn::Full { .. } | Turn::Partial { .. } | Turn::Last { .. } | Turn::Yarn { .. },
             ..
-        }) | Operation::Linear(
-            Linear::Glu {
-                packed: Some(_),
-                gate: None,
-                up: None,
-                weights: None,
-                limit: None,
-                act: GluAct::Swiglu | GluAct::GegluTanh | GluAct::Situ { .. },
-                ..
-            } | Linear::Glu {
-                packed: None,
-                gate: Some(_),
-                up: Some(_),
-                weights: None,
-                limit: None,
-                act: GluAct::Swiglu | GluAct::GegluTanh,
-                ..
-            }
-        ) | Operation::Elemwise(
-            Elemwise::Standardize { .. }
-                | Elemwise::RmsnormGated { .. }
-                | Elemwise::RmsnormGatedBy { .. }
-        ) | Operation::Linear(Linear::MoeSigmoidGateAdd { .. } | Linear::Relu2 { .. })
-    )
+        })
+    ) || matches!(op, Operation::Gather(Gather::SplitCols { outs, .. }) if outs.len() == 2)
 }
 
 /// The rotation `turn` states of `head_dim`-wide heads of a row of `width`
-/// at `theta`, as kernels-ir's builder turns it; `None` for a turn it does not.
+/// at `theta`, as poem-loop's builder turns it; `None` for a turn it does not.
 pub(super) fn rotation(width: u32, head_dim: u32, theta: f32, turn: &Turn) -> Option<build::Turn> {
     if head_dim == 0 || !width.is_multiple_of(head_dim) {
         return None;
@@ -825,6 +905,18 @@ pub(super) fn rotation(width: u32, head_dim: u32, theta: f32, turn: &Turn) -> Op
                 ramp,
             )
         }
+        Turn::Mrope {
+            form: poem_ir::MropeForm::Interleaved,
+            rotary_dim,
+            ..
+        } if rotary_dim > 0 && rotary_dim.is_multiple_of(2) && rotary_dim <= head_dim => (
+            build::Pairs::Halves {
+                rotary: rotary_dim,
+                span: rotary_dim / 2,
+            },
+            false,
+            None,
+        ),
         _ => return None,
     };
     Some(build::Turn {
@@ -868,33 +960,59 @@ fn ramp_bounds(
 }
 
 /// Who may read each value past a chain: another op, an output or a merge.
-pub(super) struct Escapes {
+pub struct Escapes {
     readers: Vec<Vec<u32>>,
     held: Vec<bool>,
 }
 
 impl Escapes {
-    pub(super) fn of(trace: &Trace) -> Escapes {
+    #[must_use]
+    pub fn of(trace: &Trace) -> Escapes {
         let mut readers = vec![Vec::new(); trace.values.len()];
         let mut held = vec![false; trace.values.len()];
         let mut ins = Vec::new();
         for (at, node) in (0u32..).zip(&trace.nodes) {
             ins.clear();
             node.op.inputs(&mut ins);
+            if let Some(extra) = poem_ir::cover::implicit_runtime_input(trace, &node.op) {
+                ins.push(extra);
+            }
             for v in &ins {
                 readers[v.0 as usize].push(at);
-            }
-        }
-        for decl in &trace.values {
-            if let Def::Merge(arms) = &decl.def {
-                for (arm, _) in arms {
-                    held[arm.0 as usize] = true;
-                }
             }
         }
         for output in &trace.outputs {
             for v in output.values() {
                 held[v.0 as usize] = true;
+            }
+        }
+        // Match `search::Uses::of`: a `Def::Merge` holds its arms only where
+        // something reads the merge (a node, a trace output, or another live
+        // merge), so dead desugared merges do not shatter elementwise chains.
+        let mut live: Vec<bool> = (0..trace.values.len())
+            .map(|v| !readers[v].is_empty() || held[v])
+            .collect();
+        loop {
+            let mut grew = false;
+            for (v, decl) in trace.values.iter().enumerate() {
+                if let Def::Merge(arms) = &decl.def
+                    && live[v]
+                {
+                    for (arm, _) in arms {
+                        let a = arm.0 as usize;
+                        if !held[a] {
+                            held[a] = true;
+                            grew = true;
+                        }
+                        if !live[a] {
+                            live[a] = true;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
             }
         }
         Escapes { readers, held }
@@ -921,7 +1039,19 @@ pub fn lower_run(trace: &Trace, run: &[u32]) -> Option<Chain> {
 /// does not lower.
 #[must_use]
 pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
-    let escapes = Escapes::of(trace);
+    lower_run_parts_in(trace, run, &Escapes::of(trace), &mut None)
+}
+
+/// [`lower_run_parts`] with `trace`'s [`Escapes`] and a scratch copy of it (made at its first
+/// GQA pair, kept for the next: each side lowers over it with its one rotation in place) held by
+/// a caller that lowers many runs of one trace.
+#[must_use]
+pub fn lower_run_parts_in(
+    trace: &Trace,
+    run: &[u32],
+    escapes: &Escapes,
+    scratch: &mut Option<Trace>,
+) -> Option<Vec<Chain>> {
     let width = |v: ValueId| match form(trace, v) {
         Some(Form::Rows { width, .. }) => Some(width),
         _ => None,
@@ -931,7 +1061,7 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
             Operation::Elemwise(Elemwise::Rope { q, k: Some(k), .. }) if width(*q) != width(*k))
     });
     let Some(at) = pair else {
-        return lower_with(trace, run, &escapes, true).map(|c| vec![c]);
+        return lower_with(trace, run, escapes, true).map(|c| vec![c]);
     };
     let node = run[at];
     let Operation::Elemwise(Elemwise::Rope {
@@ -975,13 +1105,19 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
     let (qs, ks) = (lineage(q, q_out), lineage(k, k_out));
     if run
         .iter()
-        .any(|n| *n != node && qs.contains(n) == ks.contains(n))
+        .any(|n| *n != node && qs.contains(n) && ks.contains(n))
     {
         return None;
     }
-    let half = |x: ValueId, out: ValueId, nodes: &[u32]| -> Option<Chain> {
-        let mut t = trace.clone();
-        t.nodes[node as usize].op = Operation::Elemwise(Elemwise::Rope {
+    // (what is of neither side, a v's own norm beside them: a region of its own)
+    let rest: Vec<u32> = run
+        .iter()
+        .copied()
+        .filter(|n| *n != node && !qs.contains(n) && !ks.contains(n))
+        .collect();
+    let mut half = |x: ValueId, out: ValueId, nodes: &[u32]| -> Option<Chain> {
+        let t = scratch.get_or_insert_with(|| trace.clone());
+        let own = Operation::Elemwise(Elemwise::Rope {
             q: x,
             k: None,
             positions,
@@ -992,9 +1128,18 @@ pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
             q_out: out,
             k_out: None,
         });
-        lower_with(&t, nodes, &escapes, true)
+        let was = std::mem::replace(&mut t.nodes[node as usize].op, own);
+        let c = lower_with(t, nodes, escapes, true);
+        t.nodes[node as usize].op = was;
+        c
     };
-    Some(vec![half(q, q_out, &qs)?, half(k, k_out, &ks)?])
+    let mut out = Vec::new();
+    if !rest.is_empty() {
+        out.push(lower_with(trace, &rest, escapes, true)?);
+    }
+    out.push(half(q, q_out, &qs)?);
+    out.push(half(k, k_out, &ks)?);
+    Some(out)
 }
 
 fn outs_of(op: &Operation) -> Vec<ValueId> {
@@ -1030,7 +1175,7 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
             return None;
         }
     }
-    let row = row_of_with(trace, run[0], explicit)?;
+    let row = run.iter().find_map(|&n| row_of_with(trace, n, explicit))?;
     let row_width = u32::try_from(row.width).ok()?;
     // The region's row: a head, where every op is a head's alone (each
     // row cut into its heads, each the kernel's row), else the row.
@@ -1064,6 +1209,14 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
                 if u64::from(read.from) + u64::from(width) > whole {
                     return None;
                 }
+            } else if !read.elem
+                && let Form::Rows { width: w, .. } = form
+                && w != row.width
+            {
+                // A plain `Shape::Row` input must match the region's row width;
+                // cross-width per-head broadcasts (e.g. `128 -> 16384` in
+                // `gate_sigmoid_mul_heads`) cannot be read as a full-width row.
+                return None;
             }
             // (a table of one row read whole: the row every row reads, AttnRes's projection)
             let one_row = matches!(form, Form::Table { .. })
@@ -1088,6 +1241,17 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
         computed.extend_from_slice(&ids);
     }
 
+    // Every gathered input's index (`input.by`) must be an external `each`
+    // parameter of this chain so `RegionRead.by` can bind its plane; an index
+    // computed inside the chain has no external plane to gather from.
+    for input in &ins {
+        if let Some(by) = input.by
+            && !ins.iter().any(|held| held.value == by && held.each)
+        {
+            return None;
+        }
+    }
+
     let mut b = Builder::new(u32::try_from(ins.len()).ok()?, width);
     for (k, input) in (0u32..).zip(&ins) {
         if input.by.is_some() || input.from > 0 || reads_parted(trace, run, input.value, explicit) {
@@ -1108,6 +1272,18 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
             dtype: dtype_of(trace, v),
         })
         .collect();
+    // Every escaping output must be a full-width row plane (a scalar or
+    // head-narrow result cannot be written through a full-width `Out::Rows`).
+    // (rows one wide: a value a row is that row whole)
+    let ones = row.width == 1;
+    if outs.iter().any(|out| {
+        !matches!(
+            form(trace, out.value),
+            Some(Form::Rows { width: w, .. }) if w == row.width
+        ) && !(ones && matches!(form(trace, out.value), Some(Form::Each)))
+    }) {
+        return None;
+    }
     let results = outs
         .iter()
         .map(|out| b.of.get(&out.value).copied())
@@ -1133,6 +1309,7 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
         .map(|input| {
             Some(match form(trace, input.value)? {
                 Form::One => Shape::Scalar,
+                Form::Each if ones && input.by.is_none() && input.from == 0 => Shape::Row,
                 Form::Each if input.by.is_none() && input.from == 0 => Shape::Scalar,
                 // a row's element: one of its positions
                 Form::Rows { .. } if input.each => Shape::Scalar,
@@ -1169,23 +1346,17 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
             // q and k turned together: two rows, each cut at its own heads, so the region's
             // row stays whole
             Operation::Elemwise(Elemwise::Rope { k: Some(_), .. }) => return None,
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                axis: NormAxis::Head(head),
+            Operation::Elemwise(Elemwise::Reduce {
+                axis: ReduceAxis::Head(head),
                 ..
             })
-            | Operation::Elemwise(Elemwise::Rope { head_dim: head, .. })
-            | Operation::Elemwise(Elemwise::RmsnormGated { head_dim: head, .. }) => Some(*head),
-            // (its heads by count: the row's width over them)
-            Operation::Elemwise(Elemwise::RmsnormGatedBy { heads, .. }) => {
-                (*heads > 0 && width.is_multiple_of(*heads)).then(|| width / heads)
-            }
+            | Operation::Elemwise(Elemwise::Rope { head_dim: head, .. }) => Some(*head),
             Operation::Elemwise(
-                Elemwise::ResidualAdd { gate: None, .. }
+                Elemwise::Cast { .. }
                 | Elemwise::Binary { .. }
-                | Elemwise::Act { .. }
-                | Elemwise::Softcap { .. }
-                | Elemwise::GateSigmoidMul { heads: None, .. }
-                | Elemwise::Clamp { .. },
+                | Elemwise::Unary { .. }
+                | Elemwise::Select { .. }
+                | Elemwise::Fill { .. },
             ) => None,
             _ => return None,
         };
@@ -1251,7 +1422,7 @@ impl Builder {
     }
 
     /// The part of `v`'s row from column `from`, a row of the region's.
-    fn part(&self, v: ValueId, from: u32) -> Option<u32> {
+    pub(super) fn part(&self, v: ValueId, from: u32) -> Option<u32> {
         self.parts.get(&(v, from)).copied()
     }
 
@@ -1288,361 +1459,157 @@ impl Builder {
         self.push(Op::Binary(Binary::Mul, ht, up))
     }
 
-    /// The row's mean: its sum over the width.
-    fn mean(&mut self, x: u32) -> u32 {
-        let sum = self.push(Op::Reduce(Reduce::Sum, x));
-        let n = self.konst(self.width as f32);
-        self.push(Op::Binary(Binary::Div, sum, n))
-    }
-
-    /// `x · rsqrt(mean(x²) + eps)`, as the hand kernels compute it.
-    fn rms_normed(&mut self, x: u32, eps: f32) -> u32 {
-        self.b.rms_normed(x, self.width, eps)
-    }
-
-    /// `n · w`, or `n · (w + 1)`.
-    fn scaled(&mut self, n: u32, w: u32, plus_one: bool) -> u32 {
-        let w = if plus_one {
-            let one = self.konst(1.0);
-            self.push(Op::Binary(Binary::Add, w, one))
-        } else {
-            w
-        };
-        self.push(Op::Binary(Binary::Mul, n, w))
-    }
-
     pub(super) fn node(&mut self, trace: &Trace, op: &Operation) -> Option<()> {
         match op {
             Operation::Elemwise(e) => self.elemwise(trace, e),
-            // a shared expert gated in: `routed + sigmoid(gate) shared`, the gate a row's one
-            Operation::Linear(Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            }) => {
-                let g = self.get(*gate)?;
-                let s = self.sigmoid(g);
-                let gs = self.push(Op::Binary(Binary::Mul, s, self.get(*shared)?));
-                let out = self.push(Op::Binary(Binary::Add, self.get(*routed)?, gs));
-                self.set(*y, out);
-                Some(())
-            }
             // the row an id picks of the table, a parameter read so
             Operation::Gather(Gather::Embed { table, y, .. }) => {
                 let row = self.part(*table, 0)?;
                 self.set(*y, row);
                 Some(())
             }
-            Operation::Gather(Gather::Select {
-                table,
-                layer,
-                width,
-                y,
-            }) => {
-                let row = self.part(*table, layer.saturating_mul(*width))?;
+            Operation::Gather(Gather::Slice { x, offset, y, .. }) => {
+                let row = self.part(*x, *offset)?;
                 self.set(*y, row);
                 Some(())
             }
-            Operation::Linear(linear) => self.linear(linear),
-            Operation::Fused(Fused::ResidualAddRmsnorm {
-                x,
-                y,
-                y_out,
-                weight,
-                plus_one,
-                eps,
-                out,
-            }) => {
-                let h = self.push(Op::Binary(Binary::Add, self.get(*y)?, self.get(*x)?));
-                self.set(*y_out, h);
-                let n = self.rms_normed(h, *eps);
-                let o = self.scaled(n, self.get(*weight)?, *plus_one);
-                self.set(*out, o);
+            Operation::Gather(Gather::SplitCols { x, widths, outs })
+                if outs.len() == 2 && widths.len() == 2 && widths[0] == self.width =>
+            {
+                let l = self.part(*x, 0)?;
+                let r = self.part(*x, self.width)?;
+                self.set(outs[0], l);
+                self.set(outs[1], r);
                 Some(())
             }
             _ => None,
         }
     }
 
-    /// A product's activations, each pointwise over its tile: a GLU of a
-    /// packed `[gate | up]` row's two halves (the row's parts, from column
-    /// 0 and from the width on), and the ungated ones. Only a contraction's
-    /// epilogue reads a product so (`fuse::anchor`); a chain lowers none.
-    fn linear(&mut self, op: &Linear) -> Option<()> {
-        match *op {
-            Linear::Glu {
-                packed: Some(packed),
-                gate: None,
-                up: None,
-                weights: None,
-                intermediate,
-                act,
-                limit: None,
-                y,
-            } if intermediate == self.width => {
-                let (gate, up) = (self.part(packed, 0)?, self.part(packed, self.width)?);
-                let gated = match act {
-                    GluAct::Swiglu => {
-                        let s = self.sigmoid(gate);
-                        self.push(Op::Binary(Binary::Mul, gate, s))
-                    }
-                    GluAct::GegluTanh => self.gelu_tanh(gate),
-                    // Kimi's SiTU: `beta tanh(gate / beta) sigmoid(gate)`, the up capped as
-                    // `cap tanh(up / cap)` where stated
-                    GluAct::Situ { beta, .. } if beta > 0.0 => {
-                        let (b, ib) = (self.konst(beta), self.konst(1.0 / beta));
-                        let gb = self.push(Op::Binary(Binary::Mul, gate, ib));
-                        let t = self.tanh(gb);
-                        let bt = self.push(Op::Binary(Binary::Mul, b, t));
-                        let s = self.sigmoid(gate);
-                        self.push(Op::Binary(Binary::Mul, bt, s))
-                    }
-                    _ => return None,
-                };
-                let up = match act {
-                    GluAct::Situ {
-                        up_cap: Some(cap), ..
-                    } if cap > 0.0 => {
-                        let (c, ic) = (self.konst(cap), self.konst(1.0 / cap));
-                        let uc = self.push(Op::Binary(Binary::Mul, up, ic));
-                        let t = self.tanh(uc);
-                        self.push(Op::Binary(Binary::Mul, c, t))
-                    }
-                    _ => up,
-                };
-                let out = self.push(Op::Binary(Binary::Mul, gated, up));
-                self.set(y, out);
-            }
-            // a GLU of its gate and up apart (a per-layer embedding's gate by the layer's
-            // row): the same, each read whole
-            Linear::Glu {
-                packed: None,
-                gate: Some(gate),
-                up: Some(up),
-                weights: None,
-                act,
-                limit: None,
-                y,
-                ..
-            } => {
-                let (gate, up) = (self.get(gate)?, self.get(up)?);
-                let gated = match act {
-                    GluAct::Swiglu => {
-                        let s = self.sigmoid(gate);
-                        self.push(Op::Binary(Binary::Mul, gate, s))
-                    }
-                    GluAct::GegluTanh => self.gelu_tanh(gate),
-                    _ => return None,
-                };
-                let out = self.push(Op::Binary(Binary::Mul, gated, up));
-                self.set(y, out);
-            }
-            Linear::GeluTanh { x, y } => {
-                let out = self.gelu_tanh(self.get(x)?);
-                self.set(y, out);
-            }
-            Linear::Relu2 { x, y } => {
-                let zero = self.konst(0.0);
-                let r = self.push(Op::Binary(Binary::Max, self.get(x)?, zero));
-                let out = self.push(Op::Binary(Binary::Mul, r, r));
-                self.set(y, out);
-            }
-            _ => return None,
-        }
-        Some(())
-    }
-
     fn elemwise(&mut self, trace: &Trace, e: &Elemwise) -> Option<()> {
         match e {
-            Elemwise::ResidualAdd {
-                x,
-                gate: None,
-                y,
-                y_out,
-            } => {
-                let h = self.push(Op::Binary(Binary::Add, self.get(*y)?, self.get(*x)?));
-                self.set(*y_out, h);
-            }
-            // `y + g ⊙ x`, one rounding, as the gated add's `fmaf` lands it
-            Elemwise::ResidualAdd {
-                x,
-                gate: Some(ResidualGate { g, .. }),
-                y,
-                y_out,
-            } => {
-                let h = self.push(Op::Fma(self.part(*g, 0)?, self.get(*x)?, self.get(*y)?));
-                self.set(*y_out, h);
-            }
-            // `x (1 + scale) + shift` in one rounding, or `x (1 + scale)`,
-            // as the modulation kernels land it
-            Elemwise::Modulate { x, m, form, y, .. } => {
-                let x = self.get(*x)?;
-                let one = self.konst(1.0);
-                let grown = self.push(Op::Binary(Binary::Add, one, self.part(*m, 0)?));
-                let out = match form {
-                    ModulateForm::ScaleShift => {
-                        self.push(Op::Fma(x, grown, self.part(*m, self.width)?))
-                    }
-                    ModulateForm::Scale => self.push(Op::Binary(Binary::Mul, x, grown)),
-                    ModulateForm::TanhGate => return None,
-                };
-                self.set(*y, out);
-            }
-            Elemwise::AddBias { bias, out, out_out } => {
-                let z = self.push(Op::Binary(Binary::Add, self.get(*out)?, self.get(*bias)?));
-                self.set(*out_out, z);
-            }
-            Elemwise::Standardize {
-                x,
-                bias,
-                scale,
-                x_out,
-            } => {
-                let d = self.push(Op::Binary(Binary::Sub, self.get(*x)?, self.get(*bias)?));
-                let z = self.push(Op::Binary(Binary::Mul, d, self.get(*scale)?));
-                self.set(*x_out, z);
-            }
             Elemwise::Binary { x, y, op, z } => {
                 let (x, y) = (self.get(*x)?, self.get(*y)?);
-                let id = self.push(match op {
-                    BinaryOp::Add => Op::Binary(Binary::Add, x, y),
-                    BinaryOp::Mul => Op::Binary(Binary::Mul, x, y),
-                    BinaryOp::Div => Op::Binary(Binary::Div, x, y),
-                    // floored, as Python's `%`: the region has no floor
-                    BinaryOp::Mod => return None,
-                });
-                self.set(*z, id);
-            }
-            Elemwise::Rmsnorm {
-                x,
-                weight,
-                axis: NormAxis::Row,
-                eps,
-                y,
-            } => {
-                let n = self.rms_normed(self.get(*x)?, *eps);
-                let out = match weight {
-                    NormWeight::None => n,
-                    NormWeight::Scale(w) => self.scaled(n, self.get(*w)?, false),
-                    NormWeight::PlusOne(w) => self.scaled(n, self.get(*w)?, true),
-                };
-                self.set(*y, out);
-            }
-            // A gated norm (named runs only): each head normed, times its weight where given, times
-            // the gate's activation.
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight,
-                head_dim,
-                eps,
-                act,
-                y,
-            } => {
-                let (width, head) = (self.width, *head_dim);
-                if head == 0 || width % head != 0 {
-                    return None;
-                }
-                let x = self.get(*x)?;
-                let mut n = if head == width {
-                    self.rms_normed(x, *eps)
-                } else {
-                    self.b.rms_normed_heads(x, head, *eps)
-                };
-                if let Some(w) = weight {
-                    let w = self.get(*w)?;
-                    n = self.push(Op::Binary(Binary::Mul, n, w));
-                }
-                let g = self.get(*gate)?;
-                let s = self.sigmoid(g);
-                let a = match act {
-                    poem_ir::GateActivation::Sigmoid => s,
-                    poem_ir::GateActivation::Silu => self.push(Op::Binary(Binary::Mul, g, s)),
-                };
-                let out = self.push(Op::Binary(Binary::Mul, n, a));
-                self.set(*y, out);
-            }
-            // A gated norm by head count (Kimi's KDA output): each head normed, times its weight,
-            // times the gate's sigmoid.
-            Elemwise::RmsnormGatedBy {
-                x,
-                gate,
-                weight,
-                heads,
-                eps,
-                y,
-            } => {
-                // (the region a head where the run is cut so)
-                let row = match form(trace, *x) {
-                    Some(Form::Rows { width, .. }) => u32::try_from(width).ok()?,
-                    _ => return None,
-                };
-                if *heads == 0 || !row.is_multiple_of(*heads) {
-                    return None;
-                }
-                let (width, head) = (self.width, row / heads);
-                if !width.is_multiple_of(head) {
-                    return None;
-                }
-                let x = self.get(*x)?;
-                let mut n = if head == width {
-                    self.rms_normed(x, *eps)
-                } else {
-                    self.b.rms_normed_heads(x, head, *eps)
-                };
-                let w = self.get(*weight)?;
-                n = self.push(Op::Binary(Binary::Mul, n, w));
-                let g = self.get(*gate)?;
-                let s = self.sigmoid(g);
-                let out = self.push(Op::Binary(Binary::Mul, n, s));
-                self.set(*y, out);
-            }
-            // A head as wide as the row is the row's norm.
-            Elemwise::Rmsnorm {
-                x,
-                weight,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } if *head_dim == self.width => {
-                let n = self.rms_normed(self.get(*x)?, *eps);
-                let out = match weight {
-                    NormWeight::None => n,
-                    NormWeight::Scale(w) => self.scaled(n, self.get(*w)?, false),
-                    NormWeight::PlusOne(w) => self.scaled(n, self.get(*w)?, true),
-                };
-                self.set(*y, out);
-            }
-            // Each head normed on its own: the row read as its heads, one
-            // weight one head wide across every head.
-            Elemwise::Rmsnorm {
-                x,
-                weight,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => {
-                let (width, head) = (self.width, *head_dim);
-                if head == 0 || width % head != 0 {
-                    return None;
-                }
-                let n = self.b.rms_normed_heads(self.get(*x)?, head, *eps);
-                let n = match weight {
-                    NormWeight::None => n,
-                    NormWeight::Scale(w) | NormWeight::PlusOne(w) => {
-                        let w = self.get(*w)?;
-                        let w = if matches!(weight, NormWeight::PlusOne(_)) {
-                            let one = self.konst(1.0);
-                            self.push(Op::Binary(Binary::Add, w, one))
-                        } else {
-                            w
+                let id = match op {
+                    BinaryOp::Add => self.push(Op::Binary(Binary::Add, x, y)),
+                    BinaryOp::Sub => self.push(Op::Binary(Binary::Sub, x, y)),
+                    BinaryOp::Mul => self.push(Op::Binary(Binary::Mul, x, y)),
+                    BinaryOp::Div => self.push(Op::Binary(Binary::Div, x, y)),
+                    // Floored modulo (Python's `%`): `x - floor(x / y) * y`.
+                    BinaryOp::Mod => {
+                        let q = self.push(Op::Binary(Binary::Div, x, y));
+                        let fl = self.push(Op::Unary(Unary::Floor, q));
+                        let prod = self.push(Op::Binary(Binary::Mul, fl, y));
+                        self.push(Op::Binary(Binary::Sub, x, prod))
+                    }
+                    BinaryOp::Max => self.push(Op::Binary(Binary::Max, x, y)),
+                    BinaryOp::Min => self.push(Op::Binary(Binary::Min, x, y)),
+                    BinaryOp::Pow => self.push(Op::Binary(Binary::Pow, x, y)),
+                    BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le => {
+                        let cmp = match op {
+                            BinaryOp::Gt => Binary::Gt,
+                            BinaryOp::Ge => Binary::Ge,
+                            BinaryOp::Eq => Binary::Eq,
+                            BinaryOp::Ne => Binary::Ne,
+                            BinaryOp::Lt => Binary::Lt,
+                            BinaryOp::Le => Binary::Le,
+                            _ => unreachable!(),
                         };
-                        // one head's weight, its plane repeating it across the heads
-                        self.push(Op::Binary(Binary::Mul, n, w))
+                        let b = self.push(Op::Binary(cmp, x, y));
+                        self.push(Op::Cast(b, Elem::F32))
                     }
                 };
-                self.set(*y, n);
+                self.set(*z, id);
+            }
+            Elemwise::Unary { x, op, y } => {
+                let t = self.get(*x)?;
+                let out = match op {
+                    UnaryOp::Exp => self.push(Op::Unary(Unary::Exp, t)),
+                    UnaryOp::Log => self.push(Op::Unary(Unary::Log, t)),
+                    UnaryOp::Recip => self.push(Op::Unary(Unary::Recip, t)),
+                    UnaryOp::Sin => self.push(Op::Unary(Unary::Sin, t)),
+                    UnaryOp::Cos => self.push(Op::Unary(Unary::Cos, t)),
+                    UnaryOp::Sqrt => self.push(Op::Unary(Unary::Sqrt, t)),
+                    UnaryOp::Rsqrt => self.push(Op::Unary(Unary::Rsqrt, t)),
+                    UnaryOp::Tanh => self.tanh(t),
+                    UnaryOp::Erf => self.push(Op::Unary(Unary::Erf, t)),
+                    UnaryOp::Floor => self.push(Op::Unary(Unary::Floor, t)),
+                    UnaryOp::Neg => self.push(Op::Unary(Unary::Neg, t)),
+                    UnaryOp::Abs => self.push(Op::Unary(Unary::Abs, t)),
+                    UnaryOp::Sign => self.push(Op::Unary(Unary::Sign, t)),
+                    UnaryOp::Sigmoid => self.sigmoid(t),
+                    UnaryOp::Silu => {
+                        let s = self.sigmoid(t);
+                        self.push(Op::Binary(Binary::Mul, t, s))
+                    }
+                    UnaryOp::Gelu { tanh: true } => self.gelu_tanh(t),
+                    UnaryOp::Gelu { tanh: false } => {
+                        let inv_sqrt2 = self.konst(core::f32::consts::FRAC_1_SQRT_2);
+                        let half = self.konst(0.5);
+                        let one = self.konst(1.0);
+                        let scaled = self.push(Op::Binary(Binary::Mul, t, inv_sqrt2));
+                        let e = self.push(Op::Unary(Unary::Erf, scaled));
+                        let plus = self.push(Op::Binary(Binary::Add, one, e));
+                        let ht = self.push(Op::Binary(Binary::Mul, half, t));
+                        self.push(Op::Binary(Binary::Mul, ht, plus))
+                    }
+                };
+                self.set(*y, out);
+            }
+            Elemwise::Select { cond, a, b, y } => {
+                let c = self.get(*cond)?;
+                let c_bool = self.push(Op::Cast(c, Elem::Bool));
+                let out = self.push(Op::Select(c_bool, self.get(*a)?, self.get(*b)?));
+                self.set(*y, out);
+            }
+            Elemwise::Fill { value, y, .. } => {
+                let c = self.konst(*value);
+                self.set(*y, c);
+            }
+            Elemwise::Cast { x, y } => {
+                let mut v = self.get(*x)?;
+                // Ensure narrow-float casts have a defined op node so `rounds`
+                // records the exact rounding point even when `x` is a param.
+                if matches!(dtype_of(trace, *y), Dtype::Bf16 | Dtype::F16) && v < self.b.params {
+                    let one = self.konst(1.0);
+                    v = self.push(Op::Binary(Binary::Mul, v, one));
+                }
+                self.set(*y, v);
+            }
+            Elemwise::Reduce { x, op, axis, y } => {
+                let r = match op {
+                    ReduceOp::Sum => Reduce::Sum,
+                    ReduceOp::Max => Reduce::Max,
+                    ReduceOp::Min => Reduce::Min,
+                };
+                let xv = self.get(*x)?;
+                let out = match axis {
+                    ReduceAxis::Row => self.push(Op::Reduce(r, xv)),
+                    ReduceAxis::Head(d) if *d == self.width => self.push(Op::Reduce(r, xv)),
+                    ReduceAxis::Head(d) if *d > 0 && self.width.is_multiple_of(*d) => {
+                        self.push(Op::ReduceHeads(r, xv, *d))
+                    }
+                    _ => return None,
+                };
+                self.set(*y, out);
+            }
+            Elemwise::Iota { width, y, .. } => {
+                if *width != self.width {
+                    return None;
+                }
+                let col = self.push(Op::Column);
+                let out = self.push(Op::Cast(col, Elem::F32));
+                self.set(*y, out);
+            }
+            Elemwise::Peer { x, at, y } => {
+                let idx = self.push(Op::Cast(self.get(*at)?, Elem::U32));
+                let out = self.push(Op::Peer(self.get(*x)?, idx));
+                self.set(*y, out);
             }
             Elemwise::Rope {
                 q,
@@ -1671,8 +1638,12 @@ impl Builder {
                 freqs: Some(f),
                 q_out,
                 k_out,
-            } if f.mscale == 1.0 => {
-                let turn = rotation(self.width, *head_dim, *theta, turn)?;
+            } if f.mscale.is_finite() && f.mscale > 0.0 => {
+                let mut turn = rotation(self.width, *head_dim, *theta, turn)?;
+                // (a scale its cos and sin carry: YaRN's or longrope's attention factor)
+                if f.mscale != 1.0 {
+                    turn.mscale = Some(turn.mscale.unwrap_or(1.0) * f.mscale);
+                }
                 let pos = self.get(*positions)?;
                 let qo = self
                     .b
@@ -1765,158 +1736,45 @@ impl Builder {
                         .rotate_axes_halves(self.get(*x)?, *head_dim, &axes, split, *rotary_dim);
                 self.set(*x_out, out);
             }
-            // AttnRes's blend: each candidate (the closed blocks, then the
-            // prefix) scaled by the norm's weight and the projection and
-            // summed, times its RMS norm's scale, a logit a candidate (as
-            // the hand kernels compute it); their softmax; and the
-            // candidates summed under it.
-            Elemwise::ResBlend {
-                prefix,
-                blocks,
-                weight,
-                proj,
-                eps,
-                y,
-            } => {
-                let candidates = blocks
-                    .iter()
-                    .chain(core::iter::once(prefix))
-                    .map(|v| self.get(*v))
-                    .collect::<Option<Vec<u32>>>()?;
-                let (w, p) = (self.get(*weight)?, self.get(*proj)?);
-                let logits: Vec<u32> = candidates
-                    .iter()
-                    .map(|&x| {
-                        // the norm a scale of the row's sum, so a candidate's
-                        // square sum and its dot are one pass's
-                        let sq = self.push(Op::Binary(Binary::Mul, x, x));
-                        let ss = self.push(Op::Reduce(Reduce::Sum, sq));
-                        let n = self.konst(self.width as f32);
-                        let ms = self.push(Op::Binary(Binary::Div, ss, n));
-                        let e = self.konst(*eps);
-                        let shifted = self.push(Op::Binary(Binary::Add, ms, e));
-                        let r = self.push(Op::Unary(Unary::Rsqrt, shifted));
-                        let xw = self.push(Op::Binary(Binary::Mul, x, w));
-                        let d = self.push(Op::Binary(Binary::Mul, xw, p));
-                        let dot = self.push(Op::Reduce(Reduce::Sum, d));
-                        self.push(Op::Binary(Binary::Mul, dot, r))
-                    })
-                    .collect();
-                let most = logits[1..]
-                    .iter()
-                    .fold(logits[0], |m, &l| self.push(Op::Binary(Binary::Max, m, l)));
-                let exps: Vec<u32> = logits
-                    .iter()
-                    .map(|&l| {
-                        let shifted = self.push(Op::Binary(Binary::Sub, l, most));
-                        self.push(Op::Unary(Unary::Exp, shifted))
-                    })
-                    .collect();
-                let sum = exps[1..]
-                    .iter()
-                    .fold(exps[0], |a, &e| self.push(Op::Binary(Binary::Add, a, e)));
-                let mut blend = None;
-                for (&x, &e) in candidates.iter().zip(&exps) {
-                    let share = self.push(Op::Binary(Binary::Div, e, sum));
-                    let term = self.push(Op::Binary(Binary::Mul, share, x));
-                    blend = Some(match blend {
-                        None => term,
-                        Some(acc) => self.push(Op::Binary(Binary::Add, acc, term)),
-                    });
-                }
-                self.set(*y, blend?);
-            }
-            Elemwise::Layernorm {
+            // LTX-2's ladder: the row's pairs, head after head, handed to the axes in turn
+            Elemwise::RopeAxes {
                 x,
-                weight,
-                bias,
-                eps,
-                y,
-            } => {
-                let x = self.get(*x)?;
-                let mean = self.mean(x);
-                let d = self.push(Op::Binary(Binary::Sub, x, mean));
-                let sq = self.push(Op::Binary(Binary::Mul, d, d));
-                let var = self.mean(sq);
-                let eps = self.konst(*eps);
-                let shifted = self.push(Op::Binary(Binary::Add, var, eps));
-                let r = self.push(Op::Unary(Unary::Rsqrt, shifted));
-                let mut out = self.push(Op::Binary(Binary::Mul, d, r));
-                // weight and bias in one rounding, as the kernels' `fmaf`
-                match (weight, bias) {
-                    (Some(w), Some(b)) => {
-                        out = self.push(Op::Fma(out, self.get(*w)?, self.get(*b)?));
-                    }
-                    (Some(w), None) => out = self.push(Op::Binary(Binary::Mul, out, self.get(*w)?)),
-                    (None, Some(b)) => out = self.push(Op::Binary(Binary::Add, out, self.get(*b)?)),
-                    (None, None) => {}
-                }
-                self.set(*y, out);
-            }
-            Elemwise::Act {
-                s,
-                x,
-                act,
-                scale,
+                positions,
+                dims,
+                thetas,
+                form: RopeForm::SplitLadder,
+                rotary_dim,
+                head_dim,
                 x_out,
             } => {
-                let mut t = self.get(*x)?;
-                if let Some(k) = scale {
-                    // a bare scale multiplies by itself as x's dtype holds
-                    // it (`mul_scalar`), a scaled silu by the f32
-                    let k = if *act == ActFn::Identity && dtype_of(trace, *x) == Dtype::Bf16 {
-                        kernels_ir::skeleton::round_bf16(*k)
-                    } else {
-                        *k
-                    };
-                    let k = self.konst(k);
-                    t = self.push(Op::Binary(Binary::Mul, t, k));
+                let n = dims.iter().take_while(|d| **d != 0).count();
+                if *head_dim == 0 || !self.width.is_multiple_of(*head_dim) {
+                    return None;
                 }
-                // a device scalar's first element: a weight of one element
-                // the region reads as a scalar parameter
-                if let Some(s) = s {
-                    t = self.push(Op::Binary(Binary::Mul, t, self.get(*s)?));
+                let row = (self.width / *head_dim) * *rotary_dim;
+                let span: u32 = dims[..n].iter().sum();
+                if n == 0
+                    || *rotary_dim == 0
+                    || *rotary_dim > *head_dim
+                    || !rotary_dim.is_multiple_of(2)
+                    || dims[..n].iter().any(|d| *d != dims[0] || d % 2 != 0)
+                    || span > row
+                    || !(row - span).is_multiple_of(2)
+                {
+                    return None;
                 }
-                let out = match act {
-                    ActFn::Identity => t,
-                    ActFn::Silu => {
-                        let s = self.sigmoid(t);
-                        self.push(Op::Binary(Binary::Mul, t, s))
-                    }
-                    ActFn::Tanh => self.tanh(t),
-                    ActFn::Gelu { tanh: true } => self.gelu_tanh(t),
-                    ActFn::Gelu { tanh: false } => return None,
-                    ActFn::Sqrt => self.push(Op::Unary(Unary::Sqrt, t)),
-                };
-                self.set(*x_out, out);
-            }
-            Elemwise::Softcap { x, cap, x_out } => {
-                let cap = self.konst(*cap);
-                let t = self.push(Op::Binary(Binary::Div, self.get(*x)?, cap));
-                let th = self.tanh(t);
-                let out = self.push(Op::Binary(Binary::Mul, cap, th));
-                self.set(*x_out, out);
-            }
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: None,
-                x_out,
-            } => {
-                let s = self.sigmoid(self.get(*gate)?);
-                let out = self.push(Op::Binary(Binary::Mul, self.get(*x)?, s));
-                self.set(*x_out, out);
-            }
-            Elemwise::Clamp {
-                x,
-                lo: None,
-                hi: None,
-                bounds: Bounds::Fixed { lo, hi },
-                x_out,
-            } => {
-                let (lo, hi) = (self.konst(*lo), self.konst(*hi));
-                let up = self.push(Op::Binary(Binary::Max, self.get(*x)?, lo));
-                let out = self.push(Op::Binary(Binary::Min, up, hi));
+                let mut axes = Vec::new();
+                for (axis, &theta) in (0u32..).zip(thetas.iter()).take(n) {
+                    axes.push((theta, self.part(*positions, axis)?));
+                }
+                let out = self.b.rotate_ladder(
+                    self.get(*x)?,
+                    *head_dim,
+                    *rotary_dim,
+                    dims[0] / 2,
+                    (row - span) / 2,
+                    &axes,
+                );
                 self.set(*x_out, out);
             }
             _ => return None,

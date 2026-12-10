@@ -68,7 +68,7 @@ fn an_expert_parallel_rank_dispatches_its_tokens_to_the_experts() {
                     // Every select after the dispatch reads its local slots
                     // and the received rows' routes.
                     let reads_local = trace.nodes[at..].iter().any(|n| {
-                        matches!(&n.op, Operation::Linear(Linear::MoeSelect { routes, y, .. })
+                        matches!(&n.op, Operation::Linear(Linear::IndexedMatmul { routes, y, .. })
                             if routes == local && rows(&trace, *y) == Dim::TokensTimes(EP * top_k))
                     });
                     assert!(
@@ -80,7 +80,10 @@ fn an_expert_parallel_rank_dispatches_its_tokens_to_the_experts() {
                     combines += 1;
                     assert_eq!(rows(&trace, *routed), Dim::TokensTimes(*top_k));
                 }
-                Operation::Linear(Linear::MoeSelect { bank, .. }) => {
+                Operation::Linear(Linear::IndexedMatmul { bank, .. }) => {
+                    if matches!(trace.values[bank.0 as usize].def, Def::Bank(_)) {
+                        continue;
+                    }
                     let Def::Weight(p) = trace.values[bank.0 as usize].def else {
                         panic!("`{row}`: a bank is a weight");
                     };
@@ -193,4 +196,37 @@ fn every_moe_row_dispatches_every_layer() {
         }
     }
     assert!(moe > 0, "the catalog lists MoE rows");
+}
+
+#[test]
+fn lower_ep_before_shard_tp_propagates_ep_collectives_cleanly() {
+    let catalog = poem_compiler::catalog::repository();
+    let whole = catalog
+        .deployment("qwen3-30b-a3b-2507-bf16-kv-bf16")
+        .expect("qwen3 MoE deployment listed")
+        .trace(Platform::Cuda);
+    let ep_trace = poem_compiler::expert::lower(whole, 2, 0).expect("lower_ep(2) succeeds");
+    let ep_tp_trace = poem_compiler::shard::shard(ep_trace, 2)
+        .expect("shard_tp(2) propagates pre-existing expert-exchange collectives");
+    poem_ir::check::check(&ep_tp_trace)
+        .unwrap_or_else(|faults| panic!("ep->tp trace checks: {faults:?}"));
+
+    let has_ep_dispatch = ep_tp_trace
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op, Operation::Collective(Collective::Dispatch { .. })));
+    let has_ep_combine = ep_tp_trace
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op, Operation::Collective(Collective::Combine { .. })));
+    let has_tp_allreduce = ep_tp_trace
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op, Operation::Collective(Collective::AllReduce { .. })));
+    assert!(has_ep_dispatch, "EP dispatch preserved after TP sharding");
+    assert!(has_ep_combine, "EP combine preserved after TP sharding");
+    assert!(
+        has_tp_allreduce,
+        "TP all-reduce emitted alongside EP collectives"
+    );
 }

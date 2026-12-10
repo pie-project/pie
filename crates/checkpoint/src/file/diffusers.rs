@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::error::Error;
 
 pub const PIPELINE_INDEX: &str = "model_index.json";
+pub const MODULAR_PIPELINE_INDEX: &str = "modular_model_index.json";
 
 const STEMS: [&str; 2] = ["diffusion_pytorch_model", "model"];
 
@@ -38,13 +39,28 @@ pub fn prefix_of(folder: &str) -> String {
     format!("{role}.")
 }
 
+fn index_path(dir: &Path) -> Option<PathBuf> {
+    for name in [PIPELINE_INDEX, MODULAR_PIPELINE_INDEX] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 #[must_use]
 pub fn is_pipeline(dir: &Path) -> bool {
-    dir.is_dir() && dir.join(PIPELINE_INDEX).is_file()
+    dir.is_dir() && index_path(dir).is_some()
 }
 
 pub fn components(dir: &Path) -> Result<Vec<Component>, Error> {
-    let index = dir.join(PIPELINE_INDEX);
+    let index = index_path(dir).ok_or_else(|| {
+        Error::Checkpoint(format!(
+            "no {PIPELINE_INDEX} or {MODULAR_PIPELINE_INDEX} under {}",
+            dir.display()
+        ))
+    })?;
     let text = std::fs::read_to_string(&index)
         .map_err(|err| Error::Checkpoint(format!("cannot read {}: {err}", index.display())))?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
@@ -86,7 +102,7 @@ pub fn components(dir: &Path) -> Result<Vec<Component>, Error> {
 
 fn pair(entry: &serde_json::Value) -> Option<(String, String)> {
     let array = entry.as_array()?;
-    let [library, class] = array.as_slice() else {
+    let [library, class, ..] = array.as_slice() else {
         return None;
     };
     Some((library.as_str()?.to_string(), class.as_str()?.to_string()))
@@ -229,8 +245,9 @@ pub fn open_from(components: &[Component], dir: &Path) -> Result<ztensor::Source
 
 pub fn configs(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let mut carried = Vec::new();
-    let index = dir.join(PIPELINE_INDEX);
-    if let Some(bytes) = read_json(&index)? {
+    if let Some(index) = index_path(dir)
+        && let Some(bytes) = read_json(&index)?
+    {
         carried.push((String::new(), bytes));
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -293,6 +310,15 @@ mod tests {
         assert_eq!(
             pair(&serde_json::json!(["diffusers", "AutoencoderKL"])),
             Some(("diffusers".to_string(), "AutoencoderKL".to_string()))
+        );
+        assert_eq!(
+            pair(
+                &serde_json::json!(["diffusers", "Flux3Transformer2DModel", {"subfolder": "transformer"}])
+            ),
+            Some((
+                "diffusers".to_string(),
+                "Flux3Transformer2DModel".to_string()
+            ))
         );
         assert_eq!(pair(&serde_json::json!([null, null])), None);
         assert_eq!(pair(&serde_json::json!("0.36.0")), None);

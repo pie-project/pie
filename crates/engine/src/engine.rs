@@ -37,10 +37,23 @@ impl StepDone {
     };
 }
 
+/// An instance's next tokens as its settled step left them, a lane each:
+/// what [`Engine::resolve_step_control`] sets for its next step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledTokens {
+    pub instance: InstanceId,
+    /// Each lane's tokens; an empty lane leaves the ones its next step
+    /// states.
+    pub lanes: Vec<Vec<u32>>,
+    /// The tokens set the lane's first row alone (a sampled token cell);
+    /// otherwise they set the lane's rows when as many as them.
+    pub first_only: bool,
+}
+
 /// How a step landed: what its lanes wrote, and the lanes that faulted.
 /// Every lane not in `faulted` committed, its outputs and its `wrote`
 /// standing as on a step with no fault at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepOutcome {
     /// What the step's lanes wrote to the KV cache, where they report it.
     pub wrote: Vec<KvWrites>,
@@ -53,6 +66,17 @@ pub struct StepOutcome {
     /// rows lie on the same pages, by the group's instance. Monotone; the
     /// runtime folds the group's set to the largest it has seen.
     pub beam_common: Vec<(InstanceId, u32)>,
+    /// The next tokens the step left its attached instances, where a
+    /// pipeline's last stage reports them with the step: a group fills the
+    /// next step's control from them without asking the stage again.
+    #[serde(default)]
+    pub next_tokens: Vec<SettledTokens>,
+    /// The cells the step's passes put on channels the host reads, each
+    /// instance's in the order put, where the engine reads them with the
+    /// step: the host takes them from here, and the engine's own take
+    /// follows behind its earlier work.
+    #[serde(default)]
+    pub outbound_cells: Vec<(InstanceId, u32, Vec<u8>)>,
 }
 
 /// A lane of a step that faulted: lane `lane` of the step's
@@ -79,6 +103,8 @@ impl StepOutcome {
             wrote,
             faulted: Vec::new(),
             beam_common: Vec::new(),
+            next_tokens: Vec::new(),
+            outbound_cells: Vec::new(),
         }
     }
 
@@ -91,6 +117,8 @@ impl StepOutcome {
             wrote: Vec::new(),
             faulted: every_lane(lanes, reason.into()),
             beam_common: Vec::new(),
+            next_tokens: Vec::new(),
+            outbound_cells: Vec::new(),
         }
     }
 
@@ -127,7 +155,7 @@ fn every_lane(lanes: u32, reason: String) -> Vec<LaneFault> {
 /// What one lane wrote to the KV cache in a step, row by row: the token it
 /// embedded at its position, into the slot at `offsets[i]` of pool page
 /// `pages[i]`. Rows are empty where the engine cannot place them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvWrites {
     pub tag: u64,
     pub tokens: Vec<u32>,
@@ -157,9 +185,15 @@ pub struct KvWrites {
 
 pub type CompletionSink = std::sync::Arc<dyn Fn(StepDone, StepOutcome) + Send + Sync>;
 
+/// Where an engine reports a fault of its device that no step will ever
+/// settle past (a CUDA context killed by an illegal address): once, with what
+/// the device said. The shard turns it into its fatal fault, which fails the
+/// steps in flight and ends the process in the structured fatal exit.
+pub type DeviceFaultSink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
 /// How a copy the engine answered as still landing
 /// ([`Tiers::copy_landing`]) ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Landing {
     /// The copy read every source slot and wrote every destination.
     Landed,
@@ -178,7 +212,7 @@ pub type LandingSink = std::sync::Arc<dyn Fn(u64, Landing) + Send + Sync>;
 /// A group of a tapped lane's pages, read out: each page's spans of group
 /// `group` (of [`Taps::groups`]), page after page; or why not. A tap
 /// that fails says so once, for its first group not told.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tapped {
     pub tag: u64,
     pub group: u32,
@@ -266,6 +300,12 @@ pub trait Engine: Send {
         None
     }
 
+    /// Whether the runtime holds work in flight on this engine (a
+    /// sequence's state pinned): a fire is coming, so a device that drops
+    /// what it keeps resident when idle keeps it. Told on each change; the
+    /// default ignores it.
+    fn hold_warm(&mut self, _held: bool) {}
+
     /// What the runtime's host cover depends on in this engine (`runtime`'s
     /// `measure_host_cover`): its device and driver, and the kernels and
     /// guest code a sampler's fire runs on it, as one fingerprint. A boot
@@ -274,6 +314,15 @@ pub trait Engine: Send {
     /// measured instead of measuring it again. `None`, the default: the
     /// cover is measured at every load.
     fn cover_fingerprint(&self) -> Option<String> {
+        None
+    }
+
+    /// Deterministic 32-byte BLAKE3 kernel catalog consensus digest once
+    /// loaded (`poem_compiler::kernels::catalog_consensus_digest`). Multi-rank
+    /// groups compare this across ranks in `ShardGroup::open` to catch
+    /// mismatched `$PIE_HOME/kernels/` overlays or mutated kernel assets
+    /// before launching collectives.
+    fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
         None
     }
 
@@ -313,8 +362,44 @@ pub trait Engine: Send {
         crate::live::Live::armed()
     }
 
+    /// Pipeline-parallel stage count (`P >= 1`; `1` for non-pipelined replicas).
+    /// Tells the runtime scheduler how many `W = pp_stages` wait-all cohorts
+    /// and `WaveSlot`s to schedule concurrently.
+    fn pp_stages(&self) -> u32 {
+        1
+    }
+
     fn bind_thread(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// Configures the shard's mesh coordinate and host-bridged `comm` channels
+    /// prior to [`Engine::load`] (invoked by [`shard::EngineBackendAdapter::open`]).
+    fn configure_shard(
+        &mut self,
+        coord: crate::wire::ShardCoord,
+        comm: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> Result<()> {
+        let _ = (coord, comm, auth_token);
+        Ok(())
+    }
+
+    /// See [`crate::driver::DeviceDriver::abort_comm`]: fails this shard's
+    /// host-bridged communicators on both ends. Idempotent.
+    fn abort_comm(&mut self, reason: &str) {
+        let _ = reason;
+    }
+
+    /// Resolves dynamic Eta prologue/envelope control inputs (such as sampled
+    /// next tokens) into `control` before a multi-shard wave fires.
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        control: crate::wire::StepControl,
+    ) -> Result<crate::wire::StepControl> {
+        let _ = step;
+        Ok(control)
     }
 
     fn load(&mut self, request: LoadRequest) -> Result<Loaded>;
@@ -351,6 +436,12 @@ pub trait Engine: Send {
     /// [`FrameTicket::refused`]. The runtime fails those lanes' fires alone
     /// and submits what is left again.
     fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket>;
+
+    /// Submits a frame stamped with its scheduled pipeline `wave_slot` (`0` for `P = 1`).
+    fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
+        let _ = wave_slot;
+        self.submit(frame)
+    }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()>;
 
@@ -429,12 +520,32 @@ pub trait Engine: Send {
     }
 }
 
+/// Capacity & active-pin debt telemetry emitted by a VM-managed shard.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CapacityUpdate {
+    pub target_capacity_pages: u32,
+    pub pinned_pages: u32,
+    pub max_fire_tokens: u32,
+    pub pressure: f32,
+    pub host_room: Option<i64>,
+}
+
+/// Callback invoked when a VM-managed shard autonomously evicts `Droppable` pages.
+pub type EvictionSink = std::sync::Arc<dyn Fn(crate::wire::PageKind, Vec<u32>) + Send + Sync>;
+
+/// Callback invoked when a VM-managed shard updates its capacity / active-pin debt.
+pub type CapacitySink = std::sync::Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
+
 pub trait Completion: Engine {
     /// Where a step's outcome goes. An engine that settles asynchronously
     /// answers every step here. One that settles inside
     /// [`Engine::submit`] tells here, before `submit` returns, each step
     /// whose lanes wrote or faulted; a step it does not tell committed.
     fn on_complete(&mut self, sink: CompletionSink);
+
+    /// Where a fault of the device itself goes ([`DeviceFaultSink`]). An
+    /// engine whose device cannot die under it (the host's) needs nothing.
+    fn on_device_fault(&mut self, _sink: DeviceFaultSink) {}
 
     /// Whether a step lands after [`Engine::submit`] returns, told through
     /// [`Self::on_complete`] (`true`), or settles inside `submit`, which
@@ -818,6 +929,25 @@ pub trait Tiers: Engine {
     /// from the host tier reads them.
     fn write(&mut self, slots: &[(crate::chunk::ShapeId, Vec<u32>)], bytes: &[u8]) -> Result<()>;
 
+    /// The bytes of each device slot `(shape, slot ref)` whole, one entry a
+    /// slot, once every fire before has landed: a snapshot's share of this
+    /// engine ([`crate::driver::DeviceDriver::read_slots`]).
+    fn read_slots(&mut self, slots: &[(crate::chunk::ShapeId, u32)]) -> Result<Vec<Vec<u8>>> {
+        let _ = slots;
+        Err(Error::unsupported(self.kind(), "read_slots"))
+    }
+
+    /// Writes `bytes[i]` over device slot `slots[i]` whole
+    /// ([`crate::driver::DeviceDriver::write_slots`]).
+    fn write_slots(
+        &mut self,
+        slots: &[(crate::chunk::ShapeId, u32)],
+        bytes: &[Vec<u8>],
+    ) -> Result<()> {
+        let _ = (slots, bytes);
+        Err(Error::unsupported(self.kind(), "write_slots"))
+    }
+
     fn copy_kv(&mut self, copy: &KvCopy) -> Result<()>;
 
     fn copy_state(&mut self, copy: &StateCopy) -> Result<()> {
@@ -843,6 +973,45 @@ pub trait Peers: Engine {
     /// Writes `bytes`, laid out as [`Peers::read`] returns them, into
     /// host kv slots `slots`.
     fn write(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()>;
+
+    /// Reads resident device KV pages `pages` directly into canonical `ShardLayout`
+    /// byte order for shard-side data-plane export (called inside the Shard process/actor).
+    fn read_device_kv_bytes(&mut self, pages: &[u32]) -> Result<Vec<u8>> {
+        let _ = pages;
+        Err(Error::unsupported(self.kind(), "read_device_kv_bytes"))
+    }
+
+    /// Writes canonical `ShardLayout` bytes directly into resident device KV pages
+    /// `pages` for shard-side data-plane import (called inside the Shard process/actor).
+    fn write_device_kv_bytes(&mut self, pages: &[u32], bytes: &[u8]) -> Result<()> {
+        let _ = (pages, bytes);
+        Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
+    }
+
+    /// Exports local KV (+ hybrid) pages directly from shard(s) to a TCP `pie-pool`
+    /// without routing raw KV bytes through the Runtime process.
+    fn export_kv_to_pool(
+        &mut self,
+        pool_addr: &str,
+        logical_keys: &[[u8; 32]],
+        pages: &[u32],
+    ) -> Result<(u64, Vec<state::ShardLayout>)> {
+        let _ = (pool_addr, logical_keys, pages);
+        Err(Error::unsupported(self.kind(), "export_kv_to_pool"))
+    }
+
+    /// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into
+    /// shard(s) without routing raw KV bytes through the Runtime process.
+    fn import_kv_from_pool(
+        &mut self,
+        pool_addr: &str,
+        src_layouts: &[state::ShardLayout],
+        logical_keys: &[[u8; 32]],
+        local_pages: &[u32],
+    ) -> Result<u64> {
+        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+        Err(Error::unsupported(self.kind(), "import_kv_from_pool"))
+    }
 }
 
 pub trait Taps: Engine {

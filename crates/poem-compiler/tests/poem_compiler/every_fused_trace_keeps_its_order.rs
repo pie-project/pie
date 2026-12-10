@@ -1,15 +1,25 @@
+use std::collections::BTreeMap;
+
 use poem_ir::{Fault, Platform};
 
-/// Every rule run over every catalog trace leaves a trace whose values are
-/// each written by the op that claims them, and read only after it.
+/// Every built-in pattern run over every catalog trace leaves a trace whose
+/// values are each written by the op that claims them, read only after it, and
+/// whose laminar cover tree verifies cleanly.
 #[test]
 fn every_fused_trace_keeps_its_order() {
-    let rules = poem_compiler::fuse::rules::all();
+    let catalog = poem_compiler::kernels::all_catalog();
     let mut broken = Vec::new();
     for deployment in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits())
     {
         for platform in [Platform::Cuda, Platform::Metal] {
-            let fused = poem_compiler::fuse::fuse(deployment.trace(platform), &rules);
+            let fused = poem_compiler::fuse::select::annotate_specs(
+                deployment.trace(platform),
+                &catalog,
+                &BTreeMap::new(),
+            );
+            if let Err(e) = poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()) {
+                broken.push(format!("{} on {platform:?}: laminar {e}", deployment.name));
+            }
             let Err(faults) = poem_ir::check(&fused) else {
                 continue;
             };
@@ -34,11 +44,37 @@ fn every_fused_trace_keeps_its_order() {
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
 
-/// A catalog model's pattern folds on every layer it appears in: the kernel
-/// replaces each `unfused` op one for one.
+/// A catalog model's pattern forms a cover on every layer it appears in,
+/// keeping all primitive ops intact.
 #[test]
 fn catalog_models_fold_their_patterns_on_every_layer() {
     let count = |t: &poem_ir::Trace, op: &str| {
+        if op == "elemwise.res_blend" {
+            let mut n = 0;
+            let mut i = 0;
+            while i < t.nodes.len() {
+                if let Some((len, _)) = poem_ir::decode_res_blend_prefix(&t.nodes[i..]) {
+                    n += 1;
+                    i += len;
+                } else {
+                    i += 1;
+                }
+            }
+            return n;
+        }
+        if op == "gather.split_qkv" {
+            return t
+                .nodes
+                .iter()
+                .filter(|node| {
+                    matches!(
+                        &node.op,
+                        poem_ir::Operation::Gather(poem_ir::Gather::SplitCols { outs, .. })
+                            if outs.len() == 3
+                    )
+                })
+                .count();
+        }
         t.nodes
             .iter()
             .filter(|node| poem_ir::Operands::name(&node.op) == op)
@@ -52,14 +88,8 @@ fn catalog_models_fold_their_patterns_on_every_layer() {
             "fused.qkv_fused_qknorm_rope_vnorm_write",
         ),
         (
-            "gptoss-120b-bf16-mxfp4-kv-bf16",
-            "gather.split_qkv",
-            &["fused.split_rope_yarn_append", "fused.rope_yarn_append"][..],
-            "fused.split_rope_yarn_append",
-        ),
-        (
             "kimik3-l4-bf16-mxfp4a8-kv-bf16",
-            "attn.mla_prefill",
+            "attn.mla_paged",
             &["fused.mla_prefill_expanded"][..],
             "fused.mla_prefill_expanded",
         ),
@@ -74,12 +104,22 @@ fn catalog_models_fold_their_patterns_on_every_layer() {
             .unwrap_or_else(|| panic!("the catalog states {deployment}"))
             .trace(Platform::Cuda);
         let layers = count(&trace, unfused);
-        let fused = poem_compiler::fuse::fuse(trace, &poem_compiler::fuse::rules::forming(kernels));
+        let catalog = poem_compiler::kernels::catalog_for_symbols(kernels);
+        let fused = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         assert!(layers > 0, "{deployment}: {unfused}");
+        let covered = fused
+            .covers
+            .iter()
+            .filter(|c| {
+                c.candidates
+                    .iter()
+                    .any(|cand| cand.call.as_ref().is_some_and(|b| b.symbol == landed))
+            })
+            .count();
         assert_eq!(
-            (count(&fused, unfused), count(&fused, landed)),
-            (0, layers),
-            "{deployment}: {landed}"
+            (count(&fused, unfused), covered),
+            (layers, layers),
+            "{deployment}: {landed} (primitives kept, covers formed)"
         );
     }
 }

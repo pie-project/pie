@@ -2,18 +2,24 @@ pub mod analysis;
 pub mod arena;
 pub mod branch;
 pub mod budget;
+#[cfg(feature = "star")]
 pub mod catalog;
 pub mod chunk;
 pub mod compiled;
+pub mod copy;
 pub mod costs;
+pub mod cse;
 pub mod error;
 pub mod expert;
 pub mod fuse;
+pub mod kernels;
 pub mod layout;
 pub mod lowering;
 pub mod pack;
 mod pq;
 pub mod prefetch;
+pub mod project;
+pub mod regime;
 mod region;
 pub mod rs;
 pub mod shard;
@@ -23,20 +29,34 @@ pub mod temporal;
 pub mod tile;
 mod tree;
 pub mod unit;
+pub mod view_layout;
+pub mod zero_cliff;
 
 #[cfg(test)]
 mod fixture;
 
 use poem_ir::{Operation, Trace};
 
-pub use arena::{ArenaMap, Concurrency, Extent, FireRows, Placement, RowExpr, Span};
+/// `op` with every value renumbered by `f` (the op's fields walked as a
+/// tree, so every input, output and part is reached).
+#[must_use]
+pub fn remap_op(
+    op: &poem_ir::Operation,
+    f: &impl Fn(poem_ir::ValueId) -> poem_ir::ValueId,
+) -> poem_ir::Operation {
+    tree::remap(op, f)
+}
+
+pub use arena::{
+    ArenaMap, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span,
+};
 pub use budget::{
     Budget, Budgets, DeviceProfile, FamilyCosts, Ladder, PATCH_LATTICE_FLOOR, PatchLadder,
     VoxelLadder, fit_frame_slots, state_slots, voxels_within,
 };
 pub use compiled::{
-    AxisPlan, ClassOrder, CompiledModel, EventId, Fallback, FallbackRow, FallbackTable, Lowering,
-    Phase, Region,
+    AxisPlan, ClassOrder, CompileReport, CompiledModel, EventId, Fallback, FallbackRow,
+    FallbackTable, Lowering, MaterializedView, Phase, Region,
 };
 pub use error::{Error, Share, Unrectangled};
 pub use poem_ir::RowAxis;
@@ -65,9 +85,22 @@ pub fn compile_axes(
     budgets: &Budgets,
     profile: &DeviceProfile,
 ) -> Result<CompiledModel, Error> {
+    compile_axes_with_order(trace, budgets, profile, None)
+}
+
+/// [`compile_axes`] under an externally frozen Layer 1 [`ClassOrder`]
+/// ([`layout::freeze_order`]) so heterogeneous pipeline stages keep identical
+/// token row order while computing stage-local [`FallbackTable`]s.
+pub fn compile_axes_with_order(
+    trace: &Trace,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    frozen_order: Option<&ClassOrder>,
+) -> Result<CompiledModel, Error> {
     accept(trace, budgets, profile)?;
     let analysis = analysis::analyze(trace)?;
-    temporal::plan(trace, analysis, budgets, profile)
+    zero_cliff::enforce_cover_safety_gates(trace, &analysis.classes)?;
+    temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order)
 }
 
 fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(), Error> {
@@ -96,26 +129,15 @@ fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(
     }
 
     if budget.max_adapters > 0 {
-        let seats = trace
-            .params
+        let has_dynamic_banks = trace
+            .banks
             .iter()
-            .filter(|param| param.source == poem_ir::ParamSource::Registered)
-            .map(|param| param.shape.first().copied().unwrap_or(0))
-            .min();
-        match seats {
-            None => {
-                return Err(Error::AdapterCapacity {
-                    asked: budget.max_adapters,
-                    seated: 0,
-                });
-            }
-            Some(seated) if seated < u64::from(budget.max_adapters) => {
-                return Err(Error::AdapterCapacity {
-                    asked: budget.max_adapters,
-                    seated,
-                });
-            }
-            Some(_) => {}
+            .any(|bank| bank.kind == poem_ir::BankKind::Adapter);
+        if !has_dynamic_banks {
+            return Err(Error::AdapterCapacity {
+                asked: budget.max_adapters,
+                seated: 0,
+            });
         }
     }
 
@@ -297,6 +319,68 @@ pub fn arena_rung(
     narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(tokens);
     narrow.tokens.buckets.retain(|&rows| rows <= tokens);
     arena::carve(trace, &narrow, &compiled.classes, concurrency)
+}
+
+/// Returns the set of decode-only classes (`tokens <= 1`, via either `Builtin::SingleToken`
+/// or `ScalarField::LaneTokens` interval 0 where `cutpoints[0] == 1`).
+#[must_use]
+pub fn decode_classes(trace: &Trace, classes: &poem_ir::ClassTable) -> poem_ir::ClassSet {
+    let mut out = poem_ir::ClassSet::default();
+    let single_bit = trace
+        .facts
+        .table
+        .iter()
+        .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken));
+    let scalar_decode_bit = trace
+        .facts
+        .scalar_axes
+        .iter()
+        .find(|a| {
+            a.field == poem_ir::ScalarField::LaneTokens && a.cutpoints.first().copied() == Some(1)
+        })
+        .and_then(|_| {
+            trace.facts.table.iter().position(|f| {
+                *f == poem_ir::Fact::ScalarInterval {
+                    field: poem_ir::ScalarField::LaneTokens,
+                    index: 0,
+                }
+            })
+        });
+    for (ci, class) in classes.classes.iter().enumerate() {
+        let is_decode = class.words.iter().all(|&w| {
+            single_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
+                || scalar_decode_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
+        });
+        if is_decode {
+            out.insert(ci);
+        }
+    }
+    out
+}
+
+/// Carve a decode-only Arena rung (`active_classes ⊆ decoding`) that allocates
+/// `0 B` for intermediates live exclusively in chunked/prefill regime arms.
+pub fn arena_decode_rung(
+    trace: &Trace,
+    budgets: &Budgets,
+    compiled: &CompiledModel,
+    lanes: u32,
+) -> Result<ArenaMap, Error> {
+    let serial = arena::Concurrency::sequential(&compiled.regions, trace.nodes.len());
+    let concurrency = if compiled.arena_forked.is_some() {
+        &serial
+    } else {
+        &compiled.concurrency
+    };
+    let mut narrow = budgets.clone();
+    narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(lanes);
+    narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(lanes);
+    narrow.tokens.buckets.retain(|&rows| rows <= lanes);
+    let active = decode_classes(trace, &compiled.classes);
+    if active.is_empty() {
+        return arena::carve(trace, &narrow, &compiled.classes, concurrency);
+    }
+    arena::carve_for_classes(trace, &narrow, &compiled.classes, concurrency, &active)
 }
 
 #[cfg(test)]

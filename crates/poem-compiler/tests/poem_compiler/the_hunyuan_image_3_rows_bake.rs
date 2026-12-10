@@ -108,7 +108,6 @@ fn each_lane_the_facts_list_classifies_into_its_own_class() {
             ("denoise", "denoise", 8),
             ("image.in", "image.in", 8),
             ("image.out", "image.out", 8),
-            ("encode/decode", "text", 1),
         ];
         for (name, reading, rows) in lanes {
             // A denoise lane attends its canvas through the mask its inferlet
@@ -124,12 +123,18 @@ fn each_lane_the_facts_list_classifies_into_its_own_class() {
         assert_eq!(
             distinct.len(),
             seen.len(),
-            "{deployment}: two lanes share a class: {seen:?}"
+            "{deployment}: two readings share a class: {seen:?}"
         );
+        assert_eq!(seen.len(), 4, "{deployment}: four readings");
+        // Unified `Attn::Paged` classifies single-token AR decode under the
+        // same `text` reading class (runtime regime split handles decode vs prefill).
+        let decode_req = Request::new(1, false).switched("reading", "text");
+        let decode_class = classes
+            .class_of(plan.facts.word(&decode_req) & classes.mask)
+            .unwrap_or_else(|| panic!("{deployment}: `encode/decode` has no class"));
         assert_eq!(
-            seen.len(),
-            5,
-            "{deployment}: four readings and the AR decode step"
+            decode_class, seen[0].1,
+            "{deployment}: single-token AR decode shares the `text` class"
         );
     }
 }
@@ -207,10 +212,10 @@ fn the_canvas_reads_a_bidirectional_masked_attention_over_the_frozen_prefix() {
     for deployment in ROWS {
         let plan = trace(deployment, Platform::Cuda);
         let d = dims(deployment);
-        let (mut masked, mut prefill, mut decode, mut appends) = (0usize, 0usize, 0usize, 0usize);
+        let (mut masked, mut causal_ar, mut appends) = (0usize, 0usize, 0usize);
         for node in &plan.nodes {
             match &node.op {
-                Operation::Attn(Attn::Prefill {
+                Operation::Attn(Attn::Paged {
                     causal,
                     head_dim,
                     sm_scale,
@@ -228,27 +233,23 @@ fn the_canvas_reads_a_bidirectional_masked_attention_over_the_frozen_prefix() {
                     assert_eq!(*head_dim, d.head_dim);
                     assert!((sm_scale - d.sm_scale()).abs() < 1e-7);
                 }
-                Operation::Attn(Attn::Prefill {
+                Operation::Attn(Attn::Paged {
                     mask: None,
                     selection: None,
                     bias: None,
                     lse: None,
                     ..
-                }) => prefill += 1,
-                Operation::Attn(Attn::Decode {
-                    selection: None,
-                    bias: None,
-                    lse: None,
-                    ..
-                }) => decode += 1,
+                }) => causal_ar += 1,
                 Operation::Attn(Attn::KvAppend { .. }) => appends += 1,
                 _ => {}
             }
         }
         let layers = d.layers as usize;
         assert_eq!(masked, layers, "{deployment}: one masked read a layer");
-        assert_eq!(prefill, layers, "{deployment}: one causal prefill a layer");
-        assert_eq!(decode, layers, "{deployment}: one AR decode a layer");
+        assert_eq!(
+            causal_ar, layers,
+            "{deployment}: one causal AR paged arm a layer"
+        );
         assert_eq!(
             appends, layers,
             "{deployment}: one kv append a layer, arm-blind"
@@ -275,13 +276,13 @@ fn the_mixture_is_a_renormalised_top_k_over_the_whole_bank_beside_a_shared_exper
                     routers += 1;
                     assert_eq!((*experts, *top_k), (d.experts, d.top_k), "{deployment}");
                 }
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bias: None,
                     quantized: false,
                     quant: None,
                     ..
                 }) => selects += 1,
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bias: None,
                     quantized: true,
                     quant: None,
@@ -308,20 +309,21 @@ fn the_mixture_is_a_renormalised_top_k_over_the_whole_bank_beside_a_shared_exper
             quantized,
             "{deployment}: the routed banks are quantized on the flagship rows alone"
         );
-        let swiglus = plan
-            .nodes
-            .iter()
-            .filter(|node| {
+        let swiglus = (0..plan.nodes.len())
+            .filter(|&i| {
                 matches!(
-                    &node.op,
-                    Operation::Linear(Linear::Glu {
-                        packed: Some(_),
-                        gate: None,
-                        weights: None,
-                        limit: None,
-                        act: poem_ir::GluAct::Swiglu,
-                        ..
-                    })
+                    poem_ir::decode_glu_prefix(&plan.nodes[i..], &plan.values),
+                    Some((
+                        _,
+                        poem_ir::GluMatch {
+                            packed: Some(_),
+                            gate: None,
+                            weights: None,
+                            limit: None,
+                            act: poem_ir::GluAct::Swiglu,
+                            ..
+                        }
+                    ))
                 )
             })
             .count();

@@ -33,7 +33,7 @@ pub const CUDA_PAGE_SIZE: u32 = 16;
 /// The fire a shell with no planner to derive its rungs from the device
 /// serves at most, stated before its load ([`crate::Engine::fire_ceiling`]):
 /// the worker asks the load for these budgets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireCeiling {
     /// The most lanes one fire carries.
     pub lanes: u32,
@@ -42,9 +42,34 @@ pub struct FireCeiling {
     /// The tokens a kv page holds where the shell fixes it; `None`: the
     /// load's default page.
     pub page_size: Option<u32>,
-    /// A stated context is the positions the engine's program is built
-    /// for, not a budget the engine may shorten to what the device holds.
-    pub context_binds: bool,
+    /// What the engine makes of a load's context ([`ContextRule`]).
+    pub context: ContextRule,
+}
+
+/// What an engine makes of a load's context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextRule {
+    /// It serves the context it is given, or refuses the load.
+    #[default]
+    Fixed,
+    /// A stated context is the positions its program is built for.
+    Binds,
+    /// It serves the context the model declares, shortened to what the
+    /// device budget holds beside the weights, where none is stated.
+    Fits,
+}
+
+/// Where a load's `max_context` came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextFrom {
+    /// Neither stated nor declared: the default length.
+    #[default]
+    Default,
+    /// The operator stated it: served as stated, or the load is refused.
+    Stated,
+    /// The model declares it: an engine whose rule [`ContextRule::Fits`]
+    /// shortens it to what the device holds rather than refusing the load.
+    Declared,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +80,9 @@ pub struct Budgets {
     pub max_adapters: u32,
     pub page_size: u32,
     pub max_context: u32,
-    /// `max_context` is the model's own declared context, not one the
-    /// operator stated: an engine that cannot seat one sequence at it
-    /// shortens it to what the card holds rather than refusing the load.
+    /// Where `max_context` came from ([`ContextFrom`]).
     #[serde(default)]
-    pub context_declared: bool,
+    pub context_from: ContextFrom,
     pub slots: u32,
     #[serde(default)]
     pub max_patches: Option<u32>,
@@ -80,7 +103,7 @@ impl Default for Budgets {
             max_adapters: 0,
             page_size: 16,
             max_context: 4096,
-            context_declared: false,
+            context_from: ContextFrom::Default,
             slots: 256,
             max_patches: None,
             max_images: None,
@@ -93,6 +116,14 @@ impl Default for Budgets {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Checkpoint {
     Path(PathBuf),
+    /// Remote shard weight resolution: uses `local_path` zero-copy when present
+    /// locally, otherwise streams only this rank's projected `TensorRecipe` slices
+    /// from Head's `SliceStreamServer` at `stream_addr` into `$PIE_HOME/cache/blobs/`.
+    Remote {
+        local_path: PathBuf,
+        stream_addr: String,
+        model_tag: String,
+    },
     None,
 }
 

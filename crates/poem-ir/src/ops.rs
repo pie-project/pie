@@ -7,24 +7,24 @@ pub mod attn;
 pub mod collective;
 pub mod conv;
 pub mod elemwise;
-pub mod fused;
+pub mod extern_op;
 pub mod gather;
 pub mod linear;
 pub mod sampling;
 pub mod ssm;
 
 pub use attn::{Attn, Blocks, IndexScore, RaggedMask, Relative};
-pub use collective::Collective;
+pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
-    ActFn, BinaryOp, Bounds, Elemwise, GateActivation, GateHeads, ModulateForm, MropeForm,
-    NormAxis, NormNext, NormWeight, ResidualGate, RopeForm, RopeFreqs, Turn, Yarn,
+    BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormWeight, ReduceAxis, ReduceOp,
+    RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
 };
-pub use fused::{Fused, NormKind, RegionRead};
+pub use extern_op::{Extern, ExternOp};
 pub use gather::{Gather, PixelOrder, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteScore};
 pub use sampling::Sampling;
-pub use ssm::Ssm;
+pub use ssm::{ConvOut, Ssm};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
@@ -35,8 +35,8 @@ pub enum Operation {
     Collective(Collective),
     Sampling(Sampling),
     Ssm(Ssm),
-    Fused(Fused),
     Conv(Conv),
+    Extern(Extern),
 }
 
 impl Operation {
@@ -50,8 +50,8 @@ impl Operation {
             Collective::NAMES,
             Sampling::NAMES,
             Ssm::NAMES,
-            Fused::NAMES,
             Conv::NAMES,
+            Extern::NAMES,
         ]
         .into_iter()
         .flatten()
@@ -73,8 +73,8 @@ impl Operation {
             Self::Collective(op) => op,
             Self::Sampling(op) => op,
             Self::Ssm(op) => op,
-            Self::Fused(op) => op,
             Self::Conv(op) => op,
+            Self::Extern(op) => op,
         }
     }
 }
@@ -132,14 +132,14 @@ impl From<Ssm> for Operation {
         Self::Ssm(op)
     }
 }
-impl From<Fused> for Operation {
-    fn from(op: Fused) -> Self {
-        Self::Fused(op)
-    }
-}
 impl From<Conv> for Operation {
     fn from(op: Conv) -> Self {
         Self::Conv(op)
+    }
+}
+impl From<Extern> for Operation {
+    fn from(op: Extern) -> Self {
+        Self::Extern(op)
     }
 }
 
@@ -159,8 +159,8 @@ mod tests {
             ("collective", Collective::NAMES),
             ("sampling", Sampling::NAMES),
             ("ssm", Ssm::NAMES),
-            ("fused", Fused::NAMES),
             ("conv", Conv::NAMES),
+            ("extern", Extern::NAMES),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (group, names) in groups {
@@ -181,7 +181,7 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), Operation::vocabulary().count());
-        assert!(Operation::names_an_op("elemwise.residual_add"));
+        assert!(Operation::names_an_op("elemwise.binary"));
         assert!(!Operation::names_an_op("elemwise.gated_residual_add"));
     }
 }

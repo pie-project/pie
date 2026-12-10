@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::wan_2_dims::{self as model, Dims};
 use poem::generative::ScheduleKind;
 use poem::{
-    Attn, CacheRow, Def, Dim, Dtype, Elemwise, GeomKind, Operands, Operation, Platform, RaggedMask,
-    Request, RopeForm, RuntimeInput, Selection, Trace, Ty, ValueId,
+    Attn, CacheRow, Def, Dim, Dtype, Elemwise, GeomKind, Operation, Platform, RaggedMask, Request,
+    RopeForm, RuntimeInput, Selection, Trace, Ty, ValueId,
 };
 use poem_ir::{Conv, InputAxis};
 
@@ -454,13 +454,52 @@ fn the_modulation_is_a_per_lane_f32_pair_over_a_bf16_trunk() {
         let d = dims(deployment);
         let ty = |id: ValueId| plan.values[id.0 as usize].ty.clone();
         let mut seen = 0usize;
-        for node in &plan.nodes {
-            let Operation::Elemwise(Elemwise::Modulate {
-                x, m, lane_of_row, ..
-            }) = &node.op
+        for w in plan.nodes.windows(10) {
+            let [
+                poem_ir::Node {
+                    op:
+                        Operation::Gather(poem_ir::Gather::Rows {
+                            x: m,
+                            rows: lanes,
+                            y: mr,
+                        }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
+            ] = w
             else {
                 continue;
             };
+            if sp != mr || like != xf || *value != 1.0 {
+                continue;
+            }
+            let lanes = *lanes;
             seen += 1;
             assert_eq!(
                 ty(*x),
@@ -478,7 +517,6 @@ fn the_modulation_is_a_per_lane_f32_pair_over_a_bf16_trunk() {
                 },
                 "{deployment}"
             );
-            let lanes = lane_of_row.expect("every modulation here is per lane");
             assert_eq!(
                 plan.values[lanes.0 as usize].def,
                 Def::Input(RuntimeInput::Geometry {
@@ -489,20 +527,13 @@ fn the_modulation_is_a_per_lane_f32_pair_over_a_bf16_trunk() {
         }
         assert_eq!(seen, 2 * d.layers as usize + 1, "{deployment}");
 
-        for node in &plan.nodes {
-            if !matches!(
-                &node.op,
-                Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. })
-            ) {
-                continue;
+        for w in plan.nodes.windows(7) {
+            if let Some(m) = poem_ir::decode_gated_residual_add(w) {
+                assert_eq!(
+                    plan.values[m.y.0 as usize].ty, plan.values[m.y_out.0 as usize].ty,
+                    "{deployment}: a gated fold preserves its residual's type"
+                );
             }
-            let mut pairs = Vec::new();
-            node.op.aliases(&mut pairs);
-            assert_eq!(
-                pairs.len(),
-                1,
-                "{deployment}: a gated fold is in place on its residual"
-            );
         }
         let f32_tables = plan
             .values

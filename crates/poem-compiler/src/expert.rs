@@ -24,11 +24,28 @@ use crate::shard::Unshardable;
 
 /// The trace each of `ep` ranks runs, `extra` replica slots on each.
 pub fn lower(trace: Trace, ep: u32, extra: u32) -> Result<Trace, Unshardable> {
+    lower_with_comm(trace, ep, extra, poem_ir::CommId::DEFAULT_TP)
+}
+
+/// The trace each of `ep` ranks runs, stamping `comm` on all inserted EP collectives.
+pub fn lower_with_comm(
+    trace: Trace,
+    ep: u32,
+    extra: u32,
+    comm: poem_ir::CommId,
+) -> Result<Trace, Unshardable> {
     if ep == 1 {
         return Ok(trace);
     }
     let name = trace.name.clone();
-    Pass { trace, ep, extra }.run().map_err(|why| Unshardable {
+    Pass {
+        trace,
+        ep,
+        extra,
+        comm,
+    }
+    .run()
+    .map_err(|why| Unshardable {
         trace: name,
         world: ep,
         why,
@@ -39,6 +56,7 @@ struct Pass {
     trace: Trace,
     ep: u32,
     extra: u32,
+    comm: poem_ir::CommId,
 }
 
 /// One layer's routed experts, as found in the trace.
@@ -143,7 +161,7 @@ impl Pass {
             ins.clear();
             node.op.inputs(&mut ins);
             match &node.op {
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     x: input,
                     bank,
                     bias,
@@ -187,9 +205,8 @@ impl Pass {
                             .all(|v| made.contains(v) || *v == weights || self.param(*v).is_some());
                     let between = matches!(
                         node.op,
-                        Operation::Linear(
-                            Linear::Glu { .. } | Linear::Relu2 { .. } | Linear::GeluTanh { .. }
-                        ) | Operation::Elemwise(_)
+                        Operation::Elemwise(_)
+                            | Operation::Gather(poem_ir::Gather::SplitCols { .. })
                     );
                     if !(rowwise && between) {
                         continue;
@@ -279,7 +296,6 @@ impl Pass {
 
         let first = *layer.nodes.first().expect("a layer holds a select");
         let guard = self.trace.nodes[first].guard.clone();
-        let at_layer = self.trace.nodes[first].layer;
         before.entry(first).or_default().push(Node {
             op: Operation::Collective(Collective::Dispatch {
                 x: layer.x,
@@ -290,6 +306,7 @@ impl Pass {
                 slots,
                 top_k: k,
                 layer: index,
+                comm: self.comm,
                 rows,
                 local,
                 row_weights,
@@ -297,7 +314,6 @@ impl Pass {
                 counts,
             }),
             guard,
-            layer: at_layer,
         });
 
         // Inside: the token rows are the received rows, the routes their
@@ -333,8 +349,7 @@ impl Pass {
             let mut whole = shape;
             whole[0] = Dim::TokensTimes(k);
             let routed = self.fresh(whole, dtype);
-            let node = &self.trace.nodes[maker as usize];
-            let (guard, at_layer) = (node.guard.clone(), node.layer);
+            let guard = self.trace.nodes[maker as usize].guard.clone();
             after.entry(maker as usize).or_default().push(Node {
                 op: Operation::Collective(Collective::Combine {
                     y: exit,
@@ -342,10 +357,10 @@ impl Pass {
                     local,
                     ep,
                     top_k: k,
+                    comm: self.comm,
                     routed,
                 }),
                 guard,
-                layer: at_layer,
             });
             back.insert(exit, routed);
         }

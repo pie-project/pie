@@ -330,9 +330,17 @@ pub(super) fn census(trace: &Trace, max_tokens: u32, tma: bool) -> Vec<Group> {
         } else {
             1
         };
+        // Each EP rank holds `slots` local expert slots along axis 0 (matching
+        // `param.shape[0]`), not the unsharded global `experts` count: weight
+        // slot counts and per-expert table strides must match the local bank.
+        let atoms = qs
+            .first()
+            .and_then(|q| trace.params[*q].shape.first().copied())
+            .unwrap_or(experts)
+            .max(1);
         let bank = WeightBank {
             layer,
-            atoms: experts,
+            atoms,
             params: qs.iter().map(|q| *q as u32).collect(),
         };
         // Layers whose experts are alike share one shape.
@@ -387,6 +395,7 @@ pub(super) fn layout(
     chunk: u64,
     align: u64,
     cut: bool,
+    layer_floor: bool,
 ) -> Option<Vec<WeightSlot>> {
     groups
         .iter()
@@ -411,6 +420,12 @@ pub(super) fn layout(
                         return None;
                     };
                     let staged = u64::try_from(group.banks.len().min(2)).unwrap_or(2);
+                    let decode = staged * group.top_k.max(1) * u64::from(pieces);
+                    // A backend that fills a layer's routed experts before
+                    // its select reads them holds one whole layer at least
+                    // ([`super::ChunkProfile::layer_floor`]).
+                    let layer =
+                        group.banks.iter().map(|b| b.atoms).max().unwrap_or(0) * u64::from(pieces);
                     Some(WeightSlot {
                         kind: WeightKind::Expert,
                         atom_bytes: group.atom_bytes,
@@ -418,7 +433,11 @@ pub(super) fn layout(
                         pieces,
                         bytes,
                         slots: atoms * u64::from(pieces),
-                        floor: staged * group.top_k.max(1) * u64::from(pieces),
+                        floor: if layer_floor {
+                            decode.max(layer)
+                        } else {
+                            decode
+                        },
                         banks: group.banks.clone(),
                     })
                 }

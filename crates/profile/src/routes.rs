@@ -88,6 +88,10 @@ pub struct Routes {
     /// not with a probe's ([`Routes::forcing`]): what the load's bodies
     /// were armed under ([`Routes::fingerprint`]).
     picked: std::sync::Arc<Mutex<BTreeMap<Bank, u32>>>,
+    /// The banks [`Routes::pick`] met since [`Routes::meet`] opened the
+    /// note, shared as `picked` is: which products one body's capture holds
+    /// ([`Routes::met`]).
+    met: std::sync::Arc<Mutex<Option<std::collections::BTreeSet<Bank>>>>,
 }
 
 impl Routes {
@@ -156,14 +160,46 @@ impl Routes {
     /// kernel where it is a candidate.
     pub fn pick(&self, shape: Shape, weight: u64, candidates: &[u32]) -> u32 {
         let kernel = self.choose(shape, weight, candidates);
+        let bank = (shape.rows, shape.k, shape.m);
         self.picked
             .lock()
             .expect("routes lock poisoned")
-            .insert((shape.rows, shape.k, shape.m), kernel);
+            .insert(bank, kernel);
+        if let Some(met) = self.met.lock().expect("routes lock poisoned").as_mut() {
+            met.insert(bank);
+        }
         kernel
     }
 
+    /// Opens a note of the banks [`Routes::pick`] meets from here on: what
+    /// a body's capture holds, taken by [`Routes::met`].
+    pub fn meet(&self) {
+        *self.met.lock().expect("routes lock poisoned") = Some(Default::default());
+    }
+
+    /// The banks `(rows, k, m)` [`Routes::pick`] met since [`Routes::meet`];
+    /// the note is closed.
+    pub fn met(&self) -> std::collections::BTreeSet<(u32, u32, u32)> {
+        self.met
+            .lock()
+            .expect("routes lock poisoned")
+            .take()
+            .unwrap_or_default()
+    }
+
+    /// The kernel for `shape` among `candidates` without recording the call in
+    /// `picked`, `wanted`, or `behind`: used for read-only inspection and
+    /// logging so diagnostics never perturb [`Routes::fingerprint`].
+    #[must_use]
+    pub fn peek(&self, shape: Shape, candidates: &[u32]) -> u32 {
+        self.choose_inner(shape, 0, candidates, false)
+    }
+
     fn choose(&self, shape: Shape, weight: u64, candidates: &[u32]) -> u32 {
+        self.choose_inner(shape, weight, candidates, true)
+    }
+
+    fn choose_inner(&self, shape: Shape, weight: u64, candidates: &[u32], record: bool) -> u32 {
         let Some(&stated) = candidates.first() else {
             return 0;
         };
@@ -187,14 +223,16 @@ impl Routes {
             .iter()
             .any(|&kernel| self.estimated.contains(&(bank, kernel)));
         if known.len() < candidates.len() && !estimated {
-            note(&self.wanted, shape, weight, candidates);
+            if record {
+                note(&self.wanted, shape, weight, candidates);
+            }
             return stated;
         }
         // Every candidate measured; or the bank has estimates (figures
         // stored under a stale key), which serve as they stand, a candidate
         // none states (its code changed) not taken, and the bank is noted
         // as served by stale figures.
-        if estimated {
+        if estimated && record {
             note(&self.behind, shape, weight, candidates);
         }
         let Some(&(_, stated_ns, stated_spread)) =
@@ -250,6 +288,7 @@ impl Routes {
             times,
             estimated,
             picked: self.picked.clone(),
+            met: self.met.clone(),
             ..Self::default()
         }
     }
@@ -302,4 +341,53 @@ pub fn product_times(measured: &[(Shape, u32, f64, f64)]) -> Vec<crate::rates::P
             spread,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peek_does_not_mutate_picked_wanted_or_behind() {
+        let shape = Shape {
+            kind: Kind::Plain,
+            rows: 248_320,
+            k: 1024,
+            m: 32,
+        };
+        let routes = Routes::default();
+        let fp_empty = routes.fingerprint();
+        assert_eq!(routes.peek(shape, &[10, 20]), 10);
+        assert_eq!(routes.fingerprint(), fp_empty);
+        assert!(routes.wanted().is_empty());
+        assert!(routes.behind().is_empty());
+
+        let measured = routes.with(&[(shape, 10, 4800.0, 20.0), (shape, 20, 4500.0, 20.0)]);
+        assert_eq!(measured.peek(shape, &[10, 20]), 20);
+        assert_eq!(measured.fingerprint(), fp_empty);
+        assert!(measured.wanted().is_empty());
+    }
+
+    #[test]
+    fn met_holds_the_banks_picked_since_meet_only() {
+        let shape = |rows, m| Shape {
+            kind: Kind::Plain,
+            rows,
+            k: 1024,
+            m,
+        };
+        let routes = Routes::default();
+        routes.pick(shape(768, 64), 0, &[10, 20]);
+        assert!(routes.met().is_empty(), "nothing is noted before `meet`");
+        routes.meet();
+        let laid = routes.with(&[]);
+        laid.pick(shape(3584, 64), 0, &[10, 20]);
+        assert_eq!(
+            routes.met().into_iter().collect::<Vec<_>>(),
+            vec![(3584, 1024, 64)],
+            "a table laid over this one notes into the same `met`"
+        );
+        routes.pick(shape(1024, 64), 0, &[10, 20]);
+        assert!(routes.met().is_empty(), "`met` closes the note");
+    }
 }

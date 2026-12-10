@@ -36,6 +36,26 @@ const RUN_INTERFACE: &str = "pie:inferlet/run@0.3.0";
 
 static RESTARTABLE: LazyLock<RwLock<HashSet<ProcessId>>> = LazyLock::new(Default::default);
 static RESTART_REQUESTED: LazyLock<RwLock<HashSet<ProcessId>>> = LazyLock::new(Default::default);
+/// Sentinel stored in [`CLIENT_IDS`] when a process has no attached client.
+pub(crate) const NO_CLIENT_ID: u64 = u64::MAX;
+static CLIENT_IDS: LazyLock<RwLock<HashMap<ProcessId, Arc<AtomicU64>>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn client_id_slot(process_id: ProcessId) -> Option<Arc<AtomicU64>> {
+    CLIENT_IDS.read().unwrap().get(&process_id).cloned()
+}
+
+pub(crate) fn decode_client_id(raw: u64) -> Option<ClientId> {
+    if raw == NO_CLIENT_ID {
+        None
+    } else {
+        u32::try_from(raw).ok()
+    }
+}
+
+fn encode_client_id(id: Option<ClientId>) -> u64 {
+    id.map_or(NO_CLIENT_ID, u64::from)
+}
 
 pub(crate) fn declare_restartable(process_id: ProcessId) {
     RESTARTABLE.write().unwrap().insert(process_id);
@@ -653,7 +673,7 @@ pub(crate) fn spawn(
     username: String,
     program: Program,
     input: String,
-    files: Arc<client_api::Files>,
+    files: Arc<client::Files>,
     client_id: Option<ClientId>,
     capture_outputs: bool,
     result_tx: Option<oneshot::Sender<Result<String, String>>>,
@@ -690,7 +710,7 @@ pub(crate) fn spawn_watched(
     username: String,
     program: Program,
     input: String,
-    files: Arc<client_api::Files>,
+    files: Arc<client::Files>,
     client_id: Option<ClientId>,
     capture_outputs: bool,
     result_tx: Option<oneshot::Sender<Result<String, String>>>,
@@ -724,7 +744,7 @@ fn spawn_inner(
     username: String,
     program: Program,
     input: String,
-    files: Arc<client_api::Files>,
+    files: Arc<client::Files>,
     client_id: Option<ClientId>,
     capture_outputs: bool,
     result_tx: SharedResultTx,
@@ -931,10 +951,11 @@ struct Process {
     username: String,
     program: Program,
     input: String,
-    files: Arc<client_api::Files>,
+    files: Arc<client::Files>,
     start_time: Instant,
     handle: JoinHandle<()>,
     client_id: Option<ClientId>,
+    client_id_atomic: Arc<AtomicU64>,
     capture_outputs: bool,
     output_buffer: VecDeque<ProcessEvent>,
     result_tx: SharedResultTx,
@@ -964,7 +985,7 @@ impl Process {
         username: String,
         program: Program,
         input: String,
-        files: Arc<client_api::Files>,
+        files: Arc<client::Files>,
         client_id: Option<ClientId>,
         capture_outputs: bool,
         result_tx: SharedResultTx,
@@ -985,6 +1006,12 @@ impl Process {
         );
         let handle = crate::rt::spawn(task);
 
+        let client_id_atomic = Arc::new(AtomicU64::new(encode_client_id(client_id)));
+        CLIENT_IDS
+            .write()
+            .unwrap()
+            .insert(process_id, Arc::clone(&client_id_atomic));
+
         Process {
             process_id,
             client_pid,
@@ -995,6 +1022,7 @@ impl Process {
             start_time: Instant::now(),
             handle,
             client_id,
+            client_id_atomic,
             capture_outputs,
             output_buffer: VecDeque::new(),
             result_tx,
@@ -1004,10 +1032,16 @@ impl Process {
         }
     }
 
+    fn set_client_id(&mut self, id: Option<ClientId>) {
+        self.client_id = id;
+        self.client_id_atomic
+            .store(encode_client_id(id), std::sync::atomic::Ordering::Release);
+    }
+
     fn deliver_event(&mut self, event: ProcessEvent) {
         if let Some(client_id) = self.client_id {
             if server::send_event(client_id, self.client_pid, &event).is_err() {
-                self.client_id = None;
+                self.set_client_id(None);
                 self.buffer_event(event);
             }
         } else if self.capture_outputs {
@@ -1028,7 +1062,7 @@ impl Process {
         };
         while let Some(event) = self.output_buffer.pop_front() {
             if server::send_event(client_id, self.client_pid, &event).is_err() {
-                self.client_id = None;
+                self.set_client_id(None);
                 self.output_buffer.push_front(event);
                 break;
             }
@@ -1040,7 +1074,7 @@ impl Process {
         process_id: ProcessId,
         program: Program,
         input: String,
-        files: Arc<client_api::Files>,
+        files: Arc<client::Files>,
         capture_outputs: bool,
         result_tx: SharedResultTx,
         lease: Option<crate::handle::Lease>,
@@ -1084,6 +1118,8 @@ impl Process {
         let mut instantiate_us = 0u64;
         let context_register_us = 0u64;
         let mut wasm_run_us = 0u64;
+        let has_handles = lease.is_some();
+        let mut store_to_drop = None;
         let result: Result<String, String> = async {
             let instantiate_start = Instant::now();
             let output = if capture_outputs {
@@ -1164,7 +1200,7 @@ impl Process {
                 %program, %process_id, instantiate_us, wasm_run_us,
                 "guest returned"
             );
-            drop(store);
+            store_to_drop = Some(store);
             result
         }
         .await;
@@ -1191,13 +1227,25 @@ impl Process {
             "guest finished"
         );
 
-        if !restart_requested(process_id)
-            && let Some(tx) = result_tx.lock().unwrap().take()
-        {
+        let restarted = restart_requested(process_id);
+        if !restarted && let Some(tx) = result_tx.lock().unwrap().take() {
             let _ = tx.send(result.clone());
         }
 
-        send_terminate(process_id, result, true, By::Host);
+        // For normal requests (no handle settlement, no KV-reclaim restart),
+        // queue termination and response delivery before dropping the wasmtime
+        // store so teardown (~100 us) stays off the client response path.
+        if !has_handles && !restarted {
+            send_terminate(process_id, result, true, By::Host);
+            if let Some(store) = store_to_drop {
+                crate::rt::spawn(async move {
+                    drop(store);
+                });
+            }
+        } else {
+            drop(store_to_drop);
+            send_terminate(process_id, result, true, By::Host);
+        }
     }
 
     fn restart(&mut self) -> bool {
@@ -1280,6 +1328,7 @@ impl Process {
 
         let _ = server::inbox::clear(self.process_id.to_string());
         SERVICES.remove(&self.process_id);
+        CLIENT_IDS.write().unwrap().remove(&self.process_id);
         crate::policy::schedule::forget(self.process_id);
 
         if !restarted {
@@ -1309,14 +1358,14 @@ impl ServiceHandler for Process {
                 if self.client_id.is_some() {
                     let _ = response.send(Err(anyhow!("already attached")));
                 } else {
-                    self.client_id = Some(client_id);
+                    self.set_client_id(Some(client_id));
                     self.flush_output_buffer();
                     let _ = response.send(Ok(()));
                 }
             }
 
             Message::DetachClient => {
-                self.client_id = None;
+                self.set_client_id(None);
             }
 
             Message::Terminate {
@@ -1436,6 +1485,7 @@ mod tests {
             start_time: Instant::now(),
             handle: crate::rt::spawn(std::future::pending::<()>()),
             client_id: None,
+            client_id_atomic: Arc::new(AtomicU64::new(NO_CLIENT_ID)),
             capture_outputs: true,
             output_buffer: VecDeque::new(),
             result_tx,

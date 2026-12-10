@@ -1,13 +1,21 @@
 [workspace]
 resolver = "3"
 members = [
+    "bin/pie",
+    "bin/pie-controller",
+    "bin/pie-gateway",
+    "bin/pie-pool",
+
+    "crates/artifact",
     "crates/builtins",
+    "crates/daemon",
     "crates/runtime",
-    "crates/runtime-sys",
+    "crates/tune",
     "crates/controller",
     "crates/units",
     "crates/gateway",
-    "crates/worker",
+    "crates/pool",
+    "crates/server",
     "crates/client",
     "crates/transport",
     "crates/tokenizer",
@@ -15,15 +23,15 @@ members = [
     "crates/waker",
     "crates/ids",
     "crates/state",
-    "crates/engine-cpu",
+    "crates/comm",
+    "crates/backend-cpu",
     "crates/dtype",
     "crates/profile",
     "crates/profile-macros",
 
-    "crates/client-api",
-    "crates/controller-api",
-    "crates/worker-api",
+    "crates/fabric",
     "crates/engine",
+    "crates/shard",
 
     "crates/poem-exec",
     "crates/eta-exec",
@@ -38,45 +46,50 @@ members = [
 
     "crates/inferlet",
     "crates/inferlet-macros",
-    "crates/plex-host",
+    "crates/policy",
     "crates/wasmtime-web",
 
     "crates/poem-ir",
     "crates/poem-ir-macros",
     "crates/poem",
     "crates/poem-compiler",
+    "crates/kernel-abi",
     "crates/chat-template",
     "crates/media",
-    "crates/kernels-cuda",
-    "crates/kernels-ir",
-    "crates/kernels-rocm",
-    "crates/kernels-metal",
-    "crates/engine-cuda",
-    "crates/engine-metal",
-    "crates/kernels-slang",
-    "crates/engine-gpu",
-    "crates/engine-vulkan",
-    "crates/engine-wgpu",
-    "crates/kernels-xla",
-    "crates/engine-xla",
-    "crates/kernels-cerebras",
-    "crates/engine-cerebras",
+    "crates/poem-loop",
+    "crates/backend-cuda",
+    "crates/backend-metal",
+    "crates/backend-gpu",
+    "crates/backend-vulkan",
+    "crates/backend-wgpu",
+    "crates/backend-xla",
+    "crates/backend-cerebras",
     "crates/web-std",
+
     "packages/javascript/server-web",
     "packages/c",
     "packages/kotlin/core",
-
     "packages/python/server",
     "packages/javascript/server",
+
+    "tools/pie-dev",
+    "tools/wafer",
 ]
 default-members = [
+    "bin/pie",
+    "bin/pie-controller",
+    "bin/pie-gateway",
+    "bin/pie-pool",
+    "crates/artifact",
     "crates/builtins",
+    "crates/daemon",
     "crates/runtime",
-    "crates/runtime-sys",
+    "crates/tune",
     "crates/controller",
     "crates/units",
     "crates/gateway",
-    "crates/worker",
+    "crates/pool",
+    "crates/server",
     "crates/client",
     "crates/transport",
     "crates/tokenizer",
@@ -84,34 +97,29 @@ default-members = [
     "crates/waker",
     "crates/ids",
     "crates/state",
-    "crates/engine-cpu",
+    "crates/comm",
+    "crates/backend-cpu",
     "crates/dtype",
     "crates/profile",
     "crates/profile-macros",
-    "crates/client-api",
-    "crates/controller-api",
-    "crates/worker-api",
+    "crates/fabric",
     "crates/engine",
+    "crates/shard",
     "crates/poem-exec",
     "crates/eta-exec",
     "crates/poem-ir",
     "crates/poem-ir-macros",
     "crates/poem",
     "crates/poem-compiler",
+    "crates/kernel-abi",
     "crates/checkpoint",
     "crates/ztensor",
     "crates/ztensor-compat",
-    "crates/kernels-cuda",
-    "crates/kernels-rocm",
-    "crates/kernels-metal",
-    "crates/kernels-slang",
-    "crates/engine-gpu",
-    "crates/engine-vulkan",
-    "crates/engine-wgpu",
-    "crates/kernels-xla",
-    "crates/engine-xla",
-    "crates/kernels-cerebras",
-    "crates/engine-cerebras",
+    "crates/backend-gpu",
+    "crates/backend-vulkan",
+    "crates/backend-wgpu",
+    "crates/backend-xla",
+    "crates/backend-cerebras",
     "crates/eta-ir",
     "crates/eta-dsl",
     "crates/eta-compiler",
@@ -120,103 +128,11 @@ default-members = [
     "packages/javascript/server",
 ]
 exclude = [
-    "examples",
+    "inferlets",
     "crates/builtins/inferlets",
     "crates/builtins/policies",
-    "crates/plex-sdk",
     ".claude",
 ]
-
-[package]
-name = "pie"
-version.workspace = true
-rust-version.workspace = true
-edition = "2024"
-authors = ["In Gim <in.gim@icloud.com>"]
-description = "The pie standalone: multi-call CLI (local/serve + ops) composing the bootstrap skeleton and the controller/gateway/worker role libs in-proc, plus the three role daemons."
-license = "Apache-2.0"
-repository = "https://github.com/pie-project/pie"
-
-[lib]
-name = "pie"
-path = "src/lib.rs"
-
-[[bin]]
-name = "pie"
-path = "src/main.rs"
-
-[[bin]]
-name = "pie-controller"
-path = "src/bin/pie-controller.rs"
-
-[[bin]]
-name = "pie-gateway"
-path = "src/bin/pie-gateway.rs"
-
-[[bin]]
-name = "pie-worker"
-path = "src/bin/pie-worker.rs"
-
-[[bin]]
-name = "pie-pool"
-path = "src/bin/pie-pool.rs"
-
-[features]
-default = []
-cuda = ["engine-cuda", "worker/cuda"]
-rocm = ["engine-cuda", "worker/rocm"]
-# engine-cuda is built in, under `cuda` or `rocm`.
-engine-cuda = ["worker/engine-cuda"]
-metal = ["worker/metal"]
-vulkan = ["worker/vulkan"]
-wgpu = ["worker/wgpu"]
-xla = ["worker/xla"]
-cerebras = ["worker/cerebras"]
-profile-fire = ["worker/profile-fire"]
-# Test fills of memory nothing should read; for a golden run of a release build.
-test-slot-fill = ["worker/test-slot-fill"]
-# Reads peers' kv in place over NIXL (needs NIXL_PREFIX at build).
-nixl = ["worker/nixl"]
-
-[dependencies]
-dirs = "7.0"
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-controller = { path = "crates/controller" }
-gateway = { path = "crates/gateway" }
-builtins = { path = "crates/builtins" }
-tar = "0.4"
-flate2 = "1"
-worker = { path = "crates/worker", default-features = false, features = ["standalone"] }
-runtime = { path = "crates/runtime" }
-profile = { package = "pie-profile", path = "crates/profile" }
-poem = { package = "pie-poem", path = "crates/poem" }
-checkpoint = { path = "crates/checkpoint" }
-ztensor = { workspace = true }
-tokenizer = { path = "crates/tokenizer" }
-client = { package = "pie-client", path = "crates/client" }
-ids = { path = "crates/ids" }
-controller-api = { path = "crates/controller-api" }
-
-anyhow = "1.0"
-clap = { version = "4.6", features = ["derive"] }
-toml = "1.1"
-tokio = { version = "1.53", features = ["full"] }
-tracing = "0.1"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_bytes = "0.11"
-
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
-sha1 = "0.11"
-sha2 = "0.11"
-toml_edit = "0.25.13"
-
-[dev-dependencies]
-tempfile = "3"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [workspace.package]
 version = "0.6.0"
@@ -226,9 +142,6 @@ rust-version = "1.100"
 [workspace.dependencies]
 ztensor = { path = "crates/ztensor" }
 ztensor-compat = { path = "crates/ztensor-compat" }
-
-[lints]
-workspace = true
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -245,3 +158,8 @@ dbg_macro = "deny"
 inherits = "release"
 lto = "thin"
 strip = "symbols"
+
+[profile.dist]
+inherits = "release-min"
+lto = "fat"
+codegen-units = 1

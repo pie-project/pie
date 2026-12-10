@@ -128,6 +128,7 @@ impl Keys {
         let text = match &decl.def {
             Def::Input(input) => format!("in {input:?} {:?}", decl.ty),
             Def::Weight(w) => format!("weight {}", t.params[*w as usize].name),
+            Def::Bank(b) => format!("bank {}", t.banks[*b as usize].name),
             Def::Cache(c) => format!("cache {}", cache_name(&t.caches[*c as usize])),
             Def::Op(_) => match producer.get(&id) {
                 Some(&(n, k)) => {
@@ -179,11 +180,7 @@ impl Keys {
                 format!("{:x}", keys.name(t, producer, id))
             }
         });
-        format!(
-            "{text} when {} layer {:?}",
-            self.rows(&node.guard),
-            node.layer
-        )
+        format!("{text} when {}", self.rows(&node.guard))
     }
 
     /// Every node, the ones touching a cache with how many writes to it
@@ -239,11 +236,8 @@ impl Keys {
                 .values()
                 .map(|v| format!("{:x}", self.names.get(&v).copied().unwrap_or_default()))
                 .collect();
-            *out.entry(format!(
-                "{} {values:?} layer {:?}",
-                output.name, output.layer
-            ))
-            .or_default() += 1;
+            *out.entry(format!("{} {values:?}", output.name))
+                .or_default() += 1;
         }
         out
     }

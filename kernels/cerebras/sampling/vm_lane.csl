@@ -1,0 +1,138 @@
+// wafer/ops/vm_lane.csl: a head control PE's lane of the eta VM (engine-cerebras vm/isa.rs): each
+// lap runs its seat's program over the row's VR logits (register 0) and leaves the row's draw
+// (vseat 2, tier 2: the row as the model's logits for the EtaVm pair, `ext` its seat),
+// `best` and its row index `at`, for the column's max-reduce. Instructions are six words,
+// [op | sub << 8 | ty << 16, d, a, b, c, imm]; a seat's program starts at vseat[seat] in the op
+// arena vop and ends at op 0 (HALT) or the arena's end.
+//
+// Tier 1 runs two ops on register 0: RED ARGMAX (the row's largest logit, its first index) and
+// GARG with every id kept: the argmax of x s + the wafer's Gumbel noise (ops/vm_math.csl noise32:
+// not eta-ir's rng, the same softmax) of the seat's pass seed (vkey[seat], its counter) at the logit's
+// vocabulary id, s vscale[seat], x the model's
+// logit: the row's t / rms / lgt_scale (rms from x's sum of squares, t[VR]), softcapped where the
+// model caps; ids from the vocabulary on are never drawn. vhead (host-written once): [vocabulary,
+// 1 / hidden, eps, 1 / lgt_scale, softcap (0: none)] (f32 bits but the first). The column's max-reduce of the rows' values is the
+// draw over the whole vocabulary. `init` writes ARGMAX at instruction 0 and GARG at 1, and every
+// seat starts at 0, so a program the host never wrote draws greedily.
+//
+// Params: VR, VARG, SEATS, CAP (laps a launch), ARENA (instructions the arena holds), t / t_d /
+// tb_d (the row). The importer exports vop_ptr / vseat_ptr / vscale_ptr / vkey_ptr / vctr_ptr /
+// vhead_ptr / vsum_ptr ("vop", "vseat", "vscale", "vkey", "vctr", "vhead", "vsum").
+param VR: u16;
+param VARG: u16;
+param SEATS: u16;
+param CAP: u16;
+param ARENA: u16 = 4;
+param t: [*]f32;   // the row: VR logits, then x's sum of squares
+param t_d: mem1d_dsd;
+param tb_d: mem1d_dsd;
+
+const math = @import_module("ops/math.csl");
+const vmm = @import_module("ops/vm_math.csl");
+const am = @import_module("ops/argmax.csl", .{ .VR = VR, .VARG = VARG, .t = t, .t_d = t_d, .tb_d = tb_d });
+
+const OP_RED: u32 = 9;
+const RED_ARGMAX: u32 = 3;
+const OP_GARG: u32 = 11;
+const IW: u16 = 6;
+
+var vop = @zeros([IW * ARENA]u32);
+var vop_ptr: [*]u32 = &vop;
+var vseat = @zeros([SEATS]u32);
+var vseat_ptr: [*]u32 = &vseat;
+var vscale = @zeros([SEATS]f32);   // a seat's GARG scale (the inverse temperature)
+var vscale_ptr: [*]f32 = &vscale;
+var vkey = @zeros([SEATS]u32);     // a seat's rng key
+var vkey_ptr: [*]u32 = &vkey;
+var vctr = @zeros([SEATS]u32);     // a seat's rng counter at its first lap (then one more a lap)
+var vctr_ptr: [*]u32 = &vctr;
+var vhead = [5]u32 { 0xffffffff, 0, 0, 0x3f800000, 0 };   // (see the header)
+var vhead_ptr: [*]u32 = &vhead;
+var vsum = @zeros([1]u32);         // the launch's streamed passes (artifact::seat_rows): laps after
+var vsum_ptr: [*]u32 = &vsum;
+
+// ARGMAX at 0 (every seat's), GARG at 1 (the importer's init).
+fn init() void {
+  vop[0] = OP_RED | (RED_ARGMAX << 8) | (3 << 16);
+  vop[1] = 1;
+  vop[IW] = OP_GARG | (3 << 16);
+  vop[IW + 1] = 1;
+  vmm.noise_init();
+}
+
+// Pass `lap`'s seat (the laps after vsum[0] go round the seats; a streamed pass: none).
+fn seat_of(lap: u32) u16 {
+  return if (lap < vsum[0]) @as(u16, SEATS) else @as(u16, (lap - vsum[0]) % @as(u32, SEATS));
+}
+
+// A pass's Gumbel noise, -ln(-ln u(id)) at each of the row's vocabulary ids (the least f32 past the
+// vocabulary): it needs no logit, so `pre` makes it before the row's logits come in.
+var g = @zeros([VR]f32);
+var g_lap: u32 = 0xffffffff;   // the pass `g` is for
+fn noise(seat: u16, lap: u32, base: u32) void {
+  const seed = vmm.seed32(vkey[seat], vctr[seat] + (lap - vsum[0]) / @as(u32, SEATS));
+  var i: u16 = 0;
+  while (i < VR) : (i += 1) {
+    const id = base + @as(u32, i);
+    g[i] = if (id >= vhead[0]) -3.4028235e38 else vmm.noise32(seed, id);
+  }
+  g_lap = lap;
+}
+
+// Before pass `lap`'s logits: its noise, where its seat draws by GARG.
+fn pre(lap: u32, base: u32) void {
+  const seat = seat_of(lap);
+  if (seat < SEATS and lap < @as(u32, CAP) and vseat[seat] == 1) { noise(seat, lap, base); }
+}
+
+// The row's logits in place as the model's: x (see the header); ids past the vocabulary the least
+// f32. GARG's (`sc` its scale, the pass's noise added) or a tier-2 pass's (`sc` 0: x itself).
+fn shape(seat: u16, base: u32, sc: f32) void {
+  const rms = math.rsqrt(t[VR] * @bitcast(f32, vhead[1]) + @bitcast(f32, vhead[2]));
+  const kx = rms * @bitcast(f32, vhead[3]);
+  const cap = @bitcast(f32, vhead[4]);
+  var i: u16 = 0;
+  while (i < VR) : (i += 1) {
+    if (base + @as(u32, i) >= vhead[0]) {
+      t[i] = -3.4028235e38;
+    } else {
+      var x = t[i] * kx;
+      if (cap > 0.0) { x = cap * (1.0 - 2.0 / (vmm.expf(2.0 * x / cap) + 1.0)); }
+      t[i] = if (sc == 0.0) x else x * sc + g[i];
+    }
+  }
+}
+fn gumbel(seat: u16, lap: u32, base: u32) void {
+  if (g_lap != lap) { noise(seat, lap, base); }
+  shape(seat, base, vscale[seat]);
+}
+
+var best: f32 = 0.0;   // the row's draw: its value
+var at: u16 = 0;       // and its index in the row
+var ext: u16 = SEATS;  // a tier-2 pass's seat (vseat 2: the EtaVm pair draws, ops/eta_vm.csl), else SEATS
+
+// Pass `lap`'s draw over the row from vocabulary id `base`: a streamed pass's (a row no one
+// reads) the argmax, a lap's by its seat's program (the laps after vsum[0] go round the seats).
+fn run(lap: u32, base: u32) void {
+  const seat = seat_of(lap);
+  ext = SEATS;
+  if (seat < SEATS and lap < @as(u32, CAP) and vseat[seat] == 2) {
+    shape(seat, base, 0.0);
+    ext = seat;
+    return;
+  }
+  var pc: u16 = if (seat == SEATS) 0 else IW * @as(u16, vseat[seat]);
+  while (pc < IW * ARENA) : (pc += IW) {
+    const w = vop[pc];
+    const op = w & 0xff;
+    if (op == OP_GARG and vop[pc + 2] == 0 and lap < @as(u32, CAP)) {
+      gumbel(seat, lap, base);
+    } else if (!(op == OP_RED and ((w >> 8) & 0xff) == RED_ARGMAX and vop[pc + 2] == 0)) {
+      return;
+    }
+    am.find();
+    best = am.best;
+    at = am.at;
+    return;
+  }
+}

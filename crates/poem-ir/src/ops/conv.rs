@@ -138,7 +138,14 @@ impl GridRule {
                 let backs = [back_t, pad_back[1], pad_back[2]];
                 (0..3).fold((1, 1), |(n, d), at| {
                     let s = stride[at].max(1);
-                    if s > 1 && pad[at] + backs[at] + s <= k[at] {
+                    // Every extent: out = (n + pad + back - k) / s + 1 <= n / s.
+                    let every = pad[at] + backs[at] + s <= k[at];
+                    // A spatial axis padded short of its kernel ("same"-style
+                    // strided stems and downsamplers, out = ceil(n / s) at
+                    // pad + back = k - 1) holds its share on the extents a
+                    // stride divides; `admits` refuses the rest at the fire.
+                    let spatial = at > 0 && pad[at] + backs[at] < k[at];
+                    if s > 1 && (every || spatial) {
                         (n, d * s)
                     } else {
                         (n, d)
@@ -150,6 +157,22 @@ impl GridRule {
             GridRule::Unshuffle { r } => (1, r[0] * r[1] * r[2]),
             GridRule::AvgDown { factor } => (1, factor[1] * factor[2]),
         }
+    }
+
+    /// Whether a clip of `extent` keeps this rule's out rows within the
+    /// share [`Self::row_scale`] states: out voxels x den <= in voxels x num.
+    /// A fire carrying a clip a rule does not admit would write past the
+    /// rows its planes were carved at.
+    #[must_use]
+    pub fn admits(self, extent: [u32; 3]) -> bool {
+        // A box a rule maps to nothing (a kernel past its padded extent, an
+        // undivided pooling) writes no out rows the share must hold.
+        let Some(out) = self.out_extent(extent) else {
+            return true;
+        };
+        let vol = |[t, h, w]: [u32; 3]| u64::from(t) * u64::from(h) * u64::from(w);
+        let (num, den) = self.row_scale();
+        vol(out) * u64::from(den) <= vol(extent) * u64::from(num)
     }
 
     #[must_use]
@@ -330,6 +353,59 @@ mod tests {
         a_trimmed_shuffle_drops_its_anchor_frames_from_the_box();
         an_avg_down_pads_its_time_axis_to_the_block();
         a_voxel_segment_reads_its_block_off_the_clips_box();
+        a_strided_stem_shrinks_its_rows_and_refuses_boxes_past_its_share();
+    }
+
+    fn a_strided_stem_shrinks_its_rows_and_refuses_boxes_past_its_share() {
+        // SAM 2's Hiera stem: 7x7, stride 4, pad 3.
+        let stem = GridRule::Conv {
+            k: [1, 7, 7],
+            stride: [1, 4, 4],
+            pad: [0, 3, 3],
+            pad_back: [0, 3, 3],
+            causal_t: false,
+        };
+        assert_eq!(stem.row_scale(), (1, 16));
+        assert_eq!(stem.out_extent([1, 1024, 1024]), Some([1, 256, 256]));
+        assert!(stem.admits([1, 1024, 1024]));
+        assert!(stem.admits([2, 64, 1024]));
+        assert!(
+            !stem.admits([1, 1023, 1024]),
+            "ceil(1023 / 4) x 256 is past 1023 x 1024 / 16"
+        );
+        // A 3x3 stride-2 downsampler holds its quarter on even boxes only.
+        let down = GridRule::Conv {
+            k: [3, 3, 3],
+            stride: [1, 2, 2],
+            pad: [1, 1, 1],
+            pad_back: [1, 1, 1],
+            causal_t: false,
+        };
+        assert_eq!(down.row_scale(), (1, 4));
+        assert!(down.admits([5, 8, 8]));
+        assert!(!down.admits([5, 7, 8]));
+        // The time axis keeps the every-extent bound: a causal stride-2 time
+        // conv over 1 + 4n frames is not divided.
+        let time = GridRule::Conv {
+            k: [3, 1, 1],
+            stride: [2, 1, 1],
+            pad: [2, 0, 0],
+            pad_back: [0, 0, 0],
+            causal_t: true,
+        };
+        assert_eq!(time.row_scale(), (1, 1));
+        assert!(time.admits([33, 8, 8]));
+        // Every rule that existed before admits what it always carved.
+        for rule in [
+            GridRule::AvgDown { factor: [1, 2, 2] },
+            GridRule::Upsample {
+                factor: [1, 2, 2],
+                keep_first_frame: false,
+            },
+            GridRule::Unshuffle { r: [1, 2, 2] },
+        ] {
+            assert!(rule.admits([3, 8, 8]), "{rule:?}");
+        }
     }
 
     fn a_grid_rule_maps_boxes_the_way_torch_does() {

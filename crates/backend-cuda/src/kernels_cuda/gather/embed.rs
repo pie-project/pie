@@ -1,0 +1,805 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/gather/embed.cu`
+//! (owned on CUDA by `kernels/cuda/gather/gather.poem`).
+
+#![allow(unsafe_code)]
+use crate::kernels_cuda::error::Error;
+use crate::kernels_cuda::jit::{
+    Arg, Ctx, Fire, Launch, aligned16, dtype_dispatch, kernel, nonzero, refuse, stated,
+};
+use crate::kernels_cuda::linear::moe::RowTable;
+use crate::kernels_cuda::tensor::Tensor;
+use dtype::Dtype;
+
+const FILE: &str = "gather/embed.cu";
+
+const VEC_WIDTH: u32 = 8;
+
+fn vectorisable(hidden: u32, table: u64, y: u64) -> bool {
+    hidden.is_multiple_of(VEC_WIDTH) && aligned16(table) && aligned16(y)
+}
+
+pub fn embed(
+    ctx: &Ctx,
+    ids: Tensor,
+    table: Tensor,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    embed_tabled(ctx, ids, table, RowTable::RESIDENT, vocab, y)
+}
+
+/// [`embed`] over a table whose row blocks lie where `rows` says (the weight
+/// cache's: a block in a pool slot, or in the mapped host copy), each read a
+/// plain load. A null row table is the contiguous `table`.
+pub fn embed_tabled(
+    ctx: &Ctx,
+    ids: Tensor,
+    table: Tensor,
+    rows_at: RowTable,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    debug_assert_eq!(
+        ids.rows, y.rows,
+        "the token ids handed over are the rows this gather lands"
+    );
+    let vocab = stated(OP, nonzero(OP, "the embedding table's row count", vocab)?)?;
+    let hidden = stated(OP, nonzero(OP, "the embedded row's width", y.width)?)?;
+    let rows = stated(OP, nonzero(OP, "rows", y.rows)?)?;
+
+    let vec = vectorisable(y.width, table.ptr, y.ptr);
+    let per_row = if vec { y.width / VEC_WIDTH } else { y.width };
+    let total = u64::from(y.rows) * u64::from(per_row);
+    let blocks = u32::try_from(total.div_ceil(u64::from(BLOCK)))
+        .map_err(|_| refuse(OP, format!("{total} gather lanes do not fit a 32-bit grid")))?;
+    let instantiation = if vec {
+        "::pie::gather::embed<::pie::true_type::value>"
+    } else {
+        "::pie::gather::embed<::pie::false_type::value>"
+    };
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, instantiation)).apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg(),
+            hidden.arg(),
+            vocab.arg(),
+            rows.arg(),
+            stated(OP, per_row)?.arg(),
+            ctx.stage(),
+            crate::kernels_cuda::jit::ArgValue::Ptr(rows_at.table),
+            stated(
+                OP,
+                nonzero(OP, "a row table's rows a block", rows_at.block_rows)?,
+            )?
+            .arg(),
+            crate::kernels_cuda::jit::ArgValue::Ptr(rows_at.hits),
+        ],
+    )
+}
+
+pub fn embed_vocab_shard(
+    ctx: &Ctx,
+    ids: Tensor,
+    table: Tensor,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed_vocab_shard";
+    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    debug_assert_eq!(ids.rows, y.rows, "the ids handed over are the rows landed");
+    let local = nonzero(OP, "this rank's band of the embedding table", table.rows)?;
+    let hidden = stated(OP, nonzero(OP, "the embedded row's width", y.width)?)?;
+    let rows = nonzero(OP, "rows", y.rows)?;
+    let rank = comm_rank(ctx, OP)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            FILE,
+            "::pie::gather::embed_vocab_shard<::pie::bf16>",
+        ))
+        .apply(Launch::grid([rows, 1, 1], [BLOCK, 1, 1])),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg(),
+            hidden.arg(),
+            stated(OP, local)?.arg(),
+            stated(OP, rank.saturating_mul(local))?.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+pub(crate) fn comm_rank(ctx: &Ctx, op: &'static str) -> Result<u32, Error> {
+    if let Some(rank) = ctx.rank() {
+        return Ok(rank);
+    }
+    let comm = ctx.comm(op)?;
+    #[cfg(feature = "cuda")]
+    {
+        use cudarc::nccl::sys as nccl;
+        let mut rank: i32 = 0;
+        // SAFETY: `comm` is the live communicator this context fires its
+        // collectives on; the out-parameter is a stack i32.
+        let code = unsafe { nccl::ncclCommUserRank(comm.cast(), &mut rank) };
+        crate::kernels_cuda::collective::answered(op, "ncclCommUserRank", code)?;
+        Ok(u32::try_from(rank).unwrap_or(0))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = comm;
+        Err(crate::kernels_cuda::jit::runtimeless(op))
+    }
+}
+
+const BLOCK: u32 = 256;
+
+pub fn embed_concat(
+    ctx: &Ctx,
+    ids: Tensor,
+    table: Tensor,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 rows");
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let heads = nonzero(OP, "the hashed head count", ids.width)?;
+    let width = nonzero(OP, "the table row width", table.width)?;
+    debug_assert_eq!(
+        y.width,
+        heads * width,
+        "the output row is every head's table row, side by side"
+    );
+    debug_assert_eq!(y.rows, ids.rows, "one output row per id row");
+    let rows = nonzero(OP, "rows", ids.rows)?;
+    let total = u64::from(rows) * u64::from(heads) * u64::from(width);
+    let lanes = u32::try_from(total).map_err(|_| {
+        refuse(
+            OP,
+            format!("{total} elements do not fit a 32-bit launch extent"),
+        )
+    })?;
+    // a table the ranks split by row: this rank holds its band, the others' rows land zero
+    let held = table.rows.min(vocab);
+    let base = if held < vocab {
+        comm_rank(ctx, OP)?.saturating_mul(held)
+    } else {
+        0
+    };
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, &format!("::pie::gather::embed_concat<{t}>")))
+            .apply(Launch::flat(lanes, BLOCK)),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg(),
+            stated(OP, rows)?.arg(),
+            stated(OP, heads)?.arg(),
+            stated(OP, width)?.arg(),
+            stated(OP, vocab)?.arg(),
+            stated(OP, held)?.arg(),
+            stated(OP, base)?.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn embed_concat_mlxu4(
+    ctx: &Ctx,
+    ids: Tensor,
+    codes: Tensor,
+    scales: Tensor,
+    biases: Option<Tensor>,
+    vocab: u32,
+    seat: crate::kernels_cuda::linear::moe::GroupSeat,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 rows");
+    let t = dtype_dispatch!(OP, y.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let Some(biases) = biases else {
+        return Err(refuse(
+            OP,
+            "an mxfp4 table has no gather point on this plane; the affine \
+             triplet is the packed landing this gather reads",
+        ));
+    };
+    let heads = nonzero(OP, "the hashed head count", ids.width)?;
+    if y.width == 0 || !y.width.is_multiple_of(heads) {
+        return Err(refuse(
+            OP,
+            format!(
+                "the {}-wide output is not a whole number of {heads} head slices",
+                y.width
+            ),
+        ));
+    }
+    let width = y.width / heads;
+    let factor_rows = nonzero(OP, "the factor plane's rows", scales.rows)?;
+    let per_row = scales.width / 2;
+    if factor_rows != vocab || per_row == 0 || !width.is_multiple_of(per_row) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a [{factor_rows} x {per_row}] factor plane does not group a \
+                 [{vocab} x {width}] table"
+            ),
+        ));
+    }
+    let group = width / per_row;
+    debug_assert_eq!(y.rows, ids.rows, "one output row per id row");
+    let rows = nonzero(OP, "rows", ids.rows)?;
+    let total = u64::from(rows) * u64::from(heads) * u64::from(width);
+    let lanes = u32::try_from(total).map_err(|_| {
+        refuse(
+            OP,
+            format!("{total} elements do not fit a 32-bit launch extent"),
+        )
+    })?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::gather::embed_concat_mlxu4<{t}>"),
+        ))
+        .apply(Launch::flat(lanes, BLOCK)),
+        &[
+            ids.arg(),
+            codes.arg(),
+            scales.arg(),
+            biases.arg(),
+            y.arg(),
+            stated(OP, rows)?.arg(),
+            stated(OP, heads)?.arg(),
+            stated(OP, width)?.arg(),
+            stated(OP, group)?.arg(),
+            stated(OP, vocab)?.arg(),
+            stated(OP, 0u32)?.arg(),
+            crate::kernels_cuda::jit::ArgValue::Ptr(seat.cell),
+            crate::kernels_cuda::jit::ArgValue::Ptr(seat.hits),
+            ctx.stage(),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn embed_mlx_affine(
+    ctx: &Ctx,
+    ids: Tensor,
+    codes: Tensor,
+    scales: Tensor,
+    biases: Option<Tensor>,
+    vocab: u32,
+    seat: crate::kernels_cuda::linear::moe::GroupSeat,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    let t = dtype_dispatch!(OP, y.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let Some(biases) = biases else {
+        return Err(refuse(
+            OP,
+            "an mxfp4 table has no gather point on this plane; the affine \
+             triplet is the packed landing this gather reads",
+        ));
+    };
+    let width = nonzero(OP, "the embedded row's width", y.width)?;
+    let entry = if codes.width == width {
+        "embed_concat_mlxu8"
+    } else if codes.width * 2 == width {
+        "embed_concat_mlxu4"
+    } else {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {}-byte code row stores a {width}-wide row at neither four \
+                 nor eight bits",
+                codes.width
+            ),
+        ));
+    };
+    let band = nonzero(OP, "the factor plane's rows", scales.rows)?;
+    let per_row = scales.width / 2;
+    let Some(group) = affine_band_group(vocab, band, width, per_row) else {
+        return Err(refuse(
+            OP,
+            format!(
+                "a [{band} x {per_row}] factor plane does not group a \
+                 [{vocab} x {width}] table"
+            ),
+        ));
+    };
+    // A tensor-parallel vocab band gathers only its own ids and lands zeros for
+    // the rest; the model's all-reduce after the embed sums the bands.
+    let offset = if band < vocab {
+        crate::kernels_cuda::gather::comm_rank(ctx, OP)?.saturating_mul(band)
+    } else {
+        0
+    };
+    debug_assert_eq!(y.rows, ids.rows, "one output row per id row");
+    let rows = nonzero(OP, "rows", ids.rows)?;
+    let total = u64::from(rows) * u64::from(width);
+    let lanes = u32::try_from(total).map_err(|_| {
+        refuse(
+            OP,
+            format!("{total} elements do not fit a 32-bit launch extent"),
+        )
+    })?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, &format!("::pie::gather::{entry}<{t}>")))
+            .apply(Launch::flat(lanes, BLOCK)),
+        &[
+            ids.arg(),
+            codes.arg(),
+            scales.arg(),
+            biases.arg(),
+            y.arg(),
+            stated(OP, rows)?.arg(),
+            stated(OP, 1u32)?.arg(),
+            stated(OP, width)?.arg(),
+            stated(OP, group)?.arg(),
+            stated(OP, band)?.arg(),
+            stated(OP, offset)?.arg(),
+            crate::kernels_cuda::jit::ArgValue::Ptr(seat.cell),
+            crate::kernels_cuda::jit::ArgValue::Ptr(seat.hits),
+            ctx.stage(),
+        ],
+    )
+}
+
+fn affine_band_group(vocab: u32, band: u32, width: u32, per_row: u32) -> Option<u32> {
+    let whole_or_band = band == vocab || (band < vocab && vocab.is_multiple_of(band));
+    (whole_or_band && per_row != 0 && width.is_multiple_of(per_row)).then(|| width / per_row)
+}
+
+// A hashed table stored e4m3 under one f32 scale (`Dtype::E4m3tensor`) or
+// one ue8m0 exponent a 32 of each row (`Dtype::Mxfp8`), gathered and
+// widened only at the rows its ids name, so the table stays at a byte a
+// value on the device.
+
+/// The heads `ids` names a row and each one's width of `y`.
+fn head_width(op: &'static str, ids: Tensor, y: &Tensor) -> Result<(u32, u32), Error> {
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{op}` gathers by i32 rows");
+    let heads = nonzero(op, "the hashed head count", ids.width)?;
+    if y.width == 0 || !y.width.is_multiple_of(heads) {
+        return Err(refuse(
+            op,
+            format!(
+                "the {}-wide output is not a whole number of {heads} head slices",
+                y.width
+            ),
+        ));
+    }
+    debug_assert_eq!(y.rows, ids.rows, "one output row per id row");
+    Ok((heads, y.width / heads))
+}
+
+/// The gather a thread `per` of each head's slice of a row.
+#[allow(clippy::too_many_arguments)]
+fn gather(
+    ctx: &Ctx,
+    op: &'static str,
+    entry: &str,
+    ids: Tensor,
+    codes: Tensor,
+    scale: Tensor,
+    vocab: u32,
+    (heads, width, per): (u32, u32, u32),
+    row_tables: Option<Option<(RowTable, RowTable)>>,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    let t = dtype_dispatch!(op, y.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let rows = nonzero(op, "rows", ids.rows)?;
+    let total = u64::from(rows) * u64::from(heads) * u64::from(per);
+    let lanes = u32::try_from(total).map_err(|_| {
+        refuse(
+            op,
+            format!("{total} elements do not fit a 32-bit launch extent"),
+        )
+    })?;
+    let entry = entry.replace('T', t);
+    let mut args = vec![
+        ids.arg(),
+        codes.arg(),
+        scale.arg(),
+        y.arg(),
+        stated(op, rows)?.arg(),
+        stated(op, heads)?.arg(),
+        stated(op, width)?.arg(),
+        stated(op, vocab)?.arg(),
+        ctx.stage(),
+    ];
+    if let Some(tabled) = row_tables {
+        let (codes_at, exps_at, block_rows, hits) = match tabled {
+            Some((at_codes, at_exps)) => {
+                if at_codes.block_rows != at_exps.block_rows {
+                    return Err(refuse(
+                        op,
+                        format!(
+                            "its codes stream {} rows a block and its exponents {}; one block \
+                             holds both",
+                            at_codes.block_rows, at_exps.block_rows
+                        ),
+                    ));
+                }
+                let hits = if at_codes.hits != 0 {
+                    at_codes.hits
+                } else {
+                    at_exps.hits
+                };
+                (
+                    at_codes.table,
+                    at_exps.table,
+                    nonzero(op, "a row table's rows a block", at_codes.block_rows)?,
+                    hits,
+                )
+            }
+            None => (0, 0, 1, 0),
+        };
+        args.push(crate::kernels_cuda::jit::ArgValue::Ptr(codes_at));
+        args.push(crate::kernels_cuda::jit::ArgValue::Ptr(exps_at));
+        args.push(stated(op, block_rows)?.arg());
+        args.push(crate::kernels_cuda::jit::ArgValue::Ptr(hits));
+    }
+    ctx.fire(
+        op,
+        Fire::at(kernel(FILE, &format!("::pie::gather::{entry}")))
+            .apply(Launch::flat(lanes, BLOCK)),
+        &args,
+    )
+}
+
+/// `y[r, h * width ..]` is `codes[ids[r, h]] · scale`: `codes` the `[vocab,
+/// width]` table bound as bytes, `scale` its one f32 bound as four bytes.
+pub fn embed_concat_e4m3(
+    ctx: &Ctx,
+    ids: Tensor,
+    codes: Tensor,
+    scale: Tensor,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    let (heads, width) = head_width(OP, ids, y)?;
+    let held = u64::from(codes.rows) * u64::from(codes.width);
+    if held != u64::from(vocab) * u64::from(width) || scale.rows * scale.width != 4 {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {held}-byte table under a {}-byte scale is not [{vocab} x {width}] e4m3 \
+                 under one f32",
+                scale.rows * scale.width
+            ),
+        ));
+    }
+    // Sixteen codes a thread where every row is whole 16-byte runs of an
+    // aligned table: the same widening in a sixteenth of the requests.
+    let (entry, per, row_tables) = if width.is_multiple_of(16) && codes.ptr.is_multiple_of(16) {
+        ("embed_concat_e4m3_vec16<T, false>", width / 16, Some(None))
+    } else {
+        ("embed_concat_e4m3<T>", width, None)
+    };
+    gather(
+        ctx,
+        OP,
+        entry,
+        ids,
+        codes,
+        scale,
+        vocab,
+        (heads, width, per),
+        row_tables,
+        y,
+    )
+}
+
+/// `y[r, h * width ..]` is `codes[ids[r, h]]` under its row's exponents:
+/// `codes` the `[vocab, width]` MXFP8 table's e4m3 codes, `exps` its
+/// `[vocab, width / 32]` ue8m0 exponents. When `rows` names the weight
+/// cache's row tables for `codes` and `exps`, each block is read through
+/// them and hits are counted a block.
+pub fn embed_concat_mxfp8(
+    ctx: &Ctx,
+    ids: Tensor,
+    codes: Tensor,
+    exps: Tensor,
+    rows: Option<(RowTable, RowTable)>,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    let (heads, width) = head_width(OP, ids, y)?;
+    if !width.is_multiple_of(32) || (rows.is_none() && !codes.ptr.is_multiple_of(16)) {
+        return Err(refuse(
+            OP,
+            format!("an MXFP8 row is whole 32-wide blocks on 16-byte runs, not {width} wide"),
+        ));
+    }
+    let held = u64::from(codes.rows) * u64::from(codes.width);
+    let scales = u64::from(exps.rows) * u64::from(exps.width);
+    if held != u64::from(vocab) * u64::from(width) || scales != held / 32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "{held} codes under {scales} exponents are not a [{vocab} x {width}] MXFP8 table"
+            ),
+        ));
+    }
+    let entry = "embed_concat_e4m3_vec16<T, true>";
+    gather(
+        ctx,
+        OP,
+        entry,
+        ids,
+        codes,
+        exps,
+        vocab,
+        (heads, width, width / 16),
+        Some(rows),
+        y,
+    )
+}
+
+const WARP: u32 = 32;
+
+const MAX_BLOCK: u32 = 1024;
+
+#[allow(clippy::too_many_arguments)]
+pub fn embed_weighted(
+    ctx: &Ctx,
+    ids: Tensor,
+    weights: Tensor,
+    table: Tensor,
+    expert_table: crate::kernels_cuda::linear::moe::ExpertTable,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    debug_assert_eq!(
+        y.dtype, table.dtype,
+        "`{OP}` gathers into the table's element"
+    );
+
+    if ids.dtype != Dtype::I32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "the taps this gather is handed are {:?}, and it reads i32 rows",
+                ids.dtype
+            ),
+        ));
+    }
+    if weights.dtype != Dtype::F32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "the interpolation weights are {:?}, and this gather reads f32 — they are the \
+                 preprocessor's arithmetic and not the activation's",
+                weights.dtype
+            ),
+        ));
+    }
+    if ids.rows != weights.rows || ids.width != weights.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "{} x {} taps and {} x {} weights; every tap is weighted and every weight taps",
+                ids.rows, ids.width, weights.rows, weights.width
+            ),
+        ));
+    }
+    if ids.rows != y.rows {
+        return Err(refuse(
+            OP,
+            format!(
+                "{} rows of taps land {} rows; a gather answers one row per index row",
+                ids.rows, y.rows
+            ),
+        ));
+    }
+    let taps = stated(OP, nonzero(OP, "the taps per row", ids.width)?)?;
+    let vocab = stated(OP, nonzero(OP, "the table's row count", vocab)?)?;
+    let hidden = stated(OP, nonzero(OP, "the gathered row's width", y.width)?)?;
+    let rows = nonzero(OP, "rows", y.rows)?;
+    let threads = y
+        .width
+        .div_ceil(WARP)
+        .max(1)
+        .saturating_mul(WARP)
+        .min(MAX_BLOCK);
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, &format!("::pie::gather::embed_weighted<{t}>")))
+            .apply(Launch::per_row(rows, threads)),
+        &[
+            ids.arg(),
+            weights.arg(),
+            table.arg(),
+            y.arg(),
+            hidden.arg(),
+            vocab.arg(),
+            taps.arg(),
+            ctx.stage(),
+            crate::kernels_cuda::ArgValue::Ptr(expert_table.at()),
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::affine_band_group;
+
+    #[test]
+    fn a_tp2_vocab_band_groups_its_half_of_the_table() {
+        assert_eq!(affine_band_group(262_144, 262_144, 5376, 84), Some(64));
+        assert_eq!(affine_band_group(262_144, 131_072, 5376, 84), Some(64));
+        assert_eq!(affine_band_group(262_144, 100_000, 5376, 84), None);
+        assert_eq!(affine_band_group(262_144, 131_072, 5376, 0), None);
+    }
+
+    /// `embed_concat_mxfp8` through scattered per-block row tables matches the
+    /// contiguous table bit-for-bit and counts one hit per `(row, head)` gather.
+    #[cfg(all(feature = "cuda", feature = "device"))]
+    #[test]
+    fn mxfp8_row_tabled_gather_matches_contiguous_and_counts_hits() {
+        use crate::device::{Buffer, Context};
+        use crate::kernels_cuda::linear::moe::RowTable;
+        use crate::kernels_cuda::tensor::Tensor;
+        use dtype::Dtype;
+
+        if !crate::device::present() {
+            return;
+        }
+        let dev = Context::bind(0, None).expect("cuda device 0");
+        const VOCAB: usize = 12;
+        const BLOCK_ROWS: usize = 4;
+        const BLOCKS: usize = VOCAB / BLOCK_ROWS;
+        const WIDTH: usize = 64;
+        const EXP_W: usize = WIDTH / 32;
+        const TOKENS: usize = 3;
+        const HEADS: usize = 4;
+
+        let mut codes_host = vec![0u8; VOCAB * WIDTH];
+        for (i, b) in codes_host.iter_mut().enumerate() {
+            // Avoid e4m3 NaN (0x7f / 0xff).
+            let v = ((i * 37 + 13) & 0x7e) as u8;
+            *b = if (i & 1) == 0 { v } else { v | 0x80 };
+        }
+        let mut exps_host = vec![0u8; VOCAB * EXP_W];
+        for (i, b) in exps_host.iter_mut().enumerate() {
+            *b = 120 + (i % 15) as u8;
+        }
+        // Include out-of-range ids (-1, VOCAB) to confirm zero-fill + no hit.
+        let ids_host: [i32; TOKENS * HEADS] = [0, 5, 11, -1, 4, 4, 7, 12, 1, 8, 9, 3];
+
+        let mut ids_buf = Buffer::zeroed(ids_host.len() * 4).unwrap();
+        let ids_bytes: Vec<u8> = ids_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ids_buf.write(0, &ids_bytes).unwrap();
+        let mut codes_buf = Buffer::zeroed(codes_host.len()).unwrap();
+        codes_buf.write(0, &codes_host).unwrap();
+        let mut exps_buf = Buffer::zeroed(exps_host.len()).unwrap();
+        exps_buf.write(0, &exps_host).unwrap();
+
+        // Scatter the 3 blocks into reversed order inside separate slots.
+        let slot_codes = BLOCK_ROWS * WIDTH;
+        let slot_exps = BLOCK_ROWS * EXP_W;
+        let slot_stride = (slot_codes + slot_exps).next_multiple_of(256);
+        let mut pool_buf = Buffer::zeroed(BLOCKS * slot_stride).unwrap();
+        let mut codes_ptrs = [0u64; BLOCKS];
+        let mut exps_ptrs = [0u64; BLOCKS];
+        for blk in 0..BLOCKS {
+            let slot = BLOCKS - 1 - blk;
+            let base = slot * slot_stride;
+            pool_buf
+                .write(
+                    base as u64,
+                    &codes_host[blk * slot_codes..(blk + 1) * slot_codes],
+                )
+                .unwrap();
+            pool_buf
+                .write(
+                    (base + slot_codes) as u64,
+                    &exps_host[blk * slot_exps..(blk + 1) * slot_exps],
+                )
+                .unwrap();
+            codes_ptrs[blk] = pool_buf.ptr() + base as u64;
+            exps_ptrs[blk] = pool_buf.ptr() + (base + slot_codes) as u64;
+        }
+        let mut codes_tbl = Buffer::zeroed(BLOCKS * 8).unwrap();
+        codes_tbl
+            .write(
+                0,
+                &codes_ptrs
+                    .iter()
+                    .flat_map(|p| p.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let mut exps_tbl = Buffer::zeroed(BLOCKS * 8).unwrap();
+        exps_tbl
+            .write(
+                0,
+                &exps_ptrs
+                    .iter()
+                    .flat_map(|p| p.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let hits_buf = Buffer::zeroed(BLOCKS * 4).unwrap();
+
+        let y_contig = Buffer::zeroed(TOKENS * HEADS * WIDTH * 2).unwrap();
+        let y_tabled = Buffer::zeroed(TOKENS * HEADS * WIDTH * 2).unwrap();
+
+        let ids_t = Tensor::new(ids_buf.ptr(), TOKENS as u32, HEADS as u32, Dtype::I32);
+        let codes_t = Tensor::new(codes_buf.ptr(), VOCAB as u32, WIDTH as u32, Dtype::E4m3);
+        let exps_t = Tensor::new(exps_buf.ptr(), VOCAB as u32, EXP_W as u32, Dtype::E8m0);
+        let mut yc_t = Tensor::new(
+            y_contig.ptr(),
+            TOKENS as u32,
+            (HEADS * WIDTH) as u32,
+            Dtype::Bf16,
+        );
+        let mut yt_t = Tensor::new(
+            y_tabled.ptr(),
+            TOKENS as u32,
+            (HEADS * WIDTH) as u32,
+            Dtype::Bf16,
+        );
+
+        super::embed_concat_mxfp8(
+            dev.ctx(),
+            ids_t,
+            codes_t,
+            exps_t,
+            None,
+            VOCAB as u32,
+            &mut yc_t,
+        )
+        .expect("contiguous mxfp8 gather");
+        let rt_codes =
+            RowTable::located(codes_tbl.ptr(), BLOCK_ROWS as u32).counting(hits_buf.ptr());
+        let rt_exps = RowTable::located(exps_tbl.ptr(), BLOCK_ROWS as u32);
+        super::embed_concat_mxfp8(
+            dev.ctx(),
+            ids_t,
+            codes_t,
+            exps_t,
+            Some((rt_codes, rt_exps)),
+            VOCAB as u32,
+            &mut yt_t,
+        )
+        .expect("tabled mxfp8 gather");
+        dev.synchronize().expect("sync");
+
+        let mut out_c = vec![0u8; TOKENS * HEADS * WIDTH * 2];
+        let mut out_t = vec![0u8; TOKENS * HEADS * WIDTH * 2];
+        y_contig.read(0, &mut out_c).unwrap();
+        y_tabled.read(0, &mut out_t).unwrap();
+        assert_eq!(
+            out_c, out_t,
+            "row-tabled mxfp8 gather must match contiguous bit-for-bit"
+        );
+
+        let mut hits_bytes = [0u8; BLOCKS * 4];
+        hits_buf.read(0, &mut hits_bytes).unwrap();
+        let hits: Vec<u32> = hits_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // Valid ids: block 0 has {0, 1, 3} -> 3; block 1 has {5, 4, 4, 7} -> 4; block 2 has {11, 8, 9} -> 3.
+        assert_eq!(hits, vec![3, 4, 3], "per-block hit counts");
+    }
+}

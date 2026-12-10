@@ -1,4 +1,4 @@
-//! The widths and constants wan_2's package declares.
+//! The widths and constants wan2's package declares.
 
 pub const PATCH_T: u32 = 1;
 pub const PATCH_H: u32 = 2;

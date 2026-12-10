@@ -96,39 +96,6 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
-    /// A gated linear unit: `act(gate) · up` over `[gate | up]` rows
-    /// (`packed`, `intermediate` columns of each) or two planes (`gate`,
-    /// `up`, `intermediate` wide), clamped at `limit` where stated, each row
-    /// times its route's f32 weight before it rounds where `weights` is given
-    /// (an expert scaling its activations before its down leg quantizes).
-    Glu {
-        #[input]
-        packed: Option<ValueId>,
-        #[input]
-        gate: Option<ValueId>,
-        #[input]
-        up: Option<ValueId>,
-        #[input(F32)]
-        weights: Option<ValueId>,
-        intermediate: u32,
-        act: GluAct,
-        limit: Option<f32>,
-        #[output]
-        y: ValueId,
-    },
-    GeluTanh {
-        #[input]
-        x: ValueId,
-        #[output]
-        y: ValueId,
-    },
-    /// `relu(x)^2` (Nemotron-H's ungated experts).
-    Relu2 {
-        #[input]
-        x: ValueId,
-        #[output]
-        y: ValueId,
-    },
     RelBias {
         #[input]
         x: ValueId,
@@ -187,7 +154,7 @@ pub enum Linear {
     /// their planes), whose routes are quantized as `quant` states first
     /// where it does, each under its expert's `input_scales` when the format
     /// has a static global.
-    MoeSelect {
+    IndexedMatmul {
         #[input]
         x: ValueId,
         #[input]
@@ -206,7 +173,7 @@ pub enum Linear {
     /// Each token's routed rows summed in f32, each times its f32 `weights`
     /// where given (else already weighted), plus its `shared` row where
     /// given, rounded once.
-    MoeCombine {
+    WeightedSum {
         #[input]
         routed: ValueId,
         #[input(F32)]
@@ -216,40 +183,19 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
-    MoeBiasSum {
+    /// Batched head-wise contraction (`ops.einsum` with non-empty batch axis `B`):
+    /// `y[t, h, n] = sum_k act[t, h, k] * w[h, n, k]` (`w_transposed = true`) or
+    /// `sum_k act[t, h, k] * w[h, k, n]` (`w_transposed = false`). Shards via `Rule::Heads`.
+    BatchedMatmul {
         #[input]
-        x: ValueId,
+        act: ValueId,
         #[input]
-        bias: ValueId,
-        #[input(I32)]
-        routes: ValueId,
-        #[input(F32)]
-        weights: ValueId,
+        w: ValueId,
+        heads: u32,
+        k: u32,
+        n: u32,
+        w_transposed: bool,
         #[output]
         y: ValueId,
-    },
-    MoeSigmoidGateAdd {
-        #[input]
-        routed: ValueId,
-        #[input]
-        shared: ValueId,
-        #[input]
-        gate: ValueId,
-        #[output]
-        y: ValueId,
-    },
-    LoraCorrect {
-        #[input]
-        x: ValueId,
-        #[input]
-        bank_a: ValueId,
-        #[input]
-        bank_b: ValueId,
-        #[input(I32)]
-        routes: ValueId,
-        #[input]
-        y: ValueId,
-        #[output(alias = y)]
-        y_out: ValueId,
     },
 }

@@ -3,17 +3,17 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
-use controller_api::WorkerStatus;
+use fabric::control::WorkerStatus;
+use fabric::gateway::{
+    Accepted, Control, GatewayInbound, GatewayInboundServerChannel, LINK_MAX_FRAME_BYTES, Request,
+    Tokens, WorkerControlClient, accept_gateway_link, dispatch_codec,
+};
 use futures::StreamExt;
 use ids::{ReqId, WorkerId};
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
 use tokio::net::ToSocketAddrs;
 use tokio::sync::watch;
-use worker_api::{
-    Accepted, Control, GatewayInbound, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControlClient,
-    accept_gateway_link, dispatch_codec,
-};
 
 use crate::session::Sessions;
 
@@ -56,7 +56,8 @@ struct RegistryInner {
     /// Where reports from the workers that link only here (pools) go: the
     /// controller's directory. None: no controller, and they go nowhere.
     sink: Option<Arc<dyn crate::controller::DirectorySink>>,
-    directory: watch::Receiver<controller_api::DirectoryView>,
+    directory: watch::Receiver<fabric::control::DirectoryView>,
+    routing: watch::Receiver<fabric::control::RoutingTable>,
     /// The workers whose reports came through this gateway.
     relayed: std::sync::Mutex<HashSet<WorkerId>>,
 }
@@ -64,14 +65,24 @@ struct RegistryInner {
 impl WorkerRegistry {
     /// A registry that reads an empty directory and passes no report on.
     pub fn new() -> Self {
-        Self::with_directory(None, watch::channel(Default::default()).1)
+        Self::with_directory(
+            None,
+            watch::channel(Default::default()).1,
+            watch::channel(fabric::control::RoutingTable {
+                epoch: 0,
+                workers: Vec::new(),
+                author: None,
+            })
+            .1,
+        )
     }
 
     /// A registry that reads the controller's directory from `directory`
     /// and passes the reports of workers that link only here to `sink`.
     pub(crate) fn with_directory(
         sink: Option<Arc<dyn crate::controller::DirectorySink>>,
-        directory: watch::Receiver<controller_api::DirectoryView>,
+        directory: watch::Receiver<fabric::control::DirectoryView>,
+        routing: watch::Receiver<fabric::control::RoutingTable>,
     ) -> Self {
         let (connected_tx, _rx) = watch::channel(Arc::new(HashSet::new()));
         Self {
@@ -80,6 +91,7 @@ impl WorkerRegistry {
                 connected_tx,
                 sink,
                 directory,
+                routing,
                 relayed: Default::default(),
             }),
         }
@@ -138,6 +150,23 @@ impl WorkerRegistry {
             tokio::spawn(async move {
                 if let Err(error) = sink.forget_state(id).await {
                     tracing::warn!(worker = %id, error = %format!("{error:#}"), "the controller did not hear a pool go");
+                }
+            });
+        }
+        // If the disconnected worker belongs to a coupled `--ep` group, notify
+        // the controller immediately so the entire `EpGroup` is withdrawn
+        // atomically without waiting for heartbeat timeout.
+        let is_ep_member = self
+            .inner
+            .routing
+            .borrow()
+            .workers
+            .iter()
+            .any(|w| w.id == id && w.ep_group.is_some());
+        if is_ep_member && let Some(sink) = self.inner.sink.clone() {
+            tokio::spawn(async move {
+                if let Err(error) = sink.deregister_worker(id).await {
+                    tracing::warn!(worker = %id, error = %format!("{error:#}"), "failed to deregister dropped EP rank on controller");
                 }
             });
         }
@@ -228,6 +257,38 @@ pub async fn serve(
     Ok(WorkerServer { bound, task })
 }
 
+/// Attaches an in-process worker link to this gateway's sessions and worker
+/// registry using the exact same `InboundServer` + `BaseChannel` lifecycle as
+/// TCP dial-in links.
+pub fn attach_inproc(
+    sessions: Sessions,
+    registry: WorkerRegistry,
+    server_half: GatewayInboundServerChannel,
+    wc_client: WorkerControlClient,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let conn_state = Arc::new(ConnState {
+            client: wc_client,
+            worker_id: Mutex::new(None),
+        });
+        let server = InboundServer {
+            sessions,
+            registry: registry.clone(),
+            conn: conn_state.clone(),
+        };
+        BaseChannel::with_defaults(server_half)
+            .execute(server.serve())
+            .for_each_concurrent(None, |req| async move {
+                tokio::spawn(req);
+            })
+            .await;
+        if let Some(id) = *conn_state.worker_id.lock().unwrap() {
+            registry.remove(id);
+            tracing::info!(worker = %id, "in-proc worker link closed; evicted from registry");
+        }
+    })
+}
+
 struct ConnState {
     client: WorkerControlClient,
     worker_id: Mutex<Option<WorkerId>>,
@@ -257,6 +318,16 @@ impl GatewayInbound for InboundServer {
         self.sessions.feed_from(req_id, chunk, from).await
     }
 
+    async fn push_tokens_batch(
+        self,
+        _: tarpc::context::Context,
+        req_id: ReqId,
+        chunks: Vec<Tokens>,
+    ) -> Control {
+        let from = *self.conn.worker_id.lock().unwrap();
+        self.sessions.feed_batch_from(req_id, chunks, from).await
+    }
+
     async fn report(self, _: tarpc::context::Context, worker_id: WorkerId, status: WorkerStatus) {
         tracing::trace!(
             worker = %worker_id,
@@ -278,7 +349,7 @@ impl GatewayInbound for InboundServer {
         self,
         _: tarpc::context::Context,
         worker_id: WorkerId,
-        report: worker_api::StateReport,
+        report: fabric::gateway::StateReport,
     ) {
         // Only a worker that links to no controller (a pool) reports here.
         self.registry

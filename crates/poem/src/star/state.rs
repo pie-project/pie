@@ -77,27 +77,33 @@ impl<'v> StarlarkValue<'v> for TokensAxis {
 
 /// A block-scaled row format a per-token state's rows are stored in: the
 /// dtype of a state whose every row is one such row, a u8 plane of its
-/// bytes (`kv_rows.v4`).
+/// bytes (`kv_rows.fp8_mla576`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ProvidesStaticType, NoSerialize, Allocative)]
 pub enum RowFormat {
-    /// V4's rows: 512 dims in 584 bytes.
-    V4,
+    /// FlashMLA `fp8_ds_mla` rows: 512 dims in 584 bytes.
+    Fp8Mla576,
     /// MXFP8 rows: 512 dims in 528 bytes.
     Mx8,
-    /// V4.1's compressed rows: 512 dims in 288 bytes.
+    /// NVFP4 compressed rows: 512 dims in 288 bytes.
     Nv4,
-    /// V4.1's FP4 index keys: 128 dims in 68 bytes.
+    /// FP4 index keys: 128 dims in 68 bytes.
     Fp4Keys,
-    /// vLLM's standard fp8 rows: a byte a dim, of any width.
+    /// Standard FP8 rows: a byte a dim, of any width.
     Fp8,
 }
 
 impl RowFormat {
-    const ALL: [RowFormat; 5] = [Self::V4, Self::Mx8, Self::Nv4, Self::Fp4Keys, Self::Fp8];
+    const ALL: [RowFormat; 5] = [
+        Self::Fp8Mla576,
+        Self::Mx8,
+        Self::Nv4,
+        Self::Fp4Keys,
+        Self::Fp8,
+    ];
 
     fn word(self) -> &'static str {
         match self {
-            Self::V4 => "v4",
+            Self::Fp8Mla576 => "fp8_mla576",
             Self::Mx8 => "mx8",
             Self::Nv4 => "nv4",
             Self::Fp4Keys => "fp4_keys",
@@ -108,7 +114,7 @@ impl RowFormat {
     /// The dims a row encodes, where the format fixes them.
     fn dims(self) -> Option<u64> {
         match self {
-            Self::V4 | Self::Mx8 | Self::Nv4 => Some(512),
+            Self::Fp8Mla576 | Self::Mx8 | Self::Nv4 => Some(512),
             Self::Fp4Keys => Some(128),
             Self::Fp8 => None,
         }
@@ -117,7 +123,7 @@ impl RowFormat {
     /// The format of a row of `dims`.
     fn rows(self, dims: u64) -> anyhow::Result<poem_ir::KvRows> {
         Ok(match self {
-            Self::V4 => poem_ir::KvRows::V4,
+            Self::Fp8Mla576 => poem_ir::KvRows::Fp8Mla576,
             Self::Mx8 => poem_ir::KvRows::Mx8,
             Self::Nv4 => poem_ir::KvRows::Nv4,
             Self::Fp4Keys => poem_ir::KvRows::Fp4Keys,
@@ -220,6 +226,7 @@ fn declare(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] shape: UnpackList<Star<'v>>,
         #[starlark(require = pos)] dtype: Star<'v>,
     ) -> anyhow::Result<StateValue> {
+        crate::star::module::require_declare("state")?;
         let (dtype, rows) = if let Some(d) = dtype.downcast_ref::<DtypeValue>() {
             (d.0, None)
         } else if let Some(r) = dtype.downcast_ref::<RowFormat>() {
@@ -315,6 +322,8 @@ pub(crate) fn declared(m: Star<'_>) -> Vec<StateDecl> {
             if !out.iter().any(|o| o.name == s.0.name) {
                 out.push(s.0.clone());
             }
+        } else if let Some(m) = crate::star::module::Module::from_value(v) {
+            gather(m.state, out);
         } else if let Some(s) = StructRef::from_value(v) {
             s.iter().for_each(|(_, x)| gather(x, out));
         } else if let Some(l) = ListRef::from_value(v) {
@@ -458,12 +467,7 @@ fn feeds_heads(trace: &Trace) -> impl Fn(ValueId) -> bool + '_ {
                     Ok(n) => match &trace.nodes[n].op {
                         Operation::Attn(_)
                         | Operation::Ssm(
-                            Ssm::GatedDelta { .. }
-                            | Ssm::GatedDeltaChunked { .. }
-                            | Ssm::Kda { .. }
-                            | Ssm::KdaChunked { .. }
-                            | Ssm::Mamba2 { .. }
-                            | Ssm::Mamba2Chunked { .. },
+                            Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. },
                         ) => return true,
                         Operation::Linear(_) => {}
                         op => {
@@ -525,20 +529,12 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
     let feeds_heads = feeds_heads(trace);
     for node in &trace.nodes {
         match &node.op {
-            Operation::Attn(
-                Attn::Decode {
-                    cache,
-                    window,
-                    head_dim,
-                    ..
-                }
-                | Attn::Prefill {
-                    cache,
-                    window,
-                    head_dim,
-                    ..
-                },
-            ) => {
+            Operation::Attn(Attn::Paged {
+                cache,
+                window,
+                head_dim,
+                ..
+            }) => {
                 if let Some(i) = row(*cache) {
                     out[i].window(&name(i), *window)?;
                     out[i].head_dim(&name(i), *head_dim)?;
@@ -567,20 +563,12 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
                 }
             }
             // a latent attention reads its latent and rotated dims whole
-            Operation::Attn(
-                Attn::MlaDecode {
-                    cache,
-                    window,
-                    kv_lora_rank,
-                    ..
-                }
-                | Attn::MlaPrefill {
-                    cache,
-                    window,
-                    kv_lora_rank,
-                    ..
-                },
-            ) => {
+            Operation::Attn(Attn::MlaPaged {
+                cache,
+                window,
+                kv_lora_rank,
+                ..
+            }) => {
                 if let Some(i) = row(*cache) {
                     out[i].window(&name(i), *window)?;
                     out[i].latent(&name(i), *kv_lora_rank)?;
@@ -631,12 +619,7 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             }
             // a conv's state holds its taps by channel: where the channels
             // feed heads, the ranks cut them, its last axis
-            Operation::Ssm(
-                Ssm::CausalConv1d { state, y, .. }
-                | Ssm::CausalConv1dChunked { state, y, .. }
-                | Ssm::ShortConv { state, y, .. }
-                | Ssm::ShortConvChunked { state, y, .. },
-            ) => {
+            Operation::Ssm(Ssm::CausalConv1d { state, y, .. }) => {
                 if let Some(i) = row(*state)
                     && feeds_heads(*y)
                 {
@@ -646,12 +629,7 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             // a recurrence's state holds a slab a head: the ranks cut the
             // heads, its first axis
             Operation::Ssm(
-                Ssm::GatedDelta { state, .. }
-                | Ssm::GatedDeltaChunked { state, .. }
-                | Ssm::Kda { state, .. }
-                | Ssm::KdaChunked { state, .. }
-                | Ssm::Mamba2 { state, .. }
-                | Ssm::Mamba2Chunked { state, .. },
+                Ssm::GatedDelta { state, .. } | Ssm::Kda { state, .. } | Ssm::Mamba2 { state, .. },
             ) => {
                 if let Some(i) = row(*state) {
                     out[i].split(&name(i), Ok(0))?;
@@ -722,10 +700,6 @@ pub(crate) fn lowered(states: &[StateDecl], first: &Trace) -> anyhow::Result<Sta
         });
         match like {
             Some(j) => read[i] = read[j].clone(),
-            // a deployment cut to a depth reads none of the layers past it
-            None if crate::star::forward::DEPTH
-                .with(std::cell::Cell::get)
-                .is_some() => {}
             None => anyhow::bail!(
                 "no attention reads the per-token state `{}`, nor one of its shape, so the \
                  width of its heads is unknown",

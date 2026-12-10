@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use poem::Join;
 use poem_ir::{
     Def, Dim, Elemwise, Gather, Linear, Node, Operands, Operation, Param, ParamLayout,
-    ParamPlacement, ParamSource, Shard, Trace, Ty, ValueDecl, ValueId,
+    ParamPlacement, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 /// The joins [`pack`] makes of `trace`, in the order it makes them.
@@ -92,10 +92,10 @@ pub fn pack_as(trace: Trace, shape: &[Param]) -> Trace {
 #[must_use]
 pub fn shape(trace: &Trace) -> Vec<Param> {
     let mut params = trace.params.clone();
-    if params.iter().any(|p| p.shard == Shard::Inferred) {
+    if params.iter().any(|p| p.shard == Split::Inferred) {
         let cuts = crate::shard::infer::infer(trace);
         for (param, cut) in params.iter_mut().zip(cuts) {
-            if param.shard == Shard::Inferred {
+            if param.shard == Split::Inferred {
                 param.shard = cut;
             }
         }
@@ -107,7 +107,7 @@ pub fn shape(trace: &Trace) -> Vec<Param> {
 #[derive(Debug)]
 enum Form {
     /// Read by one gated unit as its gate (the first) and its up.
-    Glu { at: usize },
+    Glu,
     /// Read side by side, in the legs' order, by one concat (node `at`):
     /// the joined result is what it makes.
     Concat { at: usize },
@@ -173,24 +173,31 @@ fn leg(param: &Param) -> bool {
 /// A checkpoint weight on the device in its natural order, its dataflow
 /// cutting it along `along` (a routed bank's rows are its axis 1).
 fn leg_along(param: &Param, along: u32) -> bool {
-    param.source == ParamSource::Checkpoint
-        && param.placement == ParamPlacement::Device
+    param.placement == ParamPlacement::Device
         && param.layout == ParamLayout::Natural
         && param.experts.is_none()
-        && matches!(&param.shard, Shard::Cut { axis, .. } if *axis == along)
+        && matches!(&param.shard, Split::Cut { axis, .. } if *axis == along)
 }
 
 /// Whether the ranks cut `param`, or hold it whole where the count of
 /// them cannot split what its dataflow cuts: legs join only with legs held
 /// alike.
 fn cut(param: &Param) -> bool {
-    matches!(param.shard, Shard::Cut { .. })
+    matches!(param.shard, Split::Cut { .. })
+}
+
+/// The axis the ranks cut `param` along, if they cut it.
+fn cut_along(param: &Param) -> Option<u32> {
+    match param.shard {
+        Split::Cut { axis, .. } => Some(axis),
+        _ => None,
+    }
 }
 
 /// The segments `param`'s cut holds.
 fn segments(param: &Param) -> usize {
     match &param.shard {
-        Shard::Cut { segments, .. } => segments.len(),
+        Split::Cut { segments, .. } => segments.len(),
         _ => 0,
     }
 }
@@ -199,7 +206,7 @@ fn segments(param: &Param) -> usize {
 /// join only with legs that do (a joined cut either holds each segment's
 /// heads whole or cuts every segment evenly).
 fn headed(param: &Param) -> bool {
-    matches!(&param.shard, Shard::Cut { heads, .. } if !heads.is_empty())
+    matches!(&param.shard, Split::Cut { heads, .. } if !heads.is_empty())
 }
 
 /// The planes stored beside the param named `name` (`name.scales`, ...),
@@ -229,19 +236,17 @@ fn biased(trace: &Trace, shape: &[Param], read: &[u32], y: ValueId) -> Option<Bi
     if read[y.0 as usize] != 1 {
         return None;
     }
-    trace.nodes.iter().enumerate().find_map(|(at, node)| {
-        let Operation::Elemwise(Elemwise::AddBias { bias, out, out_out }) = &node.op else {
-            return None;
-        };
-        if *out != y {
+    (0..trace.nodes.len().saturating_sub(2)).find_map(|at| {
+        let (bias, out, out_out) = poem_ir::decode_add_bias(&trace.nodes[at..at + 3])?;
+        if out != y {
             return None;
         }
-        let param = weight_param(trace, *bias)?;
+        let param = weight_param(trace, bias)?;
         leg(&shape[param as usize]).then_some(Biased {
             at,
             param,
-            bias: *bias,
-            out: *out_out,
+            bias,
+            out: out_out,
         })
     })
 }
@@ -273,28 +278,25 @@ fn subgroups(
         (legs.len() >= 2 && distinct.len() == legs.len() && legs.iter().all(|i| left.contains(i)))
             .then_some(legs)
     };
-    for (at, node) in trace.nodes.iter().enumerate() {
-        match &node.op {
-            Operation::Linear(Linear::Glu {
-                packed: None,
-                gate: Some(g),
-                up: Some(u),
-                ..
-            }) if read[g.0 as usize] == 1 && read[u.0 as usize] == 1 => {
-                if let Some(legs) = take(&left, &[*g, *u]) {
-                    left.retain(|i| !legs.contains(i));
-                    out.push((legs, Form::Glu { at }));
-                }
+    for at in 0..trace.nodes.len() {
+        if let Some((_, m)) = poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)
+            && m.packed.is_none()
+            && let (Some(g), Some(u)) = (m.gate, m.up)
+            && read[g.0 as usize] == 1
+            && read[u.0 as usize] == 1
+        {
+            if let Some(legs) = take(&left, &[g, u]) {
+                left.retain(|i| !legs.contains(i));
+                out.push((legs, Form::Glu));
             }
-            Operation::Gather(Gather::ConcatCols { xs, .. })
-                if xs.iter().all(|x| read[x.0 as usize] == 1) =>
-            {
-                if let Some(legs) = take(&left, xs) {
-                    left.retain(|i| !legs.contains(i));
-                    out.push((legs, Form::Concat { at }));
-                }
-            }
-            _ => {}
+            continue;
+        }
+        if let Operation::Gather(Gather::ConcatCols { xs, .. }) = &trace.nodes[at].op
+            && xs.iter().all(|x| read[x.0 as usize] == 1)
+            && let Some(legs) = take(&left, xs)
+        {
+            left.retain(|i| !legs.contains(i));
+            out.push((legs, Form::Concat { at }));
         }
     }
     // Every leg left, when one cuts by more than one segment, is one
@@ -383,13 +385,12 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
             )
         });
         let key = format!(
-            "{}|{quant:?}|{:?}|{:?}|{}|{planes:?}|{:?}|{:?}|{:?}|{}|{bias:?}",
+            "{}|{quant:?}|{:?}|{:?}|{}|{planes:?}|{:?}|{:?}|{}|{bias:?}",
             act.0,
             param.dtype,
             &param.shape[1..],
             scales.is_some(),
             node.guard,
-            node.layer,
             rows_of(&trace.values[y.0 as usize].ty),
             cut(param),
         );
@@ -400,7 +401,7 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
     // (a gate's and an up's), joined along the banks' rows, each one's bias
     // (a bank of rows an expert) with it.
     for (at, node) in trace.nodes.iter().enumerate() {
-        let Operation::Linear(Linear::MoeSelect {
+        let Operation::Linear(Linear::IndexedMatmul {
             x,
             bank,
             bias,
@@ -449,14 +450,13 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
         let mut rest = param.shape.clone();
         rest.remove(1);
         let key = format!(
-            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{:?}|{}|{bias:?}",
+            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{:?}|{bias:?}",
             x.0,
             routes.0,
             param.dtype,
             node.guard,
-            node.layer,
             rows_of(&trace.values[y.0 as usize].ty),
-            cut(param),
+            cut_along(param),
         );
         keyed.entry(key).or_default().push(at);
     }
@@ -468,22 +468,25 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
         }
         let selects = matches!(
             trace.nodes[nodes[0]].op,
-            Operation::Linear(Linear::MoeSelect { .. })
+            Operation::Linear(Linear::IndexedMatmul { .. })
         );
         if selects {
             let at = |i: usize| match &trace.nodes[nodes[i]].op {
-                Operation::Linear(Linear::MoeSelect { bank, bias, y, .. }) => (*bank, *bias, *y),
+                Operation::Linear(Linear::IndexedMatmul { bank, bias, y, .. }) => {
+                    (*bank, *bias, *y)
+                }
                 _ => unreachable!("grouped nodes are selects"),
             };
             if nodes.len() != 2 {
                 continue;
             }
             let ((gate_bank, gate_bias, gate), (up_bank, up_bias, up)) = (at(0), at(1));
-            let glu = trace.nodes.iter().position(|n| {
-                matches!(&n.op, Operation::Linear(Linear::Glu { packed: None, gate: Some(g), up: Some(u), .. })
-                    if *g == gate && *u == up)
+            let glu = (0..trace.nodes.len()).find(|&at| {
+                poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values).is_some_and(
+                    |(_, m)| m.packed.is_none() && m.gate == Some(gate) && m.up == Some(up),
+                )
             });
-            let Some(glu) = glu.filter(|_| read[gate.0 as usize] == 1 && read[up.0 as usize] == 1)
+            let Some(_) = glu.filter(|_| read[gate.0 as usize] == 1 && read[up.0 as usize] == 1)
             else {
                 continue;
             };
@@ -523,7 +526,7 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
                     .collect(),
                 params: params.to_vec(),
                 nodes,
-                form: Form::Glu { at: glu },
+                form: Form::Glu,
                 axis: 1,
             });
             continue;
@@ -642,7 +645,7 @@ fn consistent(trace: &Trace, groups: Vec<Group>) -> Vec<Group> {
     let sites_of = |g: &Group| -> BTreeSet<usize> {
         let mut sites: BTreeSet<usize> = g.nodes.iter().copied().collect();
         if let Some(b) = &g.biases {
-            sites.extend(b.iter().map(|b| b.at));
+            sites.extend(b.iter().flat_map(|b| [b.at, b.at + 1, b.at + 2]));
         }
         sites
     };
@@ -672,12 +675,13 @@ fn consistent(trace: &Trace, groups: Vec<Group>) -> Vec<Group> {
 }
 
 /// `legs` joined along their rows under `name`: each one's cut a segment of
-/// the joined one's, with its heads; legs every rank holds whole, whole. A
+/// the joined one's, with its heads; legs every rank holds whole, whole, and
+/// legs cut across their rows (banks by their experts) cut as each is. A
 /// plane of the weights' `rank` or a row each of their `rows` joins so; one
 /// of neither (a scalar input scale) is the first leg's.
 fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64]) -> Param {
     let first = legs[0];
-    let Shard::Cut { .. } = first.shard else {
+    if cut_along(first).is_none_or(|along| along as usize != axis) {
         let mut shape = first.shape.clone();
         let along =
             |leg: &Param, i: usize| leg.shape.len() == rank || leg.shape.get(axis) == rows.get(i);
@@ -689,12 +693,12 @@ fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64])
             shape,
             ..first.clone()
         };
-    };
+    }
     let mut segments = Vec::new();
     let mut heads = Vec::new();
     let mut rows = 0;
     for leg in legs {
-        if let Shard::Cut {
+        if let Split::Cut {
             segments: s,
             heads: h,
             ..
@@ -715,7 +719,7 @@ fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64])
     Param {
         name,
         shape,
-        shard: Shard::Cut {
+        shard: Split::Cut {
             axis: axis as u32,
             segments,
             heads,
@@ -838,7 +842,9 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
                 .nodes
                 .iter()
                 .map(|&at| match &trace.nodes[at].op {
-                    Operation::Linear(Linear::Matmul { y, .. } | Linear::MoeSelect { y, .. }) => *y,
+                    Operation::Linear(
+                        Linear::Matmul { y, .. } | Linear::IndexedMatmul { y, .. },
+                    ) => *y,
                     _ => unreachable!("grouped nodes are products"),
                 })
                 .collect(),
@@ -872,7 +878,7 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
             .iter()
             .map(|&at| match &trace.nodes[at].op {
                 Operation::Linear(Linear::Matmul { w, scales, .. }) => (*w, *scales),
-                Operation::Linear(Linear::MoeSelect { bank, .. }) => (*bank, None),
+                Operation::Linear(Linear::IndexedMatmul { bank, .. }) => (*bank, None),
                 _ => unreachable!("grouped nodes are products"),
             })
             .collect();
@@ -917,7 +923,7 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
             }) => {
                 (*w, *scales, *out) = (legs[0].0, legs[0].1, y);
             }
-            Operation::Linear(Linear::MoeSelect {
+            Operation::Linear(Linear::IndexedMatmul {
                 bank, bias, y: out, ..
             }) => {
                 (*bank, *out) = (legs[0].0, y);
@@ -937,49 +943,56 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
         let mut extra = Vec::new();
         let y = match &group.biases {
             Some(biases) if selected_bias.is_none() => {
+                let f32_ty = match &y_ty {
+                    Ty::Tensor { shape, .. } => Ty::Tensor {
+                        shape: shape.clone(),
+                        dtype: poem_ir::Dtype::F32,
+                    },
+                    other => other.clone(),
+                };
+                let xf = fresh(&mut trace, f32_ty.clone());
+                let sum = fresh(&mut trace, f32_ty);
                 let z = fresh(&mut trace, y_ty.clone());
                 let rows: u64 = group.widths.iter().sum();
                 if let Ty::Tensor { shape, .. } = &mut trace.values[biases[0].bias.0 as usize].ty {
                     shape[0] = Dim::Const(rows);
                 }
                 for b in biases {
-                    drop.insert(b.at);
+                    drop.extend([b.at, b.at + 1, b.at + 2]);
                 }
                 let node = &trace.nodes[first];
+                let guard = node.guard.clone();
                 extra.push(Node {
-                    op: Operation::Elemwise(Elemwise::AddBias {
-                        bias: biases[0].bias,
-                        out: y,
-                        out_out: z,
+                    op: Operation::Elemwise(Elemwise::Cast { x: y, y: xf }),
+                    guard: guard.clone(),
+                });
+                extra.push(Node {
+                    op: Operation::Elemwise(Elemwise::Binary {
+                        x: xf,
+                        y: biases[0].bias,
+                        op: poem_ir::BinaryOp::Add,
+                        z: sum,
                     }),
-                    guard: node.guard.clone(),
-                    layer: node.layer,
+                    guard: guard.clone(),
+                });
+                extra.push(Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x: sum, y: z }),
+                    guard,
                 });
                 z
             }
             _ => y,
         };
         match group.form {
-            Form::Glu { at } => {
-                if let Operation::Linear(Linear::Glu {
-                    packed, gate, up, ..
-                }) = &mut trace.nodes[at].op
-                {
-                    *packed = Some(y);
-                    *gate = None;
-                    *up = None;
-                }
+            Form::Glu | Form::Split => {
+                let guard = trace.nodes[first].guard.clone();
+                split(&mut trace, &mut extra, y, &group.widths, &ys, &guard);
             }
             Form::Concat { at } => {
                 if let Operation::Gather(Gather::ConcatCols { y: made, .. }) = &trace.nodes[at].op {
                     subst.insert(*made, y);
                 }
                 drop.insert(at);
-            }
-            Form::Split => {
-                let node = &trace.nodes[first];
-                let (guard, layer) = (node.guard.clone(), node.layer);
-                split(&mut trace, &mut extra, y, &group.widths, &ys, &guard, layer);
             }
         }
         after.insert(first, extra);
@@ -1016,23 +1029,18 @@ fn split(
     widths: &[u64],
     ys: &[ValueId],
     guard: &poem_ir::Guard,
-    layer: Option<u32>,
 ) {
     let width = |w: u64| u32::try_from(w).unwrap_or(u32::MAX);
     let op = match (widths, ys) {
-        ([q, kv, _], [a, b, c]) if widths[1] == widths[2] => Gather::SplitQkv {
-            packed: y,
-            q_width: width(*q),
-            kv_width: width(*kv),
-            q: *a,
-            k: *b,
-            v: *c,
-        },
-        ([left, _], [a, b]) => Gather::SplitRows {
+        ([q, kv, _], [a, b, c]) if widths[1] == widths[2] => Gather::SplitCols {
             x: y,
-            width: width(*left),
-            left: *a,
-            right: *b,
+            widths: vec![width(*q), width(*kv), width(*kv)],
+            outs: vec![*a, *b, *c],
+        },
+        ([left, right], [a, b]) => Gather::SplitCols {
+            x: y,
+            widths: vec![width(*left), width(*right)],
+            outs: vec![*a, *b],
         },
         _ => {
             let n = widths.len() - 1;
@@ -1056,22 +1064,19 @@ fn split(
                 ty,
             });
             extra.push(Node {
-                op: Operation::Gather(Gather::SplitRows {
+                op: Operation::Gather(Gather::SplitCols {
                     x: y,
-                    width: width(rest_width),
-                    left: rest,
-                    right: ys[n],
+                    widths: vec![width(rest_width), width(widths[n])],
+                    outs: vec![rest, ys[n]],
                 }),
                 guard: guard.clone(),
-                layer,
             });
-            return split(trace, extra, rest, &widths[..n], &ys[..n], guard, layer);
+            return split(trace, extra, rest, &widths[..n], &ys[..n], guard);
         }
     };
     extra.push(Node {
         op: Operation::Gather(op),
         guard: guard.clone(),
-        layer,
     });
 }
 

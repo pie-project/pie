@@ -11,6 +11,7 @@ use tokenizer::Tokenizer;
 
 static MODEL: crate::slot::Slot<Arc<Model>> = crate::slot::Slot::new();
 static PAD: crate::slot::Slot<Option<u32>> = crate::slot::Slot::new();
+static COVER_FINGERPRINT: crate::slot::Slot<String> = crate::slot::Slot::new();
 
 #[derive(Clone, Debug)]
 pub struct ModelMetadata {
@@ -53,6 +54,40 @@ fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
     })())
 }
 
+/// Whether `path` points to a standalone tokenizer file (as opposed to a `.zt`
+/// serving artifact that carries no embedded tokenizer).
+pub(crate) fn is_standalone_tokenizer_file(path: &Path) -> bool {
+    path.is_file()
+        && checkpoint::file::serve::stamp_of(path)
+            .ok()
+            .flatten()
+            .is_none()
+}
+
+/// Whether a model may boot without a tokenizer file: either its vocabulary is
+/// non-LLM (vision, ConvNet, audio codec/CTC, protein, time-series, diffusion:
+/// `vocab <= 2048`), its package declares no tokenizer contract, or it is a
+/// stamped `.zt` serving artifact whose source checkpoint carried no tokenizer.
+pub(crate) fn allows_absent_tokenizer(
+    deployment: &crate::catalog::Deployment,
+    tokenizer_path: &Path,
+) -> bool {
+    deployment.model.vocab <= 2048
+        || (deployment.markers().is_empty()
+            && deployment.model.tokenizer.pinned.is_empty()
+            && deployment.model.template.format == "raw"
+            && deployment.model.template.stop.is_empty())
+        || checkpoint::file::serve::stamp_of(tokenizer_path)
+            .ok()
+            .flatten()
+            .is_some()
+}
+
+pub(crate) fn deployment_allows_absent_tokenizer(model_id: &str, tokenizer_path: &Path) -> bool {
+    deployment_of(model_id, tokenizer_path)
+        .is_ok_and(|d| allows_absent_tokenizer(&d, tokenizer_path))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn register(
     name: String,
@@ -67,21 +102,37 @@ pub fn register(
     metadata: &ModelMetadata,
 ) -> Result<()> {
     let deployment = deployment_of(model_id, &tokenizer_path)?;
+    let absent_tokenizer =
+        metadata.tokenizer.is_none() && !is_standalone_tokenizer_file(&tokenizer_path);
     let tokenizer = match compiled_tokenizer(metadata) {
         Some(compiled) => compiled?,
+        None if is_standalone_tokenizer_file(&tokenizer_path) => {
+            Tokenizer::from_file(&tokenizer_path)?
+        }
+        None if allows_absent_tokenizer(&deployment, &tokenizer_path) => {
+            Tokenizer::from_vocab(&["</s>".into()])
+        }
         None => Tokenizer::from_file(&tokenizer_path)?,
     };
     let identity = identity_of(&deployment, metadata, &tokenizer_path)?;
     let tokenizer = Arc::new(tokenizer);
-    let contract = tokenizer::contract::Contract {
-        markers: deployment.markers(),
-        pinned: deployment.model.tokenizer.pinned.clone(),
+    let instruct = if absent_tokenizer && allows_absent_tokenizer(&deployment, &tokenizer_path) {
+        let mut raw = template_of(&deployment.model);
+        raw.format = "raw".into();
+        raw.stop = vec!["</s>".into()];
+        chat_template::build(&raw, tokenizer.clone())
+            .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))?
+    } else {
+        let contract = tokenizer::contract::Contract {
+            markers: deployment.markers(),
+            pinned: deployment.model.tokenizer.pinned.clone(),
+        };
+        contract
+            .verify(&tokenizer)
+            .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
+        chat_template::build(&template_of(&deployment.model), tokenizer.clone())
+            .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))?
     };
-    contract
-        .verify(&tokenizer)
-        .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
-    let instruct = chat_template::build(&template_of(&deployment.model), tokenizer.clone())
-        .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))?;
     let generative = deployment.try_generative().map_err(|why| {
         anyhow!("`{model_id}` states generative facts this runtime refuses: {why}")
     })?;
@@ -167,6 +218,14 @@ fn identity_of(
                 hasher.update(bytes);
             }
         }
+        None if is_standalone_tokenizer_file(tokenizer_path) => {
+            let bytes = std::fs::read(tokenizer_path)
+                .map_err(|e| anyhow!("read the tokenizer at {}: {e}", tokenizer_path.display()))?;
+            hasher.update(&bytes);
+        }
+        None if allows_absent_tokenizer(deployment, tokenizer_path) => {
+            hasher.update(b"none");
+        }
         None => {
             let bytes = std::fs::read(tokenizer_path)
                 .map_err(|e| anyhow!("read the tokenizer at {}: {e}", tokenizer_path.display()))?;
@@ -213,10 +272,23 @@ pub fn identity() -> Option<state::ModelIdentity> {
     MODEL.get().map(|m| m.identity.clone())
 }
 
+/// Records or updates the active engine `.piepack` / `Cover` fingerprint for
+/// this worker so [`state::NumericsClass::cover_fingerprint`] reflects live
+/// kernel schedules across bootstrap and step-boundary hot-swaps.
+pub fn set_cover_fingerprint(fingerprint: String) {
+    COVER_FINGERPRINT.replace(fingerprint);
+}
+
+/// Active `.piepack` / `Cover` fingerprint recorded at bootstrap (if any).
+pub fn cover_fingerprint() -> Option<String> {
+    COVER_FINGERPRINT.get()
+}
+
 /// Clears what [`register`] set, for [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     MODEL.clear();
     PAD.clear();
+    COVER_FINGERPRINT.clear();
     reload::reset();
 }
 
@@ -593,5 +665,24 @@ impl Model {
 
     pub fn eta_caps(&self) -> EtaCaps {
         self.eta_caps
+    }
+}
+
+#[cfg(test)]
+mod cover_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn set_cover_fingerprint_updates_after_hot_swap() {
+        COVER_FINGERPRINT.clear();
+        set_cover_fingerprint("fp-v1".to_string());
+        assert_eq!(cover_fingerprint().as_deref(), Some("fp-v1"));
+        set_cover_fingerprint("fp-v2".to_string());
+        assert_eq!(
+            cover_fingerprint().as_deref(),
+            Some("fp-v2"),
+            "hot-swap must overwrite COVER_FINGERPRINT"
+        );
+        COVER_FINGERPRINT.clear();
     }
 }

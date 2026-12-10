@@ -1,0 +1,12 @@
+api = 1
+
+[target]
+tier    = "sm_121"
+assumes = { cc = 121 }
+
+[kernel]
+gemv.bf16 = "narrow"
+mla.path  = "naive"
+# MXFP4 W4A8 2-TMA MoE select (`select_fp4_sm120.cu`), enabled across sm_12x.
+moe.mxfp4_w4a8_from = 256
+moe.mxfp4_w4a8_tma = true

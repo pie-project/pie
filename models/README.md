@@ -6,11 +6,11 @@ live in [`lib/`](lib) and are loaded as `//lib/…`.
 
 | Entry | Purpose |
 |---|---|
-| `MODELS`, `DEPLOYMENTS`, `PUBLISHED` | Model metadata (`template`, `tokenizer`, parts, drafters), deployments in import preference order, and published draft heads |
-| `layout(id, deploy)` | Weights and state: each field's path (`layers.3.q`) names its parameter in the trace and its tensor in the `.zt` artifact; `state(shape, dtype)` declares what the model remembers (a first axis of `tokens` is per-token kv, otherwise a fixed slab), named by its path (`layers.3.kv`) |
+| `MODELS`, `PUBLISHED` | Model metadata (`template`, `tokenizer`, parts, drafters, declarative `schema(...)` serving recipes), and published draft heads |
+| `declare(id, deploy)` | Weights (`linear`, `embed`, `expert_bank`, `weight`), composable `module(s, forward)` blocks, and `state(shape, dtype)` declarations; each field's path (`layers.3.attn.q`, `layers.3.attn.kv`) names its parameter/state in the trace |
 | `media(id, deploy)` | Image framing (`patch`, `block`, `mrope`, delimiters, `frame(h, w, budget)`) for vision models |
-| `forward(m, inputs)` | The traced forward pass; it hands each `state(...)` handle to the ops that read and write it |
-| `formats(m)` | Checkpoint format mappings onto the declared layout |
+| `forward(m, inputs)` | The traced forward pass; calls declared `module`s and hands each `state(...)` handle to the ops that read and write it |
+| `CHECKPOINTS` / `checkpoints(m)` | Declarative `checkpoint(...)` weight mappings from external formats (HuggingFace, ModelOpt, GGUF, diffusers) onto declared model paths |
 
 Deployments follow the naming convention
 `{id}[-{part}…][-{drafter}]-{weights…}-kv-{kv}[-yarn{f}][-tap.{key}][-tp{n}]`.
@@ -35,3 +35,40 @@ All packages are embedded at build time and seeded into `$PIE_HOME/models/` on
 startup. Unmodified files update automatically when the binary changes;
 hand-edited or newly added `.poem` files are preserved and served without
 rebuilding Pie.
+
+## Package naming
+
+1. **Flat namespace**: Do not group packages into modality/task subdirectories
+   (`llm/`, `vlm/`, `audio/`); express multimodality through package
+   declarations (`parts`, `generative`, etc.). Only `lib/` is a subdirectory
+   under `models/`.
+2. **Topology over marketing**: A package name identifies a shared
+   architecture lineage (`model`/`checkpoints`), not a model size or release
+   edition (which live in `SPECS` `id`s). Treat package names as stable keys
+   used by `.zt` artifact stamps and `$PIE_HOME/models/` seeding.
+3. **Grammar — `{family}{gen}[_{qualifier}].poem`** (lowercase `a-z`, `0-9`,
+   `_` only):
+   - **Tight binding (family + generation)**: Attach generation digits directly
+     with no `_`, `.`, or `v` (`llama4`, `gemma4`, `deepseek4`, `qwen25`,
+     `qwen35`, `flux2`, `glm5`, `mimo2`).
+   - **Loose binding (`_`)**: Reserve `_` for compound proper nouns
+     (`gpt_oss`, `fish_drama3`, `cohere_transcribe`), letter+digit sub-series
+     (`kimi_k3`, `minimax_m3`, `f5_tts`), and trailing variant/role qualifiers
+     (`_moe`, `_vl`, `_next`).
+   - **Consistent lineage stem**: Siblings in one family share the same stem
+     (`hunyuan4` + `hunyuan3_image`, never `hy4` + `hunyuan_image3`).
+4. **Word order & minimal disambiguation**:
+   - **Family+generation before qualifier**: Always lead with lineage so `ls`
+     groups siblings together (`gemma4_diffusion`, `hunyuan3_image`,
+     `qwen25_vl`, `glm5_next`).
+   - **Zero-suffix default**: Omit `_dense`, `_base`, `_llm` on the default
+     architecture of a generation (`qwen3`, not `qwen3_dense`). Always omit `1`
+     on first-generation packages and start numbering at `2` (`llama` →
+     `llama2`, `flux` → `flux2`, `mistral` → `mistral3`, `inkling` →
+     `inkling2`, `falcon`, `infix`, `whisper`).
+   - **Disambiguate, don't tag**: Never add `_vl`, `_asr`, `_tts`, `_embed`,
+     `_image` as category tags on standalone models (`bert`, `xlm_roberta`,
+     `whisper`, `sdxl`, `gemma4`). Use them only when part of the proper name
+     (`f5_tts`, `nomic_embed`, `z_image`, `paddleocr_vl`) or to separate
+     distinct graphs within the same family/generation (`qwen3` vs `qwen3_vl`
+     vs `qwen3_asr` vs `qwen3_embed`).

@@ -561,6 +561,96 @@ pub(super) fn scan_lane_media(
     Ok(matched)
 }
 
+/// Refuses at admission any pass whose media spans or voxel clips can never
+/// fit a fire on `limits`:
+/// - more images than `limits.max_images`,
+/// - any single indivisible image span whose token rows exceed
+///   `limits.max_forward_tokens` or whose patch rows exceed `limits.max_patch_rows`,
+/// - more voxel clips than `limits.max_clips`, or any single clip / voxel pass
+///   exceeding `limits.max_voxel_rows`.
+///
+/// Checked ahead of cutting and firing so impossible requests fail by name
+/// (client 400) rather than tripping mid-serve fire-size errors.
+pub(crate) fn admit_pass_media(
+    req: &crate::engine::FireRequest,
+    matched: &[crate::pipeline::media::MatchedRun],
+    limits: &crate::engine::SchedulerLimits,
+) -> Result<(), String> {
+    let total_images = if !matched.is_empty() {
+        matched.len()
+    } else {
+        req.media
+            .iter()
+            .map(|m| m.rows.len())
+            .fold(0usize, usize::saturating_add)
+    };
+    if limits.max_images > 0 && total_images > limits.max_images {
+        return Err(format!(
+            "pipeline: pass carries {total_images} images, exceeding engine limit {} — \
+             this request can never fit on this engine",
+            limits.max_images
+        ));
+    }
+    for run in matched {
+        if limits.max_forward_tokens > 0 && run.rows as usize > limits.max_forward_tokens {
+            return Err(format!(
+                "pipeline: indivisible media span of {} token rows exceeds the {} tokens a fire \
+                 holds — this request can never fit on this engine",
+                run.rows, limits.max_forward_tokens
+            ));
+        }
+        if limits.max_patch_rows > 0 && run.span.rows as usize > limits.max_patch_rows {
+            return Err(format!(
+                "pipeline: indivisible media span of {} patch rows exceeds the {} patch rows a \
+                 fire holds — this request can never fit on this engine",
+                run.span.rows, limits.max_patch_rows
+            ));
+        }
+    }
+    let total_clips = req
+        .voxels
+        .iter()
+        .map(|v| v.clips.len())
+        .fold(0usize, usize::saturating_add);
+    if limits.max_clips > 0 && total_clips > limits.max_clips {
+        return Err(format!(
+            "pipeline: pass carries {total_clips} voxel clips, exceeding engine limit {} — \
+             this request can never fit on this engine",
+            limits.max_clips
+        ));
+    }
+    if limits.max_voxel_rows > 0 {
+        let cap = limits.max_voxel_rows as u64;
+        for voxels in &req.voxels {
+            for clip in &voxels.clips {
+                let clip_rows = u64::from(clip[0])
+                    .saturating_mul(u64::from(clip[1]))
+                    .saturating_mul(u64::from(clip[2]));
+                if clip_rows > cap {
+                    return Err(format!(
+                        "pipeline: indivisible voxel clip of {clip_rows} rows exceeds the \
+                         {} voxel rows a fire holds — this request can never fit on this engine",
+                        limits.max_voxel_rows
+                    ));
+                }
+            }
+        }
+        let total_voxel_rows = req
+            .voxels
+            .iter()
+            .map(::engine::fire::StepVoxels::voxels)
+            .fold(0u64, u64::saturating_add);
+        if total_voxel_rows > cap {
+            return Err(format!(
+                "pipeline: pass carries {total_voxel_rows} voxel rows, exceeding engine limit {} — \
+                 this request can never fit on this engine",
+                limits.max_voxel_rows
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn advance_shadow<C: FireContext>(
     ctx: &mut C,
     fwd: &Resource<ForwardPass>,
@@ -860,6 +950,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .collect();
             req.media = crate::pipeline::media::lane_media(&matched, &lane_rows, &lane_base);
         }
+        if let Ok(spec) = crate::engine::get_spec(ws.engine)
+            && let Err(refusal) = admit_pass_media(&req, &matched, &spec.limits)
+        {
+            return Ok(Err(refusal));
+        }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
         let wide = reads_each_other(&req);
         let kv_clock = crate::scheduler::probe::ProbeClock::start();
@@ -1097,7 +1192,10 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 let folds = fold.of(0).map_or(0, |count| {
                     u64::from(count).min(full.lanes[0].tokens.len() as u64)
                 });
-                supply(&stores, ws.id, &full, slots, attach, folds, page_size)
+                super::promote::supply_async(
+                    ws.engine, &stores, ws.id, &full, slots, attach, folds, page_size,
+                )
+                .await
             }
             None => Supplied::default(),
         };
@@ -1166,6 +1264,28 @@ pub async fn submit_pass_stamped<C: FireContext>(
             stamp_lane_words(&mut full, &switched, &lanes_of, false, None);
             pass_slots = pass_slots.map(|slots| slots[supplied as usize..].to_vec());
         }
+        let pass_matched: Vec<crate::pipeline::media::MatchedRun> = matched
+            .iter()
+            .map(|run| crate::pipeline::media::MatchedRun {
+                lane: run.lane,
+                anchor: if run.lane == 0 {
+                    run.anchor.saturating_sub(supplied)
+                } else {
+                    run.anchor
+                },
+                rows: run.rows,
+                span: Arc::clone(&run.span),
+            })
+            .collect();
+        let lane0_spans = media_spans_from_matched(&matched, supplied);
+        let media_caps = crate::engine::get_spec(engine).map_or_else(
+            |_| MediaCutCaps::default(),
+            |spec| MediaCutCaps {
+                max_images: u32::try_from(spec.limits.max_images).unwrap_or(u32::MAX),
+                max_patch_rows: u32::try_from(spec.limits.max_patch_rows).unwrap_or(u32::MAX),
+            },
+        );
+        let keyed_after_map = keyed.saturating_sub(supplied);
         // Where the pass keeps its state: the checkpoint rows it reaches,
         // floored to whole pages it keys, each the end of a fire of its own.
         let held = u64::from(full.lanes[0].kv.held);
@@ -1268,7 +1388,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let taken = rows_total.max(carried as usize);
         let rung_ask = ask_rung(&stores, engine, pid, quorum_pipeline_id, taken, wanted);
         let mut cut_at = crate::store::shared::fire_cap(engine);
-        let mut cuts = pass_pieces(
+        let mut cuts = pass_pieces_with_media(
             &full,
             cuttable,
             rs_ws_ids.is_empty() || window_only,
@@ -1276,6 +1396,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
             page_size,
             &forced,
             &switched.tails,
+            &lane0_spans,
+            media_caps,
         );
         if let Err(refusal) = every_lane_in_last_piece(&cuts, full.lanes.len()) {
             return Ok(Err(refusal));
@@ -1321,17 +1443,23 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // name, rather than by the scheduler's row count.
         let capacity = crate::engine::get_spec(engine)
             .map_or(usize::MAX, |spec| spec.limits.max_forward_tokens);
-        let last_rows: usize = cuts.last().map_or(0, |piece| {
-            piece
-                .iter()
-                .flatten()
-                .map(|&(from, to)| (to - from) as usize)
-                .sum()
-        });
-        if last_rows > capacity {
+        let widest_rows: usize = cuts
+            .iter()
+            .map(|piece| {
+                piece
+                    .iter()
+                    .flatten()
+                    .map(|&(from, to)| (to - from) as usize)
+                    .sum()
+            })
+            .max()
+            .unwrap_or(0);
+        if widest_rows > capacity {
             let mut why: Vec<&str> = Vec::new();
             if cuts.len() > 1 || (cuttable && separable_rows(&full)) {
-                why.push("the rows it reads out, or a media span and what follows it, ride its last fire");
+                why.push(
+                    "the rows it reads out, or an indivisible media span, exceed a single fire",
+                );
             }
             if decode_envelope.is_some() || fire_wide_mask {
                 why.push("its geometry or mask resolves on the device");
@@ -1358,7 +1486,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 why.push("its rows read one another (attention both ways, a block draft, an attention group, inputs or voxels)");
             }
             return Ok(Err(format!(
-                "pipeline: a pass of {rows_total} rows would run {last_rows} in one fire, \
+                "pipeline: a pass of {rows_total} rows would run {widest_rows} in one fire, \
                  past the {capacity} a fire holds, and cannot be cut further: {}",
                 why.join("; ")
             )));
@@ -1438,7 +1566,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 if cap > cut_at && (!framed || at % frame_size == 0) {
                     cut_at = cap;
                     let start = cuts[at - 1][0].map_or(0, |(_, to)| to);
-                    let rest = host_cuts_from(
+                    let rest = host_cuts_from_with_media(
                         &full,
                         cuttable,
                         mask_share(&full, prefill_share(page_size, engine), &stores, engine),
@@ -1446,6 +1574,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                         &forced,
                         switched.tails.first().copied().unwrap_or(0),
                         start,
+                        &lane0_spans,
+                        media_caps,
                     );
                     cuts.truncate(at);
                     cuts.extend(rest.into_iter().map(|cut| vec![Some(cut)]));
@@ -1495,6 +1625,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 full.clone()
             } else {
                 let mut rows = rows_of_lanes(&full, piece, last, page_size);
+                if !pass_matched.is_empty()
+                    && let Some((from, to)) = piece.first().copied().flatten()
+                {
+                    apply_piece_media(&mut rows, &full, &pass_matched, from, to);
+                }
                 let kept: Vec<usize> = piece
                     .iter()
                     .enumerate()
@@ -1546,6 +1681,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     kv: ws.id,
                     rs,
                     snapshot,
+                    declined: false,
                     pages,
                     key: keys[pages as usize - 1],
                 }
@@ -1723,12 +1859,18 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
                     return Ok(Err(reason));
                 };
-                // A piece carrying media is not its tokens' alone.
+                // A piece carrying media — or text rows after a media span in
+                // the same pass — is not its tokens' alone.
                 let rows = match (&pass_slots, pages) {
                     // A lane's own page list holds its slots apart from the
                     // set's: the set's rows there are no one token's.
                     _ if paged_reserve.is_some() => LogRows::Unknown,
-                    (Some(_), _) if !req.media.is_empty() => LogRows::Unknown,
+                    (Some(_), _)
+                        if !req.media.is_empty()
+                            || (carries_media && slots.end > held + u64::from(keyed_after_map)) =>
+                    {
+                        LogRows::Unknown
+                    }
                     (Some(_), _) => LogRows::Known {
                         start: slots.start,
                         tokens: req.lanes[0].tokens.clone(),

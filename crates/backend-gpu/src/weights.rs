@@ -1,0 +1,1231 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::kernels_slang::Tensor;
+use checkpoint::contract::ModelContract;
+use checkpoint::error::Error as LoadError;
+use checkpoint::executor::{Execution, sink::TensorSink};
+use checkpoint::file::read::parse_metadata;
+use checkpoint::file::serve;
+use checkpoint::file::zt;
+use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_streaming};
+use checkpoint::serving::Stamp;
+use checkpoint::types::{ScaleForm, TensorId};
+use engine::load::Tiers;
+use poem_ir::{Dtype, Trace};
+
+use crate::backend::{Buffer as _, Context as _, GpuApi, Memory};
+use crate::error::{Fault, Result};
+use crate::experts::{Gathered, HostPlane, HostTier, Layout, Mapping, Plan, Tier, identity_runs};
+use crate::handles::Handles;
+use crate::run::{WeightRow, WeightTable};
+use crate::weight_store::Store;
+
+pub const ALIGN: u64 = 256;
+
+/// The page a plane of at least its size starts on: what lies before a
+/// plane does not then move where its reads fall across the device's large
+/// pages. On an L40S a decode's gemvs read their planes up to 3% slower
+/// from a start off it than from one on it.
+const PLANE_PAGE: u64 = 64 << 10;
+
+/// The bytes a plane of `bytes` takes in the weight store, as the budget
+/// counts it and as [`lay_plane`] lays it: its bytes to the binding
+/// alignment, and for a plane of at least a page the most its start moves
+/// to land on one.
+#[must_use]
+pub fn plane_reservation(bytes: u64) -> u64 {
+    let aligned = bytes.next_multiple_of(ALIGN);
+    if bytes >= PLANE_PAGE {
+        aligned + PLANE_PAGE - ALIGN
+    } else {
+        aligned
+    }
+}
+
+/// Each of `trace`'s planes' [`plane_reservation`]: what its weights take
+/// of the device where the load holds them there.
+pub fn plane_reservations(trace: &Trace) -> Result<Vec<u64>> {
+    Ok(plane_bytes(trace)?
+        .into_iter()
+        .map(plane_reservation)
+        .collect())
+}
+
+/// A plane of `bytes` laid at `cursor` (on the binding alignment): where its
+/// reservation begins, where the plane starts within it and the
+/// reservation's bytes; `cursor` moves past it.
+fn lay_plane(cursor: &mut u64, bytes: u64) -> (u64, u64, u64) {
+    let at = *cursor;
+    let start = if bytes >= PLANE_PAGE {
+        at.next_multiple_of(PLANE_PAGE)
+    } else {
+        at
+    };
+    let reserved = plane_reservation(bytes);
+    *cursor += reserved;
+    (at, start, reserved)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AdapterPlane<'a> {
+    pub bank: &'a str,
+
+    pub bytes: &'a [u8],
+}
+
+/// Concurrent adapter seats per dynamic `Def::Bank(Adapter)` on Vulkan/WGPU.
+pub const ADAPTER_IDS: u32 = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct Bank {
+    /// Dedicated buffer index in `Weights::adapter_bufs` (for `Def::Bank`), or
+    /// `None` when backed by `Weights::store`.
+    buf_idx: Option<usize>,
+    offset: u64,
+
+    adapters: u32,
+
+    slot: u64,
+    rows: u64,
+    cols: u64,
+    elem: u64,
+}
+
+pub use poem_exec::adapter::BankSeat;
+
+fn banks(_trace: &Trace, _places: &[Place]) -> BTreeMap<String, Bank> {
+    BTreeMap::new()
+}
+
+#[derive(Debug)]
+pub struct Weights<B: GpuApi> {
+    store: Store<B>,
+
+    host: Option<HostTier<B>>,
+
+    layout: Layout,
+
+    rows: Option<Gathered<B>>,
+    table: WeightTable,
+
+    banks: BTreeMap<String, Bank>,
+    /// Dedicated device buffers backing `Trace::banks` (`Def::Bank(Adapter)`).
+    adapter_bufs: Vec<B::Buffer>,
+
+    decoded: Vec<B::Buffer>,
+
+    /// The host bytes of the tables and routed banks the weight cache
+    /// streams (the runtime's to place, not this load's own tier).
+    cached_bytes: u64,
+
+    hashes: NgramHashes<B>,
+}
+
+/// The hash constants of every n-gram id gather (`gather.ngram_ids`), one
+/// run of u64 a distinct key, written at load: model bytes, kept apart
+/// from any fire's buffer, which a re-carve may lay anew.
+#[derive(Debug)]
+pub struct NgramHashes<B: GpuApi> {
+    plane: Option<B::Buffer>,
+    held: Vec<(Box<[u64]>, u64)>,
+}
+
+impl<B: GpuApi> NgramHashes<B> {
+    pub fn write(device: &B::Context, trace: &Trace) -> Result<NgramHashes<B>> {
+        use crate::kernels_slang::gather::ngram;
+        use poem_ir::{Gather, Operation};
+        let mut held: Vec<(Box<[u64]>, u64)> = Vec::new();
+        let mut at = 0u64;
+        for node in &trace.nodes {
+            let Operation::Gather(Gather::NgramIds {
+                mults,
+                primes,
+                offsets,
+                ..
+            }) = &node.op
+            else {
+                continue;
+            };
+            let key: Box<[u64]> = ngram::hash_constants(mults, primes, offsets).into();
+            if key.is_empty() || held.iter().any(|(seen, _)| *seen == key) {
+                continue;
+            }
+            let start = at.next_multiple_of(ALIGN);
+            at = start + 8 * key.len() as u64;
+            held.push((key, start));
+        }
+        if held.is_empty() {
+            return Ok(NgramHashes { plane: None, held });
+        }
+        let mut plane = B::Buffer::zeroed(device, at, crate::books::owners::NGRAM_HASHES)?;
+        for (key, start) in &held {
+            let bytes: Vec<u8> = key.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            plane.write(*start, &bytes)?;
+        }
+        Ok(NgramHashes {
+            plane: Some(plane),
+            held,
+        })
+    }
+
+    /// The constants of the gather stating `mults`, `primes`, `offsets`.
+    pub fn bind(
+        &self,
+        handles: &Handles<B>,
+        mults: &[u64],
+        primes: &[u64],
+        offsets: &[u64],
+    ) -> Option<Result<Tensor>> {
+        let want = crate::kernels_slang::gather::ngram::hash_constants(mults, primes, offsets);
+        let (key, start) = self.held.iter().find(|(key, _)| **key == *want)?;
+        let plane = self.plane.as_ref()?;
+        let bytes = 8 * key.len() as u64;
+        Some(handles.bind(plane, *start, bytes).map(|buf| {
+            Tensor::new(
+                buf,
+                1,
+                u32::try_from(key.len()).unwrap_or(u32::MAX),
+                Dtype::U64,
+            )
+        }))
+    }
+}
+
+impl<B: GpuApi> Weights<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn resident(
+        device: &B::Context,
+        handles: &Handles<B>,
+        trace: &Trace,
+        contract: &ModelContract,
+        path: &Path,
+        device_cap: u64,
+        max_tokens: u32,
+        streamed: &[usize],
+    ) -> Result<Weights<B>> {
+        readable_plane_orders(trace)?;
+
+        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+
+        let (metadata, snapshot) = if path.is_dir() {
+            (parse_metadata(path)?, path)
+        } else {
+            (zt::parse(path)?, path.parent().unwrap_or(Path::new(".")))
+        };
+
+        let target = StorageTarget::for_backend(B::STORAGE, 0, 1);
+        let landing = compile(&metadata, contract, target.clone())?;
+
+        let index: BTreeMap<&str, usize> = trace
+            .params
+            .iter()
+            .enumerate()
+            .map(|(at, param)| (param.name.as_str(), at))
+            .collect();
+
+        let pairings = pairings(&landing, &index)?;
+
+        let reserved = plane_reservations(trace)?;
+        let mut planes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (name, pairing) in &pairings {
+            let at = index[name];
+            let mut rows = vec![pairing.scales];
+            rows.extend(pairing.biases);
+            planes.insert(at, rows);
+        }
+        let plan = Plan::of(trace)?;
+
+        let layout = plan.tiers(&reserved, &planes, streamed, device_cap)?;
+        let places = places(trace, &layout)?;
+
+        let spans = |tier: Tier| -> Vec<(u64, u64)> {
+            places
+                .iter()
+                .filter(|p| p.tier == tier)
+                .map(|p| (p.at, p.reserved))
+                .collect()
+        };
+        let mut store = Store::with(
+            device,
+            &spans(Tier::Device),
+            device.max_buffer(),
+            Memory::Device,
+        )?;
+
+        let streaming = compile_streaming(&metadata, contract, target.clone())?;
+
+        // The weight cache's host copy of each plane off the device (a
+        // token-id table's rows, a routed bank's experts): where the
+        // checkpoint holds it, in place in its file (a `.zt` artifact's, or
+        // a snapshot directory's shard), mapped. The budget decides where
+        // the cache seats them (`Shell::preseat_weights`).
+        let tables = crate::store::rows::streamed(trace);
+        let kind = |at: usize| {
+            if tables.contains(&at) {
+                "token-id table"
+            } else {
+                "routed expert bank"
+            }
+        };
+        let mut host_planes: BTreeMap<usize, HostPlane> = BTreeMap::new();
+        for (at, place) in places.iter().enumerate() {
+            if place.tier != Tier::Host {
+                continue;
+            }
+            let name = trace.params[at].name.as_str();
+            let runs = identity_runs(&streaming, name, place.bytes).map_err(|why| {
+                Fault::Residency(format!(
+                    "`{name}` ({}) has its host copy read from the checkpoint as it lies, \
+                     and {} does not hold it so: {why}. Import the model to a `.zt` artifact \
+                     (`pie model import`), which lays it as the trace reads it",
+                    kind(at),
+                    path.display()
+                ))
+            })?;
+            let per = crate::experts::row_bytes(place.dtype, place.width);
+            host_planes.insert(at, HostPlane::new(runs, place.bytes, per, place.rows));
+        }
+        let host_map = if layout.streams() {
+            let files: std::collections::BTreeSet<u32> = host_planes
+                .values()
+                .flat_map(|plane| plane.runs().iter().map(|run| run.file))
+                .collect();
+            let (table_bytes, bank_bytes) =
+                host_planes
+                    .iter()
+                    .fold((0u64, 0u64), |(t, b), (&at, plane)| {
+                        if tables.contains(&at) {
+                            (t + plane.bytes, b)
+                        } else {
+                            (t, b + plane.bytes)
+                        }
+                    });
+            tracing::info!(
+                token_id_table_mib = table_bytes >> 20,
+                routed_bank_mib = bank_bytes >> 20,
+                dense_device_mib = layout.tiers.device >> 20,
+                files = files.len(),
+                "the weight cache's planes keep their host copy in the checkpoint, read in \
+                 place from its mapped files; the budget decides which the pool seats"
+            );
+            Some(Mapping::open(snapshot, &streaming.files, &files)?)
+        } else {
+            None
+        };
+
+        let landed = if B::LANDS {
+            // The device planes land; a host plane is the checkpoint's own
+            // bytes where it lies (`identity_runs` covers it whole, copied
+            // through), so the load reads none of it.
+            let lands = if host_planes.is_empty() {
+                None
+            } else {
+                let mut device_only = contract.clone();
+                device_only.tensors.retain(|tensor| {
+                    index
+                        .get(tensor.name.as_str())
+                        .is_none_or(|at| !host_planes.contains_key(at))
+                });
+                Some(compile_streaming(&metadata, &device_only, target)?)
+            };
+            let mut sink = Landing {
+                store: &mut store,
+                device,
+                places: &places,
+                index: &index,
+                landed: vec![false; places.len()],
+            };
+            Execution::new(lands.as_ref().unwrap_or(&streaming), snapshot)
+                .streaming()
+                .sink(&mut sink)
+                .run()?;
+            // Each plane's host copy was freed as it landed; the pages go
+            // back before the pool and its spans are reserved beside them.
+            engine::memory::return_freed_heap();
+            let mut landed = sink.landed;
+            for &at in host_planes.keys() {
+                landed[at] = true;
+            }
+            landed
+        } else {
+            published(&streaming, &index, places.len())?
+        };
+
+        let mut phantom: BTreeMap<usize, u32> = BTreeMap::new();
+        let host = match host_map {
+            Some(map) => {
+                let order: Vec<usize> = host_planes.keys().copied().collect();
+                let planes: Vec<HostPlane> = host_planes.into_values().collect();
+                let (tier, minted) = HostTier::new(device, handles, map, planes)?;
+                phantom.extend(order.into_iter().zip(minted));
+                Some(tier)
+            }
+            None => None,
+        };
+
+        let mut weight_table = Vec::with_capacity(places.len());
+        for (at, place) in places.iter().enumerate() {
+            if !landed[at] {
+                return Err(Fault::Param {
+                    name: trace.params[at].name.clone(),
+                    why: "is a plan param the load contract never published",
+                });
+            }
+            let dense = |place: &Place, at: usize| -> Result<Tensor> {
+                let handle = match place.tier {
+                    Tier::Device => store.bind(handles, place.offset, place.bytes)?,
+                    Tier::Host => *phantom.get(&at).ok_or(Fault::Ceiling {
+                        what: "bytes of the host tier",
+                        need: place.bytes,
+                        have: 0,
+                    })?,
+                };
+                Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
+            };
+            weight_table.push(Some(match pairings.get(trace.params[at].name.as_str()) {
+                Some(pairing) => WeightRow::Planes(crate::kernels_slang::Bank {
+                    codes: dense(place, at)?,
+                    scales: dense(&places[pairing.scales], pairing.scales)?,
+                    biases: pairing.biases.map(|b| dense(&places[b], b)).transpose()?,
+                    group: pairing.group,
+                    bits: pairing.bits,
+                }),
+                None => WeightRow::Dense(dense(place, at)?),
+            }));
+        }
+
+        let mut pieces = vec![Vec::new(); places.len()];
+        for (at, param) in trace.params.iter().enumerate() {
+            if let Some(pairing) = pairings.get(param.name.as_str()) {
+                pieces[at] =
+                    bank_pieces(&store, handles, &places, at, pairing, device.max_buffer())?;
+            }
+        }
+
+        let mut gathered_widest = [0u64; 3];
+        for at in plan.gathered() {
+            if places[at].tier != Tier::Host {
+                continue;
+            }
+            let row = |place: &Place| crate::experts::row_bytes(place.dtype, place.width);
+            match pairings.get(trace.params[at].name.as_str()) {
+                Some(pairing) => {
+                    gathered_widest[0] = gathered_widest[0].max(row(&places[at]));
+                    gathered_widest[1] = gathered_widest[1].max(row(&places[pairing.scales]));
+                    if let Some(b) = pairing.biases {
+                        gathered_widest[2] = gathered_widest[2].max(row(&places[b]));
+                    }
+                }
+
+                None => {
+                    return Err(Fault::Residency(format!(
+                        "`{}` is a dense gathered table on the host tier, and only a \
+                         quantized one seats: import it quantized",
+                        trace.params[at].name
+                    )));
+                }
+            }
+        }
+        let rows = Gathered::reserve(
+            device,
+            handles,
+            gathered_widest,
+            plan.gathered_demand(max_tokens),
+        )?;
+        let mut adapter_bufs = Vec::new();
+        let mut adapter_tensors = vec![None; trace.banks.len()];
+        let mut bank_map = if trace.banks.is_empty() {
+            banks(trace, &places)
+        } else {
+            BTreeMap::new()
+        };
+        for (idx, bank) in trace.banks.iter().enumerate() {
+            if bank.kind != poem_ir::BankKind::Adapter {
+                continue;
+            }
+            let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+            let (rows, cols) = match bank.shape.as_slice() {
+                [dim] => (1, *dim),
+                [r, c] => (*r, *c),
+                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+                [] => (0, 0),
+            };
+            let slot = rows.saturating_mul(cols).saturating_mul(elem);
+            let total = (u64::from(ADAPTER_IDS) * slot).max(4).next_multiple_of(4);
+            let buf = B::Buffer::zeroed(device, total, crate::books::owners::ADAPTERS)?;
+            let handle = handles.bind(&buf, 0, total)?;
+            let buf_idx = adapter_bufs.len();
+            adapter_bufs.push(buf);
+            adapter_tensors[idx] = Some(Tensor::new(
+                handle,
+                u32::try_from(rows).unwrap_or(u32::MAX),
+                u32::try_from(cols).unwrap_or(u32::MAX),
+                bank.dtype,
+            ));
+            bank_map.insert(
+                bank.name.clone(),
+                Bank {
+                    buf_idx: Some(buf_idx),
+                    offset: 0,
+                    adapters: ADAPTER_IDS,
+                    slot,
+                    rows,
+                    cols,
+                    elem,
+                },
+            );
+        }
+        Ok(Weights {
+            store,
+            host,
+            layout,
+            rows,
+            table: WeightTable(weight_table, pieces, adapter_tensors),
+            banks: bank_map,
+            adapter_bufs,
+            decoded: Vec::new(),
+            cached_bytes: streamed.iter().map(|&at| reserved[at]).sum(),
+            hashes: NgramHashes::write(device, trace)?,
+        })
+    }
+
+    #[must_use]
+    pub fn hashes(&self) -> &NgramHashes<B> {
+        &self.hashes
+    }
+
+    #[must_use]
+    pub fn gathered(&self) -> Option<&Gathered<B>> {
+        self.rows.as_ref()
+    }
+
+    pub fn register_adapter(&mut self, id: u32, planes: &[AdapterPlane<'_>]) -> Result<()> {
+        for plane in planes {
+            let bank = self.banks.get(plane.bank).ok_or_else(|| Fault::Adapter {
+                bank: plane.bank.to_string(),
+                why: "not a bank this plan declares; a bank is a weight the model text \
+                      marked `registered`, and this plan marked none by that name"
+                    .to_string(),
+            })?;
+            if id >= bank.adapters {
+                return Err(Fault::Adapter {
+                    bank: plane.bank.to_string(),
+                    why: format!(
+                        "seats {} adapters while this registration is id {id}; capacity \
+                         is a shape the model text declared, so the fix is the model \
+                         text and not a retry",
+                        bank.adapters
+                    ),
+                });
+            }
+            if plane.bytes.len() as u64 != bank.slot {
+                return Err(Fault::Adapter {
+                    bank: plane.bank.to_string(),
+                    why: format!(
+                        "seats {} bytes per adapter while this plane carries {}; a plane \
+                         is one whole slot, zero-padded by the caller past its own rank",
+                        bank.slot,
+                        plane.bytes.len()
+                    ),
+                });
+            }
+        }
+        for plane in planes {
+            let bank = self.banks[plane.bank];
+            if let Some(buf_idx) = bank.buf_idx {
+                let at = u64::from(id) * bank.slot;
+                self.adapter_bufs[buf_idx].write(at, plane.bytes)?;
+            } else {
+                let at = bank.offset + u64::from(id) * bank.slot;
+                self.store.zero_span(at, bank.slot)?;
+                self.store.write(at, plane.bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn banks(&self) -> Vec<(&str, u32, u64)> {
+        self.banks
+            .iter()
+            .map(|(name, bank)| (name.as_str(), bank.adapters, bank.slot))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn bank_seats(&self) -> Vec<BankSeat> {
+        self.banks
+            .iter()
+            .map(|(name, bank)| BankSeat {
+                name: name.clone(),
+                adapters: bank.adapters,
+                slot: bank.slot,
+                rows: bank.rows,
+                cols: bank.cols,
+                elem: bank.elem,
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn adapter_seats(&self) -> u32 {
+        self.banks
+            .values()
+            .map(|bank| bank.adapters)
+            .min()
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn tiers(&self) -> Tiers {
+        self.layout.tiers
+    }
+
+    #[must_use]
+    /// Whether this load streams weights by a tier of its own: planes on
+    /// the host besides the weight cache's.
+    pub fn streams(&self) -> bool {
+        self.layout.tiers.host > self.cached_bytes
+    }
+
+    #[must_use]
+    pub fn table(&self) -> &WeightTable {
+        &self.table
+    }
+
+    pub fn decode_absorbed(
+        &mut self,
+        device: &B::Context,
+        handles: &Handles<B>,
+        trace: &Trace,
+    ) -> Result<()> {
+        let mut wanted = crate::decoded::absorbed_weights(trace);
+        wanted.extend(crate::decoded::lane_axis_weights(trace));
+        for at in wanted {
+            let Some(Some(WeightRow::Planes(bank))) = self.table.0.get(at).copied() else {
+                continue;
+            };
+            let param = &trace.params[at];
+            let (n, k) = match param.shape.as_slice() {
+                [n, k] => (*n as usize, *k as usize),
+                _ => {
+                    return Err(Fault::Param {
+                        name: param.name.clone(),
+                        why: "is not a two-axis plane, the only shape decoded at load",
+                    });
+                }
+            };
+            let bits = bank.bits as usize;
+            let group = bank.group as usize;
+            let codes = handles.read(bank.codes.buf, (n * k * bits / 8) as u64)?;
+            let scales = handles.read(bank.scales.buf, (n * k / group * 2) as u64)?;
+            let biases = bank
+                .biases
+                .map(|b| handles.read(b.buf, (n * k / group * 2) as u64))
+                .transpose()?;
+            let plane = crate::decoded::decode_affine(
+                &codes,
+                &scales,
+                biases.as_deref(),
+                n,
+                k,
+                group,
+                bits,
+            )
+            .map_err(|why| Fault::Device {
+                call: "decode_absorbed",
+                why: format!("{}: {why}", param.name),
+            })?;
+            let mut buffer =
+                B::Buffer::zeroed(device, plane.len() as u64, crate::books::owners::DERIVED)?;
+            buffer.write(0, &plane)?;
+            let handle = handles.bind(&buffer, 0, plane.len() as u64)?;
+            self.table.0[at] = Some(WeightRow::Dense(Tensor::new(
+                handle,
+                u32::try_from(n).unwrap_or(u32::MAX),
+                u32::try_from(k).unwrap_or(u32::MAX),
+                Dtype::Bf16,
+            )));
+            self.decoded.push(buffer);
+        }
+        Ok(())
+    }
+
+    pub fn relabel_conv_weights(
+        &mut self,
+        device: &B::Context,
+        handles: &Handles<B>,
+        trace: &Trace,
+    ) -> Result<()> {
+        for (at, param) in trace.params.iter().enumerate() {
+            let poem_ir::ParamLayout::ConvTapsMajor { c_in, taps } = param.layout else {
+                continue;
+            };
+            let Some(Some(WeightRow::Dense(plane))) = self.table.0.get(at).copied() else {
+                return Err(Fault::Param {
+                    name: param.name.clone(),
+                    why: "is a convolution weight that did not land as one dense plane",
+                });
+            };
+            if plane.dtype != Dtype::Bf16 {
+                return Err(Fault::Param {
+                    name: param.name.clone(),
+                    why: "is a convolution weight this plane relabels only in bf16",
+                });
+            }
+            let pitch = (c_in as usize).saturating_mul(taps as usize);
+            if pitch == 0 || plane.width as usize != pitch {
+                return Err(Fault::Param {
+                    name: param.name.clone(),
+                    why: "is a convolution weight whose row is not `c_in * taps` wide",
+                });
+            }
+            let rows = plane.rows as usize;
+            let bytes = handles.read(plane.buf, (rows * pitch * 2) as u64)?;
+            let mut relabelled = vec![0u8; bytes.len()];
+            for n in 0..rows {
+                let row = n * pitch;
+                for tap in 0..taps as usize {
+                    for c in 0..c_in as usize {
+                        let from = (row + c * taps as usize + tap) * 2;
+                        let into = (row + tap * c_in as usize + c) * 2;
+                        relabelled[into..into + 2].copy_from_slice(&bytes[from..from + 2]);
+                    }
+                }
+            }
+            let mut buffer = B::Buffer::zeroed(
+                device,
+                relabelled.len() as u64,
+                crate::books::owners::DERIVED,
+            )?;
+            buffer.write(0, &relabelled)?;
+            let handle = handles.bind(&buffer, 0, relabelled.len() as u64)?;
+            self.table.0[at] = Some(WeightRow::Dense(Tensor::new(
+                handle,
+                plane.rows,
+                plane.width,
+                Dtype::Bf16,
+            )));
+            self.decoded.push(buffer);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.store.bytes()
+            + self.decoded.iter().map(B::Buffer::bytes).sum::<u64>()
+            + self.rows.as_ref().map_or(0, Gathered::device_bytes)
+    }
+
+    #[must_use]
+    pub fn host_bytes(&self) -> u64 {
+        self.host.as_ref().map_or(0, HostTier::bytes)
+    }
+
+    #[must_use]
+    pub fn host(&self) -> Option<&HostTier<B>> {
+        self.host.as_ref()
+    }
+
+    /// The host planes of the params `streams` names (the weight cache's
+    /// tables and routed banks), by param.
+    #[must_use]
+    pub fn cached_planes(&self, streams: impl Fn(usize) -> bool) -> BTreeMap<usize, &HostPlane> {
+        let Some(host) = self.host.as_ref() else {
+            return BTreeMap::new();
+        };
+        self.table
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| streams(*at))
+            .filter_map(|(at, row)| match row {
+                Some(WeightRow::Dense(plane)) => host.plane(plane.buf).map(|p| (at, p)),
+                Some(WeightRow::Planes(bank)) => host.plane(bank.codes.buf).map(|p| (at, p)),
+                None => None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pairing {
+    scales: usize,
+
+    biases: Option<usize>,
+    group: u32,
+    bits: u32,
+}
+
+fn pairings<'a>(
+    landing: &'a LoadPlan,
+    index: &BTreeMap<&str, usize>,
+) -> Result<BTreeMap<&'a str, Pairing>> {
+    let named: BTreeMap<u32, &str> = landing
+        .tensors
+        .iter()
+        .map(|decl| (decl.id.0, decl.name.as_str()))
+        .collect();
+    let mut out = BTreeMap::new();
+    for attachment in &landing.attachments {
+        let Some(of) = named.get(&attachment.tensor.0) else {
+            continue;
+        };
+
+        if !index.contains_key(of) {
+            continue;
+        }
+        let name = of;
+        let row = |id: TensorId, what: &'static str| -> Result<usize> {
+            named
+                .get(&id.0)
+                .and_then(|plane| index.get(plane))
+                .copied()
+                .ok_or_else(|| Fault::Param {
+                    name: (*name).to_string(),
+                    why: what,
+                })
+        };
+        let bits = match attachment.scale_form {
+            ScaleForm::RawE8M0 => 4,
+            ScaleForm::Bf16AffineFactors => match landing.affine_point_of(name) {
+                Some((_, bits)) => bits,
+                None => {
+                    return Err(Fault::Param {
+                        name: (*name).to_string(),
+                        why: "carries affine scale factors and no quantized encoding for \
+                              them to be factors OF; the point a kernel is selected at is \
+                              the tensor's own `QuantSpec`, and this one has none",
+                    });
+                }
+            },
+
+            ScaleForm::F32Factors => {
+                return Err(Fault::Param {
+                    name: (*name).to_string(),
+                    why: "wants its scales expanded to f32 factors, and every quantized \
+                          point this shell stamps reads them in the width they are stored",
+                });
+            }
+            ScaleForm::E4m3TensorScaled => {
+                return Err(Fault::Param {
+                    name: (*name).to_string(),
+                    why: "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
+                          no point this shell stamps reads one; it serves on cuda",
+                });
+            }
+            ScaleForm::F32Tensor => {
+                return Err(Fault::Param {
+                    name: (*name).to_string(),
+                    why: "is an e4m3 table under one f32 scale, and no point this shell \
+                          stamps reads one; it serves on cuda",
+                });
+            }
+        };
+
+        let biases = match (attachment.scale_form, attachment.zero_point_tensor) {
+            (_, Some(id)) => Some(row(
+                id,
+                "is an affine bank whose zero points this plan does not publish as a \
+                 param of their own",
+            )?),
+            (ScaleForm::Bf16AffineFactors, None) => {
+                return Err(Fault::Param {
+                    name: (*name).to_string(),
+                    why: "is an affine bank whose scales are half of its dequantization, \
+                          and this plan names no zero points for the other half; a \
+                          contract states them with `TensorContract::offsetting`",
+                });
+            }
+            (_, None) => None,
+        };
+        out.insert(
+            *name,
+            Pairing {
+                scales: row(
+                    attachment.scale_tensor,
+                    "is a quantized weight whose scales this plan does not publish as a \
+                     param of their own",
+                )?,
+                biases,
+                group: attachment.group_size,
+                bits,
+            },
+        );
+    }
+    Ok(out)
+}
+
+pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
+    match trace
+        .params
+        .iter()
+        .find(|param| param.dtype == Dtype::U4g64tiled)
+    {
+        None => Ok(()),
+        Some(param) => Err(Fault::Param {
+            name: param.name.clone(),
+            why: "is declared U4g64tiled — MLX affine codes in m16n8k16 fragment order, which \
+                  this shell has no reader for: its qmm and qmv arms index an affine bank \
+                  row-major and would answer nonsense off a relaid plane. The order is \
+                  `kernels_cuda::linear::tiled`'s, and a model text reaches it only by asking \
+                  for it: `poem::place` resolves a placed dtype against the platform the \
+                  declaration is read for, and this platform's answer is the canonical \
+                  row-major sibling. So either this plane came out of an artifact converted \
+                  FOR the cuda shell — convert it again on this box, or serve it there — or a \
+                  text stated the order outright, in which case it is the text that has to ask",
+        }),
+    }
+}
+
+fn mesh_free(mut deployment: &str) -> &str {
+    loop {
+        if let Some((base, rest)) = deployment.rsplit_once("-pp")
+            && let Some((stage, total)) = rest.split_once("of")
+            && !stage.is_empty()
+            && !total.is_empty()
+            && stage.bytes().all(|b| b.is_ascii_digit())
+            && total.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-tp")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-ep")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        return deployment;
+    }
+}
+
+pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    let artifact = match serve::stamp_of(path) {
+        Ok(None) => return Ok(()),
+        Ok(Some(stamp)) => stamp,
+
+        Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
+    };
+    let wanted = Stamp::of(backend, mesh_free(deployment));
+    artifact
+        .check(&wanted)
+        .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    tier: Tier,
+    /// Where the plane's reservation begins in its tier.
+    at: u64,
+    /// Where the plane starts, within its reservation.
+    offset: u64,
+
+    bytes: u64,
+
+    reserved: u64,
+    rows: u32,
+    width: u32,
+    dtype: Dtype,
+}
+
+/// The bytes of the planes a load derives on the device once its weights
+/// land, past sizing: each quantized plane [`Weights::decode_absorbed`]
+/// decodes to bf16 (an absorbed one, or one an f32 activation multiplies),
+/// and each convolution weight [`Weights::relabel_conv_weights`] lays again
+/// taps-major in bf16. The room a load sizes its pool from leaves them out.
+#[must_use]
+pub fn derived_bytes(trace: &Trace) -> u64 {
+    let mut decoded = crate::decoded::absorbed_weights(trace);
+    decoded.extend(crate::decoded::lane_axis_weights(trace));
+    let bf16 = |param: &poem_ir::Param| {
+        let (rows, width) = rectangle(&param.shape);
+        rows.saturating_mul(width).saturating_mul(2)
+    };
+    let decodes: u64 = decoded
+        .into_iter()
+        .filter_map(|at| trace.params.get(at))
+        .filter(|param| {
+            matches!(
+                param.dtype,
+                Dtype::U4g64
+                    | Dtype::U4g32
+                    | Dtype::U4g64tiled
+                    | Dtype::U2g32
+                    | Dtype::U2g64
+                    | Dtype::U2g128
+                    | Dtype::U8g64
+            )
+        })
+        .map(bf16)
+        .sum();
+    let relabels: u64 = trace
+        .params
+        .iter()
+        .filter(|param| matches!(param.layout, poem_ir::ParamLayout::ConvTapsMajor { .. }))
+        .map(bf16)
+        .sum();
+    decodes.saturating_add(relabels)
+}
+
+pub fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
+    trace
+        .params
+        .iter()
+        .map(|param| {
+            let (rows, width) = rectangle(&param.shape);
+            Ok(match param.dtype {
+                Dtype::Mxfp4 => rows.saturating_mul(width),
+
+                Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
+                    rows.saturating_mul(width).div_ceil(2)
+                }
+
+                Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
+                    rows.saturating_mul(width).div_ceil(4)
+                }
+
+                Dtype::U8g64 => rows.saturating_mul(width),
+                other => {
+                    let element =
+                        poem_compiler::arena::elem_bytes(other).ok_or_else(|| Fault::Param {
+                            name: param.name.clone(),
+                            why: "is declared in a packed storage element that has no element \
+                                  size",
+                        })?;
+                    rows.saturating_mul(width).saturating_mul(element)
+                }
+            })
+        })
+        .collect()
+}
+
+/// Bank `at`'s pieces where a plane of it outgrows one binding of `ceiling`
+/// bytes: its rows cut into runs whose planes each bind whole, a multiple of
+/// 256 rows apart (every view starts on a 256-byte boundary), each a bank of
+/// views into its planes; none where every plane binds whole. A plane laid
+/// other than row by row is left whole.
+fn bank_pieces<B: GpuApi>(
+    store: &Store<B>,
+    handles: &Handles<B>,
+    places: &[Place],
+    at: usize,
+    pairing: &Pairing,
+    ceiling: u64,
+) -> Result<Vec<(u32, crate::kernels_slang::Bank)>> {
+    const STEP: u64 = 256;
+    let planes: Vec<&Place> = [Some(at), Some(pairing.scales), pairing.biases]
+        .into_iter()
+        .flatten()
+        .map(|q| &places[q])
+        .collect();
+    let rows = u64::from(places[at].rows);
+    if planes.iter().all(|p| p.bytes <= ceiling)
+        || rows == 0
+        || planes.iter().any(|p| {
+            p.tier != Tier::Device
+                || u64::from(p.rows) != rows
+                || p.bytes % rows != 0
+                || p.dtype == Dtype::U4g64tiled
+        })
+    {
+        return Ok(Vec::new());
+    }
+    let most = planes
+        .iter()
+        .map(|p| ceiling / (p.bytes / rows).max(1))
+        .min()
+        .unwrap_or(0)
+        / STEP
+        * STEP;
+    if most == 0 {
+        return Ok(Vec::new());
+    }
+    let count = rows.div_ceil(most);
+    let per = rows.div_ceil(count).next_multiple_of(STEP).min(most);
+    let view = |p: &Place, first: u64, n: u64| -> Result<Tensor> {
+        let row = p.bytes / rows;
+        Ok(Tensor::new(
+            store.bind(handles, p.offset + first * row, n * row)?,
+            u32::try_from(n).unwrap_or(u32::MAX),
+            p.width,
+            p.dtype,
+        ))
+    };
+    let mut out = Vec::new();
+    let mut first = 0u64;
+    while first < rows {
+        let n = per.min(rows - first);
+        out.push((
+            u32::try_from(first).unwrap_or(u32::MAX),
+            crate::kernels_slang::Bank {
+                codes: view(&places[at], first, n)?,
+                scales: view(&places[pairing.scales], first, n)?,
+                biases: pairing
+                    .biases
+                    .map(|b| view(&places[b], first, n))
+                    .transpose()?,
+                group: pairing.group,
+                bits: pairing.bits,
+            },
+        ));
+        first += n;
+    }
+    Ok(out)
+}
+
+fn rectangle(shape: &[u64]) -> (u64, u64) {
+    match shape.split_first() {
+        Some((rows, rest)) => (*rows, rest.iter().product()),
+        None => (1, 1),
+    }
+}
+
+fn places(trace: &Trace, layout: &Layout) -> Result<Vec<Place>> {
+    let bytes = plane_bytes(trace)?;
+    let mut out = Vec::with_capacity(trace.params.len());
+    let mut cursors = [0u64; 2];
+    for (index, param) in trace.params.iter().enumerate() {
+        let (rows, width) = rectangle(&param.shape);
+        let full = bytes[index];
+        let tier = layout.tier[index];
+        let (at, offset, reserved) = lay_plane(&mut cursors[usize::from(tier == Tier::Host)], full);
+        out.push(Place {
+            tier,
+            at,
+            offset,
+            bytes: full,
+            reserved,
+            rows: u32::try_from(rows).unwrap_or(u32::MAX),
+            width: u32::try_from(width).unwrap_or(u32::MAX),
+            dtype: param.dtype,
+        });
+    }
+    Ok(out)
+}
+
+struct Landing<'a, B: GpuApi> {
+    store: &'a mut Store<B>,
+    /// Where each landing's write is settled before the next: a queue that
+    /// stages a write until a submission carries it holds the whole model
+    /// staged otherwise, beside the planes it lands in (wgpu).
+    device: &'a B::Context,
+    places: &'a [Place],
+    index: &'a BTreeMap<&'a str, usize>,
+    landed: Vec<bool>,
+}
+
+/// The planes `plan` publishes, each the one its scheduled `Finalize` names,
+/// as an execution of it lands them; a name the plan does not hold is
+/// refused in the words a landing refuses it.
+fn published(plan: &LoadPlan, index: &BTreeMap<&str, usize>, planes: usize) -> Result<Vec<bool>> {
+    let mut landed = vec![false; planes];
+    let scheduled: std::collections::HashSet<_> = plan.schedule.iter().collect();
+    for instr in &plan.instrs {
+        let StorageInstr::Finalize { id, name, .. } = instr else {
+            continue;
+        };
+        if !scheduled.contains(id) {
+            continue;
+        }
+        let at = *index.get(name.as_str()).ok_or_else(|| {
+            Fault::Load(LoadError::Contract(format!(
+                "the load contract publishes `{name}`, which this plan does not \
+                 name — the two were not written from each other"
+            )))
+        })?;
+        landed[at] = true;
+    }
+    Ok(landed)
+}
+
+impl<B: GpuApi> TensorSink for Landing<'_, B> {
+    fn publish(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<(), LoadError> {
+        let at = *self.index.get(name).ok_or_else(|| {
+            LoadError::Contract(format!(
+                "the load contract publishes `{name}`, which this plan does not \
+                 name — the two were not written from each other"
+            ))
+        })?;
+        let place = self.places[at];
+        if bytes.len() as u64 != place.bytes {
+            return Err(LoadError::Contract(format!(
+                "`{name}` lands {} bytes and the plan declares {} — a plane read \
+                 at the wrong width is a model that computes",
+                bytes.len(),
+                place.bytes
+            )));
+        }
+        if place.tier != Tier::Device {
+            return Err(LoadError::Internal(format!(
+                "`{name}` lands, and the load keeps it on the host tier, read in place"
+            )));
+        }
+        self.store
+            .write(place.offset, bytes)
+            .map_err(|fault| LoadError::Internal(fault.to_string()))?;
+        // The write lands and its staging goes before the next plane
+        // stages: the load holds one plane staged at most.
+        self.device
+            .frame()
+            .and_then(crate::backend::Frame::commit)
+            .map_err(|fault| LoadError::Internal(fault.to_string()))?;
+        self.landed[at] = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::{ALIGN, PLANE_PAGE, lay_plane, plane_reservation};
+
+    /// The bytes the budget counts for a run of planes are the bytes the
+    /// store lays them in, each plane within its own reservation, a plane
+    /// of a page or more starting on one.
+    #[test]
+    fn the_counted_plane_bytes_are_the_laid_ones() {
+        let sizes = [
+            1,
+            ALIGN - 1,
+            ALIGN,
+            PLANE_PAGE - 1,
+            PLANE_PAGE,
+            PLANE_PAGE + 1,
+            3,
+            (3 << 20) + 17,
+            2 * PLANE_PAGE + ALIGN,
+            100,
+        ];
+        let mut cursor = 0u64;
+        let mut end = 0u64;
+        for &bytes in &sizes {
+            let (at, start, reserved) = lay_plane(&mut cursor, bytes);
+            assert_eq!(at, end, "reservations pack");
+            assert_eq!(reserved, plane_reservation(bytes));
+            assert!(start >= at && start + bytes <= at + reserved);
+            assert_eq!(at % ALIGN, 0);
+            if bytes >= PLANE_PAGE {
+                assert_eq!(start % PLANE_PAGE, 0);
+            }
+            end = at + reserved;
+        }
+        assert_eq!(cursor, end);
+        assert_eq!(
+            cursor,
+            sizes.iter().map(|&b| plane_reservation(b)).sum::<u64>()
+        );
+    }
+}
