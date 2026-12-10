@@ -953,12 +953,7 @@ impl ShardGroup {
             let (max_tok, max_lanes) =
                 (loaded.caps.limits.max_tokens, loaded.caps.limits.max_lanes);
             if max_tok < orig_tok {
-                loaded
-                    .caps
-                    .chunks
-                    .act_chunks
-                    .retain(|&(tok, _)| tok <= max_tok);
-                loaded.caps.chunks.eager_rungs.retain(|&tok| tok <= max_tok);
+                keep_rungs_through(&mut loaded.caps.chunks, max_tok);
             }
             if (max_tok < orig_tok || max_lanes < orig_lanes)
                 && !loaded.caps.steps.shapes.is_empty()
@@ -2230,6 +2225,20 @@ fn remap_fact_word<T: PartialEq>(word: u64, from: &[T], to: &[T]) -> u64 {
     out
 }
 
+/// Drops the rungs of `chunks` past `max_tok` tokens: their activation
+/// chunks, their replay bounds (`act_replay`, one a rung in `act_chunks`'
+/// order, so cut with them) and their eager marks.
+fn keep_rungs_through(chunks: &mut engine::chunk::ChunkFacts, max_tok: u32) {
+    if chunks.act_replay.len() == chunks.act_chunks.len() {
+        let mut rungs = chunks.act_chunks.iter();
+        chunks
+            .act_replay
+            .retain(|_| rungs.next().is_some_and(|&(tok, _)| tok <= max_tok));
+    }
+    chunks.act_chunks.retain(|&(tok, _)| tok <= max_tok);
+    chunks.eager_rungs.retain(|&tok| tok <= max_tok);
+}
+
 fn clamp_stated_steps(caps: &mut engine::Capabilities) {
     let step_facts = engine::StepFacts::of(
         &caps.chunks,
@@ -2475,6 +2484,36 @@ fn agree_weight_loans(spec: &ShardGroupSpec, shards: &BTreeMap<u32, Shard>) -> R
 mod tests {
     use super::*;
     use engine::fire::{FireTicket, Step};
+
+    /// A group's fire ceiling below a shard's widest rung cuts that rung's
+    /// replay bound with its chunks: the facts still state one a rung.
+    #[test]
+    fn a_rung_past_the_groups_ceiling_leaves_with_its_replay_bound() {
+        let replay = |own: u32| engine::RungReplay {
+            own_max: Some(own),
+            carried_max: Some(own),
+            scratch: engine::fire::ScratchBytes {
+                slot_bytes: Vec::new(),
+                lane_bytes: 0,
+                room_bytes: 0,
+                pad: 1,
+            },
+        };
+        let mut chunks = engine::chunk::ChunkFacts {
+            act_chunks: vec![(16, 1), (128, 2), (512, 6), (2048, 12)],
+            act_replay: vec![replay(16), replay(128), replay(512), replay(2048)],
+            eager_rungs: vec![16, 2048],
+            ..engine::chunk::ChunkFacts::default()
+        };
+        keep_rungs_through(&mut chunks, 512);
+        assert_eq!(chunks.act_chunks, [(16, 1), (128, 2), (512, 6)]);
+        assert_eq!(
+            chunks.act_replay,
+            [replay(16), replay(128), replay(512)],
+            "each kept rung keeps its own bound"
+        );
+        assert_eq!(chunks.eager_rungs, [16]);
+    }
 
     fn sample_pp_plan() -> ShardGroupPlan {
         ShardGroupPlan {
