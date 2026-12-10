@@ -653,14 +653,25 @@ pub struct Frames {
     pub capped: bool,
 }
 
+/// The most fires one timed frame holds ([`timed_frames`]). A fire whose
+/// time never agrees with itself -- a clock still moving under the frame's
+/// own load, the device heating as each frame runs twice the last -- would
+/// otherwise double its frame until one submission held 2^31 of them: an
+/// 8192^3 matmul (35 ms on an M5 Max) is an hour a frame by 2^17. At this
+/// many, a fire as short as a launch (8 us) runs a frame of 30 ms, which
+/// amortizes its submission, and the longest fire a rates step times a
+/// frame of minutes, which ends.
+pub const MAX_FIRES: u32 = 1 << 12;
+
 /// A measurement's frame length, the one rule for every engine: frames of
 /// 1, 2, 4, ... fires (`frame(fires)` runs one and returns its ns), doubled
 /// until the time a fire stops moving by more than [`AGREEMENT`]
 /// ([`settle`]): the clock held through the frame and its submission
-/// amortized. `max_submit` (the device's bound on one submission, where it
-/// states one) is the only cap: no frame past it is laid, and `estimate_ns`
-/// (one fire's, where the caller can say) past it is refused by name
-/// without running.
+/// amortized. Two caps stop the doubling short of that: [`MAX_FIRES`],
+/// every engine's, and `max_submit` (the device's bound on one submission,
+/// where it states one): no frame past either is laid, and `estimate_ns`
+/// (one fire's, where the caller can say) past `max_submit` is refused by
+/// name without running.
 pub fn timed_frames<E>(
     max_submit: Option<std::time::Duration>,
     estimate_ns: Option<f64>,
@@ -682,6 +693,9 @@ pub fn timed_frames<E>(
     let mut per = f64::NAN;
     let settled = settle(|i| {
         let count = 1u32 << i.min(31);
+        if count > MAX_FIRES {
+            return Ok(None);
+        }
         if i > 0
             && let Some(cap) = cap
             && per * f64::from(count) > cap
@@ -1648,6 +1662,24 @@ mod tests {
         // The next frame of that length reads the fast state.
         let next = frame(frames.fires).expect("a frame") / f64::from(frames.fires);
         assert_eq!(next, 1.0, "the point is timed at the clock its load holds");
+    }
+
+    /// A fire whose time never agrees with itself stops doubling at
+    /// [`MAX_FIRES`](super::MAX_FIRES), capped, rather than laying a frame
+    /// of 2^31 fires.
+    #[test]
+    fn a_fire_that_never_settles_stops_at_the_most_fires_a_frame_holds() {
+        let most = std::cell::Cell::new(0u32);
+        // Each frame 10% slower a fire than the last: never within AGREEMENT.
+        let frame = |k: u32| -> Result<f64, String> {
+            most.set(most.get().max(k));
+            Ok(f64::from(k) * 1.1f64.powi(k.ilog2() as i32))
+        };
+        let frames =
+            super::timed_frames(None, None, frame, |why: String| why).expect("it ends");
+        assert!(frames.capped, "the doubling was stopped, not settled");
+        assert_eq!(frames.fires, super::MAX_FIRES);
+        assert_eq!(most.get(), super::MAX_FIRES, "no frame past the cap is laid");
     }
 
     use super::*;

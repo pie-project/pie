@@ -581,8 +581,8 @@ pub fn provenance(device: &str) -> (&'static str, String) {
 /// (`engine::rates::rates_at_load`, every engine's rule): as its layers
 /// state them where they state them all; else `device`'s own, measured
 /// before the load is ready, saved to the user's profile under `profiles`.
-/// Metal states no bound on one submission yet, so its frames settle
-/// uncapped (`engine::rates::timed_frames`).
+/// Metal states no bound on one submission yet, so its frames are capped by
+/// `engine::rates::MAX_FIRES` alone (`engine::rates::timed_frames`).
 pub fn at_load(
     device: &Context,
     chip: profile::Profile,
