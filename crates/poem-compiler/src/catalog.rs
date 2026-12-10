@@ -401,7 +401,6 @@ impl Catalog {
     }
 
     /// Every split candidate, none of them built yet.
-<<<<<<< HEAD
     /// A few of [`Catalog::splits`] a model: the first of its deployments
     /// split across the fewest of [`RANKS`] that builds, and the first
     /// split across the most. What a test checks of a split, short of every
@@ -451,8 +450,6 @@ impl Catalog {
         ats.into_iter().map(move |at| &splits[at].deployment)
     }
 
-=======
->>>>>>> origin/main
     fn split_rows(&self) -> &[Split] {
         self.splits.get_or_init(|| {
             self.split_candidates()
