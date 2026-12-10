@@ -270,7 +270,10 @@ fn a_mac_whose_bridge_does_not_load_runs_its_family_on_the_gpu() {
     let _device = crate::device_alone();
     let (profile, report) =
         chip::resolve("Apple M5 Max", &chip::facts(10, Some(40), 10, false), None);
-    assert_eq!(report.used, Source::Seeded("apple10.toml".into()));
+    assert_eq!(
+        report.layers.first(),
+        Some(&Source::Seeded("apple10.toml".into()))
+    );
     assert!(report.rejected.is_empty(), "{report:?}");
     let t = Tuning::new(profile.clone(), false, Some(40));
     assert!(
