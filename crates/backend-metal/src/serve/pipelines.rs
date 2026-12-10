@@ -545,7 +545,7 @@ impl Shell {
                 // Each dropped fire's command buffer goes back with its own
                 // pool: left to the thread's, a walk of more fires than the
                 // queue holds command buffers blocks making the next one.
-                pooled(|| -> Result<()> {
+                let fired = pooled(|| -> Result<()> {
                     let prepared = FrameShell::prepare(
                         self,
                         StepView {
@@ -564,7 +564,9 @@ impl Shell {
                         drop(self.walk(&prepared, Form::DryAlone)?);
                     }
                     Ok(())
-                })?;
+                });
+                self.frozen_ahead.clear();
+                fired?;
                 fires += 1;
             }
             // The text fires' matmul shapes.
@@ -642,6 +644,7 @@ impl Shell {
             Ok(fires)
         })();
         self.warming = false;
+        self.frozen_ahead.clear();
         let pictured = crate::kernels_metal::linear::gemm::record_shapes(false);
         let covered = crate::kernels_metal::linear::qmm::cover_rows(false);
         tracing::debug!(
