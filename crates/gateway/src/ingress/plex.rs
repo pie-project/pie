@@ -24,7 +24,7 @@ pub struct LocalBudgetRequest {
     pub lease_ms: u64,
 }
 
-/// Applies a live local/node memory budget override (`pie memory`) to every
+/// Applies a live local/node memory budget override to every
 /// worker linked to this gateway via `WorkerControl::memory_budgets`.
 pub async fn memory_budget(
     State(state): State<GatewayState>,

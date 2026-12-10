@@ -184,13 +184,20 @@ try {
         Stop-WithError "archive did not contain a pie.exe binary"
     }
 
-    Write-Step "Installing binary"
+    Write-Step "Installing binaries"
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-    Copy-Item -Force -Path $sourceExe.FullName -Destination (Join-Path $installDir "pie.exe")
+    $installedBins = @()
+    foreach ($binName in @("pie.exe", "pie-controller.exe", "pie-gateway.exe", "pie-pool.exe")) {
+        $candidate = Get-ChildItem -Path $extractDir -Filter $binName -File -Recurse | Select-Object -First 1
+        if ($candidate) {
+            Copy-Item -Force -Path $candidate.FullName -Destination (Join-Path $installDir $binName)
+            $installedBins += $binName
+        }
+    }
 
     Add-UserPath $installDir
 
-    Write-Ok "Pie was installed to $(Join-Path $installDir "pie.exe")"
+    Write-Ok "Installed $($installedBins -join ', ') to $installDir"
 
     # Python and JavaScript inferlets run under a language component per
     # language. Each is its own archive, laid out like PIE_HOME and extracted

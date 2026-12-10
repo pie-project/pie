@@ -96,7 +96,7 @@ pub struct RemotePages {
     /// at the final sealed prefill page (`start + count * page_tokens`, Rev 7 §4.1).
     pub hybrid: Option<state::HybridBoundarySnapshot>,
     /// When set, the prefill shard(s) pushed KV (+ hybrid) pages directly to this
-    /// TCP `pie pool` endpoint (zero KV bytes proxied through Runtime).
+    /// TCP `pie-pool` endpoint (zero KV bytes proxied through Runtime).
     pub pool: Option<String>,
     /// Per-shard layouts pushed to `pool` for asymmetric `state::reshard::plan` import.
     pub shard_layouts: Vec<state::ShardLayout>,
@@ -570,7 +570,7 @@ async fn take(
     Ok(n)
 }
 
-/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into
+/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into
 /// this worker's shard(s) via `ShardMutation::ImportKvFromPool` (zero KV bytes
 /// routed through the Runtime process), and files them in `KvStore` as resident.
 #[allow(clippy::too_many_arguments)]

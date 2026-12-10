@@ -33,7 +33,7 @@ fn child(role: &str) {
     });
     let wedged_flush = role == "wedged-flush";
     let blocking_flush = role == "blocking-flush";
-    rt.block_on(node::stop::exit_after_fatal_fault(
+    rt.block_on(daemon::stop::exit_after_fatal_fault(
         "test",
         "shard 1 faulted",
         GRACE,

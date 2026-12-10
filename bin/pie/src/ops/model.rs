@@ -205,7 +205,7 @@ struct CheckFailed<'a> {
     error: String,
 }
 
-pub fn run(cmd: ModelCmd, global: &crate::args::GlobalArgs, json: bool) -> Result<Answer> {
+pub fn run(cmd: ModelCmd, global: &daemon::GlobalArgs, json: bool) -> Result<Answer> {
     match cmd {
         ModelCmd::List => list(),
         ModelCmd::Info { name } => info(name),
@@ -213,7 +213,7 @@ pub fn run(cmd: ModelCmd, global: &crate::args::GlobalArgs, json: bool) -> Resul
             if args.parent_stdin {
                 exit_when_stdin_closes("import");
             }
-            let platform = match crate::args::config_path(global) {
+            let platform = match daemon::config_path(global) {
                 Some((path, origin)) => PlatformChoice::ConfigFile {
                     path,
                     origin: origin.describe(),

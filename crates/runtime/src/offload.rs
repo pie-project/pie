@@ -16,7 +16,7 @@ static PREFILL_MIN_SUFFIX_TOKENS: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HOME_KV_HANDLE: LazyLock<RwLock<Option<engine::KvHandle>>> =
     LazyLock::new(|| RwLock::new(None));
 
-/// Optional TCP `pie pool` address for direct `Shard -> Pool -> Shard` P/D KV transfer.
+/// Optional TCP `pie-pool` address for direct `Shard -> Pool -> Shard` P/D KV transfer.
 static POOL_ADDR: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
 
 /// Total KV bytes proxied through the Runtime process (must remain `0` on the
@@ -27,12 +27,12 @@ static RUNTIME_KV_BYTES_PROXIED: AtomicU64 = AtomicU64::new(0);
 /// data plane without traversing the Runtime process.
 static SHARD_DATA_PLANE_KV_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Configures the TCP `pie pool` endpoint for direct `Shard -> Pool -> Shard` P/D.
+/// Configures the TCP `pie-pool` endpoint for direct `Shard -> Pool -> Shard` P/D.
 pub fn set_pool_addr(addr: Option<String>) {
     *POOL_ADDR.write().unwrap() = addr;
 }
 
-/// Returns the configured TCP `pie pool` endpoint, if any.
+/// Returns the configured TCP `pie-pool` endpoint, if any.
 #[must_use]
 pub fn pool_addr() -> Option<String> {
     POOL_ADDR.read().unwrap().clone()

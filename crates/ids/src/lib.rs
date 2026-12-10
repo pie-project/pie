@@ -19,15 +19,6 @@ impl std::fmt::Display for GatewayId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct NodeId(pub u64);
-
-impl std::fmt::Display for NodeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "node#{}", self.0)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PoolId(pub u64);
 
 impl std::fmt::Display for PoolId {
@@ -40,7 +31,6 @@ impl std::fmt::Display for PoolId {
 pub enum MemberId {
     Runtime(WorkerId),
     Gateway(GatewayId),
-    Node(NodeId),
     Pool(PoolId),
 }
 
@@ -51,7 +41,7 @@ impl MemberId {
         match self {
             MemberId::Runtime(id) => Some(format!("rt:{}", id.0)),
             MemberId::Pool(id) => Some(format!("pool:{}", id.0)),
-            MemberId::Gateway(_) | MemberId::Node(_) => None,
+            MemberId::Gateway(_) => None,
         }
     }
 
@@ -82,12 +72,6 @@ impl From<GatewayId> for MemberId {
     }
 }
 
-impl From<NodeId> for MemberId {
-    fn from(id: NodeId) -> Self {
-        MemberId::Node(id)
-    }
-}
-
 impl From<PoolId> for MemberId {
     fn from(id: PoolId) -> Self {
         MemberId::Pool(id)
@@ -99,7 +83,6 @@ impl std::fmt::Display for MemberId {
         match self {
             MemberId::Runtime(id) => write!(f, "rt#{}", id.0),
             MemberId::Gateway(id) => write!(f, "{id}"),
-            MemberId::Node(id) => write!(f, "{id}"),
             MemberId::Pool(id) => write!(f, "{id}"),
         }
     }

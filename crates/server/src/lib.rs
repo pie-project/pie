@@ -50,8 +50,6 @@ pub use link::control::ControlLink;
 #[cfg(feature = "net")]
 pub use link::reshard;
 #[cfg(feature = "net")]
-pub use pool::{PoolStore, run as run_pool};
-#[cfg(feature = "net")]
 pub use serve::{WorkerHandle, run, run_with};
 
 /// Swaps the worker policy for the one `config`'s `[runtime] worker_policy` names

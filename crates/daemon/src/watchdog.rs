@@ -12,8 +12,8 @@
 //!   `SIGKILL`), the watchdog sends `SIGTERM` to this process (or its process
 //!   group when it is group leader) and escalates to `_exit(1)` after 250 ms.
 
-/// Environment variable set by `NodeSupervisor` and multi-process `pie serve`
-/// launchers so spawned child processes watch their parent PID automatically.
+/// Environment variable set by multi-process `pie serve` launchers so spawned
+/// child processes watch their parent PID automatically.
 pub const WATCH_PARENT_PID_ENV: &str = "PIE_WATCH_PARENT_PID";
 
 /// Checks [`WATCH_PARENT_PID_ENV`] and installs the parent-death watchdog if a

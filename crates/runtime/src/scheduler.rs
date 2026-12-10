@@ -328,7 +328,7 @@ pub(crate) async fn drop_slots(engine_id: usize, space: String, snapshot: String
         .map(drop)
 }
 
-/// Exports resident KV (+ hybrid) pages directly from the shard(s) to a TCP `pie pool`
+/// Exports resident KV (+ hybrid) pages directly from the shard(s) to a TCP `pie-pool`
 /// without routing raw KV bytes through the Runtime process.
 pub(crate) async fn export_kv_to_pool(
     engine_id: usize,
@@ -346,7 +346,7 @@ pub(crate) async fn export_kv_to_pool(
     Ok(serde_json::from_slice(&answer)?)
 }
 
-/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into the
+/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into the
 /// shard(s) without routing raw KV bytes through the Runtime process.
 pub(crate) async fn import_kv_from_pool(
     engine_id: usize,

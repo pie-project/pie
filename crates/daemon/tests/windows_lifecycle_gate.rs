@@ -38,8 +38,6 @@ fn lifecycle_helper_entry() {
     };
     let exe = std::env::current_exe().unwrap();
     match role.as_str() {
-        // The middle process: spawn a grandchild guarded one way, report its
-        // PID, then wait to be killed.
         "middle-watchdog" | "middle-job" => {
             let mut cmd = Command::new(&exe);
             cmd.args(["lifecycle_helper_entry", "--exact", "--nocapture"])
@@ -48,7 +46,10 @@ fn lifecycle_helper_entry() {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if role == "middle-watchdog" {
-                cmd.env(node::WATCH_PARENT_PID_ENV, std::process::id().to_string());
+                cmd.env(
+                    daemon::watchdog::WATCH_PARENT_PID_ENV,
+                    std::process::id().to_string(),
+                );
             }
             #[allow(
                 clippy::zombie_processes,
@@ -56,20 +57,18 @@ fn lifecycle_helper_entry() {
             )]
             let leaf = cmd.spawn().unwrap();
             if role == "middle-job" {
-                node::watchdog::adopt_child(leaf.id());
+                daemon::watchdog::adopt_child(leaf.id());
             }
             std::fs::write(std::env::var(PID_FILE).unwrap(), leaf.id().to_string()).unwrap();
             std::thread::sleep(Duration::from_secs(120));
         }
-        // A daemon's signal wait: exits 7 when asked to stop.
         "stoppable" => {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(node::stop::stop_requested());
+            rt.block_on(daemon::stop::stop_requested());
             std::process::exit(7);
         }
-        // The leaf: install the watchdog if asked, then outlive the test.
         "leaf" => {
-            node::install_parent_death_watchdog_from_env();
+            daemon::watchdog::install_parent_death_watchdog_from_env();
             std::thread::sleep(Duration::from_secs(120));
         }
         other => panic!("unknown role {other}"),
@@ -108,7 +107,7 @@ fn leaf_dies_with_killed_middle(role: &str) {
         "leaf exited on its own"
     );
 
-    middle.kill().unwrap(); // TerminateProcess: no cleanup runs in the middle
+    middle.kill().unwrap();
     middle.wait().unwrap();
     let _ = std::fs::remove_file(&pid_file);
     assert!(
@@ -127,8 +126,6 @@ fn an_adopted_child_dies_with_its_hard_killed_parent() {
     leaf_dies_with_killed_middle("middle-job");
 }
 
-/// A stop request reaches a console-less process and it exits on its own
-/// (the drain path), not by termination.
 #[test]
 fn a_stop_request_ends_a_waiting_process_gracefully() {
     let exe = std::env::current_exe().unwrap();
@@ -141,7 +138,7 @@ fn a_stop_request_ends_a_waiting_process_gracefully() {
         .spawn()
         .unwrap();
     let t0 = Instant::now();
-    while !node::stop::request_stop(child.id()) {
+    while !daemon::stop::request_stop(child.id()) {
         assert!(
             t0.elapsed() < Duration::from_secs(30),
             "the stop event never appeared"

@@ -1,61 +1,58 @@
 //! What a long-running pie process does at start and stop: the role it boots
-//! as, its config file, tracing and `/metrics`, signals and panics.
+//! as, its config file, tracing and `/metrics`, signals, panics, graceful
+//! cross-process stop requests, and parent-death watchdogs.
+
+pub mod args;
+pub mod stop;
+pub mod watchdog;
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::args::{GlobalArgs, Origin, config_path};
+pub use args::{GlobalArgs, Origin, config_path};
 
-/// Who a process boots as: its name, version, and `/metrics` address.
+/// Who a process boots as: its name, version, `/metrics` address, and optional
+/// role-specific Prometheus metrics callback.
 pub struct BootSpec {
     pub name: &'static str,
     pub version: &'static str,
     pub default_metrics_listen: Option<&'static str>,
+    pub extra_metrics: Option<fn() -> String>,
 }
 
 impl BootSpec {
-    fn new(name: &'static str) -> Self {
+    #[must_use]
+    pub fn new(name: &'static str) -> Self {
         Self {
             name,
             version: "0.0.0",
             default_metrics_listen: None,
+            extra_metrics: None,
         }
     }
 
+    #[must_use]
     pub fn version(mut self, version: &'static str) -> Self {
         self.version = version;
         self
     }
 
-    fn default_metrics_listen(mut self, addr: &'static str) -> Self {
-        self.default_metrics_listen = Some(addr);
+    #[must_use]
+    pub fn extra_metrics(mut self, f: fn() -> String) -> Self {
+        self.extra_metrics = Some(f);
         self
     }
 
-    pub fn pool() -> Self {
-        Self::new("pool").default_metrics_listen("127.0.0.1:9100")
-    }
-
-    pub fn gateway() -> Self {
-        Self::new("gateway").default_metrics_listen("127.0.0.1:9101")
-    }
-
-    pub fn controller() -> Self {
-        Self::new("controller").default_metrics_listen("127.0.0.1:9102")
-    }
-
-    pub fn node() -> Self {
-        Self::new("node")
-    }
-
-    pub fn pie() -> Self {
-        Self::new("pie")
+    #[must_use]
+    pub fn default_metrics_listen(mut self, addr: &'static str) -> Self {
+        self.default_metrics_listen = Some(addr);
+        self
     }
 }
 
@@ -67,11 +64,13 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    #[must_use]
     pub fn config_str(&self) -> &str {
         &self.config
     }
 
     /// The explicit config file the role read, if any.
+    #[must_use]
     pub fn config_path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
     }
@@ -120,11 +119,12 @@ impl Ctx {
     }
 
     /// Runs until either an OS shutdown signal arrives (clean exit 0) or a fatal
-    /// shard fault fires (flushes client error frames within `DRAIN_GRACE` and
-    /// exits non-zero so a supervisor warm-restarts the replica, Rev 7 §3.4.3).
+    /// shard fault fires (flushes client error frames within `grace` and exits
+    /// non-zero so a supervisor warm-restarts the replica, Rev 7 §3.4.3).
     pub async fn run_until_signal_or_fault(
         self,
         mut fault_rx: tokio::sync::oneshot::Receiver<String>,
+        grace: Duration,
         on_signal: impl Future<Output = ()>,
         on_fault: impl Future<Output = ()>,
     ) -> ExitCode {
@@ -137,32 +137,20 @@ impl Ctx {
             }
             res = &mut fault_rx => {
                 let reason = res.unwrap_or_else(|_| "fatal shard fault".into());
-                node::stop::exit_after_fatal_fault(self.name, &reason, server::DRAIN_GRACE, on_fault).await
+                stop::exit_after_fatal_fault(self.name, &reason, grace, on_fault).await
             }
         }
     }
 }
 
-fn init_observability(log_level: &str) {
+/// Initializes tracing and the panic hook for a one-shot CLI subcommand or daemon.
+pub fn init_observability(log_level: &str) {
     init_tracing(log_level);
     install_panic_hook();
-    install_crypto_provider();
-}
-
-fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-/// What a one-shot command (`pie config`, `pie doctor`, ...) sets up: tracing,
-/// the panic hook and rustls.
-pub fn init_command(global: &GlobalArgs) {
-    init_observability(&global.log_level);
-    runtime::catalog::install(&artifact::paths::models_dir());
 }
 
 pub fn init(spec: BootSpec, global: GlobalArgs) -> Result<Ctx> {
     init_observability(&global.log_level);
-    runtime::catalog::install(&artifact::paths::models_dir());
 
     let (config, path) = read_config(&global)?;
 
@@ -179,7 +167,13 @@ pub fn init(spec: BootSpec, global: GlobalArgs) -> Result<Ctx> {
     };
 
     if let Some(addr) = metrics_addr {
-        spawn_metrics(addr, Instant::now(), spec.name, spec.version)?;
+        spawn_metrics(
+            addr,
+            Instant::now(),
+            spec.name,
+            spec.version,
+            spec.extra_metrics,
+        )?;
     }
 
     banner(spec.name, spec.version, metrics_addr);
@@ -204,8 +198,55 @@ fn read_config(global: &GlobalArgs) -> Result<(String, Option<std::path::PathBuf
     Ok((text, Some(path)))
 }
 
+const QUIET: [(&str, tracing_subscriber::filter::LevelFilter); 2] = [
+    ("naga", tracing_subscriber::filter::LevelFilter::WARN),
+    ("tarpc", tracing_subscriber::filter::LevelFilter::INFO),
+];
+
+/// The tracing filter for `level`: `RUST_LOG` when it is set, as it says;
+/// otherwise `level` with [`QUIET`]'s targets held down.
+#[must_use]
+pub fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(quieted(level)))
+}
+
+fn quieted(filter: &str) -> String {
+    use tracing_subscriber::filter::LevelFilter;
+
+    let directives: Vec<&str> = filter
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .collect();
+    let target_of = |directive: &str| -> Option<String> {
+        let head = directive.split(['[', '=']).next().unwrap_or("");
+        let names_a_target = directive.contains('=') || directive.contains('[');
+        (names_a_target || head.parse::<LevelFilter>().is_err()).then(|| head.trim().to_owned())
+    };
+    let base = directives
+        .iter()
+        .rev()
+        .filter(|d| target_of(d).is_none())
+        .find_map(|d| d.parse::<LevelFilter>().ok())
+        .unwrap_or(LevelFilter::OFF);
+    let named = |target: &str| {
+        directives.iter().filter_map(|d| target_of(d)).any(|t| {
+            t == target
+                || t.starts_with(&format!("{target}::"))
+                || target.starts_with(&format!("{t}::"))
+        })
+    };
+    QUIET
+        .iter()
+        .filter(|(target, at)| *at < base && !named(target))
+        .fold(filter.to_owned(), |filter, (target, at)| {
+            format!("{filter},{target}={}", at.to_string().to_lowercase())
+        })
+}
+
 fn init_tracing(log_level: &str) {
-    let filter = runtime::bootstrap::log_filter(log_level);
+    let filter = log_filter(log_level);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -217,6 +258,7 @@ fn spawn_metrics(
     start: Instant,
     component: &'static str,
     version: &'static str,
+    extra: Option<fn() -> String>,
 ) -> Result<()> {
     let std_listener =
         std::net::TcpListener::bind(addr).with_context(|| format!("bind /metrics on {addr}"))?;
@@ -228,7 +270,7 @@ fn spawn_metrics(
         loop {
             match listener.accept().await {
                 Ok((sock, _)) => {
-                    tokio::spawn(handle_scrape(sock, start, component, version));
+                    tokio::spawn(handle_scrape(sock, start, component, version, extra));
                 }
                 Err(e) => tracing::warn!("/metrics accept error: {e}"),
             }
@@ -237,12 +279,18 @@ fn spawn_metrics(
     Ok(())
 }
 
-async fn handle_scrape(mut sock: TcpStream, start: Instant, component: &str, version: &str) {
+async fn handle_scrape(
+    mut sock: TcpStream,
+    start: Instant,
+    component: &str,
+    version: &str,
+    extra: Option<fn() -> String>,
+) {
     let mut buf = [0u8; 1024];
     let n = sock.read(&mut buf).await.unwrap_or(0);
     let req = String::from_utf8_lossy(&buf[..n]);
     let resp = if req.starts_with("GET /metrics") {
-        let body = render(start, component, version);
+        let body = render(start, component, version, extra);
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),
@@ -254,52 +302,17 @@ async fn handle_scrape(mut sock: TcpStream, start: Instant, component: &str, ver
     let _ = sock.write_all(resp.as_bytes()).await;
 }
 
-fn render(start: Instant, component: &str, version: &str) -> String {
+fn render(start: Instant, component: &str, version: &str, extra: Option<fn() -> String>) -> String {
     let uptime = start.elapsed().as_secs_f64();
+    let tail = extra.map_or_else(String::new, |f| f());
     format!(
         "# HELP pie_build_info Build/identity info (always 1).\n\
          # TYPE pie_build_info gauge\n\
          pie_build_info{{component=\"{component}\",version=\"{version}\"}} 1\n\
          # HELP pie_uptime_seconds Seconds since process start.\n\
          # TYPE pie_uptime_seconds gauge\n\
-         pie_uptime_seconds {uptime}\n\
-         # HELP pie_kv_cached_from_below_tokens_total Prompt tokens served from cached KV brought back up from the host or disk tier.\n\
-         # TYPE pie_kv_cached_from_below_tokens_total counter\n\
-         pie_kv_cached_from_below_tokens_total {below}\n{rows}{waiting}",
-        below = runtime::store::CACHED_FROM_BELOW_TOKENS.load(std::sync::atomic::Ordering::Relaxed),
-        rows = policy_rows(),
-        waiting = runtime::store::waiting::metrics(),
+         pie_uptime_seconds {uptime}\n{tail}"
     )
-}
-
-/// The worker policy's rows the port enacted, and those it passed over, by column.
-fn policy_rows() -> String {
-    let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
-    let mut out = String::from(
-        "# HELP pie_plex_rows_enacted_total Worker policy rows the port enacted (set or cleared), by column.\n\
-         # TYPE pie_plex_rows_enacted_total counter\n",
-    );
-    for (column, count) in runtime::policy::COLUMNS
-        .iter()
-        .zip(&runtime::policy::ROWS_ENACTED)
-    {
-        out += &format!(
-            "pie_plex_rows_enacted_total{{column=\"{column}\"}} {}\n",
-            load(count)
-        );
-    }
-    out += "# HELP pie_plex_rows_passed_over_total Worker policy rows whose key named no process this worker could hold, by column.\n\
-            # TYPE pie_plex_rows_passed_over_total counter\n";
-    for (column, count) in runtime::policy::COLUMNS
-        .iter()
-        .zip(&runtime::policy::ROWS_PASSED_OVER)
-    {
-        out += &format!(
-            "pie_plex_rows_passed_over_total{{column=\"{column}\"}} {}\n",
-            load(count)
-        );
-    }
-    out
 }
 
 fn install_panic_hook() {
@@ -311,7 +324,11 @@ fn install_panic_hook() {
 }
 
 fn banner(name: &str, version: &str, metrics: Option<SocketAddr>) {
-    eprintln!("pie-{name} {version}");
+    if name == "pie" {
+        eprintln!("pie {version}");
+    } else {
+        eprintln!("pie-{name} {version}");
+    }
     if let Some(addr) = metrics {
         tracing::info!("/metrics serving on http://{addr}/metrics");
     }
@@ -342,8 +359,6 @@ async fn wait_for_signal() {
     }
     #[cfg(not(unix))]
     {
-        // Another pie process asks for a drain through the stop event (the
-        // stand-in for SIGTERM); a console sends Ctrl-C or Ctrl-Break.
         #[cfg(windows)]
         let ctrl_break = async {
             match tokio::signal::windows::ctrl_break() {
@@ -358,7 +373,7 @@ async fn wait_for_signal() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => tracing::info!("received Ctrl-C"),
             () = ctrl_break => tracing::info!("received Ctrl-Break"),
-            () = node::stop::stop_requested() => tracing::info!("received a stop request"),
+            () = stop::stop_requested() => tracing::info!("received a stop request"),
         }
     }
 }
@@ -368,15 +383,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_role_names_its_config_and_metrics() {
-        assert_eq!(BootSpec::pool().name, "pool");
-        assert!(BootSpec::pool().default_metrics_listen.is_some());
-        assert_eq!(BootSpec::gateway().name, "gateway");
-        assert_eq!(BootSpec::controller().name, "controller");
-        assert_eq!(BootSpec::node().name, "node");
-        assert_eq!(BootSpec::pie().name, "pie");
-        assert!(BootSpec::pie().default_metrics_listen.is_none());
-        assert_eq!(BootSpec::gateway().version("1.2.3").version, "1.2.3");
+    fn boot_spec_builder_sets_name_version_and_default_metrics() {
+        let bare = BootSpec::new("pie");
+        assert_eq!(bare.name, "pie");
+        assert!(bare.default_metrics_listen.is_none());
+
+        let configured = BootSpec::new("gateway")
+            .default_metrics_listen("127.0.0.1:9101")
+            .version("1.2.3");
+        assert_eq!(configured.name, "gateway");
+        assert_eq!(configured.default_metrics_listen, Some("127.0.0.1:9101"));
+        assert_eq!(configured.version, "1.2.3");
     }
 
     #[test]

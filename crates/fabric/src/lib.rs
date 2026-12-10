@@ -9,13 +9,10 @@
 //!   RPC (`GatewayInbound`, `WorkerControl`, `TwoWayMessage`).
 //! - [`peer`]: Direct Worker <-> Worker / Shard <-> Pool P/D metadata & hybrid state
 //!   handshake (`Peer`, `Hello`, `Prefill`, `Pages`).
-//! - [`supervisor`]: Bare-metal Node supervisor lifecycle & memory RPC
-//!   (`Node`, `LaunchModelRequest`, `RunningModel`, `NodeStatus`).
 //! - [`topology`]: Distributed vs single-node topology mode parsing & validation.
 
 pub mod control;
 pub mod gateway;
 pub mod peer;
-pub mod supervisor;
 #[cfg(feature = "client")]
 pub mod topology;

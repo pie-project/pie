@@ -185,7 +185,7 @@ impl Cluster {
                 }
                 None => false,
             },
-            MemberId::Node(_) | MemberId::Pool(_) => true,
+            MemberId::Pool(_) => true,
         }
     }
 

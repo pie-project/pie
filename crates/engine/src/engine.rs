@@ -988,7 +988,7 @@ pub trait Peers: Engine {
         Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
     }
 
-    /// Exports local KV (+ hybrid) pages directly from shard(s) to a TCP `pie pool`
+    /// Exports local KV (+ hybrid) pages directly from shard(s) to a TCP `pie-pool`
     /// without routing raw KV bytes through the Runtime process.
     fn export_kv_to_pool(
         &mut self,
@@ -1000,7 +1000,7 @@ pub trait Peers: Engine {
         Err(Error::unsupported(self.kind(), "export_kv_to_pool"))
     }
 
-    /// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into
+    /// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into
     /// shard(s) without routing raw KV bytes through the Runtime process.
     fn import_kv_from_pool(
         &mut self,

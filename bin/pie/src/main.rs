@@ -1,5 +1,3 @@
-mod args;
-mod daemon;
 mod ops;
 mod ui;
 
@@ -22,7 +20,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 )]
 struct Cli {
     #[command(flatten)]
-    global: crate::args::GlobalArgs,
+    global: daemon::GlobalArgs,
 
     #[arg(long, global = true)]
     json: bool,
@@ -38,30 +36,6 @@ struct Cli {
 enum Command {
     /// Serve a model (single replica, `--dp` independent replicas, or `--ep` coupled group).
     Serve(Box<ServeArgs>),
-
-    /// Run the cluster Controller daemon.
-    Controller(ops::cluster::ControllerArgs),
-
-    /// Run the cluster Gateway daemon.
-    Gateway(ops::cluster::GatewayArgs),
-
-    /// Run the bare-metal Node supervisor (`pie up`/`ps`/`memory`/`down`).
-    Node(ops::node::NodeArgs),
-
-    /// Launch a managed model on the local Node supervisor.
-    Up(ops::node::UpArgs),
-
-    /// Stop and drain a managed model on the local Node supervisor.
-    Down(ops::node::DownArgs),
-
-    /// List managed models and host/cgroup v2 memory pressure on the Node supervisor.
-    Ps(ops::node::PsArgs),
-
-    /// Update a managed model's memory budget override on the Node supervisor.
-    Memory(ops::node::MemoryArgs),
-
-    /// Serve a pinned-DRAM KV Pool over TCP.
-    Pool(ops::node::PoolArgs),
 
     /// Serve a headless remote Shard over authenticated TLS 1.3 (`--listen --auth-token-file`).
     ///
@@ -243,7 +217,7 @@ struct ServeArgs {
     #[arg(long, value_name = "ADDR")]
     offload_listen: Option<String>,
 
-    /// TCP `pie pool` address (`host:port`) for direct `Shard -> Pool -> Shard` P/D KV transfer.
+    /// TCP `pie-pool` address (`host:port`) for direct `Shard -> Pool -> Shard` P/D KV transfer.
     #[arg(long, value_name = "ADDR")]
     offload_pool: Option<String>,
 
@@ -294,8 +268,58 @@ fn report(error: &anyhow::Error) {
     }
 }
 
+fn install_pie_process_globals() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    runtime::catalog::install(&artifact::paths::models_dir());
+}
+
+fn worker_metrics() -> String {
+    let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    let mut rows = String::from(
+        "# HELP pie_plex_rows_enacted_total Worker policy rows the port enacted (set or cleared), by column.\n\
+         # TYPE pie_plex_rows_enacted_total counter\n",
+    );
+    for (column, count) in runtime::policy::COLUMNS
+        .iter()
+        .zip(&runtime::policy::ROWS_ENACTED)
+    {
+        rows += &format!(
+            "pie_plex_rows_enacted_total{{column=\"{column}\"}} {}\n",
+            load(count)
+        );
+    }
+    rows += "# HELP pie_plex_rows_passed_over_total Worker policy rows whose key named no process this worker could hold, by column.\n\
+            # TYPE pie_plex_rows_passed_over_total counter\n";
+    for (column, count) in runtime::policy::COLUMNS
+        .iter()
+        .zip(&runtime::policy::ROWS_PASSED_OVER)
+    {
+        rows += &format!(
+            "pie_plex_rows_passed_over_total{{column=\"{column}\"}} {}\n",
+            load(count)
+        );
+    }
+    format!(
+        "# HELP pie_kv_cached_from_below_tokens_total Prompt tokens served from cached KV brought back up from the host or disk tier.\n\
+         # TYPE pie_kv_cached_from_below_tokens_total counter\n\
+         pie_kv_cached_from_below_tokens_total {below}\n{rows}{waiting}",
+        below = runtime::store::CACHED_FROM_BELOW_TOKENS.load(std::sync::atomic::Ordering::Relaxed),
+        waiting = runtime::store::waiting::metrics(),
+    )
+}
+
+pub(crate) fn init_pie_daemon(global: daemon::GlobalArgs) -> anyhow::Result<daemon::Ctx> {
+    install_pie_process_globals();
+    daemon::init(
+        daemon::BootSpec::new("pie")
+            .version(env!("CARGO_PKG_VERSION"))
+            .extra_metrics(worker_metrics),
+        global,
+    )
+}
+
 fn main() -> ExitCode {
-    node::watchdog::install_parent_death_watchdog_from_env();
+    daemon::watchdog::install_parent_death_watchdog_from_env();
     #[cfg(feature = "rocm")]
     {
         if let Some(code) = server::region_compiler::main_if_asked() {
@@ -348,12 +372,6 @@ async fn run() -> anyhow::Result<ExitCode> {
             }
             return serve(cli.global, cli.diag.as_deref(), &args).await;
         }
-        Command::Controller(args) => {
-            return ops::cluster::run_controller(cli.global, args).await;
-        }
-        Command::Gateway(args) => return ops::cluster::run_gateway(cli.global, args).await,
-        Command::Node(args) => return ops::node::run_node(cli.global, args).await,
-        Command::Pool(args) => return ops::node::run_pool(cli.global, args).await,
         Command::Shard(args) => {
             return ops::shard::run_shard(cli.global, cli.diag.clone(), args).await;
         }
@@ -366,22 +384,13 @@ async fn run() -> anyhow::Result<ExitCode> {
     // abort then writes to) must come back as an error to handle, not
     // end the coordinator before it flushes its clients and exits non-zero.
     die_quietly_on_closed_pipe();
-    crate::daemon::init_command(&cli.global);
+    daemon::init_observability(&cli.global.log_level);
+    install_pie_process_globals();
 
     let answer = match cli.command {
-        Command::Serve(_)
-        | Command::Controller(_)
-        | Command::Gateway(_)
-        | Command::Node(_)
-        | Command::Pool(_)
-        | Command::Shard(_) => {
+        Command::Serve(_) | Command::Shard(_) => {
             unreachable!("long-running daemon commands return before one-shot op dispatch")
         }
-
-        Command::Up(args) => ops::node::run_up(args).await?,
-        Command::Down(args) => ops::node::run_down(args).await?,
-        Command::Ps(args) => ops::node::run_ps(args).await?,
-        Command::Memory(args) => ops::node::run_memory(args).await?,
 
         Command::Model { cmd } => {
             let global = cli.global.clone();
@@ -490,7 +499,7 @@ fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
 }
 
 async fn serve(
-    global: crate::args::GlobalArgs,
+    global: daemon::GlobalArgs,
     diag: Option<&str>,
     args: &ServeArgs,
 ) -> anyhow::Result<ExitCode> {
@@ -509,10 +518,7 @@ async fn serve(
     }
     runtime::policy::budgets::set_static_floor(args.budget_device, floor_yield);
 
-    let ctx = crate::daemon::init(
-        crate::daemon::BootSpec::pie().version(env!("CARGO_PKG_VERSION")),
-        global.clone(),
-    )?;
+    let ctx = init_pie_daemon(global.clone())?;
 
     // Multi-process `--dp G` / `--ep E` orchestrator (`G * E > 1`): boots controller +
     // gateway and spawns `G` fault-isolated groups of `E` coupled child runtimes
@@ -559,6 +565,7 @@ async fn serve(
         return Ok(ctx
             .run_until_signal_or_fault(
                 fault_rx,
+                server::DRAIN_GRACE,
                 async move {
                     if let Some(h) = h_sig.lock().await.take() {
                         h.drain(std::time::Duration::from_secs(15)).await;
@@ -633,6 +640,7 @@ async fn serve(
     Ok(ctx
         .run_until_signal_or_fault(
             fault_rx,
+            server::DRAIN_GRACE,
             async move {
                 if let Some(h) = h_sig.lock().await.take() {
                     h.shutdown().await;
@@ -784,8 +792,8 @@ fn apply_serve_overrides(
 }
 
 async fn serve_multi_process(
-    ctx: crate::daemon::Ctx,
-    global: crate::args::GlobalArgs,
+    ctx: daemon::Ctx,
+    global: daemon::GlobalArgs,
     args: &ServeArgs,
     dp: u32,
     ep: u32,
@@ -875,14 +883,14 @@ async fn serve_multi_process(
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .env(
-                    node::watchdog::WATCH_PARENT_PID_ENV,
+                    daemon::watchdog::WATCH_PARENT_PID_ENV,
                     std::process::id().to_string(),
                 );
             let child = cmd
                 .spawn()
                 .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?;
             if let Some(pid) = child.id() {
-                node::watchdog::adopt_child(pid);
+                daemon::watchdog::adopt_child(pid);
             }
             children.push(child);
         }
@@ -915,7 +923,7 @@ async fn graceful_stop_children(
 ) {
     for child in children.iter() {
         if let Some(pid) = child.id() {
-            node::stop::request_stop(pid);
+            let _ = daemon::stop::request_stop(pid);
         }
     }
     let deadline = tokio::time::Instant::now() + grace;

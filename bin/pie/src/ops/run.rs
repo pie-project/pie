@@ -285,11 +285,11 @@ fn plan_local(path: &Path) -> Result<Plan> {
 }
 
 pub async fn run(
-    global: &crate::args::GlobalArgs,
+    global: &daemon::GlobalArgs,
     args: RunArgs,
     diag: Option<&str>,
 ) -> Result<crate::ui::Answer> {
-    let (cfg_path, origin) = crate::args::config_path(global).ok_or_else(|| {
+    let (cfg_path, origin) = daemon::config_path(global).ok_or_else(|| {
         anyhow::anyhow!(
             "`pie run` requires an explicit `--config <path>` (or `$PIE_CONFIG`); implicit `$PIE_HOME/config.toml` has been retired"
         )

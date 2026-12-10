@@ -1573,6 +1573,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5614204febbc33cc07a2806aa6440b904ac012b68eecc37f4493ea4a76455a3d"
 
 [[package]]
+name = "daemon"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3684,25 +3698,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "node"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "fabric",
- "futures",
- "ids",
- "libc",
- "serde",
- "serde_json",
- "tarpc",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4202,14 +4197,13 @@ dependencies = [
  "clap",
  "comm",
  "controller",
+ "daemon",
  "engine",
  "fabric",
  "flate2",
  "gateway",
- "ids",
  "libc",
  "mimalloc",
- "node",
  "pie-client",
  "pie-kernel-abi",
  "pie-poem",
@@ -4230,10 +4224,8 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "tokio-util",
  "toml",
  "tracing",
- "tracing-subscriber",
  "transport",
  "tune",
 ]
@@ -4301,6 +4293,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-controller"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "controller",
+ "daemon",
+ "mimalloc",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pie-dev"
 version = "0.6.0"
 dependencies = [
@@ -4308,6 +4313,7 @@ dependencies = [
  "artifact",
  "checkpoint",
  "clap",
+ "daemon",
  "mimalloc",
  "pie-client",
  "runtime",
@@ -4315,7 +4321,6 @@ dependencies = [
  "serde_json",
  "server",
  "tokio",
- "tracing-subscriber",
  "tune",
 ]
 
@@ -4341,6 +4346,18 @@ version = "0.6.0"
 dependencies = [
  "pie-dtype",
  "serde",
+]
+
+[[package]]
+name = "pie-gateway"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "daemon",
+ "gateway",
+ "mimalloc",
+ "tokio",
 ]
 
 [[package]]
@@ -4432,6 +4449,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-pool"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "daemon",
+ "ids",
+ "mimalloc",
+ "pool",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pie-profile"
 version = "0.6.0"
 dependencies = [
@@ -4470,6 +4501,23 @@ dependencies = [
  "server",
  "toml",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pie-wafer"
+version = "0.6.0"
+dependencies = [
+ "backend-cerebras",
+ "backend-cpu",
+ "checkpoint",
+ "engine",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-ir",
+ "pie-profile",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

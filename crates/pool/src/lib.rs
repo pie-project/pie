@@ -7,5 +7,5 @@ pub mod runner;
 pub mod store;
 
 pub use pool::Pool;
-pub use runner::{PoolStore, run};
+pub use runner::{PoolHandle, PoolStore, run};
 pub use store::{Dir, Store};

@@ -62,14 +62,11 @@ pub struct ShardArgs {
 }
 
 pub async fn run_shard(
-    global: crate::args::GlobalArgs,
+    global: daemon::GlobalArgs,
     diag: Option<String>,
     args: ShardArgs,
 ) -> Result<ExitCode> {
-    let ctx = crate::daemon::init(
-        crate::daemon::BootSpec::pie().version(env!("CARGO_PKG_VERSION")),
-        global,
-    )?;
+    let ctx = crate::init_pie_daemon(global)?;
 
     let cfg = server::shard_host::ShardHostConfig {
         listen: args.listen,

@@ -421,7 +421,6 @@ async fn assemble_distributed<C: ControlLink>(
         addr,
         prior: None,
         ep_group,
-        node: None,
     };
     let worker_id = ControlLink::register_worker(&control, info.clone())
         .await

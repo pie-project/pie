@@ -4,13 +4,13 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "Unified Pie cluster RPC & link fabric (control, gateway, peer, node — absorbs controller-api and worker-api)."
+description = "Unified Pie cluster RPC & link fabric (control, gateway, peer — absorbs controller-api and worker-api)."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [features]
 default = []
-# Enable reconnecting ControllerLink / NodeLink TCP+UDS clients.
+# Enable reconnecting ControllerLink TCP+UDS clients.
 client = [
     "dep:anyhow",
     "dep:tokio",

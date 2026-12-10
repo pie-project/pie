@@ -122,7 +122,7 @@ pub fn shard_layer_offsets(layout: &ShardLayout) -> ShardOffsetTable {
     (offsets, cursor)
 }
 
-/// Pushes one source shard's KV/hybrid pages to a running TCP `pie pool`.
+/// Pushes one source shard's KV/hybrid pages to a running TCP `pie-pool`.
 ///
 /// Stores the serialized [`ShardLayout`] inside `Pages.meta` so destination
 /// shards can validate exact layout compatibility before applying `reshard::plan`.

@@ -1,8 +1,8 @@
-//! Controller ↔ Worker/Gateway/Pool/Node control-plane wire types and RPCs.
+//! Controller ↔ Worker/Gateway/Pool control-plane wire types and RPCs.
 
 use serde::{Deserialize, Serialize};
 
-pub use ids::{GatewayId, MemberId, NodeId, PoolId, WorkerId};
+pub use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
 #[cfg(feature = "client")]
 mod client;
@@ -90,9 +90,6 @@ pub struct WorkerInfo {
     /// Coupled EP group membership (`None` for independent `--dp` replicas).
     #[serde(default)]
     pub ep_group: Option<EpGroupMember>,
-    /// Physical host supervisor node hosting this runtime (`None` if standalone).
-    #[serde(default)]
-    pub node: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,7 +526,6 @@ mod tests {
             MemberId::from(GatewayId(2)),
             MemberId::Gateway(GatewayId(2))
         );
-        assert_eq!(MemberId::from(NodeId(3)), MemberId::Node(NodeId(3)));
         assert_eq!(MemberId::from(PoolId(4)), MemberId::Pool(PoolId(4)));
     }
 }

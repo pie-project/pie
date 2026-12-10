@@ -17,7 +17,7 @@ pub struct ReloadArgs {
     pub server: Option<String>,
 }
 
-pub fn run(args: ReloadArgs, global: &crate::args::GlobalArgs) -> Result<crate::ui::Answer> {
+pub fn run(args: ReloadArgs, global: &daemon::GlobalArgs) -> Result<crate::ui::Answer> {
     let mut observer = super::CliObserver::new(false);
     let source = artifact::import::resolve_source(&args.source, None, &mut observer)?;
     let path = std::fs::canonicalize(&source.path)
@@ -55,8 +55,8 @@ pub fn run(args: ReloadArgs, global: &crate::args::GlobalArgs) -> Result<crate::
     )))
 }
 
-fn listen_of(global: &crate::args::GlobalArgs) -> Result<String> {
-    let Some((path, _)) = crate::args::config_path(global) else {
+fn listen_of(global: &daemon::GlobalArgs) -> Result<String> {
+    let Some((path, _)) = daemon::config_path(global) else {
         return Ok("127.0.0.1:8080".to_string());
     };
     let text = std::fs::read_to_string(&path)

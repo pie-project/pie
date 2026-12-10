@@ -154,11 +154,7 @@ async fn run_sweep(args: SweepArgs) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let filter = runtime::bootstrap::log_filter(&cli.log_level);
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
+    daemon::init_observability(&cli.log_level);
     runtime::catalog::install(&artifact::paths::models_dir());
 
     match cli.command {

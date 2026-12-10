@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FORWARDS = [("runtime", "server"), ("server", "pie")]
+FORWARDS = [("runtime", "server"), ("server", "pie"), ("pool", "pie-pool")]
 # `feature -> why it is not forwarded`; an entry that stops being true fails.
 EXCUSED = {
     ("server", "pie"): {

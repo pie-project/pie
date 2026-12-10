@@ -135,30 +135,65 @@ fn objects(_: &str, _: &str, _: &[(String, String)], _: String) -> Result<Arc<dy
     anyhow::bail!("this build keeps no object store: build with the `nixl` feature")
 }
 
-/// Serves a pool of `capacity` bytes of memory, beyond which it keeps pages
-/// in `store`, on `listen` (the bulk link), and reports it to the gateway's
-/// worker port `gateway` as worker `id`, dialing it again whenever the link
-/// goes: what the pool holds outlives a gateway restart.
+/// Running `pie-pool` bulk server and gateway directory reporter.
+pub struct PoolHandle {
+    pub listen_addr: std::net::SocketAddr,
+    serve_task: tokio::task::JoinHandle<()>,
+    link_task: tokio::task::JoinHandle<()>,
+}
+
+impl PoolHandle {
+    pub async fn shutdown(self) {
+        self.link_task.abort();
+        self.serve_task.abort();
+        let _ = self.link_task.await;
+        let _ = self.serve_task.await;
+    }
+}
+
+/// Opens `store`, binds the bulk page listener on `listen`, and spawns the
+/// bulk server plus the gateway directory reporter against `gateway` as worker
+/// `id` (redialing whenever the gateway link drops so resident pages outlive a
+/// gateway restart).
 pub async fn run(
     listen: &str,
     gateway: &str,
     capacity: usize,
     store: PoolStore,
     id: WorkerId,
-) -> Result<()> {
+) -> Result<PoolHandle> {
     let agent = format!("pie-pool-{id}");
     let pool = tokio::task::spawn_blocking(move || store.open(capacity, &agent)).await??;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind the pool's bulk listener at {listen}"))?;
-    tokio::spawn(transport::tcp::serve(listener, Arc::new(pool.clone())));
-    tracing::info!(%id, %listen, capacity, "pool serving");
-    loop {
-        if let Err(error) = link(&pool, listen, gateway, id).await {
-            tracing::warn!(error = %format!("{error:#}"), "the pool's gateway link is down; dialing again");
+    let listen_addr = listener
+        .local_addr()
+        .context("read the pool's bound bulk listener address")?;
+    let advertised = if listen.ends_with(":0") {
+        listen_addr.to_string()
+    } else {
+        listen.to_string()
+    };
+    let serve_task = tokio::spawn(transport::tcp::serve(listener, Arc::new(pool.clone())));
+    tracing::info!(%id, %listen_addr, capacity, "pool serving");
+    let gateway = gateway.to_string();
+    let link_task = tokio::spawn(async move {
+        loop {
+            if let Err(error) = link(&pool, &advertised, &gateway, id).await {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "the pool's gateway link is down; dialing again"
+                );
+            }
+            tokio::time::sleep(REDIAL_AFTER).await;
         }
-        tokio::time::sleep(REDIAL_AFTER).await;
-    }
+    });
+    Ok(PoolHandle {
+        listen_addr,
+        serve_task,
+        link_task,
+    })
 }
 
 /// A link that goes is dialed again after this.

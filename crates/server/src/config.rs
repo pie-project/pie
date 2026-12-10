@@ -158,7 +158,7 @@ pub struct OffloadConfig {
     /// the cluster policy's (`placement/helpers`, `replication/workers`).
     #[serde(default)]
     pub listen: Option<String>,
-    /// Optional TCP `pie pool` address (`host:port`) for direct `Shard -> Pool -> Shard`
+    /// Optional TCP `pie-pool` address (`host:port`) for direct `Shard -> Pool -> Shard`
     /// asymmetric KV + hybrid state disaggregation (bypasses the Runtime process).
     #[serde(default)]
     pub pool: Option<String>,

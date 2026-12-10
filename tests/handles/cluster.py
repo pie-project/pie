@@ -6,8 +6,8 @@ place.
 
     PIE_HOME=/tmp/pie-test python3 tests/handles/cluster.py --log-dir /tmp/c
 
-Build `pie` and `working-set-handles` first; PIE_HOME needs config.toml and the
-model imported.
+Build `pie`, `pie-controller`, `pie-gateway` and `working-set-handles` first;
+PIE_HOME needs config.toml and the model imported.
 """
 import argparse, asyncio, os, re, signal, socket, subprocess, sys, time
 from pathlib import Path
@@ -77,9 +77,9 @@ async def alive(c, h):
 
 async def main():
     ctl, gw, gw_w = port(), port(), port()
-    procs = {"controller": spawn("controller", [BIN / "pie", "--metrics-listen", f"127.0.0.1:{port()}", "controller", "--listen", f"127.0.0.1:{ctl}"])}
+    procs = {"controller": spawn("controller", [BIN / "pie-controller", "--metrics-listen", f"127.0.0.1:{port()}", "--listen", f"127.0.0.1:{ctl}"])}
     await asyncio.sleep(1)
-    procs["gateway"] = spawn("gateway", [BIN / "pie", "--metrics-listen", f"127.0.0.1:{port()}", "gateway", "--listen", f"127.0.0.1:{gw}",
+    procs["gateway"] = spawn("gateway", [BIN / "pie-gateway", "--metrics-listen", f"127.0.0.1:{port()}", "--listen", f"127.0.0.1:{gw}",
                                          "--worker-listen", f"127.0.0.1:{gw_w}", "--controller", f"127.0.0.1:{ctl}"])
     await asyncio.sleep(1)
     workers = {}

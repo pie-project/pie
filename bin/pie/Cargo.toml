@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "The pie standalone: multi-call CLI composing the bootstrap skeleton and the controller/gateway/pool/shard/node/worker role libs."
+description = "Primary Pie CLI (`pie`): model serving (`serve`, `shard`), inferlet execution, and local artifact/diagnostics commands."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -40,13 +40,12 @@ checkpoint = { path = "../../crates/checkpoint" }
 clap = { version = "4.6", features = ["derive"] }
 client = { package = "pie-client", path = "../../crates/client" }
 controller = { path = "../../crates/controller" }
+daemon = { path = "../../crates/daemon" }
 engine = { path = "../../crates/engine" }
 fabric = { path = "../../crates/fabric", features = ["client", "links"] }
 flate2 = "1"
 gateway = { path = "../../crates/gateway" }
-ids = { path = "../../crates/ids" }
 mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
-node = { path = "../../crates/node" }
 pie-kernel-abi = { path = "../../crates/kernel-abi" }
 poem = { package = "pie-poem", path = "../../crates/poem" }
 poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
@@ -62,10 +61,8 @@ server = { path = "../../crates/server", default-features = false, features = ["
 shard = { path = "../../crates/shard" }
 tar = "0.4"
 tokio = { version = "1.53", features = ["full"] }
-tokio-util = "0.7"
 toml = "1.1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tune = { path = "../../crates/tune" }
 
 [dev-dependencies]

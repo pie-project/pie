@@ -27,7 +27,6 @@ net = [
     "dep:tokio-tungstenite",
     "dep:transport",
     "transport/tcp",
-    "dep:pool",
     "dep:backend-cpu",
     "dep:poem-compiler",
     "tokio/full",
@@ -43,7 +42,7 @@ vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan"]
 wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu"]
 xla = ["dep:backend-xla"]
 cerebras = ["dep:backend-cerebras"]
-nixl = ["dep:transport", "transport/nixl", "pool?/nixl"]
+nixl = ["dep:transport", "transport/nixl"]
 
 profile-fire = ["runtime/profile-fire"]
 test-slot-fill = ["runtime/test-slot-fill", "backend-cuda?/test-slot-fill", "backend-metal?/test-slot-fill"]
@@ -69,7 +68,6 @@ poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 transport = { path = "../transport", optional = true }
 ids = { path = "../ids" }
 state = { path = "../state" }
-pool = { path = "../pool", optional = true }
 backend-cpu = { path = "../backend-cpu", optional = true }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", optional = true }
 anyhow = "1.0"
@@ -105,6 +103,7 @@ builtins = { path = "../builtins" }
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
+pool = { path = "../pool" }
 tempfile = "3"
 # The blob fetch's test builds reqwest's client, which takes its TLS provider
 # from the process, as `standalone` installs it.

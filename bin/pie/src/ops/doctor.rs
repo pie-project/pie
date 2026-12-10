@@ -91,14 +91,14 @@ impl crate::ui::Report for DoctorReport {
     }
 }
 
-pub fn run(global: &crate::args::GlobalArgs) -> Result<crate::ui::Answer> {
+pub fn run(global: &daemon::GlobalArgs) -> Result<crate::ui::Answer> {
     let mut warnings = 0usize;
     let mut passes = 0usize;
     let mut failures = 0usize;
 
     let mut sections: Vec<(&'static str, Checks)> = Vec::new();
 
-    let cfg = crate::args::config_path(global);
+    let cfg = daemon::config_path(global);
     let cfg_path = cfg.as_ref().map(|(p, _)| p.as_path());
 
     let mut system = vec![check_platform()];
@@ -164,7 +164,7 @@ pub fn run(global: &crate::args::GlobalArgs) -> Result<crate::ui::Answer> {
     })
 }
 
-fn check_config(cfg: Option<&(PathBuf, crate::args::Origin)>) -> Checks {
+fn check_config(cfg: Option<&(PathBuf, daemon::Origin)>) -> Checks {
     let Some((path, origin)) = cfg else {
         return vec![(
             "config".into(),

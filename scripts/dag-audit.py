@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Strictly ordered architectural tiers (higher tier may depend on lower tier, NEVER reverse).
 TIERS = {
     # Tier 0: pure leaf & contract crates
+    "daemon": 0,
     "ids": 0,
     "pie-dtype": 0,
     "units": 0,
@@ -55,14 +56,20 @@ TIERS = {
     "shard": 3,
     # Tier 4: single-model replica runtime
     "runtime": 4,
-    # Tier 5: role hosts & artifact management libraries
-    "node": 5,
+    # Tier 5: role hosts, tuning & artifact management libraries
+    "controller": 5,
+    "gateway": 5,
     "pool": 5,
     "server": 5,
+    "tune": 5,
     "artifact": 5,
     # Tier 6: top-level pure binary crates (no library reverse-edges permitted)
     "pie": 6,
+    "pie-controller": 6,
+    "pie-gateway": 6,
+    "pie-pool": 6,
     "pie-dev": 6,
+    "pie-wafer": 6,
 }
 
 
@@ -195,6 +202,65 @@ def check_tiers_and_seams(graph, pkgs):
         for bad in sorted(fabric_deps & fabric_forbidden):
             problems.append(f"clean-seam violation: `fabric` transitively depends on `{bad}`")
 
+    daemon_forbidden = (
+        backend_crates
+        | kernel_crates
+        | {
+            "shard",
+            "runtime",
+            "server",
+            "poem-compiler",
+            "pie-poem-compiler",
+            "eta-compiler",
+            "tune",
+            "artifact",
+        }
+    )
+    for daemon_bin in ("pie-controller", "pie-gateway", "pie-pool"):
+        if daemon_bin in graph:
+            deps = reachable(graph, daemon_bin)
+            forbidden = daemon_forbidden | (
+                {"engine", "pool"} if daemon_bin != "pie-pool" else set()
+            )
+            for bad in sorted(deps & forbidden):
+                problems.append(
+                    f"clean-seam violation: `{daemon_bin}` transitively depends on `{bad}`"
+                )
+
+    return problems
+
+
+def check_workspace_layout(pkgs):
+    """Enforce pure-lib `crates/*`, pure-bin `bin/*` & `tools/*`, and backend-only `kernels/*`."""
+    problems = []
+    lib_kinds = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+
+    for name, pkg in sorted(pkgs.items()):
+        manifest = Path(pkg["manifest_path"]).resolve()
+        try:
+            rel = manifest.relative_to(ROOT)
+        except ValueError:
+            continue
+        top = rel.parts[0] if rel.parts else ""
+        for target in pkg.get("targets", []):
+            kinds = set(target.get("kind", []))
+            tname = target.get("name", "?")
+            if top == "crates" and "bin" in kinds:
+                problems.append(
+                    f"layout violation: library crate `{name}` ({rel}) defines `[[bin]]` target `{tname}`"
+                )
+            if top in ("bin", "tools") and (kinds & lib_kinds):
+                problems.append(
+                    f"layout violation: binary crate `{name}` ({rel}) defines library target `{tname}` ({sorted(kinds & lib_kinds)})"
+                )
+
+    for banned in ("patterns", "include"):
+        p = ROOT / "kernels" / banned
+        if p.exists():
+            problems.append(
+                f"layout violation: shared directory `kernels/{banned}` must not exist (keep rules/includes backend-local)"
+            )
+
     return problems
 
 
@@ -307,6 +373,7 @@ def main() -> int:
     problems = []
     problems.extend(check_cycles(graph))
     problems.extend(check_tiers_and_seams(graph, pkgs))
+    problems.extend(check_workspace_layout(pkgs))
     problems.extend(check_wire_purity())
     problems.extend(check_wasm32_feature_leaks())
 

@@ -2,15 +2,18 @@
 resolver = "3"
 members = [
     "bin/pie",
+    "bin/pie-controller",
+    "bin/pie-gateway",
+    "bin/pie-pool",
 
     "crates/artifact",
     "crates/builtins",
+    "crates/daemon",
     "crates/runtime",
     "crates/tune",
     "crates/controller",
     "crates/units",
     "crates/gateway",
-    "crates/node",
     "crates/pool",
     "crates/server",
     "crates/client",
@@ -70,17 +73,21 @@ members = [
     "packages/javascript/server",
 
     "tools/pie-dev",
+    "tools/wafer",
 ]
 default-members = [
     "bin/pie",
+    "bin/pie-controller",
+    "bin/pie-gateway",
+    "bin/pie-pool",
     "crates/artifact",
     "crates/builtins",
+    "crates/daemon",
     "crates/runtime",
     "crates/tune",
     "crates/controller",
     "crates/units",
     "crates/gateway",
-    "crates/node",
     "crates/pool",
     "crates/server",
     "crates/client",

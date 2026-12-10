@@ -215,7 +215,7 @@ impl ProcessGuard {
                 .status();
         }
         #[cfg(windows)]
-        node::stop::request_stop(self.child.id());
+        daemon::stop::request_stop(self.child.id());
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -527,7 +527,7 @@ pub fn test_budgets(
         max_adapters: 0,
         page_size,
         max_context,
-        context_declared: false,
+        context_from: Default::default(),
         slots: 0,
         max_patches: None,
         max_images: None,
