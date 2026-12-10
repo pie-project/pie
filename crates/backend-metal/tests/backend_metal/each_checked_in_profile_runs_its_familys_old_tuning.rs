@@ -185,21 +185,16 @@ fn assert_old_tuning(
     // A verify's routed MLP runs on the register expert tiles on Apple9, as Splash's does.
     assert_eq!(t.moe_register(), family == 9, "{device}");
     assert_eq!(t.gdn_scan(), gdn_scan, "{device}");
-    // An Apple10 GPU reads a prompt faster alone than beside the Neural
-    // Engine, as Splash keeps a 512-token prompt there.
-    let mlp = mlp.unwrap_or(if family == 10 {
-        AneMlp::Gpu
-    } else {
-        AneMlp::Share { percent: 47 }
-    });
-    assert_eq!(*profile.get::<AneMlp>(), mlp, "{device}");
+    // The Neural Engine is off by default on every family: only a user
+    // profile turns it on.
+    assert_eq!(
+        *profile.get::<AneMlp>(),
+        mlp.unwrap_or(AneMlp::Gpu),
+        "{device}"
+    );
     assert_eq!(
         *profile.get::<AneProjections>(),
-        projections.unwrap_or(if family == 10 {
-            AneProjections::Gpu
-        } else {
-            AneProjections::Share { percent: 47 }
-        }),
+        projections.unwrap_or(AneProjections::Gpu),
         "{device}"
     );
     assert_eq!(
@@ -244,17 +239,9 @@ fn each_checked_in_profile_runs_its_familys_old_tuning() {
 #[test]
 fn the_m4_pro_runs_its_family_and_names_no_measured_decision() {
     let _device = crate::device_alone();
-    assert_old_tuning(
-        "Apple M4 Pro",
-        9,
-        Some(20),
-        896,
-        Some(AneMlp::Share { percent: 74 }),
-        Some(AneProjections::Gpu),
-        m4_pro_tile,
-    );
+    assert_old_tuning("Apple M4 Pro", 9, Some(20), 896, None, None, m4_pro_tile);
     let (_, report) = chip::resolve("Apple M4 Pro", &chip::facts(9, Some(20), 10, true), None);
-    // Its file states the three values its tune picked, and names none
+    // Its file states the values its tune picked, and names none
     // measured: no check model it was tuned with reads them.
     assert!(report.measured.is_empty(), "{:?}", report.measured);
 }

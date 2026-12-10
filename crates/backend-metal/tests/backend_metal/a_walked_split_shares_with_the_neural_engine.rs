@@ -38,6 +38,18 @@ fn rms(got: &[f32], want: &[f32]) -> f32 {
 fn a_split_load(model: &str, mlp: bool, rows: &[u32]) {
     let fixture = deployed_fixture(model);
     let profiles = Profiles::new("walked-split");
+    // The Neural Engine is off by default: a user profile turns it on, at
+    // the share the family profiles once carried.
+    let (device, _) = backend_metal::chip::probe().expect("a Metal device");
+    let user = backend_metal::chip::user_path(&profiles.path(), &device);
+    std::fs::create_dir_all(user.parent().expect("a parent")).expect("the profiles directory");
+    std::fs::write(
+        &user,
+        "api = 1\n[kernel]\n\
+         ane.mlp = [{ when = \"ane\", use = \"share\", percent = 47 }, \"gpu\"]\n\
+         ane.projections = [{ when = \"ane\", use = \"share\", percent = 47 }, \"gpu\"]\n",
+    )
+    .expect("the user profile");
     let load = || {
         Load {
             budget: Budget::new(2, 1024),
@@ -59,7 +71,7 @@ fn a_split_load(model: &str, mlp: bool, rows: &[u32]) {
             matches!(chip.get::<AneProjections>(), AneProjections::Gpu)
         };
         if gpu {
-            eprintln!("{model} not asked: this device's profile splits nothing");
+            eprintln!("{model} not asked: the user profile splits nothing here");
             return;
         }
         shell.open(0).expect("a slot opens");

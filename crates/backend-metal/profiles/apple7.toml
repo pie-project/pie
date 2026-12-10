@@ -2,7 +2,3 @@ api = 1
 
 [target]
 assumes = { family = 7 }
-
-[kernel]
-ane.mlp         = [{ when = "ane", use = "share", percent = 47 }, "gpu"]
-ane.projections = [{ when = "ane", use = "share", percent = 47 }, "gpu"]

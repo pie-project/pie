@@ -16,5 +16,3 @@ sdpa.split_bf16 = true
 # a verify's routed MLP groups its routes into an 8-row register tile an expert, the shared
 # expert riding along, as Splash's Apple9 expert tiles do
 moe.register    = true
-ane.mlp         = [{ when = "ane", use = "share", percent = 47 }, "gpu"]
-ane.projections = [{ when = "ane", use = "share", percent = 47 }, "gpu"]

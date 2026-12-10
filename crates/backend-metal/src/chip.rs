@@ -342,14 +342,14 @@ mod tests {
         let (profile, report) = resolve("Apple A17 Pro GPU", &facts(9, None, 10, true), None);
         assert_eq!(report.used, profile::Source::Seeded("apple9.toml".into()));
         assert!(report.untuned());
-        assert_eq!(*profile.get::<AneMlp>(), AneMlp::Share { percent: 47 });
-        let (profile, report) = resolve("Apple A17 Pro GPU", &facts(9, None, 10, false), None);
-        assert!(report.rejected.is_empty(), "{report:?}");
         assert_eq!(
             *profile.get::<AneMlp>(),
             AneMlp::Gpu,
-            "without the Neural Engine, its rung goes"
+            "the Neural Engine is off by default, a Neural Engine present"
         );
+        let (profile, report) = resolve("Apple A17 Pro GPU", &facts(9, None, 10, false), None);
+        assert!(report.rejected.is_empty(), "{report:?}");
+        assert_eq!(*profile.get::<AneMlp>(), AneMlp::Gpu);
     }
 
     /// The M4 Pro's file runs over its family's, its values held; its
@@ -365,7 +365,7 @@ mod tests {
             ]
         );
         assert!(report.measured.is_empty(), "{:?}", report.measured);
-        assert_eq!(*profile.get::<AneMlp>(), AneMlp::Share { percent: 74 });
+        assert_eq!(*profile.get::<AneMlp>(), AneMlp::Gpu);
         assert_eq!(*profile.get::<AneProjections>(), AneProjections::Gpu);
         assert_eq!(profile.get::<AneMinRows>().0, 512);
     }

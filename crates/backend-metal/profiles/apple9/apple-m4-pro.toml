@@ -15,10 +15,10 @@ measured = []
 # From the first device profile's search (#942): the split-K fill a 4-bit
 # decode's matmul takes on this GPU's cores. Read by a quantized model.
 qmm_splitk      = { use = "fill", fill_tg = 896, max = 8 }
-# Set by hand in #993: Splash's measured share and least chunk for the MLP
-# on the Neural Engine; the projections stay on the GPU.
-ane.mlp         = [{ when = "ane", use = "share", percent = 74 }, "gpu"]
-ane.projections = "gpu"
+# Set by hand in #993: Splash's least chunk for the MLP on the Neural
+# Engine, read where a user profile turns the Neural Engine on (it is off
+# by default; #993's share was `ane.mlp = [{ when = "ane", use = "share",
+# percent = 74 }, "gpu"]`).
 ane.min_rows    = 512
 # a 512-token prompt over Gemma 4 26B-A4B routes about 33 rows an expert: a 32-row tile
 # runs most experts half empty, as a 16-row tile does not; gpt-oss's 67 rows an expert
