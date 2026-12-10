@@ -944,6 +944,45 @@ fn keys_ahead(store: &KvStore, ws: WorkingSetId, start: u64, tokens: &[u32]) -> 
     store.page_keys(ws, start, &slots, 16).unwrap().unwrap()
 }
 
+#[test]
+fn a_logged_partial_or_decode_prefix_keys_the_same_as_one_pass() {
+    use crate::policy::share::tenant_of;
+    let mut store = KvStore::new(32, h(15));
+    store.set_page_size(16);
+    let tokens: Vec<u32> = (0..64).collect();
+    let fresh = store.create_working_set();
+    store.share(fresh, tenant_of("a")).unwrap();
+    let expected = keys_ahead(&store, fresh, 0, &tokens);
+    for (scope, shares) in [(Some("a"), true), (Some("b"), false), (None, false)] {
+        let ws = store.create_working_set();
+        if let Some(tenant) = scope {
+            store.share(ws, tenant_of(tenant)).unwrap();
+        }
+        commit_opaque(&mut store, ws, 4);
+        store.log_rows(ws, 0, &tokens[..20]).unwrap();
+        store.fold(ws, 20, false).unwrap();
+        for start in [20, 48, 53] {
+            store.log_rows(ws, 20, &tokens[20..start]).unwrap();
+            store.fold(ws, start as u64, true).unwrap();
+            let keys = keys_ahead(&store, ws, start as u64, &tokens[start..]);
+            assert_eq!(keys == expected, shares);
+            assert_eq!(store.table.sealed_prefix(ws).unwrap(), 1);
+        }
+        let seq = store.log_begin(ws, 50).unwrap();
+        assert!(store.chain_root(ws, 53, 16).unwrap().is_none());
+        store.log_end(ws, seq, None).unwrap();
+        store.truncate(ws, 50).unwrap();
+        let mut changed = tokens.clone();
+        changed[50] += 1;
+        store.log_rows(ws, 50, &changed[50..53]).unwrap();
+        store.fold(ws, 53, true).unwrap();
+        let keys = keys_ahead(&store, ws, 53, &changed[53..]);
+        let from_zero = keys_ahead(&store, ws, 0, &changed);
+        assert_eq!(keys, from_zero);
+        assert_ne!(keys, expected);
+    }
+}
+
 fn keys_from_row_zero_are_hashed_without_the_store() {
     let mut store = KvStore::new(16, h(15));
     let ws = store.create_shared_working_set();

@@ -787,6 +787,22 @@ impl KvStore {
         start: u64,
         page_size: u32,
     ) -> Result<Option<Option<Hash256>>, KvStoreError> {
+        let stored = self.stored_chain_root(ws, start, page_size)?;
+        if stored.is_some() {
+            return Ok(stored);
+        }
+        let base = self.table.sealed_prefix(ws)? * u64::from(page_size.max(1));
+        Ok(self
+            .logged_slots(ws, base, start, page_size)?
+            .and_then(|slots| slots.last().copied().map(Some)))
+    }
+
+    fn stored_chain_root(
+        &self,
+        ws: WorkingSetId,
+        start: u64,
+        page_size: u32,
+    ) -> Result<Option<Option<Hash256>>, KvStoreError> {
         let page = u64::from(page_size.max(1));
         let Some(last) = start.checked_sub(1) else {
             return Ok(Some(None));
@@ -797,6 +813,24 @@ impl KvStore {
             .copied()
             .flatten()
             .map(Some))
+    }
+
+    // The incomplete page and any deferred decode pages are logged before
+    // they seal. Derive their keys without publishing unfinished pages.
+    fn logged_slots(
+        &self,
+        ws: WorkingSetId,
+        base: u64,
+        end: u64,
+        page_size: u32,
+    ) -> Result<Option<Vec<Hash256>>, KvStoreError> {
+        let logged = self.table.logged(ws)?;
+        let Some(tokens) = logged.get(base as usize..end as usize) else {
+            return Ok(None);
+        };
+        Ok(self
+            .stored_chain_root(ws, base, page_size)?
+            .map(|prev| hash::chain_slots(&self.domain_of(ws), prev, base, tokens)))
     }
 
     #[cfg(test)]
@@ -881,7 +915,7 @@ impl KvStore {
             .collect()
     }
 
-    /// `None` when an earlier page is not sealed: no key names what follows.
+    /// `None` when an earlier row has neither a hash nor a logged token.
     pub fn page_keys(
         &self,
         ws: WorkingSetId,
@@ -894,20 +928,34 @@ impl KvStore {
         for index in 0..start / page {
             match self.table.page_hash_at(ws, index)? {
                 Some(key) => keys.push(key),
-                None => return Ok(None),
+                None => break,
             }
         }
-        let mut partial = if start.is_multiple_of(page) {
-            Vec::new()
+        let base = keys.len() as u64 * page;
+        let n = (start % page) as usize;
+        let stored = if base == start {
+            Some(Vec::new())
+        } else if start - base == n as u64 {
+            self.table
+                .page_token_hashes(ws, start / page)?
+                .into_iter()
+                .take(n)
+                .collect::<Option<Vec<_>>>()
+                .filter(|held| held.len() == n)
         } else {
-            let mut held = self.table.page_token_hashes(ws, start / page)?;
-            held.resize((start % page) as usize, None);
-            if held.iter().any(Option::is_none) {
-                return Ok(None);
-            }
-            held
+            None
         };
-        for &slot in slots {
+        let held = match stored {
+            Some(held) => held,
+            None => {
+                let Some(held) = self.logged_slots(ws, base, start, page_size)? else {
+                    return Ok(None);
+                };
+                held
+            }
+        };
+        let mut partial = Vec::new();
+        for slot in held.into_iter().chain(slots.iter().copied()) {
             partial.push(Some(slot));
             if partial.len() as u64 == page {
                 keys.push(hash::page_hash(&partial));
