@@ -12,8 +12,12 @@ pie=${CARGO_TARGET_DIR:-target}/debug/pie
 cargo build -p pie --features cuda --bin pie
 (cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
 
-# A current artifact is a no-op, a stale one is rebuilt: pie decides, not a path.
-"$pie" model import Qwen/Qwen3.5-0.8B
+# Download local checkpoint snapshot if not already cached, then import into PIE_HOME.
+snap="$PIE_HOME/sources/Qwen--Qwen3.5-0.8B"
+if [ ! -f "$snap/config.json" ]; then
+    uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
+fi
+"$pie" model import "$snap"
 "$pie" model list
 mkdir -p "$PIE_HOME"
 cat > "$PIE_HOME/config.toml" <<TOML

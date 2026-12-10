@@ -14,15 +14,15 @@ path = "src/main.rs"
 
 [features]
 default = []
-cuda = ["backend-cuda", "artifact/cuda", "server/cuda", "tune/cuda"]
-rocm = ["backend-cuda", "artifact/rocm", "server/rocm", "tune/rocm"]
+cuda = ["backend-cuda", "server/cuda", "tune/cuda"]
+rocm = ["backend-cuda", "server/rocm", "tune/rocm"]
 # backend-cuda is built in, under `cuda` or `rocm`.
-backend-cuda = ["artifact/backend-cuda", "server/backend-cuda", "tune/backend-cuda"]
-metal = ["artifact/metal", "server/metal", "tune/metal"]
-vulkan = ["artifact/vulkan", "server/vulkan", "tune/vulkan"]
-wgpu = ["artifact/wgpu", "server/wgpu", "tune/wgpu"]
-xla = ["artifact/xla", "server/xla", "tune/xla"]
-cerebras = ["artifact/cerebras", "server/cerebras", "tune/cerebras"]
+backend-cuda = ["server/backend-cuda", "tune/backend-cuda"]
+metal = ["server/metal", "tune/metal"]
+vulkan = ["server/vulkan", "tune/vulkan"]
+wgpu = ["server/wgpu", "tune/wgpu"]
+xla = ["server/xla", "tune/xla"]
+cerebras = ["server/cerebras", "tune/cerebras"]
 profile-fire = ["server/profile-fire"]
 # Test fills of memory nothing should read; for a golden run of a release build.
 test-slot-fill = ["server/test-slot-fill"]
@@ -34,7 +34,6 @@ nixl = ["server/nixl"]
 
 [dependencies]
 anyhow = "1.0"
-artifact = { path = "../../crates/artifact" }
 builtins = { path = "../../crates/builtins" }
 checkpoint = { path = "../../crates/checkpoint" }
 clap = { version = "4.6", features = ["derive"] }
@@ -60,10 +59,12 @@ serde_json = "1.0"
 server = { path = "../../crates/server", default-features = false, features = ["standalone"] }
 shard = { path = "../../crates/shard" }
 tar = "0.4"
+tokenizer = { path = "../../crates/tokenizer" }
 tokio = { version = "1.53", features = ["full"] }
 toml = "1.1"
 tracing = "0.1"
 tune = { path = "../../crates/tune" }
+ztensor = { workspace = true }
 
 [dev-dependencies]
 backend-cpu = { path = "../../crates/backend-cpu" }

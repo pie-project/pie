@@ -88,11 +88,8 @@ impl ui::Report for CacheReport {
 }
 
 fn list() -> Result<Answer> {
-    let entries = disk::entries(
-        &artifact::paths::pie_home(),
-        Some(artifact::hf::resolve_cache_dir()),
-    );
-    let home = artifact::paths::pie_home();
+    let home = daemon::paths::pie_home();
+    let entries = disk::entries(&home);
 
     let measured: Vec<(disk::Entry, bool, u64)> = entries
         .into_iter()
@@ -137,10 +134,7 @@ fn list() -> Result<Answer> {
 }
 
 fn selected(names: &[String]) -> Result<Vec<disk::Entry>> {
-    let all = disk::entries(
-        &artifact::paths::pie_home(),
-        Some(artifact::hf::resolve_cache_dir()),
-    );
+    let all = disk::entries(&daemon::paths::pie_home());
     if names.is_empty() {
         return Ok(all
             .into_iter()

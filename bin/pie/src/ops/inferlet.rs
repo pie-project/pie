@@ -61,7 +61,7 @@ pub async fn run(cmd: InferletCmd) -> Result<Answer> {
 /// What the inferlets directory holds, and the programs built into the
 /// binary under it.
 fn open() -> Repository {
-    let mut repo = Repository::new(artifact::paths::inferlets_dir());
+    let mut repo = Repository::new(daemon::paths::inferlets_dir());
     for builtin in builtins::all() {
         repo.add_builtin(builtin.name, builtin.component);
     }

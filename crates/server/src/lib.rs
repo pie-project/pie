@@ -30,6 +30,7 @@ pub mod serve;
 pub mod shard_host;
 #[cfg(feature = "standalone")]
 pub mod standalone;
+pub mod store;
 pub mod topology;
 pub mod tp_gate;
 pub mod translate;
