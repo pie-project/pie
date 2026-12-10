@@ -31,6 +31,9 @@ public enum class HandleErrorCode(internal val wire: String) {
     /** A session or worker limit: closing a handle makes room. */
     QUOTA("quota"),
 
+    /** The snapshot disk budget is full. */
+    SNAPSHOT_BUDGET("snapshot_budget"),
+
     /** The name is taken, or the handle is in a process. */
     IN_USE("in_use"),
 

@@ -358,6 +358,25 @@ pub struct SourceBinding {
 }
 
 impl LoadPlan {
+    /// The bytes this plan publishes: each public tensor at its own shape and
+    /// encoding (a dequantized or widened tensor at its output's, not at the
+    /// source bytes it reads), each group's once a binding.
+    #[must_use]
+    pub fn published_bytes(&self) -> u64 {
+        let own: u64 = self
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.visibility.is_public())
+            .filter_map(|tensor| crate::types::encoding_nbytes(&tensor.shape, &tensor.encoding))
+            .sum();
+        let groups: u64 = self
+            .groups
+            .iter()
+            .map(|group| group.plan.published_bytes() * group.bindings.len() as u64)
+            .sum();
+        own + groups
+    }
+
     pub fn empty(target: StorageTarget) -> Self {
         Self {
             target,

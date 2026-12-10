@@ -31,25 +31,55 @@ pub fn drafts_only(request: &Request) -> bool {
     request.drafts() && request.departures() == usize::from(request.query_len() != 1) + 1
 }
 
+/// Whether only its query length and carrying media set `request` apart.
+#[must_use]
+pub fn media_only(request: &Request) -> bool {
+    request.has_media() && request.departures() == usize::from(request.query_len() != 1) + 1
+}
+
+/// Whether only its query length and carrying an adapter set `request` apart.
+#[must_use]
+pub fn adapter_only(request: &Request) -> bool {
+    request.has_adapter() && request.departures() == usize::from(request.query_len() != 1) + 1
+}
+
 /// The classes a lattice names and arms, of `landing` (each class's
-/// requests): a plain request's, a scored one's ([`scores_only`]), and a
-/// drafter's verify's ([`drafts_only`], where `drafter` says the class
-/// writes an output only drafting classes write).
+/// requests): a plain request's, a scored one's ([`scores_only`]), a plain
+/// media request's ([`media_only`]), a pure adapted request's
+/// ([`adapter_only`]), and a drafter's verify's ([`drafts_only`], where
+/// `drafter` says the class writes an output only drafting classes write).
 #[must_use]
 pub fn lattice_classes(landing: &[Vec<Request>], drafter: impl Fn(usize) -> bool) -> ClassSet {
     ClassSet::of((0..landing.len()).filter(|&class| {
         let requests = &landing[class];
         requests.iter().any(Request::plain)
             || requests.iter().any(scores_only)
+            || requests.iter().any(media_only)
+            || requests.iter().any(adapter_only)
             || (requests.iter().any(drafts_only) && drafter(class))
     }))
 }
 
+/// The pure-adapted classes of `landing`: those a request plain but for
+/// carrying an adapter lands in, excluding plain classes.
+#[must_use]
+pub fn adapted_classes(landing: &[Vec<Request>]) -> ClassSet {
+    ClassSet::of((0..landing.len()).filter(|&class| {
+        let requests = &landing[class];
+        !requests.iter().any(Request::plain) && requests.iter().any(adapter_only)
+    }))
+}
+
 /// The scored classes of `landing`: those a request plain but for capturing
-/// scores lands in.
+/// scores lands in, excluding plain classes (traces that do not branch on
+/// `Builtin::Scores` collapse scored and plain requests into the same class,
+/// which must still arm at every plain bucket).
 #[must_use]
 pub fn scored_classes(landing: &[Vec<Request>]) -> ClassSet {
-    ClassSet::of((0..landing.len()).filter(|&class| landing[class].iter().any(scores_only)))
+    ClassSet::of((0..landing.len()).filter(|&class| {
+        let requests = &landing[class];
+        !requests.iter().any(Request::plain) && requests.iter().any(scores_only)
+    }))
 }
 
 /// The buckets a scored class is armed at, of a lattice's `buckets`
@@ -120,5 +150,30 @@ mod tests {
             "a scored lane with an adapter is not plain but for scores"
         );
         assert_eq!(scored_classes(&landing), ClassSet::of([1usize]));
+    }
+
+    #[test]
+    fn collapsed_plain_and_scored_requests_stay_plain() {
+        let plain = Request::new(24, false);
+        let scored = Request::new(24, false).capturing_scores(true);
+        let landing = vec![vec![plain, scored]];
+        assert!(
+            scored_classes(&landing).is_empty(),
+            "a class that also serves plain requests must not be restricted to sparse scored buckets"
+        );
+    }
+
+    #[test]
+    fn a_plain_media_class_is_armed_while_adapted_media_stays_eager() {
+        let plain = Request::new(24, false);
+        let media = Request::new(24, false).with_media(true);
+        let adapted_media = Request::new(24, false).with_media(true).adapted(true);
+        let landing = vec![vec![plain], vec![media], vec![adapted_media]];
+        let armed = lattice_classes(&landing, |_| false);
+        assert!(armed.contains(0) && armed.contains(1));
+        assert!(
+            !armed.contains(2),
+            "a media lane with an adapter is not plain media"
+        );
     }
 }

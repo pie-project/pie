@@ -2,7 +2,8 @@
 //! continued verbatim, with no chat template.
 //!
 //! Supported: `prompt` (one string, or a one-element array), `max_tokens`
-//! (default 16), `temperature`, `top_p`, `top_k`, `stop`, `seed`, `echo`,
+//! (default 16), `temperature`, `speculative` (as chat completions take
+//! it), `top_p`, `top_k`, `stop`, `seed`, `echo`,
 //! the penalties, `stream`, `stream_options.include_usage`, `ignore_eos`
 //! (vLLM's and SGLang's extension), vLLM's `min_tokens` and `min_p`, `n`,
 //! vLLM's `response_format` (as chat completions take it, `structural_tag`
@@ -42,6 +43,7 @@ struct Body {
     min_tokens: usize,
     ignore_eos: bool,
     temperature: Option<f32>,
+    speculative: Option<bool>,
     top_p: Option<f32>,
     top_k: Option<u32>,
     stop: Option<Value>,
@@ -158,6 +160,11 @@ fn parse(body: Value) -> Result<Parsed, ApiError> {
     req.min_tokens = body.min_tokens;
     if let Some(t) = body.temperature {
         req.sampling.temperature = t;
+    }
+    if let Some(enabled) = body.speculative {
+        req.sampling.speculative = enabled;
+        // Asked for outright, it holds above temperature zero too.
+        req.sampling.speculative_sampled = enabled;
     }
     if let Some(p) = body.top_p {
         req.sampling.top_p = p;

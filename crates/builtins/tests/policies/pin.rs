@@ -12,7 +12,7 @@ fn a_launch_goes_first_to_the_worker_it_names() {
     rig.launch("0.2", None, &[("worker", 3)]);
     rig.launch("0.3", None, &[("worker", 7)]);
     rig.launch("0.4", Some("t/s"), &[("worker", 1)]);
-    let text = plex_host::tables::Value::Text("2".into());
+    let text = ::policy::tables::Value::Text("2".into());
     rig.launch("0.5", None, &[]);
     rig.host
         .hint(crate::rig::process("0.5"), "worker", Some(text));

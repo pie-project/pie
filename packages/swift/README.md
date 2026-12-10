@@ -55,7 +55,7 @@ let snapshots = try await client.listSnapshots(prefix: "s42/")
 try await client.deleteSnapshot("s42/turn7")
 ```
 
-A refusal throws `PieError.handleFailed(code, reason)`, whose `code` is a `HandleErrorCode` (`.unknown`, `.dead`, `.quota`, `.inUse`, `.invalid`), or nil when the server named none. Props merge for the worker policy to read while the handle rests; sent while a process has it, they land with it.
+A refusal throws `PieError.handleFailed(code, reason)`, whose `code` is a `HandleErrorCode` (`.unknown`, `.dead`, `.quota`, `.snapshotBudget`, `.inUse`, `.invalid`), or nil when the server named none. Props merge for the worker policy to read while the handle rests; sent while a process has it, they land with it.
 
 ## Models & build
 

@@ -18,7 +18,7 @@ mod table;
 pub(crate) use lease::{Bag, Kind, Lease, Moved, enter};
 pub(crate) use table::{Landing, Table};
 
-use client_api::{HandleErrorCode, HandleName};
+use client::{HandleErrorCode, HandleName};
 
 /// The most handles one session names at once: a name costs almost nothing,
 /// but not nothing, and a client that never closes one should hear so.

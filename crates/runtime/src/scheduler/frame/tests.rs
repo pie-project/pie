@@ -613,6 +613,52 @@ fn a_cap_raised_back_before_the_hold_is_told_seals_on_the_next_turn() {
 /// still expected, never on a parked one. Failing seeds print their
 /// schedules.
 #[test]
+/// A frame the engine refused before any step ran hands its fires back:
+/// they have not posted, so they go again in their order, the earlier one
+/// first, and a fire of the pipeline behind them still may not pass them.
+fn fires_a_refused_frame_hands_back_post_again_in_their_order() {
+    let mut policy = FramePolicy::new(2, 64, 4096, None);
+    let (a, b) = (pid(), pid());
+    // One frame held fires 101 and 102 of `a` in its two waves.
+    assert_eq!(policy.admit_post(a, 101), Ok(()));
+    assert_eq!(policy.admit_post(a, 102), Ok(()));
+    assert_eq!(policy.admit_post(b, 7), Ok(()));
+    assert_eq!(
+        policy.admit_post(a, 101),
+        Err(102),
+        "posted, 101 may not go again"
+    );
+    // Refused before a step ran: both come back, in either order.
+    policy.unpost(a, 102);
+    policy.unpost(a, 101);
+    assert_eq!(
+        policy.admit_post(a, 101),
+        Ok(()),
+        "handed back, 101 goes again"
+    );
+    assert_eq!(policy.admit_post(a, 102), Ok(()));
+    assert_eq!(
+        policy.admit_post(a, 101),
+        Err(102),
+        "posted again, the order holds"
+    );
+    assert_eq!(
+        policy.admit_post(b, 6),
+        Err(7),
+        "another pipeline's order is untouched"
+    );
+    // A pipeline's first fire handed back leaves it as if it never posted.
+    let c = pid();
+    assert_eq!(policy.admit_post(c, 0), Ok(()));
+    assert_eq!(policy.admit_post(c, 1), Ok(()));
+    policy.unpost(c, 0);
+    assert_eq!(policy.admit_post(c, 0), Ok(()));
+    // A fire handed back that never posted moves nothing.
+    policy.unpost(a, 500);
+    assert_eq!(policy.admit_post(a, 103), Ok(()));
+}
+
+#[test]
 fn no_parked_owner_s_complete_frame_waits_on_a_boundary_over_seeded_schedules() {
     struct Rng(u64);
     impl Rng {

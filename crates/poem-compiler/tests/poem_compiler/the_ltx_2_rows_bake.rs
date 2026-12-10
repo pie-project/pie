@@ -353,11 +353,11 @@ fn every_block_table_folds_into_a_copy_of_the_vector_the_stack_shares() {
             )
         };
         let mut folded = 0usize;
-        for node in &plan.nodes {
-            let Operation::Elemwise(Elemwise::AddBias { out, .. }) = &node.op else {
+        for w in plan.nodes.windows(3) {
+            let Some((_, out, _)) = poem_ir::decode_add_bias(w) else {
                 continue;
             };
-            if !lane_shaped(*out) {
+            if !lane_shaped(out) {
                 continue;
             }
             let readers = plan
@@ -366,7 +366,7 @@ fn every_block_table_folds_into_a_copy_of_the_vector_the_stack_shares() {
                 .filter(|other| {
                     let mut ins = Vec::new();
                     other.op.inputs(&mut ins);
-                    ins.contains(out)
+                    ins.contains(&out)
                 })
                 .count();
             assert_eq!(
@@ -392,13 +392,52 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
         let d = dims(deployment);
         let ty = |id: ValueId| plan.values[id.0 as usize].ty.clone();
         let mut modulates = 0usize;
-        for node in &plan.nodes {
-            let Operation::Elemwise(Elemwise::Modulate {
-                x, m, lane_of_row, ..
-            }) = &node.op
+        for w in plan.nodes.windows(10) {
+            let [
+                poem_ir::Node {
+                    op:
+                        Operation::Gather(poem_ir::Gather::Rows {
+                            x: m,
+                            rows: lanes,
+                            y: mr,
+                        }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
+            ] = w
             else {
                 continue;
             };
+            if sp != mr || like != xf || *value != 1.0 {
+                continue;
+            }
+            let lanes = *lanes;
             modulates += 1;
             let width = match ty(*x) {
                 Ty::Tensor { shape, dtype } => {
@@ -419,7 +458,6 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
                 },
                 "{deployment}: a per-lane f32 scale/shift pair as wide as its rows"
             );
-            let lanes = lane_of_row.expect("every modulation here is per lane");
             assert_eq!(
                 plan.values[lanes.0 as usize].def,
                 Def::Input(RuntimeInput::Geometry {
@@ -431,21 +469,76 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
         assert_eq!(modulates, 12 * d.layers as usize + 2, "{deployment}");
 
         let mut gates = 0usize;
-        for node in &plan.nodes {
-            match &node.op {
-                Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. }) => {
-                    let mut pairs = Vec::new();
-                    node.op.aliases(&mut pairs);
-                    assert_eq!(
-                        pairs.len(),
-                        1,
-                        "{deployment}: a gated fold is in place on its residual"
-                    );
-                }
-                Operation::Elemwise(Elemwise::GateSigmoidMul {
-                    heads: Some(poem_ir::GateHeads { head_dim, scale }),
-                    ..
-                }) => {
+        for (i, _node) in plan.nodes.iter().enumerate() {
+            if let Some(w) = plan.nodes.get(i..i + 7)
+                && let Some(m) = poem_ir::decode_gated_residual_add(w)
+            {
+                assert_eq!(
+                    plan.values[m.y.0 as usize].ty, plan.values[m.y_out.0 as usize].ty,
+                    "{deployment}: a gated fold preserves its residual's type"
+                );
+            }
+            if let Some(
+                [
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                op: poem_ir::UnaryOp::Sigmoid,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { .. }),
+                        ..
+                    },
+                ],
+            ) = plan.nodes.get(i..i + 7)
+            {
+                let xw = match &plan.values[x.0 as usize].ty {
+                    poem_ir::Ty::Tensor { shape, .. } => match shape.last() {
+                        Some(poem_ir::Dim::Const(w)) => *w,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                let gw = match &plan.values[gate.0 as usize].ty {
+                    poem_ir::Ty::Tensor { shape, .. } => match shape.last() {
+                        Some(poem_ir::Dim::Const(w)) => *w,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                if gw > 0 && xw % gw == 0 {
+                    let head_dim = (xw / gw) as u32;
                     gates += 1;
                     assert_eq!(
                         *scale,
@@ -453,11 +546,10 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
                         "{deployment}: `out * 2 sigmoid(W x)`"
                     );
                     assert!(
-                        *head_dim == d.head_dim || *head_dim == d.audio_head_dim,
+                        head_dim == d.head_dim || head_dim == d.audio_head_dim,
                         "{deployment}: a gate logit per head"
                     );
                 }
-                _ => {}
             }
         }
         assert_eq!(

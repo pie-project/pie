@@ -7,7 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 /// The kv pressure (of 255) at which a worker takes no new process: the
 /// last sixteenth is room for the running ones to grow into.

@@ -1,0 +1,423 @@
+# SmolVLA (`lerobot/smolvla_base`): Compact Vision-Language-Action (VLA) policy
+# pairing a truncated 16-layer SmolVLM2-500M backbone (12-layer SigLIP-B/16
+# vision tower with 4x4 pixel-unshuffle connector + 16-layer SmolLM2 GQA LLM)
+# with a 0.75x-width (720-dim) flow-matching action expert that alternates
+# self-attention (even layers) and cross-attention to VLM KV states (odd layers).
+
+load("//lib/elemwise.poem", "residual_add", "sinusoid")
+load("//lib/nn.poem", "attention", "layernorm", "rmsnorm", "swiglu")
+load("//lib/reads.poem", "flattened")
+
+TEMPLATE = template("raw", stop = ["<end_of_utterance>", "<|im_end|>"])
+TOKENIZER = tokenizer(
+    markers = [["<end_of_utterance>", "<|im_end|>"]],
+    parts = {"vision": [["<image>"]]},
+)
+
+SPECS = [
+    spec(
+        "smolvla-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        arch = "smolvla",
+        layers = 16,
+        vocab = 49280,
+        hidden = 960,
+        q_heads = 15,
+        kv_heads = 5,
+        head_dim = 64,
+        inter = 2560,
+        expert_hidden = 720,
+        expert_inter = 2048,
+        self_attn_every = 2,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 50,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 100000.0,
+        eps = 1e-5,
+        vision = struct(
+            depth = 12,
+            hidden = 768,
+            heads = 12,
+            inter = 3072,
+            patch = 16,
+            image_size = 512,
+            merge = 4,
+            norm_eps = 1e-6,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "smolvla-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        arch = "smolvla",
+        layers = 2,
+        vocab = 8192,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 512,
+        expert_hidden = 192,
+        expert_inter = 384,
+        self_attn_every = 2,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 16,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 100000.0,
+        eps = 1e-5,
+        vision = struct(
+            depth = 2,
+            hidden = 256,
+            heads = 4,
+            inter = 512,
+            patch = 16,
+            image_size = 128,
+            merge = 4,
+            norm_eps = 1e-6,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+        ],
+    ),
+]
+
+# Submodules: SigLIP vision tower with 4x4 pixel-unshuffle connector, SmolLM2
+# VLM decoder layer & backbone, and alternating self-/cross-attention action expert.
+
+def vision_block(t, dense_dt):
+    """One SigLIP encoder block: pre-LN dense attention + pre-LN GELU-tanh MLP."""
+    th, ti = t.hidden, t.inter
+    hd = th // t.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(th, dense_dt, eps = t.norm_eps),
+        q_proj = linear(th, th, dense_dt, bias = dense_dt),
+        k_proj = linear(th, th, dense_dt, bias = dense_dt),
+        v_proj = linear(th, th, dense_dt, bias = dense_dt),
+        out_proj = linear(th, th, dense_dt, bias = dense_dt),
+        norm2 = layernorm(th, dense_dt, eps = t.norm_eps),
+        fc1 = linear(th, ti, dense_dt, bias = dense_dt),
+        fc2 = linear(ti, th, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, y, segments):
+        n = s.norm1(y)
+        o = ops.attn.dense(s.q_proj(n), s.k_proj(n), s.v_proj(n), segments, hd, sm_scale)
+        y = residual_add(s.out_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), True)), y)
+
+    return module(s, forward)
+
+def vision_tower(c, t, dense_dt):
+    """SmolVLM2 SigLIP vision encoder, 4x4 row merge, and linear modality projection."""
+    th = t.hidden
+    patch_w = 3 * t.patch * t.patch
+    grid_side = t.image_size // t.patch
+    positions = grid_side * grid_side
+    merged = t.merge * t.merge * th
+    s = struct(
+        patch_embed = linear(patch_w, th, dense_dt, bias = dense_dt),
+        pos_embed = weight([positions, th], dense_dt),
+        blocks = [vision_block(t, dense_dt) for _ in range(t.depth)],
+        post_norm = layernorm(th, dense_dt, eps = t.norm_eps),
+        modality_proj = linear(merged, c.hidden, dense_dt),
+    )
+
+    def forward(s, arm):
+        x = ops.gather.pixels(arm.pixels(patch_w), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        segments = arm.patch_segments()
+        grid = arm.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, arm.image_grids(), segments, "bilinear", grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
+        for blk in s.blocks:
+            y = blk(y, segments)
+        return s.modality_proj(ops.gather.merge_rows(s.post_norm(y), t.merge))
+
+    return module(s, forward)
+
+def vlm_layer(c, proj_dt, kv_dt):
+    """SmolLM2 GQA transformer layer with RoPE, paged KV cache, and SwiGLU MLP."""
+    kv = state([tokens, 2, c.kv_heads, c.head_dim], kv_dt)
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj_dt, kv, c.theta, eps = c.eps, scores = False),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, proj_dt),
+    )
+
+    def forward(s, y, arm, positions):
+        y = residual_add(s.attn(s.attn_norm(y), arm, positions), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def vlm_backbone(c, n_layers, build_tower, proj_dt, dense_dt, kv_dt):
+    """SmolVLM2 VLM encoder with optional SigLIP vision tower and robot state projection."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense_dt),
+        tower = vision_tower(c, c.vision, dense_dt) if build_tower else None,
+        state_proj = linear(c.state_dim, c.hidden, dense_dt, bias = dense_dt),
+        layers = [vlm_layer(c, proj_dt, kv_dt) for _ in range(n_layers)],
+        norm = rmsnorm(c.hidden, eps = c.eps),
+        lm_head = linear(c.hidden, c.vocab, dense_dt),
+    )
+
+    def forward(s, arm, is_vlm):
+        towered = s.tower(arm) if s.tower != None else None
+        y = s.embed(arm.tokens())
+        if towered != None:
+            vlm_media = is_vlm & fact.media
+            y = ops.gather.scatter_live_rows(
+                towered.on(vlm_media),
+                arm.patch_routes().on(vlm_media),
+                y.on(vlm_media),
+            ).everywhere().on(is_vlm)
+        state_emb = ops.gather.rows(
+            s.state_proj(arm.input("state", dense_dt, "lane", c.state_dim)),
+            arm.request_of_token(),
+        )
+        is_state = arm.input("is_state", dtype.f32, "row", 1)
+        y = is_state.select(state_emb.cast(dtype.f32), y.cast(dtype.f32)).cast(dense_dt)
+
+        positions = arm.positions()
+        for layer in s.layers:
+            y = layer(y, arm, positions)
+        x = ops.gather.rows(s.norm(y), arm.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.lm_head))
+
+    return module(s, forward)
+
+def expert_layer(c, is_cross, dense_dt):
+    """SmolVLA action expert layer: self-attention on even layers (`k/v: [kv_w, eh]`)
+    and cross-attention to VLM KV states on odd layers (`k/v: [kv_w, kv_w]`)."""
+    eh = c.expert_hidden
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    kv_in = kv_w if is_cross else eh
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(eh, eps = c.eps),
+        q = linear(eh, q_w, dense_dt),
+        k = linear(kv_in, kv_w, dense_dt),
+        v = linear(kv_in, kv_w, dense_dt),
+        o = linear(q_w, eh, dense_dt),
+        mlp_norm = rmsnorm(eh, eps = c.eps),
+        mlp = swiglu(eh, c.expert_inter, dense_dt),
+    )
+
+    def forward(s, y, positions, act_g, mem_k, mem_v, mem_g):
+        n = s.attn_norm(y)
+        if is_cross:
+            q = ops.elemwise.rope(s.q(n), positions, hd, c.theta, rotary.partial(hd))
+            k = s.k(mem_k)
+            v = s.v(mem_v)
+            o = ops.attn.ragged(
+                ops.gather.pack_rows(q, act_g.perm),
+                ops.gather.pack_rows(k, mem_g.perm),
+                ops.gather.pack_rows(v, mem_g.perm),
+                act_g.csr,
+                mem_g.csr,
+                hd,
+                sm_scale,
+                group_block_diagonal(),
+            )
+        else:
+            q, k = ops.elemwise.rope(s.q(n), positions, hd, c.theta, rotary.full(), k = s.k(n))
+            v = s.v(n)
+            o = ops.attn.ragged(
+                ops.gather.pack_rows(q, act_g.perm),
+                ops.gather.pack_rows(k, act_g.perm),
+                ops.gather.pack_rows(v, act_g.perm),
+                act_g.csr,
+                act_g.csr,
+                hd,
+                sm_scale,
+                group_block_diagonal(),
+            )
+        y = residual_add(s.o(ops.gather.unpack_rows(o, act_g.perm)), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def action_expert(c, n_layers, dense_dt):
+    """Flow-matching action expert with sinusoidal time MLP and interleaved self/cross attention."""
+    eh = c.expert_hidden
+    kv_w = c.kv_heads * c.head_dim
+    s = struct(
+        action_in_proj = linear(c.action_dim, eh, dense_dt, bias = dense_dt),
+        action_time_mlp_in = linear(2 * eh, eh, dense_dt, bias = dense_dt),
+        action_time_mlp_out = linear(eh, eh, dense_dt, bias = dense_dt),
+        layers = [expert_layer(c, l % c.self_attn_every != 0, dense_dt) for l in range(n_layers)],
+        norm = rmsnorm(eh, eps = c.eps),
+        action_out_proj = linear(eh, c.action_dim, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, arm):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, tok_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        act_g = struct(perm = tok_arm.row_permutation(), csr = tok_arm.group_indptr())
+
+        mem = mem_arm.input("vlm_kv", dense_dt, "row", 2 * kv_w)
+        mem_k, mem_v = ops.gather.split_cols(mem, kv_w)
+
+        act_emb = s.action_in_proj(tok_arm.input("actions", dense_dt, "row", c.action_dim))
+        t = tok_arm.input("timestep", dtype.f32, "lane", 1)
+        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 1.0 / c.min_period).cast(dense_dt)
+        time_emb = ops.gather.rows(t_freq, tok_arm.request_of_token())
+        y = s.action_time_mlp_out(ops.elemwise.silu(s.action_time_mlp_in(ops.gather.concat_cols([act_emb, time_emb]))))
+
+        positions = tok_arm.positions()
+        for layer in s.layers:
+            y = layer(y, positions, act_g, mem_k, mem_v, mem_g)
+        x = ops.gather.rows(s.norm(y), tok_arm.readout_rows())
+        output("velocity", s.action_out_proj(x))
+
+    return module(s, forward)
+
+# Root model: SmolVLA.
+
+def model(c, deploy):
+    proj_dt = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj_dt)
+    n_layers = deploy.layers or c.layers
+    build_tower = ("vision" in deploy.parts) and c.vision != None
+
+    s = struct(
+        vlm = vlm_backbone(c, n_layers, build_tower, proj_dt, dense_dt, deploy.kv),
+        expert = action_expert(c, n_layers, dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["vlm", "action"])
+        switch("stream", ["tokens", "memory"])
+        is_vlm = fact.switch("reading", "vlm")
+        s.vlm(inputs.on(is_vlm), is_vlm)
+        s.expert(inputs.on(fact.switch("reading", "action")))
+
+    return module(s, forward)
+
+# Domain metadata: SmolVLM2 512x512 (32x32 patches, 4x4 merge -> 64 tokens) framing.
+
+def media(c, deploy):
+    """How a camera frame is framed for SmolVLA's SigLIP vision encoder."""
+    if "vision" not in deploy.parts or c.vision == None:
+        return None
+    t = c.vision
+    return struct(image = struct(
+        patch = t.patch,
+        block = t.merge,
+        mrope = False,
+        prefix = "",
+        placeholder = "<image>",
+        suffix = "",
+        frame = lambda _h, _w, _budget: (t.image_size, t.image_size),
+    ))
+
+# Checkpoints: LeRobot `lerobot/smolvla_base` (`model.vlm_with_expert.*` +
+# `model.{state_proj,action_in_proj,action_time_mlp_in,action_time_mlp_out,action_out_proj}`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read(reads, m):
+        v = m.vlm
+        v_pfx = "model.vlm_with_expert.vlm.model.text_model."
+        reads.read(v.embed, v_pfx + "embed_tokens.weight")
+        reads.read(v.lm_head, "model.vlm_with_expert.vlm.lm_head.weight")
+        read_b(reads, v.state_proj, "model.state_proj")
+        reads.read(v.norm.w, v_pfx + "norm.weight")
+        for l, layer in enumerate(v.layers):
+            n = lambda leaf: "{}layers.{}.{}".format(v_pfx, l, leaf)
+            reads.read(layer.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(layer.attn.q, n("self_attn.q_proj.weight"))
+            reads.read(layer.attn.k, n("self_attn.k_proj.weight"))
+            reads.read(layer.attn.v, n("self_attn.v_proj.weight"))
+            reads.read(layer.attn.o, n("self_attn.o_proj.weight"))
+            reads.read(layer.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read(layer.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(layer.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(layer.mlp.down, n("mlp.down_proj.weight"))
+
+        if v.tower != None:
+            t = v.tower
+            vp = lambda leaf: "model.vlm_with_expert.vlm.model.vision_model." + leaf
+            reads.read_expr(t.patch_embed.w, flattened(vp("embeddings.patch_embedding.weight"), t.patch_embed.w.shape))
+            reads.read(t.patch_embed.bias, vp("embeddings.patch_embedding.bias"))
+            reads.read(t.pos_embed, vp("embeddings.position_embedding.weight"))
+            read_ln(reads, t.post_norm, vp("post_layernorm"))
+            reads.read(t.modality_proj, "model.vlm_with_expert.vlm.model.connector.modality_projection.proj.weight")
+            for l, blk in enumerate(t.blocks):
+                bn = lambda leaf: vp("encoder.layers.{}.{}".format(l, leaf))
+                read_ln(reads, blk.norm1, bn("layer_norm1"))
+                read_b(reads, blk.q_proj, bn("self_attn.q_proj"))
+                read_b(reads, blk.k_proj, bn("self_attn.k_proj"))
+                read_b(reads, blk.v_proj, bn("self_attn.v_proj"))
+                read_b(reads, blk.out_proj, bn("self_attn.out_proj"))
+                read_ln(reads, blk.norm2, bn("layer_norm2"))
+                read_b(reads, blk.fc1, bn("mlp.fc1"))
+                read_b(reads, blk.fc2, bn("mlp.fc2"))
+
+        e = m.expert
+        e_pfx = "model.vlm_with_expert.lm_expert."
+        read_b(reads, e.action_in_proj, "model.action_in_proj")
+        read_b(reads, e.action_time_mlp_in, "model.action_time_mlp_in")
+        read_b(reads, e.action_time_mlp_out, "model.action_time_mlp_out")
+        read_b(reads, e.action_out_proj, "model.action_out_proj")
+        reads.read(e.norm.w, e_pfx + "norm.weight")
+        for l, layer in enumerate(e.layers):
+            en = lambda leaf: "{}layers.{}.{}".format(e_pfx, l, leaf)
+            reads.read(layer.attn_norm.w, en("input_layernorm.weight"))
+            reads.read(layer.q, en("self_attn.q_proj.weight"))
+            reads.read(layer.k, en("self_attn.k_proj.weight"))
+            reads.read(layer.v, en("self_attn.v_proj.weight"))
+            reads.read(layer.o, en("self_attn.o_proj.weight"))
+            reads.read(layer.mlp_norm.w, en("post_attention_layernorm.weight"))
+            reads.read(layer.mlp.gate, en("mlp.gate_proj.weight"))
+            reads.read(layer.mlp.up, en("mlp.up_proj.weight"))
+            reads.read(layer.mlp.down, en("mlp.down_proj.weight"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("model.action_in_proj.weight")
+                and has("model.vlm_with_expert.lm_expert.layers.0.self_attn.q_proj.weight")
+            ),
+            states = {
+                "chunk_size": c.chunk_size,
+                "max_action_dim": c.action_dim,
+                "max_state_dim": c.state_dim,
+                "num_vlm_layers": len(m.vlm.layers),
+                "self_attn_every_n_layers": c.self_attn_every,
+                "num_steps": c.steps,
+            },
+            extra = read,
+        ),
+    ]

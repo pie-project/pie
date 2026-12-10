@@ -1,0 +1,2081 @@
+# Vulkan SPIR-V Elementwise Kernel Manifest (`kernels/vulkan/elemwise/elemwise.poem`).
+# Aligned 1:1 with compiled Slang entrypoints, storage bindings, and `Params` uniform layouts
+# in `kernels/vulkan/` (`crates/backend-gpu/src/kernels_slang/`).
+
+load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "merge_lse")
+load(
+    "//lib/elemwise.poem",
+    "add_bias",
+    "clamp",
+    "clamp_learned",
+    "gate_sigmoid_mul",
+    "gate_sigmoid_mul_heads",
+    "gated_residual_add",
+    "modulate",
+    "ple_gate",
+    "res_blend",
+    "residual_add",
+    "snake",
+)
+load(
+    "//lib/hyper.poem",
+    "hc_collapse",
+    "hc_fold",
+    "hc_gates",
+    "hc_gates_independent",
+    "hc_inject",
+    "hc_mix",
+    "hc_rmsnorm_f32",
+)
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load(
+    "//lib/norm.poem",
+    "layernorm",
+    "layernorm_no_scale",
+    "rmsnorm",
+    "rmsnorm_gated",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+    "standardize",
+)
+
+W = 64
+
+def _pat_rmsnorm(kind):
+    def trace(p):
+        x = p.rows("x", W)
+        eps = p.f32("eps")
+        if kind == "plus_one_row":
+            y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
+        elif kind == "plus_one_head":
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+        elif kind == "scaled_row":
+            y = rmsnorm(x, p.weight("weight", [W]), eps)
+        elif kind == "scaled_head":
+            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+        else:
+            y = rmsnorm_no_scale(x, p.u32("d"), eps)
+        p.export("y", y)
+    return trace
+
+def _pat_rmsnorm_bare_row(p):
+    x = p.rows("x", W)
+    xf = x.cast(dtype.f32)
+    ss = (xf * xf).sum_row()
+    y = (xf * (ss * fill_like(ss, p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
+    p.export("y", y)
+
+def _pat_rmsnorm_gated(weighted, act):
+    def trace(p):
+        p.free("value")
+        p.free("axis")
+        x = p.rows("x", W)
+        gate = p.rows("gate", W)
+        w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
+        y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
+        p.export("y", y)
+    return trace
+
+def _pat_layernorm(weighted):
+    def trace(p):
+        p.free("value")
+        x = p.rows("x", W)
+        if weighted:
+            y = layernorm(x, p.weight("weight", [W]), p.weight("bias", [W]), 1e-5)
+        else:
+            y = layernorm_no_scale(x, 1e-5)
+        p.export("y", y)
+    return trace
+
+_BLOCK_NAMES = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11"]
+
+def _pat_res_blend(k, with_norm):
+    def trace(p):
+        p.free("value")
+        prefix = p.rows("prefix", W)
+        blocks = [p.rows(name, W) for name in _BLOCK_NAMES[:k]]
+        h = res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W]))
+        if with_norm:
+            p.name("h", h)
+            y = rmsnorm(h, p.weight("weight", [W]), 1e-5)
+            p.export("y", y)
+        else:
+            p.export("y", h)
+    return trace
+
+def _pat_res_add_gated_lane(p):
+    r_in = p.rows("y", W)
+    g = p.tensor("g", ["lanes", W], dtype.f32)
+    x = p.rows("x", W)
+    lanes = p.indices("lane_of_row")
+    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+
+def _pat_res_add_gated_row(p):
+    r_in = p.rows("y", W)
+    g = p.rows("g", W)
+    x = p.rows("x", W)
+    p.export("y_out", gated_residual_add(r_in, g, x, None))
+
+def _pat_res_add_plain(p):
+    x = p.rows("x", W)
+    y = p.rows("y", W)
+    p.export("y_out", residual_add(x, y))
+
+def _pat_add_bias(p):
+    y_out = add_bias(p.weight("bias", [W]), p.rows("out", W))
+    p.export("y_out", y_out)
+
+def _pat_clamp_fixed(p):
+    x = p.rows("x", W)
+    y = clamp(x, p.f32("lo"), p.f32("hi"))
+    p.export("y", y)
+
+def _pat_clamp_learned(p):
+    x = p.rows("x", W)
+    y = clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
+    p.export("y", y)
+
+def _pat_standardize(p):
+    x = p.rows("x", W)
+    y = standardize(x, p.weight("bias", [W]), p.weight("scale", [W]))
+    p.export("y", y)
+
+def _pat_snake(p):
+    x = p.rows("x", W)
+    y = snake(x, p.weight("alpha", [W]), p.weight("beta", [W]))
+    p.export("y", y)
+
+def _pat_ple_gate(p):
+    p.free("axis")
+    p.free("width")
+    p.free("value")
+    key = p.rows("key", 4 * W)
+    query = p.rows("query", 4 * W)
+    value = p.rows("value", W)
+    y = ple_gate(key, query, value, 4)
+    p.export("y", y)
+
+def _pat_gate_sigmoid_plain(p):
+    x = p.rows("x", W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul(x, gate))
+
+def _pat_gate_sigmoid_heads(p):
+    p.free("value")
+    x = p.rows("x", 4 * W)
+    gate = p.rows("gate", W)
+    p.export("y", gate_sigmoid_mul_heads(x, gate, 4, 1.0))
+
+def _pat_modulate(form, slices, by_lane):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        x = p.rows("x", W)
+        m_width = slices * W
+        if by_lane:
+            m = p.tensor("m", ["lanes", m_width], dtype.f32)
+            lanes = p.indices("lane_of_row")
+        else:
+            m = p.rows("m", m_width)
+            lanes = None
+        y = modulate(x, m, lanes, form)
+        p.export("y", y)
+    return trace
+
+_MOD_ALTS = []
+for _form, _slices in [("scale_shift", 2), ("scale", 1), ("tanh_gate", 1)]:
+    for _by_lane in [True, False]:
+        _MOD_ALTS.append(_pat_modulate(_form, _slices, _by_lane))
+
+def _pat_softcap(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        scaled = ops.elemwise.scale(p.f32("inv_cap"), x)
+        p.name("scaled", scaled)
+        t = ops.elemwise.tanh(scaled)
+        p.name("tanh", t)
+        y_out = ops.elemwise.scale(p.f32("cap"), t)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_mul_scalar(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        p.export("y", ops.elemwise.scale(p.f32("s"), x))
+    return trace
+
+def _pat_silu_scaled(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        p.export("y", ops.elemwise.silu_scaled(p.f32("s"), x))
+    return trace
+
+def _pat_hc_gates_combined(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    mixes = p.tensor("mixes", ["tokens", 24], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    x, post, comb = hc_gates(
+        mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
+    )
+    p.export("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+
+def _pat_hc_gates_independent(p):
+    p.free("value")
+    p.free("width")
+    p.free("axis")
+    mixes = p.tensor("mixes", ["tokens", 8], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    x, post, comb = hc_gates_independent(
+        mixes, streams, p.weight("scale", [2]), p.weight("base", [8]), 4, 1e-6, 2.0
+    )
+    p.export("x", x)
+    p.export("post", post)
+    p.export("comb", comb)
+
+def _pat_hc_rmsnorm_f32(p):
+    p.free("value")
+    y = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    p.export("y", y)
+
+def _pat_hc_collapse(p):
+    p.free("axis")
+    p.free("value")
+    mixes = p.tensor("mixes", ["tokens", 4], dtype.f32)
+    streams = p.rows("streams", 4 * W)
+    y = hc_collapse(
+        mixes, streams, p.weight("scale", [1]), p.weight("base", [4]), 4, p.f32("hc_eps")
+    )
+    p.export("y", y)
+
+def _pat_hc_fold(p):
+    p.free("value")
+    p.free("width")
+    y = hc_fold(
+        p.rows("x", W),
+        p.rows("streams", 4 * W),
+        p.rows("post_mix", 4),
+        p.rows("comb_mix", 16),
+    )
+    p.export("y", y)
+
+def _pat_hc_mix(p):
+    p.free("axis")
+    p.free("value")
+    gates = p.rows("gates", 4 * W)
+    normed = p.rows("normed", 4 * W)
+    y = hc_mix(gates, normed, 4)
+    p.export("y", y)
+
+def _pat_hc_inject(p):
+    p.free("width")
+    p.free("value")
+    o = p.rows("o", W)
+    gates = p.rows("gates", 4)
+    hyper = p.rows("hyper", 4 * W)
+    y = hc_inject(o, gates, 4, hyper)
+    p.export("y", y)
+
+def _pat_glu(act, act_kind, packed, weighted, limit):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        if packed:
+            if weighted:
+                x = p.tensor("packed", ["tokens2", 2 * W], dtype.bf16)
+            else:
+                x = p.rows("packed", 2 * W)
+            up = None
+            inter = W
+        else:
+            x = p.rows("gate", W)
+            up = p.rows("up", W)
+            inter = None
+        w = p.tensor("weights", ["tokens", 2], dtype.f32) if weighted else None
+        y = glu(x, act, inter, up, w, limit)
+        p.export("y", y)
+    return trace
+
+_GLU_ACTS = [
+    ("swiglu", gating.swiglu()),
+    ("swiglu_alpha", gating.swiglu_alpha(1.702)),
+    ("geglu_tanh", gating.geglu_tanh()),
+    ("situ_cap", gating.situ(2.0, up_cap = 10.0)),
+    ("situ", gating.situ(2.0, up_cap = None)),
+]
+
+_GLU_ALTS = []
+for _weighted in [True, False]:
+    for _packed in [True, False]:
+        for _limit in [7.0, None]:
+            for _kind, _act in _GLU_ACTS:
+                if _limit != None and _kind not in ["swiglu", "swiglu_alpha"]:
+                    continue
+                if _weighted and not _packed:
+                    continue
+                _GLU_ALTS.append(_pat_glu(_act, _kind, _packed, _weighted, _limit))
+
+def _pat_moe_sigmoid_gate_add(gate_w):
+    def trace(p):
+        y = moe_sigmoid_gate_add(
+            p.rows("routed", W), p.rows("shared", W), p.rows("gate", gate_w)
+        )
+        p.export("y", y)
+    return trace
+
+def _pat_index_layernorm_rope(p):
+    p.free("value")
+    p.free("width")
+    k = p.rows("k", W)
+    positions = p.indices("positions")
+    y = index_layernorm_rope(
+        k, positions, p.weight("weight", [W]), 1e-5, p.weight("bias", [W]), 32, 10000.0
+    )
+    p.export("k_out", y)
+
+def _pat_index_rope(p):
+    p.free("value")
+    p.free("width")
+    q = p.rows("q", 4 * W)
+    positions = p.indices("positions")
+    y = index_rope(q, positions, 4, W, 32, 10000.0)
+    p.export("q_out", y)
+
+def _pat_merge_lse(p):
+    p.free("value")
+    o1 = p.rows("o1", 4 * W)
+    lse1 = p.tensor("lse1", ["tokens", 4], dtype.f32)
+    o2 = p.rows("o2", 4 * W)
+    lse2 = p.tensor("lse2", ["tokens", 4], dtype.f32)
+    o, lse = merge_lse(o1, lse1, o2, lse2, 4, W)
+    p.export("o", o)
+    p.export("lse", lse)
+
+pattern_def(
+    symbol = "fused.rmsnorm",
+    patterns = [
+        _pat_rmsnorm("plus_one_row"),
+        _pat_rmsnorm("plus_one_head"),
+        _pat_rmsnorm("scaled_row"),
+        _pat_rmsnorm("scaled_head"),
+        _pat_rmsnorm("bare_head"),
+        _pat_rmsnorm_bare_row,
+    ],
+    ins = ["x", "weight"],
+    outs = ["y"],
+    attrs = ["plus_one", "eps", "axis", "head_dim"],
+    priority = 20,
+)
+
+pattern_def(
+    symbol = "fused.residual_add",
+    patterns = [_pat_res_add_gated_lane, _pat_res_add_gated_row, _pat_res_add_plain],
+    ins = ["x", "y", "g", "lane_of_row"],
+    outs = ["y_out"],
+    attrs = ["gated", "by_lane"],
+    priority = 370,
+)
+
+pattern_def(
+    symbol = "fused.softcap",
+    patterns = [_pat_softcap(False), _pat_softcap(True)],
+    ins = ["x"],
+    outs = ["y_out"],
+    attrs = ["cap"],
+    priority = 530,
+)
+
+pattern_def(
+    symbol = "fused.mul_scalar",
+    patterns = [_pat_mul_scalar(False), _pat_mul_scalar(True)],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 40,
+)
+
+pattern_def(
+    symbol = "fused.silu_scaled",
+    patterns = [_pat_silu_scaled(False), _pat_silu_scaled(True)],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 45,
+)
+
+pattern_def(
+    symbol = "fused.clamp",
+    patterns = [_pat_clamp_fixed, _pat_clamp_learned],
+    ins = ["x", "lo", "hi"],
+    outs = ["y"],
+    attrs = ["lo", "hi"],
+    priority = 480,
+)
+
+pattern_def(
+    symbol = "fused.add_bias",
+    patterns = [_pat_add_bias],
+    ins = ["out", "bias"],
+    outs = ["y_out"],
+    priority = 430,
+)
+
+pattern_def(
+    symbol = "fused.layernorm",
+    patterns = [_pat_layernorm(True), _pat_layernorm(False)],
+    ins = ["x", "weight", "bias"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 130,
+)
+
+pattern_def(
+    symbol = "fused.rmsnorm_gated",
+    patterns = [
+        _pat_rmsnorm_gated(True, "silu"),
+        _pat_rmsnorm_gated(True, "sigmoid"),
+        _pat_rmsnorm_gated(False, "silu"),
+        _pat_rmsnorm_gated(False, "sigmoid"),
+    ],
+    ins = ["x", "gate", "weight"],
+    outs = ["y"],
+    attrs = ["eps", "head_dim", "act"],
+    priority = 120,
+)
+
+pattern_def(
+    symbol = "fused.gate_sigmoid_mul",
+    patterns = [_pat_gate_sigmoid_plain, _pat_gate_sigmoid_heads],
+    ins = ["x", "gate"],
+    outs = ["y"],
+    attrs = ["per_head", "scale"],
+    priority = 90,
+)
+
+pattern_def(
+    symbol = "fused.standardize",
+    patterns = [_pat_standardize],
+    ins = ["x", "bias", "scale"],
+    outs = ["y"],
+    priority = 470,
+)
+
+pattern_def(
+    symbol = "fused.snake",
+    patterns = [_pat_snake],
+    ins = ["x", "alpha", "beta"],
+    outs = ["y"],
+    priority = 460,
+)
+
+pattern_def(
+    symbol = "fused.moe_sigmoid_gate_add",
+    patterns = [_pat_moe_sigmoid_gate_add(1), _pat_moe_sigmoid_gate_add(W)],
+    ins = ["routed", "shared", "gate"],
+    outs = ["y"],
+    attrs = ["scalar_gate"],
+    priority = 65,
+)
+
+pattern_def(
+    symbol = "fused.merge_lse",
+    patterns = [_pat_merge_lse],
+    ins = ["o1", "lse1", "o2", "lse2"],
+    outs = ["o", "lse"],
+    attrs = ["heads", "head_dim"],
+    priority = 150,
+)
+
+pattern_def(
+    symbol = "fused.glu",
+    patterns = _GLU_ALTS,
+    ins = ["packed", "gate", "up", "weights"],
+    outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter"],
+    priority = 550,
+)
+
+pattern_def(
+    symbol = "fused.hc_rmsnorm_f32",
+    patterns = [_pat_hc_rmsnorm_f32],
+    ins = ["streams"],
+    outs = ["y"],
+    attrs = ["eps"],
+    priority = 180,
+)
+
+pattern_def(
+    symbol = "fused.hc_mix",
+    patterns = [_pat_hc_mix],
+    ins = ["gates", "normed"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 500,
+)
+
+pattern_def(
+    symbol = "fused.hc_inject",
+    patterns = [_pat_hc_inject],
+    ins = ["o", "gates", "hyper"],
+    outs = ["y"],
+    attrs = ["streams"],
+    priority = 490,
+)
+
+pattern_def(
+    symbol = "fused.ple_gate",
+    patterns = [_pat_ple_gate],
+    ins = ["key", "query", "value"],
+    outs = ["y"],
+    attrs = ["streams", "hidden"],
+    priority = 450,
+)
+
+pattern_def(
+    symbol = "fused.modulate",
+    patterns = _MOD_ALTS,
+    ins = ["x", "m", "lane_of_row"],
+    outs = ["y"],
+    attrs = ["form", "by_lane"],
+    priority = 55,
+)
+
+pattern_def(
+    symbol = "fused.hc_collapse",
+    patterns = [_pat_hc_collapse],
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["y"],
+    priority = 170,
+)
+
+pattern_def(
+    symbol = "fused.hc_fold",
+    patterns = [_pat_hc_fold],
+    ins = ["x", "streams", "post_mix", "comb_mix"],
+    outs = ["y"],
+    priority = 160,
+)
+
+pattern_def(
+    symbol = "fused.hc_gates",
+    patterns = [_pat_hc_gates_combined, _pat_hc_gates_independent],
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["x", "post", "comb"],
+    priority = 190,
+)
+
+pattern_def(
+    symbol = "fused.res_blend",
+    patterns = [_pat_res_blend(k, False) for k in range(len(_BLOCK_NAMES) + 1)],
+    ins = ["prefix", "norm", "proj"] + _BLOCK_NAMES,
+    attrs = ["eps", "blocks"],
+    outs = ["y"],
+    priority = 30,
+)
+
+pattern_def(
+    symbol = "fused.index_rope",
+    patterns = [_pat_index_rope],
+    ins = ["q", "positions"],
+    outs = ["q_out"],
+    priority = 100,
+)
+
+pattern_def(
+    symbol = "fused.index_layernorm_rope",
+    patterns = [_pat_index_layernorm_rope],
+    ins = ["k", "positions", "weight", "bias"],
+    outs = ["k_out"],
+    priority = 140,
+)
+
+def _vk_rmsnorm_bf16(call, dev):
+    w = call.cols("x")
+    axis_kind = call.attr("axis", "row")
+    # `per_head` and `grouped` norm each `head_dim`-wide run of the row.
+    gd = call.attr("head_dim", call.attr("group_dim"))
+    axis_size = w if (axis_kind == "row" or gd == None) else gd
+    if axis_size <= 0 or w % axis_size != 0 or axis_size % 2 != 0:
+        return None
+    heads = w // axis_size
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    if not call.has("weight"):
+        return launch(
+            source = "elemwise/norm.slang",
+            entry = "elemwise_norm_rms_unscaled_bf16",
+            grid = [call.bucket_rows * heads, 1, 1],
+            block = [256, 1, 1],
+            smem = 4096,
+            args = [IN("x"), OUT("y"), eps, axis_size, WINDOW],
+        )
+    if call.dtype("weight") != dtype.bf16:
+        return None
+    if axis_kind == "grouped":
+        return launch(
+            source = "elemwise/norm.slang",
+            entry = "elemwise_norm_rms_grouped_bf16",
+            grid = [call.bucket_rows * heads, 1, 1],
+            block = [256, 1, 1],
+            smem = 4096,
+            args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads, WINDOW],
+        )
+    return launch(
+        source = "elemwise/norm.slang",
+        entry = "elemwise_norm_rms_bf16",
+        grid = [call.bucket_rows * heads, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, WINDOW],
+    )
+
+kernel(
+    "fused.rmsnorm",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_rmsnorm_bf16)],
+)
+
+def _vk_residual_add_bf16(call, dev):
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0:
+        return None
+    if call.attr("gated", False):
+        if w % 2 != 0 or call.dtype("g") != dtype.bf16:
+            return None
+        has_lanes = call.has("lane_of_row")
+        return launch(
+            source = "elemwise/modulate.slang",
+            entry = "elemwise_modulate_gated_residual_add_bf16",
+            grid = [((w // 2) + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [
+                OUT("y_out"),
+                IN("g", offset = not has_lanes),
+                IN("x"),
+                IN("lane_of_row") if has_lanes else NULL_PTR,
+                w,
+                1 if has_lanes else 0,
+            ],
+        )
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_residual_add_bf16",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y_out"), n],
+    )
+
+kernel(
+    "fused.residual_add",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_residual_add_bf16)],
+)
+
+def _vk_softcap_bf16(call, dev):
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0:
+        return None
+    n = rows * w
+    groups = (((n + 1) // 2) + 255) // 256
+    fold = (groups + 65534) // 65535
+    row_groups = (groups + fold - 1) // fold
+    return launch(
+        source = "attn/merge.slang",
+        entry = "attn_merge_softcap_bf16",
+        grid = [row_groups, fold, 1],
+        block = [256, 1, 1],
+        args = [OUT("y_out"), call.attr("cap", 30.0), n, row_groups],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "x"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_softcap_bf16)],
+)
+
+# fused.mul_scalar / fused.silu_scaled: one out-of-place pass, the constant
+# stated (`elemwise_pointwise_*_stated`), for the frontend's fill, broadcast
+# multiply and [silu].
+def _vk_stated_scalar(call, dev, entry):
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.dtype("y") != call.dtype("x"):
+        return None
+    n = rows * w
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = entry,
+        grid = _vk_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), call.attr("s", 1.0), n],
+    )
+
+def _vk_mul_scalar_bf16(call, dev):
+    return _vk_stated_scalar(call, dev, "elemwise_pointwise_mul_scalar_stated_bf16")
+
+def _vk_mul_scalar_f32(call, dev):
+    return _vk_stated_scalar(call, dev, "elemwise_pointwise_mul_scalar_stated_f32")
+
+def _vk_silu_scaled_bf16(call, dev):
+    return _vk_stated_scalar(call, dev, "elemwise_pointwise_silu_scaled_stated_bf16")
+
+def _vk_silu_scaled_f32(call, dev):
+    return _vk_stated_scalar(call, dev, "elemwise_pointwise_silu_scaled_stated_f32")
+
+kernel(
+    "fused.mul_scalar",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_mul_scalar_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_mul_scalar_f32),
+    ],
+)
+
+kernel(
+    "fused.silu_scaled",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_silu_scaled_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_silu_scaled_f32),
+    ],
+)
+
+def _vk_clamp_bf16(call, dev):
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0:
+        return None
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
+    lo_attr = call.attr("lo")
+    hi_attr = call.attr("hi")
+    if lo_attr != None and hi_attr != None:
+        return launch(
+            source = "elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_clamp_bf16",
+            grid = [(lanes + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [OUT("y"), lo_attr, hi_attr, n],
+        )
+    if call.has("lo") and call.has("hi"):
+        return launch(
+            source = "elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_clamp_learned_bf16",
+            grid = [(lanes + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [OUT("y"), IN("lo", offset = False), IN("hi", offset = False), n],
+        )
+    return None
+
+kernel(
+    "fused.clamp",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y": "x"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_clamp_bf16)],
+)
+
+def _vk_add_bias_bf16(call, dev):
+    w = call.cols("out")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or w % 2 != 0 or call.dtype("bias") != dtype.bf16:
+        return None
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_add_bias_bf16",
+        grid = [((w // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [OUT("y_out"), IN("bias", offset = False), w],
+    )
+
+kernel(
+    "fused.add_bias",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "out"},
+    variants = [variant(when = {"out.dtype": dtype.bf16}, configure = _vk_add_bias_bf16)],
+)
+
+def _vk_layernorm_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0 or w % 2 != 0:
+        return None
+    eps = call.attr("eps", 1e-5)
+    if call.has("weight") and call.has("bias"):
+        if call.dtype("weight") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
+            return None
+        return launch(
+            source = "elemwise/norm.slang",
+            entry = "elemwise_norm_layernorm_bf16",
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            smem = 4096,
+            args = [IN("x"), IN("weight", offset = False), IN("bias", offset = False), OUT("y"), eps, w, WINDOW],
+        )
+    if not call.has("weight") and not call.has("bias"):
+        return launch(
+            source = "elemwise/norm.slang",
+            entry = "elemwise_norm_layernorm_unscaled_bf16",
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            smem = 4096,
+            args = [IN("x"), OUT("y"), eps, w, WINDOW],
+        )
+    return None
+
+kernel(
+    "fused.layernorm",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_layernorm_bf16)],
+)
+
+def _vk_rmsnorm_gated_bf16(call, dev):
+    if not call.has("weight") or call.dtype("x") != dtype.f32 or call.dtype("weight") != dtype.f32:
+        return None
+    w = call.cols("x")
+    vd = call.attr("head_dim", w)
+    if vd <= 0 or w % vd != 0 or vd % 2 != 0:
+        return None
+    heads = w // vd
+    entry = "elemwise_norm_gated_rms_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "elemwise_norm_gated_rms_bf16"
+    return launch(
+        source = "elemwise/norm.slang",
+        entry = entry,
+        grid = [call.bucket_rows * heads, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), vd, WINDOW],
+    )
+
+kernel(
+    "fused.rmsnorm_gated",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"gate.dtype": dtype.bf16}, configure = _vk_rmsnorm_gated_bf16)],
+)
+
+def _vk_gate_sigmoid_mul_bf16(call, dev):
+    if call.attr("per_head", False):
+        return None
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.cols("gate") != w:
+        return None
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_sigmoid_mul_bf16",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [OUT("y"), IN("gate"), n],
+    )
+
+kernel(
+    "fused.gate_sigmoid_mul",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    inplace = {"y": "x"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_gate_sigmoid_mul_bf16)],
+)
+
+def _vk_standardize_bf16(call, dev):
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or w % 2 != 0:
+        return None
+    return launch(
+        source = "elemwise/norm.slang",
+        entry = "elemwise_norm_standardize_bf16",
+        grid = [((w // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [OUT("y"), IN("bias", offset = False), IN("scale", offset = False), w, rows],
+    )
+
+kernel(
+    "fused.standardize",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y": "x"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_standardize_bf16)],
+)
+
+def _vk_snake_bf16(call, dev):
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.dtype("alpha") != dtype.f32 or call.dtype("beta") != dtype.f32:
+        return None
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_snake_bf16",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [OUT("y"), IN("alpha", offset = False), IN("beta", offset = False), n, w],
+    )
+
+kernel(
+    "fused.snake",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y": "x"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_snake_bf16)],
+)
+
+def _vk_moe_sigmoid_gate_add_bf16(call, dev):
+    w = call.cols("routed")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.cols("gate") != 1:
+        return None
+    words = (w * rows + 1) // 2
+    return launch(
+        source = "linear/moe/combine.slang",
+        entry = "linear_moe_combine_sigmoid_gate_add_bf16",
+        grid = [(words + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), w, rows],
+    )
+
+kernel(
+    "fused.moe_sigmoid_gate_add",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _vk_moe_sigmoid_gate_add_bf16)],
+)
+
+def _vk_merge_lse_bf16(call, dev):
+    heads = call.attr("heads", 1)
+    hd = call.attr("head_dim", 64)
+    if heads <= 0 or hd <= 0 or hd % 2 != 0 or not call.has("lse"):
+        return None
+    return launch(
+        source = "attn/merge.slang",
+        entry = "attn_merge_lse_bf16",
+        grid = [((hd // 2) + 255) // 256, heads, call.bucket_rows],
+        block = [256, 1, 1],
+        args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse"), hd, heads],
+    )
+
+kernel(
+    "fused.merge_lse",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = False,
+    variants = [variant(when = {"o1.dtype": dtype.bf16}, configure = _vk_merge_lse_bf16)],
+)
+
+def _vk_glu_bf16(call, dev):
+    if call.has("weights") or call.attr("limit") != None:
+        return None
+    inter = call.attr("inter", call.cols("y"))
+    rows = call.bucket_rows * call.fan
+    if inter <= 0 or inter % 2 != 0 or rows <= 0:
+        return None
+    act = call.attr("act", "swiglu")
+    if call.has("packed") and act == "swiglu":
+        return launch(
+            source = "linear/glu.slang",
+            entry = "linear_glu_swiglu_bf16",
+            grid = [((inter // 2) + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [IN("packed"), OUT("y"), inter],
+        )
+    if call.has("packed") and act == "situ":
+        return launch(
+            source = "linear/glu.slang",
+            entry = "linear_glu_situ_bf16",
+            grid = [((inter // 2) + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [IN("packed"), OUT("y"), inter, call.attr("param", 2.0), call.attr("up_cap", 0.0)],
+        )
+    if not call.has("packed") and call.has("gate") and call.has("up") and act == "geglu_tanh":
+        n = rows * inter
+        return launch(
+            source = "linear/glu.slang",
+            entry = "linear_glu_geglu_tanh_bf16",
+            grid = [(((n + 1) // 2) + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("gate"), IN("up"), OUT("y"), n],
+        )
+    return None
+
+kernel(
+    "fused.glu",
+    target = "vulkan",
+    stage = "post_anchor",
+    unconditional = True,
+    variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _vk_glu_bf16)],
+)
+
+def _vk_hc_rmsnorm_f32(call, dev):
+    w = call.cols("streams")
+    if w <= 0:
+        return None
+    return launch(
+        source = "elemwise/hc.slang",
+        entry = "elemwise_hc_rmsnorm_f32_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [IN("streams"), OUT("y"), w, call.attr("eps", 1e-6)],
+    )
+
+kernel(
+    "fused.hc_rmsnorm_f32",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _vk_hc_rmsnorm_f32)],
+)
+
+def _vk_hc_mix_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    total = call.cols("normed")
+    rows = call.bucket_rows
+    if streams <= 0 or total <= 0 or total % streams != 0 or rows <= 0:
+        return None
+    h = total // streams
+    if h % 2 != 0:
+        return None
+    return launch(
+        source = "elemwise/hc.slang",
+        entry = "elemwise_hc_mix_bf16",
+        grid = [((h // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [IN("gates"), IN("normed"), OUT("y"), rows, streams, h],
+    )
+
+kernel(
+    "fused.hc_mix",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"normed.dtype": dtype.bf16}, configure = _vk_hc_mix_bf16)],
+)
+
+def _vk_hc_inject_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.cols("o")
+    rows = call.bucket_rows
+    if streams <= 0 or hidden <= 0 or hidden % 2 != 0 or rows <= 0:
+        return None
+    return launch(
+        source = "elemwise/hc.slang",
+        entry = "elemwise_hc_inject_bf16",
+        grid = [((hidden // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [IN("o"), IN("gates"), OUT("y"), rows, streams, hidden],
+    )
+
+kernel(
+    "fused.hc_inject",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    inplace = {"y": "hyper"},
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _vk_hc_inject_bf16)],
+)
+
+def _vk_ple_gate_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.attr("hidden", call.cols("value"))
+    if streams <= 0 or hidden <= 0 or hidden % 2 != 0:
+        return None
+    return launch(
+        source = "elemwise/hc.slang",
+        entry = "elemwise_hc_ple_gate_bf16",
+        grid = [call.bucket_rows * streams, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("key"), IN("query"), IN("value"), OUT("y"), streams, hidden],
+    )
+
+kernel(
+    "fused.ple_gate",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"value.dtype": dtype.bf16}, configure = _vk_ple_gate_bf16)],
+)
+
+def _vk_modulate_bf16(call, dev):
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or w % 2 != 0 or rows <= 0 or call.dtype("m") != dtype.bf16:
+        return None
+    has_lanes = call.has("lane_of_row")
+    form_str = call.attr("form", "scale_shift")
+    form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
+    m_width = (2 if form == 0 else 1) * w
+    return launch(
+        source = "elemwise/modulate.slang",
+        entry = "elemwise_modulate_bf16",
+        grid = [((w // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("m", offset = not has_lanes),
+            IN("lane_of_row") if has_lanes else NULL_PTR,
+            OUT("y"),
+            w,
+            m_width,
+            form,
+            1 if has_lanes else 0,
+        ],
+    )
+
+kernel(
+    "fused.modulate",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_modulate_bf16)],
+)
+
+def _vk_hc_collapse_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    total = call.cols("streams")
+    hidden = call.cols("y")
+    rows = call.bucket_rows
+    if streams <= 0 or streams > 8 or hidden <= 0 or hidden % 2 != 0 or rows <= 0 or total != streams * hidden:
+        return None
+    if call.dtype("mixes") != dtype.f32 or call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
+        return None
+    return launch(
+        source = "elemwise/hc.slang",
+        entry = "elemwise_hc_collapse_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [
+            IN("mixes"),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams"),
+            OUT("y"),
+            i32_val(streams),
+            i32_val(hidden),
+            call.attr("hc_eps", 1e-6),
+        ],
+    )
+
+kernel(
+    "fused.hc_collapse",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _vk_hc_collapse_bf16)],
+)
+
+def _vk_hc_fold_bf16(call, dev):
+    hidden = call.cols("x")
+    total = call.cols("streams")
+    rows = call.bucket_rows
+    if hidden <= 0 or hidden % 2 != 0 or total <= 0 or total % hidden != 0 or rows <= 0:
+        return None
+    streams = total // hidden
+    if streams <= 0 or streams > 8:
+        return None
+    if call.dtype("post_mix") != dtype.f32 or call.dtype("comb_mix") != dtype.f32:
+        return None
+    return launch(
+        source = "elemwise/hc.slang",
+        entry = "elemwise_hc_fold_bf16",
+        grid = [((hidden // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("streams"),
+            IN("post_mix"),
+            IN("comb_mix"),
+            OUT("y"),
+            i32_val(rows),
+            i32_val(streams),
+            i32_val(hidden),
+        ],
+    )
+
+kernel(
+    "fused.hc_fold",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_hc_fold_bf16)],
+)
+
+def _vk_hc_gates_bf16(call, dev):
+    if call.attr("independent", False):
+        return None
+    streams = call.attr("streams", 4)
+    total = call.cols("streams")
+    hidden = call.cols("x")
+    rows = call.bucket_rows
+    if streams <= 0 or streams > 8 or hidden <= 0 or hidden % 2 != 0 or rows <= 0 or total != streams * hidden:
+        return None
+    if call.dtype("mixes") != dtype.f32 or call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
+        return None
+    return launch(
+        source = "elemwise/hc.slang",
+        entry = "elemwise_hc_gates_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [
+            IN("mixes"),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams"),
+            OUT("post"),
+            OUT("comb"),
+            OUT("x"),
+            i32_val(streams),
+            i32_val(hidden),
+            call.attr("gate_eps", 1e-6),
+            call.attr("alpha", 2.0),
+            i32_val(call.attr("sinkhorn", 20)),
+        ],
+    )
+
+kernel(
+    "fused.hc_gates",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _vk_hc_gates_bf16)],
+)
+
+def _vk_res_blend_bf16(call, dev):
+    n_blocks = call.attr("blocks", 1 if call.has("b0") else 0)
+    if n_blocks > 1 or (n_blocks == 1 and not call.has("b0")):
+        return None
+    hidden = call.cols("prefix")
+    rows = call.bucket_rows
+    if hidden <= 0 or hidden % 2 != 0 or rows <= 0:
+        return None
+    return launch(
+        source = "elemwise/norm.slang",
+        entry = "elemwise_norm_res_blend_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [
+            IN("prefix"),
+            IN("b0") if n_blocks == 1 else NULL_PTR,
+            IN("norm", offset = False),
+            IN("proj", offset = False),
+            OUT("y"),
+            i32_val(n_blocks),
+            i32_val(hidden),
+            i32_val(rows),
+            call.attr("eps", 1e-5),
+        ],
+    )
+
+kernel(
+    "fused.res_blend",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"prefix.dtype": dtype.bf16}, configure = _vk_res_blend_bf16)],
+)
+
+def _vk_index_rope_bf16(call, dev):
+    heads = call.attr("heads", 0)
+    head_dim = call.attr("head_dim", 0)
+    rope_dim = call.attr("rope_dim", 0)
+    rows = call.bucket_rows
+    if heads <= 0 or head_dim <= 0 or rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256 or rows <= 0:
+        return None
+    return launch(
+        source = "attn/index.slang",
+        entry = "attn_index_q_rope_bf16",
+        grid = [(heads + 31) // 32, rows, 1],
+        block = [32, 1, 1],
+        args = [
+            OUT("q_out"),
+            IN("positions"),
+            i32_val(heads),
+            i32_val(head_dim),
+            i32_val(rope_dim),
+            call.attr("theta", 10000.0),
+        ],
+    )
+
+kernel(
+    "fused.index_rope",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    inplace = {"q_out": "q"},
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _vk_index_rope_bf16)],
+)
+
+def _vk_index_layernorm_rope_bf16(call, dev):
+    head_dim = call.cols("k")
+    rope_dim = call.attr("rope_dim", 0)
+    rows = call.bucket_rows
+    if head_dim <= 0 or head_dim % 2 != 0 or rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256 or rows <= 0:
+        return None
+    return launch(
+        source = "attn/index.slang",
+        entry = "attn_index_knorm_rope_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [
+            OUT("k_out"),
+            IN("weight", offset = False),
+            IN("bias", offset = False),
+            IN("positions"),
+            i32_val(head_dim),
+            i32_val(rope_dim),
+            call.attr("theta", 10000.0),
+            call.attr("eps", 1e-6),
+        ],
+    )
+
+kernel(
+    "fused.index_layernorm_rope",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    inplace = {"k_out": "k"},
+    variants = [variant(when = {"k.dtype": dtype.bf16}, configure = _vk_index_layernorm_rope_bf16)],
+)
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops: elemwise.{unary,binary,cast,select,reduce,fill,iota,peer,rope,rope_axes}
+# ---------------------------------------------------------------------------
+
+def _vk_log2(x):
+    e = 0.0
+    v = x * 1.0
+    for _ in range(64):
+        if v >= 2.0:
+            v = v * 0.5
+            e = e + 1.0
+        elif v < 1.0:
+            v = v * 2.0
+            e = e - 1.0
+        else:
+            break
+    y = (v - 1.0) / (v + 1.0)
+    y2 = y * y
+    ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
+    return e + ln_v / 0.6931471805599453
+
+def _vk_flat_groups(n, allow_2d):
+    lanes = (n + 1) // 2
+    if lanes <= 65535 * 256:
+        return [(lanes + 255) // 256, 1, 1]
+    if not allow_2d:
+        return None
+    span = 32768 * 256
+    return [32768, (lanes + span - 1) // span, 1]
+
+_VK_UNARY_OPS = {
+    "exp": 0, "log": 1, "recip": 2, "sin": 3, "cos": 4, "sqrt": 5, "rsqrt": 6,
+    "tanh": 7, "erf": 8, "floor": 9, "neg": 10, "abs": 11, "sign": 12,
+    "sigmoid": 13, "silu": 14, "gelu": 15, "gelu_tanh": 16,
+}
+
+_VK_BINARY_OPS = {
+    "add": 0, "sub": 1, "mul": 2, "div": 3, "mod": 4, "max": 5, "min": 6,
+    "pow": 7, "gt": 8, "ge": 9, "eq": 10, "ne": 11, "lt": 12, "le": 13,
+}
+
+def _vk_dt_tag(dt):
+    if dt == dtype.f32:
+        return "f32"
+    if dt == dtype.bf16:
+        return "bf16"
+    return None
+
+# P1. elemwise.unary (all 17 ops, out-of-place or in-place)
+def _vk_elemwise_unary(call, dev):
+    suf = _vk_dt_tag(call.dtype("x"))
+    if suf == None or call.dtype("y") != call.dtype("x"):
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    op = call.attr("op", "")
+    if op not in _VK_UNARY_OPS:
+        return None
+    n = rows * width
+    g = _vk_flat_groups(n, True)
+    in_place = call.attr("in_place", False)
+    if in_place and op == "silu":
+        return launch(
+            source = "elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_silu_scaled_{}".format(suf),
+            grid = g,
+            block = [256, 1, 1],
+            args = [OUT("y"), 1.0, n],
+        )
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_unary_op_{}".format(suf),
+        grid = g,
+        block = [256, 1, 1],
+        args = [NULL_PTR if in_place else IN("x"), OUT("y"), n, _VK_UNARY_OPS[op], 1 if in_place else 0],
+    )
+
+kernel(
+    "elemwise.unary",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["op", "fan", "in_place"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_elemwise_unary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_elemwise_unary),
+    ],
+)
+
+# P2. elemwise.binary (all 14 ops, 2D broadcast + mixed f32/bf16)
+def _vk_elemwise_binary(call, dev):
+    op = call.attr("op", "")
+    if op not in _VK_BINARY_OPS:
+        return None
+    xt = _vk_dt_tag(call.dtype("x"))
+    yt = _vk_dt_tag(call.dtype("y"))
+    zt = _vk_dt_tag(call.dtype("z"))
+    if xt == None or yt == None or zt == None:
+        return None
+    rows = call.rows("z")
+    width = call.cols("z")
+    if rows <= 0 or width <= 0:
+        return None
+    xr = call.attr("x_rows", call.rows("x"))
+    xw = call.attr("x_w", call.cols("x"))
+    yr = call.attr("y_rows", call.rows("y"))
+    yw = call.attr("y_w", call.cols("y"))
+    if xr <= 0 or xw <= 0 or yr <= 0 or yw <= 0:
+        return None
+    n = rows * width
+    g = _vk_flat_groups(n, True)
+    same = call.attr("same", False)
+    if xt == zt and yt == zt and xr == rows and xw == width and yr == rows and yw == width and op in ("add", "mul", "div", "mod"):
+        return launch(
+            source = "elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_{}_{}".format(op, zt),
+            grid = g,
+            block = [256, 1, 1],
+            args = [IN("x"), NULL_PTR if same else IN("y"), OUT("z"), n, 1 if same else 0],
+        )
+    x_is_w = 1 if call.attr("x_is_weight", False) else 0
+    y_is_w = 1 if call.attr("y_is_weight", False) else 0
+    flags = x_is_w | (y_is_w << 1) | ((1 if same else 0) << 2)
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_binary_broadcast_{}_{}_{}".format(xt, yt, zt),
+        grid = g,
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            NULL_PTR if same else IN("y"),
+            OUT("z"),
+            n,
+            width,
+            xr,
+            xw,
+            yr,
+            yw,
+            _VK_BINARY_OPS[op],
+            flags,
+        ],
+    )
+
+kernel(
+    "elemwise.binary",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x", "y"],
+    outs = ["z"],
+    attrs = ["op", "same", "x_is_weight", "y_is_weight", "x_rows", "x_w", "y_rows", "y_w"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_elemwise_binary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_elemwise_binary),
+    ],
+)
+
+# P3. elemwise.cast (same-dtype + f32<->bf16 + i32<->f32)
+def _vk_elemwise_cast(call, dev):
+    x_dt = call.dtype("x")
+    y_dt = call.dtype("y")
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    if x_dt == y_dt:
+        if x_dt == dtype.bf16:
+            if width % 2 != 0:
+                return None
+            words = width // 2
+        elif x_dt == dtype.f32 or x_dt == dtype.i32:
+            words = width
+        else:
+            return None
+        return launch(
+            source = "gather/rows.slang",
+            entry = "gather_rows_place_words",
+            grid = [(words + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), OUT("y"), words, 0, words],
+        )
+    n = rows * width
+    g = _vk_flat_groups(n, True)
+    if x_dt == dtype.f32 and y_dt == dtype.bf16:
+        entry = "elemwise_pointwise_cast_f32_to_bf16"
+    elif x_dt == dtype.bf16 and y_dt == dtype.f32:
+        entry = "elemwise_pointwise_cast_bf16_to_f32"
+    elif x_dt == dtype.i32 and y_dt == dtype.f32:
+        entry = "elemwise_pointwise_cast_i32_to_f32"
+    elif x_dt == dtype.f32 and y_dt == dtype.i32:
+        entry = "elemwise_pointwise_cast_f32_to_i32"
+    else:
+        return None
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = entry,
+        grid = g,
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), n],
+    )
+
+kernel(
+    "elemwise.cast",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_elemwise_cast),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_elemwise_cast),
+        variant(when = {"x.dtype": dtype.i32}, configure = _vk_elemwise_cast),
+    ],
+)
+
+# P3b. elemwise.select
+def _vk_elemwise_select(call, dev):
+    ct = _vk_dt_tag(call.dtype("cond"))
+    ot = _vk_dt_tag(call.dtype("y"))
+    if ct == None or ot == None or call.dtype("a") != call.dtype("y") or call.dtype("b") != call.dtype("y"):
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0:
+        return None
+    n = rows * width
+    a_eq_c = call.attr("a_eq_cond", False)
+    b_eq_c = call.attr("b_eq_cond", False)
+    b_eq_a = call.attr("b_eq_a", False)
+    flags = (1 if a_eq_c else 0) | ((1 if b_eq_c else 0) << 1) | ((1 if b_eq_a else 0) << 2)
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_select_{}_{}".format(ct, ot),
+        grid = _vk_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [
+            IN("cond"),
+            NULL_PTR if a_eq_c else IN("a"),
+            NULL_PTR if (b_eq_c or b_eq_a) else IN("b"),
+            OUT("y"),
+            n,
+            width,
+            call.rows("cond"),
+            call.cols("cond"),
+            call.rows("a"),
+            call.cols("a"),
+            call.rows("b"),
+            call.cols("b"),
+            flags,
+        ],
+    )
+
+kernel(
+    "elemwise.select",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["cond", "a", "b"],
+    outs = ["y"],
+    attrs = ["a_eq_cond", "b_eq_cond", "b_eq_a"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _vk_elemwise_select),
+        variant(when = {"y.dtype": dtype.bf16}, configure = _vk_elemwise_select),
+    ],
+)
+
+# P3c. elemwise.reduce
+_VK_REDUCE_OPS = {"sum": 0, "max": 1, "min": 2}
+
+def _vk_elemwise_reduce(call, dev):
+    xt = _vk_dt_tag(call.dtype("x"))
+    if xt == None or call.dtype("y") != dtype.f32:
+        return None
+    op = call.attr("op", "sum")
+    if op not in _VK_REDUCE_OPS:
+        return None
+    out_rows = call.rows("y")
+    out_w = call.cols("y")
+    in_w = call.cols("x")
+    if out_rows <= 0 or out_w <= 0 or in_w <= 0:
+        return None
+    axis_kind = call.attr("axis_kind", 0)
+    axis_param = call.attr("axis_param", 0)
+    if axis_kind in (1, 2) and axis_param <= 0:
+        return None
+    out_n = out_rows * out_w
+    grid_x = out_n if out_n < 65535 else 65535
+    grid_y = (out_n + grid_x - 1) // grid_x
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_reduce_{}".format(xt),
+        grid = [grid_x, grid_y, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [
+            IN("x"),
+            OUT("y"),
+            out_n,
+            out_w,
+            in_w,
+            _VK_REDUCE_OPS[op],
+            axis_kind,
+            axis_param,
+            grid_x,
+        ],
+    )
+
+kernel(
+    "elemwise.reduce",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["op", "axis_kind", "axis_param"],
+    variants = [
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_elemwise_reduce),
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_elemwise_reduce),
+    ],
+)
+
+# P3d. elemwise.fill
+def _vk_elemwise_fill(call, dev):
+    yt = _vk_dt_tag(call.dtype("y"))
+    if yt == None:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0:
+        return None
+    n = rows * width
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_fill_{}".format(yt),
+        grid = _vk_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [OUT("y"), call.attr("value", 0.0), n],
+    )
+
+kernel(
+    "elemwise.fill",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["like"],
+    outs = ["y"],
+    attrs = ["width", "value"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _vk_elemwise_fill),
+        variant(when = {"y.dtype": dtype.bf16}, configure = _vk_elemwise_fill),
+    ],
+)
+
+# P3e. elemwise.iota
+def _vk_elemwise_iota(call, dev):
+    if call.dtype("y") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0:
+        return None
+    n = rows * width
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_iota_f32",
+        grid = _vk_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [OUT("y"), n, width],
+    )
+
+kernel(
+    "elemwise.iota",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["like"],
+    outs = ["y"],
+    attrs = ["width"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _vk_elemwise_iota),
+    ],
+)
+
+# P3f. elemwise.peer
+def _vk_elemwise_peer(call, dev):
+    xt = _vk_dt_tag(call.dtype("x"))
+    if xt == None or call.dtype("y") != call.dtype("x") or call.dtype("at") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    out_w = call.cols("y")
+    x_w = call.cols("x")
+    if rows <= 0 or out_w <= 0 or x_w <= 0:
+        return None
+    n = rows * out_w
+    return launch(
+        source = "elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_peer_{}".format(xt),
+        grid = _vk_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [IN("x"), IN("at"), OUT("y"), n, x_w, out_w],
+    )
+
+kernel(
+    "elemwise.peer",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x", "at"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_elemwise_peer),
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_elemwise_peer),
+    ],
+)
+
+# P4. elemwise.rope
+def _vk_elemwise_rope(call, dev):
+    mode = call.attr("mode", "full")
+    head_dim = call.attr("head_dim", 0)
+    rotary_dim = call.attr("rotary_dim", head_dim)
+    span = call.attr("span", head_dim // 2)
+    theta = call.attr("theta", 10000.0)
+    interleaved = call.attr("interleaved", False)
+    inverse = call.attr("inverse", False)
+    s0 = call.attr("s0", 0)
+    s1 = call.attr("s1", 0)
+    s2 = call.attr("s2", 0)
+    factor = call.attr("factor", 1.0)
+    low_dim = call.attr("low_dim", 0.0)
+    high_dim = call.attr("high_dim", 0.0)
+    attn_factor = call.attr("attention_factor", 1.0)
+
+    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+        return None
+    if head_dim <= 0 or head_dim % 2 != 0 or theta <= 0.0:
+        return None
+    q_rows = call.rows("q")
+    q_width = call.cols("q")
+    if q_rows <= 0 or q_width <= 0 or q_width % head_dim != 0:
+        return None
+    if call.rows("positions") != q_rows:
+        return None
+    q_heads = q_width // head_dim
+    has_k = call.has("k")
+    k_heads = 0
+    if has_k:
+        if call.dtype("k") != dtype.bf16 or call.rows("k") != q_rows:
+            return None
+        k_width = call.cols("k")
+        if k_width <= 0 or k_width % head_dim != 0:
+            return None
+        k_heads = k_width // head_dim
+    base = _vk_log2(theta)
+
+    if mode == "full":
+        if interleaved or not has_k or head_dim % 4 != 0:
+            return None
+        pairs = head_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        return plan(passes = [
+            launch(
+                source = "elemwise/rope.slang",
+                entry = "elemwise_rope_neox_bf16",
+                grid = [gx, q_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(pairs), i32_val(pairs), i32_val(q_heads), 0, 0],
+            ),
+            launch(
+                source = "elemwise/rope.slang",
+                entry = "elemwise_rope_neox_bf16",
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(pairs), i32_val(pairs), i32_val(k_heads), 0, 0],
+            ),
+        ])
+
+    if mode == "partial":
+        if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 4 != 0 or head_dim % 4 != 0 or span <= 0 or span % 2 != 0:
+            return None
+        pairs = rotary_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        p_q = launch(
+            source = "elemwise/rope.slang",
+            entry = "elemwise_rope_neox_bf16",
+            grid = [gx, q_heads, q_rows],
+            block = [64, 1, 1],
+            args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(span), i32_val(pairs), i32_val(q_heads), 0, 0],
+        )
+        if not has_k:
+            return p_q
+        return plan(passes = [
+            p_q,
+            launch(
+                source = "elemwise/rope.slang",
+                entry = "elemwise_rope_neox_bf16",
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(span), i32_val(pairs), i32_val(k_heads), 0, 0],
+            ),
+        ])
+
+    if mode == "last":
+        if has_k or rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 4 != 0 or head_dim % 4 != 0:
+            return None
+        pairs = rotary_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        return launch(
+            source = "elemwise/rope.slang",
+            entry = "elemwise_rope_tail_bf16",
+            grid = [gx, q_heads, q_rows],
+            block = [64, 1, 1],
+            args = [
+                OUT("q_out"),
+                IN("positions"),
+                base,
+                i32_val(head_dim),
+                i32_val(1 if interleaved else 0),
+                -1.0 if inverse else 1.0,
+                factor,
+                low_dim,
+                high_dim,
+                i32_val(pairs),
+                i32_val(q_heads),
+                0,
+                0,
+            ],
+        )
+
+    if mode == "yarn":
+        if not has_k or head_dim % 4 != 0:
+            return None
+        pairs = head_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        intl = i32_val(1 if interleaved else 0)
+        return plan(passes = [
+            launch(
+                source = "elemwise/rope.slang",
+                entry = "elemwise_rope_yarn_bf16",
+                grid = [gx, q_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), factor, low_dim, high_dim, attn_factor, intl, i32_val(pairs), i32_val(q_heads), 0, 0],
+            ),
+            launch(
+                source = "elemwise/rope.slang",
+                entry = "elemwise_rope_yarn_bf16",
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), factor, low_dim, high_dim, attn_factor, intl, i32_val(pairs), i32_val(k_heads), 0, 0],
+            ),
+        ])
+
+    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split"):
+        if not has_k or call.cols("positions") != 3:
+            return None
+        if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
+            return None
+        total = s0 + s1 + s2
+        if total > head_dim // 2:
+            return None
+        if mode == "mrope_interleaved":
+            pairs = rotary_dim // 2
+            entry = "elemwise_rope_mrope_interleaved_bf16"
+        else:
+            if total <= 0:
+                return None
+            pairs = min(rotary_dim // 2, total)
+            entry = "elemwise_rope_mrope_blocked_bf16" if mode == "mrope_blocked" else "elemwise_rope_mrope_split_bf16"
+        if pairs <= 0:
+            return None
+        gx = (pairs + 63) // 64
+        return plan(passes = [
+            launch(
+                source = "elemwise/rope.slang",
+                entry = entry,
+                grid = [gx, q_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(s0), i32_val(s1), i32_val(s2), i32_val(q_heads), i32_val(pairs), 0, 0],
+            ),
+            launch(
+                source = "elemwise/rope.slang",
+                entry = entry,
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(s0), i32_val(s1), i32_val(s2), i32_val(k_heads), i32_val(pairs), 0, 0],
+            ),
+        ])
+
+    return None
+
+kernel(
+    "elemwise.rope",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["q", "k", "positions"],
+    outs = ["q_out", "k_out"],
+    attrs = [
+        "mode", "head_dim", "rotary_dim", "span", "theta",
+        "interleaved", "inverse", "s0", "s1", "s2",
+        "factor", "low_dim", "high_dim", "attention_factor", "aligned16",
+    ],
+    inplace = {"q_out": "q", "k_out": "k"},
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _vk_elemwise_rope),
+    ],
+)
+
+# P5. elemwise.rope_axes
+def _vk_elemwise_rope_axes(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "elemwise_rope_axes_bf16"
+    elif dt == dtype.f32:
+        entry = "elemwise_rope_axes_f32"
+    else:
+        return None
+    if call.dtype("y") != dt or call.dtype("positions") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    head_dim = call.attr("head_dim", 0)
+    rotary_dim = call.attr("rotary_dim", 0)
+    form = call.attr("form", 0)
+    d0 = call.attr("d0", 0)
+    d1 = call.attr("d1", 0)
+    d2 = call.attr("d2", 0)
+    d3 = call.attr("d3", 0)
+    t0 = call.attr("t0", 10000.0)
+    t1 = call.attr("t1", 10000.0)
+    t2 = call.attr("t2", 10000.0)
+    t3 = call.attr("t3", 10000.0)
+    if rows <= 0 or head_dim <= 0 or width <= 0 or width % head_dim != 0:
+        return None
+    heads = width // head_dim
+    dims = [d0, d1, d2, d3]
+    axes = 0
+    span = 0
+    for d in dims:
+        if d == 0:
+            break
+        if d % 2 != 0:
+            return None
+        axes = axes + 1
+        span = span + d
+    if axes == 0:
+        return None
+    if form == 3:
+        if rotary_dim <= 0 or rotary_dim > head_dim or span > heads * rotary_dim or (heads * rotary_dim - span) % 2 != 0:
+            return None
+    else:
+        if span != rotary_dim or rotary_dim <= 0 or rotary_dim > head_dim:
+            return None
+    if call.rows("positions") < rows or call.cols("positions") < axes:
+        return None
+    lanes = heads * (rotary_dim // 2)
+    if lanes <= 0:
+        return None
+    return launch(
+        source = "elemwise/rope.slang",
+        entry = entry,
+        grid = [(lanes + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("y"),
+            IN("positions"),
+            d0,
+            d1,
+            d2,
+            d3,
+            t0,
+            t1,
+            t2,
+            t3,
+            axes,
+            rotary_dim,
+            head_dim,
+            heads,
+            i32_val(form),
+            0,
+            0,
+        ],
+    )
+
+kernel(
+    "elemwise.rope_axes",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x", "positions"],
+    outs = ["y"],
+    attrs = ["d0", "d1", "d2", "d3", "t0", "t1", "t2", "t3", "form", "rotary_dim", "head_dim"],
+    inplace = {"y": "x"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_elemwise_rope_axes),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_elemwise_rope_axes),
+    ],
+)

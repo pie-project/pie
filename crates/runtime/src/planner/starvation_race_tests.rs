@@ -1480,6 +1480,7 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             error.to_string().contains("this process alone holds"),
             "{error}"
         );
+        assert_eq!(error.code(), Some(super::STARVED));
     });
     assert_eq!(
         planner.stats.starvation_restarts.load(Ordering::Relaxed),
@@ -7463,24 +7464,22 @@ async fn a_process_held_below_the_floor_stays_parked_until_the_policy_lifts_it()
 /// prop as text is terminated with a reason naming it, and never held.
 #[tokio::test(flavor = "current_thread")]
 async fn the_test_pause_policy_parks_a_set_in_its_window_and_resumes_it_after() {
-    use plex_host::host::{Config, Host};
-    use plex_host::tables::Value;
+    use ::policy::host::{Config, Host};
+    use ::policy::tables::Value;
     use std::str::FromStr;
 
     const MS: u64 = 1_000_000;
     let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
     crate::policy::schedule::install(None);
     let host = Host::new(Config {
-        supported: vec![plex_host::tables::SCHEDULE_HOLD.to_string()],
+        supported: vec![::policy::tables::SCHEDULE_HOLD.to_string()],
         manual: true,
         ..Config::default()
     });
     let component = builtins::policy("test-pause").expect("built with test-policies");
     let imports = host.load("test-pause", component.component).unwrap();
     assert!(
-        imports
-            .iter()
-            .any(|i| i == plex_host::tables::SCHEDULE_HOLD),
+        imports.iter().any(|i| i == ::policy::tables::SCHEDULE_HOLD),
         "it writes schedule/hold: {imports:?}"
     );
     // Each round's committed hold rows, enacted as the port enacts them.

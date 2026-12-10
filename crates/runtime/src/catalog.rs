@@ -4,9 +4,11 @@
 //! directory): untouched, it follows the binary; edited, it is kept, with a
 //! warning once the built-in it came from moves on.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
+use poem::star::Package;
 pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
 
 mod embedded {
@@ -259,6 +261,14 @@ impl Place {
         }
     }
 
+    fn is_symlink(&self) -> bool {
+        let target = match self {
+            Place::File { path, .. } => path.as_path(),
+            Place::Dir(dir) => dir.as_path(),
+        };
+        std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
     /// Writes `files` and the marker; a file is written beside its place
     /// and renamed over it, so a seed that dies partway leaves it whole.
     fn write(&self, files: &[(String, String)], seeded: &str) -> std::io::Result<()> {
@@ -278,6 +288,9 @@ impl Place {
 /// one file: gone if nobody edited it, else what it was found to be.
 fn earlier(models: &Path, name: &str, ships: &str) -> std::io::Result<Option<Seeded>> {
     let dir = models.join(name);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(Some(Seeded::Foreign));
+    }
     if !dir.is_dir() {
         return Ok(None);
     }
@@ -295,10 +308,20 @@ fn earlier(models: &Path, name: &str, ships: &str) -> std::io::Result<Option<See
 }
 
 fn seed(models: &Path) -> std::io::Result<Vec<(String, Seeded)>> {
+    // Cross-build homes that symlink `<home>/models` share an externally
+    // managed directory; never follow the symlink to clobber another build's
+    // packages.
+    if std::fs::symlink_metadata(models).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(Vec::new());
+    }
     std::fs::create_dir_all(models)?;
     let mut outcome = Vec::new();
     for (name, files) in seeds(&embedded_tree()) {
         let place = Place::of(models, &name, &files);
+        if place.is_symlink() {
+            outcome.push((name, Seeded::Foreign));
+            continue;
+        }
         let ships = digest(&files);
         if matches!(place, Place::File { .. })
             && let Some(kept) = earlier(models, &name, &ships)?
@@ -338,7 +361,12 @@ fn seed(models: &Path) -> std::io::Result<Vec<(String, Seeded)>> {
     Ok(outcome)
 }
 
-static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
+/// Every package the models directory holds, loaded the first time something
+/// asks for the whole catalog: a boot asks only for the package it serves
+/// ([`package`]).
+static CATALOG: OnceLock<Catalog> = OnceLock::new();
+
+fn whole() -> Catalog {
     let Some(models) = installed() else {
         return embedded();
     };
@@ -354,7 +382,63 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
         tracing::error!(?models, %why, "under the models directory");
     }
     catalog
-});
+}
+
+/// The packages [`package`] loaded on their own, before the whole catalog
+/// was: each by name, `None` for one that does not load.
+static SERVED: LazyLock<Mutex<BTreeMap<String, Option<Arc<Package>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// The package `name`, as the catalog serves it: from the whole catalog once
+/// it is loaded, else that package alone with the `//lib/` files it loads, so
+/// a boot does not load every package to serve one. A package that does not
+/// load is reported as the whole catalog reports it, and is `None`.
+pub fn package(name: &str) -> Option<Arc<Package>> {
+    if let Some(catalog) = OVERLAID.get().or_else(|| CATALOG.get()) {
+        return catalog.package(name).cloned();
+    }
+    let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = served.get(name) {
+        return found.clone();
+    }
+    let found = alone(name);
+    served.insert(name.to_string(), found.clone());
+    found
+}
+
+fn alone(name: &str) -> Option<Arc<Package>> {
+    let embedded_alone = || match Catalog::one_of_tree(&embedded_tree(), name)? {
+        Ok(package) => Some(package),
+        Err(why) => panic!("this build's packages do not load: {why}"),
+    };
+    let Some(models) = installed() else {
+        return embedded_alone().map(Arc::new);
+    };
+    let package = match Tree::read(models) {
+        Ok(tree) => match Catalog::one_of_tree(&tree, name)? {
+            Ok(package) => package,
+            Err(why) => {
+                tracing::error!(?models, %why, "under the models directory");
+                return None;
+            }
+        },
+        Err(why) => {
+            tracing::error!(?models, %why, "the models directory does not read; this build's embedded packages serve");
+            embedded_alone()?
+        }
+    };
+    let catalog = match Catalog::new(vec![package]) {
+        Ok(catalog) => catalog,
+        Err(why) => {
+            tracing::error!(?models, %why, "under the models directory");
+            return None;
+        }
+    };
+    for why in template_faults(&catalog) {
+        tracing::error!(?models, %why, "under the models directory");
+    }
+    catalog.package(name).cloned()
+}
 
 /// Each model whose template names a format or a setting the runtime does
 /// not ship. The catalog still lists it; registering it refuses.
@@ -374,7 +458,7 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
 }
 
 pub fn catalog() -> &'static Catalog {
-    OVERLAID.get().unwrap_or_else(|| &CATALOG)
+    OVERLAID.get().unwrap_or_else(|| CATALOG.get_or_init(whole))
 }
 
 #[must_use]
@@ -396,13 +480,13 @@ mod tests {
         let tree = embedded
             .clone()
             .overlay([
-                ("qwen_3.poem".to_string(), "# edited\n".to_string()),
+                ("qwen35.poem".to_string(), "# edited\n".to_string()),
                 ("yours/model.poem".to_string(), "# mine\n".to_string()),
                 ("lib/mine.poem".to_string(), "# shared\n".to_string()),
             ])
             .unwrap();
         let files = |name: &str| &tree.packages.iter().find(|(n, _)| n == name).unwrap().1;
-        assert_eq!(files("qwen_3")[0].1, "# edited\n");
+        assert_eq!(files("qwen35")[0].1, "# edited\n");
         assert_eq!(files("yours")[0].0, "model.poem");
         assert!(tree.library.iter().any(|(f, _)| f == "//lib/mine.poem"));
         assert_eq!(tree.packages.len(), embedded.packages.len() + 1);
@@ -415,11 +499,11 @@ mod tests {
         let (_, files) = embedded
             .packages
             .iter()
-            .find(|(n, _)| n == "qwen_3")
+            .find(|(n, _)| n == "qwen35")
             .unwrap();
         let edited = format!("# edited\n{}", files[0].1);
-        let catalog = overlaid([("qwen_3.poem".to_string(), edited)]).unwrap();
-        assert!(catalog.package("qwen_3").is_some());
+        let catalog = overlaid([("qwen35.poem".to_string(), edited)]).unwrap();
+        assert!(catalog.package("qwen35").is_some());
     }
 
     #[test]
@@ -432,8 +516,8 @@ mod tests {
 
     #[test]
     fn an_overlay_refuses_a_package_that_does_not_load() {
-        let broken = overlaid([("qwen_3.poem".to_string(), "def (\n".to_string())]);
-        assert!(broken.err().unwrap().0.contains("qwen_3"));
+        let broken = overlaid([("qwen35.poem".to_string(), "def (\n".to_string())]);
+        assert!(broken.err().unwrap().0.contains("qwen35"));
     }
 
     #[test]
@@ -443,7 +527,7 @@ mod tests {
 
         let first = seed(&models).unwrap();
         assert!(first.iter().all(|(_, s)| *s == Seeded::Written));
-        assert!(models.join("qwen_3.poem").is_file());
+        assert!(models.join("qwen35.poem").is_file());
         assert!(models.join(LIB).join(SEEDED).is_file());
 
         let again = seed(&models).unwrap();
@@ -452,16 +536,16 @@ mod tests {
             "{again:?}"
         );
 
-        let qwen = models.join("qwen_3.poem");
-        let marker = models.join(".qwen_3.seeded");
-        let digest_of = |text: &str| digest(&[("qwen_3.poem".to_string(), text.to_string())]);
+        let qwen = models.join("qwen35.poem");
+        let marker = models.join(".qwen35.seeded");
+        let digest_of = |text: &str| digest(&[("qwen35.poem".to_string(), text.to_string())]);
         std::fs::write(&qwen, "# an older build's\n").unwrap();
         std::fs::write(&marker, digest_of("# an older build's\n")).unwrap();
         let updated = seed(&models).unwrap();
         assert!(
             updated
                 .iter()
-                .any(|(n, s)| n == "qwen_3" && *s == Seeded::Updated),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Updated),
             "{updated:?}"
         );
         assert_ne!(
@@ -474,7 +558,7 @@ mod tests {
         assert!(
             edited
                 .iter()
-                .any(|(n, s)| n == "qwen_3" && *s == Seeded::Edited { behind: false }),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Edited { behind: false }),
             "{edited:?}"
         );
         assert_eq!(std::fs::read_to_string(&qwen).unwrap(), "# mine\n");
@@ -484,7 +568,7 @@ mod tests {
         assert!(
             behind
                 .iter()
-                .any(|(n, s)| n == "qwen_3" && *s == Seeded::Edited { behind: true }),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Edited { behind: true }),
             "{behind:?}"
         );
 
@@ -493,15 +577,15 @@ mod tests {
         assert!(
             foreign
                 .iter()
-                .any(|(n, s)| n == "qwen_3" && *s == Seeded::Foreign),
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Foreign),
             "{foreign:?}"
         );
 
-        std::fs::remove_file(models.join("gemma_4.poem")).unwrap();
+        std::fs::remove_file(models.join("gemma4.poem")).unwrap();
         let back = seed(&models).unwrap();
         assert!(
             back.iter()
-                .any(|(n, s)| n == "gemma_4" && *s == Seeded::Written)
+                .any(|(n, s)| n == "gemma4" && *s == Seeded::Written)
         );
     }
 
@@ -510,9 +594,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let models = home.path().join("models");
         seed(&models).unwrap();
-        // An earlier build seeded `glm_4/` and `mimo_v2/` as directories;
+        // An earlier build seeded `glm4/` and `mimo2/` as directories;
         // nobody touched the first, the second was edited.
-        for name in ["glm_4", "mimo_v2"] {
+        for name in ["glm4", "mimo2"] {
             std::fs::remove_file(models.join(format!("{name}.poem"))).unwrap();
             std::fs::remove_file(models.join(format!(".{name}.seeded"))).unwrap();
             let dir = models.join(name);
@@ -520,20 +604,79 @@ mod tests {
             std::fs::write(dir.join("model.poem"), "# an older build's\n").unwrap();
             std::fs::write(dir.join(SEEDED), digest(&on_disk(&dir).unwrap())).unwrap();
         }
-        std::fs::write(models.join("mimo_v2").join("model.poem"), "# mine\n").unwrap();
+        std::fs::write(models.join("mimo2").join("model.poem"), "# mine\n").unwrap();
         let outcome = seed(&models).unwrap();
         assert!(
-            !models.join("glm_4").exists(),
+            !models.join("glm4").exists(),
             "the untouched directory is gone"
         );
-        assert!(models.join("glm_4.poem").is_file());
+        assert!(models.join("glm4.poem").is_file());
         assert!(
             outcome
                 .iter()
-                .any(|(n, s)| n == "mimo_v2" && *s == Seeded::Edited { behind: true }),
+                .any(|(n, s)| n == "mimo2" && *s == Seeded::Edited { behind: true }),
             "{outcome:?}"
         );
-        assert!(models.join("mimo_v2").is_dir() && !models.join("mimo_v2.poem").exists());
+        assert!(models.join("mimo2").is_dir() && !models.join("mimo2.poem").exists());
+        // Under the single-file .poem constitution, a retained directory package is refused
+        // until removed; once removed, re-seeding restores `mimo2.poem` and the tree reads.
+        assert!(Tree::read(&models).is_err());
+        std::fs::remove_dir_all(models.join("mimo2")).unwrap();
+        seed(&models).unwrap();
         Tree::read(&models).expect("the seeded tree reads");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_never_clobbers_symlinked_models_dir_or_package_file() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared-models");
+        std::fs::create_dir_all(&shared).unwrap();
+        let sentinel = "# owned by another build\n";
+        std::fs::write(shared.join("qwen35.poem"), sentinel).unwrap();
+        let digest_of = |text: &str| digest(&[("qwen35.poem".to_string(), text.to_string())]);
+        std::fs::write(shared.join(".qwen_3.seeded"), digest_of(sentinel)).unwrap();
+
+        // 1. Symlinked `<home>/models` directory must not be mutated.
+        let home_models = tmp.path().join("home-a").join("models");
+        std::fs::create_dir_all(home_models.parent().unwrap()).unwrap();
+        symlink(&shared, &home_models).unwrap();
+        let outcome = seed(&home_models).unwrap();
+        assert!(
+            outcome.is_empty(),
+            "symlinked models dir must be skipped: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join("qwen35.poem")).unwrap(),
+            sentinel,
+            "symlinked models dir target must remain untouched"
+        );
+
+        // 2. Individual symlinked package file inside a real `models` dir must not be clobbered.
+        let real_models = tmp.path().join("home-b").join("models");
+        std::fs::create_dir_all(&real_models).unwrap();
+        symlink(shared.join("qwen35.poem"), real_models.join("qwen35.poem")).unwrap();
+        std::fs::write(real_models.join(".qwen35.seeded"), digest_of(sentinel)).unwrap();
+        let outcome2 = seed(&real_models).unwrap();
+        assert!(
+            outcome2
+                .iter()
+                .any(|(n, s)| n == "qwen35" && *s == Seeded::Foreign),
+            "symlinked package must be kept as Foreign: {outcome2:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(real_models.join("qwen35.poem"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "package symlink must not be replaced by rename"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join("qwen35.poem")).unwrap(),
+            sentinel,
+            "symlinked package target must remain untouched"
+        );
     }
 }

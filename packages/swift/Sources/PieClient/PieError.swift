@@ -35,6 +35,8 @@ public enum HandleErrorCode: String, Sendable, Equatable {
     case dead
     /// A session or worker limit: closing a handle makes room.
     case quota
+    /// The snapshot disk budget is full.
+    case snapshotBudget = "snapshot_budget"
     /// The name is taken, or the handle is in a process.
     case inUse = "in_use"
     /// The request could never work, whatever the session held.

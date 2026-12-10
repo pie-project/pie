@@ -1,0 +1,207 @@
+# ESM-C / ESM++ Protein Language Models (`Synthyra/ESMplusplus_large` 600M,
+# `Synthyra/ESMplusplus_small` 300M): pre-LayerNorm bidirectional Transformer
+# with packed QKV, full-width bias-free Q/K LayerNorm, NeoX RoPE (theta=10000),
+# packed `[gate | up]` SwiGLU FFN, bias-free final LayerNorm, and untied
+# `sequence_head` (`dense -> GELU -> LayerNorm -> linear`).
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "layernorm")
+
+TEMPLATE = template("raw", stop = ["<eos>"])
+TOKENIZER = tokenizer(markers = [["<cls>"], ["<eos>"]])
+
+SPECS = [
+    spec(
+        "esmc-600m",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "esm_c",
+        layers = 36,
+        vocab = 64,
+        hidden = 1152,
+        heads = 18,
+        head_dim = 64,
+        inter = 3072,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "esmc-300m",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "esm_c",
+        layers = 30,
+        vocab = 64,
+        hidden = 960,
+        heads = 15,
+        head_dim = 64,
+        inter = 2560,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "esm-c-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "esm_c",
+        layers = 2,
+        vocab = 64,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: packed-QKV bidirectional RoPE attention with full-width bias-free
+# Q/K LayerNorm, packed SwiGLU FFN, pre-LN ESM-C block, and untied sequence head.
+
+def bidirectional_attention(c, proj, kv):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        qkv = linear(c.hidden, 3 * c.hidden, proj),
+        q_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        k_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        o = linear(c.hidden, c.hidden, proj),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm(x)), c.hidden, c.hidden)
+        q, k = s.q_ln(q), s.k_ln(k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        a = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, c.heads, sm_scale, causal = False)
+        return s.o(a)
+
+    return module(s, forward)
+
+def swiglu_packed(c, proj):
+    s = struct(
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        gate_up = linear(c.hidden, 2 * c.inter, proj),
+        down = linear(c.inter, c.hidden, proj),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate_up(s.norm(x)), gating.swiglu(), c.inter))
+
+    return module(s, forward)
+
+def encoder_layer(c, proj, kv):
+    s = struct(
+        attn = bidirectional_attention(c, proj, kv),
+        ffn = swiglu_packed(c, proj),
+    )
+
+    def forward(s, y, inputs, positions):
+        y = residual_add(s.attn(y, inputs, positions), y)
+        return residual_add(s.ffn(y), y)
+
+    return module(s, forward)
+
+def sequence_head(c, dense_dt):
+    s = struct(
+        dense = linear(c.hidden, c.hidden, dense_dt, bias = True),
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        out = linear(c.hidden, c.vocab, dense_dt, bias = True),
+    )
+
+    def forward(s, x):
+        h = s.norm(ops.elemwise.gelu(s.dense(x), False))
+        return add_bias(s.out.bias, ops.linear.lm_head(h, s.out.w))
+
+    return module(s, forward)
+
+# Root model: ESM-C / ESM++ protein language model.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    n_layers = deploy.layers or c.layers
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim], deploy.kv)
+
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, dense_dt),
+        layers = [encoder_layer(c, proj, kv()) for _ in range(n_layers)],
+        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        head = sequence_head(c, dense_dt),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.word_embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        y = s.final_norm(y)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        output("logits", s.head(x))
+        output("embeddings", x)
+
+    return module(s, forward)
+
+# Checkpoints: Synthyra ESMplusplusForMaskedLM (`embed.weight`,
+# `transformer.blocks.{l}.attn.{layernorm_qkv,q_ln,k_ln,out_proj}`,
+# `transformer.blocks.{l}.ffn.{0,1,3}`, `transformer.norm.weight`,
+# `sequence_head.{0,2,3}`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read(reads, m):
+        reads.read(m.word_embed, "embed.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "transformer.blocks.{}.{}".format(l, leaf)
+            read_ln(reads, w.attn.norm, n("attn.layernorm_qkv.0"))
+            reads.read(w.attn.qkv, n("attn.layernorm_qkv.1.weight"))
+            reads.read(w.attn.q_ln.w, n("attn.q_ln.weight"))
+            reads.read(w.attn.k_ln.w, n("attn.k_ln.weight"))
+            reads.read(w.attn.o, n("attn.out_proj.weight"))
+            read_ln(reads, w.ffn.norm, n("ffn.0"))
+            reads.read(w.ffn.gate_up, n("ffn.1.weight"))
+            reads.read(w.ffn.down, n("ffn.3.weight"))
+        reads.read(m.final_norm.w, "transformer.norm.weight")
+        read_b(reads, m.head.dense, "sequence_head.0")
+        read_ln(reads, m.head.norm, "sequence_head.2")
+        read_b(reads, m.head.out, "sequence_head.3")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("embed.weight")
+                and has("transformer.blocks.0.attn.layernorm_qkv.1.weight")
+                and has("sequence_head.3.weight")
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.heads,
+                "num_hidden_layers": len(m.layers),
+            },
+            extra = read,
+        ),
+    ]

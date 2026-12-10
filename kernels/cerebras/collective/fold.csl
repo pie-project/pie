@@ -1,0 +1,80 @@
+// wafer/ops/fold.csl: the head column's folds for the eta VM (ops/vm_lane.csl's collectives): every
+// row's n words combined (added, or the larger kept) down the column's two chains into the root,
+// which casts the result back to every row. A chain member combines what comes in with its own
+// and sends it on; the root combines the two chains' ends (IN1 / IN2, through a FIFO as
+// ops/red.csl) with its own and multicasts (CAST); every other row takes the cast (QCAST).
+//
+// role (a host word, head_ctl's max-reduce roles): 0 a chain's start, 1 a member (IN1), 2 a group's
+// end (IN1 and IN2), 3 the farthest end (IN1), 4 the root (| 8 its IN1 half, | 16 its IN2 half).
+// Every op is synchronous: the root takes one input whole, then the other's (the other waits; an
+// async FIFO stage there crashed the simulator).
+//
+// Params: fab, IN1 / IN2 the inputs (a member: IN1), OUT a member's send, CAST the root's,
+// QCAST the cast's input, N the most words a fold.
+param fab: imported_module;
+param IN1: input_queue;
+param IN2: input_queue;
+param OUT: output_queue;
+param CAST: output_queue;
+param QCAST: input_queue;
+param N: u16 = 256;
+
+var role: u16 = 0;
+var acc = @zeros([2]f32);
+
+const tmpl = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> acc[i] });
+fn mem(p: [*]f32, n: u16) mem1d_dsd {
+  return @set_dsd_length(@set_dsd_base_addr(tmpl, p), n);
+}
+
+// `own` (n words) folded over the column, added (`max` false) or the larger kept, back into own on
+// every row. Up the chains in CH-word pieces, so a node that takes an input whole before the other
+// (a group's end, the root) holds back a piece, not the whole: the pieces pipeline over the
+// chains' hops. Each element's operations and their order are a whole fold's. The cast goes once,
+// whole, after the root has every piece (a piece cast while rows still send would back up into
+// the chains).
+const CH: u16 = 32;
+fn fold(own: [*]f32, n: u16, max: bool) void {
+  var c: u16 = 0;
+  const root = (role & 4) != 0;
+  while (c < n) {
+    const m: u16 = if (n - c < CH) n - c else CH;
+    const o = mem(@ptrcast([*]f32, &own[c]), m);
+    if (root) {
+      if ((role & 8) != 0) { if (max) { @fmaxs(o, fab.fin(IN1, m), o); } else { @fadds(o, fab.fin(IN1, m), o); } }
+      if ((role & 16) != 0) { if (max) { @fmaxs(o, fab.fin(IN2, m), o); } else { @fadds(o, fab.fin(IN2, m), o); } }
+    } else {
+      if (role == 2) { if (max) { @fmaxs(o, fab.fin(IN2, m), o); } else { @fadds(o, fab.fin(IN2, m), o); } }
+      if (role == 0) { @fmovs(fab.fout(OUT, m), o); }
+      else if (max) { @fmaxs(fab.fout(OUT, m), fab.fin(IN1, m), o); }
+      else { @fadds(fab.fout(OUT, m), fab.fin(IN1, m), o); }
+    }
+    c += m;
+  }
+  const all = mem(own, n);
+  if (root) { @fmovs(fab.fout(CAST, n), all); } else { @fmovs(all, fab.fin(QCAST, n)); }
+}
+
+fn sum(own: [*]f32, n: u16) void { fold(own, n, false); }
+fn max(own: [*]f32, n: u16) void { fold(own, n, true); }
+
+// The column's best (value, id) pair (the larger value, ties to the lower id) into v[0..2) on
+// every row.
+var pr = @zeros([2]f32);
+noinline fn better(v: [*]f32) void {
+  if (pr[0] > v[0] or (pr[0] == v[0] and pr[1] < v[1])) { v[0] = pr[0]; v[1] = pr[1]; }
+}
+fn pair(v: [*]f32) void {
+  const vd = mem(v, 2);
+  const pd = mem(&pr, 2);
+  if ((role & 4) != 0) {
+    if ((role & 8) != 0) { @fmovs(pd, fab.fin(IN1, 2)); better(v); }
+    if ((role & 16) != 0) { @fmovs(pd, fab.fin(IN2, 2)); better(v); }
+    @fmovs(fab.fout(CAST, 2), vd);
+  } else {
+    if (role != 0) { @fmovs(pd, fab.fin(IN1, 2)); better(v); }
+    if (role == 2) { @fmovs(pd, fab.fin(IN2, 2)); better(v); }
+    @fmovs(fab.fout(OUT, 2), vd);
+    @fmovs(vd, fab.fin(QCAST, 2));
+  }
+}

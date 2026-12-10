@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! An instance's tables, a channel's ring and an instance's adapter in the
 //! shared pool (REDESIGN 2.6, `new-memory/STATE-ROLES.md` option A).
 //!
@@ -562,6 +563,10 @@ struct Part {
     chunks: u32,
     run: u32,
     held: bool,
+    /// Number of `SlotRole::Adapter` slots to re-acquire on unpark after
+    /// clean drop-eviction (reloadable: immutable host copy is retained by
+    /// the engine, so zero D2H writeback happens on eviction).
+    clean_slots: u32,
 }
 
 /// `parts` as a trace names them: each part's role and slot refs.
@@ -569,8 +574,14 @@ fn traced(parts: &[Part]) -> String {
     parts
         .iter()
         .map(|part| {
-            let dead = if part.dead() { "(dead)" } else { "" };
-            format!("{:?}{dead}{:?}", part.role, part.refs)
+            let tag = if part.dead() {
+                "(dead)"
+            } else if part.clean_backed() {
+                "(clean)"
+            } else {
+                ""
+            };
+            format!("{:?}{tag}{:?}", part.role, part.refs)
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -581,6 +592,20 @@ impl Part {
     /// copied.
     fn dead(&self) -> bool {
         self.shaped() && !self.held
+    }
+
+    /// Reloadable adapter bundle (`SlotRole::Adapter`, reloadable):
+    /// immutable host copy is held off-device, so eviction drops device slots
+    /// immediately with zero D2H writeback and unpark/re-bind takes fresh
+    /// device slots and re-uploads H2D.
+    fn clean_backed(&self) -> bool {
+        self.role == SlotRole::Adapter
+    }
+
+    /// True if parking drops device slots with zero D2H copy and zero host
+    /// pool reservation (dead guest scratch or reloadable adapter slots).
+    fn drop_on_park(&self) -> bool {
+        self.dead() || self.clean_backed()
     }
 
     /// A guest part, laid on the device as runs of whole chunks or a run

@@ -75,7 +75,11 @@ pub fn fold_stage(
             )));
         }
     }
-    let (demand, known_cache) = demand_set(ops, types.len(), known);
+    if !ops.iter().any(|op| matches!(op, Op::ChanPut { .. })) {
+        return Ok(StageFold::default());
+    }
+    let reachable = stage_reachable_values(ops, types.len());
+    let (demand, known_cache) = demand_set(ops, types.len(), &reachable, known);
     let known = &mut |chan: u32| -> Option<Value> {
         known_cache
             .get(&chan)
@@ -112,6 +116,11 @@ pub fn fold_stage(
 
         match op {
             Op::ChanTake(chan) | Op::ChanRead(chan) => {
+                if !reachable[next_id] {
+                    dense.push(placeholder(types[next_id]));
+                    blocked_at.push(None);
+                    continue;
+                }
                 let slot = match fold.puts.get(chan) {
                     Some(pending) => pending.clone(),
                     None => match known(*chan) {
@@ -208,9 +217,54 @@ pub fn fold_stage(
     Ok(fold)
 }
 
+/// Computes which SSA values in `ops` can transitively reach any `Op::ChanPut`.
+/// Values that only feed `Op::SinkCall` (such as LoRA adapter weight planes) or
+/// dead ops never affect a host-folded channel put and do not need to be fetched
+/// via `known(chan)` or materialized in `HostShadow`.
+pub fn stage_reachable_values(ops: &[Op], values: usize) -> Vec<bool> {
+    let mut first_id: Vec<usize> = Vec::with_capacity(ops.len());
+    let mut cursor = 0usize;
+    for op in ops {
+        first_id.push(cursor);
+        cursor += op.result_count() as usize;
+    }
+    let mut reachable = alloc::vec![false; values.max(cursor)];
+    for (op, &first) in ops.iter().zip(first_id.iter()).rev() {
+        let live = match op {
+            Op::ChanPut { .. } => true,
+            Op::SinkCall { .. } => false,
+            _ => (0..op.result_count() as usize).any(|offset| reachable[first + offset]),
+        };
+        if live {
+            for arg in op.operands() {
+                reachable[arg as usize] = true;
+            }
+        }
+    }
+    reachable
+}
+
+/// Returns the set of channel indices read by `Op::ChanRead` / `Op::ChanTake`
+/// in `ops` whose results transitively reach at least one `Op::ChanPut`.
+pub fn stage_reachable_channels(ops: &[Op], values: usize) -> BTreeSet<u32> {
+    let reachable = stage_reachable_values(ops, values);
+    let mut chans = BTreeSet::new();
+    let mut cursor = 0usize;
+    for op in ops {
+        if let Op::ChanTake(chan) | Op::ChanRead(chan) = *op
+            && reachable.get(cursor).copied().unwrap_or(false)
+        {
+            chans.insert(chan);
+        }
+        cursor += op.result_count() as usize;
+    }
+    chans
+}
+
 fn demand_set(
     ops: &[Op],
     values: usize,
+    reachable: &[bool],
     known: &mut dyn FnMut(u32) -> Option<Value>,
 ) -> (Vec<bool>, BTreeMap<u32, Option<Value>>) {
     let mut cache: BTreeMap<u32, Option<Value>> = BTreeMap::new();
@@ -218,10 +272,15 @@ fn demand_set(
     let mut pending: BTreeMap<u32, bool> = BTreeMap::new();
     let mut first_id: Vec<usize> = Vec::with_capacity(ops.len());
     for op in ops {
-        first_id.push(blocked.len());
+        let first = blocked.len();
+        first_id.push(first);
         let any_blocked = op.operands().iter().any(|&arg| blocked[arg as usize]);
         match op {
             Op::ChanTake(chan) | Op::ChanRead(chan) => {
+                if !reachable[first] {
+                    blocked.push(false);
+                    continue;
+                }
                 let is_blocked = match pending.get(chan) {
                     Some(&pending_blocked) => pending_blocked,
                     None => cache.entry(*chan).or_insert_with(|| known(*chan)).is_none(),

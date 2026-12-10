@@ -10,7 +10,7 @@ port=${PIE_E2E_PORT:-18517}
 pie=${CARGO_TARGET_DIR:-target}/debug/pie
 
 cargo build -p pie --features cuda --bin pie
-(cd examples && cargo build -q --release -p text-completion -p naive-baseline)
+(cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
 
 # A current artifact is a no-op, a stale one is rebuilt: pie decides, not a path.
 "$pie" model import Qwen/Qwen3.5-0.8B
@@ -34,7 +34,7 @@ TOML
 
 "$pie" inferlet remove text-completion >/dev/null 2>&1 || true
 log="${RUNNER_TEMP:-/tmp}/pie-serve.log"
-"$pie" serve > "$log" 2>&1 &
+"$pie" -c "$PIE_HOME/config.toml" serve > "$log" 2>&1 &
 serve=$!
 trap 'kill $serve 2>/dev/null || true' EXIT
 for _ in $(seq 1 120); do grep -q "Server ready\|✗" "$log" && break; sleep 2; done
@@ -45,7 +45,7 @@ uv run --with openai --with anthropic --with google-genai python tests/builtins/
 
 echo "== install, replace and remove while serving"
 submit() { uv run --project packages/python/client python scripts/ci/launch.py "ws://127.0.0.1:$port" "$1" || true; }
-wasm=$(cd examples && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/wasm32-wasip3/release
+wasm=$(cd inferlets && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/wasm32-wasip3/release
 tc=$wasm/text_completion.wasm
 nb=$wasm/naive_baseline.wasm
 submit text-completion | grep -q '^error' || { echo "expected: not installed"; exit 1; }
@@ -62,5 +62,5 @@ if grep -q 'panicked at' "$log"; then echo "the server panicked"; grep -A3 'pani
 kill $serve; wait $serve 2>/dev/null || true
 
 echo "== pie run by bare name"
-"$pie" run text-completion | grep -q Paris
+"$pie" -c "$PIE_HOME/config.toml" run text-completion | grep -q Paris
 echo "cuda e2e: ok"

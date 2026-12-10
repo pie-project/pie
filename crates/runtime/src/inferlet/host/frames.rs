@@ -66,7 +66,16 @@ pub(crate) fn set_media_device(device: u32) {
     MEDIA_DEVICE.store(device, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(feature = "cuda")]
+/// Host-registered H.264 encoder hook (e.g. NVENC registered by the CUDA host),
+/// keeping `runtime` decoupled from hardware encoder libraries.
+pub type H264Encoder = fn(&[u8], u32, u32, u32, f32, usize) -> Result<Vec<Vec<u8>>, String>;
+
+static H264_ENCODER: std::sync::OnceLock<H264Encoder> = std::sync::OnceLock::new();
+
+pub fn register_h264_encoder(encoder: H264Encoder) {
+    let _ = H264_ENCODER.set(encoder);
+}
+
 fn nvenc_device() -> usize {
     MEDIA_DEVICE.load(std::sync::atomic::Ordering::Relaxed) as usize
 }
@@ -244,9 +253,17 @@ impl Frames {
         }
     }
 
-    #[cfg(feature = "cuda")]
     fn mp4_h264(&self, rgb: &[u8]) -> Result<Vec<u8>, String> {
-        let pictures = media::nvenc::encode_h264(
+        let Some(encode) = H264_ENCODER.get() else {
+            let _ = &mp4::mux_annexb;
+            return Err(
+                "mp4-h264 needs the NVIDIA H.264 encoder (NVENC), and this runtime \
+                 was built without the CUDA shell. Encode `y4m` for an \
+                 uncompressed clip, or rebuild with `--features cuda`."
+                    .to_string(),
+            );
+        };
+        let pictures = encode(
             rgb,
             self.width,
             self.height,
@@ -255,17 +272,6 @@ impl Frames {
             nvenc_device(),
         )?;
         mp4::mux_annexb(self.width, self.height, self.fps, &pictures)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    fn mp4_h264(&self, _rgb: &[u8]) -> Result<Vec<u8>, String> {
-        let _ = &mp4::mux_annexb;
-        Err(
-            "mp4-h264 needs the NVIDIA H.264 encoder (NVENC), and this runtime \
-             was built without the CUDA shell. Encode `y4m` for an \
-             uncompressed clip, or rebuild with `--features cuda`."
-                .to_string(),
-        )
     }
 }
 

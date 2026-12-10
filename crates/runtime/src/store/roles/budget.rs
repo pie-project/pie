@@ -131,7 +131,7 @@ impl Roles {
         let pool = on.lock().unwrap();
         parts
             .iter()
-            .filter(|part| !part.dead())
+            .filter(|part| !part.drop_on_park())
             .map(|part| {
                 let per_chunk = self
                     .shapes
@@ -171,8 +171,8 @@ impl Roles {
             let disk = *tier == Tier::Disk;
             let from = &self.items[owner].parts;
             for (from, to) in from.iter().zip(to) {
-                // Scratch: dead between fires, nothing to copy.
-                if from.dead() {
+                // Scratch and reloadable adapters: nothing to copy via pool SlotCopy.
+                if from.drop_on_park() {
                     continue;
                 }
                 let Some(shape) = self.shapes.of(from.role) else {

@@ -1,0 +1,408 @@
+# Qwen 3, dense and text-only (Qwen/Qwen3-0.6B ... -32B): full attention in
+# every layer, its q and k RMS-normed per head and rotated in full, and a
+# SwiGLU MLP; as released, as Qwen releases it in FP8 (128-square blocks
+# against e4m3 activations) and as modelopt exports it in NVFP4 (against bf16
+# activations). Qwen 3.5 and later, with gated-delta layers, are `qwen_3`;
+# Qwen 3's mixtures of experts are `qwen3_moe`.
+# A u4g64 row also reads an AWQ or GPTQ int4 export (Qwen/Qwen3-8B-AWQ), its
+# codes moved as they are.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
+load("//lib/rope.poem", "yarn")
+
+TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "qwen3-0.6b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 28,
+        vocab = 151936,
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        tied = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            # compressed-tensors per-channel FP8 (RedHatAI/Qwen3-*-FP8-dynamic): a
+            # factor a row against e4m3 activations in 1x128 blocks (finer than the
+            # release's per-token), keys and values e4m3 as vLLM serves it on B200.
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-1.7b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 28,
+        vocab = 151936,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 6144,
+        tied = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+    ),
+    spec(
+        "qwen3-4b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 36,
+        vocab = 151936,
+        hidden = 2560,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 9728,
+        tied = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+        ],
+    ),
+    spec(
+        "qwen3-4b-2507",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 36,
+        vocab = 151936,
+        hidden = 2560,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 9728,
+        tied = True,
+        theta = 5000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+        ],
+    ),
+    spec(
+        "qwen3-8b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 36,
+        vocab = 151936,
+        drafters = ["mtp"],
+        hidden = 4096,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 12288,
+        tied = False,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+        ],
+    ),
+    spec(
+        "qwen3-14b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 40,
+        vocab = 151936,
+        hidden = 5120,
+        q_heads = 40,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 17408,
+        tied = False,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-32b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 64,
+        vocab = 151936,
+        hidden = 5120,
+        q_heads = 64,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 25600,
+        tied = False,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+        ],
+    ),
+    # A random-weight architecture slice for the simulator gate (its golden: Hugging Face's
+    # forward on the same weights).
+    spec(
+        "qwen3-sim",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 2,
+        vocab = 512,
+        hidden = 256,
+        q_heads = 2,
+        kv_heads = 1,
+        head_dim = 128,
+        inter = 256,
+        tied = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+    ),
+    # The same at four q heads a K / V head: the search replicates each K / V head over
+    # columns (a head root's tiles past its budget), the simulator gate of the replicas.
+    spec(
+        "qwen3-sim4",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3",
+        layers = 2,
+        vocab = 512,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 1,
+        head_dim = 128,
+        inter = 256,
+        tied = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+    ),
+]
+
+def decoder_layer(c, proj, kv):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            proj,
+            kv,
+            c.theta,
+            eps = c.norm_eps,
+            qk_norm = "head",
+            adapted = True,
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = swiglu(c.hidden, c.inter, proj),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions, scaling = scaling)
+        y = residual_add(o, y)
+        x = s.mlp_norm(y)
+        return residual_add(s.mlp(x), y)
+
+    return module(s, forward)
+
+def mtp_drafter(c, w, kv):
+    hidden, hd = c.hidden, c.head_dim
+    q_width, kv_width = c.q_heads * hd, c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    depth = 4
+    s = struct(
+        embed = embed(c.vocab, hidden),
+        fc = [linear(hidden, hidden, w) for _ in range(3)],
+        input_norm = rmsnorm(hidden, eps = c.norm_eps),
+        hidden_norm = rmsnorm(hidden, eps = c.norm_eps),
+        q_embed = linear(hidden, q_width, w),
+        q_hidden = linear(hidden, q_width, w),
+        k_embed = linear(hidden, kv_width, w),
+        k_hidden = linear(hidden, kv_width, w),
+        v_embed = linear(hidden, kv_width, w),
+        v_hidden = linear(hidden, kv_width, w),
+        o = linear(q_width, hidden, w),
+        mlp_norm = rmsnorm(hidden, eps = c.norm_eps),
+        mlp = swiglu(hidden, c.inter, w),
+        norm = rmsnorm(hidden, eps = c.norm_eps),
+        head = linear(hidden, c.vocab),
+        kv = kv,
+    )
+
+    def forward(s, inputs, fused, logits, scaling):
+        input_mtp = inputs.on(fact.drafts)
+        plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, hd, None)
+        dpos = inputs.positions().on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
+        e = s.input_norm(s.embed(token))
+        h = s.hidden_norm(fused)
+        q = residual_add(s.q_embed(e), s.q_hidden(h))
+        k = residual_add(s.k_embed(e), s.k_hidden(h))
+        v = residual_add(s.v_embed(e), s.v_hidden(h))
+        q, k = ops.elemwise.rope(q, dpos, hd, c.theta, rotary.full(), k = k, scaling = scaling)
+        ops.attn.kv_append(k, v, s.kv)
+        o = ops.attn.paged(q, plan_mtp, s.kv, None, hd, c.kv_heads, sm_scale)
+        r1 = residual_add(s.o(o), fused)
+        r2 = residual_add(s.mlp(s.mlp_norm(r1)), r1)
+        normed = s.norm(r2)
+        proposal = ops.linear.lm_head(ops.gather.rows(normed, input_mtp.readout_rows()), s.head)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal] * depth))
+        draft_depth(1)
+
+    return module(s, forward)
+
+# The weights and forward of Qwen 3 (dense): pre-norm layers of full attention,
+# its q and k RMS-normed per head and rotated in full (neox halves), and a
+# SwiGLU MLP. Each layer also has the LoRA banks the host registers. A
+# deployment's dtype is its projections'; the embedding and head stay at its
+# compute dtype, as an AWQ or GPTQ export keeps them.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    # A release whose projections a deployment keeps as released (Qwen's block
+    # FP8, compressed-tensors' per-channel FP8 as RedHatAI's *-FP8-dynamic store
+    # it, modelopt's NVFP4), its tables and norms bf16.
+    released = [dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4]
+    w = dtype.bf16 if proj in released else proj
+    # Qwen3's native context, which YaRN stretches (its card: factor 4
+    # over 32768 tokens).
+    rope_cfg = yarn(deploy, 32768)
+    taps = [1, 17, 32]
+    # A layer's keys and values, two planes of its kv heads a token.
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
+    mtp = mtp_drafter(c, w, kv()) if deploy.drafter == "mtp" else None
+
+    n_layers = deploy.layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = None if c.tied else linear(c.hidden, c.vocab),
+        layers = [decoder_layer(c, proj, kv()) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mtp = mtp,
+        # A deployment drafting by itself keeps the rows a draft layer's
+        # keys and values would take.
+        draft_kv = kv() if mtp == None else None,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        scaling = rope_scaling(rope_cfg)
+
+        fused = None
+        for l, layer in enumerate(s.layers):
+            y = layer(y, inputs, positions, scaling)
+            if s.mtp != None and l in taps:
+                part = s.mtp.fc[taps.index(l)](y.on(fact.drafts))
+                fused = part if fused == None else residual_add(part, fused)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
+        if s.mtp != None:
+            s.mtp(inputs, fused, logits, scaling)
+        else:
+            proposal = logits.on(fact.drafts)
+            output("mtp.logits", proposal)
+            output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+            draft_depth(1)
+        output("logits", logits)
+
+    return module(s, forward)
+
+# How a Qwen 3 (dense) checkpoint is read: transformers' safetensors, under
+# `model.`, as released (bf16), as Qwen releases it in FP8 (e4m3 codes beside
+# 128-square block factors), as compressed-tensors stores it in FP8 (a scale
+# a row: RedHatAI's *-FP8-dynamic) or as modelopt exports it in NVFP4;
+# recognized by its per-head q norm and checked against its config.
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_mtp(reads, m):
+        if m.mtp == None:
+            return
+        mtp = m.mtp
+        reads.read(mtp.embed, "mtp.embed.weight")
+        for i in range(3):
+            reads.read(mtp.fc[i], "mtp.fc.{}.weight".format(i))
+        for k in ["input_norm", "hidden_norm", "mlp_norm", "norm"]:
+            reads.read(getattr(mtp, k).w, "mtp.{}.weight".format(k))
+        for k in ["q_embed", "q_hidden", "k_embed", "k_hidden",
+                  "v_embed", "v_hidden", "o", "head"]:
+            reads.read(getattr(mtp, k), "mtp.{}.weight".format(k))
+        for k in ["gate", "up", "down"]:
+            reads.read(getattr(mtp.mlp, k), "mtp.{}.weight".format(k))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda checkpoint: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_norm.weight") and not has("model.layers.0.mlp.experts.0.down_proj.weight"),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.q_heads,
+                "num_key_value_heads": c.kv_heads,
+                "head_dim": c.head_dim,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "rms_norm_eps": c.norm_eps,
+                "rope_theta": c.theta,
+            },
+            map = [
+                ("model.embed_tokens.weight", "embed"),
+                ("model.norm.weight", "final_norm.w"),
+                ("lm_head.weight", "head"),
+                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
+                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+                ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm.w"),
+                ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm.w"),
+                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
+                ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
+                ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
+                ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
+            ],
+            extra = read_mtp,
+        ),
+    ]

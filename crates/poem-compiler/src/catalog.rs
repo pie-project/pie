@@ -64,13 +64,10 @@ impl Deployment {
         platform: Platform,
     ) -> Result<ModelContract, poem::import::Error> {
         whole(self.deploy.tp)?;
-        self.package.import_lowered(
-            &self.model.id,
-            &self.deploy,
-            src,
-            platform,
-            &self.lowering(platform),
-        )
+        self.package
+            .import_lazy_lowered(&self.model.id, &self.deploy, src, platform, || {
+                self.lowering(platform)
+            })
     }
 
     /// What the compiler decides of this deployment's weights that its
@@ -191,9 +188,10 @@ pub fn whole(tp: u32) -> Result<(), poem::import::Error> {
 
 /// The trace each rank of `deploy` runs, from the one the package records:
 /// the cuts it leaves to the compiler inferred ([`crate::shard::infer`]),
-/// its products of one activation joined ([`crate::pack`]), its u4
-/// projections tiled where the platform reads them so ([`crate::tile`]),
-/// split across its tensor ranks, its experts across its expert ranks.
+/// its products of one activation joined ([`crate::pack`]), split across its
+/// tensor ranks ([`crate::shard`]), its u4 projections tiled orthogonally
+/// after sharding where the platform reads them so ([`crate::tile`]), and its
+/// experts across its expert ranks.
 pub fn lowered(trace: Trace, deploy: &Deploy) -> Result<Trace, String> {
     lowered_with(trace, deploy, 0)
 }
@@ -203,8 +201,9 @@ pub fn lowered(trace: Trace, deploy: &Deploy) -> Result<Trace, String> {
 pub fn lowered_with(mut trace: Trace, deploy: &Deploy, replicas: u32) -> Result<Trace, String> {
     let shape = crate::pack::shape(&trace);
     crate::shard::infer::resolve(&mut trace, deploy.tp);
-    let trace = crate::tile::tile(crate::pack::pack_as(trace, &shape));
+    let trace = crate::pack::pack_as(trace, &shape);
     let trace = crate::shard::shard(trace, deploy.tp).map_err(|why| why.to_string())?;
+    let trace = crate::tile::tile(trace);
     crate::expert::lower(trace, deploy.ep, replicas).map_err(|why| why.to_string())
 }
 
@@ -216,8 +215,12 @@ pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
     let shape = crate::pack::shape(&trace);
     let cuts = crate::shard::infer::resolve(&mut trace, tp);
     let joins = crate::pack::joins_as(&trace, &shape);
-    let lowered = crate::tile::tile(crate::pack::pack_as(trace.clone(), &shape));
-    let mut tiled = crate::tile::tiled(&crate::pack::pack_as(trace, &shape));
+    let packed = crate::pack::pack_as(trace, &shape);
+    // Resolve tiling orthogonally AFTER sharding (Axiom 2.2) so only weights
+    // whose per-rank local geometry aligns to `TILED_BAND x TILED_STEP` tile.
+    let sharded = crate::shard::shard(packed.clone(), tp).unwrap_or(packed);
+    let mut tiled = crate::tile::tiled(&sharded);
+    let lowered = crate::tile::tile(sharded);
     // A tiled join's legs are read tiled too, each leg's scales beside its codes.
     for join in &joins {
         if tiled.contains(&join.name) {
@@ -290,19 +293,22 @@ impl Catalog {
         let mut catalog = Catalog::empty();
         let mut refused = Vec::new();
         for (name, files) in &tree.packages {
-            let files: Vec<(&str, &str)> = files
-                .iter()
-                .chain(&tree.library)
-                .map(|(f, s)| (f.as_str(), s.as_str()))
-                .collect();
-            let added = Package::new(name, &files)
-                .map_err(|why| Refused(format!("the package `{name}` does not load: {why:#}")))
+            let added = loaded(name, files, &tree.library)
                 .and_then(|package| catalog.add(Arc::new(package)));
             if let Err(why) = added {
                 refused.push(why);
             }
         }
         (catalog, refused)
+    }
+
+    /// The package `name` of `tree` alone, with the `//lib/` files it loads:
+    /// what serving it reads, no other package loaded. `None` when the tree
+    /// holds no package of that name. Unlike [`Catalog::of_tree`] it does not
+    /// see the other packages, so it cannot refuse a model two packages hold.
+    pub fn one_of_tree(tree: &Tree, name: &str) -> Option<Result<Package, Refused>> {
+        let (_, files) = tree.packages.iter().find(|(n, _)| n == name)?;
+        Some(loaded(name, files, &tree.library))
     }
 
     pub fn from_tree(tree: &Tree) -> Result<Catalog, Refused> {
@@ -356,26 +362,92 @@ impl Catalog {
     pub fn splits(&self) -> impl Iterator<Item = &Deployment> {
         self.splits
             .get_or_init(|| {
-                self.split_candidates()
-                    .filter(|split| split.check(Platform::Cuda).is_ok())
+                let candidates: Vec<Deployment> = self.split_candidates().collect();
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(32)
+                    .min(candidates.len().max(1));
+                if threads <= 1 {
+                    return candidates
+                        .into_iter()
+                        .filter(|split| split.check(Platform::Cuda).is_ok())
+                        .collect();
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let kept_slots: Vec<std::sync::Mutex<Option<Deployment>>> = (0..candidates.len())
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(split) = candidates.get(idx) else {
+                                    break;
+                                };
+                                if split.check(Platform::Cuda).is_ok() {
+                                    *kept_slots[idx].lock().expect("split slot") =
+                                        Some(split.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+                kept_slots
+                    .into_iter()
+                    .filter_map(|m| m.into_inner().expect("split slot"))
                     .collect()
             })
             .iter()
     }
 
-    /// Each split the model admits whose trace builds and shards on
-    /// `platform` (on CUDA, each of [`Catalog::splits`]), with that trace:
-    /// for a sweep that traces every split, tracing each once where
-    /// `splits` traced it to list it and the sweep would trace it again.
-    pub fn traced_splits(
+    /// `f` over every listed deployment and each split the model admits,
+    /// with its trace on `platform`, where that builds (and shards): a
+    /// sweep that traces the whole catalog, tracing each once, on up to 32
+    /// threads (a trace of a large model is most of a second, and the
+    /// catalog lists hundreds, each at every count of [`RANKS`]). The
+    /// results come back in the order the deployments list.
+    pub fn sweep<T: Send>(
         &self,
         platform: Platform,
-    ) -> impl Iterator<Item = (Deployment, Trace)> + '_ {
-        self.split_candidates().filter_map(move |split| {
-            split.model.admits(&split.deploy).ok()?;
-            let trace = split.try_trace(platform).ok()?;
-            Some((split, trace))
-        })
+        f: impl Fn(&Deployment, Trace) -> T + Sync,
+    ) -> Vec<T> {
+        let items: Vec<Deployment> = self
+            .deployments
+            .iter()
+            .cloned()
+            .chain(
+                self.split_candidates()
+                    .filter(|split| split.model.admits(&split.deploy).is_ok()),
+            )
+            .collect();
+        let slots: Vec<std::sync::Mutex<Option<T>>> =
+            items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, 32)
+            .min(items.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        if let Ok(trace) = item.try_trace(platform) {
+                            *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .filter_map(|slot| slot.into_inner().expect("sweep slot"))
+            .collect()
     }
 
     /// Each listed deployment at every count of [`RANKS`], whether or not
@@ -429,29 +501,19 @@ impl Catalog {
                     stamp.package
                 )
             })?;
-            let (_, deploy) = package.manifest().parse(&trace.name).ok_or_else(|| {
-                format!(
-                    "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
-                    trace.name,
-                    package.name()
-                )
-            })?;
-            return poem::import::own_contract(&source, &trace.params, deploy.tp, trace.platform)
-                .map_err(|error| {
-                    format!(
-                        "{checkpoint:?} does not hold every plane of {:?}: {error}",
-                        trace.name
-                    )
-                });
+            return stamped_contract(package, &stamp, &source, trace, checkpoint);
         }
-        let deployment = self.parse(&trace.name).ok_or_else(|| {
+        let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
+        let deployment = self.parse(base_name).ok_or_else(|| {
             format!(
                 "{:?} names no deployment of a model this build ships, so a checkpoint's \
                  tensors cannot be mapped onto its params",
                 trace.name
             )
         })?;
-        let ranks = deployment.deploy.tp.max(deployment.deploy.ep);
+        let ranks = stage_tp
+            .unwrap_or(deployment.deploy.tp)
+            .max(deployment.deploy.ep);
         if ranks > 1 {
             return Err(format!(
                 "{:?} is a {ranks}-rank deployment and {checkpoint:?} is an unconverted \
@@ -583,14 +645,28 @@ impl Catalog {
             .package_of(id)
             .ok_or_else(|| format!("no package holds `{id}`"))?;
         let stated = format!("def {function}(");
-        if !package.files().any(|(_, text)| text.contains(&stated)) {
+        let has_top_level = |text: &str| {
+            text.starts_with(&stated) || text.lines().any(|line| line.starts_with(&stated))
+        };
+        if !package.files().any(|(_, text)| has_top_level(text)) {
             return Err(format!("`{id}`'s package defines no `{function}`"));
         }
+        let renamed = format!("def whole_{function}(");
         let files: Vec<(String, String)> = package
             .files()
             .map(|(name, text)| {
-                let text = if text.contains(&stated) {
-                    text.replace(&stated, &format!("def whole_{function}(")) + "\n" + source
+                let text = if has_top_level(text) {
+                    let rewritten: String = text
+                        .split_inclusive('\n')
+                        .map(|line| {
+                            if let Some(rest) = line.strip_prefix(&stated) {
+                                format!("{renamed}{rest}")
+                            } else {
+                                line.to_string()
+                            }
+                        })
+                        .collect();
+                    rewritten + "\n" + source
                 } else {
                     text.to_string()
                 };
@@ -603,6 +679,85 @@ impl Catalog {
             .collect();
         Package::new(package.name(), &files).map_err(|why| format!("{why:#}"))
     }
+}
+
+/// The contract `checkpoint`, an artifact stamped with `package`, holds for
+/// `trace`: what [`Catalog::contract_for`] answers of a stamped artifact,
+/// from its package alone.
+pub fn stamped_contract(
+    package: &Package,
+    stamp: &checkpoint::serving::Stamp,
+    source: &ztensor::Source,
+    trace: &Trace,
+    checkpoint: &Path,
+) -> Result<ModelContract, String> {
+    let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
+    let (_, deploy) = package.manifest().parse(base_name).ok_or_else(|| {
+        format!(
+            "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
+            trace.name,
+            package.name()
+        )
+    })?;
+    let tp = stage_tp.unwrap_or(deploy.tp);
+    poem::import::own_contract(source, &trace.params, tp, trace.platform).map_err(|error| {
+        if let poem::import::Error::Missing(ref missing) = error
+            && ((!stamp.package_digest.is_empty() && stamp.package_digest != package.digest())
+                || poem::import::is_older_layout_plane(source, missing))
+        {
+            let model = if stamp.deployment.is_empty() {
+                trace.name.as_str()
+            } else {
+                stamp.deployment.as_str()
+            };
+            return format!(
+                "this package was imported with an older layout; re-import with \
+                     `pie model import --force {model}` ({checkpoint:?} misses `{missing}`)"
+            );
+        }
+        format!(
+            "{checkpoint:?} does not hold every plane of {:?}: {error}",
+            trace.name
+        )
+    })
+}
+
+fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
+    let (without_tp, stage_tp) = if let Some((prefix, tp_str)) = name.rsplit_once("-tp")
+        && !tp_str.is_empty()
+        && tp_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(tp) = tp_str.parse::<u32>()
+        && tp > 1
+    {
+        (prefix, Some(tp))
+    } else {
+        (name, None)
+    };
+    if let Some((base, rest)) = without_tp.rsplit_once("-pp")
+        && let Some((stage, total)) = rest.split_once("of")
+        && !stage.is_empty()
+        && !total.is_empty()
+        && stage.bytes().all(|b| b.is_ascii_digit())
+        && total.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (base, stage_tp);
+    }
+    (name, None)
+}
+
+/// The package `name` of `files` and the `library` it may load.
+fn loaded(
+    name: &str,
+    files: &[(String, String)],
+    library: &[(String, String)],
+) -> Result<Package, Refused> {
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .chain(library)
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    Package::new(name, &files)
+        .map_err(|why| Refused(format!("the package `{name}` does not load: {why:#}")))
 }
 
 /// Packages as a directory holds them: each one's files, and the `//lib/`
@@ -645,39 +800,17 @@ impl Tree {
             let name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| Refused(format!("{dir:?} is no package name")))?
-                .to_string();
-            let mut files = Vec::new();
-            let entries =
-                std::fs::read_dir(&dir).map_err(|why| io(&format!("read {dir:?}"), why))?;
-            for entry in entries {
-                let path = entry
-                    .map_err(|why| io(&format!("read {dir:?}"), why))?
-                    .path();
-                let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if file.ends_with(".poem") && path.is_file() {
-                    let text = std::fs::read_to_string(&path)
-                        .map_err(|why| io(&format!("read {path:?}"), why))?;
-                    files.push((file.to_string(), text));
-                }
-            }
-            files.sort();
-            packages.push((name, files));
-        }
-        packages.sort();
-        if let Some(twice) = packages.windows(2).find(|p| p[0].0 == p[1].0) {
+                .ok_or_else(|| Refused(format!("{dir:?} is no package name")))?;
             return Err(Refused(format!(
-                "both `{0}.poem` and `{0}/` are the package `{0}`; keep one",
-                twice[0].0
+                "directory package `{name}/` is forbidden; declare each model in a single `{name}.poem` file"
             )));
         }
+        packages.sort();
         Ok(Tree { packages, library })
     }
 
     /// This tree with `files` written over it, each named by its path under a
-    /// models directory: `qwen_3.poem`, `mimo_v2/model.poem` or `lib/nn.poem`.
+    /// models directory: `qwen35.poem`, `mimo2/model.poem` or `lib/nn.poem`.
     pub fn overlay(
         mut self,
         files: impl IntoIterator<Item = (String, String)>,
@@ -799,6 +932,7 @@ impl std::fmt::Display for Unmatched {
 impl std::error::Error for Unmatched {}
 
 pub const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+const TEST_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
 static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     // `PIE_MODELS_DIR` names a copy of `models/` for a binary run away from
@@ -808,6 +942,30 @@ static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
         .unwrap_or_else(|why| panic!("the repository's packages under {dir}: {why}"))
 });
 
+static FIXTURE_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
+    let fixtures_dir = Path::new(TEST_FIXTURES);
+    if !fixtures_dir.is_dir() {
+        return Catalog::from_tree(&Tree {
+            packages: Vec::new(),
+            library: Vec::new(),
+        })
+        .expect("empty fixture catalog");
+    }
+    let models_dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+    let mut library = Vec::new();
+    let lib_dir = Path::new(&models_dir).join("lib");
+    if lib_dir.is_dir() {
+        walk(&lib_dir, LIBRARY, &mut library)
+            .unwrap_or_else(|why| panic!("fixture library under {lib_dir:?}: {why}"));
+        library.sort();
+    }
+    let mut tree = Tree::read(fixtures_dir)
+        .unwrap_or_else(|why| panic!("test fixtures under {fixtures_dir:?}: {why}"));
+    tree.library = library;
+    Catalog::from_tree(&tree)
+        .unwrap_or_else(|why| panic!("test fixtures under {fixtures_dir:?}: {why}"))
+});
+
 /// The repository's `models/`, read from disk: what the tests serve.
 pub fn repository() -> &'static Catalog {
     &REPOSITORY_CATALOG
@@ -815,7 +973,9 @@ pub fn repository() -> &'static Catalog {
 
 #[must_use]
 pub fn deployment(name: &str) -> Option<&'static Deployment> {
-    repository().deployment(name)
+    repository()
+        .deployment(name)
+        .or_else(|| FIXTURE_CATALOG.deployment(name))
 }
 
 pub fn deployments() -> impl Iterator<Item = &'static Deployment> {
@@ -826,18 +986,25 @@ pub fn splits() -> impl Iterator<Item = &'static Deployment> {
     repository().splits()
 }
 
-pub fn traced_splits(platform: Platform) -> impl Iterator<Item = (Deployment, Trace)> {
-    repository().traced_splits(platform)
+/// [`Catalog::sweep`] over the repository's catalog.
+pub fn sweep<T: Send>(platform: Platform, f: impl Fn(&Deployment, Trace) -> T + Sync) -> Vec<T> {
+    repository().sweep(platform, f)
 }
 
 #[must_use]
 pub fn package_of(id: &str) -> Option<&'static Arc<Package>> {
-    repository().package_of(id)
+    repository()
+        .package_of(id)
+        .or_else(|| FIXTURE_CATALOG.package_of(id))
 }
 
 #[must_use]
 pub fn trace_of(id: &str, w: Dtype, kv: Dtype, platform: Platform) -> Trace {
-    repository().trace_of(id, w, kv, platform)
+    if repository().package_of(id).is_some() {
+        repository().trace_of(id, w, kv, platform)
+    } else {
+        FIXTURE_CATALOG.trace_of(id, w, kv, platform)
+    }
 }
 
 pub fn import_of(
@@ -847,11 +1014,19 @@ pub fn import_of(
     src: &ztensor::Source,
     platform: Platform,
 ) -> Result<ModelContract, poem::import::Error> {
-    repository().import_of(id, w, kv, src, platform)
+    if repository().package_of(id).is_some() {
+        repository().import_of(id, w, kv, src, platform)
+    } else {
+        FIXTURE_CATALOG.import_of(id, w, kv, src, platform)
+    }
 }
 
 pub fn replacing(id: &str, function: &str, source: &str) -> Result<Package, String> {
-    repository().replacing(id, function, source)
+    if repository().package_of(id).is_some() {
+        repository().replacing(id, function, source)
+    } else {
+        FIXTURE_CATALOG.replacing(id, function, source)
+    }
 }
 
 pub fn identify(src: &ztensor::Source, platform: Platform) -> Result<&'static str, Unmatched> {
@@ -876,4 +1051,506 @@ fn is_package(dir: &Path) -> bool {
                 .flatten()
                 .any(|entry| entry.path().extension().is_some_and(|ext| ext == "poem"))
         })
+}
+
+#[cfg(test)]
+mod lb1_tests {
+    use super::*;
+
+    #[test]
+    fn route_hints_are_disabled_on_all_platforms_for_deepseek_and_glm5() {
+        let mut checked = 0usize;
+        for platform in [
+            Platform::Metal,
+            Platform::Wgpu,
+            Platform::Xla,
+            Platform::Cuda,
+        ] {
+            for dep in deployments().filter(|d| {
+                d.name.starts_with("dsv4-flash-mini-") || d.name.starts_with("glm53-flash-mini-")
+            }) {
+                let trace = dep.trace(platform);
+                let hinted = trace
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        matches!(
+                            n.op,
+                            poem_ir::Operation::Linear(poem_ir::Linear::MoeRoute {
+                                hint: Some(_),
+                                ..
+                            })
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    hinted, 0,
+                    "{} on {platform:?} must not emit MoeRoute hints (LB-1)",
+                    dep.name
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 8,
+            "expected both deepseek4 and glm5_next mini deployments across 4 platforms, got {checked}"
+        );
+    }
+
+    #[test]
+    fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
+        let deployments_list: &[(&str, &str)] = &[
+            (
+                "deepseek4",
+                "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
+            ),
+            (
+                "gemma4_diffusion",
+                "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
+            ),
+            ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
+            ("flux2", "flux2-mini-bf16-kv-bf16"),
+            ("gemma4", "gemma4-sim-bf16-kv-bf16"),
+            ("glm4", "glm47-mini-bf16-kv-bf16"),
+            ("glm5", "glm53-mini-bf16-kv-bf16"),
+            ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
+            ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
+            ("hunyuan3_image", "hunyuanimage3-mini-bf16-kv-bf16"),
+            ("hunyuan4", "hy4-mini-bf16-kv-bf16"),
+            ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
+            ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
+            ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
+            ("ltx2", "ltx25-mini-bf16-kv-bf16"),
+            ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
+            ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
+            ("minimax_m2", "minimax-m25-e4m3tile128a8-kv-e4m3"),
+            ("minimax_m3", "minimax-m3-mxfp8a8g32-kv-bf16"),
+            ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
+            ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
+            (
+                "nemotron_h",
+                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+            ),
+            ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
+            ("qwen3", "qwen3-sim-bf16-kv-bf16"),
+            ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
+            ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
+            ("qwen35", "qwen35-122b-a10b-mini-bf16-kv-bf16"),
+            ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
+            ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
+            ("z_image", "z-image-mini-bf16-kv-bf16"),
+            ("ergo", "ergo-mini-bf16-kv-bf16"),
+            ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
+            ("infix", "infix-v1-mini-bf16-kv-bf16"),
+            ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
+            ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
+            ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
+            ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
+            ("haru", "haru-4b-mini-bf16-kv-bf16"),
+            ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
+            ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
+            ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
+            ("kandinsky_sr", "kandinsky-imagesr-2.0-mini-bf16-kv-bf16"),
+            ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
+            ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
+            ("zonos3", "zonos3-sim-bf16-kv-bf16"),
+            ("bert", "bert-embed-mini-bf16-kv-bf16"),
+            ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
+            ("deepseek3", "deepseek-v3-mini-bf16-kv-bf16"),
+            ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
+            ("florence2", "florence2-mini-bf16-kv-bf16"),
+            ("flux", "flux1-mini-bf16-kv-bf16"),
+            ("gemma3", "gemma3-mini-bf16-kv-bf16"),
+            ("kokoro", "kokoro-mini-bf16-kv-bf16"),
+            ("krea2", "krea2-mini-bf16-kv-bf16"),
+            ("llama4", "llama4-mini-bf16-kv-bf16"),
+            ("mistral3", "mistral3-mini-bf16-kv-bf16"),
+            ("moondream2", "moondream2-mini-bf16-kv-bf16"),
+            ("nomic_embed", "nomic-embed-mini-bf16-kv-bf16"),
+            ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
+            ("p_image", "p-image-mini-bf16-kv-bf16"),
+            ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
+            ("parakeet", "parakeet-mini-bf16-kv-bf16"),
+            ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
+            ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
+            ("qwen3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
+            ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
+            ("qwen25", "qwen25-mini-bf16-kv-bf16"),
+            ("sdxl", "sdxl-mini-bf16-kv-bf16"),
+            ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
+            ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
+            ("whisper", "whisper-mini-bf16-kv-bf16"),
+            ("xlm_roberta", "xlm-roberta-embed-mini-bf16-kv-bf16"),
+            ("chronos", "chronos-mini-bf16-kv-bf16"),
+            ("clip", "clip-mini-bf16-kv-bf16"),
+            ("csm", "csm-mini-bf16-kv-bf16"),
+            ("depth_anything2", "depth-anything2-mini-bf16-kv-bf16"),
+            ("dino2", "dino2-mini-bf16-kv-bf16"),
+            ("dino3", "dino3-mini-bf16-kv-bf16"),
+            ("esm2", "esm2-mini-bf16-kv-bf16"),
+            ("esm_c", "esm-c-mini-bf16-kv-bf16"),
+            ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
+            ("mimi", "mimi-mini-bf16-kv-bf16"),
+            ("modernbert", "modernbert-mini-bf16-kv-bf16"),
+            ("moonshine", "moonshine-mini-bf16-kv-bf16"),
+            ("owl2", "owl2-mini-bf16-kv-bf16"),
+            ("pi0", "pi0-mini-bf16-kv-bf16"),
+            ("sam2", "sam2-mini-bf16-kv-bf16"),
+            ("sd35", "sd35-mini-bf16-kv-bf16"),
+            ("siglip2", "siglip2-mini-bf16-kv-bf16"),
+            ("smolvla", "smolvla-mini-bf16-kv-bf16"),
+            ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
+            ("t5", "t5-mini-bf16-kv-bf16"),
+            ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
+            ("vggt", "vggt-mini-bf16-kv-bf16"),
+            ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
+            ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
+            ("bart", "bart-mini-bf16-kv-bf16"),
+            ("convnext", "convnext-mini-bf16-kv-bf16"),
+            ("falcon", "falcon1-mini-bf16-kv-bf16"),
+            ("gemma2", "gemma2-mini-bf16-kv-bf16"),
+            ("gpt2", "gpt2-mini-bf16-kv-bf16"),
+            ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
+            ("llama", "llama1-mini-bf16-kv-bf16"),
+            ("llama2", "llama2-mini-bf16-kv-bf16"),
+            ("mistral", "mistral1-mini-bf16-kv-bf16"),
+            ("mixtral", "mixtral-mini-bf16-kv-bf16"),
+            ("phi2", "phi2-mini-bf16-kv-bf16"),
+            ("sd15", "sd15-mini-bf16-kv-bf16"),
+            ("vit", "vit-mini-bf16-kv-bf16"),
+        ];
+        let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
+        let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
+        w.add("__dummy__", vec![1], ztensor::Leaf::BF16, &[0u8; 2])
+            .expect("add dummy");
+        w.finish().expect("finish dummy ztensor");
+        let empty_src = ztensor::Source::open(&tmp_zt).expect("open dummy ztensor");
+
+        for &(pkg, dep_name) in deployments_list {
+            let dep = deployments()
+                .find(|d| d.package.name() == pkg && d.name == dep_name)
+                .unwrap_or_else(|| panic!("missing deployment {pkg}/{dep_name}"));
+            let mut trace = dep.trace(Platform::Cuda);
+            poem_ir::check(&trace).unwrap_or_else(|e| panic!("raw trace check `{pkg}`: {e:?}"));
+            crate::regime::desugar_with_defaults(&mut trace, &[])
+                .unwrap_or_else(|e| panic!("regime desugar `{pkg}`: {e:?}"));
+            poem_ir::check(&trace)
+                .unwrap_or_else(|e| panic!("desugared trace check `{pkg}`: {e:?}"));
+            // Also verify checkpoints(m) evaluates without Starlark errors.
+            if let Err(poem::import::Error::Illegible { detail, .. }) =
+                dep.contract(&empty_src, Platform::Cuda)
+            {
+                assert!(
+                    !detail.contains("Traceback")
+                        && !detail.contains("has no attribute")
+                        && !detail.contains("not found"),
+                    "checkpoints(m) Starlark error in `{pkg}/{dep_name}`: {detail}"
+                );
+            }
+        }
+        // Also verify `qwen36_bonsai` (schema = []).
+        let mut bonsai_trace = trace_of(
+            "qwen36-27b-bonsai",
+            Dtype::Bf16,
+            Dtype::Bf16,
+            Platform::Cuda,
+        );
+        poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
+        crate::regime::desugar_with_defaults(&mut bonsai_trace, &[])
+            .expect("desugar qwen36_bonsai");
+        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
+        if let Err(poem::import::Error::Illegible { detail, .. }) = import_of(
+            "qwen36-27b-bonsai",
+            Dtype::Bf16,
+            Dtype::Bf16,
+            &empty_src,
+            Platform::Cuda,
+        ) {
+            assert!(
+                !detail.contains("Traceback")
+                    && !detail.contains("has no attribute")
+                    && !detail.contains("not found"),
+                "checkpoints(m) Starlark error in `qwen36_bonsai`: {detail}"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp_zt);
+    }
+
+    #[test]
+    fn every_model_file_obeys_the_poem_constitution() {
+        let models_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&models_dir).expect("read models/") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                assert_eq!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("lib"),
+                    "Article 1.1: directory package forbidden under models/: {path:?}"
+                );
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) == Some("poem") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        assert_eq!(
+            files.len(),
+            111,
+            "expected 111 single-file model packages in models/"
+        );
+
+        let mut violations = Vec::new();
+        for path in &files {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let stem = name.strip_suffix(".poem").unwrap();
+            // Article 1.1b: unified `{family}{gen}[_{qualifier}].poem` grammar:
+            // lowercase ASCII, digits, and `_` only (no dots, no empty segments);
+            // generation numbers attach directly to their family without `_`, `.`, or `v`
+            // (no bare-digit `_` segments like `gemma_3`, no `_v\d+` segments like
+            // `deepseek_v4`/`mimo_v2`, and no zero-suffix-default tags `_dense`/`_base`/`_llm`),
+            // while `_` separates compound proper names (`gpt_oss`, `fish_drama3`),
+            // letter+digit sub-series (`kimi_k3`, `minimax_m3`, `f5_tts`), and
+            // trailing disambiguating qualifiers (`qwen3_vl`, `glm5_next`, `gemma4_diffusion`).
+            let tokens: Vec<&str> = stem.split('_').collect();
+            let has_v_gen = |tok: &str| {
+                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+                prefix.len() < tok.len() && prefix.ends_with('v')
+            };
+            let ends_with_gen1 = |tok: &str| {
+                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+                &tok[prefix.len()..] == "1"
+            };
+            let canonical_tokens = !stem.is_empty()
+                && !stem.contains('.')
+                && tokens.iter().all(|tok| {
+                    !tok.is_empty()
+                        && tok
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        && !tok.bytes().all(|b| b.is_ascii_digit())
+                        && !has_v_gen(tok)
+                        && !ends_with_gen1(tok)
+                        && !matches!(*tok, "dense" | "base" | "llm")
+                });
+            if !canonical_tokens {
+                violations.push(format!(
+                    "{name}: invalid package filename (use `{{family}}[{{gen}}][_qualifier].poem`, e.g. `llama.poem`, `llama4.poem`, `deepseek4.poem`, `dino2.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; omit `1` on first generation, no `_vN`/`vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
+                ));
+            }
+            let text = std::fs::read_to_string(path).expect("read model file");
+            let mut specs_line = None;
+            let mut model_line = None;
+            let mut checkpoints_line = None;
+            let mut last_def_line = None;
+
+            for (idx, line) in text.lines().enumerate() {
+                let lineno = idx + 1;
+                if line.starts_with(' ')
+                    || line.starts_with('\t')
+                    || line.starts_with('#')
+                    || line.is_empty()
+                {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("def ") {
+                    let fn_name = rest.split('(').next().unwrap_or("").trim();
+                    last_def_line = Some((lineno, fn_name.to_string()));
+                    if matches!(
+                        fn_name,
+                        "declare" | "layout" | "forward" | "formats" | "lenses"
+                    ) {
+                        violations.push(format!(
+                            "{name}:{lineno}: forbidden legacy entry `def {fn_name}`"
+                        ));
+                    }
+                    if fn_name.starts_with("run_") {
+                        violations.push(format!(
+                            "{name}:{lineno}: forbidden free function `def {fn_name}`"
+                        ));
+                    }
+                    if fn_name == "model" {
+                        model_line = Some(lineno);
+                        if !rest.starts_with("model(c, deploy):") {
+                            violations.push(format!("{name}:{lineno}: `model` must have signature `def model(c, deploy):`"));
+                        }
+                    }
+                    if fn_name == "checkpoints" {
+                        checkpoints_line = Some(lineno);
+                        if !rest.starts_with("checkpoints(m):") {
+                            violations.push(format!("{name}:{lineno}: `checkpoints` must have signature `def checkpoints(m):`"));
+                        }
+                    }
+                } else if !line.starts_with("load(")
+                    && !line.starts_with('"')
+                    && !line.starts_with(')')
+                    && !line.starts_with(']')
+                    && let Some((lhs, _)) = line.split_once('=')
+                {
+                    let var = lhs.trim();
+                    if var == "SPECS" {
+                        specs_line = Some(lineno);
+                    } else if matches!(var, "MODELS" | "CHECKPOINTS" | "LENSES") {
+                        violations
+                            .push(format!("{name}:{lineno}: forbidden legacy global `{var}`"));
+                    } else if !(var.starts_with("TEMPLATE")
+                        || var.starts_with("TOKENIZER")
+                        || var == "PUBLISHED")
+                    {
+                        violations.push(format!(
+                            "{name}:{lineno}: forbidden top-level global `{var}`"
+                        ));
+                    }
+                }
+            }
+
+            if specs_line.is_none() {
+                violations.push(format!("{name}: missing `SPECS = [...]`"));
+            }
+            if model_line.is_none() {
+                violations.push(format!("{name}: missing `def model(c, deploy):`"));
+            }
+            if checkpoints_line.is_none() {
+                violations.push(format!("{name}: missing `def checkpoints(m):`"));
+            }
+            if let (Some(s), Some(m), Some(cp)) = (specs_line, model_line, checkpoints_line) {
+                if !(s < m && m < cp) {
+                    violations.push(format!("{name}: section order must be SPECS ({s}) < model ({m}) < checkpoints ({cp})"));
+                }
+                if let Some((last_ln, last_fn)) = &last_def_line
+                    && *last_ln > cp
+                {
+                    violations.push(format!(
+                        "{name}:{last_ln}: top-level `def {last_fn}` after `def checkpoints(m)`"
+                    ));
+                }
+            }
+        }
+
+        // Article 1.3: zero synthetic pico/micro fixtures in models/ catalog.
+        for pkg in repository().packages() {
+            for m in &pkg.manifest().models {
+                if m.id.contains("-pico")
+                    || m.id.contains("-micro")
+                    || m.id.contains("uncached-bank")
+                {
+                    violations.push(format!(
+                        "{}: synthetic test fixture `{}` must live in tests/fixtures/, not models/",
+                        pkg.name(),
+                        m.id
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Constitution violations ({}):\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn older_layout_artifact_advises_force_reimport() {
+        use checkpoint::file::emit::{self, Object};
+        use checkpoint::serving::Stamp;
+        use std::collections::BTreeMap;
+        use ztensor::Leaf;
+
+        let dep = deployment("qwen3-0.6b-bf16-kv-bf16").expect("qwen3-0.6b-bf16-kv-bf16");
+        let trace = dep.trace(Platform::Cuda);
+        let dir = std::env::temp_dir().join(format!("pie-older-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1a. Pre-plane-rename artifact: holds `layers.0.attn_norm` (no `.w` suffix)
+        //     instead of `layers.0.attn_norm.w`, even with matching package digest.
+        let mut norm_only_trace = trace.clone();
+        norm_only_trace
+            .params
+            .retain(|p| p.name == "layers.0.attn_norm.w");
+        assert!(
+            !norm_only_trace.params.is_empty(),
+            "qwen3-0.6b-bf16-kv-bf16 must have layers.0.attn_norm.w"
+        );
+        let pre_rename = dir.join("pre_rename.zt");
+        let bytes = vec![0u8; 64];
+        let stamp_same =
+            Stamp::of("cuda", &dep.name).with_package(dep.package.name(), &dep.package.digest());
+        emit::write(
+            &pre_rename,
+            &stamp_same,
+            &BTreeMap::new(),
+            4096,
+            &[Object::leaf(
+                "layers.0.attn_norm",
+                vec![32],
+                Leaf::BF16,
+                &bytes,
+            )],
+            |o, p, _| panic!("{o}/{p} is not streamed"),
+        )
+        .unwrap();
+        let err = repository()
+            .contract_for(&norm_only_trace, &pre_rename)
+            .expect_err("pre-rename artifact must be refused");
+        assert!(
+            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`")
+                && err.contains("layers.0.attn_norm.w"),
+            "unexpected pre-rename error: {err}"
+        );
+        // 1b. Full trace also detects the older layout even when an earlier plane misses first.
+        let err = repository()
+            .contract_for(&trace, &pre_rename)
+            .expect_err("full trace on pre-rename artifact must be refused");
+        assert!(
+            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`"),
+            "unexpected full-trace pre-rename error: {err}"
+        );
+
+        // 2. Stale package digest artifact (older package revision) also gives the
+        //    clear re-import message.
+        let stale_digest = dir.join("stale_digest.zt");
+        let stamp_old =
+            Stamp::of("cuda", &dep.name).with_package(dep.package.name(), "0000000000000000");
+        emit::write(
+            &stale_digest,
+            &stamp_old,
+            &BTreeMap::new(),
+            4096,
+            &[Object::leaf("unrelated", vec![32], Leaf::BF16, &bytes)],
+            |o, p, _| panic!("{o}/{p} is not streamed"),
+        )
+        .unwrap();
+        let err = repository()
+            .contract_for(&trace, &stale_digest)
+            .expect_err("stale-digest artifact must be refused");
+        assert!(
+            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`"),
+            "unexpected stale-digest error: {err}"
+        );
+
+        // 3. Matching digest with an unrelated missing plane keeps the standard error.
+        let corrupt = dir.join("corrupt.zt");
+        emit::write(
+            &corrupt,
+            &stamp_same,
+            &BTreeMap::new(),
+            4096,
+            &[Object::leaf("unrelated", vec![32], Leaf::BF16, &bytes)],
+            |o, p, _| panic!("{o}/{p} is not streamed"),
+        )
+        .unwrap();
+        let err = repository()
+            .contract_for(&trace, &corrupt)
+            .expect_err("corrupt artifact must be refused");
+        assert!(
+            !err.contains("older layout"),
+            "corrupt artifact with current digest must not be misclassified as older layout: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

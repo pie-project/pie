@@ -1,0 +1,72 @@
+[package]
+name = "backend-vulkan"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "The Vulkan engine's dispatch layer: a Run that resolves plan ids to device handles and answers every Dispatch* trait by calling kernels-slang entries through dyn Encode."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "backend_vulkan"
+path = "src/lib.rs"
+
+[dependencies]
+memmap2 = "0.9"
+
+toml = "1.1"
+
+poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+
+engine = { path = "../engine" }
+comm = { path = "../comm" }
+backend-gpu = { path = "../backend-gpu" }
+
+poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
+profile = { package = "pie-profile", path = "../profile" }
+
+eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
+
+eta-exec = { path = "../eta-exec" }
+
+eta-compiler = { path = "../eta-compiler" }
+checkpoint = { path = "../checkpoint" }
+poem = { package = "pie-poem", path = "../poem" }
+ztensor-compat = { workspace = true }
+
+libc = "0.2"
+
+tracing = "0.1"
+
+naga = { version = "30", default-features = false, features = [
+    "wgsl-in",
+    "spv-out",
+], optional = true }
+ash = { version = "0.38", default-features = false, features = [
+    "loaded",
+    "std",
+], optional = true }
+
+[dev-dependencies]
+backend-vulkan = { path = ".", features = ["test-limits"] }
+eta-compiler = { path = "../eta-compiler", features = ["contract"] }
+# The CPU oracle the score capture is held against.
+backend-cpu = { path = "../backend-cpu" }
+shard = { path = "../shard" }
+ztensor = { workspace = true }
+
+[features]
+default = []
+# A test's device that binds less (`DeviceBoot::max_buffer`): test builds only.
+test-limits = []
+vulkan = [
+    "dep:ash",
+    "dep:naga",
+    "backend-gpu/spirv",
+    "backend-gpu/probe",
+]
+
+[lints]
+workspace = true

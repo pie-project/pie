@@ -7,5 +7,5 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-plex = { path = "../../../plex-sdk" }
+policy = { path = "../../../policy" }
 cluster-defaults = { path = "../cluster-defaults" }

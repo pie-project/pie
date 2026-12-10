@@ -1,0 +1,262 @@
+# Vision Transformer / ViT (`google/vit-base-patch16-224`,
+# `google/vit-large-patch16-224`, `google/vit-huge-patch14-224`):
+# Dosovitskiy et al. (2020) pre-LayerNorm Vision Transformer with Conv2d patch
+# stem, CLS token, learned 1D positional embeddings, bidirectional exact-GELU
+# encoder, and 1000-class ImageNet linear classification head.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/reads.poem", "flattened")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["</s>"]])
+
+SPECS = [
+    spec(
+        "vit-base-patch16-224",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "vit",
+        layers = 12,
+        vocab = 0,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        patch = 16,
+        image_size = 224,
+        grid_side = 14,
+        num_classes = 1000,
+        eps = 1e-12,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "vit-large-patch16-224",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "vit",
+        layers = 24,
+        vocab = 0,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 16,
+        image_size = 224,
+        grid_side = 14,
+        num_classes = 1000,
+        eps = 1e-12,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "vit-huge-patch14-224",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "vit",
+        layers = 32,
+        vocab = 0,
+        hidden = 1280,
+        heads = 16,
+        head_dim = 80,
+        inter = 5120,
+        patch = 14,
+        image_size = 224,
+        grid_side = 16,
+        num_classes = 1000,
+        eps = 1e-12,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "vit-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "vit",
+        layers = 2,
+        vocab = 0,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        patch = 16,
+        image_size = 128,
+        grid_side = 8,
+        num_classes = 1000,
+        eps = 1e-12,
+    ),
+]
+
+# Submodules: Conv2d patch projection stem (Voxel), pre-LN exact-GELU ViT
+# encoder block, and CLS + 1D positional embedding encoder with classifier head.
+
+def patch_stem(c):
+    shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
+    s = struct(
+        proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        y, grid = s.proj(x, grid, shape_p)
+        output("patches", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def vit_layer(c, proj, dense_dt):
+    dim = c.hidden
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(dim, dense_dt, eps = c.eps),
+        q = linear(dim, dim, proj, bias = True),
+        k = linear(dim, dim, proj, bias = True),
+        v = linear(dim, dim, proj, bias = True),
+        o = linear(dim, dim, proj, bias = True),
+        norm2 = layernorm(dim, dense_dt, eps = c.eps),
+        fc1 = linear(dim, c.inter, proj, bias = True),
+        fc2 = linear(c.inter, dim, proj, bias = True),
+    )
+
+    def forward(s, y, g):
+        n = s.norm1(y)
+        q, k, v = s.q(n), s.k(n), s.v(n)
+        a = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            unmasked(),
+        )
+        a = ops.gather.unpack_rows(a, g.perm)
+        y = residual_add(s.o(a), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def vit_encoder(c, n_layers, proj, dense_dt):
+    max_pos = 1 + c.grid_side * c.grid_side
+    s = struct(
+        cls_token = weight([c.hidden], dense_dt),
+        pos_embed = weight([max_pos, c.hidden], dense_dt),
+        layers = [vit_layer(c, proj, dense_dt) for _ in range(n_layers)],
+        layernorm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        classifier = linear(c.hidden, c.num_classes, dense_dt, bias = True),
+    )
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        y = arm.input("patches", dense_dt, "row", c.hidden)
+        pos = arm.positions()
+        is_cls = ops.gather.reshape(pos.cast(dtype.f32).eq(0.0), [1])
+        pos_row = ops.gather.embed(pos, s.pos_embed, max_pos)
+        cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
+        y = residual_add(pos_row, is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype))
+        for layer in s.layers:
+            y = layer(y, g)
+        h = s.layernorm(y)
+        cls = ops.gather.rows(h, arm.readout_rows())
+        output("embeddings", cls)
+        output("logits", s.classifier(cls))
+        return cls
+
+    return module(s, forward)
+
+# Root model: Vision Transformer (voxel `stem` reading before token `encode`).
+
+def model(c, deploy):
+    if c.heads * c.head_dim != c.hidden:
+        fail("ViT: heads * head_dim must equal hidden")
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    n_layers = deploy.layers or c.layers
+    s = struct(
+        stem = patch_stem(c),
+        encoder = vit_encoder(c, n_layers, proj, dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["stem", "encode"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.stem(reading("stem"))
+        s.encoder(reading("encode"))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face `ViTForImageClassification`
+# (`vit.embeddings.*`, `vit.encoder.layer.{l}.*`, `vit.layernorm.*`,
+# `classifier.*`).
+
+def checkpoints(m):
+    c = m.spec
+    max_pos = 1 + c.grid_side * c.grid_side
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read(reads, m):
+        p = "vit." if has("vit.embeddings.cls_token") else ""
+        pw = p + "embeddings.patch_embeddings.projection.weight"
+        reads.read_expr(m.stem.proj.w, src(pw).transmute(m.stem.proj.w.shape, stored(pw)))
+        reads.read(m.stem.proj.bias, p + "embeddings.patch_embeddings.projection.bias")
+
+        enc = m.encoder
+        reads.read_expr(enc.cls_token, flattened(p + "embeddings.cls_token", [c.hidden]))
+        reads.read_expr(enc.pos_embed, flattened(p + "embeddings.position_embeddings", [max_pos, c.hidden]))
+        for l, w in enumerate(enc.layers):
+            n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
+            read_ln(reads, w.norm1, n("layernorm_before"))
+            read_b(reads, w.q, n("attention.attention.query"))
+            read_b(reads, w.k, n("attention.attention.key"))
+            read_b(reads, w.v, n("attention.attention.value"))
+            read_b(reads, w.o, n("attention.output.dense"))
+            read_ln(reads, w.norm2, n("layernorm_after"))
+            read_b(reads, w.fc1, n("intermediate.dense"))
+            read_b(reads, w.fc2, n("output.dense"))
+        read_ln(reads, enc.layernorm, p + "layernorm")
+        read_b(reads, enc.classifier, "classifier")
+
+    def matches(chk):
+        p = "vit." if has("vit.embeddings.cls_token") else ""
+        return (
+            has(p + "embeddings.patch_embeddings.projection.weight")
+            and has(p + "encoder.layer.0.layernorm_before.weight")
+            and has(p + "encoder.layer.0.intermediate.dense.weight")
+            and has(p + "layernorm.weight")
+            and has("classifier.weight")
+        )
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = matches,
+            states = {
+                "hidden_size": c.hidden,
+                "num_hidden_layers": len(m.encoder.layers),
+                "num_attention_heads": c.heads,
+                "intermediate_size": c.inter,
+                "patch_size": c.patch,
+                "image_size": c.image_size,
+                "layer_norm_eps": c.eps,
+            },
+            extra = read,
+        ),
+    ]

@@ -4,7 +4,6 @@ use poem_ir::ops::Elemwise;
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Platform, RuntimeInput, Trace, Ty, ValueDecl, ValueId,
 };
-use poem_ir::{NormAxis, NormWeight};
 
 const WIDTH: u64 = 8;
 
@@ -38,13 +37,17 @@ impl Build {
                     name: "state".to_string(),
                     slab: vec![1],
                     dtype: Dtype::Bf16,
-                    shard: poem_ir::Shard::Replicated,
+                    shard: poem_ir::Split::Replicated,
                 }],
                 values: Vec::new(),
                 nodes: Vec::new(),
                 outputs: Vec::new(),
                 drafter: None,
                 inputs: Vec::new(),
+                covers: Vec::new(),
+                cover_hints: Vec::new(),
+                banks: Vec::new(),
+                ragged_axes: Vec::new(),
             },
         }
     }
@@ -62,16 +65,8 @@ impl Build {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), ty);
         self.trace.nodes.push(Node {
-            op: Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
+            op: Elemwise::Cast { x, y }.into(),
             guard,
-            layer: None,
         });
         y
     }
@@ -84,7 +79,6 @@ impl Build {
         self.trace.outputs.push(poem_ir::Output {
             name: "logits".to_string(),
             value: v,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });

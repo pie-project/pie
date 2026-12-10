@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ordered::OrderedPermit;
@@ -45,8 +45,8 @@ pub struct ProcessCtx {
     /// Handed to each KV working set it makes: see [`crate::planner::Departure`].
     departure: Option<Arc<crate::planner::Departure>>,
     prewarm_permit: Option<OrderedPermit>,
-    props: client_api::Props,
-    files: Arc<client_api::Files>,
+    props: client::Props,
+    files: Arc<client::Files>,
     /// What this launch was lent, and what it has given back.
     handles: Option<crate::handle::Bag>,
     bind_admitted: bool,
@@ -54,6 +54,7 @@ pub struct ProcessCtx {
     execution_admitted: bool,
     admission_wait_us: u64,
     residency_flag: Option<Arc<AtomicBool>>,
+    client_id_slot: Option<Arc<AtomicU64>>,
     limits: wasmtime::StoreLimits,
     /// Prompt tokens this process's fires found cached and mapped in.
     cached_tokens: u64,
@@ -262,7 +263,7 @@ impl ProcessCtx {
             },
             departure: crate::planner::planner_of(id).and_then(|planner| planner.departure(id)),
             prewarm_permit: None,
-            props: client_api::Props::new(),
+            props: client::Props::new(),
             files: Arc::default(),
             handles: None,
             bind_admitted: false,
@@ -270,6 +271,7 @@ impl ProcessCtx {
             execution_admitted: false,
             admission_wait_us: 0,
             residency_flag: None,
+            client_id_slot: super::client_id_slot(id),
             cached_tokens: 0,
             keying: None,
             live: Some(super::teardown::Live::new()),
@@ -313,11 +315,23 @@ impl ProcessCtx {
         }
     }
 
+    /// Lock-free read of the process's currently attached [`crate::server::ClientId`],
+    /// avoiding a per-token `SERVICES` actor `oneshot` round-trip. Returns `None`
+    /// only when no process service slot is registered (e.g., standalone unit tests).
+    pub(crate) fn client_id_fast(&mut self) -> Option<Option<crate::server::ClientId>> {
+        if self.client_id_slot.is_none() {
+            self.client_id_slot = super::client_id_slot(self.id);
+        }
+        self.client_id_slot
+            .as_ref()
+            .map(|slot| super::decode_client_id(slot.load(Ordering::Acquire)))
+    }
+
     pub(crate) fn install_prewarm_permit(&mut self, permit: Option<OrderedPermit>) {
         self.prewarm_permit = permit;
     }
 
-    pub(crate) fn props(&self) -> &client_api::Props {
+    pub(crate) fn props(&self) -> &client::Props {
         &self.props
     }
 
@@ -333,7 +347,7 @@ impl ProcessCtx {
         self.handles.as_mut()
     }
 
-    pub(crate) fn set_files(&mut self, files: Arc<client_api::Files>) {
+    pub(crate) fn set_files(&mut self, files: Arc<client::Files>) {
         self.files = files;
     }
 
@@ -345,7 +359,7 @@ impl ProcessCtx {
         self.keying.as_ref()
     }
 
-    pub(crate) fn set_props(&mut self, props: client_api::Props) {
+    pub(crate) fn set_props(&mut self, props: client::Props) {
         self.props = props;
     }
 

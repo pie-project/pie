@@ -896,7 +896,7 @@ fn a_head_boundary_shard_is_one_contiguous_run() {
 fn a_coalesced_row_shard_bank_stays_internal_and_keeps_the_members_scales() {
     // sixteen same-shape bf16 planes cut on axis 0 are coalesced into one
     // `__pie.row_shard_bank.N` at tp>1; the bank is the compiler's staging
-    // buffer and no plan names it, so it must stay internal (engine-cuda's
+    // buffer and no plan names it, so it must stay internal (backend-cuda's
     // sink refused the published name on the GLM mini), and a member that
     // carried `scaling(...)` must still carry it afterwards
     const N: usize = 16;

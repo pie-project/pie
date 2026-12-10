@@ -34,7 +34,7 @@ impl crate::pipeline::fire::FireContext for ProcessCtx {
 
     fn max_tokens(&self) -> Option<u64> {
         self.props()
-            .get(client_api::props::MAX_TOKENS)
+            .get(client::props::MAX_TOKENS)
             .and_then(serde_json::Value::as_u64)
     }
 

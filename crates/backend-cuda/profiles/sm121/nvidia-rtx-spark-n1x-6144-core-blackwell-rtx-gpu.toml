@@ -1,0 +1,11 @@
+api = 1
+
+[target]
+device = "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)"
+
+# pie tune (quick) on this device, Windows ARM64, qwen3-0.6b bf16: rows_vec timed
+# +0.0% end to end (speed-neutral); kept on because with it off the 2-process
+# TP=2 teacher-forced logits drift past tests/single_gpu_overlay_graph_gate.rs
+# (mean 0.0201 / max 0.0389 vs 0.0178 / 0.0294 with it on).
+[kernel]
+elemwise.rows_vec = true  # tune: +0.0% speed on this box; enables TP=2 logits gate

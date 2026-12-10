@@ -1,0 +1,812 @@
+# Metal Linear Kernel Manifest (`kernels/metal/linear/linear.poem`).
+# Composes Metal GEMM (`blas_gemm`) + real MSL epilogues aligned 1:1 with `[[buffer(0..N-1)]]`.
+
+# The rows a call runs over: a routed value (an expert select's k rows a
+# token) holds `fan` rows a token.
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "moe_bias_sum", "moe_sigmoid_gate_add")
+
+W = 64
+
+def _pat_matmul_softcap(p):
+    y = ops.linear.lm_head(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    scaled = ops.elemwise.scale(p.f32("inv_cap"), y)
+    p.name("scaled", scaled)
+    t = ops.elemwise.tanh(scaled)
+    p.name("tanh", t)
+    y_out = ops.elemwise.scale(p.f32("cap"), t)
+    p.export("y_out", y_out)
+
+def _pat_matmul_bias(p):
+    y = ops.linear.matmul(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    y_out = add_bias(p.weight("bias", [W]), y)
+    p.export("y_out", y_out)
+
+def _pat_lora_shrink_expand(scaled, residual, flip_add):
+    def trace(p):
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        bank_a = p.adapter_weight("bank_a", [W, W])
+        bank_b = p.adapter_weight("bank_b", [W, W])
+        h = ops.linear.matmul(x, bank_a)
+        p.name("h", h)
+        delta = ops.linear.matmul(h, bank_b)
+        p.name("delta", delta)
+        if scaled:
+            delta = ops.elemwise.scale(p.f32("scaling"), delta)
+            p.name("scaled", delta)
+        if residual:
+            y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)
+        else:
+            y_out = ops.elemwise.add(y, delta) if flip_add else ops.elemwise.add(delta, y)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_moe_sigmoid_gate_add(gate_w):
+    def trace(p):
+        y = moe_sigmoid_gate_add(
+            p.rows("routed", W), p.rows("shared", W), p.rows("gate", gate_w)
+        )
+        p.export("y", y)
+    return trace
+
+def _pat_moe_bias_sum(p):
+    p.free("vocab")
+    x = p.rows("x", W)
+    bias = p.weight("bias", [W, W])
+    routes = p.tensor("routes", ["tokens", W], dtype.i32)
+    weights = p.tensor("weights", ["tokens", W], dtype.f32)
+    p.export("y", moe_bias_sum(x, bias, routes, weights))
+
+pattern_def(
+    symbol = "fused.matmul_bias",
+    patterns = [_pat_matmul_bias],
+    ins = ["act", "w", "bias"],
+    outs = ["y_out"],
+    attrs = ["quant"],
+    priority = 440,
+)
+
+pattern_def(
+    symbol = "fused.matmul_softcap",
+    patterns = [_pat_matmul_softcap],
+    ins = ["act", "w"],
+    outs = ["y_out"],
+    attrs = ["cap", "quant"],
+    priority = 540,
+)
+
+pattern_def(
+    symbol = "fused.moe_sigmoid_gate_add",
+    patterns = [_pat_moe_sigmoid_gate_add(1), _pat_moe_sigmoid_gate_add(W)],
+    ins = ["routed", "shared", "gate"],
+    outs = ["y"],
+    attrs = ["scalar_gate"],
+    priority = 65,
+)
+
+pattern_def(
+    symbol = "fused.moe_bias_sum",
+    patterns = [_pat_moe_bias_sum],
+    ins = ["x", "bias", "routes", "weights"],
+    outs = ["y"],
+    priority = 50,
+)
+
+pattern_def(
+    symbol = "fused.lora_shrink_expand",
+    patterns = [
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = True),
+    ],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    priority = 620,
+)
+
+def _rows(call):
+    return call.bucket_rows * call.fan
+
+def _tg(width):
+    return 128 if width <= 512 else 256
+
+# The widest threadgroup, at most 256, that divides `n`: a kernel of one
+# thread per element bounds no index, so its lanes are exactly `n`.
+def _div_tg(n):
+    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
+        if n % t == 0:
+            return t
+    return 1
+
+def _metal_matmul_bias_bf16(call, dev):
+    if call.attr("quant") != None or call.dtype("w") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
+        return None
+    m = _rows(call)
+    k = call.cols("act")
+    n = call.cols("y_out")
+    if m <= 0 or n <= 0 or k <= 0:
+        return None
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        launch(
+            source = "../elemwise/pointwise.metal",
+            entry = "add_bias_bfloat16",
+            # A thread per column (x) of each row (y), no bound on the column.
+            grid = [n // _div_tg(n), m, 1],
+            block = [_div_tg(n), 1, 1],
+            args = [OUT("y_out"), IN("bias", offset = False), n],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_bias",
+    target = "metal",
+    stage = "post_chain",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_bias_bf16)],
+)
+
+def _metal_matmul_softcap_bf16(call, dev):
+    if call.attr("quant") != None or call.dtype("w") != dtype.bf16:
+        return None
+    m = _rows(call)
+    k = call.cols("act")
+    n = call.cols("y_out")
+    if m <= 0 or n <= 0 or k <= 0:
+        return None
+    cap = call.attr("cap", 30.0)
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        # A thread a logit, unbounded: exactly `m * n` lanes.
+        launch(
+            source = "../attn/logit_softcap.metal",
+            entry = "logit_softcap_bfloat16",
+            # A thread per element, flat, no bound.
+            grid = [m * n // _div_tg(n), 1, 1],
+            block = [_div_tg(n), 1, 1],
+            args = [OUT("y_out"), OUT("y_out"), cap],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_softcap",
+    target = "metal",
+    stage = "post_chain",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_softcap_bf16)],
+)
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops (Step 7): linear.{rel_bias,moe_combine,group_routes}
+# ---------------------------------------------------------------------------
+
+# P1. linear.rel_bias
+def _metal_rel_bias(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.f32:
+        return None
+    heads = call.attr("heads", 0)
+    d_rel = call.attr("d_rel", 0)
+    extent = call.attr("extent", 0)
+    rows = call.rows("x")
+    if rows <= 0 or heads <= 0 or d_rel <= 0 or extent <= 0:
+        return None
+    if call.cols("x") != heads * d_rel or call.cols("y") != heads * extent or call.rows("y") != rows:
+        return None
+    tg = min(256, extent)
+    return launch(
+        source = "rel_bias.metal",
+        entry = "rel_bias_bfloat16",
+        grid = [(extent + tg - 1) // tg, heads, rows],
+        block = [tg, 1, 1],
+        args = [IN("x"), IN("w"), OUT("y"), heads, d_rel, extent],
+    )
+
+kernel(
+    "linear.rel_bias",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "w"],
+    outs = ["y"],
+    attrs = ["heads", "d_rel", "extent"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_rel_bias),
+    ],
+)
+
+# P2. linear.moe_combine
+def _metal_moe_combine(call, dev):
+    if call.has("shared"):
+        return None
+    if call.dtype("routed") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("weights") != dtype.f32:
+        return None
+    y_rows = call.rows("y")
+    routed_rows = call.rows("routed")
+    width = call.cols("y")
+    if y_rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % y_rows != 0:
+        return None
+    top_k = routed_rows // y_rows
+    if call.cols("routed") != width or call.rows("weights") != y_rows or call.cols("weights") != top_k:
+        return None
+    tg = _div_tg(width)
+    return launch(
+        source = "moe/route.metal",
+        entry = "expert_combine",
+        grid = [width // tg, y_rows, 1],
+        block = [tg, 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("y"), width, top_k],
+    )
+
+kernel(
+    "linear.weighted_sum",
+    target = "metal",
+    stage = "pre",
+    ins = ["routed", "weights", "shared"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _metal_moe_combine),
+    ],
+)
+
+# P3. linear.group_routes
+def _metal_group_routes(call, dev):
+    if call.dtype("routes") != dtype.i32:
+        return None
+    groups = call.attr("groups", 0)
+    rows = call.rows("routes")
+    if groups <= 0 or rows <= 0 or call.cols("routes") != groups:
+        return None
+    tg = min(256, groups)
+    return launch(
+        source = "moe/route.metal",
+        entry = "group_routes",
+        grid = [(groups + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [OUT("routes"), groups],
+    )
+
+kernel(
+    "linear.group_routes",
+    target = "metal",
+    stage = "pre",
+    ins = [],
+    outs = ["routes"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"routes.dtype": dtype.i32}, configure = _metal_group_routes),
+    ],
+)
+
+# F1. fused.moe_sigmoid_gate_add (`shared_expert_combine` in `moe/route.metal`)
+def _metal_moe_sigmoid_gate_add(call, dev):
+    if call.dtype("routed") != dtype.bf16 or call.dtype("shared") != dtype.bf16 or call.dtype("gate") != dtype.bf16:
+        return None
+    if call.dtype("y") != dtype.bf16:
+        return None
+    rows = _rows(call)
+    width = call.cols("routed")
+    if rows <= 0 or width <= 0 or call.cols("shared") != width or call.cols("y") != width:
+        return None
+    if call.cols("gate") != 1:
+        return None
+    tg = min(256, width)
+    return launch(
+        source = "moe/route.metal",
+        entry = "shared_expert_combine",
+        grid = [(width + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), width],
+    )
+
+kernel(
+    "fused.moe_sigmoid_gate_add",
+    target = "metal",
+    stage = "pre",
+    ins = ["routed", "shared", "gate"],
+    outs = ["y"],
+    attrs = ["scalar_gate"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _metal_moe_sigmoid_gate_add),
+    ],
+)
+
+# F2. fused.moe_bias_sum (`expert_bias_combine` in `moe/route.metal`)
+def _metal_moe_bias_sum(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("bias") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    if call.has("routes"):
+        if call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+            return None
+        top_k = call.cols("routes")
+    else:
+        top_k = call.attr("top_k", 2)
+    rows = _rows(call)
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or top_k <= 0:
+        return None
+    if call.cols("x") != width or call.cols("bias") != width:
+        return None
+    tg = min(256, width)
+    return launch(
+        source = "moe/route.metal",
+        entry = "expert_bias_combine",
+        grid = [(width + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [IN("x"), IN("bias", offset = False), IN("routes"), IN("weights"), OUT("y"), width, top_k],
+    )
+
+kernel(
+    "fused.moe_bias_sum",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "bias", "routes", "weights"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_moe_bias_sum),
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops (B1b): linear.{moe_route,lora_correct,matmul}
+# ---------------------------------------------------------------------------
+
+def _router_lanes(experts):
+    return ((min(experts, 1024) + 31) // 32) * 32
+
+# P4. linear.moe_route (all 6 score kinds in `moe/route.metal`)
+def _metal_moe_route(call, dev):
+    score_kind = call.attr("score_kind", "softmax")
+    experts = call.attr("experts", 0)
+    top_k = call.attr("top_k", 0)
+    renormalize = 1 if call.attr("renormalize", False) else 0
+    scaling = call.attr("scaling", 1.0)
+    sink = call.attr("sink", 0)
+    vocab = call.attr("vocab", 0)
+    dt = call.dtype("logits")
+    rows = call.rows("logits")
+    if rows <= 0 or top_k <= 0 or call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    if call.rows("routes") != rows or call.rows("weights") != rows:
+        return None
+
+    if score_kind == "hash":
+        if dt != dtype.bf16 or not call.has("ids") or not call.has("table"):
+            return None
+        if call.dtype("table") != dtype.i64 or call.cols("table") != top_k:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k or vocab <= 0:
+            return None
+        logit_experts = call.cols("logits")
+        if logit_experts <= 0:
+            return None
+        tg = min(256, rows)
+        return launch(
+            source = "moe/route.metal",
+            entry = "hash_route_gather",
+            grid = [(rows + tg - 1) // tg, 1, 1],
+            block = [tg, 1, 1],
+            args = [
+                IN("ids"),
+                IN("table", offset = False),
+                IN("logits"),
+                OUT("routes"),
+                OUT("weights"),
+                vocab,
+                logit_experts,
+                top_k,
+                renormalize,
+                scaling,
+                rows,
+            ],
+        )
+
+    if experts <= 0 or experts > 1024 or top_k > 32:
+        return None
+    lanes = _router_lanes(experts)
+
+    if score_kind == "sigmoid_sink":
+        if dt != dtype.bf16 or call.cols("logits") != experts + sink:
+            return None
+        if call.cols("routes") != top_k + sink or call.cols("weights") != top_k + sink:
+            return None
+        has_bias = call.has("bias")
+        has_scale = call.has("scale")
+        if has_bias and call.dtype("bias") != dtype.f32:
+            return None
+        if has_scale and call.dtype("scale") != dtype.f32:
+            return None
+        return launch(
+            source = "moe/route.metal",
+            entry = "router_topk_sigmoid_sink",
+            grid = [1, rows, 1],
+            block = [lanes, 1, 1],
+            args = [
+                IN("logits"),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                IN("scale", offset = False) if has_scale else NULL_PTR,
+                OUT("routes"),
+                OUT("weights"),
+                experts,
+                top_k,
+                sink,
+                scaling,
+                1 if has_bias else 0,
+                1 if has_scale else 0,
+            ],
+        )
+
+    if call.cols("logits") != experts or call.cols("routes") != top_k or call.cols("weights") != top_k:
+        return None
+
+    if score_kind == "softmax":
+        if dt != dtype.bf16:
+            return None
+        if call.has("scale"):
+            if call.dtype("scale") != dtype.bf16 or call.rows("scale") * call.cols("scale") != experts:
+                return None
+            return launch(
+                source = "moe/route.metal",
+                entry = "router_topk_scaled_f32w_bfloat16",
+                grid = [1, rows, 1],
+                block = [lanes, 1, 1],
+                args = [
+                    IN("logits"),
+                    OUT("routes"),
+                    OUT("weights"),
+                    IN("scale", offset = False),
+                    experts,
+                    top_k,
+                    0,
+                    experts,
+                ],
+            )
+        return launch(
+            source = "moe/route.metal",
+            entry = "router_topk_f32w_bfloat16",
+            grid = [1, rows, 1],
+            block = [lanes, 1, 1],
+            args = [
+                IN("logits"),
+                OUT("routes"),
+                OUT("weights"),
+                NULL_PTR,
+                experts,
+                top_k,
+                0,
+                experts,
+            ],
+        )
+
+    if score_kind == "sigmoid":
+        if call.has("bias"):
+            if call.dtype("bias") != dtype.f32:
+                return None
+            if dt == dtype.bf16:
+                entry = "router_topk_sigmoid_biased"
+            elif dt == dtype.f32:
+                entry = "router_topk_sigmoid_biased_float32"
+            else:
+                return None
+            return launch(
+                source = "moe/route.metal",
+                entry = entry,
+                grid = [1, rows, 1],
+                block = [lanes, 1, 1],
+                args = [
+                    IN("logits"),
+                    IN("bias", offset = False),
+                    OUT("routes"),
+                    OUT("weights"),
+                    experts,
+                    top_k,
+                    renormalize,
+                    scaling,
+                ],
+            )
+        if dt != dtype.bf16:
+            return None
+        return launch(
+            source = "moe/route.metal",
+            entry = "router_topk_sigmoid",
+            grid = [1, rows, 1],
+            block = [lanes, 1, 1],
+            args = [
+                IN("logits"),
+                OUT("routes"),
+                OUT("weights"),
+                experts,
+                top_k,
+                renormalize,
+                scaling,
+            ],
+        )
+
+    if score_kind == "sqrt_softplus":
+        if dt != dtype.bf16 or not call.has("bias") or call.dtype("bias") != dtype.f32:
+            return None
+        return launch(
+            source = "moe/route.metal",
+            entry = "router_topk_sqrt_softplus",
+            grid = [1, rows, 1],
+            block = [lanes, 1, 1],
+            args = [
+                IN("logits"),
+                IN("bias", offset = False),
+                OUT("routes"),
+                OUT("weights"),
+                experts,
+                top_k,
+                renormalize,
+                scaling,
+            ],
+        )
+
+    if score_kind == "predict":
+        if dt != dtype.bf16 or not call.has("bias") or call.dtype("bias") != dtype.f32:
+            return None
+        return launch(
+            source = "moe/route.metal",
+            entry = "router_predict_sqrt_softplus",
+            grid = [1, rows, 1],
+            block = [lanes, 1, 1],
+            args = [
+                IN("logits"),
+                IN("bias", offset = False),
+                OUT("routes"),
+                OUT("weights"),
+                experts,
+                top_k,
+                0,
+                1.0,
+            ],
+        )
+
+    return None
+
+kernel(
+    "linear.moe_route",
+    target = "metal",
+    stage = "pre",
+    ins = ["logits", "bias", "scale", "ids", "table"],
+    outs = ["routes", "weights"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab"],
+    variants = [
+        variant(when = {"logits.dtype": dtype.bf16}, configure = _metal_moe_route),
+        variant(when = {"logits.dtype": dtype.f32}, configure = _metal_moe_route),
+    ],
+)
+
+# P5. fused.lora_shrink_expand (`linear/lora.metal`)
+def _metal_lora_shrink_expand(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "lora_correct_bf16"
+    elif dt == dtype.f16:
+        entry = "lora_correct_f16"
+    elif dt == dtype.f32:
+        entry = "lora_correct_f32"
+    else:
+        return None
+    if call.dtype("routes") != dtype.i32 or call.dtype("y") != dt or call.dtype("y_out") != dt:
+        return None
+    rows = call.rows("x")
+    in_w = call.cols("x")
+    out_w = call.cols("y_out")
+    if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y") != rows or call.cols("y") != out_w or call.rows("y_out") != rows or call.rows("routes") != rows or call.cols("routes") != 1:
+        return None
+    rank = call.rows("bank_a")
+    if rank <= 0 or rank > 128 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
+        return None
+    scaling = call.attr("scaling", 1.0)
+    return launch(
+        source = "lora.metal",
+        entry = entry,
+        grid = [1, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("bank_a", offset = False),
+            IN("bank_b", offset = False),
+            IN("routes"),
+            IN("y"),
+            OUT("y_out"),
+            f32_val(scaling),
+            i32_val(in_w),
+            i32_val(out_w),
+            i32_val(rank),
+        ],
+    )
+
+kernel(
+    "fused.lora_shrink_expand",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_lora_shrink_expand),
+    ],
+)
+
+# P6. linear.matmul (dense hc_project / lane_gemm / gemv / gemm + quantized PTQ1_0 & affine QMV fast)
+def _metal_linear_matmul(call, dev):
+    m = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if m <= 0 or n <= 0 or k <= 0 or call.rows("act") != m:
+        return None
+    act_dt = call.dtype("act")
+    y_dt = call.dtype("y")
+    bank_bits = call.tuning("bank_bits", 0)
+    bank_codes_dt = call.tuning("bank_codes_dtype", "")
+
+    # 1. Quantized PTQ1_0 ternary decode-in-dot QMV
+    if bank_codes_dt == "ptq1_0":
+        if act_dt != dtype.bf16 or y_dt != dtype.bf16 or k % 128 != 0:
+            return None
+        return launch(
+            source = "qmv_ptq1_0.metal",
+            entry = "ptq1_0_qmv_bfloat16",
+            grid = [m, (n + 7) // 8, 1],
+            block = [32, 2, 1],
+            args = [
+                IN("w", offset = False),
+                IN("act"),
+                OUT("y"),
+                i32_val(k),
+                i32_val(n),
+            ],
+        )
+
+    # 2. Quantized affine single-pass QMV fast
+    if bank_bits > 0:
+        use_qmv_fast = call.attr("use_qmv_fast", False)
+        if not use_qmv_fast or act_dt != dtype.bf16 or y_dt != dtype.bf16:
+            return None
+        if not call.tuning("bank_affine", False):
+            return None
+        group = call.tuning("bank_group", 0)
+        ld = call.tuning("bank_ld", k)
+        if (group != 32 and group != 64 and group != 128) or (bank_bits != 2 and bank_bits != 4 and bank_bits != 8):
+            return None
+        if k % group != 0 or ld < k or ld % group != 0:
+            return None
+        return launch(
+            source = "qmv.metal",
+            entry = "affine_qmv_fast_bfloat16_gs_{}_b_{}".format(group, bank_bits),
+            grid = [m, (n + 7) // 8, 1],
+            block = [32, 2, 1],
+            args = [
+                IN("w", offset = False),
+                IN_AUX("w", 0),
+                IN_AUX("w", 1),
+                IN("act"),
+                OUT("y"),
+                i32_val(k),
+                i32_val(n),
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                i32_val(ld),
+            ],
+        )
+
+    # 3. Dense F32 activation: hc_project or lane_gemm
+    w_dt = call.dtype("w")
+    if act_dt == dtype.f32:
+        if w_dt == dtype.f32 and y_dt == dtype.f32:
+            w_rows = call.rows("w")
+            if w_rows == n and call.cols("w") == k:
+                for sc in [1, 2, 3, 4, 5, 6, 7, 8]:
+                    if w_rows == 2 * sc + sc * sc or w_rows == 2 * sc or w_rows == sc:
+                        return launch(
+                            source = "../elemwise/hc.metal",
+                            entry = "hc_project",
+                            grid = [m * w_rows, 1, 1],
+                            block = [256, 1, 1],
+                            args = [
+                                IN("act"),
+                                IN("w", offset = False),
+                                OUT("y"),
+                                i32_val(k),
+                                i32_val(w_rows),
+                            ],
+                        )
+        if w_dt == dtype.bf16 and y_dt == dtype.f32:
+            entry = "lane_gemm_f32_bf16_f32"
+        elif w_dt == dtype.bf16 and y_dt == dtype.bf16:
+            entry = "lane_gemm_f32_bf16_bf16"
+        elif w_dt == dtype.f32 and y_dt == dtype.f32:
+            entry = "lane_gemm_f32_f32_f32"
+        else:
+            return None
+        if call.rows("w") != n or call.cols("w") != k:
+            return None
+        return launch(
+            source = "lane_gemm.metal",
+            entry = entry,
+            grid = [(n + 7) // 8, m, 1],
+            block = [256, 1, 1],
+            args = [IN("act"), IN("w", offset = False), OUT("y"), m, n, k],
+        )
+
+    # 4. Dense BF16 activation (`gemm.metal`)
+    if act_dt != dtype.bf16 or w_dt != dtype.bf16:
+        return None
+    if call.attr("use_mpp", False):
+        return None
+    few_rows = call.attr("few_rows", False)
+    if y_dt == dtype.f32:
+        entry = "dense_gemv_t_ksplit_bfloat16_float32"
+        grid = [n, m, 1]
+        block = [128, 1, 1]
+    elif y_dt != dtype.bf16:
+        return None
+    elif m == 1 and n <= 1024:
+        entry = "dense_gemv_t_ksplit_bfloat16"
+        grid = [n, 1, 1]
+        block = [128, 1, 1]
+    elif m == 1:
+        entry = "dense_gemv_t_bfloat16"
+        grid = [(n + 3) // 4, 1, 1]
+        block = [128, 1, 1]
+    elif few_rows and m <= 8:
+        unroll = 2 if m <= 2 else (4 if m <= 4 else 8)
+        if n <= 1024:
+            entry = "dense_gemv_t_ksplit_rows{}_bfloat16".format(unroll)
+            grid = [n, 1, 1]
+            block = [128, 1, 1]
+        else:
+            entry = "dense_gemv_t_rows{}_bfloat16".format(unroll)
+            grid = [(n + 3) // 4, 1, 1]
+            block = [128, 1, 1]
+    elif m < 32:
+        entry = "dense_gemm_t_bfloat16_bm_8_bk_64_bn_32"
+        grid = [(n + 31) // 32, (m + 7) // 8, 1]
+        block = [32, 1, 2]
+    else:
+        entry = "dense_gemm_t_bfloat16_bm_32_bk_32_bn_32"
+        grid = [(n + 31) // 32, (m + 31) // 32, 1]
+        block = [32, 2, 2]
+    return launch(
+        source = "gemm.metal",
+        entry = entry,
+        grid = grid,
+        block = block,
+        args = [
+            IN("act"),
+            IN("w", offset = False),
+            OUT("y"),
+            i32_val(m),
+            i32_val(n),
+            i32_val(k),
+        ],
+    )
+
+kernel(
+    "linear.matmul",
+    target = "metal",
+    stage = "pre",
+    ins = ["act", "w"],
+    outs = ["y"],
+    attrs = ["logits", "few_rows", "use_mpp", "use_qmv_fast"],
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _metal_linear_matmul),
+        variant(when = {"act.dtype": dtype.f32}, configure = _metal_linear_matmul),
+    ],
+)
+

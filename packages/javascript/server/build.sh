@@ -14,8 +14,9 @@ profile="${1:-release}"
 shift || true
 case "$profile" in
   release) flag="--release"; dir=release ;;
+  dist) flag="--profile dist"; dir=dist ;;
   dev) flag=""; dir=debug ;;
-  *) echo "usage: $0 [release|dev] [cargo flags...]" >&2; exit 2 ;;
+  *) echo "usage: $0 [release|dist|dev] [cargo flags...]" >&2; exit 2 ;;
 esac
 
 echo "== addon ($profile)"

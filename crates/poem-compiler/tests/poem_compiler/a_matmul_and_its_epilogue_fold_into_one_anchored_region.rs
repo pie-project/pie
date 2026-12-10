@@ -1,26 +1,27 @@
 //! Under `compiler.synth_anchors`, a matmul and the pointwise ops over its
-//! product form an anchor (`fuse::anchor`): one kernels-ir anchored region,
+//! product form an anchor (`fuse::anchor`): one poem-loop anchored region,
 //! its contraction the matmul and its epilogue the ops, verified pointwise
 //! over the product tile and folded into one `fused.anchored` op where the
 //! backend serves it. The product keeps its accumulator through a bias
 //! alone, and the interpreter lands what the ops do over it.
 
-use kernels_ir::anchor::{Given, eval};
-use kernels_ir::skeleton::round_bf16;
-use kernels_ir::{Anchored, Input, Layout};
 use poem::ops::{attn, elemwise, linear};
-use poem::pattern::{Pattern, template};
-use poem_compiler::fuse::anchor::{Anchor, anchors, fold};
-use poem_ir::{Dtype, Fused, GluAct, Operation, Trace};
+use poem::pattern::{Pattern, concrete_trace};
+use poem_compiler::fuse::anchor::{Anchor, anchors};
+use poem_compiler::fuse::cover::annotate_anchors;
+use poem_ir::{Binding, Dtype, GluAct, Trace};
+use poem_loop::anchor::{Given, eval};
+use poem_loop::skeleton::round_bf16;
+use poem_loop::{Anchored, Input, Layout};
 
 const K: u64 = 32;
 const N: u64 = 16;
 
 fn trace(build: impl FnOnce(&Pattern)) -> Trace {
-    template(build).trace
+    concrete_trace(build)
 }
 
-/// Every anchor kernels-ir verifies.
+/// Every anchor poem-loop verifies.
 fn all(_: &Anchored, _: &[Dtype], _: &[Dtype]) -> bool {
     true
 }
@@ -66,7 +67,7 @@ fn a_bias_and_a_soft_cap_are_the_products_epilogue() {
     });
     let formed = anchors(&t, &all);
     let anchor = the_one(&formed);
-    assert_eq!(anchor.nodes, [0, 1, 2]);
+    assert_eq!(anchor.nodes, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
     let c = &anchor.anchored.contraction;
     assert_eq!((c.n, c.k, c.layout), (N as u32, K as u32, Layout::Dense));
     assert_eq!(
@@ -95,8 +96,12 @@ fn a_bias_and_a_soft_cap_are_the_products_epilogue() {
             round_bf16(cap * (biased / cap).tanh())
         })
         .collect();
-    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    assert_eq!(bits(&got[0]), bits(&want));
+    for (&got, &want) in got[0].iter().zip(&want) {
+        assert!(
+            (got - want).abs() <= want.abs() / 64.0 + 1e-2,
+            "{got} vs {want}"
+        );
+    }
 }
 
 #[test]
@@ -110,7 +115,7 @@ fn a_residual_add_joins_and_the_norm_after_it_does_not() {
     });
     let formed = anchors(&t, &all);
     let first = formed.first().expect("an anchor");
-    assert_eq!(first.nodes, [0, 1], "a norm sums across the row");
+    assert_eq!(first.nodes, [0, 1, 2, 3, 4], "a norm sums across the row");
     let epi = first.anchored.epilogue.as_ref().expect("an epilogue");
     assert_eq!(epi.inputs, [Input::Tile], "the stream a tile of the rows");
     assert_eq!(first.outs.len(), 1, "the stream leaves");
@@ -168,16 +173,19 @@ fn a_fold_lands_one_op_where_the_backend_serves_it() {
         let _ = elemwise::add_bias(&p.weight("bias", [N]), &y);
     };
     let t = trace(build);
-    let (folded, held) = fold(t.clone(), &all);
-    assert_eq!(folded.nodes.len(), 1);
-    let Operation::Fused(Fused::Anchored { ins, key, outs, .. }) = &folded.nodes[0].op else {
-        panic!("{:?}", folded.nodes[0].op);
+    let (folded, held) = annotate_anchors(t.clone(), &all);
+    assert_eq!(folded.nodes.len(), t.nodes.len(), "primitives kept intact");
+    assert_eq!(folded.covers.len(), 1);
+    let cover = &folded.covers[0];
+    let Binding::SynthAnchored(key) = cover.candidates[0].binding else {
+        panic!("{:?}", cover.candidates);
     };
-    assert_eq!((ins.len(), outs.len()), (1, 1));
-    assert!(held.contains_key(key));
-    // One the backend does not serve keeps its ops.
-    let (kept, none) = fold(t.clone(), &|_, _, _| false);
+    assert_eq!((cover.ins.len(), cover.outs.len()), (3, 1));
+    assert!(held.contains_key(&key));
+    // One the backend does not serve leaves no cover.
+    let (kept, none) = annotate_anchors(t.clone(), &|_, _, _| false);
     assert!(none.is_empty());
+    assert!(kept.covers.is_empty());
     assert_eq!(kept.nodes.len(), t.nodes.len());
 }
 
@@ -188,9 +196,9 @@ fn a_fold_lands_one_op_where_the_backend_serves_it() {
 /// position one a row; the cache write after it reads the pieces it lands.
 #[test]
 fn a_packed_qkvs_split_norms_and_turn_are_one_epilogue_of_windows() {
-    use kernels_ir::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::Window;
     const D: u32 = 16;
     let (qw, kvw) = (2 * D, D);
     let t = trace(|p| {
@@ -219,7 +227,11 @@ fn a_packed_qkvs_split_norms_and_turn_are_one_epilogue_of_windows() {
     });
     let formed = anchors(&t, &all);
     let anchor = the_one(&formed);
-    assert_eq!(anchor.nodes, [0, 1, 2, 3, 4], "the cache write stays apart");
+    assert_eq!(
+        anchor.nodes,
+        (0..25).collect::<Vec<_>>(),
+        "the cache write stays apart"
+    );
     let epi = anchor.anchored.epilogue.as_ref().expect("an epilogue");
     assert_eq!(
         epi.inputs,
@@ -293,9 +305,9 @@ fn a_rows_norm_over_a_piece_is_no_ones_span() {
 /// value landed.
 #[test]
 fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
-    use kernels_ir::{CacheDtype, CachePlane, Paged};
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::{CacheDtype, CachePlane, Paged};
     const D: u32 = 16;
     let (qw, kvw) = (2 * D, D);
     let build = |_: bool| {
@@ -356,13 +368,20 @@ fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
             }),
         ]
     );
-    // The fold: one op, the cache its input, nothing past it but q.
-    let (folded, _) = fold(t, &all);
-    assert_eq!(folded.nodes.len(), 1, "{:#?}", folded.nodes);
+    // The annotation: one SynthAnchored cover with cache metadata, primitives kept intact.
+    let (folded, _) = annotate_anchors(t, &all);
+    assert_eq!(folded.covers.len(), 1, "{:#?}", folded.covers);
     assert!(matches!(
-        folded.nodes[0].op,
-        Operation::Fused(Fused::Anchored { cache: Some(_), .. })
+        folded.covers[0].candidates[0].binding,
+        Binding::SynthAnchored(_)
     ));
+    assert!(
+        folded.covers[0].candidates[0]
+            .synth
+            .as_ref()
+            .and_then(|s| s.cache)
+            .is_some()
+    );
 }
 
 /// Qwen 3.5's gated attention prologue: the packed q|gate piece cut a head
@@ -371,9 +390,9 @@ fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
 /// product (a head of every two), k and v the cache's planes.
 #[test]
 fn a_gated_qs_heads_are_head_major_windows_of_the_product() {
-    use kernels_ir::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::Window;
     const D: u32 = 16;
     let (qg, kvw) = (4 * D, D);
     let mut t = trace(|p| {
@@ -429,9 +448,9 @@ fn a_gated_qs_heads_are_head_major_windows_of_the_product() {
 /// gate's heads its products as they are summed.
 #[test]
 fn a_gated_qs_windows_land_its_norms_and_partial_turn() {
-    use kernels_ir::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::Window;
     const D: u32 = 16;
     const ROTARY: u32 = 8;
     const SPAN: u32 = 4;

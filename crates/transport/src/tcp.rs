@@ -43,7 +43,17 @@ use tokio::sync::mpsc;
 const MAGIC: &[u8; 4] = b"PIEB";
 /// A put: pages to keep, by key.
 const PUT: &[u8; 4] = b"PIEP";
+/// An RDMA control-plane frame (metadata/descriptor exchange; KV bytes move out-of-band).
+const RDMA: &[u8; 4] = b"PIER";
 const VERSION: u32 = 6;
+/// Maximum JSON payload for a `PIER` RDMA control frame.
+const MAX_RDMA_CTRL_BYTES: usize = 16 << 20;
+/// Maximum opaque layout metadata attached to a `PIEB`/`PIEP` frame.
+const MAX_META_BYTES: usize = 16 << 20;
+/// Maximum UTF-8 error message read from a peer refusal.
+const MAX_ERR_BYTES: usize = 64 * 1024;
+/// Maximum total payload bytes accepted in one `PIEP` put frame.
+const MAX_PUT_BYTES: usize = 2 << 30;
 /// More keys than one sequence could hold is not a request.
 const MAX_KEYS: u32 = 1 << 20;
 /// More groups, spans a group or slots a page than a model's layers and
@@ -287,6 +297,62 @@ pub type Answer = Pin<Box<dyn Future<Output = Result<Stream, String>> + Send>>;
 
 pub type Taken = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
+/// Advertised NIXL / pinned-DRAM RDMA slab on a Pool server.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RdmaPoolInfo {
+    /// Base virtual address of the Pool's registered host-DRAM slab.
+    pub base_addr: u64,
+    /// Total byte length of the registered slab.
+    pub len: u64,
+    /// Serialized NIXL agent metadata (`NixlBackend::local_metadata()`).
+    pub agent_metadata: Vec<u8>,
+}
+
+/// Reserved pinned-DRAM page slots inside a Pool for a 1-sided RDMA `WRITE`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RdmaReservation {
+    pub reservation_id: u64,
+    pub base_addr: u64,
+    /// Byte offset from `base_addr` for each page in `keys[from..]`.
+    pub offsets: Vec<u64>,
+    pub agent_metadata: Vec<u8>,
+}
+
+/// Pinned-DRAM read lease for a 1-sided RDMA `READ` from a Pool.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RdmaReadLease {
+    pub lease_id: u64,
+    pub base_addr: u64,
+    pub page_bytes: u64,
+    /// Byte offset from `base_addr` for each page in `keys[from..]`.
+    pub offsets: Vec<u64>,
+    pub meta: Vec<u8>,
+    pub slots: Vec<Key>,
+    pub agent_metadata: Vec<u8>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+enum RdmaControlReq {
+    Info,
+    ReservePut {
+        keys: Vec<Key>,
+        from: u32,
+        page_bytes: u64,
+    },
+    CommitPut {
+        reservation_id: u64,
+        meta: Vec<u8>,
+        slots: Vec<Key>,
+    },
+    LocateGet {
+        keys: Vec<Key>,
+        from: u32,
+    },
+    ReleaseGet {
+        lease_id: u64,
+    },
+}
+
 /// What a worker serves: the bytes of pages `keys[from..]`; and, where it
 /// keeps what others send it, the run `keys` (from token 0) with its pages
 /// `keys[from..]` to keep.
@@ -296,6 +362,42 @@ pub trait Source: Send + Sync + 'static {
     fn write(&self, keys: Vec<Key>, from: u32, pages: Pages) -> Taken {
         let _ = (keys, from, pages);
         Box::pin(async { Err("this worker keeps no pages it is sent".to_string()) })
+    }
+
+    /// Advertises a registered pinned-DRAM RDMA slab when this source supports
+    /// direct Shard ↔ Pool RDMA transfers.
+    fn rdma_info(&self) -> Option<RdmaPoolInfo> {
+        None
+    }
+
+    fn rdma_reserve_put(
+        &self,
+        keys: Vec<Key>,
+        from: u32,
+        page_bytes: u64,
+    ) -> Result<RdmaReservation, String> {
+        let _ = (keys, from, page_bytes);
+        Err("RDMA is not enabled on this source".to_string())
+    }
+
+    fn rdma_commit_put(
+        &self,
+        reservation_id: u64,
+        meta: Vec<u8>,
+        slots: Vec<Key>,
+    ) -> Result<(), String> {
+        let _ = (reservation_id, meta, slots);
+        Err("RDMA is not enabled on this source".to_string())
+    }
+
+    fn rdma_locate_get(&self, keys: Vec<Key>, from: u32) -> Result<RdmaReadLease, String> {
+        let _ = (keys, from);
+        Err("RDMA is not enabled on this source".to_string())
+    }
+
+    fn rdma_release_get(&self, lease_id: u64) -> Result<(), String> {
+        let _ = lease_id;
+        Ok(())
     }
 }
 
@@ -400,8 +502,61 @@ async fn answer(mut stream: TcpStream, source: &dyn Source) -> std::io::Result<(
             Err(error) => return Err(error),
         }
         let put = &magic == PUT;
-        if !(put || &magic == MAGIC) || stream.read_u32_le().await? != VERSION {
+        let rdma = &magic == RDMA;
+        if !(put || rdma || &magic == MAGIC) || stream.read_u32_le().await? != VERSION {
             return Err(std::io::Error::other("not a bulk request"));
+        }
+        if rdma {
+            let len = stream.read_u32_le().await? as usize;
+            if len > MAX_RDMA_CTRL_BYTES {
+                return Err(std::io::Error::other("RDMA control frame too large"));
+            }
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await?;
+            let reply: Result<Vec<u8>, String> =
+                match serde_json::from_slice::<RdmaControlReq>(&body) {
+                    Ok(RdmaControlReq::Info) => match source.rdma_info() {
+                        Some(info) => serde_json::to_vec(&info).map_err(|e| e.to_string()),
+                        None => Err("RDMA is not enabled on this source".to_string()),
+                    },
+                    Ok(RdmaControlReq::ReservePut {
+                        keys,
+                        from,
+                        page_bytes,
+                    }) => source
+                        .rdma_reserve_put(keys, from, page_bytes)
+                        .and_then(|res| serde_json::to_vec(&res).map_err(|e| e.to_string())),
+                    Ok(RdmaControlReq::CommitPut {
+                        reservation_id,
+                        meta,
+                        slots,
+                    }) => source
+                        .rdma_commit_put(reservation_id, meta, slots)
+                        .map(|()| Vec::new()),
+                    Ok(RdmaControlReq::LocateGet { keys, from }) => source
+                        .rdma_locate_get(keys, from)
+                        .and_then(|lease| serde_json::to_vec(&lease).map_err(|e| e.to_string())),
+                    Ok(RdmaControlReq::ReleaseGet { lease_id }) => {
+                        source.rdma_release_get(lease_id).map(|()| Vec::new())
+                    }
+                    Err(e) => Err(format!("invalid RDMA control request: {e}")),
+                };
+            let mut out = Vec::new();
+            match reply {
+                Ok(payload) => {
+                    out.push(0);
+                    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&payload);
+                }
+                Err(why) => {
+                    out.push(1);
+                    out.extend_from_slice(&(why.len() as u32).to_le_bytes());
+                    out.extend_from_slice(why.as_bytes());
+                }
+            }
+            stream.write_all(&out).await?;
+            stream.flush().await?;
+            continue;
         }
         let n = stream.read_u32_le().await?;
         if n > MAX_KEYS {
@@ -416,11 +571,23 @@ async fn answer(mut stream: TcpStream, source: &dyn Source) -> std::io::Result<(
             let Some(count) = keys.len().checked_sub(from as usize) else {
                 return Err(std::io::Error::other("a put past its run"));
             };
-            let page_bytes = stream.read_u64_le().await? as usize;
-            let mut meta = vec![0u8; stream.read_u32_le().await? as usize];
+            let page_bytes_u64 = stream.read_u64_le().await?;
+            let page_bytes = usize::try_from(page_bytes_u64)
+                .map_err(|_| std::io::Error::other("page_bytes exceeds address space"))?;
+            let meta_len = stream.read_u32_le().await? as usize;
+            if meta_len > MAX_META_BYTES {
+                return Err(std::io::Error::other("put metadata exceeds maximum size"));
+            }
+            let mut meta = vec![0u8; meta_len];
             stream.read_exact(&mut meta).await?;
             let slots = read_slots(&mut stream, count).await?;
-            let mut data = vec![0u8; page_bytes * count];
+            let total_bytes = page_bytes
+                .checked_mul(count)
+                .ok_or_else(|| std::io::Error::other("put payload byte count overflow"))?;
+            if total_bytes > MAX_PUT_BYTES {
+                return Err(std::io::Error::other("put payload exceeds maximum size"));
+            }
+            let mut data = vec![0u8; total_bytes];
             stream.read_exact(&mut data).await?;
             let taken = source
                 .write(
@@ -500,13 +667,25 @@ pub async fn fetch_stream(addr: &str, keys: &[Key], from: u32) -> Result<Stream,
     stream.write_all(&request).await.map_err(io)?;
     if stream.read_u8().await.map_err(io)? != 0 {
         let len = stream.read_u32_le().await.map_err(io)? as usize;
+        if len > MAX_ERR_BYTES {
+            return Err(format!(
+                "{addr}: peer refusal message too large ({len} bytes)"
+            ));
+        }
         let mut why = vec![0u8; len];
         stream.read_exact(&mut why).await.map_err(io)?;
         return Err(String::from_utf8_lossy(&why).into_owned());
     }
     let count = stream.read_u32_le().await.map_err(io)? as usize;
-    let page_bytes = stream.read_u64_le().await.map_err(io)? as usize;
-    let mut meta = vec![0u8; stream.read_u32_le().await.map_err(io)? as usize];
+    let page_bytes = usize::try_from(stream.read_u64_le().await.map_err(io)?)
+        .map_err(|_| format!("{addr}: page_bytes exceeds address space"))?;
+    let meta_len = stream.read_u32_le().await.map_err(io)? as usize;
+    if meta_len > MAX_META_BYTES {
+        return Err(format!(
+            "{addr}: answer metadata too large ({meta_len} bytes)"
+        ));
+    }
+    let mut meta = vec![0u8; meta_len];
     stream.read_exact(&mut meta).await.map_err(io)?;
     let slots = read_slots(&mut stream, count).await.map_err(io)?;
     let groups = read_groups(&mut stream).await.map_err(io)?;
@@ -626,6 +805,94 @@ pub async fn put(addr: &str, keys: &[Key], from: u32, pages: &Pages) -> Result<(
 /// The bytes of pages `keys[from..]` at the worker serving `addr`.
 pub async fn fetch(addr: &str, keys: &[Key], from: u32) -> Result<Pages, String> {
     fetch_stream(addr, keys, from).await?.collect().await
+}
+
+async fn rdma_rpc(addr: &str, req: &RdmaControlReq) -> Result<Vec<u8>, String> {
+    let io = |e: std::io::Error| format!("{addr}: {e}");
+    let mut stream = TcpStream::connect(addr).await.map_err(io)?;
+    tune(&stream);
+    let body = serde_json::to_vec(req).map_err(|e| format!("encode RDMA request: {e}"))?;
+    let mut frame = Vec::with_capacity(12 + body.len());
+    frame.extend_from_slice(RDMA);
+    frame.extend_from_slice(&VERSION.to_le_bytes());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    stream.write_all(&frame).await.map_err(io)?;
+    let status = stream.read_u8().await.map_err(io)?;
+    let len = stream.read_u32_le().await.map_err(io)? as usize;
+    if len > MAX_RDMA_CTRL_BYTES {
+        return Err(format!("{addr}: RDMA control reply too large ({len} B)"));
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.map_err(io)?;
+    if status == 0 {
+        Ok(payload)
+    } else {
+        Err(String::from_utf8_lossy(&payload).into_owned())
+    }
+}
+
+/// Queries whether the Pool at `addr` exposes a pinned-DRAM RDMA slab.
+pub async fn rdma_info(addr: &str) -> Result<RdmaPoolInfo, String> {
+    let bytes = rdma_rpc(addr, &RdmaControlReq::Info).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("decode RDMA info: {e}"))
+}
+
+/// Reserves pinned-DRAM byte offsets at `addr` for a 1-sided RDMA `WRITE`.
+pub async fn rdma_reserve_put(
+    addr: &str,
+    keys: &[Key],
+    from: u32,
+    page_bytes: u64,
+) -> Result<RdmaReservation, String> {
+    let bytes = rdma_rpc(
+        addr,
+        &RdmaControlReq::ReservePut {
+            keys: keys.to_vec(),
+            from,
+            page_bytes,
+        },
+    )
+    .await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("decode RDMA reservation: {e}"))
+}
+
+/// Commits a reserved RDMA `WRITE` once the 1-sided transfer has completed.
+pub async fn rdma_commit_put(
+    addr: &str,
+    reservation_id: u64,
+    meta: Vec<u8>,
+    slots: Vec<Key>,
+) -> Result<(), String> {
+    let _ = rdma_rpc(
+        addr,
+        &RdmaControlReq::CommitPut {
+            reservation_id,
+            meta,
+            slots,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Acquires a pinned-DRAM read lease for `keys[from..]` at `addr`.
+pub async fn rdma_locate_get(addr: &str, keys: &[Key], from: u32) -> Result<RdmaReadLease, String> {
+    let bytes = rdma_rpc(
+        addr,
+        &RdmaControlReq::LocateGet {
+            keys: keys.to_vec(),
+            from,
+        },
+    )
+    .await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("decode RDMA read lease: {e}"))
+}
+
+/// Releases a previously acquired RDMA read lease.
+pub async fn rdma_release_get(addr: &str, lease_id: u64) -> Result<(), String> {
+    let _ = rdma_rpc(addr, &RdmaControlReq::ReleaseGet { lease_id }).await?;
+    Ok(())
 }
 
 #[cfg(test)]

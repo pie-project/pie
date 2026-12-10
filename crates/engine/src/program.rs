@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use eta_compiler::codegen::cuda::region_analysis::RegionAnalysis;
-use eta_compiler::codegen::launch::LaunchPackage;
-use eta_compiler::codegen::program::EmittedKernel;
+use eta_ir::artifact::{EmittedKernel, LaunchPackage, RegionAnalysis};
 use eta_ir::registry::GeometryClass;
 
 use crate::channel::ChannelSeed;
@@ -131,7 +129,7 @@ pub struct InstanceBinding {
 /// ([`InstanceBinding::pair_generation`]), and the engine lays its tables
 /// again before the next fire. Settled from code on CUDA (host-staged
 /// tables), XLA (no pair), Metal (batch sets laid at the rebind) and
-/// engine-gpu (heaps and score rows a fire writes before it reads).
+/// backend-gpu (heaps and score rows a fire writes before it reads).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestState {
     /// Bytes an instance holds from bind to unbind that a later fire reads
@@ -233,6 +231,12 @@ pub struct ProgramFacts {
     /// correction reads), in `Adapter` slots; none where it lands none.
     #[serde(default)]
     pub adapter: Footprint,
+    /// The dense channel indices of the program's adapter weight planes
+    /// (`sink.planes`), sorted and deduplicated. `VmPool` keys persistent
+    /// shared adapter slot allocations strictly on these channels (never on
+    /// per-step ephemeral seed channels like tokens/indptr/readout).
+    #[serde(default)]
+    pub adapter_channels: Vec<u32>,
 }
 
 /// The lanes an engine lays a guest program's flight of `members` lanes

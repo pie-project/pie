@@ -43,7 +43,7 @@ internal sealed interface ClientFrame {
     private fun names(handles: Map<String, Long>): Value = map(handles.mapValues { (_, name) -> integer(name) })
 }
 
-/** crates/client-api's `HandleOp`. */
+/** crates/client's `HandleOp`. */
 internal sealed interface HandleOp {
     data class New(val name: Long, val kind: Kind) : HandleOp
     data class Fork(val name: Long, val from: Long) : HandleOp

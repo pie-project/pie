@@ -65,7 +65,7 @@ pub struct PeerConn {
     pub metadata: Vec<u8>,
 }
 
-pub trait Backend {
+pub trait Transport {
     fn kind(&self) -> BackendKind;
 
     /// Registers `handle`'s regions under `owner`; transfers then read and

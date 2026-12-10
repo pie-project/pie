@@ -4,7 +4,7 @@
 /* pie in the caller's process: the runtime, this build's engine (Metal on
    Apple, Vulkan on Android, else what the library was built with) and the
    inferlet sandbox. Clients reach it through sessions that carry the
-   MessagePack frames of `pie serve`'s WebSocket (crates/client-api), or,
+   MessagePack frames of `pie serve`'s WebSocket (crates/client), or,
    with `listen`, through the gateway itself.
 
    Every call blocks and is safe from any thread, including during and after

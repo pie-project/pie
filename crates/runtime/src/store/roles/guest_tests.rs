@@ -176,7 +176,7 @@ struct GuestEngine {
     bindings: Vec<InstanceBinding>,
     rebinds: Vec<Rebind>,
     /// Where each live instance's scratch lies, as a Vulkan or wgpu engine
-    /// claims it (`engine_gpu::guest::claims`): a bind or rebind onto
+    /// claims it (`backend_gpu::guest::claims`): a bind or rebind onto
     /// slots another live instance claims is refused by name, a park
     /// (`Rebind::Parked`) releases them. `None`: nothing claimed.
     claims: Option<std::collections::BTreeMap<InstanceId, Vec<u32>>>,
@@ -184,7 +184,7 @@ struct GuestEngine {
 
 impl GuestEngine {
     /// Claims `place` for `id` in place of what it held, as
-    /// `engine_gpu::guest::claims::Claims::claim` does.
+    /// `backend_gpu::guest::claims::Claims::claim` does.
     fn claim(&mut self, id: InstanceId, place: &ScratchPlace) -> ::engine::Result<()> {
         let Some(claims) = self.claims.as_mut() else {
             return Ok(());

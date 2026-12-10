@@ -1,0 +1,261 @@
+# Retired fusion pattern fixtures kept solely for compiler-level algebra and
+# region-folding regression tests (`all_catalog`, `catalog_for_forms`).
+
+load("//lib/elemwise.poem", "res_blend", "residual_add")
+load("//lib/hyper.poem", "hc_project", "hc_rmsnorm_f32")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
+
+W = 64
+
+def _norm(p, x, wname, plus_one):
+    w = p.weight(wname, [W])
+    eps = p.any_f32()
+    if plus_one:
+        return rmsnorm_plus_one(x, w, eps)
+    return rmsnorm(x, w, eps)
+
+_BLOCK_NAMES = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11"]
+
+def _pat_res_blend(k, with_norm):
+    def trace(p):
+        p.free("value")
+        prefix = p.rows("prefix", W)
+        blocks = [p.rows(name, W) for name in _BLOCK_NAMES[:k]]
+        h = res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W]))
+        if with_norm:
+            p.name("h", h)
+            y = rmsnorm(h, p.weight("weight", [W]), 1e-5)
+            p.export("y", y)
+        else:
+            p.export("y", h)
+    return trace
+
+def _pat_rmsnorm_residual_add(scaled, post_plus_one):
+    def trace(p):
+        p.free("value")
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        t = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+        p.export("t", t)
+        y_out = residual_add(t, y)
+        p.export("y_out", y_out)
+        row = y_out
+        if scaled:
+            row = ops.elemwise.scale(p.weight("s", [W]), row)
+            p.export("scaled", row)
+        if post_plus_one != None:
+            out = _norm(p, row, "post_weight", post_plus_one)
+            p.export("out", out)
+    return trace
+
+def _pat_hc_norm_project(p):
+    p.free("value")
+    normed = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    mixes = hc_project(normed, p.weight("weight", [24, W]), 4)
+    p.export("mixes", mixes)
+
+def _pat_matmul_glu(act):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        packed = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
+        p.name("packed", packed)
+        y = glu(packed, act, W, None, None, None)
+        p.export("y", y)
+    return trace
+
+def _pat_matmul_split_rows(p):
+    y = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
+    p.name("y", y)
+    left, right = ops.gather.split_cols(y, W // 2)
+    p.free("widths")
+    p.export("left", left)
+    p.export("right", right)
+
+def _pat_norm_rope_last_append(u8_cache):
+    def trace(p):
+        p.free("interleaved")
+        p.free("inverse")
+        p.free("yarn")
+        p.free("value")
+        positions = p.indices("positions")
+        x = p.rows("x", W)
+        p.require("x", req(cols_eq_attr = "head_dim"))
+        y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
+        k = ops.elemwise.rope(
+            y, positions, p.u32("head_dim"), p.f32("theta"), rotary.last(p.u32("rotary_dim"))
+        )
+        p.name("y", k)
+        cache = p.cache("cache")
+        if u8_cache:
+            p.require("cache", req(cache_dtype = dtype.u8))
+        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1), p.rows("write_offset", 1))
+    return trace
+
+def _pat_index_topk_rope(weighted):
+    def trace(p):
+        p.free("interleaved")
+        p.free("inverse")
+        p.free("yarn")
+        p.free("score")
+        positions = p.indices("positions")
+        d = p.u32("head_dim")
+        q = ops.elemwise.rope(
+            p.rows("q", W), positions, d, p.f32("theta"), rotary.last(p.u32("rotary_dim"))
+        )
+        p.name("q_rot", q)
+        w = p.rows("weights", W) if weighted else None
+        sel = ops.attn.index_topk(
+            q, w, p.cache("keys"), p.u32("heads"), d, p.u32("top_k"), p.u32("ratio"), "pooled"
+        )
+        p.export("selection", sel)
+    return trace
+
+def _pat_pool_compress(biased, stated):
+    def trace(p):
+        p.free("interleaved")
+        p.free("inverse")
+        p.free("yarn")
+        p.free("value")
+        bpos = p.indices("bpos")
+        breq = p.indices("breq")
+        pages = p.cache("pages")
+        if stated:
+            ops.attn.pool_state_write(
+                p.rows("s_kv", W),
+                p.rows("s_score", W),
+                pages,
+                p.rows("s_page", 1),
+                p.rows("s_off", 1),
+                p.u32("head_dim"),
+                p.u32("ratio"),
+            )
+        ape = p.weight("ape", [W, W]) if biased else None
+        gathered = ops.attn.pool_gather(
+            bpos, breq, pages, ape, p.u32("head_dim"), p.u32("ratio"), dtype.bf16
+        )
+        p.name("gathered", gathered)
+        latent = rmsnorm(gathered, p.weight("weight", [1]), 1e-5)
+        p.name("latent", latent)
+        rotated = ops.elemwise.rope(
+            latent, p.indices("brope"), p.u32("head_dim"), p.f32("theta"), rotary.last(p.u32("rotary_dim"))
+        )
+        p.name("rotated", rotated)
+        ops.attn.pool_kv_append(
+            rotated, bpos, breq, p.cache("pool"), p.rows("write_page", 1), p.rows("write_offset", 1)
+        )
+    return trace
+
+def _pat_mla_prefill_expanded(split):
+    def trace(p):
+        heads = p.u32("heads")
+        rank = p.u32("rank")
+        nope = p.u32("nope")
+        v = p.u32("v")
+        if split:
+            q_nope, q_pe = ops.attn.mla_split_q_b(p.rows("q_b", W), heads, nope, p.u32("rope"))
+            p.name("q_nope", q_nope)
+            p.name("q_pe", q_pe)
+        else:
+            q_nope = p.rows("nope_rows", W)
+            q_pe = p.rows("rope_rows", W)
+        kv_b = p.weight("kv_b", [W, W])
+        q = ops.attn.mla_absorb_q(q_nope, kv_b, heads, rank, nope, v)
+        p.name("q", q)
+        plan = p.mla_plan("plan")
+        pages = p.cache("pages")
+        p.free("window")
+        scored = ops.attn.mla_paged(
+            q, plan, q_pe, pages, heads, rank, p.f32("sm_scale"), None, False, None
+        )
+        p.name("scored", scored)
+        o = ops.attn.mla_absorb_out(scored, kv_b, heads, rank, nope, v)
+        p.export("o", o)
+    return trace
+
+pattern_def(
+    symbol = "fused.res_blend_rmsnorm",
+    patterns = [_pat_res_blend(k, True) for k in range(len(_BLOCK_NAMES) + 1)],
+    ins = ["prefix", "norm", "proj", "weight"] + _BLOCK_NAMES,
+    outs = ["y"],
+    priority = 40,
+)
+
+pattern_def(
+    symbol = "fused.rmsnorm_residual_add",
+    patterns = [
+        _pat_rmsnorm_residual_add(True, False),
+        _pat_rmsnorm_residual_add(True, True),
+        _pat_rmsnorm_residual_add(False, False),
+        _pat_rmsnorm_residual_add(False, True),
+        _pat_rmsnorm_residual_add(True, None),
+        _pat_rmsnorm_residual_add(False, None),
+    ],
+    ins = ["x", "y", "weight", "s", "post_weight"],
+    outs = ["t", "y_out", "scaled", "out"],
+    require = {"t": req(max_cols = 8192)},
+    priority = 620,
+)
+
+pattern_def(
+    symbol = "fused.hc_norm_project",
+    patterns = [_pat_hc_norm_project],
+    ins = ["streams", "weight"],
+    outs = ["mixes"],
+    priority = 350,
+)
+
+pattern_def(
+    symbol = "fused.matmul_glu",
+    patterns = [_pat_matmul_glu(gating.geglu_tanh()), _pat_matmul_glu(gating.swiglu())],
+    ins = ["act", "w"],
+    outs = ["y"],
+    priority = 590,
+)
+
+pattern_def(
+    symbol = "fused.matmul_split_rows",
+    patterns = [_pat_matmul_split_rows],
+    ins = ["act", "w"],
+    outs = ["left", "right"],
+    priority = 400,
+)
+
+pattern_def(
+    symbol = "fused.norm_rope_last_append",
+    patterns = [_pat_norm_rope_last_append(False)],
+    ins = ["x", "weight", "positions", "cache", "write_page", "write_offset"],
+    outs = [],
+    priority = 290,
+)
+
+pattern_def(
+    symbol = "fused.index_topk_rope",
+    patterns = [_pat_index_topk_rope(True), _pat_index_topk_rope(False)],
+    ins = ["q", "weights", "positions", "keys"],
+    outs = ["selection"],
+    priority = 300,
+)
+
+pattern_def(
+    symbol = "fused.pool_compress",
+    patterns = [
+        _pat_pool_compress(True, True),
+        _pat_pool_compress(False, True),
+        _pat_pool_compress(True, False),
+        _pat_pool_compress(False, False),
+    ],
+    ins = ["bpos", "breq", "pages", "ape", "weight", "brope", "pool", "write_page", "write_offset"],
+    outs = [],
+    priority = 320,
+)
+
+pattern_def(
+    symbol = "fused.mla_prefill_expanded",
+    patterns = [_pat_mla_prefill_expanded(True), _pat_mla_prefill_expanded(False)],
+    ins = ["q_b", "nope_rows", "rope_rows", "kv_b", "plan", "pages"],
+    outs = ["o"],
+    priority = 220,
+)

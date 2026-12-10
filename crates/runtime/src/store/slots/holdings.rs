@@ -37,7 +37,8 @@ impl SlotPool {
 
     /// Where logical chunk `chunk` lies now, when it is reserved or open.
     pub fn physical(&self, chunk: u32) -> Option<u32> {
-        (chunk < self.reserved || self.chunks[chunk as usize].shape != NO_SHAPE)
+        let meta = self.chunks.get(chunk as usize)?;
+        (chunk < self.reserved || meta.shape != NO_SHAPE)
             .then(|| self.logical_to_physical[chunk as usize])
     }
 

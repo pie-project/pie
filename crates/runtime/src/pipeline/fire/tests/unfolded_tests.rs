@@ -111,6 +111,7 @@ pub(super) fn pool_stating(
         act_replay,
         rs_compact,
         rs_scratch_per_fire: true,
+        ring_grows: false,
         ..ChunkFacts::default()
     };
     let pool = crate::store::shared::SharedPool::new(&facts, 1024).unwrap();

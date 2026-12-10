@@ -125,7 +125,7 @@ pub struct Rates {
     /// to fire, and the drop of its settled clock under sustained load (the
     /// warm-up's cube rotated again once every rate is timed). The margin a
     /// serving step's estimate is held to a stated bound on one GPU
-    /// submission at (`engine_gpu::submit`). At least 1. Measured, and read,
+    /// submission at (`backend_gpu::submit`). At least 1. Measured, and read,
     /// only where the platform states such a bound (Android); not one of
     /// [`KEYS`], which the estimate weighs a fire by.
     pub submit_worst_ratio: Option<f64>,
@@ -150,7 +150,7 @@ pub struct Rates {
     /// its rectangle causally, a prefixed step almost none of it, so the
     /// square curve reads such a step's attention as up to twice as fast as
     /// it runs. Measured, and read, only where the platform states a bound
-    /// on one submission (`engine_gpu::submit`); not one of [`KEYS`].
+    /// on one submission (`backend_gpu::submit`); not one of [`KEYS`].
     pub attn_tflops_by_rows_keys: Option<WidthCurves>,
     /// Each decode product's time on each kernel that can serve it, measured
     /// in place (a captured burst over the model's own layer weights, as a

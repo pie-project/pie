@@ -26,7 +26,7 @@ pub fn build(req: &Request) -> Result<Prompt, String> {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
     } else if let Some(raw) = &req.raw_prompt {
-        tokens.extend(client_api::props::raw_prompt_tokens(
+        tokens.extend(client::props::raw_prompt_tokens(
             chat::prefix(),
             model::encode(raw),
         ));

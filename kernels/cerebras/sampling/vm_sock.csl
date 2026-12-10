@@ -1,0 +1,22 @@
+// wafer/ops/vm_sock.csl: the crossing of an eta VM's sockets (ops/vm_exec.csl FAM 1..3: one head
+// row's three PEs side by side, each running its socket's ops): a result register's words
+// multicast to the other two, or the owner's taken into it.
+//
+// Params: fab, XO this socket's multicast, XA / XB the next socket's and the one after's (mod 3).
+param fab: imported_module;
+param XO: output_queue;
+param XA: input_queue;
+param XB: input_queue;
+
+var t = @zeros([1]u32);
+const tmpl = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> t[i] });
+fn mem(p: [*]u32, n: u16) mem1d_dsd { return @set_dsd_length(@set_dsd_base_addr(tmpl, p), n); }
+
+fn send(p: [*]u32, n: u16) void { @mov32(fab.fout(XO, n), mem(p, n)); }
+// from the next socket (`next`), else the one after
+fn take(next: bool, p: [*]u32, n: u16) void {
+  if (next) { @mov32(mem(p, n), fab.fin(XA, n)); } else { @mov32(mem(p, n), fab.fin(XB, n)); }
+}
+// the same over another queue (socket 0's words with the control PE)
+fn send_to(comptime q: output_queue, p: [*]u32, n: u16) void { @mov32(fab.fout(q, n), mem(p, n)); }
+fn take_from(comptime q: input_queue, p: [*]u32, n: u16) void { @mov32(mem(p, n), fab.fin(q, n)); }

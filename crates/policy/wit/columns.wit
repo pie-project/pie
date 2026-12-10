@@ -1,0 +1,120 @@
+package pie:policy@0.2.0;
+
+interface schedule-priority {
+    use types.{process-id, priority, error-code};
+    get: func(process: process-id) -> option<priority>;
+    set: func(process: process-id, value: priority) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<process-id, priority>>) -> result<_, error-code>;
+    delete: func(process: process-id);
+    set-default: func(value: priority) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<process-id, error-code>>;
+}
+
+interface schedule-hold {
+    use types.{process-id, error-code};
+    get: func(process: process-id) -> option<bool>;
+    set: func(process: process-id, value: bool) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<process-id, bool>>) -> result<_, error-code>;
+    delete: func(process: process-id);
+    set-default: func(value: bool) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<process-id, error-code>>;
+}
+
+interface retention-priority {
+    use types.{prefix, priority, error-code};
+    get: func(prefix: prefix) -> option<priority>;
+    set: func(prefix: prefix, value: priority) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<prefix, priority>>) -> result<_, error-code>;
+    delete: func(prefix: prefix);
+    set-default: func(value: priority) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<prefix, error-code>>;
+}
+
+interface retention-tiers {
+    use types.{prefix, tier, error-code};
+    get: func(prefix: prefix) -> option<list<tier>>;
+    set: func(prefix: prefix, value: list<tier>) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<prefix, list<tier>>>) -> result<_, error-code>;
+    delete: func(prefix: prefix);
+    set-default: func(value: list<tier>) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<prefix, error-code>>;
+}
+
+interface placement-workers {
+    use types.{process-id, worker-id, error-code};
+    get: func(process: process-id) -> option<list<worker-id>>;
+    set: func(process: process-id, value: list<worker-id>) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<process-id, list<worker-id>>>) -> result<_, error-code>;
+    delete: func(process: process-id);
+    set-default: func(value: list<worker-id>) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<process-id, error-code>>;
+}
+
+interface placement-helpers {
+    use types.{process-id, worker-id, error-code};
+    get: func(process: process-id) -> option<list<worker-id>>;
+    set: func(process: process-id, value: list<worker-id>) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<process-id, list<worker-id>>>) -> result<_, error-code>;
+    delete: func(process: process-id);
+    set-default: func(value: list<worker-id>) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<process-id, error-code>>;
+}
+
+interface replication-workers {
+    use types.{prefix, worker-id, error-code};
+    get: func(prefix: prefix) -> option<list<worker-id>>;
+    set: func(prefix: prefix, value: list<worker-id>) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<prefix, list<worker-id>>>) -> result<_, error-code>;
+    delete: func(prefix: prefix);
+    set-default: func(value: list<worker-id>) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<prefix, error-code>>;
+}
+
+interface share-groups {
+    use types.{error-code};
+    type group = string;
+    type tenant = string;
+    get: func(group: group) -> option<list<tenant>>;
+    set: func(group: group, value: list<tenant>) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<group, list<tenant>>>) -> result<_, error-code>;
+    delete: func(group: group);
+    set-default: func(value: list<tenant>) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<group, error-code>>;
+}
+
+interface memory-budgets {
+    use types.{error-code};
+
+    variant budget-scope {
+        all,
+        shard(u32),
+        node(string),
+    }
+
+    record budget-target {
+        worker: string,
+        scope: budget-scope,
+    }
+
+    record budget-directive {
+        device-bytes: option<u64>,
+        yield-ratio: f32,
+        lease-ms: u64,
+    }
+
+    get: func(target: budget-target) -> option<budget-directive>;
+    set: func(target: budget-target, value: budget-directive) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<budget-target, budget-directive>>) -> result<_, error-code>;
+    delete: func(target: budget-target);
+    set-default: func(value: budget-directive) -> result<_, error-code>;
+    clear: func();
+    get-refused: func() -> list<tuple<budget-target, error-code>>;
+}

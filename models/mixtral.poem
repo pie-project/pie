@@ -1,0 +1,175 @@
+# Mixtral (`mistralai/Mixtral-8x7B-v0.1`, `mistralai/Mixtral-8x22B-v0.1`,
+# `unsloth/mixtral-8x7b-v0.1`): pre-RMSNorm grouped-query attention with
+# RoPE (theta = 1e6) and 8-expert top-2 softmax-routed SwiGLU MoE in every
+# layer, untied LM head, plus a miniature slice.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "attention", "moe", "rmsnorm")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["<s>", "</s>"]])
+
+SPECS = [
+    spec(
+        "mixtral-8x7b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "mixtral",
+        layers = 32,
+        vocab = 32000,
+        hidden = 4096,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 14336,
+        experts = 8,
+        top_k = 2,
+        theta = 1000000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "mixtral-8x22b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "mixtral",
+        layers = 56,
+        vocab = 32768,
+        hidden = 6144,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 16384,
+        experts = 8,
+        top_k = 2,
+        theta = 1000000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "mixtral-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "mixtral",
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 512,
+        experts = 4,
+        top_k = 2,
+        theta = 1000000.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: pre-RMSNorm Mixtral decoder layer with GQA and softmax-routed SwiGLU MoE.
+
+def decoder_layer(c, n_experts, top_k, proj, experts_dt, dense_dt, kv):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj, kv, c.theta, eps = c.eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = moe(
+            c.hidden,
+            c.inter,
+            n_experts,
+            top_k,
+            experts_dt,
+            router_dt = dense_dt,
+            score = routing.softmax(),
+        ),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        y = residual_add(s.attn(x, inputs, positions), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# Root model: Mixtral sparse MoE autoregressive language model.
+
+def model(c, deploy):
+    r = roles(deploy, "proj", "experts")
+    proj, experts_dt = r.proj, r.experts
+    dense_dt = compute(proj)
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
+    n_layers = deploy.layers or c.layers
+    n_experts = deploy.experts or c.experts
+    top_k = min(c.top_k, n_experts)
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense_dt),
+        head = linear(c.hidden, c.vocab, dense_dt),
+        layers = [decoder_layer(c, n_experts, top_k, proj, experts_dt, dense_dt, kv()) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for blk in s.layers:
+            y = blk(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face MixtralForCausalLM safetensors under `model.layers.`,
+# with per-expert `block_sparse_moe.experts.{e}.{w1,w3,w2}.weight` stacked into
+# `mlp.{gate,up,down}` banks (`w1` = gate, `w3` = up, `w2` = down).
+
+def checkpoints(m):
+    c = m.spec
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("model.embed_tokens.weight")
+                and has("model.layers.0.block_sparse_moe.gate.weight")
+                and has("model.layers.0.block_sparse_moe.experts.0.w1.weight")
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.q_heads,
+                "num_key_value_heads": c.kv_heads,
+                "head_dim": c.head_dim,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "num_local_experts": m.layers[0].mlp.gate.shape[0],
+                "num_experts_per_tok": c.top_k,
+                "rms_norm_eps": c.eps,
+                "rope_theta": c.theta,
+            },
+            map = [
+                ("model.embed_tokens.weight", "embed"),
+                ("model.norm.weight", "final_norm.w"),
+                ("lm_head.weight", "head"),
+                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
+                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
+                ("model.layers.{l}.block_sparse_moe.gate.weight", "layers.{l}.mlp.router"),
+                ("model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight", "layers.{l}.mlp.gate"),
+                ("model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight", "layers.{l}.mlp.up"),
+                ("model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight", "layers.{l}.mlp.down"),
+            ],
+        ),
+    ]

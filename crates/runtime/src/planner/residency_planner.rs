@@ -16,7 +16,7 @@ use super::pool::{PoolPort, RunNeed};
 use super::proc::{PendingBind, Proc, Residency};
 use super::rank::Rank;
 use super::reclaim::Reclaim;
-use super::short::{Shortfall, Sink, WeightShed};
+use super::short::{Shortfall, Sink};
 use super::stats::PlannerStats;
 use super::wait::{EntryKey, WaitKind, Waiter};
 use super::{ProcessId, exec};
@@ -120,9 +120,6 @@ pub struct ResidencyPlanner {
     pub(super) short: parking_lot::Mutex<Shortfall>,
     /// Where that is said (`pressure::raise`, for this planner's engine).
     sink: Sink,
-    /// The engine's weight cache, shed before the device's shortfall is
-    /// said; `None` where no cache stands in front of the pool.
-    weight_shed: Option<WeightShed>,
 }
 
 /// How long a process waits at admission before it says why, and again
@@ -187,17 +184,7 @@ impl ResidencyPlanner {
             seat_room: Notify::new(),
             short: parking_lot::Mutex::new(Shortfall::default()),
             sink,
-            weight_shed: None,
         }
-    }
-
-    /// Sheds `shed` (the engine's weight cache) before a device shortfall
-    /// is said, so the policy lets no kv or state go while streamed weights
-    /// above their floor could go instead.
-    #[must_use]
-    pub fn weight_shed(mut self, shed: WeightShed) -> Self {
-        self.weight_shed = Some(shed);
-        self
     }
 
     /// What `units` take, in bytes, at this engine's scale; a unit of
@@ -291,18 +278,6 @@ impl ResidencyPlanner {
             short.take_said()
         };
         for (tier, bytes) in said {
-            // What the weight cache gave back comes free as the fires
-            // reading it retire; the next report says what is still short.
-            if tier == crate::policy::pressure::Tier::Device
-                && bytes > 0
-                && self.weight_shed.as_ref().is_some_and(|shed| shed() > 0)
-            {
-                tracing::debug!(
-                    bytes,
-                    "planner: the weight cache sheds before tier pressure"
-                );
-                continue;
-            }
             (self.sink)(tier, bytes);
         }
     }
@@ -854,6 +829,19 @@ impl ResidencyPlanner {
             Some(notify) => notify.notify_one(),
             None => self.plan(),
         }
+    }
+
+    /// The device kv pages the planner counts free and in all, the pages
+    /// its evictions in flight are expected to free, and its waiters: for
+    /// a refusal's diagnosis.
+    pub fn pool_line(&self) -> String {
+        let (free, total) = self.port.device_stats();
+        let expected = self.with_inner(|inner| inner.expected_reclaim());
+        let waiting = self.with_inner(|inner| inner.queue.len());
+        format!(
+            "planner free_pages={free} total_pages={total} evicting_pages={} waiters={waiting}",
+            expected.pages
+        )
     }
 
     /// The device is short of `pages` with no waiter to plan for (its
@@ -1894,7 +1882,18 @@ impl ResidencyPlanner {
     pub fn note_peak(&self, pid: ProcessId, demand: Demand) {
         let (model, engine) = self.port.locus();
         let kv = held_page_count(pid, model, engine) + demand.kv_pages;
-        let rs = super::holdings::held_rs_units(pid, model, engine).add(demand.rs);
+        // A write to state it shares with a holder outside it (a checkpoint
+        // of its prompt) copies that state to a slot of its own, in place of
+        // the shared one: what it holds does not grow by it, and the planner
+        // drops the checkpoint rather than copy where the pool is short.
+        let grows = if demand.rs.is_zero() {
+            demand.rs
+        } else {
+            demand
+                .rs
+                .sub(super::holdings::shared_rs_units(pid, model, engine))
+        };
+        let rs = super::holdings::held_rs_units(pid, model, engine).add(grows);
         if let Some(proc) = self.lock_inner().procs.get_mut(&pid) {
             proc.peak = (
                 proc.peak.0.max(kv),
@@ -1918,8 +1917,56 @@ impl ResidencyPlanner {
         let (_, rs_total) = self.port.rs_stats();
         let (_, host_total) = self.port.host_stats();
         let (_, rs_host_total) = self.port.rs_host_stats();
-        let lanes = self.with_inner(|inner| inner.to_end.lanes_to_end(kv_total, rs_total));
+        let (lanes, peak) = self.with_inner(|inner| {
+            (
+                inner.to_end.lanes_to_end(kv_total, rs_total),
+                inner.to_end.peak(),
+            )
+        });
+        // In a shared pool a lane's state takes chunks its kv would take:
+        // its state, as pages, adds to its kv, and the pages hold no more
+        // lanes than that sum fits (each pool counted alone held every
+        // chunk, and the bound came out near twice what the device holds).
+        let lanes = match peak {
+            Some((kv, rs)) => {
+                let state = self.port.rs_as_pages(rs);
+                if state > 0 {
+                    let shared = u64::from(kv_total) / u64::from(kv.saturating_add(state).max(1));
+                    lanes.map(|lanes| lanes.min(shared))
+                } else {
+                    lanes
+                }
+            }
+            None => lanes,
+        };
+        // Told when it moves, not at every read.
+        static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let now = lanes.unwrap_or(u64::MAX - 1);
+        if TOLD.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+            tracing::debug!(
+                target: "pie::to_end",
+                lanes = ?lanes,
+                kv_total,
+                rs_total = %rs_total,
+                peak = ?peak,
+                "the lanes the pools hold to their end"
+            );
+        }
         (lanes, host_total == 0 && rs_host_total.is_zero())
+    }
+
+    /// The device pages one lane's state takes beside its kv in a shared
+    /// pool (a record), 0 where the pool keeps none: what a policy adds to
+    /// a request's own tokens while no lane has finished to learn from.
+    pub fn lane_state_pages(&self) -> u64 {
+        let (_, rs_total) = self.port.rs_stats();
+        if rs_total.slots == 0 {
+            return 0;
+        }
+        u64::from(self.port.rs_as_pages(RsUnits {
+            slots: 1,
+            ..RsUnits::default()
+        }))
     }
 
     /// Queues the restore of a parked `pid` because a message for it is on
@@ -2096,6 +2143,121 @@ impl ResidencyPlanner {
                 proc.reseating = false;
             }
         });
+    }
+
+    /// Preempts active resident Inferlets in Worker PLEX victim order when a
+    /// shard reports active-pin debt (`pinned_pages > target_capacity_pages`,
+    /// Rev 7 §2.4 / Phase 2 Track D).
+    ///
+    /// Selects the lowest-priority victims via [`Self::quote_and_pick`],
+    /// suspends them in the scheduler, and issues
+    /// `UnpinPages { mode: UnpinMode::Preserve }` through the engine's
+    /// [`crate::store::vm::VmTracker`] so the shard autonomously swaps their
+    /// pages to host/disk without losing computed state.
+    pub fn preempt_for_pin_debt(self: &Arc<Self>, debt_pages: u32) -> Vec<(ProcessId, Vec<u32>)> {
+        if debt_pages == 0 {
+            return Vec::new();
+        }
+        let candidates: Vec<(ProcessId, Rank)> = self.with_inner(|inner| {
+            inner
+                .procs
+                .iter()
+                .filter(|&(&pid, proc)| {
+                    proc.admitted
+                        && proc.state == Residency::Resident
+                        && !inner.killing.contains(&pid)
+                        && !inner.evicting.contains_key(&pid)
+                })
+                .map(|(&pid, proc)| (pid, proc.rank()))
+                .collect()
+        });
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let (model, engine) = self.port.locus();
+        let deficit = Reclaim {
+            pages: debt_pages,
+            rs: RsUnits::default(),
+        };
+        let room = Reclaim {
+            pages: u32::MAX,
+            rs: RsUnits {
+                slots: u32::MAX,
+                pages: u32::MAX,
+                ..RsUnits::default()
+            },
+        };
+        let (picks, _) = self.quote_and_pick(candidates, deficit, room, 0, model, engine);
+        if picks.is_empty() {
+            return Vec::new();
+        }
+
+        let stores = crate::store::registry::try_get(model, engine);
+        let tracker = crate::store::vm::tracker(engine);
+        let mut preempted = Vec::with_capacity(picks.len());
+
+        for (pid, _expected) in picks {
+            let ws_ids =
+                crate::inferlet::process::residency::kv_working_set_ids(pid, model, engine);
+            let rs_ws_ids =
+                crate::inferlet::process::residency::rs_working_set_ids(pid, model, engine);
+            let pages: Vec<u32> = if let Some(stores) = &stores
+                && !ws_ids.is_empty()
+            {
+                crate::store::registry::with_kv_lock(&stores.kv, "vm-debt-pages", |kv| {
+                    let movable: Vec<u32> = kv
+                        .movable_resident_pages_each(std::slice::from_ref(&ws_ids))
+                        .into_iter()
+                        .flatten()
+                        .map(|p| p.0)
+                        .collect();
+                    let _ = kv.vm_suspend(&ws_ids);
+                    movable
+                })
+            } else {
+                Vec::new()
+            };
+            if let Some(stores) = &stores
+                && !rs_ws_ids.is_empty()
+            {
+                let _ = stores.rs.lock().unwrap().vm_suspend(&rs_ws_ids);
+            }
+
+            self.with_inner(|inner| {
+                if let Some(proc) = inner.procs.get_mut(&pid)
+                    && proc.state == Residency::Resident
+                {
+                    proc.state = Residency::Evicted;
+                }
+            });
+            crate::scheduler::worker::notify_process_suspend(pid);
+            if let Some(tracker) = &tracker
+                && !pages.is_empty()
+                && stores
+                    .as_ref()
+                    .is_none_or(|s| s.kv.lock().vm_suspended_total() == 0)
+            {
+                // Fallback for mock unit tests whose KvStore has no VmTracker attached.
+                tracker.note_unpin(
+                    ::engine::wire::PageKind::Kv,
+                    &pages,
+                    ::engine::wire::UnpinMode::Preserve,
+                );
+            }
+            tracing::info!(
+                %pid,
+                engine,
+                debt_pages,
+                unpinned_pages = pages.len(),
+                "planner: Worker PLEX preempted victim for active-pin debt (UnpinPages Preserve)"
+            );
+            preempted.push((pid, pages));
+        }
+        if !preempted.is_empty() {
+            crate::scheduler::flush_vm_nonblocking(engine);
+            crate::scheduler::nudge(engine);
+        }
+        preempted
     }
 
     pub fn can_pause(&self) -> bool {

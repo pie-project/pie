@@ -1,67 +1,44 @@
+pub use super::compat::attn::{attend, logit_softcap, merge_lse, sink};
 use super::conv::{expect_grid, expect_voxels};
 use super::*;
-use crate::fact::Predicate;
 use crate::forward::Input;
 use poem_ir::{Blocks, Relative, VoxelSegment};
 
-pub fn plan_decode(
+/// Unified paged attention plan (`StructKind::AttnPlan`).
+pub fn plan(
     inputs: &Input,
     q_heads: u32,
     kv_heads: u32,
     head_dim: u32,
     window: Option<u32>,
 ) -> Value {
-    let kv_indptr = inputs.kv_indptr();
-    let kv_indices = inputs.kv_indices();
-    let last_page_len = inputs.last_page_len();
-    let kv_len = inputs.kv_len();
-    let r = kv_indptr.rec();
-    let plan = r.fresh(Ty::Struct(StructKind::AttnDecodePlan));
-    r.push(
-        Attn::PlanDecode {
-            kv_indptr: kv_indptr.id(),
-            kv_indices: kv_indices.id(),
-            last_page_len: last_page_len.id(),
-            kv_len: kv_len.id(),
-            q_heads,
-            kv_heads,
-            head_dim,
-            window,
-            plan: plan.id(),
-        },
-        &[&kv_indptr, &kv_indices, &last_page_len, &kv_len],
+    let key = format!(
+        "attn.plan {:?} {q_heads} {kv_heads} {head_dim} {window:?}",
+        inputs.rows()
     );
-    plan
-}
-
-pub fn plan_prefill(
-    inputs: &Input,
-    q_heads: u32,
-    kv_heads: u32,
-    head_dim: u32,
-    window: Option<u32>,
-) -> Value {
-    let kv_indptr = inputs.kv_indptr();
-    let kv_indices = inputs.kv_indices();
-    let last_page_len = inputs.last_page_len();
-    let kv_len = inputs.kv_len();
-    let r = kv_indptr.rec();
-    let plan = r.fresh(Ty::Struct(StructKind::AttnPrefillPlan));
-    r.push(
-        Attn::PlanPrefill {
-            kv_indptr: kv_indptr.id(),
-            kv_indices: kv_indices.id(),
-            last_page_len: last_page_len.id(),
-            kv_len: kv_len.id(),
-            q_heads,
-            kv_heads,
-            head_dim,
-            window,
-            plan: plan.id(),
-        },
-        &[&kv_indptr, &kv_indices, &last_page_len, &kv_len],
-    );
-    plan
+    inputs.recorder().once(key, || {
+        let kv_indptr = inputs.kv_indptr();
+        let kv_indices = inputs.kv_indices();
+        let last_page_len = inputs.last_page_len();
+        let kv_len = inputs.kv_len();
+        let r = kv_indptr.rec();
+        let plan = r.fresh(Ty::Struct(StructKind::AttnPlan));
+        r.push(
+            Attn::Plan {
+                kv_indptr: kv_indptr.id(),
+                kv_indices: kv_indices.id(),
+                last_page_len: last_page_len.id(),
+                kv_len: kv_len.id(),
+                q_heads,
+                kv_heads,
+                head_dim,
+                window,
+                plan: plan.id(),
+            },
+            &[&kv_indptr, &kv_indices, &last_page_len, &kv_len],
+        );
+        plan
+    })
 }
 
 /// The blocks a selection reads, `ratio` keys each, where `selection` is
@@ -98,72 +75,20 @@ fn relative(
 /// Each row's per-head log-sum-exp beside its output, where asked for.
 fn lse_of(q: &Value, head_dim: u32, lse: bool) -> Option<Value> {
     lse.then(|| {
-        q.rec().fresh(tensor(
-            q.rows(),
-            q.width() / u64::from(head_dim),
-            Dtype::F32,
-        ))
+        let w = if q.rec().is_pattern() && q.width() < u64::from(head_dim) {
+            1
+        } else {
+            q.width() / u64::from(head_dim)
+        };
+        q.rec().fresh(tensor(q.rows(), w, Dtype::F32))
     })
 }
 
-/// Each row's query against its lane's paged keys, as one token's: under a
-/// selection (`selection`, `ratio` keys a block, `per_head` one run per kv
-/// head) only its blocks; under a relative bias (`bias` over `extent`
-/// positions, `log_scaling` its log buckets) each key offset by its
-/// distance. With `lse`, each row's per-head log-sum-exp beside its output.
-/// With `mask` (the fire's masks, [`Input::mask`]), each lane reads its own
-/// mask, or none where it states none.
+/// Unified paged attention: each row's query against its lane's paged keys,
+/// causal where `causal`, masked by `mask`, bounded below by `floor`, with
+/// optional block `selection`, relative `bias`, and per-row `lse`.
 #[allow(clippy::too_many_arguments)]
-pub fn decode(
-    q: &Value,
-    plan: &Value,
-    pages: ValueId,
-    window: Option<u32>,
-    head_dim: u32,
-    sm_scale: f32,
-    lse: bool,
-    selection: Option<&Value>,
-    ratio: Option<u32>,
-    per_head: bool,
-    bias: Option<&Value>,
-    extent: Option<u32>,
-    log_scaling: Option<(u32, f32)>,
-    mask: Option<&Value>,
-) -> (Value, Option<Value>) {
-    let selected = blocks(selection, ratio, per_head);
-    let rel = relative(bias, extent, log_scaling);
-    let r = q.rec();
-    let o = r.fresh(q.ty().clone());
-    let lse = lse_of(q, head_dim, lse);
-    let mut ins = vec![q, plan];
-    ins.extend(mask);
-    ins.extend(selection);
-    ins.extend(bias);
-    r.push(
-        Attn::Decode {
-            q: q.id(),
-            plan: plan.id(),
-            cache: pages,
-            mask: mask.map(Value::id),
-            selection: selection.map(Value::id),
-            bias: bias.map(Value::id),
-            window,
-            head_dim,
-            sm_scale,
-            selected,
-            rel,
-            o: o.id(),
-            lse: lse.as_ref().map(Value::id),
-        },
-        &ins,
-    );
-    (o, lse)
-}
-
-/// Each row's query against its lane's paged keys, causal where `causal`, masked by `mask`; no
-/// key below `floor`. A selection, a relative bias and `lse` as [`decode`]'s.
-#[allow(clippy::too_many_arguments)]
-pub fn prefill(
+pub fn paged(
     q: &Value,
     plan: &Value,
     pages: ValueId,
@@ -193,7 +118,7 @@ pub fn prefill(
     ins.extend(bias);
     ins.extend(floor);
     r.push(
-        Attn::Prefill {
+        Attn::Paged {
             q: q.id(),
             plan: plan.id(),
             cache: pages,
@@ -234,63 +159,27 @@ pub fn replay_floor(positions: &Value, state: ValueId, mark: bool) -> Value {
     floor
 }
 
-pub fn sink(o: &Value, lse: &Value, sink: &Weight, head_dim: u32) -> Value {
-    let r = o.rec();
-    let o_out = r.fresh(o.ty().clone());
-    r.push(
-        Attn::Sink {
-            o: o.id(),
-            lse: lse.id(),
-            sink: r.weight(sink),
-            head_dim,
-            o_out: o_out.id(),
-        },
-        &[o, lse],
+/// [`sink`] with each row's own sink logits, one a head (`[rows, heads]`)
+/// in place of a weight's one a head every row shares.
+pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> Value {
+    let heads = o.width() / u64::from(head_dim);
+    assert!(
+        sink.width() == heads && sink.rows() == o.rows(),
+        "a row's sinks are one a head ({heads}) for each of its rows"
     );
-    o_out
+    let big = super::elemwise::fill(lse, 3.0e38);
+    let abs_lse = super::elemwise::abs(lse);
+    let finite = super::elemwise::lt(&abs_lse, &big);
+    let ln2 = super::elemwise::fill(lse, std::f32::consts::LN_2);
+    let lse_nat = super::elemwise::mul(lse, &ln2);
+    let diff = super::elemwise::sub(&lse_nat, sink);
+    let sig = super::elemwise::sigmoid(&diff);
+    let one = super::elemwise::fill(lse, 1.0);
+    let r = super::elemwise::select(&finite, &sig, &one);
+    let of = super::elemwise::cast(o, Dtype::F32);
+    let scaled = super::elemwise::mul(&of, &r);
+    super::elemwise::cast(&scaled, o.dtype())
 }
-
-pub fn merge_lse(
-    o1: &Value,
-    lse1: &Value,
-    o2: &Value,
-    lse2: &Value,
-    heads: u32,
-    head_dim: u32,
-) -> (Value, Value) {
-    let r = o1.rec();
-    let o = r.fresh(o1.ty().clone());
-    let lse = r.fresh(lse1.ty().clone());
-    r.push(
-        Attn::MergeLse {
-            o1: o1.id(),
-            lse1: lse1.id(),
-            o2: o2.id(),
-            lse2: lse2.id(),
-            heads,
-            head_dim,
-            o: o.id(),
-            lse: lse.id(),
-        },
-        &[o1, lse1, o2, lse2],
-    );
-    (o, lse)
-}
-
-pub fn logit_softcap(x: &Value, cap: f32) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        poem_ir::Elemwise::Softcap {
-            x: x.id(),
-            cap,
-            x_out: x_out.id(),
-        },
-        &[x],
-    );
-    x_out
-}
-
 /// Each row's key and value written to `pages` at its page and offset;
 /// without `v`, `k` is one plane the pool reads as both.
 pub fn kv_append(
@@ -364,119 +253,32 @@ pub fn window_sink(
 }
 
 pub fn mla_plan(inputs: &Input, heads: u32, kv_lora_rank: u32) -> Value {
-    let kv_indptr = inputs.kv_indptr();
-    let kv_indices = inputs.kv_indices();
-    let last_page_len = inputs.last_page_len();
-    let kv_len = inputs.kv_len();
-    let r = kv_indptr.rec();
-    let plan = r.fresh(Ty::Struct(StructKind::MlaPlan));
-    r.push(
-        Attn::MlaPlan {
-            kv_indptr: kv_indptr.id(),
-            kv_indices: kv_indices.id(),
-            last_page_len: last_page_len.id(),
-            kv_len: kv_len.id(),
-            heads,
-            kv_lora_rank,
-            plan: plan.id(),
-        },
-        &[&kv_indptr, &kv_indices, &last_page_len, &kv_len],
-    );
-    plan
-}
-
-/// The rope part of a `kv_a` row past its `kv_lora_rank` latent.
-fn rope_width(kv_a: &Value, kv_lora_rank: u32) -> u64 {
-    kv_a.width()
-        .checked_sub(u64::from(kv_lora_rank))
-        .unwrap_or_else(|| {
-            panic!(
-                "a {}-wide kv_a row holds no {kv_lora_rank}-wide latent",
-                kv_a.width()
-            )
-        })
-}
-
-pub fn mla_latents(kv_a: &Value, norm: &Weight, eps: f32, kv_lora_rank: u32) -> (Value, Value) {
-    let r = kv_a.rec();
-    let kv_c = r.fresh(tensor(kv_a.rows(), kv_lora_rank, kv_a.dtype()));
-    let k_pe = r.fresh(tensor(
-        kv_a.rows(),
-        rope_width(kv_a, kv_lora_rank),
-        kv_a.dtype(),
-    ));
-    r.push(
-        Attn::MlaLatents {
-            kv_a: kv_a.id(),
-            weight: r.weight(norm),
-            eps,
-            kv_lora_rank,
-            kv_c: kv_c.id(),
-            k_pe: k_pe.id(),
-        },
-        &[kv_a],
-    );
-    (kv_c, k_pe)
-}
-
-pub fn mla_latents_rope(
-    kv_a: &Value,
-    positions: &Value,
-    norm: &Weight,
-    eps: f32,
-    kv_lora_rank: u32,
-    rope_dim: u32,
-    theta: f32,
-) -> (Value, Value) {
-    let r = kv_a.rec();
-    let kv_c = r.fresh(tensor(kv_a.rows(), kv_lora_rank, kv_a.dtype()));
-    let k_pe = r.fresh(tensor(
-        kv_a.rows(),
-        rope_width(kv_a, kv_lora_rank),
-        kv_a.dtype(),
-    ));
-    r.push(
-        Attn::MlaLatentsRope {
-            kv_a: kv_a.id(),
-            positions: positions.id(),
-            weight: r.weight(norm),
-            eps,
-            kv_lora_rank,
-            rope_dim,
-            theta,
-            kv_c: kv_c.id(),
-            k_pe: k_pe.id(),
-        },
-        &[kv_a, positions],
-    );
-    (kv_c, k_pe)
+    let key = format!("attn.mla_plan {:?} {heads} {kv_lora_rank}", inputs.rows());
+    inputs.recorder().once(key, || {
+        let kv_indptr = inputs.kv_indptr();
+        let kv_indices = inputs.kv_indices();
+        let last_page_len = inputs.last_page_len();
+        let kv_len = inputs.kv_len();
+        let r = kv_indptr.rec();
+        let plan = r.fresh(Ty::Struct(StructKind::MlaPlan));
+        r.push(
+            Attn::MlaPlan {
+                kv_indptr: kv_indptr.id(),
+                kv_indices: kv_indices.id(),
+                last_page_len: last_page_len.id(),
+                kv_len: kv_len.id(),
+                heads,
+                kv_lora_rank,
+                plan: plan.id(),
+            },
+            &[&kv_indptr, &kv_indices, &last_page_len, &kv_len],
+        );
+        plan
+    })
 }
 
 pub fn mla_split_q_b(q_b: &Value, heads: u32, nope_dim: u32, rope_dim: u32) -> (Value, Value) {
-    let r = q_b.rec();
-    let heads64 = u64::from(heads);
-    let q_nope = r.fresh(tensor(
-        q_b.rows(),
-        heads64 * u64::from(nope_dim),
-        q_b.dtype(),
-    ));
-    let q_pe = r.fresh(tensor(
-        q_b.rows(),
-        heads64 * u64::from(rope_dim),
-        q_b.dtype(),
-    ));
-    r.push(
-        Attn::MlaSplitQB {
-            q_b: q_b.id(),
-            heads,
-            nope_dim,
-            rope_dim,
-            q_nope: q_nope.id(),
-            q_pe: q_pe.id(),
-        },
-        &[q_b],
-    );
-    (q_nope, q_pe)
+    super::gather::split_heads(q_b, heads, nope_dim, rope_dim)
 }
 
 pub fn mla_absorb_q(
@@ -542,7 +344,7 @@ pub fn mla_kv_append(
     r.push(
         Attn::MlaKvAppend {
             kv_c: kv_c.id(),
-            k_pe: k_pe.id(),
+            k_pe: Some(k_pe.id()),
             cache: pages,
             write_page: write_page.id(),
             write_offset: write_offset.id(),
@@ -551,198 +353,44 @@ pub fn mla_kv_append(
     );
 }
 
-/// The scores of a latent attention, and with `with_lse` the base-2
-/// log-sum-exp of each row's heads beside them.
+/// Unified absorbed MLA paged attention: each row's query (`q` absorbed, `q_pe`
+/// its rotated part) against its lane's latent rows, or those `selection` picks;
+/// with `lse`, each row's per-head log-sum-exp beside its output.
 #[allow(clippy::too_many_arguments)]
-fn mla_scored(
+pub fn mla_paged(
     q: &Value,
     plan: &Value,
     q_pe: &Value,
-    selection: Option<&Value>,
     pages: ValueId,
     heads: u32,
     kv_lora_rank: u32,
     sm_scale: f32,
-    decode: bool,
-    with_lse: bool,
     window: Option<u32>,
+    lse: bool,
+    selection: Option<&Value>,
 ) -> (Value, Option<Value>) {
     let r = q.rec();
     let width = u64::from(heads) * u64::from(kv_lora_rank);
     let o = r.fresh(tensor(q.rows(), width, q.dtype()));
-    let lse = with_lse.then(|| r.fresh(tensor(q.rows(), heads, Dtype::F32)));
-    let (q_id, plan_id, q_pe_id, o_id) = (q.id(), plan.id(), q_pe.id(), o.id());
-    let lse_id = lse.as_ref().map(Value::id);
-    let op = match (selection, decode) {
-        (None, true) => Attn::MlaDecode {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            cache: pages,
-            window,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            selection: None,
-        },
-        (None, false) => Attn::MlaPrefill {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            cache: pages,
-            window,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            selection: None,
-        },
-        (Some(selection), true) => Attn::MlaDecode {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            selection: Some(selection.id()),
-            cache: pages,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            window: None,
-        },
-        (Some(selection), false) => Attn::MlaPrefill {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            selection: Some(selection.id()),
-            cache: pages,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            window: None,
-        },
+    let lse_val = lse.then(|| r.fresh(tensor(q.rows(), heads, Dtype::F32)));
+    let eff_window = if selection.is_some() { None } else { window };
+    let op = Attn::MlaPaged {
+        q: q.id(),
+        plan: plan.id(),
+        q_pe: q_pe.id(),
+        selection: selection.map(Value::id),
+        cache: pages,
+        window: eff_window,
+        heads,
+        kv_lora_rank,
+        sm_scale,
+        o: o.id(),
+        lse: lse_val.as_ref().map(Value::id),
     };
     let mut deps = vec![q, plan, q_pe];
     deps.extend(selection);
     r.push(op, &deps);
-    (o, lse)
-}
-
-/// One token's latent attention a row: its query (`q` absorbed, `q_pe` its
-/// rotated part) against its lane's latent rows, or those `selection` picks;
-/// with `lse`, each row's per-head log-sum-exp beside its output.
-#[allow(clippy::too_many_arguments)]
-pub fn mla_decode(
-    q: &Value,
-    plan: &Value,
-    q_pe: &Value,
-    pages: ValueId,
-    heads: u32,
-    kv_lora_rank: u32,
-    sm_scale: f32,
-    window: Option<u32>,
-    lse: bool,
-    selection: Option<&Value>,
-) -> (Value, Option<Value>) {
-    mla_scored(
-        q,
-        plan,
-        q_pe,
-        selection,
-        pages,
-        heads,
-        kv_lora_rank,
-        sm_scale,
-        true,
-        lse,
-        window,
-    )
-}
-
-/// A prompt's latent attention, as [`mla_decode`]'s causally over its rows.
-#[allow(clippy::too_many_arguments)]
-pub fn mla_prefill(
-    q: &Value,
-    plan: &Value,
-    q_pe: &Value,
-    pages: ValueId,
-    heads: u32,
-    kv_lora_rank: u32,
-    sm_scale: f32,
-    window: Option<u32>,
-    lse: bool,
-    selection: Option<&Value>,
-) -> (Value, Option<Value>) {
-    mla_scored(
-        q,
-        plan,
-        q_pe,
-        selection,
-        pages,
-        heads,
-        kv_lora_rank,
-        sm_scale,
-        false,
-        lse,
-        window,
-    )
-}
-
-pub fn index_layernorm_rope(
-    k: &Value,
-    positions: &Value,
-    norm: &Weight,
-    eps: f32,
-    bias: &Weight,
-    rope_dim: u32,
-    theta: f32,
-) -> Value {
-    let r = k.rec();
-    let k_out = r.fresh(k.ty().clone());
-    r.push(
-        Attn::IndexLayernormRope {
-            k: k.id(),
-            positions: positions.id(),
-            weight: r.weight(norm),
-            bias: r.weight(bias),
-            eps,
-            rope_dim,
-            theta,
-            k_out: k_out.id(),
-        },
-        &[k, positions],
-    );
-    k_out
-}
-
-pub fn index_rope(
-    q: &Value,
-    positions: &Value,
-    heads: u32,
-    head_dim: u32,
-    rope_dim: u32,
-    theta: f32,
-) -> Value {
-    let r = q.rec();
-    let q_out = r.fresh(q.ty().clone());
-    r.push(
-        Attn::IndexRope {
-            q: q.id(),
-            positions: positions.id(),
-            heads,
-            head_dim,
-            rope_dim,
-            theta,
-            q_out: q_out.id(),
-        },
-        &[q, positions],
-    );
-    q_out
+    (o, lse_val)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -810,9 +458,10 @@ pub fn index_block_mean(
 pub fn index_kv_append(k: &Value, keys: ValueId, write_page: &Value, write_offset: &Value) {
     let r = k.rec();
     r.push(
-        Attn::IndexKvAppend {
-            k: k.id(),
-            keys,
+        Attn::MlaKvAppend {
+            kv_c: k.id(),
+            k_pe: None,
+            cache: keys,
             write_page: write_page.id(),
             write_offset: write_offset.id(),
         },
@@ -821,13 +470,8 @@ pub fn index_kv_append(k: &Value, keys: ValueId, write_page: &Value, write_offse
 }
 
 /// Where the rows close entries of a pool compressing `ratio` positions
-/// each: one token's rows (`decode`) or a prompt's.
-pub fn pool_boundary(
-    positions: &Value,
-    row_valid: &Value,
-    ratio: u32,
-    decode: bool,
-) -> (Value, Value, Value) {
+/// each.
+pub fn pool_boundary(positions: &Value, row_valid: &Value, ratio: u32) -> (Value, Value, Value) {
     let r = positions.rec();
     let boundary_pos = r.fresh(tensor(Dim::Tokens, 1u64, Dtype::I32));
     let boundary_req = r.fresh(tensor(Dim::Tokens, 1u64, Dtype::I32));
@@ -837,7 +481,6 @@ pub fn pool_boundary(
             positions: positions.id(),
             row_valid: row_valid.id(),
             ratio,
-            decode,
             boundary_pos: boundary_pos.id(),
             boundary_req: boundary_req.id(),
             boundary_rope: boundary_rope.id(),
@@ -948,7 +591,12 @@ pub fn pool_lse(
     );
     let r = q.rec();
     let o = r.fresh(q.ty().clone());
-    let lse = r.fresh(tensor(q.rows(), heads, Dtype::F32));
+    let lse_w = if r.is_pattern() && crate::pattern::Attr::is_u32_sentinel(heads) {
+        1u64
+    } else {
+        u64::from(heads)
+    };
+    let lse = r.fresh(tensor(q.rows(), lse_w, Dtype::F32));
     let mut ins = vec![q, positions, request_of_token];
     ins.extend(selection);
     r.push(
@@ -1057,6 +705,18 @@ pub fn dense(
     sm_scale: f32,
 ) -> Value {
     let r = q.rec();
+    // (the wafer's attention over a row space's segments is the ragged one: a dense attention
+    // over one row space, its segments each side's, is it unmasked)
+    if r.platform() == poem_ir::Platform::Cerebras
+        && q.rows() == k.rows()
+        && k.rows() == v.rows()
+        && k.width() == v.width()
+        && head_dim > 0
+        && q.width().is_multiple_of(u64::from(head_dim))
+        && k.width().is_multiple_of(u64::from(head_dim))
+    {
+        return ragged(q, k, v, segments, segments, head_dim, sm_scale, RaggedMask::None);
+    }
     let o = r.fresh(q.ty().clone());
     r.push(
         Attn::Dense {
@@ -1118,208 +778,6 @@ pub fn voxel_over(
     o
 }
 
-/// Attention of `q` over the kv row `kv`, each lane by its kind: a lane
-/// `causal` does not hold for over every key it holds, a lane querying one
-/// token by decode, and the rest by prefill. The kinds are taken in that
-/// order, each lane by the first that holds. When the model opens `mask`,
-/// the decode and prefill arms read the fire's masks ([`Input::mask`]) as
-/// data: a lane stating one reads through it, a lane stating none reads
-/// every key its bounds give, both in one arm. A mask never parts lanes into
-/// kinds (nor classes: `attend` reads no `fact.Mask`). With `sinks`, every
-/// kind is attended with its log-sum-exp and the sink logits folded in. With
-/// a `selection` (the key blocks an indexer picked a row, `ratio` keys a
-/// block, one pick a head when `per_head`), decode and prefill lanes read
-/// only those blocks, under their masks too. With `scores`, the lanes capturing scores
-/// read theirs out as `attn.scores` ([`score_capture`]'s, over their last 32
-/// query rows and the keys of the load's context).
-///
-/// The host plans are the compiler's: each kind's is built once a trace,
-/// over the lanes of that kind and outside any layer, and every layer asking
-/// for the same one reads it.
-#[allow(clippy::too_many_arguments)]
-pub fn attend(
-    q: &Value,
-    inputs: &Input,
-    kv: &str,
-    q_heads: u32,
-    kv_heads: u32,
-    head_dim: u32,
-    sm_scale: f32,
-    window: Option<u32>,
-    sinks: Option<&Weight>,
-    causal: Option<&Predicate>,
-    mask: bool,
-    selection: Option<&Value>,
-    ratio: Option<u32>,
-    per_head: bool,
-    scores: bool,
-) -> Value {
-    let selected = selection.map(|selection| {
-        assert!(
-            sinks.is_none(),
-            "`attn.attend` attends a selection without sinks; no kernel folds both"
-        );
-        let ratio = ratio.expect("`attn.attend` with a `selection` names its `ratio`");
-        (selection, ratio)
-    });
-    use crate::fact;
-    use crate::record::{FirstMatch, Refine};
-
-    let wide = causal.map(|causal| !causal.clone());
-    let pages = inputs.kv(kv);
-    let rec = inputs.recorder();
-    let plan = |decode: bool, lanes: &Input| {
-        let kind = if decode { "decode" } else { "prefill" };
-        let key = format!(
-            "attn.plan_{kind} {:?} {q_heads} {kv_heads} {head_dim} {window:?}",
-            lanes.rows()
-        );
-        rec.once(key, || {
-            if decode {
-                plan_decode(lanes, q_heads, kv_heads, head_dim, window)
-            } else {
-                plan_prefill(lanes, q_heads, kv_heads, head_dim, window)
-            }
-        })
-    };
-    // The lanes of the kind `kind` names, or of none of them.
-    let lanes = |kind: Option<fact::Predicate>| {
-        let mut first = FirstMatch::default();
-        let mut cases = Vec::new();
-        cases.extend(wide.clone());
-        cases.push(fact::single_token());
-        let mut picked = None;
-        for case in &cases {
-            let rows = first.case(rec.guard_of(case));
-            if kind.as_ref() == Some(case) {
-                picked = Some(rows);
-            }
-        }
-        inputs.refined(picked.unwrap_or_else(|| first.rest()))
-    };
-    // An arm's output, the sinks folded in when the model has them.
-    let sunk = |(o, lse): (Value, Value)| match sinks {
-        Some(sinks) => sink(&o, &lse, sinks, head_dim),
-        None => o,
-    };
-
-    // Each kind's rows of `q`: the first kind each lane is, within the rows
-    // `q` is over. A kind no lane of `q` can be is not attended (`q` may
-    // already be the lanes of some kinds alone). Every arm keeps `q`'s rows
-    // spelled in its guard, so the merge reads as over them.
-    let domain = q.cond();
-    let rows_of = |rows: poem_ir::Guard| {
-        let rows = poem_ir::Guard::and(domain.clone(), rows);
-        possible(q, rows.clone()).then(|| q.refined(rows))
-    };
-    // A selection's rows of a kind, as `q`'s are.
-    let picks = |rows: &poem_ir::Guard| {
-        selected.map(|(selection, ratio)| {
-            let over = poem_ir::Guard::and(selection.cond(), rows.clone());
-            (selection.refined(over), ratio)
-        })
-    };
-    let mut first = FirstMatch::default();
-    let mut arms = Vec::new();
-    if let Some(wide) = &wide
-        && let Some(q) = rows_of(first.case(rec.guard_of(wide)))
-    {
-        let p = plan(false, &lanes(Some(wide.clone())));
-        let (o, lse) = prefill(
-            &q,
-            &p,
-            pages,
-            window,
-            head_dim,
-            kv_heads,
-            sm_scale,
-            sinks.is_some(),
-            None,
-            false,
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-        );
-        arms.push(match lse {
-            Some(lse) => sunk((o, lse)),
-            None => o,
-        });
-    }
-    // Every lane's mask, as data the decode and prefill arms read.
-    let masks = mask.then(|| inputs.whole_mask());
-    let single = first.case(rec.guard_of(&fact::single_token()));
-    if let Some(q) = rows_of(single.clone()) {
-        let p = plan(true, &lanes(Some(fact::single_token())));
-        // A selection's blocks hold no sink; a dense arm's sinks fold in.
-        let picked = picks(&single);
-        let (sel, ratio) = picked.map_or((None, None), |(sel, ratio)| (Some(sel), Some(ratio)));
-        let lse = sinks.is_some() && sel.is_none();
-        let (o, lse) = decode(
-            &q,
-            &p,
-            pages,
-            window,
-            head_dim,
-            sm_scale,
-            lse,
-            sel.as_ref(),
-            ratio,
-            per_head && sel.is_some(),
-            None,
-            None,
-            None,
-            masks.as_ref(),
-        );
-        arms.push(match lse {
-            Some(lse) => sunk((o, lse)),
-            None => o,
-        });
-    }
-    let rest = first.rest();
-    if let Some(q) = rows_of(rest.clone()) {
-        let p = plan(false, &lanes(None));
-        let picked = picks(&rest);
-        let (sel, ratio) = picked.map_or((None, None), |(sel, ratio)| (Some(sel), Some(ratio)));
-        let lse = sinks.is_some() && sel.is_none();
-        let (o, lse) = prefill(
-            &q,
-            &p,
-            pages,
-            window,
-            head_dim,
-            kv_heads,
-            sm_scale,
-            lse,
-            masks.as_ref(),
-            true,
-            None,
-            sel.as_ref(),
-            ratio,
-            per_head && sel.is_some(),
-            None,
-            None,
-            None,
-        );
-        arms.push(match lse {
-            Some(lse) => sunk((o, lse)),
-            None => o,
-        });
-    }
-    let o = if arms.len() == 1 {
-        arms.remove(0)
-    } else {
-        Value::merge(arms)
-    };
-    if scores {
-        capture_scores(q, inputs, kv, q_heads, kv_heads, head_dim, sm_scale, 32);
-    }
-    o
-}
-
 /// This layer's [`score_capture`] of `q` over `kv`, added into the row the
 /// layers before it filled. The recorder reads the last one out when the
 /// trace is done (`attn.scores` and `attn.scores.pages`), so a trace has one
@@ -1375,13 +833,7 @@ pub fn score_capture(
     let rec = inputs.recorder();
     let rows = poem_ir::Guard::and(q.cond(), rec.guard_of(&crate::fact::scores()));
     let scoring = crate::record::Refine::refined(inputs, rows);
-    let key = format!(
-        "attn.plan_prefill {:?} {q_heads} {kv_heads} {head_dim} None",
-        scoring.rows()
-    );
-    let plan = rec.once(key, || {
-        plan_prefill(&scoring, q_heads, kv_heads, head_dim, None)
-    });
+    let plan = plan(&scoring, q_heads, kv_heads, head_dim, None);
     let q = crate::record::Refine::refined(q, scoring.rows().clone());
     let scores = rec.fresh(Ty::Tensor {
         shape: vec![Dim::Capturing, Dim::ContextTimes(1)],
@@ -1423,103 +875,4 @@ pub fn score_pages(keys: &Value) -> Value {
         &[keys],
     );
     pages
-}
-
-/// Whether any row of `x` can be one `rows` holds for.
-fn possible(x: &Value, rows: poem_ir::Guard) -> bool {
-    use poem_ir::Guard;
-    !Guard::and(x.cond(), rows).implies(&!Guard::Always)
-}
-
-/// Latent attention of the absorbed queries `q` (and their rotated part
-/// `q_pe`) over the latent kv row `kv`: a lane querying one token by decode,
-/// the rest by prefill; with `prefill_only`, every lane by prefill (a draft
-/// head's rows). With a `selection`, each lane reads
-/// only the keys its indexer picked; `window` bounds what a lane without one
-/// reads. With `sinks`, the arms' log-sum-exps are merged and the sink
-/// logits folded in once. What comes back is still in the latent space, for
-/// the model to absorb out.
-///
-/// The host plans are the compiler's, as [`attend`]'s are.
-#[allow(clippy::too_many_arguments)]
-pub fn attend_mla(
-    q: &Value,
-    q_pe: &Value,
-    inputs: &Input,
-    kv: &str,
-    heads: u32,
-    kv_lora_rank: u32,
-    sm_scale: f32,
-    window: Option<u32>,
-    selection: Option<&Value>,
-    sinks: Option<&Weight>,
-    prefill_only: bool,
-) -> Value {
-    use crate::fact;
-    use crate::record::Refine;
-    use poem_ir::Guard;
-
-    let pages = inputs.kv(kv);
-    let rec = inputs.recorder();
-    let plan = |lanes: &Input| {
-        let key = format!("attn.mla_plan {:?} {heads} {kv_lora_rank}", lanes.rows());
-        rec.once(key, || mla_plan(lanes, heads, kv_lora_rank))
-    };
-    // The arm over `rows` of the lanes (and the plan) `lanes` are.
-    let arm = |decode: bool, rows: Guard, lanes: &Input| {
-        let within = |x: &Value| x.refined(Guard::and(x.cond(), rows.clone()));
-        let (q, q_pe) = (within(q), within(q_pe));
-        let selection = selection.map(within);
-        let p = plan(lanes);
-        assert!(
-            selection.is_some() || sinks.is_none(),
-            "`attn.attend_mla` folds sinks into a selection's scores; no dense kernel returns \
-             the log-sum-exp they need"
-        );
-        // A selection's rows are its picks, whatever the window.
-        let window = if selection.is_some() { None } else { window };
-        let score = if decode { mla_decode } else { mla_prefill };
-        score(
-            &q,
-            &p,
-            &q_pe,
-            pages,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            window,
-            sinks.is_some(),
-            selection.as_ref(),
-        )
-    };
-    let arms = if prefill_only {
-        vec![arm(false, Guard::Always, inputs)]
-    } else {
-        let one = rec.guard_of(&fact::single_token());
-        let (decode, prefill) = (one.clone(), !one);
-        vec![
-            arm(true, decode.clone(), &inputs.refined(decode)),
-            arm(false, prefill.clone(), &inputs.refined(prefill)),
-        ]
-    };
-    let join = |mut parts: Vec<Value>| {
-        if parts.len() == 1 {
-            parts.remove(0)
-        } else {
-            Value::merge(parts)
-        }
-    };
-    let (outs, lses): (Vec<Value>, Vec<Option<Value>>) = arms.into_iter().unzip();
-    let scored = join(outs);
-    match sinks {
-        Some(sinks) => {
-            let lse = join(
-                lses.into_iter()
-                    .map(|l| l.expect("an lse a sunk arm"))
-                    .collect(),
-            );
-            sink(&scored, &lse, sinks, kv_lora_rank)
-        }
-        None => scored,
-    }
 }

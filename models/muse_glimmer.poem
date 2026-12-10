@@ -1,40 +1,29 @@
 # Muse Glimmer 30B, and its eight-layer miniature, which reads the first
 # eight layers of the whole model's checkpoint.
 
-load("//pie/codec.poem", "mapped")
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/attn.poem", "attend", "logit_softcap")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("//lib/peft.poem", "lora")
+load("//lib/nn.poem", "rmsnorm", "swiglu")
+load("//lib/norm.poem", "rmsnorm_no_scale")
 
-ATEM = template("atem")
-
+TEMPLATE = template("atem")
 TOKENIZER = tokenizer(markers = [["<|eot|>", "<|end_of_text|>"], ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>"]])
 
-MODELS = [
-    model("muse-glimmer-30b", template = ATEM, tokenizer = TOKENIZER, arch = "muse_glimmer", layers = 52, vocab = 202048),
-    model("muse-glimmer-30b-mini-l24", mini = True, template = ATEM, tokenizer = TOKENIZER, arch = "muse_glimmer", layers = 24, vocab = 202048),
-    model("muse-glimmer-30b-mini-l8", mini = True, template = ATEM, tokenizer = TOKENIZER, arch = "muse_glimmer", layers = 8, vocab = 202048),
-]
-
-DEPLOYMENTS = [
-    deployment("muse-glimmer-30b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("muse-glimmer-30b", weights = dtype.u4g64, kv = dtype.bf16),
-    deployment("muse-glimmer-30b-mini-l24", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("muse-glimmer-30b-mini-l24", weights = dtype.u4g64, kv = dtype.bf16),
-    deployment("muse-glimmer-30b-mini-l8", weights = dtype.bf16, kv = dtype.bf16),
-]
-
-# Muse Glimmer: a dense decoder of sliding-window layers with a full-attention
-# layer every fourth, gated attention and sandwich norms.
-
-def dims(layers = 52):
-    return struct(
+SPECS = [
+    spec(
+        "muse-glimmer-30b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "muse_glimmer",
+        layers = 52,
+        vocab = 202048,
         hidden = 6656,
-        layers = layers,
         full_every = 4,
         q_heads = 32,
         kv_heads = 2,
         head_dim = 128,
         inter = 19968,
-        vocab = 202048,
         window = 2048,
         theta = 500000.0,
         qk_scale = 3.87,
@@ -42,169 +31,158 @@ def dims(layers = 52):
         output_multiplier = 0.19611613,
         norm_eps = 1e-5,
         post_norm_eps = 1e-8,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "muse-glimmer-30b-mini-l24",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "muse_glimmer",
+        layers = 24,
+        vocab = 202048,
+        hidden = 6656,
+        full_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 19968,
+        window = 2048,
+        theta = 500000.0,
+        qk_scale = 3.87,
+        softcap = 20.0,
+        output_multiplier = 0.19611613,
+        norm_eps = 1e-5,
+        post_norm_eps = 1e-8,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "muse-glimmer-30b-mini-l8",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "muse_glimmer",
+        layers = 8,
+        vocab = 202048,
+        hidden = 6656,
+        full_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 19968,
+        window = 2048,
+        theta = 500000.0,
+        qk_scale = 3.87,
+        softcap = 20.0,
+        output_multiplier = 0.19611613,
+        norm_eps = 1e-5,
+        post_norm_eps = 1e-8,
+    ),
+]
+
+# Muse Glimmer: a dense decoder of sliding-window layers with a full-attention
+# layer every fourth, gated attention and sandwich norms.
+
+def layer(l, c, proj, kv):
+    full = l % c.full_every == c.full_every - 1
+    q_w = c.q_heads * c.head_dim
+    kv_w = c.kv_heads * c.head_dim
+    sm_scale = f32(f32(c.qk_scale) / f32(sqrt(c.head_dim)))
+    s = struct(
+        q = linear(c.hidden, q_w, proj),
+        k = linear(c.hidden, kv_w, proj),
+        v = linear(c.hidden, kv_w, proj),
+        gate = linear(c.hidden, q_w, proj),
+        o_proj = lora(linear(q_w, c.hidden, proj)),
+        kv = kv,
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        post_attn_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
+        pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        post_ffw_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
+        mlp = swiglu(c.hidden, c.inter, proj),
     )
 
-DIMS = {
-    "muse-glimmer-30b": dims(),
-    "muse-glimmer-30b-mini-l24": dims(layers = 24),
-    "muse-glimmer-30b-mini-l8": dims(layers = 8),
-}
+    def forward(s, y, inputs, positions, windows):
+        win = windows[1 if full else 0]
+        normed = s.attn_norm(y)
+        pages = inputs.kv(s.kv)
 
-def layout(id, deploy):
-    w = roles(deploy, "w", exact = True).w
-    d = DIMS[id]
-    if deploy.layers:
-        d = dims(layers = deploy.layers)
-    proj = w
-    hidden = d.hidden
-    hd = d.head_dim
-    q_w = d.q_heads * hd
-    kv_w = d.kv_heads * hd
-    iw = d.inter
-
-    def layer(l):
-        norm = lambda s: weight([hidden])
-        lora_a, lora_b = banks(hidden)
-        return struct(
-            full = l % d.full_every == d.full_every - 1,
-            q = weight([q_w, hidden], proj),
-            k = weight([kv_w, hidden], proj),
-            v = weight([kv_w, hidden], proj),
-            gate = weight([q_w, hidden], proj),
-            o_proj = weight([hidden, q_w], proj),
-            kv = state([tokens, 2, d.kv_heads, hd], deploy.kv),
-            attn_norm = norm("attn_norm"),
-            attn_norm_eps = d.norm_eps,
-            post_attn_norm = norm("post_attn_norm"),
-            post_attn_norm_eps = d.post_norm_eps,
-            pre_ffw_norm = norm("pre_ffw_norm"),
-            pre_ffw_norm_eps = d.norm_eps,
-            post_ffw_norm = norm("post_ffw_norm"),
-            post_ffw_norm_eps = d.post_norm_eps,
-            mlp = struct(
-                gate = weight([iw, hidden], proj),
-                up = weight([iw, hidden], proj),
-            ),
-            inter = iw,
-            down = weight([hidden, iw], proj),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-
-    lm_head = weight([d.vocab, hidden], proj)
-    return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        window = d.window,
-        theta = d.theta,
-        sm_scale = f32(f32(d.qk_scale) / f32(sqrt(hd))),
-        norm_eps = d.norm_eps,
-        softcap = d.softcap,
-        output_multiplier = d.output_multiplier,
-        embed = weight([d.vocab, hidden], w),
-        lm_head = lm_head,
-        layers = [layer(l) for l in range(d.layers)],
-        final_norm = weight([hidden]),
-        final_norm_eps = d.norm_eps,
-    )
-
-# How a Muse Glimmer checkpoint is laid out: transformers' names, the text
-# model under `model.language_model.`, and mlx_lm's, under `language_model.model.`.
-
-LAYOUTS = {
-    "huggingface": struct(trunk = "model.language_model.", lm_head = "lm_head.weight"),
-    "mlx_lm": struct(trunk = "language_model.model.", lm_head = "language_model.lm_head.weight"),
-}
-
-def formats(m):
-    return [safetensors_format(m, "huggingface"), safetensors_format(m, "mlx_lm")]
-
-def safetensors_format(m, name):
-    layout = LAYOUTS[name]
-    return format(
-        name,
-        recognizes = lambda checkpoint: has(layout.trunk + "embed_tokens.weight"),
-        read = lambda reads: mapped(reads, m, rows(layout), quantized = "read"),
-    )
-
-def rows(layout):
-    """The checkpoint's names, under `layout`'s prefixes, mapped onto the
-    layout's."""
-    t = lambda leaf: layout.trunk + leaf
-    n = lambda leaf: t("layers.{l}." + leaf)
-    return [
-        (t("embed_tokens.weight"), "embed"),
-        (t("norm.weight"), "final_norm"),
-        (layout.lm_head, "lm_head"),
-        (n("input_layernorm.weight"), "layers.{l}.attn_norm"),
-        (n("post_attention_layernorm.weight"), "layers.{l}.post_attn_norm"),
-        (n("pre_feedforward_layernorm.weight"), "layers.{l}.pre_ffw_norm"),
-        (n("post_feedforward_layernorm.weight"), "layers.{l}.post_ffw_norm"),
-        (n("self_attn.q_proj.weight"), "layers.{l}.q"),
-        (n("self_attn.k_proj.weight"), "layers.{l}.k"),
-        (n("self_attn.v_proj.weight"), "layers.{l}.v"),
-        (n("self_attn.gate_proj.weight"), "layers.{l}.gate"),
-        (n("self_attn.o_proj.weight"), "layers.{l}.o_proj"),
-        (n("mlp.gate_proj.weight"), "layers.{l}.mlp.gate"),
-        (n("mlp.up_proj.weight"), "layers.{l}.mlp.up"),
-        (n("mlp.down_proj.weight"), "layers.{l}.down"),
-    ]
-
-# The forward of Muse Glimmer: sandwich-normed gated attention over a sliding
-# window, every fourth layer over the whole context, then a SwiGLU MLP.
-
-WINDOWED = 0
-FULL = 1
-
-def forward(m, inputs):
-    d = m.head_dim
-    windows = [m.window, None]
-    positions = inputs.positions()
-
-    y = ops.elemwise.rmsnorm_no_scale(
-        ops.gather.embed(inputs.tokens(), m.embed, m.vocab),
-        m.hidden,
-        m.norm_eps,
-    )
-    routes = inputs.adapter_routes()
-
-    def block(l, w, y):
-        reading = FULL if w.full else WINDOWED
-        win = windows[reading]
-        normed = ops.elemwise.rmsnorm_plus_one(y, w.attn_norm, w.attn_norm_eps)
-        pages = inputs.kv(w.kv)
-
-        q, k, v = ops.linear.matmul(normed, w.q), ops.linear.matmul(normed, w.k), ops.linear.matmul(normed, w.v)
-        q = ops.elemwise.rmsnorm_no_scale(q, d, m.norm_eps)
-        k = ops.elemwise.rmsnorm_no_scale(k, d, m.norm_eps)
-        if not w.full:
-            q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
+        q, k, v = s.q(normed), s.k(normed), s.v(normed)
+        q = rmsnorm_no_scale(q, c.head_dim, c.norm_eps)
+        k = rmsnorm_no_scale(k, c.head_dim, c.norm_eps)
+        if not full:
+            q, k = ops.elemwise.rope(q, positions, c.head_dim, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
 
         # Each lane by its kind; a full layer's scores are read out.
-        a = ops.attn.attend(q, inputs, w.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = w.full)
+        a = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, c.head_dim, sm_scale, window = win, mask = True, scores = full)
 
-        gate = ops.linear.matmul(normed, w.gate)
-        o = ops.linear.matmul(ops.elemwise.gate_sigmoid_mul(a, gate), w.o_proj)
-        o = corrected(normed, o, w, routes)
+        o = s.o_proj(gate_sigmoid_mul(a, s.gate(normed)))
 
-        y = ops.elemwise.residual_add(
-            ops.elemwise.rmsnorm_plus_one(o, w.post_attn_norm, w.post_attn_norm_eps),
-            y,
+        y = residual_add(s.post_attn_norm(o), y)
+        mlp_in = s.pre_ffw_norm(y)
+        return residual_add(s.post_ffw_norm(s.mlp(mlp_in)), y)
+
+    return module(s, forward)
+
+def model(c, deploy):
+    w = roles(deploy, "w", exact = True).w
+    n_layers = deploy.layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden, w),
+        lm_head = linear(c.hidden, c.vocab, w),
+        layers = [layer(l, c, w, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for l in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs):
+        windows = [c.window, None]
+        positions = inputs.positions()
+        y = rmsnorm_no_scale(s.embed(inputs.tokens()), c.hidden, c.norm_eps)
+        for blk in s.layers:
+            y = blk(y, inputs, positions, windows)
+        x = ops.gather.rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())
+        output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
+
+    return module(s, forward)
+
+# How a Muse Glimmer checkpoint is laid out: Hugging Face's names, the text
+# model under `model.language_model.`, and MLX's, under `language_model.model.`.
+
+def checkpoints(m):
+    def glimmer_checkpoint(name, trunk, lm_head):
+        t = lambda leaf: trunk + leaf
+        n = lambda leaf: t("layers.{l}." + leaf)
+        return checkpoint(
+            name,
+            recognizes = lambda checkpoint: has(trunk + "embed_tokens.weight"),
+            quantized = "read",
+            map = [
+                (t("embed_tokens.weight"), "embed"),
+                (t("norm.weight"), "final_norm.w"),
+                (lm_head, "lm_head"),
+                (n("input_layernorm.weight"), "layers.{l}.attn_norm.w"),
+                (n("post_attention_layernorm.weight"), "layers.{l}.post_attn_norm.w"),
+                (n("pre_feedforward_layernorm.weight"), "layers.{l}.pre_ffw_norm.w"),
+                (n("post_feedforward_layernorm.weight"), "layers.{l}.post_ffw_norm.w"),
+                (n("self_attn.q_proj.weight"), "layers.{l}.q"),
+                (n("self_attn.k_proj.weight"), "layers.{l}.k"),
+                (n("self_attn.v_proj.weight"), "layers.{l}.v"),
+                (n("self_attn.gate_proj.weight"), "layers.{l}.gate"),
+                (n("self_attn.o_proj.weight"), "layers.{l}.o_proj"),
+                (n("mlp.gate_proj.weight"), "layers.{l}.mlp.gate"),
+                (n("mlp.up_proj.weight"), "layers.{l}.mlp.up"),
+                (n("mlp.down_proj.weight"), "layers.{l}.mlp.down"),
+            ],
         )
-        mlp_in = ops.elemwise.rmsnorm_plus_one(y, w.pre_ffw_norm, w.pre_ffw_norm_eps)
-        gate, up = ops.linear.matmul(mlp_in, w.mlp.gate), ops.linear.matmul(mlp_in, w.mlp.up)
-        act = ops.linear.glu(gate, gating.swiglu(), up = up)
-        f = ops.linear.matmul(act, w.down)
-        return ops.elemwise.residual_add(
-            ops.elemwise.rmsnorm_plus_one(f, w.post_ffw_norm, w.post_ffw_norm_eps),
-            y,
-        )
 
-    y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps) * m.output_multiplier
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    output("logits", ops.attn.logit_softcap(ops.linear.lm_head(x, m.lm_head), m.softcap))
+    return [
+        glimmer_checkpoint("hf", "model.language_model.", "lm_head.weight"),
+        glimmer_checkpoint("mlx", "language_model.model.", "language_model.lm_head.weight"),
+    ]

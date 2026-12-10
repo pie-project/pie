@@ -5,7 +5,7 @@
 //!
 //! Starts that seat-to-end holds are let go in the same order.
 
-use plex::prelude::*;
+use policy::prelude::*;
 use worker_defaults::{Defaults, wake};
 
 #[derive(Default)]
@@ -37,4 +37,4 @@ impl Policy for Priority {
     }
 }
 
-plex::export!(Priority);
+policy::export!(Priority);

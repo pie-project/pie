@@ -1,0 +1,1165 @@
+# ROCm Gather & Layout Kernel Manifest (`kernels/rocm/gather/gather.poem`).
+# Direct Tier-1 primitive dispatch for `gather.*` operations.
+
+def _route_threads(width):
+    t = ((width + 63) // 64) * 64
+    if t < 64:
+        t = 64
+    if t > 1024:
+        t = 1024
+    return t
+
+def _elem_bytes(dt):
+    if dt == dtype.bf16 or dt == dtype.f16:
+        return 2
+    if dt == dtype.f32 or dt == dtype.i32 or dt == dtype.u32:
+        return 4
+    if dt == dtype.u8 or dt == dtype.i8 or dt == dtype.e4m3 or dt == dtype.e8m0:
+        return 1
+    if dt == dtype.i64:
+        return 8
+    return 0
+
+def _bf16_f16_f32(dt):
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    if dt == dtype.f32:
+        return "float"
+    return None
+
+def _bf16_f16(dt):
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    return None
+
+def _move_unit(row_bytes, aligned16, aligned4):
+    if row_bytes % 16 == 0 and aligned16:
+        return ("::pie::b128", 16)
+    if row_bytes % 4 == 0 and aligned4:
+        return ("::pie::i32", 4)
+    return ("::pie::u8", 1)
+
+# 1. gather.split_heads
+def _split_heads(call, dev):
+    dt = call.dtype("x")
+    t = _bf16_f16(dt)
+    if t == None:
+        return None
+    heads = call.attr("heads", 0)
+    left_dim = call.attr("left_dim", 0)
+    right_dim = call.attr("right_dim", 0)
+    rows = call.rows("left")
+    if rows <= 0 or heads <= 0 or left_dim <= 0 or right_dim <= 0:
+        return None
+    if call.dtype("left") != dt or call.dtype("right") != dt:
+        return None
+    if call.cols("left") != heads * left_dim or call.cols("right") != heads * right_dim:
+        return None
+    if call.cols("x") != heads * (left_dim + right_dim) or call.rows("right") != rows:
+        return None
+
+    if left_dim == right_dim and dt == dtype.bf16:
+        blk = 64 if left_dim < 128 else 128
+        return launch(
+            source = "rows.hip",
+            entry = "::pie::layout::split_q_gate",
+            grid = [rows, heads, 1],
+            block = [blk, 1, 1],
+            args = [
+                IN("x", offset = False),
+                OUT("left", offset = False),
+                OUT("right", offset = False),
+                rows,
+                heads,
+                left_dim,
+                WINDOW,
+            ],
+        )
+
+    vec = 8 if (left_dim % 8 == 0 and right_dim % 8 == 0) else 1
+    per = (left_dim + right_dim) // vec
+    total = rows * heads * per
+    if total <= 0 or total > 2147483647:
+        return None
+    return launch(
+        source = "rocm/attn/mla.hip",
+        entry = "::pie::attn::mla_split_q_b<{}, {}>".format(t, vec),
+        grid = [(total + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("left", offset = False),
+            OUT("right", offset = False),
+            total,
+            heads,
+            left_dim,
+            right_dim,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.split_heads",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["left", "right"],
+    attrs = ["heads", "left_dim", "right_dim", "aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _split_heads),
+        variant(when = {"x.dtype": dtype.f16}, configure = _split_heads),
+    ],
+)
+
+# 2. gather.split_cols (2-way split_rows and 3-way symmetric bf16 split_qkv)
+def _split_cols(call, dev):
+    dt = call.dtype("x")
+    if call.has("o2"):
+        if dt != dtype.bf16:
+            return None
+        if call.dtype("o0") != dtype.bf16 or call.dtype("o1") != dtype.bf16 or call.dtype("o2") != dtype.bf16:
+            return None
+        q_dim = call.cols("o0")
+        kv_dim = call.cols("o1")
+        if kv_dim != call.cols("o2") or (q_dim <= 0 and kv_dim <= 0):
+            return None
+        if q_dim + 2 * kv_dim != call.cols("x"):
+            return None
+        rows = call.rows("o0")
+        if rows <= 0 or call.rows("o1") != rows or call.rows("o2") != rows:
+            return None
+        max_w = q_dim if q_dim > kv_dim else kv_dim
+        return launch(
+            source = "rows.hip",
+            entry = "::pie::layout::split_qkv",
+            grid = [rows, (max_w + 255) // 256, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("x", offset = False),
+                OUT("o0", offset = False),
+                OUT("o1", offset = False),
+                OUT("o2", offset = False),
+                q_dim,
+                kv_dim,
+                WINDOW,
+            ],
+        )
+
+    if dt != dtype.bf16 and dt != dtype.f32:
+        return None
+    if not call.has("o0") or not call.has("o1"):
+        return None
+    if call.dtype("o0") != dt or call.dtype("o1") != dt:
+        return None
+    left_dim = call.cols("o0")
+    right_dim = call.cols("o1")
+    rows = call.rows("o0")
+    if rows <= 0 or left_dim <= 0 or right_dim <= 0 or call.rows("o1") != rows:
+        return None
+    total = left_dim + right_dim
+    if total != call.cols("x"):
+        return None
+    t = "::pie::bf16" if dt == dtype.bf16 else "float"
+    return launch(
+        source = "rows.hip",
+        entry = "::pie::layout::split_rows<{}>".format(t),
+        grid = [rows, (total + 8 * 256 - 1) // (8 * 256), 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("o0", offset = False),
+            OUT("o1", offset = False),
+            left_dim,
+            right_dim,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.split_cols",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["o0", "o1", "o2"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _split_cols),
+        variant(when = {"x.dtype": dtype.f32}, configure = _split_cols),
+    ],
+)
+
+# 3. gather.split_qkv_padded
+def _split_qkv_padded(call, dev):
+    q_heads = call.attr("q_heads", 0)
+    kv_heads = call.attr("kv_heads", 0)
+    qk_w = call.attr("qk_width", 0)
+    v_w = call.attr("v_width", 0)
+    head_dim = call.attr("head_dim", 0)
+    aligned16 = call.attr("aligned16", False)
+    rows = call.rows("q")
+    if rows <= 0 or q_heads < 0 or kv_heads < 0 or head_dim <= 0:
+        return None
+    if not aligned16 or qk_w % 8 != 0 or v_w % 8 != 0 or head_dim % 8 != 0:
+        return None
+    if qk_w > head_dim or v_w > head_dim:
+        return None
+    if call.dtype("q") != dtype.bf16 or call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16:
+        return None
+    out8 = (q_heads + 2 * kv_heads) * (head_dim // 8)
+    if out8 <= 0:
+        return None
+    return launch(
+        source = "rows.hip",
+        entry = "::pie::layout::split_qkv_padded",
+        grid = [rows, (out8 + 255) // 256, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("packed", offset = False),
+            OUT("q", offset = False),
+            OUT("k", offset = False),
+            OUT("v", offset = False),
+            q_heads,
+            kv_heads,
+            qk_w,
+            v_w,
+            head_dim,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.split_qkv_padded",
+    target = "rocm",
+    stage = "pre",
+    ins = ["packed"],
+    outs = ["q", "k", "v"],
+    attrs = ["q_heads", "kv_heads", "qk_width", "v_width", "head_dim", "aligned16"],
+    variants = [
+        variant(when = {"packed.dtype": dtype.bf16}, configure = _split_qkv_padded),
+    ],
+)
+
+# 4. gather.concat_cols (1..4 inputs per plan, or repeated single input via hc_expand)
+def _concat_cols(call, dev):
+    y_dt = call.dtype("y")
+    elem = _elem_bytes(y_dt)
+    rows = call.rows("y")
+    y_cols = call.cols("y")
+    if elem <= 0 or rows <= 0 or y_cols <= 0:
+        return None
+    repeat = call.attr("repeat", 0)
+    if repeat > 1:
+        if repeat > 8:
+            return None
+        t = _bf16_f16(y_dt)
+        if t == None or call.dtype("x0") != y_dt:
+            return None
+        w0 = call.cols("x0")
+        if w0 <= 0 or w0 * repeat != y_cols or call.rows("x0") != rows:
+            return None
+        chunks = (w0 + 8 * 128 - 1) // (8 * 128)
+        return launch(
+            source = "rocm/elemwise/hc.hip",
+            entry = "::pie::elemwise::hc_expand<{}, {}, 128, ::pie::false_type::value>".format(t, repeat),
+            grid = [rows, chunks, 1],
+            block = [128, 1, 1],
+            args = [
+                IN("x0", offset = False),
+                OUT("y", offset = False),
+                w0,
+                WINDOW,
+            ],
+        )
+
+    stride = y_cols * elem
+    if stride > 2147483647:
+        return None
+    at = call.attr("base_byte_off", 0)
+    align_mask = call.attr("align_mask", 0)
+    passes = []
+    slots = ["x0", "x1", "x2", "x3"]
+    for idx in range(4):
+        name = slots[idx]
+        if not call.has(name):
+            continue
+        if call.dtype(name) != y_dt or call.rows(name) != rows:
+            return None
+        width = call.cols(name) * elem
+        if width < 0 or at + width > stride or width > 2147483647 or at > 2147483647:
+            return None
+        aligned = ((align_mask >> idx) & 1) != 0
+        wide = 1 if (width % 16 == 0 and stride % 16 == 0 and at % 16 == 0 and aligned) else 0
+        per = (width // 16) if wide else width
+        threads = rows * per
+        if threads > 2147483647:
+            return None
+        if threads > 0:
+            passes.append(
+                launch(
+                    source = "rows.hip",
+                    entry = "::pie::layout::concat_cols",
+                    grid = [(threads + 255) // 256, 1, 1],
+                    block = [256, 1, 1],
+                    args = [
+                        IN(name, offset = False),
+                        OUT("y", offset = False),
+                        rows,
+                        width,
+                        stride,
+                        at,
+                        wide,
+                    ],
+                )
+            )
+        at = at + width
+    if len(passes) == 0:
+        return None
+    return plan(passes = passes)
+
+kernel(
+    "gather.concat_cols",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x0", "x1", "x2", "x3"],
+    outs = ["y"],
+    attrs = ["repeat", "base_byte_off", "align_mask"],
+    variants = [
+        variant(when = {"y.dtype": dtype.bf16}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.f16}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.f32}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.i32}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.u32}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.u8}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.i8}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.e4m3}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.e8m0}, configure = _concat_cols),
+        variant(when = {"y.dtype": dtype.i64}, configure = _concat_cols),
+    ],
+)
+
+# 5. gather.rows
+def _gather_rows(call, dev):
+    dt = call.dtype("y")
+    elem = _elem_bytes(dt)
+    if elem <= 0 or elem == 8 or call.dtype("x") != dt or call.dtype("rows") != dtype.i32:
+        return None
+    out_rows = call.rows("y")
+    width = call.cols("y")
+    if out_rows <= 0 or width <= 0 or call.rows("rows") != out_rows or call.cols("x") != width:
+        return None
+    row_bytes = width * elem
+    aligned16 = call.attr("aligned16", False)
+    aligned4 = call.attr("aligned4", False)
+    wide_x = call.attr("wide_x", False)
+    unit, unit_b = _move_unit(row_bytes, aligned16, aligned4)
+    per_row = row_bytes // unit_b
+    if per_row <= 0 or per_row > 2147483647:
+        return None
+    return launch(
+        source = "rows.hip",
+        entry = "::pie::layout::gather_rows<{}>".format(unit),
+        grid = [out_rows, 1, 1],
+        block = [_route_threads(per_row), 1, 1],
+        args = [
+            IN_WIDE("x") if wide_x else IN("x", offset = False),
+            OUT("y", offset = False),
+            IN("rows", offset = False),
+            per_row,
+        ],
+    )
+
+kernel(
+    "gather.rows",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "rows"],
+    outs = ["y"],
+    attrs = ["wide_x", "aligned16", "aligned4"],
+    variants = [
+        variant(when = {"rows.dtype": dtype.i32}, configure = _gather_rows),
+    ],
+)
+
+# 6. gather.slice
+def _slice(call, dev):
+    dt = call.dtype("x")
+    t = _bf16_f16_f32(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    x_width = call.cols("x")
+    offset = call.attr("offset", 0)
+    width = call.attr("width", 0)
+    rows = call.rows("y")
+    if rows <= 0 or width <= 0 or offset < 0 or offset + width > x_width or call.cols("y") != width:
+        return None
+    return launch(
+        source = "rows.hip",
+        entry = "::pie::layout::select<{}>".format(t),
+        grid = [rows, 1, 1],
+        block = [_route_threads(width), 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("y", offset = False),
+            x_width,
+            offset,
+            width,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.slice",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["offset", "width"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _slice),
+        variant(when = {"x.dtype": dtype.f16}, configure = _slice),
+        variant(when = {"x.dtype": dtype.f32}, configure = _slice),
+    ],
+)
+
+# 7. gather.transpose
+def _transpose(call, dev):
+    dt = call.dtype("x")
+    t = _bf16_f16_f32(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.cols("x") != width:
+        return None
+    return launch(
+        source = "rows.hip",
+        entry = "::pie::layout::transpose_row<{}>".format(t),
+        grid = [rows, 1, 1],
+        block = [_route_threads(width), 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("y", offset = False),
+            width,
+            ATTR("d0"),
+            ATTR("d1"),
+            ATTR("d2"),
+            ATTR("d3"),
+            ATTR("s0"),
+            ATTR("s1"),
+            ATTR("s2"),
+            ATTR("s3"),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.transpose",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["d0", "d1", "d2", "d3", "s0", "s1", "s2", "s3"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _transpose),
+        variant(when = {"x.dtype": dtype.f16}, configure = _transpose),
+        variant(when = {"x.dtype": dtype.f32}, configure = _transpose),
+    ],
+)
+
+# 8. gather.scatter_live_rows
+def _scatter_live_rows(call, dev):
+    dt = call.dtype("src")
+    t = _bf16_f16_f32(dt)
+    if t == None or call.dtype("y") != dt or call.dtype("routes") != dtype.i32:
+        return None
+    rows = call.rows("src")
+    width = call.cols("src")
+    if rows <= 0 or width <= 0 or call.rows("routes") != rows or call.cols("y") != width:
+        return None
+    return launch(
+        source = "scatter_live.hip",
+        entry = "::pie::layout::scatter_live_rows<{}>".format(t),
+        grid = [rows, 1, 1],
+        block = [_route_threads(width), 1, 1],
+        args = [
+            IN("src", offset = False),
+            OUT_WIDE("y"),
+            IN("routes", offset = False),
+            width,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.scatter_live_rows",
+    target = "rocm",
+    stage = "pre",
+    ins = ["src", "routes"],
+    outs = ["y"],
+    variants = [
+        variant(when = {"src.dtype": dtype.bf16}, configure = _scatter_live_rows),
+        variant(when = {"src.dtype": dtype.f16}, configure = _scatter_live_rows),
+        variant(when = {"src.dtype": dtype.f32}, configure = _scatter_live_rows),
+    ],
+)
+
+# 9. gather.pack_rows
+def _pack_rows(call, dev):
+    dt = call.dtype("y")
+    elem = _elem_bytes(dt)
+    if elem <= 0 or elem == 8 or call.dtype("x") != dt or call.dtype("perm") != dtype.i32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.cols("x") != width:
+        return None
+    if call.rows("perm") * call.cols("perm") < rows:
+        return None
+    row_bytes = width * elem
+    unit, unit_b = _move_unit(row_bytes, call.attr("aligned16", False), call.attr("aligned4", False))
+    per_row = row_bytes // unit_b
+    if per_row <= 0 or per_row > 2147483647:
+        return None
+    return launch(
+        source = "rows.hip",
+        entry = "::pie::layout::pack_rows<{}>".format(unit),
+        grid = [rows, 1, 1],
+        block = [_route_threads(per_row), 1, 1],
+        args = [
+            IN_WIDE("x"),
+            IN("perm", offset = False),
+            OUT("y", offset = False),
+            per_row,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.pack_rows",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "perm"],
+    outs = ["y"],
+    attrs = ["aligned16", "aligned4"],
+    variants = [
+        variant(when = {"perm.dtype": dtype.i32}, configure = _pack_rows),
+    ],
+)
+
+# 10. gather.unpack_rows
+def _unpack_rows(call, dev):
+    dt = call.dtype("x")
+    elem = _elem_bytes(dt)
+    if elem <= 0 or elem == 8 or call.dtype("y") != dt or call.dtype("perm") != dtype.i32:
+        return None
+    rows = call.rows("x")
+    width = call.cols("x")
+    if rows <= 0 or width <= 0 or call.cols("y") != width:
+        return None
+    if call.rows("perm") * call.cols("perm") < rows:
+        return None
+    row_bytes = width * elem
+    unit, unit_b = _move_unit(row_bytes, call.attr("aligned16", False), call.attr("aligned4", False))
+    per_row = row_bytes // unit_b
+    if per_row <= 0 or per_row > 2147483647:
+        return None
+    return launch(
+        source = "rows.hip",
+        entry = "::pie::layout::unpack_rows<{}>".format(unit),
+        grid = [rows, 1, 1],
+        block = [_route_threads(per_row), 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("perm", offset = False),
+            OUT_WIDE("y"),
+            per_row,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "gather.unpack_rows",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "perm"],
+    outs = ["y"],
+    attrs = ["aligned16", "aligned4"],
+    variants = [
+        variant(when = {"perm.dtype": dtype.i32}, configure = _unpack_rows),
+    ],
+)
+
+# 11. gather.group_rows
+def _group_rows(call, dev):
+    if call.dtype("csr") != dtype.i32 or call.dtype("groups") != dtype.i32 or call.dtype("lanes") != dtype.i32:
+        return None
+    if call.dtype("y") != dtype.f32 or call.cols("y") != 1:
+        return None
+    rows = call.rows("y")
+    csr_rows = call.rows("csr")
+    lane_count = call.rows("groups")
+    if rows <= 0 or csr_rows <= 0 or call.rows("lanes") < rows:
+        return None
+    return launch(
+        source = "rocm/elemwise/posenc.hip",
+        entry = "::pie::elemwise::group_rows",
+        grid = [(rows + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("csr", offset = False),
+            IN("groups", offset = False),
+            IN("lanes", offset = False),
+            OUT("y", offset = False),
+            lane_count,
+            csr_rows - 1,
+            rows,
+        ],
+    )
+
+kernel(
+    "gather.group_rows",
+    target = "rocm",
+    stage = "pre",
+    ins = ["csr", "groups", "lanes"],
+    outs = ["y"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _group_rows),
+    ],
+)
+
+# 12. gather.group_first
+def _group_first(call, dev):
+    if call.dtype("csr") != dtype.i32 or call.dtype("groups") != dtype.i32 or call.dtype("lanes") != dtype.i32:
+        return None
+    if call.dtype("x") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    width = call.cols("y")
+    rows = call.rows("y")
+    x_rows = call.rows("x")
+    csr_rows = call.rows("csr")
+    lane_count = call.rows("groups")
+    if rows <= 0 or width <= 0 or call.cols("x") != width or csr_rows <= 0 or call.rows("lanes") < rows:
+        return None
+    return launch(
+        source = "rocm/elemwise/posenc.hip",
+        entry = "::pie::elemwise::group_first",
+        grid = [(rows + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("csr", offset = False),
+            IN("groups", offset = False),
+            IN("lanes", offset = False),
+            OUT("y", offset = False),
+            width,
+            x_rows,
+            lane_count,
+            csr_rows - 1,
+            rows,
+        ],
+    )
+
+kernel(
+    "gather.group_first",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "csr", "groups", "lanes"],
+    outs = ["y"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _group_first),
+    ],
+)
+
+# 13. gather.pool_rows
+def _pool_rows(call, dev):
+    dt = call.dtype("x")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    side = call.attr("side", 0)
+    width = call.cols("x")
+    x_rows = call.rows("x")
+    if side <= 0 or width <= 0 or call.cols("y") != width:
+        return None
+    blk = side * side
+    if blk <= 0 or x_rows < blk:
+        return None
+    out_rows = x_rows // blk
+    if call.rows("y") < out_rows:
+        return None
+    return launch(
+        source = "fold.hip",
+        entry = "::pie::layout::pool_rows<{}>".format(t),
+        grid = [out_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("y", offset = False),
+            width,
+            blk,
+        ],
+    )
+
+kernel(
+    "gather.pool_rows",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["side"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _pool_rows),
+        variant(when = {"x.dtype": dtype.f16}, configure = _pool_rows),
+    ],
+)
+
+# 14. gather.merge_rows
+def _merge_rows(call, dev):
+    dt = call.dtype("x")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    side = call.attr("side", 0)
+    width = call.cols("x")
+    x_rows = call.rows("x")
+    if side <= 0 or width <= 0:
+        return None
+    blk = side * side
+    if blk <= 0 or x_rows < blk or call.cols("y") != blk * width:
+        return None
+    out_rows = x_rows // blk
+    if call.rows("y") < out_rows:
+        return None
+    return launch(
+        source = "fold.hip",
+        entry = "::pie::layout::merge_rows<{}>".format(t),
+        grid = [out_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("y", offset = False),
+            width,
+            blk,
+        ],
+    )
+
+kernel(
+    "gather.merge_rows",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["side"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _merge_rows),
+        variant(when = {"x.dtype": dtype.f16}, configure = _merge_rows),
+    ],
+)
+
+# 15. gather.pixels
+def _pixels(call, dev):
+    if call.dtype("y") != dtype.bf16:
+        return None
+    patch = call.attr("patch", 0)
+    temporal = call.attr("temporal", 0)
+    order = call.attr("order", 0)
+    x_rows = call.rows("x")
+    x_cols = call.cols("x")
+    y_cols = call.cols("y")
+    if patch <= 0 or temporal <= 0 or x_rows <= 0 or y_cols <= 0:
+        return None
+    in_width = patch * patch * 3
+    if x_cols != in_width or y_cols != temporal * in_width or call.rows("y") < x_rows:
+        return None
+    if call.attr("std0", 0.0) == 0.0 or call.attr("std1", 0.0) == 0.0 or call.attr("std2", 0.0) == 0.0:
+        return None
+    return launch(
+        source = "pixels.hip",
+        entry = "::pie::layout::pixels<::pie::bf16>",
+        grid = [x_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            OUT("y", offset = False),
+            patch,
+            y_cols,
+            order,
+            ATTR("mean0"),
+            ATTR("mean1"),
+            ATTR("mean2"),
+            ATTR("std0"),
+            ATTR("std1"),
+            ATTR("std2"),
+        ],
+    )
+
+kernel(
+    "gather.pixels",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["patch", "order", "temporal", "mean0", "mean1", "mean2", "std0", "std1", "std2"],
+    variants = [
+        variant(when = {"x.dtype": dtype.u8}, configure = _pixels),
+    ],
+)
+
+# 16. gather.grid_taps
+def _grid_taps(call, dev):
+    if call.dtype("grids") != dtype.i32 or call.dtype("segments") != dtype.i32:
+        return None
+    if call.dtype("ids") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    if call.cols("positions") != 3 or call.cols("grids") != 3:
+        return None
+    bilinear = call.attr("bilinear", False)
+    side = call.attr("side", 0)
+    taps = 4 if bilinear else 2
+    patches = call.rows("positions")
+    images = call.rows("segments") - 1
+    if patches <= 0 or images <= 0 or side <= 0:
+        return None
+    if call.cols("ids") != taps or call.cols("weights") != taps:
+        return None
+    if call.rows("ids") < patches or call.rows("weights") < patches:
+        return None
+    kind = 0 if bilinear else 1
+    return launch(
+        source = "grid_taps.hip",
+        entry = "::pie::layout::grid_taps",
+        grid = [(patches + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("positions", offset = False),
+            IN("grids", offset = False),
+            IN("segments", offset = False),
+            OUT("ids", offset = False),
+            OUT("weights", offset = False),
+            kind,
+            side,
+            images,
+            patches,
+        ],
+    )
+
+kernel(
+    "gather.grid_taps",
+    target = "rocm",
+    stage = "pre",
+    ins = ["positions", "grids", "segments"],
+    outs = ["ids", "weights"],
+    attrs = ["bilinear", "side"],
+    variants = [
+        variant(when = {"positions.dtype": dtype.i32}, configure = _grid_taps),
+    ],
+)
+
+# 17. gather.embed (plain, vocab shard, concat dense, weighted, concat mxfp8)
+def _embed(call, dev):
+    mode = call.attr("mode", 0)
+    vocab = call.attr("vocab", 0)
+    rows = call.rows("y")
+    y_width = call.cols("y")
+    if rows <= 0 or y_width <= 0 or vocab <= 0 or call.rows("ids") != rows:
+        return None
+
+    # Mode 0: plain bf16 resident
+    if mode == 0:
+        if call.dtype("table") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+            return None
+        vec = (y_width % 8 == 0) and call.attr("aligned16", False)
+        per_row = (y_width // 8) if vec else y_width
+        total = rows * per_row
+        blocks = (total + 255) // 256
+        if blocks > 2147483647:
+            return None
+        entry = (
+            "::pie::layout::embed<::pie::true_type::value>"
+            if vec
+            else "::pie::layout::embed<::pie::false_type::value>"
+        )
+        return launch(
+            source = "rows.hip",
+            entry = entry,
+            grid = [blocks, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("table", offset = False),
+                OUT("y", offset = False),
+                y_width,
+                vocab,
+                rows,
+                per_row,
+                WINDOW,
+                NULL_PTR,
+                1,
+                NULL_PTR,
+            ],
+        )
+
+    # Mode 1: plain bf16 vocab shard
+    if mode == 1:
+        if call.dtype("table") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+            return None
+        local = call.rows("table")
+        if local <= 0:
+            return None
+        return launch(
+            source = "rows.hip",
+            entry = "::pie::layout::embed_vocab_shard",
+            grid = [rows, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("table", offset = False),
+                OUT("y", offset = False),
+                y_width,
+                local,
+                ATTR("vocab_offset"),
+                WINDOW,
+            ],
+        )
+
+    # Mode 2: concat dense (bf16 / f16)
+    if mode == 2:
+        t = _bf16_f16(call.dtype("table"))
+        if t == None or call.dtype("y") != call.dtype("table"):
+            return None
+        heads = call.cols("ids")
+        width = call.cols("table")
+        if heads <= 0 or width <= 0 or y_width != heads * width:
+            return None
+        total = rows * heads * width
+        if total > 2147483647:
+            return None
+        tbl_rows = call.rows("table")
+        held = tbl_rows if tbl_rows < vocab else vocab
+        return launch(
+            source = "embed_concat.hip",
+            entry = "::pie::layout::embed_concat<{}>".format(t),
+            grid = [(total + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("table", offset = False),
+                OUT("y", offset = False),
+                rows,
+                heads,
+                width,
+                vocab,
+                held,
+                ATTR("vocab_offset"),
+                WINDOW,
+            ],
+        )
+
+    # Mode 3: weighted (bf16 / f16) with optional ExpertTable
+    if mode == 3:
+        t = _bf16_f16(call.dtype("table"))
+        if t == None or call.dtype("y") != call.dtype("table"):
+            return None
+        if not call.has("weights") or call.dtype("weights") != dtype.f32:
+            return None
+        taps = call.cols("ids")
+        if taps <= 0 or call.rows("weights") != rows or call.cols("weights") != taps:
+            return None
+        return launch(
+            source = "embed_weighted.hip",
+            entry = "::pie::layout::embed_weighted<{}>".format(t),
+            grid = [rows, 1, 1],
+            block = [_route_threads(y_width), 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("weights", offset = False),
+                IN("table", offset = False),
+                OUT("y", offset = False),
+                y_width,
+                vocab,
+                taps,
+                WINDOW,
+                EXPERT_TABLE("table"),
+            ],
+        )
+
+    # Mode 4: concat MXFP8 (dense codes + dense scales)
+    if mode == 4:
+        t = _bf16_f16(call.dtype("y"))
+        if t == None or not call.has("scales"):
+            return None
+        heads = call.cols("ids")
+        if heads <= 0 or y_width % heads != 0:
+            return None
+        width = y_width // heads
+        if width % 32 != 0:
+            return None
+        total = rows * heads * width
+        if total > 2147483647:
+            return None
+        return launch(
+            source = "embed_concat.hip",
+            entry = "::pie::layout::embed_concat_mxfp8<{}>".format(t),
+            grid = [(total + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("table", offset = False),
+                IN("scales", offset = False),
+                OUT("y", offset = False),
+                rows,
+                heads,
+                width,
+                vocab,
+                WINDOW,
+                NULL_PTR,
+                NULL_PTR,
+                1,
+                NULL_PTR,
+            ],
+        )
+
+    return None
+
+kernel(
+    "gather.embed",
+    target = "rocm",
+    stage = "pre",
+    ins = ["ids", "table", "weights", "scales"],
+    outs = ["y"],
+    attrs = [
+        "mode",
+        "vocab",
+        "concat",
+        "aligned16",
+        "vocab_offset",
+        "band",
+        "group",
+        "code_bits",
+        "codes_lo",
+        "codes_hi",
+    ],
+    variants = [
+        variant(when = {"ids.dtype": dtype.i32}, configure = _embed),
+    ],
+)
+
+# 18. gather.ngram_ids (decode/update and chunked)
+_NGRAM_HASH_ATTRS = (
+    ["m{}_lo".format(i) for i in range(4)]
+    + ["m{}_hi".format(i) for i in range(4)]
+    + ["p{}_lo".format(i) for i in range(32)]
+    + ["p{}_hi".format(i) for i in range(32)]
+    + ["o{}_lo".format(i) for i in range(32)]
+    + ["o{}_hi".format(i) for i in range(32)]
+)
+
+_NGRAM_ATTRS = [
+    "chunked",
+    "lanes",
+    "ngram",
+    "heads",
+    "heads_per_ngram",
+    "eos",
+    "atoms",
+    "write_state",
+    "ws_mask_lo",
+    "ws_mask_hi",
+    "commit_lo",
+    "commit_hi",
+    "begin_lo",
+    "begin_hi",
+] + _NGRAM_HASH_ATTRS
+
+def _ngram_hash_args():
+    out = []
+    for i in range(4):
+        out.append(ATTR("m{}_lo".format(i)))
+        out.append(ATTR("m{}_hi".format(i)))
+    for i in range(32):
+        out.append(ATTR("p{}_lo".format(i)))
+        out.append(ATTR("p{}_hi".format(i)))
+    for i in range(32):
+        out.append(ATTR("o{}_lo".format(i)))
+        out.append(ATTR("o{}_hi".format(i)))
+    return out
+
+def _ngram_ids(call, dev):
+    if call.dtype("ngram_ids") != dtype.i32:
+        return None
+    if call.has("map") and call.dtype("map") != dtype.i64:
+        return None
+    ngram = call.attr("ngram", 0)
+    heads = call.attr("heads", 0)
+    heads_per_ngram = call.attr("heads_per_ngram", 0)
+    if ngram < 2 or ngram > 4 or heads <= 0 or heads > 32 or heads != (ngram - 1) * heads_per_ngram:
+        return None
+    if call.cols("ngram_ids") != heads:
+        return None
+    chunked = call.attr("chunked", False)
+    map_arg = IN("map", offset = False) if call.has("map") else NULL_PTR
+    hash_tail = [
+        ATTR("ngram"),
+        ATTR("heads"),
+        ATTR("heads_per_ngram"),
+        ATTR("eos"),
+    ] + _ngram_hash_args()
+    if not chunked:
+        n = call.rows("ids")
+        if n <= 0:
+            return None
+        per_block = max(256 // heads, 1)
+        return launch(
+            source = "ngram.hip",
+            entry = "pie_ngram_ids_update",
+            grid = [(n + per_block - 1) // per_block, 1, 1],
+            block = [per_block * heads, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                STATE_ROWS("state", atoms_attr = "atoms"),
+                OUT("ngram_ids", offset = False),
+                n,
+                map_arg,
+                WINDOW,
+            ] + hash_tail,
+        )
+    lanes = call.attr("lanes", 0)
+    if lanes <= 0:
+        return None
+    return launch(
+        source = "ngram.hip",
+        entry = "pie_ngram_ids_chunked",
+        grid = [lanes, 1, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("ids", offset = False),
+            STATE_ROWS("state", atoms_attr = "atoms"),
+            RAGGED_INDPTR("ids"),
+            OUT("ngram_ids", offset = False),
+            ATTR("write_state"),
+            ATTR("ws_mask_lo"),
+            ATTR("ws_mask_hi"),
+            ATTR("commit_lo"),
+            ATTR("commit_hi"),
+            ATTR("begin_lo"),
+            ATTR("begin_hi"),
+            map_arg,
+            WINDOW,
+        ] + hash_tail,
+    )
+
+kernel(
+    "gather.ngram_ids",
+    target = "rocm",
+    stage = "pre",
+    ins = ["ids", "state", "map"],
+    outs = ["ngram_ids"],
+    attrs = _NGRAM_ATTRS,
+    variants = [
+        variant(when = {"ids.dtype": dtype.i32}, configure = _ngram_ids),
+    ],
+)

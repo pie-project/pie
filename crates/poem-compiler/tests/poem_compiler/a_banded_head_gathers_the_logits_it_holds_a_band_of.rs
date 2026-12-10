@@ -1,8 +1,8 @@
-use poem::{Collective, Def, Dim, Linear, Operation, Platform, Shard, Trace, Ty, ValueId};
+use poem::{Collective, Def, Dim, Linear, Operation, Platform, Split, Trace, Ty, ValueId};
 
 fn banded(trace: &Trace, w: ValueId) -> bool {
     match trace.values[w.0 as usize].def {
-        Def::Weight(at) => matches!(trace.params[at as usize].shard, Shard::Cut { axis: 0, .. }),
+        Def::Weight(at) => matches!(trace.params[at as usize].shard, Split::Cut { axis: 0, .. }),
         _ => false,
     }
 }
@@ -35,6 +35,35 @@ fn a_banded_head_gathers_the_logits_it_holds_a_band_of() {
             })
             .collect();
 
+        // A vocab-banded head may apply elementwise logit post-ops (e.g.
+        // pure-math softcap: Fill + Binary(Mul) + Cast + Unary(Tanh) + Fill + Binary(Mul) + Cast)
+        // locally on each rank's vocab band before the AllGather.
+        let reaches_gather = |start: ValueId| -> bool {
+            let mut cur = start;
+            for _ in 0..16 {
+                if gathered.contains(&cur) {
+                    return true;
+                }
+                let next = trace.nodes.iter().find_map(|node| match &node.op {
+                    Operation::Elemwise(poem::Elemwise::Unary { x, y, .. }) if *x == cur => {
+                        Some(*y)
+                    }
+                    Operation::Elemwise(poem::Elemwise::Binary { x, y, z, .. })
+                        if *x == cur || *y == cur =>
+                    {
+                        Some(*z)
+                    }
+                    Operation::Elemwise(poem::Elemwise::Cast { x, y }) if *x == cur => Some(*y),
+                    _ => None,
+                });
+                let Some(n) = next else {
+                    break;
+                };
+                cur = n;
+            }
+            false
+        };
+
         for node in &trace.nodes {
             let Operation::Linear(Linear::Matmul {
                 act,
@@ -50,7 +79,7 @@ fn a_banded_head_gathers_the_logits_it_holds_a_band_of() {
             if !banded(&trace, *w) {
                 continue;
             }
-            if !gathered.contains(y) {
+            if !reaches_gather(*y) {
                 faults.push(format!(
                     "`{}` reads out through a vocab-banded head and nothing gathers \
                      the result: this rank lands only its columns of the logits, so \

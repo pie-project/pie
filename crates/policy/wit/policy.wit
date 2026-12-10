@@ -1,0 +1,43 @@
+package pie:policy@0.2.0;
+
+/// What a policy exports.
+interface policy {
+    use types.{event, mark};
+    react: func(events: list<event>, now: mark);
+}
+
+world worker {
+    import types;
+    import snapshot;
+    import hints;
+    import notes;
+    import alarm;
+    import terminate;
+    import schedule-priority;
+    import schedule-hold;
+    import retention-priority;
+    import retention-tiers;
+
+    export policy;
+}
+
+world cluster {
+    import types;
+    import snapshot;
+    import hints;
+    import notes;
+    import alarm;
+    import terminate;
+    import placement-workers;
+    import placement-helpers;
+    import replication-workers;
+    import share-groups;
+    import memory-budgets;
+
+    export policy;
+}
+
+world all {
+    include worker;
+    include cluster;
+}

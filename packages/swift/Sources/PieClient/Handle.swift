@@ -125,4 +125,18 @@ public struct Snapshot: Sendable, Equatable, Decodable {
     public let name: String
     public let tokens: Int
     public let bytes: Int
+    /// Last use in milliseconds since the Unix epoch, when listed.
+    public let lastUsed: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case name, tokens, bytes
+        case lastUsed = "last_used"
+    }
+
+    init(name: String, tokens: Int, bytes: Int, lastUsed: Int? = nil) {
+        self.name = name
+        self.tokens = tokens
+        self.bytes = bytes
+        self.lastUsed = lastUsed
+    }
 }

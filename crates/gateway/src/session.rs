@@ -6,13 +6,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use client_api::{ClientMessage, ServerMessage};
+use client::{ClientMessage, ServerMessage};
+use fabric::gateway::{BlobRef, Priority, Request, Tokens};
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 use tokio::sync::{mpsc, watch};
-use worker_api::{BlobRef, Priority, Request, Tokens};
 
 use crate::policy::By;
-use controller_api::Outcome;
+use fabric::control::Outcome;
 
 const DEFAULT_PIPE_CAP: usize = 256;
 
@@ -34,16 +34,59 @@ pub struct TurnInput {
     /// How a launch goes on after output it has sent, if it can: then it
     /// can be moved once running.
     pub resume: Option<Resume>,
+    /// Target model filter (`None` matches any healthy decode worker).
+    pub want_model: Option<String>,
 }
 
-/// Given each `message` a launch emits, in order, the input that launches
-/// it again going on after them (`None` until it can). A turn that has one
-/// moves once it has sent output: launched again elsewhere under the same
-/// process, it sends the client only what follows.
+/// Given each `message` a launch emits, in order, tracks enough state to build
+/// the input that launches it again going on after them (`None` until it can).
+/// A turn that has one moves once it has sent output: launched again elsewhere
+/// under the same process, it sends the client only what follows.
+///
+/// Tracking (`note`) runs outside the gateway's global `turns` mutex and never
+/// materializes the resumed launch input; `build` is invoked lazily only if
+/// the turn actually migrates to another worker.
 #[derive(Clone)]
-pub struct Resume(pub Arc<ResumeFn>);
+pub struct Resume {
+    note: Arc<dyn Fn(&str) + Send + Sync>,
+    build: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+}
 
 pub type ResumeFn = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+impl Resume {
+    /// Separate lightweight per-frame observer (`note`) and lazy resume-input
+    /// builder (`build`, invoked only when migrating a turn).
+    pub fn lazy(
+        note: impl Fn(&str) + Send + Sync + 'static,
+        build: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            note: Arc::new(note),
+            build: Arc::new(build),
+        }
+    }
+
+    /// Convenience adapter for tests/callers with a single callback.
+    pub fn from_fn(f: Arc<ResumeFn>) -> Self {
+        let last: Arc<Mutex<Option<String>>> = Arc::default();
+        let last_note = last.clone();
+        Self {
+            note: Arc::new(move |value: &str| {
+                *last_note.lock().unwrap() = f(value);
+            }),
+            build: Arc::new(move || last.lock().unwrap().clone()),
+        }
+    }
+
+    pub fn note(&self, value: &str) {
+        (self.note)(value);
+    }
+
+    pub fn build(&self) -> Option<String> {
+        (self.build)()
+    }
+}
 
 impl std::fmt::Debug for Resume {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -190,8 +233,6 @@ struct TurnState {
     process: Option<String>,
     lost: Arc<AtomicBool>,
     resume: Option<Resume>,
-    /// The launch input that goes on after the output sent so far.
-    resumed: Option<String>,
 }
 
 struct Inner {
@@ -266,8 +307,8 @@ impl Inner {
         open: &Arc<AtomicBool>,
     ) -> Result<(ReqId, TokenRx, WorkerId), SessionError> {
         if let ClientMessage::LaunchProcess { props, session, .. } = &mut input.message {
-            client_api::props::from_client(props).map_err(SessionError::Launch)?;
-            client_api::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
+            client::props::from_client(props).map_err(SessionError::Launch)?;
+            client::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
         }
         let req_id = ReqId(self.next_req.fetch_add(1, Ordering::Relaxed));
         let request = Request {
@@ -280,6 +321,7 @@ impl Inner {
             message: input.message,
             cluster_props: Default::default(),
             executors: Vec::new(),
+            want_model: input.want_model,
         };
 
         if let Err(refusal) = self
@@ -333,7 +375,6 @@ impl Inner {
                     process: None,
                     lost: lost.clone(),
                     resume: input.resume,
-                    resumed: None,
                 },
             );
         }
@@ -390,6 +431,7 @@ impl Inner {
                 message: input.message.clone(),
                 cluster_props: Default::default(),
                 executors: Vec::new(),
+                want_model: input.want_model.clone(),
             };
             let (tx, rx) = mpsc::channel(self.pipe_cap);
             self.turns.lock().unwrap().insert(
@@ -408,7 +450,6 @@ impl Inner {
                     process: None,
                     lost: Arc::default(),
                     resume: None,
-                    resumed: None,
                 },
             );
             let inner = self.clone();
@@ -529,8 +570,18 @@ impl Inner {
         Ok(worker)
     }
 
+    /// Ends an active turn initiated by client abort/drop. Returns `Some(worker)`
+    /// only when the turn had NOT already reported its terminal host outcome
+    /// (`return`/`error`), so completed non-stream turns do not trigger a
+    /// spurious `router.cancel` RPC storm when `SessionHandle` drops before `Eos`.
     fn abort_turn(&self, req_id: ReqId) -> Option<WorkerId> {
-        self.end(req_id, Outcome::Cancelled, By::Client)
+        let turn = self.turns.lock().unwrap().remove(&req_id)?;
+        let already_ended = turn.outcome.is_some();
+        let (outcome, by) = turn
+            .outcome
+            .map_or((Outcome::Cancelled, By::Client), |said| (said, By::Host));
+        self.router.ended(&turn.request, outcome, by);
+        if already_ended { None } else { turn.worker }
     }
 
     /// A stream that already said how it ends is believed: a client that leaves
@@ -619,8 +670,24 @@ impl Sessions {
         }
     }
 
-    pub async fn feed(&self, req_id: ReqId, chunk: Tokens) -> worker_api::Control {
+    pub async fn feed(&self, req_id: ReqId, chunk: Tokens) -> fabric::gateway::Control {
         self.feed_from(req_id, chunk, None).await
+    }
+
+    /// A batch of chunks from worker `from`, stopping at the first `Abort`.
+    pub async fn feed_batch_from(
+        &self,
+        req_id: ReqId,
+        chunks: Vec<Tokens>,
+        from: Option<WorkerId>,
+    ) -> fabric::gateway::Control {
+        use fabric::gateway::Control;
+        for chunk in chunks {
+            if matches!(self.feed_from(req_id, chunk, from).await, Control::Abort) {
+                return Control::Abort;
+            }
+        }
+        Control::Continue
     }
 
     /// A chunk from worker `from`: one from a worker the turn has left is
@@ -630,10 +697,10 @@ impl Sessions {
         req_id: ReqId,
         mut chunk: Tokens,
         from: Option<WorkerId>,
-    ) -> worker_api::Control {
-        use worker_api::Control;
+    ) -> fabric::gateway::Control {
+        use fabric::gateway::Control;
 
-        let sink = {
+        let (sink, resume_hook) = {
             let mut turns = self.inner.turns.lock().unwrap();
             let Some(turn) = turns.get_mut(&req_id) else {
                 return Control::Abort;
@@ -641,6 +708,7 @@ impl Sessions {
             if from.is_some() && turn.left.is_some() && from == turn.left {
                 return Control::Abort;
             }
+            let mut resume_hook = None;
             if let Tokens::Chunk(message) = &mut chunk {
                 // A launch run again is another process to the worker, and
                 // the one the client knows to the client.
@@ -660,11 +728,11 @@ impl Sessions {
                 if relaunch && matches!(message, ServerMessage::Response { ok: true, .. }) {
                     return Control::Continue;
                 }
-                if let ServerMessage::ProcessEvent { event, value, .. } = message
+                if let ServerMessage::ProcessEvent { event, .. } = message
                     && event == "message"
                     && let Some(resume) = &turn.resume
                 {
-                    turn.resumed = (resume.0)(value);
+                    resume_hook = Some(resume.clone());
                 }
                 if let ServerMessage::ProcessEvent { process_id, .. }
                 | ServerMessage::File { process_id, .. } = message
@@ -676,8 +744,16 @@ impl Sessions {
                     }
                 }
             }
-            turn.sink.clone()
+            (turn.sink.clone(), resume_hook)
         };
+
+        // Run continuation bookkeeping outside the global `turns` mutex so
+        // per-token streaming never serializes across unrelated requests.
+        if let Some(resume) = resume_hook
+            && let Tokens::Chunk(ServerMessage::ProcessEvent { value, .. }) = &chunk
+        {
+            resume.note(value);
+        }
 
         let is_eos = matches!(chunk, Tokens::Eos);
         match sink.send(chunk).await {
@@ -750,7 +826,7 @@ impl Sessions {
             } else if !turn.emitted {
                 relaunch(turn, old);
                 Ok((old, turn.request.clone(), turn.open.clone()))
-            } else if let Some(resumed) = turn.resumed.clone()
+            } else if let Some(resumed) = turn.resume.as_ref().and_then(Resume::build)
                 && let ClientMessage::LaunchProcess { input, .. } = &mut turn.request.message
             {
                 *input = resumed;
@@ -829,8 +905,14 @@ impl Sessions {
         });
     }
 
-    pub async fn drain(&self, max: Duration) {
+    /// Marks the gateway as draining so no new turns (or worker-loss
+    /// continuations) are admitted while in-flight streams flush their errors.
+    pub fn begin_drain(&self) {
         self.inner.draining.store(true, Ordering::Release);
+    }
+
+    pub async fn drain(&self, max: Duration) {
+        self.begin_drain();
         let deadline = Instant::now() + max;
         while self.inner.live.load(Ordering::Acquire) > 0 {
             if Instant::now() >= deadline {
@@ -1010,9 +1092,14 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
                         // An upload goes on with the workers that still
                         // have it whole.
                         Next::End
-                    } else if turn.emitted || turn.request.message.uses_handles() {
-                        // Its handles went with the worker: run again, it
-                        // would be a turn on state that no longer exists.
+                    } else if turn.emitted
+                        || turn.request.message.uses_handles()
+                        || inner.draining.load(Ordering::Acquire)
+                    {
+                        // Its handles went with the worker, output was already
+                        // sent, or the gateway is draining on a fatal fault:
+                        // fail the turn immediately so clients receive a
+                        // structured error instead of hanging on a relaunch.
                         turn.lost.store(true, Ordering::Release);
                         tracing::info!(req = %req_id, from = %old, "a turn that sent output lost its worker");
                         Next::Lost(turn.sink.clone(), turn.process.clone())
@@ -1056,8 +1143,8 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client_api::ServerMessage;
-    use worker_api::Control;
+    use client::ServerMessage;
+    use fabric::gateway::Control;
 
     struct MockRouter {
         admit_ok: AtomicBool,
@@ -1177,6 +1264,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 
@@ -1189,6 +1277,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 
@@ -1294,6 +1383,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 
@@ -1614,7 +1704,7 @@ mod tests {
         let router = MockRouter::new(Some(WorkerId(7)));
         let sessions = Sessions::new(router.clone());
         let mut input = launch();
-        input.resume = Some(Resume(Arc::new(|value: &str| {
+        input.resume = Some(Resume::from_fn(Arc::new(|value: &str| {
             Some(format!("after {value}"))
         })));
         let (_h, _rx) = sessions.create(ident(), input).await.unwrap();

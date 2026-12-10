@@ -197,8 +197,7 @@ fn heads(trace: &Trace) -> Vec<usize> {
         .filter_map(|node| match &node.op {
             Operation::Linear(poem_ir::Linear::Matmul {
                 w, logits: true, ..
-            })
-            | Operation::Fused(poem_ir::Fused::MatmulSoftcap { w, .. }) => param(*w),
+            }) => param(*w),
             _ => None,
         })
         .collect();
@@ -215,8 +214,7 @@ fn attn_head_dim(trace: &Trace) -> u32 {
         .iter()
         .filter_map(|node| match &node.op {
             Operation::Attn(
-                poem_ir::Attn::Prefill { head_dim, .. }
-                | poem_ir::Attn::Decode { head_dim, .. }
+                poem_ir::Attn::Paged { head_dim, .. }
                 | poem_ir::Attn::Dense { head_dim, .. }
                 | poem_ir::Attn::Ragged { head_dim, .. },
             ) => Some(*head_dim),
@@ -240,11 +238,8 @@ fn state_elements(trace: &Trace) -> (u64, u32) {
         if !matches!(
             scan,
             poem_ir::Ssm::GatedDelta { .. }
-                | poem_ir::Ssm::GatedDeltaChunked { .. }
                 | poem_ir::Ssm::Kda { .. }
-                | poem_ir::Ssm::KdaChunked { .. }
                 | poem_ir::Ssm::Mamba2 { .. }
-                | poem_ir::Ssm::Mamba2Chunked { .. }
         ) {
             continue;
         }
@@ -273,31 +268,25 @@ fn state_elements(trace: &Trace) -> (u64, u32) {
     (elements, u32::try_from(states.len()).unwrap_or(u32::MAX))
 }
 
-/// The dispatches `trace`'s attentions take: one a layer that attends (its
-/// prefill and decode forms one dispatch, whichever a fire takes), one a
-/// node where no layer is stated.
+/// The dispatches `trace`'s attentions take: one per distinct attention site
+/// (deduplicating mutually-exclusive prefill/decode arms that share the same
+/// query tensor `q`).
 fn attn_dispatches(trace: &Trace) -> u32 {
-    let mut layers: Vec<u32> = Vec::new();
-    let mut unlayered = 0u32;
+    let mut seen: Vec<poem_ir::ValueId> = Vec::new();
     for node in &trace.nodes {
-        if !matches!(
-            node.op,
+        let q = match &node.op {
             Operation::Attn(
-                poem_ir::Attn::Prefill { .. }
-                    | poem_ir::Attn::Decode { .. }
-                    | poem_ir::Attn::Dense { .. }
-                    | poem_ir::Attn::Ragged { .. }
-            )
-        ) {
-            continue;
-        }
-        match node.layer {
-            Some(layer) if !layers.contains(&layer) => layers.push(layer),
-            Some(_) => {}
-            None => unlayered += 1,
+                poem_ir::Attn::Paged { q, .. }
+                | poem_ir::Attn::Dense { q, .. }
+                | poem_ir::Attn::Ragged { q, .. },
+            ) => *q,
+            _ => continue,
+        };
+        if !seen.contains(&q) {
+            seen.push(q);
         }
     }
-    u32::try_from(layers.len()).unwrap_or(u32::MAX) + unlayered
+    u32::try_from(seen.len()).unwrap_or(u32::MAX)
 }
 
 /// The activation bytes a row's per-row ops read and write: each operand
@@ -339,31 +328,14 @@ fn elementwise_bytes(trace: &Trace) -> Vec<u64> {
         let times = match &node.op {
             Operation::Elemwise(_) => 1,
             Operation::Gather(
-                poem_ir::Gather::SplitQkv { .. }
-                | poem_ir::Gather::SplitQGate { .. }
+                poem_ir::Gather::SplitCols { .. }
+                | poem_ir::Gather::SplitHeads { .. }
                 | poem_ir::Gather::SplitQkvPadded { .. },
             ) => 1,
-            Operation::Fused(
-                poem_ir::Fused::ResidualAddRmsnorm { .. }
-                | poem_ir::Fused::RmsnormResidualAdd { .. }
-                | poem_ir::Fused::NormRope { .. }
-                | poem_ir::Fused::NormRopePair { .. }
-                | poem_ir::Fused::NormModulate { .. }
-                | poem_ir::Fused::GatedResidualNormModulate { .. }
-                | poem_ir::Fused::ResBlendRmsnorm { .. },
-            ) => 1,
-            Operation::Fused(
-                poem_ir::Fused::NormRopeLastAppend { .. }
-                | poem_ir::Fused::QGateNormRopeAppend { .. }
-                | poem_ir::Fused::QkvFusedQknormRopeVnormWrite { .. }
-                | poem_ir::Fused::RopeYarnAppend { .. }
-                | poem_ir::Fused::SplitRopeYarnAppend { .. },
-            ) => 2,
             Operation::Attn(
                 poem_ir::Attn::KvAppend { .. }
                 | poem_ir::Attn::MlaKvAppend { .. }
-                | poem_ir::Attn::PoolKvAppend { .. }
-                | poem_ir::Attn::IndexKvAppend { .. },
+                | poem_ir::Attn::PoolKvAppend { .. },
             ) => 2,
             _ => continue,
         };
@@ -396,7 +368,7 @@ fn routing(trace: &Trace) -> Option<(u32, u32)> {
         None => None,
     };
     trace.nodes.iter().find_map(|node| match &node.op {
-        Operation::Linear(poem_ir::Linear::MoeSelect { bank, routes, .. }) => {
+        Operation::Linear(poem_ir::Linear::IndexedMatmul { bank, routes, .. }) => {
             let e = *shape(*bank)?.first()?;
             let k = *shape(*routes)?.get(1)?;
             Some((u32::try_from(k).ok()?, u32::try_from(e).ok()?))

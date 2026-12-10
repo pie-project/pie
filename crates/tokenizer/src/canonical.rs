@@ -118,8 +118,20 @@ enum DummyPrefixDescriptor {
 enum PipelineDescriptor {
     ByteLevelRegex {
         nfc: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        collapse_whitespace: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lowercase: bool,
         splitters: Vec<SplitterDescriptor>,
         prefer_whole_token: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_of_word_suffix: Option<String>,
+    },
+    CharBpe {
+        splitters: Vec<SplitterDescriptor>,
+        unk_token_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        join_with_space: bool,
     },
     ByteFallbackReplace {
         normalizer_from: String,
@@ -135,6 +147,16 @@ enum PipelineDescriptor {
         prepend_always: bool,
         eos_id: Option<u32>,
         unk_id: u32,
+    },
+    WordPiece {
+        prefix: String,
+        unk_id: u32,
+        max_input_chars: usize,
+        clean_text: bool,
+        handle_chinese_chars: bool,
+        strip_accents: bool,
+        lowercase: bool,
+        cleanup: bool,
     },
     RawChar,
 }
@@ -247,26 +269,48 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             eos_id: *eos_id,
             unk_id: scores.unk_id(),
         },
+        Pipeline::WordPiece {
+            prefix,
+            unk_id,
+            max_input_chars,
+            clean_text,
+            handle_chinese_chars,
+            strip_accents,
+            lowercase,
+            cleanup,
+        } => PipelineDescriptor::WordPiece {
+            prefix: prefix.clone(),
+            unk_id: *unk_id,
+            max_input_chars: *max_input_chars,
+            clean_text: *clean_text,
+            handle_chinese_chars: *handle_chinese_chars,
+            strip_accents: *strip_accents,
+            lowercase: *lowercase,
+            cleanup: *cleanup,
+        },
         Pipeline::ByteLevelRegex {
             nfc,
+            collapse_whitespace,
+            lowercase,
             splitters,
             bpe_mode,
+            end_of_word_suffix,
         } => PipelineDescriptor::ByteLevelRegex {
             nfc: *nfc,
-            splitters: splitters
-                .iter()
-                .map(|s| {
-                    if s.keep_gaps {
-                        SplitterDescriptor::Isolated(s.regex.as_str().to_string())
-                    } else {
-                        SplitterDescriptor::Explicit {
-                            pattern: s.regex.as_str().to_string(),
-                            keep_gaps: false,
-                        }
-                    }
-                })
-                .collect(),
+            collapse_whitespace: *collapse_whitespace,
+            lowercase: *lowercase,
+            splitters: describe_splitters(splitters),
             prefer_whole_token: *bpe_mode == BpeMode::PreferWholeToken,
+            end_of_word_suffix: end_of_word_suffix.clone(),
+        },
+        Pipeline::CharBpe {
+            splitters,
+            unk_token_id,
+            join_with_space,
+        } => PipelineDescriptor::CharBpe {
+            splitters: describe_splitters(splitters),
+            unk_token_id: *unk_token_id,
+            join_with_space: *join_with_space,
         },
         Pipeline::ByteFallbackReplace {
             normalizer_from,
@@ -414,30 +458,35 @@ fn rebuild_pipeline(
         }
         PipelineDescriptor::ByteLevelRegex {
             nfc,
+            collapse_whitespace,
+            lowercase,
             splitters,
             prefer_whole_token,
+            end_of_word_suffix,
         } => {
-            let splitters = splitters
-                .iter()
-                .map(|d| {
-                    let pattern = d.pattern();
-                    Ok(Splitter {
-                        regex: fancy_regex::Regex::new(pattern)
-                            .with_context(|| format!("recompiling splitter {pattern:?}"))?,
-                        keep_gaps: d.keep_gaps(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let splitters = rebuild_splitters(&splitters)?;
             Pipeline::ByteLevelRegex {
                 nfc,
+                collapse_whitespace,
+                lowercase,
                 splitters,
                 bpe_mode: if prefer_whole_token {
                     BpeMode::PreferWholeToken
                 } else {
                     BpeMode::Merge
                 },
+                end_of_word_suffix,
             }
         }
+        PipelineDescriptor::CharBpe {
+            splitters,
+            unk_token_id,
+            join_with_space,
+        } => Pipeline::CharBpe {
+            splitters: rebuild_splitters(&splitters)?,
+            unk_token_id,
+            join_with_space,
+        },
         PipelineDescriptor::ByteFallbackReplace {
             normalizer_from,
             normalizer_to,
@@ -455,8 +504,57 @@ fn rebuild_pipeline(
             },
             strip_decoder_marker,
         },
+        PipelineDescriptor::WordPiece {
+            prefix,
+            unk_id,
+            max_input_chars,
+            clean_text,
+            handle_chinese_chars,
+            strip_accents,
+            lowercase,
+            cleanup,
+        } => Pipeline::WordPiece {
+            prefix,
+            unk_id,
+            max_input_chars,
+            clean_text,
+            handle_chinese_chars,
+            strip_accents,
+            lowercase,
+            cleanup,
+        },
         PipelineDescriptor::RawChar => Pipeline::RawChar,
     })
+}
+
+fn describe_splitters(splitters: &[Splitter]) -> Vec<SplitterDescriptor> {
+    splitters
+        .iter()
+        .map(|s| {
+            if s.keep_gaps {
+                SplitterDescriptor::Isolated(s.regex.as_str().to_string())
+            } else {
+                SplitterDescriptor::Explicit {
+                    pattern: s.regex.as_str().to_string(),
+                    keep_gaps: false,
+                }
+            }
+        })
+        .collect()
+}
+
+fn rebuild_splitters(splitters: &[SplitterDescriptor]) -> Result<Vec<Splitter>> {
+    splitters
+        .iter()
+        .map(|d| {
+            let pattern = d.pattern();
+            Ok(Splitter {
+                regex: fancy_regex::Regex::new(pattern)
+                    .with_context(|| format!("recompiling splitter {pattern:?}"))?,
+                keep_gaps: d.keep_gaps(),
+            })
+        })
+        .collect()
 }
 
 fn read_u32s(bytes: &[u8], what: &str) -> Result<Vec<u32>> {

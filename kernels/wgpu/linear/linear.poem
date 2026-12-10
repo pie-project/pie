@@ -1,0 +1,416 @@
+# WebGPU WGSL Linear Kernel Manifest (`kernels/wgpu/linear/linear.poem`).
+# Direct Tier-1 primitive dispatch for `linear.{moe_combine,group_routes}`,
+# enforcing WebGPU's storage-buffer and workgroup-memory limits.
+
+load("//lib/elemwise.poem", "residual_add")
+
+W = 64
+
+def _pat_lora_shrink_expand(scaled, residual, flip_add):
+    def trace(p):
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        bank_a = p.adapter_weight("bank_a", [W, W])
+        bank_b = p.adapter_weight("bank_b", [W, W])
+        h = ops.linear.matmul(x, bank_a)
+        p.name("h", h)
+        delta = ops.linear.matmul(h, bank_b)
+        p.name("delta", delta)
+        if scaled:
+            delta = ops.elemwise.scale(p.f32("scaling"), delta)
+            p.name("scaled", delta)
+        if residual:
+            y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)
+        else:
+            y_out = ops.elemwise.add(y, delta) if flip_add else ops.elemwise.add(delta, y)
+        p.export("y_out", y_out)
+    return trace
+
+pattern_def(
+    symbol = "fused.lora_shrink_expand",
+    patterns = [
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = True),
+    ],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    priority = 620,
+)
+
+WGPU_MAX_WORKGROUP_MEM = 16384
+
+def _wgpu_ok(dev, bufs, smem):
+    return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
+
+# 1. linear.moe_combine
+def _wgpu_moe_combine(call, dev):
+    if not _wgpu_ok(dev, 3, 0) or call.has("shared"):
+        return None
+    if call.dtype("routed") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("weights") != dtype.f32:
+        return None
+    y_rows = call.rows("y")
+    routed_rows = call.rows("routed")
+    width = call.cols("y")
+    if y_rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % y_rows != 0:
+        return None
+    top_k = routed_rows // y_rows
+    if call.cols("routed") != width or call.rows("weights") != y_rows or call.cols("weights") != top_k:
+        return None
+    words = (width * y_rows + 1) // 2
+    return launch(
+        source = "linear/moe/combine.slang",
+        entry = "linear_moe_combine_weighted_sum_bf16",
+        grid = [(words + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("y"), i32_val(width), i32_val(y_rows), i32_val(top_k)],
+    )
+
+kernel(
+    "linear.weighted_sum",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["routed", "weights", "shared"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _wgpu_moe_combine),
+    ],
+)
+
+# 2. linear.group_routes
+def _wgpu_group_routes(call, dev):
+    if not _wgpu_ok(dev, 1, 0):
+        return None
+    if call.dtype("routes") != dtype.i32:
+        return None
+    groups = call.attr("groups", 0)
+    rows = call.rows("routes")
+    if groups <= 0 or rows <= 0 or call.cols("routes") != groups:
+        return None
+    return launch(
+        source = "linear/moe/route.slang",
+        entry = "linear_moe_route_group_routes",
+        grid = [(groups + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [OUT("routes"), groups],
+    )
+
+kernel(
+    "linear.group_routes",
+    target = "wgpu",
+    stage = "pre",
+    ins = [],
+    outs = ["routes"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"routes.dtype": dtype.i32}, configure = _wgpu_group_routes),
+    ],
+)
+
+# 3. linear.moe_route (all 6 score kinds, <= 5 bufs)
+def _wgpu_moe_route(call, dev):
+    if call.dtype("logits") != dtype.bf16 or call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    kind = call.attr("score_kind", "softmax")
+    rows = call.rows("logits")
+    top_k = call.attr("top_k", 0)
+    if rows <= 0 or top_k <= 0:
+        return None
+    if kind == "hash":
+        if not _wgpu_ok(dev, 5, 0) or not call.has("ids") or not call.has("table"):
+            return None
+        vocab = call.attr("vocab", 0)
+        experts = call.cols("logits")
+        if vocab <= 0 or experts <= 0:
+            return None
+        renorm = 1 if call.attr("renormalize", False) else 0
+        scaling = call.attr("scaling", 1.0)
+        return launch(
+            source = "linear/moe/route.slang",
+            entry = "linear_moe_route_hash_bf16",
+            grid = [(rows + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("ids"), IN("table", offset = False), IN("logits"), OUT("routes"), OUT("weights"), vocab, experts, top_k, renorm, scaling, rows],
+        )
+    experts = call.attr("experts", call.cols("logits"))
+    if experts <= 0 or experts > 1024 or top_k > 16:
+        return None
+    if kind == "softmax":
+        if call.has("scale"):
+            if not _wgpu_ok(dev, 4, 4096):
+                return None
+            return launch(
+                source = "linear/moe/route.slang",
+                entry = "linear_moe_route_topk_softmax_scaled_bf16",
+                grid = [1, rows, 1],
+                block = [256, 1, 1],
+                smem = 4096,
+                args = [IN("logits"), OUT("routes"), OUT("weights"), IN("scale", offset = False), experts, top_k, 0, experts],
+            )
+        if not _wgpu_ok(dev, 3, 4096):
+            return None
+        return launch(
+            source = "linear/moe/route.slang",
+            entry = "linear_moe_route_topk_softmax_bf16",
+            grid = [1, rows, 1],
+            block = [256, 1, 1],
+            smem = 4096,
+            args = [IN("logits"), OUT("routes"), OUT("weights"), experts, top_k, 0, experts],
+        )
+    renorm = 1 if call.attr("renormalize", False) else 0
+    scaling = call.attr("scaling", 1.0)
+    if kind == "sigmoid":
+        if call.has("bias"):
+            if not _wgpu_ok(dev, 4, 4096) or call.dtype("bias") != dtype.f32:
+                return None
+            return launch(
+                source = "linear/moe/route.slang",
+                entry = "linear_moe_route_topk_sigmoid_biased_bf16",
+                grid = [1, rows, 1],
+                block = [256, 1, 1],
+                smem = 4096,
+                args = [IN("logits"), IN("bias", offset = False), OUT("routes"), OUT("weights"), experts, top_k, renorm, scaling],
+            )
+        if not _wgpu_ok(dev, 3, 4096):
+            return None
+        return launch(
+            source = "linear/moe/route.slang",
+            entry = "linear_moe_route_topk_sigmoid_bf16",
+            grid = [1, rows, 1],
+            block = [256, 1, 1],
+            smem = 4096,
+            args = [IN("logits"), OUT("routes"), OUT("weights"), experts, top_k, renorm, scaling],
+        )
+    if kind == "sqrt_softplus" or kind == "predict":
+        if not _wgpu_ok(dev, 4, 4096) or not call.has("bias") or call.dtype("bias") != dtype.f32:
+            return None
+        r_flag = 0 if kind == "predict" else renorm
+        s_val = 1.0 if kind == "predict" else scaling
+        return launch(
+            source = "linear/moe/route.slang",
+            entry = "linear_moe_route_topk_sqrt_softplus_bf16",
+            grid = [1, rows, 1],
+            block = [256, 1, 1],
+            smem = 4096,
+            args = [IN("logits"), IN("bias", offset = False), OUT("routes"), OUT("weights"), experts, top_k, r_flag, s_val],
+        )
+    return None
+
+kernel(
+    "linear.moe_route",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["logits", "bias", "scale", "ids", "table"],
+    outs = ["routes", "weights"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "vocab"],
+    variants = [variant(when = {"logits.dtype": dtype.bf16}, configure = _wgpu_moe_route)],
+)
+
+# 4. fused.lora_shrink_expand (WGPU baseline, 5 bufs)
+def _wgpu_lora_shrink_expand(call, dev):
+    if not _wgpu_ok(dev, 5, 4096):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("y_out") != dtype.bf16 or call.dtype("routes") != dtype.i32:
+        return None
+    if call.dtype("bank_a") != dtype.bf16 or call.dtype("bank_b") != dtype.bf16:
+        return None
+    rows = call.rows("x")
+    in_w = call.cols("x")
+    out_w = call.cols("y_out")
+    rank = call.rows("bank_a")
+    if rows <= 0 or in_w <= 0 or out_w <= 0 or out_w % 2 != 0 or call.rows("y") != rows or call.cols("y") != out_w:
+        return None
+    if rank <= 0 or rank > 128 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
+        return None
+    scaling = call.attr("scaling", 1.0)
+    return launch(
+        source = "linear/lora.slang",
+        entry = "linear_lora_correct_bf16",
+        tier = "baseline",
+        grid = [1, rows, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [IN("x"), IN("bank_a", offset = False), IN("bank_b", offset = False), IN("routes"), OUT("y_out"), i32_val(in_w), i32_val(out_w), i32_val(rank), f32_val(scaling)],
+    )
+
+kernel(
+    "fused.lora_shrink_expand",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_lora_shrink_expand)],
+)
+
+# 5. linear.matmul (WGPU gemm_pairs / gemm_lane / hc_project + affine qmv/qmm_quad + kquant, <= 5 bufs)
+def _wgpu_vrows(m):
+    if m <= 1:
+        return 1
+    if m <= 4:
+        return 4
+    if m <= 8:
+        return 8
+    return 16
+
+def _wgpu_matmul(call, dev):
+    act_dt = call.dtype("act")
+    w_dt = call.dtype("w")
+    y_dt = call.dtype("y")
+    m = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if m <= 0 or n <= 0 or k <= 0:
+        return None
+    # Quantized affine bank (5 bufs)
+    if w_dt == dtype.u8 and call.tuning("bank_bits", 0) > 0:
+        if not _wgpu_ok(dev, 5, 16384):
+            return None
+        if act_dt != dtype.bf16 or y_dt != dtype.bf16 or n % 2 != 0:
+            return None
+        bits = call.tuning("bank_bits", 0)
+        group = call.tuning("bank_group", 0)
+        if not call.tuning("bank_has_biases", False) or not call.tuning("bank_pieces_empty", True):
+            return None
+        if group not in (32, 64, 128) or bits not in (2, 4, 8) or k % group != 0:
+            return None
+        q_args = [IN("w", offset = False), IN_AUX("w", 0), IN_AUX("w", 1), IN("act"), OUT("y"), i32_val(k), i32_val(n), i32_val(m)]
+        if m >= 16 and k % 32 == 0 and n % 16 == 0:
+            bm = 64 if m >= 64 else (32 if m >= 32 else 16)
+            bn = 32 if (n % 32 == 0 and (n // 32) * ((m + bm - 1) // bm) >= 32) else 16
+            if m % bm == 0:
+                return launch(
+                    source = "linear/qmm_quad.slang",
+                    entry = "linear_qmm_quad_bf16_gs_{}_b_{}_bm_{}_bn_{}".format(group, bits, bm, bn),
+                    grid = [(n + bn - 1) // bn, m // bm, 1],
+                    block = [32, 2, 2],
+                    smem = 16384,
+                    args = q_args,
+                )
+        vecs = 1 if m == 1 else (2 if m <= 2 else (4 if m <= 4 else 8))
+        chunk = 16 if (vecs == 8 or bits == 8) else 32
+        if k % chunk != 0:
+            return None
+        suf = "" if vecs == 4 else "_v{}".format(vecs)
+        return launch(
+            source = "linear/qmv.slang",
+            entry = "linear_qmv_bf16_gs_{}_b_{}{}".format(group, bits, suf),
+            grid = [(n + 7) // 8, (m + vecs - 1) // vecs, 1],
+            block = [32, 4, 1],
+            args = q_args,
+        )
+    # GGUF K-quant stored weight (3 bufs, baseline tier on WGSL)
+    scheme = call.tuning("stored_scheme", "")
+    if w_dt == dtype.u8 and scheme in ("q2k", "q3k", "q4k", "q5k", "q6k"):
+        if not _wgpu_ok(dev, 3, 2048):
+            return None
+        if act_dt != dtype.bf16 or y_dt != dtype.bf16 or k % 256 != 0 or n % 2 != 0:
+            return None
+        slices = call.tuning("kquant_slices", 2)
+        if slices != 2 and slices != 4:
+            slices = 2
+        s_tag = "_s4" if slices == 4 else ""
+        return launch(
+            source = "linear/kquant.slang",
+            entry = "linear_kquant{}_{}_bf16".format(s_tag, scheme),
+            tier = "baseline",
+            grid = [(n + 2 * slices - 1) // (2 * slices), m, 1],
+            block = [32, slices, 1],
+            smem = 2048,
+            args = [IN("w", offset = False), IN("act"), OUT("y"), n, k],
+        )
+    # Dense f32 activation: hc_project or gemm_lane (y=f32 only on WGSL)
+    if act_dt == dtype.f32:
+        if not _wgpu_ok(dev, 3, 4096):
+            return None
+        if w_dt == dtype.f32 and y_dt == dtype.f32:
+            for s in range(1, 9):
+                if n == 2 * s + s * s or n == s:
+                    return launch(
+                        source = "elemwise/hc_project.slang",
+                        entry = "elemwise_hc_project_f32",
+                        grid = [m * n, 1, 1],
+                        block = [256, 1, 1],
+                        smem = 4096,
+                        args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(k), i32_val(n)],
+                    )
+        if w_dt == dtype.bf16 and y_dt == dtype.f32:
+            lane_entry = "linear_gemm_lane_f32_bf16_f32"
+        elif w_dt == dtype.f32 and y_dt == dtype.f32:
+            lane_entry = "linear_gemm_lane_f32_f32_f32"
+        else:
+            return None
+        return launch(
+            source = "linear/gemm_lane.slang",
+            entry = lane_entry,
+            grid = [(n + 63) // 64, (m + 3) // 4, 1],
+            block = [64, 4, 1],
+            args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k)],
+        )
+    # Dense bf16 activation & weight via gemm_pairs (3 bufs)
+    if act_dt != dtype.bf16 or w_dt != dtype.bf16 or y_dt != dtype.bf16 or n % 2 != 0:
+        return None
+    if m <= 16:
+        if not _wgpu_ok(dev, 3, 2048):
+            return None
+        vr = _wgpu_vrows(m)
+        if vr == 1:
+            entry = "linear_gemm_pairs_gemv_v1_bf16"
+        elif vr == 4:
+            entry = "linear_gemm_pairs_gemv_bf16"
+        elif vr == 8:
+            entry = "linear_gemm_pairs_gemv_v8_bf16"
+        else:
+            entry = "linear_gemm_pairs_gemv_v16_bf16"
+        tier = "subgroup" if call.tuning("has_subgroup", False) else "baseline"
+        return launch(
+            source = "linear/gemm_pairs.slang",
+            entry = entry,
+            tier = tier,
+            grid = [1, (n + 7) // 8, (m + vr - 1) // vr],
+            block = [32, 8, 1],
+            smem = 2048,
+            args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k), WINDOW],
+        )
+    if m <= 32:
+        if not _wgpu_ok(dev, 3, 8192):
+            return None
+        return launch(
+            source = "linear/gemm_pairs.slang",
+            entry = "linear_gemm_pairs_tiled_bm_16_bf16",
+            grid = [(n + 63) // 64, (m + 15) // 16, 1],
+            block = [16, 16, 1],
+            smem = 8192,
+            args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k), WINDOW],
+        )
+    if not _wgpu_ok(dev, 3, 16384):
+        return None
+    return launch(
+        source = "linear/gemm_pairs.slang",
+        entry = "linear_gemm_pairs_tiled_bf16",
+        grid = [(n + 63) // 64, (m + 63) // 64, 1],
+        block = [16, 16, 1],
+        smem = 16384,
+        args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k), WINDOW],
+    )
+
+kernel(
+    "linear.matmul",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["act", "w"],
+    outs = ["y"],
+    attrs = ["logits"],
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _wgpu_matmul),
+        variant(when = {"act.dtype": dtype.f32}, configure = _wgpu_matmul),
+    ],
+)

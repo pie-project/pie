@@ -20,6 +20,14 @@ pub(super) fn held_rs_units(pid: ProcessId, model: usize, engine: usize) -> RsUn
     rs_units(pid, model, engine, |rs, ws| rs.held(ws.iter().copied()))
 }
 
+/// Of what `pid` holds of state, what a holder outside it shares
+/// ([`crate::store::rs::RsStore::shared_outside`]).
+pub(super) fn shared_rs_units(pid: ProcessId, model: usize, engine: usize) -> RsUnits {
+    rs_units(pid, model, engine, |rs, ws| {
+        rs.shared_outside(ws.iter().copied())
+    })
+}
+
 pub(super) fn swapped_rs_units(pid: ProcessId, model: usize, engine: usize) -> RsUnits {
     rs_units(pid, model, engine, |rs, ws| rs.swapped_units(ws))
 }

@@ -1,13 +1,13 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ops::Mul;
 use std::rc::Rc;
 
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, InputAxis, Node, Operands, Operation, Output, Param,
-    ParamLayout, ParamSource, Platform, RuntimeInput, Shard, Trace, Ty, ValueDecl, ValueId,
+    ParamLayout, Platform, RuntimeInput, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
-use crate::declare::Weight;
+use crate::declare::{AdapterWeight, Weight};
 use crate::fact::Predicate;
 
 const UNCLAIMED: u32 = u32::MAX;
@@ -37,7 +37,8 @@ primitive!(
     poem_ir::Elemwise,
     poem_ir::Gather,
     poem_ir::Collective,
-    poem_ir::Conv
+    poem_ir::Conv,
+    poem_ir::Extern
 );
 
 /// A value recorded once a trace, by its parts.
@@ -47,13 +48,15 @@ type Held = (ValueId, Option<Guard>, Ty);
 pub struct Recorder {
     inner: Rc<RefCell<Trace>>,
 
-    at: Rc<Cell<Option<u32>>>,
-
     /// The values recorded once a trace, by what they are: the host plans
     /// every layer's attention reads, the turned input sibling products
     /// share. Held as their parts, so no value outlives the trace through
     /// this.
     once: Rc<RefCell<std::collections::HashMap<String, Held>>>,
+
+    /// True while tracing a fusion pattern template (`poem::pattern`), so
+    /// width-derived scalar constants like `1.0 / width` stamp `Attr::ANY_F32`.
+    pattern: bool,
 }
 
 impl Recorder {
@@ -70,22 +73,31 @@ impl Recorder {
                 outputs: Vec::new(),
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
+                covers: Vec::new(),
+                cover_hints: Vec::new(),
+                banks: Vec::new(),
+                ragged_axes: Vec::new(),
             })),
-            at: Rc::new(Cell::new(None)),
             once: Rc::default(),
+            pattern: false,
         }
     }
 
-    /// The value `make` records, recorded the first time `key` is asked for
-    /// and outside any layer: a host plan, built once and read by every
-    /// layer that asks for the same one.
+    pub(crate) fn new_pattern() -> Recorder {
+        let mut rec = Self::new("pattern", Platform::Cuda, Vec::new());
+        rec.pattern = true;
+        rec
+    }
+
+    #[must_use]
+    pub(crate) fn is_pattern(&self) -> bool {
+        self.pattern
+    }
+
+    /// The value `make` records, recorded the first time `key` is asked for:
+    /// a host plan, built once and read by every caller asking for the same one.
     pub(crate) fn once(&self, key: String, make: impl FnOnce() -> Value) -> Value {
-        self.shared(key, || {
-            let at = self.at.replace(None);
-            let made = make();
-            self.at.set(at);
-            made
-        })
+        self.shared(key, make)
     }
 
     /// The value `make` records, recorded the first time `key` is asked for,
@@ -124,6 +136,35 @@ impl Recorder {
             key.to_string(),
             (value.id, value.over.clone(), value.ty.clone()),
         );
+    }
+
+    /// Number of IR nodes recorded so far.
+    #[must_use]
+    pub fn node_len(&self) -> u32 {
+        self.inner.borrow().nodes.len() as u32
+    }
+
+    /// Record a Stage-0 provenance [`poem_ir::CoverHint`] tagging `nodes` with
+    /// an expected `.piepack` Cover role.
+    pub fn push_cover_hint(&self, role: impl Into<String>, nodes: std::ops::Range<u32>) {
+        if nodes.start < nodes.end {
+            self.inner
+                .borrow_mut()
+                .cover_hints
+                .push(poem_ir::CoverHint {
+                    role: role.into(),
+                    nodes,
+                });
+        }
+    }
+
+    /// Run `f` and attach a [`poem_ir::CoverHint`] over all nodes recorded by `f`.
+    pub fn with_cover_hint<R>(&self, role: impl Into<String>, f: impl FnOnce() -> R) -> R {
+        let start = self.node_len();
+        let out = f();
+        let end = self.node_len();
+        self.push_cover_hint(role, start..end);
+        out
     }
 
     /// The platform this trace is recorded for.
@@ -176,11 +217,7 @@ impl Recorder {
                 decl.def = Def::Op(index);
             }
         }
-        p.nodes.push(Node {
-            op,
-            guard: cond,
-            layer: self.at.get(),
-        });
+        p.nodes.push(Node { op, guard: cond });
     }
 
     /// The plane `suffix` of `w` (its `.input_scales`, say) as a weight
@@ -214,15 +251,7 @@ impl Recorder {
         for plane in w.planes() {
             let name = format!("{}{}", w.name, plane.suffix);
             let shard = restated(&w.shard, &w.shape, &plane.shape, &name);
-            let index = intern(
-                &mut p,
-                name,
-                plane.shape,
-                shard,
-                plane.dtype,
-                w.source,
-                w.layout,
-            );
+            let index = intern(&mut p, name, plane.shape, shard, plane.dtype, w.layout);
             first.get_or_insert(index);
         }
         let first = first.expect("a weight stores at least one plane");
@@ -237,6 +266,94 @@ impl Recorder {
             },
         });
         ValueId((p.values.len() - 1) as u32)
+    }
+
+    /// Intern a declared [`AdapterWeight`] into `Trace::banks` (`BankKind::Adapter`)
+    /// and return its `Def::Bank` value id.
+    pub fn adapter_bank(&self, w: &AdapterWeight) -> ValueId {
+        let mut p = self.inner.borrow_mut();
+        let index = match p.banks.iter().position(|b| b.name == w.name) {
+            Some(seen) => {
+                let b = &p.banks[seen];
+                assert!(
+                    b.shape == w.shape && b.dtype == w.dtype && b.shard == w.shard,
+                    "`{}` is declared twice as an adapter bank with two shapes",
+                    w.name,
+                );
+                seen as u32
+            }
+            None => {
+                p.banks.push(poem_ir::BankDecl {
+                    name: w.name.clone(),
+                    kind: poem_ir::BankKind::Adapter,
+                    shape: w.shape.clone(),
+                    dtype: w.dtype,
+                    shard: w.shard.clone(),
+                });
+                (p.banks.len() - 1) as u32
+            }
+        };
+        if let Some(seen) = p.values.iter().position(|v| v.def == Def::Bank(index)) {
+            return ValueId(seen as u32);
+        }
+        p.values.push(ValueDecl {
+            def: Def::Bank(index),
+            ty: Ty::Tensor {
+                shape: w.shape.iter().copied().map(Dim::Const).collect(),
+                dtype: w.dtype,
+            },
+        });
+        ValueId((p.values.len() - 1) as u32)
+    }
+
+    /// The trace's implicit `RuntimeInput::AdapterRoutes`, refined to `anchor`'s
+    /// guard when `anchor` is guarded.
+    pub(crate) fn adapter_routes_for(&self, anchor: &Value) -> Value {
+        let routes = self.input(
+            RuntimeInput::AdapterRoutes,
+            Ty::Tensor {
+                shape: vec![Dim::Tokens],
+                dtype: Dtype::I32,
+            },
+        );
+        let cond = anchor.cond();
+        let refined = if matches!(cond, Guard::Always) {
+            routes
+        } else {
+            routes.refined(cond.clone())
+        };
+        if matches!(anchor.shape().first(), Some(Dim::Readouts)) {
+            let key = format!("adapter_routes.readouts.{cond:?}");
+            return self.once(key, || {
+                let readout_rows = self.input(
+                    RuntimeInput::ReadoutRows,
+                    Ty::Tensor {
+                        shape: vec![Dim::Readouts],
+                        dtype: Dtype::I32,
+                    },
+                );
+                let rr = if matches!(cond, Guard::Always) {
+                    readout_rows
+                } else {
+                    readout_rows.refined(cond)
+                };
+                crate::ops::gather::gather_rows(&refined, &rr)
+            });
+        }
+        refined
+    }
+
+    /// Lift a declared weight into a [`Value`] so broadcasting ops (`add`, `mul`,
+    /// `select`, ...) can read weight rows `[W]` or scalars `[1]` directly.
+    pub fn weight_value(&self, w: &Weight) -> Value {
+        let id = self.weight(w);
+        let ty = self.inner.borrow().values[id.0 as usize].ty.clone();
+        Value {
+            rec: self.clone(),
+            id,
+            over: None,
+            ty,
+        }
     }
 
     pub fn cache(&self, name: &str) -> ValueId {
@@ -363,7 +480,6 @@ impl Recorder {
         self.inner.borrow_mut().outputs.push(Output {
             name: name.to_string(),
             value: value.id,
-            layer: self.at.get(),
             grid: grid.map(|grid| grid.id),
             planes: planes.to_vec(),
         });
@@ -391,14 +507,6 @@ impl Recorder {
     #[must_use]
     pub fn guard_of(&self, predicate: &Predicate) -> Guard {
         predicate.guard(&mut self.inner.borrow_mut().facts)
-    }
-
-    pub fn enter(&self, layer: u32) {
-        self.at.set(Some(layer));
-    }
-
-    pub fn leave(&self) {
-        self.at.set(None);
     }
 
     pub fn finish(self) -> Trace {
@@ -463,7 +571,7 @@ fn unguarded_read(plan: &Trace) -> Option<String> {
             // any rows read them.)
             let (builtin, what) = match &plan.values[id.0 as usize].def {
                 Def::Input(RuntimeInput::AdapterRoutes) => {
-                    (poem_ir::Builtin::Adapted, "fact.has(fact.Adapter)")
+                    (poem_ir::Builtin::Adapted, "fact.adapter")
                 }
                 _ => continue,
             };
@@ -483,9 +591,8 @@ fn intern(
     p: &mut Trace,
     name: String,
     shape: Vec<u64>,
-    shard: Shard,
+    shard: Split,
     dtype: Dtype,
-    source: ParamSource,
     layout: ParamLayout,
 ) -> u32 {
     if let Some(i) = p.params.iter().position(|q| q.name == name) {
@@ -493,11 +600,6 @@ fn intern(
         assert!(
             seen.shape == shape && seen.shard == shard && seen.dtype == dtype,
             "`{name}` is declared twice with two shapes"
-        );
-        assert!(
-            seen.source == source,
-            "`{name}` is declared twice, once from the checkpoint and once as \
-             a registered bank"
         );
         assert!(
             seen.layout == layout,
@@ -510,7 +612,6 @@ fn intern(
         shape,
         shard,
         dtype,
-        source,
         layout,
         placement: poem_ir::ParamPlacement::Device,
         experts: None,
@@ -573,10 +674,85 @@ impl Value {
         let Ty::Tensor { shape, .. } = &self.ty else {
             panic!("a struct value has no width");
         };
+        if shape.len() >= 2 {
+            let mut prod = 1u64;
+            for dim in &shape[1..] {
+                match dim {
+                    Dim::Const(n) => {
+                        prod = prod
+                            .checked_mul(*n)
+                            .unwrap_or_else(|| panic!("tensor trailing width overflows u64"));
+                    }
+                    other => {
+                        panic!("a value's trailing axis is {other:?}, not the const a width needs")
+                    }
+                }
+            }
+            return prod;
+        }
         match shape.last() {
             Some(Dim::Const(n)) => *n,
             Some(dim) => panic!("a value's trailing axis is {dim:?}, not the const a width needs"),
             None => panic!("a rank-0 value has no width"),
+        }
+    }
+
+    #[must_use]
+    pub fn shape(&self) -> &[Dim] {
+        let Ty::Tensor { shape, .. } = &self.ty else {
+            panic!("a struct value has no shape");
+        };
+        shape
+    }
+
+    /// Trailing static dimensions `shape[1..]` of a rowed Rank-N tensor.
+    #[must_use]
+    pub fn static_dims(&self) -> Vec<u64> {
+        let shape = self.shape();
+        if shape.len() < 2 {
+            return Vec::new();
+        }
+        shape[1..]
+            .iter()
+            .map(|d| match d {
+                Dim::Const(n) => *n,
+                other => panic!("trailing axis {other:?} is not static"),
+            })
+            .collect()
+    }
+
+    /// Zero-copy view with a new Rank-N static trailing shape `[rows, d1, ..., dk]`,
+    /// preserving `ValueId` (0 IR nodes, 0 Arena bytes, 0 kernel launches).
+    #[must_use]
+    pub fn with_static_dims(&self, dims: &[u64]) -> Value {
+        assert!(
+            !dims.is_empty(),
+            "reshape requires at least one static trailing dimension"
+        );
+        let new_width = dims
+            .iter()
+            .try_fold(1u64, |acc, &d| {
+                assert!(d > 0, "reshape dimension must be > 0");
+                acc.checked_mul(d)
+            })
+            .expect("reshape dimensions overflow u64");
+        assert_eq!(
+            new_width,
+            self.width(),
+            "reshape trailing product {new_width} does not match input row width {}",
+            self.width()
+        );
+        let mut shape = Vec::with_capacity(1 + dims.len());
+        shape.push(self.rows());
+        shape.extend(dims.iter().copied().map(Dim::Const));
+        Value {
+            rec: self.rec.clone(),
+            id: self.id,
+            over: self.over.clone(),
+            ty: Ty::Tensor {
+                shape,
+                dtype: self.dtype(),
+            },
         }
     }
 
@@ -679,18 +855,7 @@ impl Mul<f32> for Value {
     type Output = Value;
 
     fn mul(self, rhs: f32) -> Value {
-        let y = self.rec.fresh(self.ty.clone());
-        self.rec.push(
-            poem_ir::Elemwise::Act {
-                scale: Some(rhs),
-                x: self.id,
-                x_out: y.id(),
-                s: None,
-                act: poem_ir::ActFn::Identity,
-            },
-            &[&self],
-        );
-        y
+        crate::ops::elemwise::mul_scalar(rhs, &self)
     }
 }
 
@@ -804,14 +969,14 @@ impl<T: Arm> Switch<'_, T> {
     }
 }
 
-fn restated(shard: &Shard, logical: &[u64], plane: &[u64], name: &str) -> Shard {
+fn restated(shard: &Split, logical: &[u64], plane: &[u64], name: &str) -> Split {
     restate(shard, logical, plane).unwrap_or_else(|why| panic!("`{name}`: {why}"))
 }
 
 /// The cut `shard` of a weight `logical` wide states of one of its planes,
 /// stored `plane` wide: the same axis, its segments in the plane's blocks.
-pub fn restate(shard: &Shard, logical: &[u64], plane: &[u64]) -> Result<Shard, String> {
-    let Shard::Cut {
+pub fn restate(shard: &Split, logical: &[u64], plane: &[u64]) -> Result<Split, String> {
+    let Split::Cut {
         axis,
         segments,
         heads,
@@ -827,7 +992,7 @@ pub fn restate(shard: &Shard, logical: &[u64], plane: &[u64]) -> Result<Shard, S
     // and per-expert scales under a cut of its contracted axis) is held
     // whole by every rank.
     let Some(&stored) = plane.get(at) else {
-        return Ok(Shard::Replicated);
+        return Ok(Split::Replicated);
     };
     // An axis before the cut is stored verbatim, or (a block-fp8
     // projection's block exponents) one a 128- or 32-wide block.
@@ -860,7 +1025,7 @@ pub fn restate(shard: &Shard, logical: &[u64], plane: &[u64]) -> Result<Shard, S
             }
         })
         .collect::<Result<_, _>>()?;
-    Ok(Shard::Cut {
+    Ok(Split::Cut {
         axis: *axis,
         segments,
         heads: heads.clone(),

@@ -1,7 +1,5 @@
-use poem::{
-    Dtype, ForwardHybrid, Input, Platform, Predicate, StateRows, Value, Weight, ops, trace_hybrid,
-};
-use poem_ir::{Elemwise, Operands, Operation, Trace, ValueId};
+use poem::{Dtype, ForwardHybrid, Input, Platform, Predicate, StateRows, Value, ops, trace_hybrid};
+use poem_ir::{Elemwise, Operands, Operation, RopeForm, Trace, ValueId};
 
 const WIDTH: u32 = 64;
 const BLOCKS: usize = 3;
@@ -27,14 +25,21 @@ impl ForwardHybrid for Stack {
         let proj = ops::elemwise::sinusoid(&t, WIDTH, 10_000.0, true, 1.0);
 
         let mut x = x;
-        for b in 0..BLOCKS {
-            let table = Weight::sym(format!("table.{b}"), [u64::from(WIDTH)], Dtype::F32);
+        for _ in 0..BLOCKS {
             let vector = if self.copy {
                 ops::elemwise::copy(&proj)
             } else {
                 proj.clone()
             };
-            let m = ops::elemwise::add_bias(&table, &vector);
+            let m = ops::elemwise::rope_axes(
+                &vector,
+                &t,
+                [WIDTH, 0, 0, 0],
+                [10_000.0, 0.0, 0.0, 0.0],
+                RopeForm::Interleaved,
+                WIDTH,
+                WIDTH,
+            );
             x = ops::elemwise::gated_residual_add(&x, &m, &x, Some(&lanes));
         }
         poem::output("velocity", &x, None);
@@ -52,11 +57,27 @@ impl ForwardHybrid for TwoArms {
             .recorder()
             .declare_switch("stream", &["text", "image", "video", "audio"]);
         let x = inputs.input("latents", Dtype::Bf16, poem_ir::InputAxis::Row, WIDTH, None);
+        let pos = inputs.input("pos", Dtype::F32, poem_ir::InputAxis::Row, 1, None);
         let (txt, img) = (x.on(text()), x.on(!text()));
-        let bias = Weight::sym("bias", [u64::from(WIDTH)], Dtype::Bf16);
-        let other = Weight::sym("other", [u64::from(WIDTH)], Dtype::Bf16);
-        let txt = ops::elemwise::add_bias(&bias, &txt);
-        let img = ops::elemwise::add_bias(&other, &img);
+        let (ptxt, pimg) = (pos.on(text()), pos.on(!text()));
+        let txt = ops::elemwise::rope_axes(
+            &txt,
+            &ptxt,
+            [WIDTH, 0, 0, 0],
+            [10_000.0, 0.0, 0.0, 0.0],
+            RopeForm::Interleaved,
+            WIDTH,
+            WIDTH,
+        );
+        let img = ops::elemwise::rope_axes(
+            &img,
+            &pimg,
+            [WIDTH, 0, 0, 0],
+            [10_000.0, 0.0, 0.0, 0.0],
+            RopeForm::Interleaved,
+            WIDTH,
+            WIDTH,
+        );
         let x = Value::merge(vec![txt, img]);
         poem::output("velocity", &x, None);
     }
@@ -86,14 +107,14 @@ fn an_in_place_fold_is_the_last_read_of_its_operand_every_case() {
 fn a_table_folded_onto_the_vector_the_stack_shares_is_refused() {
     let message = refusal(&Stack { copy: false });
     assert!(
-        message.contains("elemwise.add_bias"),
-        "a stack that folded three tables into one shared vector traced: {message:?}"
+        message.contains("elemwise.rope_axes"),
+        "a stack that folded three rotations into one shared vector traced: {message:?}"
     );
     assert!(
         message.contains("overwrites") && message.contains("reads it afterwards"),
         "{message}"
     );
-    let named = message.matches("elemwise.add_bias").count();
+    let named = message.matches("elemwise.rope_axes").count();
     assert!(named >= 2, "{named} folds named in:\n{message}");
 }
 
@@ -102,7 +123,7 @@ fn the_same_stack_folding_onto_a_copy_traces() {
     let folds = plan
         .nodes
         .iter()
-        .filter(|n| matches!(&n.op, Operation::Elemwise(Elemwise::AddBias { .. })))
+        .filter(|n| matches!(&n.op, Operation::Elemwise(Elemwise::RopeAxes { .. })))
         .count();
     assert_eq!(folds, BLOCKS, "one fold a block");
     let mut pairs = Vec::new();
@@ -121,20 +142,23 @@ fn the_same_stack_folding_onto_a_copy_traces() {
             }
         }
     }
-    let adds = plan
+    let copies = plan
         .nodes
         .iter()
-        .filter(|n| {
-            matches!(
-                &n.op,
-                Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Add,
-                    ..
-                })
-            )
+        .filter(|n| match &n.op {
+            Operation::Elemwise(Elemwise::Cast { x, y }) => {
+                matches!(
+                    (&plan.values[x.0 as usize].ty, &plan.values[y.0 as usize].ty),
+                    (
+                        poem_ir::Ty::Tensor { shape: sx, dtype: dx },
+                        poem_ir::Ty::Tensor { shape: sy, dtype: dy },
+                    ) if sx == sy && dx == dy && sx.first() == Some(&poem_ir::Dim::Lanes)
+                )
+            }
+            _ => false,
         })
         .count();
-    assert_eq!(adds, BLOCKS, "one copy a block");
+    assert_eq!(copies, BLOCKS, "one copy a block");
 }
 
 fn two_arms_of_one_split_fold_one_rectangle_on_disjoint_rows() {
@@ -148,7 +172,7 @@ fn two_arms_of_one_split_fold_one_rectangle_on_disjoint_rows() {
         .nodes
         .iter()
         .filter_map(|n| match &n.op {
-            Operation::Elemwise(Elemwise::AddBias { out, .. }) => Some(*out),
+            Operation::Elemwise(Elemwise::RopeAxes { x, .. }) => Some(*x),
             _ => None,
         })
         .collect();

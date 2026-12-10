@@ -45,11 +45,11 @@ fn main() {
     for dep in [
         "crates/inferlet/src",
         "crates/inferlet/wit",
-        "crates/client-api/src",
+        "crates/client/src",
         "crates/inferlet-macros/src",
         "crates/eta-dsl/src",
-        "crates/plex-sdk/src",
-        "crates/plex-host/wit",
+        "crates/policy/src",
+        "crates/policy/wit",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(dep).display());
     }
@@ -80,11 +80,11 @@ fn main() {
     for dep in [
         "crates/inferlet/src",
         "crates/inferlet/wit",
-        "crates/client-api/src",
+        "crates/client/src",
         "crates/inferlet-macros/src",
         "crates/eta-dsl/src",
-        "crates/plex-sdk/src",
-        "crates/plex-host/wit",
+        "crates/policy/src",
+        "crates/policy/wit",
     ] {
         inputs.push(root.join(dep));
     }

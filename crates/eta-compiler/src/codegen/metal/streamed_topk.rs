@@ -37,7 +37,10 @@ pub fn streamed_topk_temporary_need(
     }
     Some(crate::codegen::temporary::TemporaryNeed {
         fixed: 15,
-        per_row: Some((*op.args.first()?, TOPK_ROW_BYTES)),
+        value: Some((
+            *op.args.first()?,
+            crate::codegen::temporary::ValueTemporary::Rows(TOPK_ROW_BYTES),
+        )),
         above_whole: false,
     })
 }

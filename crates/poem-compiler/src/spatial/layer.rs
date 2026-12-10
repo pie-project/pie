@@ -191,10 +191,12 @@ pub fn single_token(trace: &Trace, g: &Guard) -> bool {
 
 /// The ops outside the layers a program carries, from the token embedding on.
 const OUTER: &[&str] = &[
-    "attn.plan_decode",
-    "elemwise.act",
-    "elemwise.rmsnorm",
-    "elemwise.softcap",
+    "attn.plan",
+    "elemwise.binary",
+    "elemwise.cast",
+    "elemwise.fill",
+    "elemwise.reduce",
+    "elemwise.unary",
     "gather.embed",
     "gather.rows",
     "linear.matmul",
@@ -329,6 +331,7 @@ struct Body<'r, 't> {
     /// The input of the last phase where it is a matvec (a matvec of the same input joins it).
     matvec_of: Option<ValueId>,
     glu: Option<GluAct>,
+    skip_until: usize,
 }
 
 impl Body<'_, '_> {
@@ -511,7 +514,7 @@ impl Body<'_, '_> {
         }
         // (a stream unit's mixer output lands at its column roots)
         let after_mixer = !matches!(self.phases.last(), Some(Phase::Mixer { .. }));
-        if tiles && !(after_mixer && self.r.stream) {
+        if (tiles || (!after_mixer && axis == Some(Axis::Col))) && !(after_mixer && self.r.stream) {
             if after_mixer {
                 return Err(format!("{} reads the tiles after their mixer", op.op));
             }
@@ -556,6 +559,23 @@ impl Body<'_, '_> {
     }
 
     fn node(&mut self, at: usize) -> R<()> {
+        if at < self.skip_until {
+            return Ok(());
+        }
+        if let Some((len, sm)) = poem_ir::decode_sink_prefix(&self.r.trace.nodes[at..]) {
+            let ins = [sm.o, sm.lse, sm.sink];
+            let outs = [sm.o_out];
+            let op = self.op("attn.sink", &ins, &outs);
+            let acts = self.acts(&ins);
+            self.skip_until = at + len;
+            return self.mixer(op, None, &acts, &outs);
+        }
+        if self.glu.is_none()
+            && let Some((_, m)) =
+                poem_ir::decode_glu_prefix(&self.r.trace.nodes[at..], &self.r.trace.values)
+        {
+            self.glu = Some(m.act);
+        }
         let node = &self.r.trace.nodes[at];
         let (mut ins, mut outs) = (Vec::new(), Vec::new());
         node.op.inputs(&mut ins);
@@ -564,19 +584,21 @@ impl Body<'_, '_> {
         let op = self.op(name, &ins, &outs);
         let acts = self.acts(&ins);
         match &node.op {
-            Operation::Gather(
-                Gather::SplitQkv { .. } | Gather::SplitQGate { .. } | Gather::SplitRows { .. },
-            ) => {
+            Operation::Gather(Gather::SplitCols { .. } | Gather::SplitHeads { .. }) => {
                 let a = acts.first().map_or(At::Any, |&v| self.at(v));
+                let m = acts.first().and_then(|v| self.made.get(v).copied());
                 for &o in &outs {
-                    self.set(o, a);
+                    self.at.insert(o, a);
+                    if let Some(m) = m {
+                        self.made.insert(o, m);
+                    }
                 }
                 Ok(())
             }
             Operation::Linear(Linear::Matmul {
                 act, logits: false, ..
             }) => self.matvec(self.r.resolve(*act), op, None, &outs),
-            Operation::Linear(Linear::MoeSelect { x, routes, .. }) => {
+            Operation::Linear(Linear::IndexedMatmul { x, routes, .. }) => {
                 let experts = match self.r.maker(*routes) {
                     Some(Operation::Linear(Linear::MoeRoute { experts, top_k, .. })) => {
                         Some((*experts, *top_k))
@@ -585,20 +607,20 @@ impl Body<'_, '_> {
                 };
                 self.matvec(self.r.resolve(*x), op, experts, &outs)
             }
-            Operation::Attn(Attn::Decode {
+            Operation::Attn(Attn::Paged {
                 plan,
                 cache,
                 window,
                 ..
             }) if !self.r.stream => {
-                let Some(Operation::Attn(Attn::PlanDecode {
+                let Some(Operation::Attn(Attn::Plan {
                     q_heads,
                     kv_heads,
                     head_dim,
                     ..
                 })) = self.r.maker(*plan)
                 else {
-                    return Err(format!("{name}: its plan is no decode plan"));
+                    return Err(format!("{name}: its plan is no attention plan"));
                 };
                 let shared_from = match self.r.owner.get(cache) {
                     Some(&o) if o == self.layer => None,
@@ -653,11 +675,13 @@ impl Body<'_, '_> {
                 };
                 self.mixer(op, Some(kind), &acts, &outs)
             }
-            Operation::Attn(Attn::KvAppend { .. } | Attn::Sink { .. })
-            | Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GdnGates { .. }) => {
-                self.mixer(op, None, &acts, &outs)
-            }
-            Operation::Gather(Gather::Embed { .. } | Gather::Select { .. }) => {
+            Operation::Attn(Attn::KvAppend { .. })
+            | Operation::Ssm(Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Silu,
+                ..
+            }) => self.mixer(op, None, &acts, &outs),
+            Operation::Gather(Gather::ConcatCols { .. }) => self.elementwise(op, &acts, &outs),
+            Operation::Gather(Gather::Embed { .. } | Gather::Slice { .. }) => {
                 match self.phases.last_mut() {
                     Some(Phase::SideIn { ops }) => ops.push(op),
                     _ => self.push(Phase::SideIn { ops: vec![op] }),
@@ -670,31 +694,45 @@ impl Body<'_, '_> {
             Operation::Elemwise(e)
                 if matches!(
                     e.name(),
-                    "elemwise.act"
-                        | "elemwise.add_bias"
-                        | "elemwise.gate_sigmoid_mul"
-                        | "elemwise.residual_add"
-                        | "elemwise.rmsnorm"
-                        | "elemwise.rmsnorm_gated"
-                        | "elemwise.rmsnorm_gated_by"
+                    "elemwise.binary"
+                        | "elemwise.cast"
+                        | "elemwise.fill"
+                        | "elemwise.iota"
+                        | "elemwise.peer"
+                        | "elemwise.reduce"
                         | "elemwise.rope"
+                        | "elemwise.select"
+                        | "elemwise.unary"
                 ) =>
             {
                 self.elementwise(op, &acts, &outs)
             }
-            Operation::Linear(Linear::Glu { act, .. }) => {
-                self.glu = Some(*act);
+            Operation::Linear(Linear::MoeRoute { .. } | Linear::WeightedSum { .. }) => {
                 self.elementwise(op, &acts, &outs)
             }
-            Operation::Linear(
-                Linear::MoeRoute { .. } | Linear::MoeCombine { .. } | Linear::MoeBiasSum { .. },
-            ) => self.elementwise(op, &acts, &outs),
             _ if self.r.stream => self.stream_node(&node.op, op, &acts, &outs),
             _ => Err(format!("{name} has no spatial lowering")),
         }
     }
 
-    fn finish(self) -> R<LayerBody> {
+    fn finish(mut self) -> R<LayerBody> {
+        // (a pack of q or k before the attention its phase leads to: the attention's kind)
+        let mut next: Option<Mixer> = None;
+        for p in self.phases.iter_mut().rev() {
+            if let Phase::Mixer { mixer, ops } = p {
+                match mixer {
+                    Mixer::Gdn { k_heads: 0, .. }
+                        if ops.iter().all(|o| o.op == "gather.pack_rows") =>
+                    {
+                        if let Some(k) = &next {
+                            *mixer = k.clone();
+                        }
+                    }
+                    Mixer::Joint { .. } => next = Some(mixer.clone()),
+                    _ => next = None,
+                }
+            }
+        }
         for p in &self.phases {
             if let Phase::Mixer {
                 mixer: Mixer::Gdn { k_heads: 0, .. },
@@ -724,23 +762,16 @@ fn op_routes(p: Option<&Phase>) -> bool {
 /// `<trace>: layer L node N: <op> has no spatial lowering`.
 pub fn lower(
     trace: &Trace,
-    analysis: &Analysis,
+    _analysis: &Analysis,
     runs: &dyn Fn(&Guard) -> bool,
 ) -> Result<LayerProgram, String> {
     let name = &trace.name;
     let running: Vec<bool> = trace.nodes.iter().map(|n| runs(&n.guard)).collect();
-    let first = analysis.layers.iter().position(Option::is_some);
-    let embed = trace
-        .nodes
-        .iter()
-        .enumerate()
-        .take(first.unwrap_or(trace.nodes.len()))
-        .filter(|(at, n)| {
-            running[*at] && matches!(n.op, Operation::Gather(Gather::Embed { weights: None, .. }))
-        })
-        .map(|(at, _)| at)
-        .next_back()
-        .ok_or_else(|| format!("{name}: no token embedding"))?;
+    let (embed, partitioned) = super::partition::partition_trunk(trace, &running);
+    let block_ordinals: Vec<Option<u32>> =
+        partitioned.iter().map(|b| b.map(|id| id.ordinal)).collect();
+    let first = block_ordinals.iter().position(Option::is_some);
+    let embed = embed.ok_or_else(|| format!("{name}: no token embedding"))?;
     let (table, vocab, hidden) = match &trace.nodes[embed].op {
         Operation::Gather(Gather::Embed { table, vocab, .. }) => {
             let hidden = match trace.values.get(table.0 as usize).map(|d| &d.def) {
@@ -756,7 +787,7 @@ pub fn lower(
     let mut owner = HashMap::new();
     for (at, n) in trace.nodes.iter().enumerate() {
         if let (true, Some(l), Operation::Attn(Attn::KvAppend { cache, .. })) =
-            (running[at], analysis.layers[at], &n.op)
+            (running[at], block_ordinals[at], &n.op)
         {
             owner.insert(*cache, l);
         }
@@ -766,12 +797,12 @@ pub fn lower(
         runs: running,
         hidden,
         owner,
-        layers: &analysis.layers,
+        layers: &block_ordinals,
         host: Vec::new(),
         stream: false,
         claims: None,
     };
-    let n_layers = analysis.layers.iter().flatten().max().map_or(0, |&l| l + 1);
+    let n_layers = block_ordinals.iter().flatten().max().map_or(0, |&l| l + 1);
     let mut bodies: Vec<Body> = (0..n_layers)
         .map(|layer| Body {
             r: &r,
@@ -782,6 +813,7 @@ pub fn lower(
             cast: HashSet::new(),
             matvec_of: None,
             glu: None,
+            skip_until: 0,
         })
         .collect();
     let (mut prologue, mut epilogue, mut head) = (Vec::new(), Vec::new(), None);
@@ -791,14 +823,14 @@ pub fn lower(
         }
         let node = &trace.nodes[at];
         let op = node.op.name();
-        match analysis.layers[at] {
+        match block_ordinals[at] {
             Some(l) => bodies[l as usize]
                 .node(at)
                 .map_err(|e| format!("{name}: layer {l} node {at}: {e}"))?,
             None if !OUTER.contains(&op) => {
                 return Err(format!("{name}: node {at}: {op} has no spatial lowering"));
             }
-            None if op == "attn.plan_decode" => {}
+            None if op == "attn.plan" => {}
             None => {
                 let (mut ins, mut outs) = (Vec::new(), Vec::new());
                 node.op.inputs(&mut ins);
@@ -898,7 +930,7 @@ mod tests {
         assert_eq!(p.layers.len(), 32);
         assert_eq!(
             form(&p.bodies[0]),
-            "Rr1 Cr Mr1 Rc1 Cc X2 Mc1 Rr2 Cr Mr1 Rc1 Cc Mc1 Rr1"
+            "Rr11 Cr Mr1 Rc1 Cc X2 Mc1 Rr15 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
         assert_eq!(
             p.bodies[0].mixers().next(),
@@ -919,12 +951,12 @@ mod tests {
         let q = program("qwen35-d0.8b-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
-            "Rr1 Cr Mr2 Cc X4 Mc1 Rr2 Cr Mr1 Rc1 Cc Mc1 Rr1"
+            "Rr12 Cr Mr2 Cc X34 Mc1 Rr16 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
         let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
         assert_eq!(
             form(g.body(0)),
-            "Rr1 Cr Mr1 Rc2 Cc X3 Mc1 Rr3 Cr Mr1 Rc1 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr3"
+            "Rr11 Cr Mr1 Rc4 Cc X3 Mc1 Rr18 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc15 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
         );
     }
 
@@ -974,7 +1006,7 @@ mod tests {
     fn an_op_without_a_phase_is_refused_by_name() {
         let e = program("dsv4-flash-mini-bf16-kv-bf16").unwrap_err();
         assert!(
-            e.contains("elemwise.hc_expand has no spatial lowering"),
+            e.contains("gather.concat_cols has no spatial lowering"),
             "{e}"
         );
     }

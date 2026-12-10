@@ -22,68 +22,13 @@ pub struct Reader {
 
 #[must_use]
 pub fn reads(op: &Operation) -> Option<Reader> {
-    // A sinked attention reads its cache as the attention inside it does.
-    if let Operation::Fused(poem_ir::Fused::LseSink { attn, .. }) = op {
-        return reads(&Operation::Attn((**attn).clone()));
-    }
     let Operation::Attn(op) = op else {
         return None;
     };
     match op {
-        Attn::Decode {
-            q,
-            plan,
-            cache,
-            window,
-            head_dim,
-            selection: None,
-            bias: None,
-            lse: None,
-            ..
-        }
-        | Attn::Decode {
-            q,
-            plan,
-            cache,
-            window,
-            head_dim,
-            selection: None,
-            bias: None,
-            lse: Some(_),
-            ..
-        }
-        | Attn::Decode {
-            q,
-            plan,
-            cache,
-            window,
-            head_dim,
-            selection: None,
-            bias: Some(_),
-            lse: None,
-            ..
-        }
-        | Attn::Decode {
-            q,
-            plan,
-            cache,
-            window,
-            head_dim,
-            selection: Some(_),
-            bias: None,
-            lse: None,
-            ..
-        } => Some(Reader {
-            q: *q,
-            plan: *plan,
-            cache: *cache,
-            head_dim: *head_dim,
-            kv_heads: None,
-            window: *window,
-        }),
         // A lane's mask is per-lane data, read in the arm its rows land in
         // whether it states one or not: it never shapes the reading.
-        Attn::Prefill {
+        Attn::Paged {
             q,
             plan,
             cache,
@@ -92,22 +37,9 @@ pub fn reads(op: &Operation) -> Option<Reader> {
             kv_heads,
             selection: None,
             bias: None,
-            lse: None,
             ..
         }
-        | Attn::Prefill {
-            q,
-            plan,
-            cache,
-            window,
-            head_dim,
-            kv_heads,
-            selection: None,
-            bias: None,
-            lse: Some(_),
-            ..
-        }
-        | Attn::Prefill {
+        | Attn::Paged {
             q,
             plan,
             cache,
@@ -119,7 +51,7 @@ pub fn reads(op: &Operation) -> Option<Reader> {
             lse: None,
             ..
         }
-        | Attn::Prefill {
+        | Attn::Paged {
             q,
             plan,
             cache,

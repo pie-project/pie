@@ -7,13 +7,14 @@
 //!
 //! `cargo run --release -p pie-poem-compiler --example plan_snapshot -- [--dump DIR] > manifest.tsv`
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::Write;
 
 use poem_compiler::catalog::{deployments, splits};
 use poem_compiler::{Budget, Budgets, DeviceProfile, PATCH_LATTICE_FLOOR, PatchLadder};
 use poem_compiler::{VoxelLadder, compile_axes, fuse, shard};
-use poem_ir::{ParamSource, Platform, RowAxis, Trace, Ty};
+use poem_ir::{Platform, RowAxis, Trace, Ty};
 
 const PLATFORMS: [Platform; 6] = [
     Platform::Cuda,
@@ -65,20 +66,22 @@ fn states(trace: &Trace, axis: RowAxis) -> bool {
 
 /// The budgets a serving shell derives for `trace` (the tests' `budgets_of`).
 fn budgets_of(trace: &Trace) -> Budgets {
-    let seats = trace
-        .params
+    let max_adapters = if trace
+        .banks
         .iter()
-        .filter(|param| param.source == ParamSource::Registered)
-        .map(|param| param.shape.first().copied().unwrap_or(0))
-        .min()
-        .unwrap_or(0);
+        .any(|b| b.kind == poem_ir::BankKind::Adapter)
+    {
+        8
+    } else {
+        0
+    };
     let budget = Budget {
         max_lanes: 256,
         max_tokens: 8192,
         buckets: vec![
             1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
         ],
-        max_adapters: u32::try_from(seats).unwrap_or(u32::MAX),
+        max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
     };
     let mut budgets = Budgets::of(budget.clone());
@@ -184,7 +187,7 @@ fn main() {
 
 /// Every item of one catalog row, on every platform.
 fn snapshot(row: &poem_compiler::catalog::Deployment, out: &mut Out) {
-    let rules = fuse::rules::all();
+    let catalog = poem_compiler::kernels::all_catalog();
     for platform in PLATFORMS {
         let at = format!("{}@{}", row.name, platform.backend());
         let trace = match row.try_trace(platform) {
@@ -206,7 +209,7 @@ fn snapshot(row: &poem_compiler::catalog::Deployment, out: &mut Out) {
                 &compile_axes(&trace, &budgets, profile),
             );
         }
-        let fused = fuse::fuse(trace, rules.iter());
+        let fused = fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         out.debug(
             &format!("{at}/plan.fused"),
             &compile_axes(&fused, &budgets_of(&fused), &DeviceProfile::default()),

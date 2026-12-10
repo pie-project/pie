@@ -13,6 +13,7 @@
 //! the plan. `SPATIAL.md` beside this crate says how targets map onto it.
 
 pub mod layer;
+pub mod partition;
 
 use std::fmt::Debug;
 
@@ -100,13 +101,15 @@ impl SpatialGraph {
         analysis: &Analysis,
         target: &impl SpatialTarget,
     ) -> Result<SpatialGraph, SpatialError> {
+        let all_running = vec![true; trace.nodes.len()];
+        let parts = partition::partition(trace, &all_running);
         let mut blocks: Vec<Block> = Vec::new();
         let mut block_of = Vec::with_capacity(trace.nodes.len());
         for at in 0..trace.nodes.len() as u32 {
             let kind = target
                 .classify(trace, at)
                 .ok_or(SpatialError::Unplaced { node: at })?;
-            let layer = analysis.layers[at as usize];
+            let layer = parts[at as usize].map(|b| b.ordinal);
             match blocks.last_mut() {
                 Some(b) if b.kind == kind && b.layer == layer => b.nodes.push(at),
                 _ => blocks.push(Block {

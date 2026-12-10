@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use client_api::{HandleKind, HandleName, Handles};
+use client::{HandleKind, HandleName, Handles};
 
 use super::HandleError;
 use super::held::{Held, Parts};

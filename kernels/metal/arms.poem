@@ -1,0 +1,49 @@
+# Rust-arm declarations, not Tier-1 kernels (a stopgap).
+#
+# Each symbol below is a cover backend-metal fires from its own Rust arm
+# (`crates/backend-metal/src/dispatch/custom.rs`). It is declared here only so
+# the catalog forms the cover; its configure launches nothing, so the
+# dispatch falls through to the arm, which fires the fused kernel or declines
+# the form (the cover then runs its unfused nodes). This restores the covers
+# d5a42358d formed without a `KernelImpl::Builtin` spec.
+#
+# Each entry is to be replaced by a real manifest (a `configure` that
+# launches the kernel) and removed from this list; the list is pinned by
+# `plugins::tests::the_rust_arm_declarations_are_the_pinned_list`, so it only
+# shrinks deliberately.
+
+load("//lib/mlp.poem", "gating", "glu")
+
+W = 64
+
+def _pat_matmul_swiglu_matmul(p):
+    p.free("width")
+    p.free("widths")
+    packed = ops.linear.matmul(p.rows("act", W), p.weight("gate_up", [2 * W, W]))
+    p.name("packed", packed)
+    h = glu(packed, gating.swiglu(), W, None, None, None)
+    p.name("h", h)
+    y = ops.linear.matmul(h, p.weight("down", [W, W]))
+    p.export("y", y)
+
+pattern_def(
+    symbol = "fused.matmul_swiglu_matmul",
+    patterns = [_pat_matmul_swiglu_matmul],
+    ins = ["act", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["y"],
+    attrs = ["intermediate", "gu_quant", "dn_quant"],
+    priority = 600,
+)
+
+def _metal_arm(call, dev):
+    return None
+
+for sym in [
+    "fused.matmul_swiglu_matmul",
+]:
+    kernel(
+        sym,
+        target = "metal",
+        stage = "pre",
+        variants = [variant(configure = _metal_arm)],
+    )

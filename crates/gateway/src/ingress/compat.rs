@@ -43,11 +43,11 @@ use axum::{
     },
     routing::{MethodRouter, post},
 };
-use client_api::{ClientMessage, Props, ServerMessage};
+use client::{ClientMessage, Props, ServerMessage};
+use fabric::gateway::{Priority, Tokens};
 use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
-use worker_api::{Priority, Tokens};
 
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;
@@ -115,20 +115,17 @@ fn props(headers: &HeaderMap, body: &Value) -> Props {
             serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
         props.insert(name.to_string(), value);
     }
-    if !props.contains_key(client_api::props::PROMPT)
+    if !props.contains_key(client::props::PROMPT)
         && let Some(text) = prompt_text(body)
     {
-        props.insert(client_api::props::PROMPT.to_string(), Value::String(text));
+        props.insert(client::props::PROMPT.to_string(), Value::String(text));
     }
-    if !props.contains_key(client_api::props::MAX_TOKENS)
+    if !props.contains_key(client::props::MAX_TOKENS)
         && let Some(limit) = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
             .iter()
             .find_map(|key| body.get(*key).and_then(Value::as_u64))
     {
-        props.insert(
-            client_api::props::MAX_TOKENS.to_string(),
-            Value::from(limit),
-        );
+        props.insert(client::props::MAX_TOKENS.to_string(), Value::from(limit));
     }
     props
 }
@@ -166,18 +163,18 @@ fn completion_token_ids(body: &Value) -> Option<Value> {
 /// Whatever a client set for either is dropped, so no client can state a
 /// cached prefix its request does not have; a chat request states neither.
 fn state_prompt(path: &str, body: &Value, props: &mut Props) {
-    props.remove(client_api::props::RAW_PROMPT);
-    props.remove(client_api::props::PROMPT_TOKENS);
+    props.remove(client::props::RAW_PROMPT);
+    props.remove(client::props::PROMPT_TOKENS);
     if path != "/v1/completions" {
         return;
     }
     if let Some(text) = completion_prompt(body) {
         props.insert(
-            client_api::props::RAW_PROMPT.to_string(),
+            client::props::RAW_PROMPT.to_string(),
             Value::String(text.to_string()),
         );
     } else if let Some(ids) = completion_token_ids(body) {
-        props.insert(client_api::props::PROMPT_TOKENS.to_string(), ids);
+        props.insert(client::props::PROMPT_TOKENS.to_string(), ids);
     }
 }
 
@@ -211,7 +208,7 @@ fn prompt_text(body: &Value) -> Option<String> {
             gather(value, &mut text);
         }
     }
-    let mut end = text.len().min(client_api::props::MAX_PROMPT_BYTES);
+    let mut end = text.len().min(client::props::MAX_PROMPT_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -227,12 +224,42 @@ fn error_body(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-/// What the runtime says when one request's sequence can never fit: past
-/// the context one sequence holds, or more KV pages than the pool has.
+/// What the runtime says when a request's media spans or voxel clips exceed
+/// this engine's per-fire limits.
+const MEDIA_LIMIT: &[&str] = &[
+    "indivisible media span",
+    "images, exceeding engine limit",
+    "patch rows",
+    "voxel clip",
+    "voxel rows",
+];
+
+/// A turn that failed because its media spans or voxel clips exceed engine
+/// limits is the client's to shorten: a 400 with a media-specific code.
+fn media_limit(message: &str) -> Option<Response> {
+    MEDIA_LIMIT.iter().any(|m| message.contains(m)).then(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "message": format!("the request's media exceeds this engine's limits: {message}"),
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "media_limit_exceeded",
+            }})),
+        )
+            .into_response()
+    })
+}
+
+/// What the runtime says when one request can never fit: past the context one
+/// sequence holds, more KV pages than the pool has, or fire limits a single
+/// request cannot satisfy.
 const OVERFLOW: &[&str] = &[
     "one sequence holds on this engine",
     "KV pool exhausted by this process alone",
     "can never fit",
+    "exceeding engine limit",
+    "and cannot be cut further",
 ];
 
 /// A turn that failed because its prompt and budget do not fit is the
@@ -260,6 +287,7 @@ fn overflow(message: &str) -> Option<Response> {
 const CODED: &[(&str, &str)] = &[
     ("[admission_refused]", "admission_refused"),
     ("[tiers_full]", "tiers_full"),
+    ("[starved]", "starved"),
 ];
 
 /// A failure the runtime coded, with its code in the error body.
@@ -295,9 +323,10 @@ struct Launch {
     state: GatewayState,
     identity: Identity,
     inferlet: String,
-    input: Value,
+    input: Arc<Value>,
     props: Props,
     session: Option<String>,
+    want_model: Option<String>,
     /// What the client has been sent, across every run of the request.
     kept: Arc<Mutex<Kept>>,
 }
@@ -309,25 +338,38 @@ impl Launch {
         &self,
         continuation: Option<Value>,
     ) -> Result<(SessionHandle, TokenRx), SessionError> {
-        let mut input = self.input.clone();
-        if let Some(continuation) = continuation {
-            input["continuation"] = continuation;
-        }
+        let input_str = match continuation {
+            Some(continuation) => {
+                let mut input = (*self.input).clone();
+                input["continuation"] = continuation;
+                input.to_string()
+            }
+            None => self.input.to_string(),
+        };
         // Each frame the session passes on is kept as it goes, so a turn
         // moved while running goes on after exactly what the client has.
-        let (kept, base) = (self.kept.clone(), self.input.clone());
-        let resume = Resume(Arc::new(move |value: &str| {
-            let mut kept = kept.lock().unwrap();
-            kept.note(value);
-            let mut input = base.clone();
-            input["continuation"] = kept.continuation()?;
-            Some(input.to_string())
-        }));
+        // `note` runs outside the gateway's global `turns` mutex without
+        // cloning/serializing the request; `build` materializes the resumed
+        // input lazily only if the turn actually migrates.
+        let kept_note = self.kept.clone();
+        let kept_build = self.kept.clone();
+        let base = Arc::clone(&self.input);
+        let resume = Resume::lazy(
+            move |value: &str| {
+                kept_note.lock().unwrap().note(value);
+            },
+            move || {
+                let continuation = kept_build.lock().unwrap().continuation()?;
+                let mut input = (*base).clone();
+                input["continuation"] = continuation;
+                Some(input.to_string())
+            },
+        );
         let turn = TurnInput {
             message: ClientMessage::LaunchProcess {
                 corr_id: CORR,
                 inferlet: self.inferlet.clone(),
-                input: input.to_string(),
+                input: input_str,
                 capture_outputs: true,
                 props: self.props.clone(),
                 session: self.session.clone(),
@@ -340,6 +382,7 @@ impl Launch {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: Some(resume),
+            want_model: self.want_model.clone(),
         };
         self.state
             .sessions
@@ -359,33 +402,63 @@ struct Kept {
     frames: u64,
 }
 
+#[derive(serde::Deserialize)]
+struct ContinuationEnvelope<'a> {
+    #[serde(borrow)]
+    continuation: Option<ContinuationSlice<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ContinuationSlice<'a> {
+    #[serde(borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    tokens: Vec<u64>,
+}
+
 impl Kept {
     /// One frame the client is sent: what its `continuation` covers.
+    /// Deserializes only the `continuation` field (skipping `data` without
+    /// building a `serde_json::Value` tree).
     fn note(&mut self, value: &str) {
         self.frames += 1;
-        let Some(covers) = serde_json::from_str::<Value>(value)
-            .ok()
-            .and_then(|v| v.get("continuation").cloned())
-        else {
+        let Ok(env) = serde_json::from_str::<ContinuationEnvelope<'_>>(value) else {
             return;
         };
-        if let Some(id) = covers.get("id").and_then(Value::as_str) {
-            self.id = Some(id.to_string());
+        let Some(covers) = env.continuation else {
+            return;
+        };
+        if let Some(id) = covers.id
+            && self.id.as_deref() != Some(id.as_ref())
+        {
+            self.id = Some(id.into_owned());
         }
-        self.tokens.extend(
-            covers
-                .get("tokens")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_u64),
-        );
+        self.tokens.extend(covers.tokens);
     }
 
     /// The input's `continuation`, once a frame has named the id.
     fn continuation(&self) -> Option<Value> {
         let id = self.id.as_ref()?;
         Some(json!({"id": id, "tokens": self.tokens, "frames": self.frames}))
+    }
+}
+
+/// Extracts the explicit target model from an OpenAI/Anthropic/Gemini request.
+/// Generic placeholders (`"pie"`, `"default"`, or empty) return `None` so
+/// single-model clients keep working without knowing the exact artifact id.
+fn extract_want_model(path: &str, body: &Value) -> Option<String> {
+    let raw = body
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            path.strip_prefix("/v1beta/models/")
+                .map(|rest| rest.split(':').next().unwrap_or(rest))
+        })?
+        .trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("pie") || raw.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(raw.to_string())
     }
 }
 
@@ -410,6 +483,7 @@ async fn relay(
     };
     let mut props = props(&headers, &body);
     state_prompt(uri.path(), &body, &mut props);
+    let want_model = extract_want_model(uri.path(), &body);
     let launch = Launch {
         state,
         identity: identity(&headers),
@@ -417,18 +491,19 @@ async fn relay(
         // `continuable`: frames name what they cover, which this relay
         // keeps and takes off ([`Kept`]); a program launched any other way
         // sends its frames plain.
-        input: json!({
+        input: Arc::new(json!({
             "path": uri.path(),
             "query": query,
             "body": body,
             "time": unix_now(),
             "continuable": true,
-        }),
+        })),
         props,
         session: headers
             .get(SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
+        want_model,
         kept: Arc::default(),
     };
     let (mut handle, mut rx) = match launch.start(None).await {
@@ -505,14 +580,20 @@ async fn relay(
 }
 
 fn body_response(value: &str) -> Response {
-    match serde_json::from_str::<Value>(value) {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(_) => (
+    if serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok() {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            value.to_string(),
+        )
+            .into_response()
+    } else {
+        (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
             value.to_string(),
         )
-            .into_response(),
+            .into_response()
     }
 }
 
@@ -526,44 +607,65 @@ fn error_response(value: &str) -> Response {
     {
         return (status, Json(body.clone())).into_response();
     }
-    if let Some(response) = coded(value).or_else(|| overflow(value)) {
+    if let Some(response) = coded(value)
+        .or_else(|| media_limit(value))
+        .or_else(|| overflow(value))
+    {
         return response;
     }
     error_body(StatusCode::INTERNAL_SERVER_ERROR, value)
 }
 
-/// One `message` value as the client sees it: its `continuation` taken off.
-fn client_frame(value: &str) -> Event {
-    if let Ok(mut v) = serde_json::from_str::<Value>(value)
-        && v.as_object_mut()
-            .and_then(|o| o.remove("continuation"))
-            .is_some()
-    {
-        return frame(&v.to_string());
-    }
-    frame(value)
+#[derive(serde::Deserialize)]
+struct FastSseFrame {
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
 }
 
-/// One `message` value as an SSE frame.
-fn frame(value: &str) -> Event {
-    let Ok(v) = serde_json::from_str::<Value>(value) else {
+/// One `message` value as the client sees it: its `continuation` taken off,
+/// formatted directly as an SSE frame in a single pass.
+fn client_frame(value: &str) -> Event {
+    // Fast path for the common compat SSE envelope `{"event"?: ..., "data": "<str>", "continuation"?: ...}`:
+    // avoids building a `serde_json::Value` map and avoids a second serialize+reparse round-trip.
+    if let Ok(fast) = serde_json::from_str::<FastSseFrame>(value)
+        && let Some(data) = fast.data
+    {
+        let mut event = Event::default();
+        if let Some(name) = fast.event
+            && !name.contains(['\r', '\n'])
+        {
+            event = event.event(name);
+        }
+        return event.data(data);
+    }
+    // Fallback for non-string `data`, missing `data`, or non-object payloads:
+    // strip `continuation` and extract `event`/`data` in one `Value` pass.
+    let Ok(mut v) = serde_json::from_str::<Value>(value) else {
         return Event::default().data(value);
     };
-    let Some(object) = v.as_object() else {
+    let Some(object) = v.as_object_mut() else {
         return Event::default().data(value);
     };
+    let stripped = object.remove("continuation").is_some();
     let mut event = Event::default();
-    // axum splits data across lines but panics on a line break in a name.
     if let Some(name) = object.get("event").and_then(Value::as_str)
         && !name.contains(['\r', '\n'])
     {
         event = event.event(name);
     }
     match object.get("data") {
-        Some(Value::String(s)) => event.data(s),
+        Some(Value::String(s)) => event.data(s.as_str()),
         Some(data) => event.data(data.to_string()),
+        None if stripped => event.data(v.to_string()),
         None => event.data(value),
     }
+}
+
+#[cfg(test)]
+fn frame(value: &str) -> Event {
+    client_frame(value)
 }
 
 /// A streamed reply, frame by frame. If its worker is lost after the client
@@ -615,10 +717,11 @@ fn frames(
                 Some(Tokens::Eos) => return None,
                 None if rx.lost() => true,
                 None => {
-                    return Some((
-                        Ok(Event::default().event("error").data("stream aborted")),
-                        None,
-                    ));
+                    let data = json!({
+                        "error": {"message": "stream aborted", "type": "server_error"}
+                    })
+                    .to_string();
+                    return Some((Ok(Event::default().event("error").data(data)), None));
                 }
             };
             if !lost {
@@ -658,12 +761,13 @@ pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Re
     let turn = TurnInput {
         message: ClientMessage::Query {
             corr_id: CORR,
-            subject: client_api::message::QUERY_MODEL_STATUS.to_string(),
+            subject: client::message::QUERY_MODEL_STATUS.to_string(),
             record: String::new(),
         },
         blobs: Vec::new(),
         priority: Priority::Normal,
         resume: None,
+        want_model: None,
     };
     let (_handle, mut rx) = match state.sessions.create(identity(&headers), turn).await {
         Ok(pair) => pair,
@@ -728,6 +832,10 @@ mod tests {
                 "[admission_refused] fire: acquire 9 pages: [admission_refused] refused at admission",
                 "admission_refused",
             ),
+            (
+                "[starved] fire: acquire 1 pages: [starved] KV pool starved: 1 pages asked, 0 free of 8",
+                "starved",
+            ),
         ] {
             let response = error_response(message);
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -771,12 +879,49 @@ mod tests {
         let _ = frame(&json!({"event": "a\nb", "data": "x\r\ny"}).to_string());
     }
 
-    #[test]
-    fn a_sequence_that_cannot_fit_is_the_clients_400() {
+    #[tokio::test]
+    async fn a_sequence_that_cannot_fit_is_the_clients_400() {
+        let read_json = |resp: Response| async move {
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        };
+
         let hog = "prefill submit @0: KV pool exhausted by this process alone: it holds 3 pages and asks 9000 more of a 4096-page pool";
-        assert_eq!(error_response(hog).status(), StatusCode::BAD_REQUEST);
+        let (st, body) = read_json(error_response(hog)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+
+        let (st, body) = read_json(error_response(
+            "pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine",
+        ))
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+
+        for msg in [
+            "pipeline: indivisible media span of 1024 token rows exceeds the 512 tokens a fire holds — this request can never fit on this engine",
+            "pipeline: pass carries 65 images, exceeding engine limit 64 — this request can never fit on this engine",
+            "forward request of instance 7 carries 17 images, exceeding engine limit 16",
+            "pipeline: indivisible voxel clip of 2048 rows exceeds the 1024 voxel rows a fire holds — this request can never fit on this engine",
+        ] {
+            let (st, body) = read_json(error_response(msg)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{msg}");
+            assert_eq!(body["error"]["code"], "media_limit_exceeded", "{msg}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("the request's media exceeds this engine's limits:"),
+                "{body}"
+            );
+        }
+
         assert_eq!(
-            error_response("pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine").status(),
+            error_response("pipeline: a pass of 1143 rows would run 1143 in one fire, past the 512 a fire holds, and cannot be cut further: its rows read one another").status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(

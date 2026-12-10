@@ -1,5 +1,5 @@
 # The PLEX 1.1 policies built into the pie binary, one cargo workspace
-# targeting wasm32-unknown-unknown, each a component (crates/plex-sdk).
+# targeting wasm32-unknown-unknown, each a component (crates/policy).
 # `default` and `default-cluster` are what a worker and a cluster run when
 # the configuration names none, and the rest are built on the same two libs
 # (`worker-defaults`, `cluster-defaults`; README.md says what each does);

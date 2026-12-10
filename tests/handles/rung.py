@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "packages/python/client/src"))
 from pie_client import PieClient
 PIE = Path(os.environ.get("PIE_BIN", ROOT / "target/release/pie"))
 HOME = Path(os.environ["PIE_HOME"])
-EX = ROOT / "examples/target/wasm32-wasip3/release"
+EX = ROOT / "inferlets/target/wasm32-wasip3/release"
 a = argparse.ArgumentParser()
 a.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
 a.add_argument("--log", required=True)

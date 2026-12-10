@@ -64,3 +64,75 @@ fn tiles(trace: &Trace) -> Vec<u32> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{Build, act};
+    use poem_ir::{Dim, Guard, Param, Split, Ty};
+
+    fn u4_matmul_trace(n: u64, k: u64, shard: Split) -> Trace {
+        let mut b = Build::new();
+        let x = b.input(k);
+        b.trace.params.push(Param {
+            name: "w".into(),
+            dtype: Dtype::U4g64,
+            shape: vec![n, k],
+            shard,
+            layout: Default::default(),
+            placement: Default::default(),
+            experts: None,
+        });
+        let w = b.value(
+            Def::Weight(0),
+            Ty::Tensor {
+                shape: vec![Dim::Const(n), Dim::Const(k)],
+                dtype: Dtype::U4g64,
+            },
+        );
+        let node = b.trace.nodes.len() as u32;
+        let y = b.value(Def::Op(node), act(n));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Linear(Linear::Matmul {
+                act: x,
+                w,
+                y,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                logits: false,
+            }),
+            guard: Guard::Always,
+        });
+        b.out(y);
+        b.trace
+    }
+
+    /// M7: Tiling runs orthogonally AFTER sharding (`shard -> tile`), so:
+    /// - an aligned TP=2 cut (`[64, 128]` -> `[32, 128]`) tiles to `U4g64tiled`;
+    /// - an unaligned TP=2 cut (`[48, 128]` -> `[24, 128]`, 24 % 16 != 0) stays
+    ///   `U4g64` rather than illegally inheriting a pre-shard `U4g64tiled` tag.
+    #[test]
+    fn tile_runs_orthogonally_after_shard_and_handles_unaligned_tp() {
+        let cut = |n: u64| Split::Cut {
+            axis: 0,
+            segments: vec![n],
+            heads: vec![],
+        };
+        let aligned = u4_matmul_trace(64, 128, cut(64));
+        let sharded_aligned = crate::shard::shard(aligned, 2).expect("shard aligned");
+        let tiled_aligned = tile(sharded_aligned);
+        assert_eq!(tiled_aligned.params[0].shape, vec![32, 128]);
+        assert_eq!(tiled_aligned.params[0].dtype, Dtype::U4g64tiled);
+
+        let unaligned = u4_matmul_trace(48, 128, cut(48));
+        let sharded_unaligned = crate::shard::shard(unaligned, 2).expect("shard unaligned");
+        let tiled_unaligned = tile(sharded_unaligned);
+        assert_eq!(tiled_unaligned.params[0].shape, vec![24, 128]);
+        assert_eq!(
+            tiled_unaligned.params[0].dtype,
+            Dtype::U4g64,
+            "unaligned post-shard rows=24 must not be forced into U4g64tiled"
+        );
+    }
+}

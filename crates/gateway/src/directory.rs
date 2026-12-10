@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use controller_api::DirectoryView;
-pub use controller_api::Key;
+use fabric::control::DirectoryView;
+pub use fabric::control::Key;
 use ids::WorkerId;
 
 /// A snapshot of the controller's directory.
@@ -108,7 +108,7 @@ impl Directory {
 
 #[cfg(test)]
 mod tests {
-    use controller_api::GroupView;
+    use fabric::control::GroupView;
 
     use super::*;
 

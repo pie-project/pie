@@ -18,7 +18,7 @@ fn every_op_the_inference_names_is_an_op() {
 fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
     use crate::fixture::{Build, act};
     use poem_ir::{
-        ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Guard, Linear, Node, Param, Shard, Ty,
+        BinaryOp, Def, Dim, Dtype, Elemwise, Guard, Linear, Node, Param, Split, Ty, UnaryOp,
     };
 
     let weight = |b: &mut Build, name: &str, rows: u64, cols: u64| {
@@ -26,9 +26,8 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
         b.trace.params.push(Param {
             name: name.to_string(),
             shape: vec![rows, cols],
-            shard: Shard::Inferred,
+            shard: Split::Inferred,
             dtype: Dtype::Bf16,
-            source: Default::default(),
             layout: Default::default(),
             placement: Default::default(),
             experts: None,
@@ -44,7 +43,6 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
         b.trace.nodes.push(Node {
             op: op(y),
             guard: Guard::Always,
-            layer: None,
         });
         y
     };
@@ -63,13 +61,11 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
         })
     };
     let silu = |b: &mut Build, x, width| {
-        push(b, width, &|x_out| {
-            Elemwise::Act {
-                s: None,
+        push(b, width, &|y| {
+            Elemwise::Unary {
                 x,
-                act: ActFn::Silu,
-                scale: None,
-                x_out,
+                op: UnaryOp::Silu,
+                y,
             }
             .into()
         })
@@ -100,15 +96,15 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
 /// arrives cut follows the cut that made it, weighed with it.
 #[test]
 fn a_chain_is_cut_only_where_it_outweighs_its_collectives() {
-    let cut = |shard: &poem_ir::Shard, axis: u32| matches!(shard, poem_ir::Shard::Cut { axis: a, .. } if *a == axis);
+    let cut = |shard: &poem_ir::Split, axis: u32| matches!(shard, poem_ir::Split::Cut { axis: a, .. } if *a == axis);
     let (light, up, down) = mlp(4096, 64, 4096);
     let shards = super::infer(&light);
     assert_eq!(
         shards[up],
-        poem_ir::Shard::Replicated,
+        poem_ir::Split::Replicated,
         "a low-rank pair is whole"
     );
-    assert_eq!(shards[down], poem_ir::Shard::Replicated);
+    assert_eq!(shards[down], poem_ir::Split::Replicated);
 
     let (heavy, up, down) = mlp(4096, 4096, 4096);
     let shards = super::infer(&heavy);

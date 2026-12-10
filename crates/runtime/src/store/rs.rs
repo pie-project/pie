@@ -343,6 +343,21 @@ struct Touch {
     reads: Vec<RsSlotId>,
 }
 
+#[derive(Debug, Default)]
+pub struct VmRsRestore {
+    pub slots: Vec<RsSlotId>,
+    pub pages: Vec<RsSlotId>,
+    pub wpages: Vec<RsSlotId>,
+    pub pin_ops: Vec<::engine::wire::ShardMutation>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct VmSuspendedRs {
+    slots: Vec<RsSlotId>,
+    pages: Vec<RsSlotId>,
+    wpages: Vec<RsSlotId>,
+}
+
 /// One numbering covers four pools: device state slots from 0, then device
 /// buffer pages, then host slots and pages. An engine numbers each kind from 0
 /// ([`RsStore::engine_id`]).
@@ -354,13 +369,14 @@ pub struct RsStore {
     pages_at: u32,
     refs: HashMap<RsSlotId, u32>,
     working_sets: GenMap<RsWsMarker, RsEntry>,
+    vm_suspended: HashMap<RsWorkingSetId, VmSuspendedRs>,
     seq: u64,
     /// Unsettled fires by seq, with the slots each writes and reads.
     inflight: BTreeMap<u64, Touch>,
     /// By slot number, the newest seq whose fire touched the slot.
-    last_touch: Vec<u64>,
+    last_touch: HashMap<u32, u64>,
     /// By slot number, how many times unsettled fires' touches name it.
-    pending_touch: Vec<u32>,
+    pending_touch: HashMap<u32, u32>,
     /// Checkpoints: hidden forks no process holds.
     checkpoints: HashMap<Hash256, RsCheckpoint>,
     /// Slots a suspend or restore has between its prepare and commit.
@@ -490,6 +506,48 @@ impl RsStore {
         store
     }
 
+    /// Attaches a logical VM tracker to this store's device record and buffer pools
+    /// so `VmPool` mirrors every logical record / `RsBuffer` / `WindowBuffer` slot.
+    pub fn attach_vm_tracker(&mut self, tracker: std::sync::Arc<crate::store::vm::VmTracker>) {
+        // Partition logical ID bands into strictly disjoint 1M-ID ranges (all well
+        // below DISK_ROWS) so suspended working sets retain logical IDs without
+        // overlapping across slots/pages/wpages/host pools.
+        const BAND: u32 = 1 << 20;
+        self.slots.set_vm_band(0, BAND);
+        self.pages.set_vm_band(BAND, BAND);
+        self.pages_at = BAND;
+        self.wpages.set_vm_band(BAND * 2, BAND);
+        self.host_slots.set_vm_band(BAND * 3, BAND);
+        self.host_pages.set_vm_band(BAND * 4, BAND);
+        self.host_wpages.set_vm_band(BAND * 5, BAND);
+        if self.slots.is_shared() {
+            self.slots.attach_vm(
+                std::sync::Arc::clone(&tracker),
+                ::engine::wire::PageKind::Record,
+            );
+        }
+        if self.pages.is_shared() {
+            let kind = if self.window_buffer && self.w_tokens.is_none() {
+                ::engine::wire::PageKind::WindowBuffer
+            } else {
+                ::engine::wire::PageKind::RsBuffer
+            };
+            self.pages.attach_vm(std::sync::Arc::clone(&tracker), kind);
+        }
+        if self.wpages.is_shared() {
+            self.wpages
+                .attach_vm(tracker, ::engine::wire::PageKind::WindowBuffer);
+        }
+    }
+
+    /// Whether a shard-autonomous `VmTracker` backs this store's device pools.
+    #[must_use]
+    pub fn is_vm_attached(&self) -> bool {
+        self.slots.vm_tracker().is_some()
+            || self.pages.vm_tracker().is_some()
+            || self.wpages.vm_tracker().is_some()
+    }
+
     /// The rows of `writes` a fire on `ws` buffers, `(rs, window)`: the
     /// rs list's and the window buffer's (CONTRACT-BC 19, 21). A store of
     /// recurrent layers alone buffers every row in its rs list; one of
@@ -616,10 +674,11 @@ impl RsStore {
             pages_at,
             refs: HashMap::new(),
             working_sets: GenMap::new(),
+            vm_suspended: HashMap::new(),
             seq: 0,
             inflight: BTreeMap::new(),
-            last_touch: Vec::new(),
-            pending_touch: Vec::new(),
+            last_touch: HashMap::new(),
+            pending_touch: HashMap::new(),
             checkpoints: HashMap::new(),
             moving: HashSet::new(),
             moved: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -1148,6 +1207,37 @@ impl RsStore {
 
     /// A set of its own on host rows, as `export` said one stood.
     #[cfg(not(target_arch = "wasm32"))]
+    /// The shards' logical ids of `set`'s record (its folded slot), its rs
+    /// list pages and its window-buffer pages, kind by kind; `None` where no
+    /// VM tracker is attached.
+    #[must_use]
+    pub fn vm_units(&self, set: &RsExport) -> Option<Vec<(::engine::wire::PageKind, Vec<u32>)>> {
+        use ::engine::wire::PageKind;
+        self.slots.vm_kind()?;
+        let record = set
+            .folded
+            .iter()
+            .map(|&id| self.slots.vm_lid(id))
+            .collect::<Option<Vec<_>>>()?;
+        let pages = set
+            .buffer
+            .iter()
+            .flatten()
+            .map(|&id| self.pages.vm_lid(id))
+            .collect::<Option<Vec<_>>>()?;
+        let wpages = set
+            .wbuffer
+            .iter()
+            .flatten()
+            .map(|&id| self.wpages.vm_lid(id))
+            .collect::<Option<Vec<_>>>()?;
+        Some(vec![
+            (PageKind::Record, record),
+            (PageKind::RsBuffer, pages),
+            (PageKind::WindowBuffer, wpages),
+        ])
+    }
+
     pub fn import(&mut self, geom: RsGeometry, set: RsExport) -> RsWorkingSetId {
         self.working_sets.insert(RsEntry {
             geom,
@@ -1205,6 +1295,12 @@ impl RsStore {
                     .get_or_insert_with(|| failure.to_string());
             }
         }
+        if let Some(entry) = self.working_sets.get(ws)
+            && entry.device_folds == 0
+        {
+            let ids: Vec<RsSlotId> = Self::slots(entry).collect();
+            self.unpin_idle_checkpoint_slots(&ids);
+        }
         self.device_folded.notify_waiters();
     }
 
@@ -1259,6 +1355,7 @@ impl RsStore {
 
     /// Releases `ws`, returning how many slots it was the last holder of.
     pub fn release_working_set(&mut self, ws: RsWorkingSetId) -> usize {
+        self.vm_suspended.remove(&ws);
         let Some(entry) = self.working_sets.remove(ws) else {
             return 0;
         };
@@ -1267,7 +1364,9 @@ impl RsStore {
             self.device_folded.notify_waiters();
         }
         let ids: Vec<RsSlotId> = Self::slots(&entry).collect();
-        self.decref_all(&ids)
+        let freed = self.decref_all(&ids);
+        self.unpin_idle_checkpoint_slots(&ids);
+        freed
     }
 
     /// The tokens a set's state stands at: the count its state holds.
@@ -1432,6 +1531,24 @@ impl RsStore {
         self.fork(ws).map(Some)
     }
 
+    /// Whether a checkpoint is taken now: a checkpoint is cache, and its
+    /// set's next write copies the state it shares to a fresh record. Taken
+    /// only while the device holds a free record for that copy beyond the
+    /// copies already owed (a record each that two or more hold), so cache
+    /// never leaves running work short of a record: under that pressure the
+    /// state is written in place and nothing is kept.
+    pub fn checkpoint_room(&self) -> bool {
+        if self.slots.capacity() == 0 {
+            return true;
+        }
+        let owed = self
+            .refs
+            .iter()
+            .filter(|&(&id, &count)| count > 1 && !self.is_page(id) && !self.is_host(id))
+            .count();
+        self.slots.available() > owed
+    }
+
     /// Keeps `snapshot`, a hidden working set no process holds, as `key`.
     pub fn keep(&mut self, snapshot: RsWorkingSetId, key: Hash256, owner: Option<ProcessId>) {
         let kept = RsCheckpoint {
@@ -1444,6 +1561,97 @@ impl RsStore {
             self.release_working_set(old.snapshot);
         }
         self.cache_holds(key, snapshot, true);
+        if let Some(entry) = self.working_sets.get(snapshot)
+            && entry.device_folds == 0
+        {
+            let ids: Vec<RsSlotId> = Self::slots(entry).collect();
+            self.unpin_idle_checkpoint_slots(&ids);
+        }
+    }
+
+    /// Marks any device slots in `ids` that are now held *exclusively* by settled
+    /// checkpoints (zero live working-set refs, zero in-flight touches, not moving)
+    /// as `UnpinMode::Droppable` on the VM tracker so `VmPool` can reclaim them.
+    fn unpin_idle_checkpoint_slots(&self, ids: &[RsSlotId]) {
+        if ids.is_empty() || !self.is_vm_attached() {
+            return;
+        }
+        let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
+        for &id in ids {
+            if self.is_host(id) || self.moving.contains(&id) {
+                continue;
+            }
+            if self.pending_touch.get(&id.0).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let rc = self.ref_count(id);
+            if rc == 0 || self.pool_of(id).cache_refs(id) != rc {
+                continue;
+            }
+            if self.is_wpage(id) {
+                wpages.push(id);
+            } else if self.is_page(id) {
+                pages.push(id);
+            } else {
+                slots.push(id);
+            }
+        }
+        self.slots.vm_unpin_droppable(&slots);
+        self.pages.vm_unpin_droppable(&pages);
+        self.wpages.vm_unpin_droppable(&wpages);
+    }
+
+    /// Locally cancels unflushed droppable unpins for `ids`, returning synchronous
+    /// `PinPages` ops for any slots whose unpin was already flushed to the shard.
+    fn repin_or_ops_for_slots(&self, ids: &[RsSlotId]) -> Vec<::engine::wire::ShardMutation> {
+        if ids.is_empty() || !self.is_vm_attached() {
+            return Vec::new();
+        }
+        let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
+        for &id in ids {
+            if self.is_host(id) {
+                continue;
+            }
+            if self.is_wpage(id) {
+                wpages.push(id);
+            } else if self.is_page(id) {
+                pages.push(id);
+            } else {
+                slots.push(id);
+            }
+        }
+        let mut ops = self.slots.vm_repin_or_ops(&slots);
+        ops.extend(self.pages.vm_repin_or_ops(&pages));
+        ops.extend(self.wpages.vm_repin_or_ops(&wpages));
+        ops
+    }
+
+    /// Invalidates any idle checkpoints whose snapshot holds a record or buffer page
+    /// autonomously evicted by a shard (`ShardEvent::EvictedDroppable`).
+    pub fn on_vm_evicted(&mut self, kind: ::engine::wire::PageKind, lids: &[u32]) -> usize {
+        if lids.is_empty() || self.checkpoints.is_empty() {
+            return 0;
+        }
+        let mut evicted: HashSet<RsSlotId> = HashSet::with_capacity(lids.len());
+        if self.slots.vm_kind() == Some(kind) {
+            evicted.extend(lids.iter().map(|&lid| self.slots.slot_for_vm_id(lid)));
+        }
+        if self.pages.vm_kind() == Some(kind) {
+            evicted.extend(lids.iter().map(|&lid| self.pages.slot_for_vm_id(lid)));
+        }
+        if self.wpages.vm_kind() == Some(kind) {
+            evicted.extend(lids.iter().map(|&lid| self.wpages.slot_for_vm_id(lid)));
+        }
+        if evicted.is_empty() {
+            return 0;
+        }
+        let dropped = self.drop_checkpoints(|this, snap| {
+            this.working_sets
+                .get(snap)
+                .is_some_and(|e| Self::slots(e).any(|id| evicted.contains(&id)))
+        });
+        self.retire_idle();
+        dropped
     }
 
     /// The checkpoints among `scope` let go (`hold` false) or take again
@@ -1556,8 +1764,21 @@ impl RsStore {
         })
     }
 
-    /// Sharing its slots until a write copies them.
-    pub fn adopt_checkpoint(&mut self, ws: RsWorkingSetId, key: &Hash256) -> Result<bool, RsError> {
+    #[cfg(test)]
+    pub(crate) fn checkpoint_record_id(&self, key: &Hash256) -> Option<u32> {
+        let entry = self.checkpoints.get(key)?;
+        let ws = self.working_sets.get(entry.snapshot)?;
+        Self::slots(ws).next().map(|s| s.0)
+    }
+
+    /// Sharing its slots until a write copies them. Returns `(adopted, pin_ops)`:
+    /// if `pin_ops` is non-empty, the caller MUST synchronously execute `pin_vm`
+    /// on the shard (and call `forget_state(ws)` on failure) before firing on `ws`.
+    pub fn adopt_checkpoint_checked(
+        &mut self,
+        ws: RsWorkingSetId,
+        key: &Hash256,
+    ) -> Result<(bool, Vec<::engine::wire::ShardMutation>), RsError> {
         let fresh = {
             let entry = self.entry(ws)?;
             entry.folded.is_none()
@@ -1570,10 +1791,12 @@ impl RsStore {
             .map(|entry| entry.snapshot)
             .filter(|_| fresh && self.has_checkpoint(key))
         else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
         let from = self.entry(snapshot)?.clone();
-        for id in Self::slots(&from) {
+        let adopted_ids: Vec<RsSlotId> = Self::slots(&from).collect();
+        let pin_ops = self.repin_or_ops_for_slots(&adopted_ids);
+        for &id in &adopted_ids {
             *self.refs.entry(id).or_insert(1) += 1;
         }
         let entry = self.entry_mut(ws)?;
@@ -1586,7 +1809,19 @@ impl RsStore {
         if let Some(entry) = self.checkpoints.get_mut(key) {
             entry.last_use = Instant::now();
         }
-        Ok(true)
+        Ok((true, pin_ops))
+    }
+
+    /// Synchronous checkpoint adoption: refuses reuse if any slot's droppable
+    /// unpin was already flushed to a VM shard (use `adopt_checkpoint_checked`
+    /// + synchronous `pin_vm` on the async serving path).
+    pub fn adopt_checkpoint(&mut self, ws: RsWorkingSetId, key: &Hash256) -> Result<bool, RsError> {
+        let (adopted, pin_ops) = self.adopt_checkpoint_checked(ws, key)?;
+        if adopted && !pin_ops.is_empty() {
+            let _ = self.forget_state(ws);
+            return Ok(false);
+        }
+        Ok(adopted)
     }
 
     pub fn forget_state(&mut self, ws: RsWorkingSetId) -> Result<(), RsError> {
@@ -2296,6 +2531,23 @@ impl RsStore {
         self.units(held)
     }
 
+    /// The device slots of `working_sets` that a holder outside them shares
+    /// too (a checkpoint, kept or still being taken; another set forked from
+    /// the same state), each once. A write to one copies it to a fresh slot
+    /// that takes its place in the sets: what they hold does not grow by it.
+    pub fn shared_outside(
+        &self,
+        working_sets: impl IntoIterator<Item = RsWorkingSetId>,
+    ) -> RsUnits {
+        let scope: HashSet<RsWorkingSetId> = working_sets.into_iter().collect();
+        let held = self.held_within(&scope);
+        self.units(
+            held.into_iter()
+                .filter(|&(id, within)| !self.is_host(id) && self.ref_count(id) > within)
+                .map(|(id, _)| id),
+        )
+    }
+
     fn is_host(&self, id: RsSlotId) -> bool {
         id.0 >= self.host_slots.base()
     }
@@ -2405,12 +2657,210 @@ impl RsStore {
     }
 
     pub fn swapped_units(&self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
-        self.units(self.swapped(working_sets))
+        let mut out = self.units(self.swapped(working_sets));
+        for ws in working_sets {
+            if let Some(s) = self.vm_suspended.get(ws) {
+                out.slots += s.slots.len() as u32;
+                out.pages += (s.pages.len() + s.wpages.len()) as u32;
+                out.wbuf += s.wpages.len() as u32;
+            }
+        }
+        out
+    }
+
+    /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
+    /// device credits while keeping logical record / buffer IDs in `VmPool`.
+    pub fn vm_suspend(&mut self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
+        let mut within_counts: HashMap<RsSlotId, u32> = HashMap::new();
+        for &ws in working_sets {
+            if let Some(entry) = self.working_sets.get(ws) {
+                for id in Self::slots(entry) {
+                    *within_counts.entry(id).or_default() += 1;
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut freed = RsUnits::default();
+        for &ws in working_sets {
+            let Some(entry) = self.working_sets.get(ws) else {
+                continue;
+            };
+            let mut susp = VmSuspendedRs::default();
+            for id in Self::slots(entry) {
+                let within = within_counts.get(&id).copied().unwrap_or(0);
+                if self.ref_count(id) == within && seen.insert(id) {
+                    if self.slots.owns(id) {
+                        susp.slots.push(id);
+                    } else if self.wpages.owns(id) {
+                        susp.wpages.push(id);
+                    } else if self.pages.owns(id) {
+                        susp.pages.push(id);
+                    }
+                }
+            }
+            let s_un = self.slots.vm_suspend(&susp.slots);
+            let p_un = self.pages.vm_suspend(&susp.pages);
+            let w_un = self.wpages.vm_suspend(&susp.wpages);
+            freed.slots += s_un.len() as u32;
+            freed.pages += (p_un.len() + w_un.len()) as u32;
+            freed.wbuf += w_un.len() as u32;
+            if !susp.slots.is_empty() || !susp.pages.is_empty() || !susp.wpages.is_empty() {
+                let dst = self.vm_suspended.entry(ws).or_default();
+                dst.slots.extend(susp.slots);
+                dst.pages.extend(susp.pages);
+                dst.wpages.extend(susp.wpages);
+            }
+        }
+        freed
+    }
+
+    /// Transfers granted device credits onto VM-suspended RS slots/buffers and
+    /// returns `(resumed_slots, resumed_pages, resumed_wpages, pin_ops)`.
+    pub fn vm_prepare_restore(
+        &mut self,
+        working_sets: &HashSet<RsWorkingSetId>,
+        grant: &mut RsGrant,
+    ) -> Result<VmRsRestore, String> {
+        let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
+        for &ws in working_sets {
+            if let Some(s) = self.vm_suspended.get(&ws) {
+                slots.extend_from_slice(&s.slots);
+                pages.extend_from_slice(&s.pages);
+                wpages.extend_from_slice(&s.wpages);
+            }
+        }
+        if grant.slots.len() < slots.len()
+            || grant.pages.len() < pages.len()
+            || grant.wpages.len() < wpages.len()
+        {
+            return Err(format!(
+                "rs vm restore grant mismatch: need ({},{},{}) got ({},{},{})",
+                slots.len(),
+                pages.len(),
+                wpages.len(),
+                grant.slots.len(),
+                grant.pages.len(),
+                grant.wpages.len(),
+            ));
+        }
+        let dummy_s: Vec<_> = grant.slots.drain(..slots.len()).collect();
+        let dummy_p: Vec<_> = grant.pages.drain(..pages.len()).collect();
+        let dummy_w: Vec<_> = grant.wpages.drain(..wpages.len()).collect();
+        let s_lids = self.slots.vm_resume(&slots, dummy_s);
+        let p_lids = self.pages.vm_resume(&pages, dummy_p);
+        let w_lids = self.wpages.vm_resume(&wpages, dummy_w);
+        let mut ops = Vec::new();
+        if !s_lids.is_empty() {
+            ops.push(::engine::wire::ShardMutation::PinPages {
+                kind: ::engine::wire::PageKind::Record,
+                pages: s_lids,
+            });
+        }
+        if !p_lids.is_empty() {
+            let kind = if self.window_buffer && self.w_tokens.is_none() {
+                ::engine::wire::PageKind::WindowBuffer
+            } else {
+                ::engine::wire::PageKind::RsBuffer
+            };
+            ops.push(::engine::wire::ShardMutation::PinPages {
+                kind,
+                pages: p_lids,
+            });
+        }
+        if !w_lids.is_empty() {
+            ops.push(::engine::wire::ShardMutation::PinPages {
+                kind: ::engine::wire::PageKind::WindowBuffer,
+                pages: w_lids,
+            });
+        }
+        Ok(VmRsRestore {
+            slots,
+            pages,
+            wpages,
+            pin_ops: ops,
+        })
+    }
+
+    pub fn vm_commit_restore(&mut self, working_sets: &HashSet<RsWorkingSetId>) {
+        for &ws in working_sets {
+            self.vm_suspended.remove(&ws);
+        }
+        self.moved.notify_waiters();
+    }
+
+    pub fn vm_abort_restore(
+        &mut self,
+        slots: &[RsSlotId],
+        pages: &[RsSlotId],
+        wpages: &[RsSlotId],
+    ) {
+        self.slots.vm_abort_resume(slots);
+        self.pages.vm_abort_resume(pages);
+        self.wpages.vm_abort_resume(wpages);
+        self.moved.notify_waiters();
     }
 
     /// Host rows: state slots and buffer pages.
     pub fn host_available(&self) -> RsUnits {
         self.host_units(|pool| pool.available() as u32)
+    }
+
+    /// Units currently parked in shard-autonomous VM swap (`Unpin(Preserve)`).
+    #[must_use]
+    pub fn vm_suspended_units(&self) -> RsUnits {
+        let slots = u32::try_from(self.slots.vm_suspended_count()).unwrap_or(u32::MAX);
+        let pages = u32::try_from(self.pages.vm_suspended_count()).unwrap_or(u32::MAX);
+        let wbuf = u32::try_from(self.wpages.vm_suspended_count()).unwrap_or(u32::MAX);
+        RsUnits {
+            slots,
+            pages: pages.saturating_add(wbuf),
+            wbuf,
+        }
+    }
+
+    /// Converts shard-autonomous `vm_swap_pages` (reported in KV page units) into
+    /// exact `(free, total)` RS swap units (`slots`, `pages`, `wbuf`), subtracting
+    /// currently VM-suspended RS units so the planner never overestimates RS swap room.
+    #[must_use]
+    pub fn vm_swap_units(&self, swap_kv_pages: u32) -> (RsUnits, RsUnits) {
+        if swap_kv_pages == 0 {
+            return (RsUnits::default(), RsUnits::default());
+        }
+        let shared = self
+            .slots
+            .shared_pool()
+            .or_else(|| self.pages.shared_pool())
+            .or_else(|| self.wpages.shared_pool());
+        let total = if let Some(shared) = shared {
+            let s = shared.lock().unwrap();
+            let swap_chunks = s.kv_chunks_for_pages(swap_kv_pages);
+            let slots = s.records_fitting(swap_chunks);
+            let rs_pages = s
+                .buffer_list()
+                .map_or(0, |l| s.shape_slots_fitting(l.pool, swap_chunks));
+            let wbuf = s
+                .window_buffer()
+                .filter(|_| s.rs_list().is_some())
+                .map_or(0, |l| s.shape_slots_fitting(l.pool, swap_chunks));
+            RsUnits {
+                slots,
+                pages: rs_pages.saturating_add(wbuf),
+                wbuf,
+            }
+        } else {
+            RsUnits {
+                slots: swap_kv_pages,
+                pages: swap_kv_pages,
+                wbuf: swap_kv_pages,
+            }
+        };
+        let used = self.vm_suspended_units();
+        let free = RsUnits {
+            slots: total.slots.saturating_sub(used.slots),
+            pages: total.pages.saturating_sub(used.pages),
+            wbuf: total.wbuf.saturating_sub(used.wbuf),
+        };
+        (free, total)
     }
 
     pub fn host_capacity(&self) -> RsUnits {
@@ -2800,13 +3250,9 @@ impl RsStore {
 
     fn touch_ids(&mut self, seq: u64, ids: impl IntoIterator<Item = RsSlotId>) {
         for id in ids {
-            let at = id.0 as usize;
-            if at >= self.last_touch.len() {
-                self.last_touch.resize(at + 1, 0);
-                self.pending_touch.resize(at + 1, 0);
-            }
-            self.last_touch[at] = self.last_touch[at].max(seq);
-            self.pending_touch[at] += 1;
+            let entry = self.last_touch.entry(id.0).or_insert(0);
+            *entry = (*entry).max(seq);
+            *self.pending_touch.entry(id.0).or_insert(0) += 1;
         }
     }
 
@@ -2814,10 +3260,19 @@ impl RsStore {
         let Some(touch) = self.inflight.remove(&seq) else {
             return;
         };
+        let mut settled: Vec<RsSlotId> = Vec::new();
         for id in touch.writes.iter().chain(&touch.reads) {
-            if let Some(count) = self.pending_touch.get_mut(id.0 as usize) {
+            if let Some(count) = self.pending_touch.get_mut(&id.0) {
                 *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.pending_touch.remove(&id.0);
+                    self.last_touch.remove(&id.0);
+                    settled.push(*id);
+                }
             }
+        }
+        if !settled.is_empty() {
+            self.unpin_idle_checkpoint_slots(&settled);
         }
     }
 
@@ -2826,11 +3281,10 @@ impl RsStore {
     /// touched it. That is the newest unsettled one, unless it settled before
     /// an older one that touches it too, when it is later than needed.
     fn newest_touch(&self, id: RsSlotId) -> Option<u64> {
-        let at = id.0 as usize;
-        if self.pending_touch.get(at).copied().unwrap_or(0) == 0 {
+        if self.pending_touch.get(&id.0).copied().unwrap_or(0) == 0 {
             return None;
         }
-        self.last_touch.get(at).copied()
+        self.last_touch.get(&id.0).copied()
     }
 
     /// Drops a reference to `id`, recycling it once none remains, behind

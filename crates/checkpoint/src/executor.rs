@@ -6,10 +6,22 @@ pub mod walk;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::blobs::BlobStore;
 use crate::error::Error;
 use crate::executor::arena::ArenaBacking;
 use crate::executor::sink::{MemorySink, TensorSink};
 use crate::plan::LoadPlan;
+
+/// Live counters emitted by [`Execution::run`] for M7 orthogonal weight layout
+/// (`TensorRecipe` zero-copy slices + `$PIE_HOME/cache/blobs/<xxh3>` hits/misses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlobStats {
+    pub zero_copy_slices: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cached_bytes_read: u64,
+    pub cached_bytes_written: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HostStorage {
@@ -44,6 +56,8 @@ pub struct Execution<'a> {
     progress: Option<&'a mut dyn FnMut(Progress<'_>)>,
     consume: Option<&'a crate::consume::SourceLedger>,
     reads: Option<&'a mut ReadRates>,
+    blob_store: Option<BlobStore>,
+    blob_stats: Option<&'a mut BlobStats>,
 }
 
 impl<'a> Execution<'a> {
@@ -57,7 +71,24 @@ impl<'a> Execution<'a> {
             progress: None,
             consume: None,
             reads: None,
+            blob_store: None,
+            blob_stats: None,
         }
+    }
+
+    /// Overrides the `$PIE_HOME/cache/blobs` LRU blob cache used for layout
+    /// transforms (defaults to [`BlobStore::default_home`]).
+    #[must_use]
+    pub fn blob_store(mut self, store: BlobStore) -> Self {
+        self.blob_store = Some(store);
+        self
+    }
+
+    /// Records live zero-copy / blob-cache hit & miss counters into `stats`.
+    #[must_use]
+    pub fn blob_stats(mut self, stats: &'a mut BlobStats) -> Self {
+        self.blob_stats = Some(stats);
+        self
     }
 
     /// Splits reads by `rates` (what an earlier walk on this machine saw),
@@ -110,7 +141,10 @@ impl<'a> Execution<'a> {
             progress,
             consume,
             reads,
+            blob_store,
+            blob_stats,
         } = self;
+        let resolved_blobs = blob_store.or_else(|| BlobStore::default_home().ok());
         let mut owned_sink = MemorySink::default();
         let mut unwatched = |_: Progress<'_>| {};
         let progress = progress.unwrap_or(&mut unwatched);
@@ -139,6 +173,8 @@ impl<'a> Execution<'a> {
                     progress,
                     consume,
                     reads,
+                    resolved_blobs.as_ref(),
+                    blob_stats,
                 )?,
                 None => {
                     walk::run(
@@ -149,6 +185,8 @@ impl<'a> Execution<'a> {
                         progress,
                         consume,
                         reads,
+                        resolved_blobs.as_ref(),
+                        blob_stats,
                     )?;
                 }
             }

@@ -587,7 +587,7 @@ impl Client {
     }
 
     /// The snapshots whose names start with `prefix`: each one's name,
-    /// tokens and bytes, as JSON.
+    /// tokens, bytes and last_used (Unix milliseconds), as JSON.
     pub async fn list_snapshots(&self, prefix: &str) -> Result<String> {
         let prefix = prefix.to_string();
         self.handle_op(HandleOp::ListSnapshots { prefix }).await
@@ -616,6 +616,9 @@ impl Client {
             .map_err(|e| Error::request("Handle op", e.to_string()))?;
         let answer = answers.into_iter().next().unwrap_or_default();
         match answer.get("error").and_then(serde_json::Value::as_str) {
+            Some(error) if answer["code"] == "snapshot_budget" => {
+                Err(Error::SnapshotBudget(error.to_string()))
+            }
             Some(error) => Err(Error::request("Handle op", error.to_string())),
             None => Ok(answer.to_string()),
         }

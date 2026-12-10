@@ -185,6 +185,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "artifact"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "checkpoint",
+ "dirs",
+ "engine",
+ "pie-poem",
+ "pie-poem-ir",
+ "reqwest",
+ "runtime",
+ "rustls",
+ "serde",
+ "serde_json",
+ "server",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokenizer",
+ "tokio",
+ "toml",
+ "tune",
+ "ztensor",
+]
+
+[[package]]
 name = "ash"
 version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -287,6 +313,250 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-cerebras"
+version = "0.6.0"
+dependencies = [
+ "backend-cpu",
+ "blake3",
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "libloading 0.9.0",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "toml",
+ "tracing",
+ "ztensor",
+]
+
+[[package]]
+name = "backend-cpu"
+version = "0.6.0"
+dependencies = [
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "poem-loop",
+ "serde_json",
+ "shard",
+ "state",
+ "tracing",
+ "transport",
+ "ztensor",
+]
+
+[[package]]
+name = "backend-cuda"
+version = "0.6.0"
+dependencies = [
+ "backend-cpu",
+ "backend-cuda",
+ "blake3",
+ "checkpoint",
+ "comm",
+ "cudarc",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "inferlet",
+ "libc",
+ "libloading 0.9.0",
+ "memmap2",
+ "miniz_oxide 0.9.1",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-kernel-abi",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "shard",
+ "state",
+ "tempfile",
+ "toml",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zstd 0.14.3",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-gpu"
+version = "0.6.0"
+dependencies = [
+ "ash",
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "memmap2",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "rustc-hash 2.1.3",
+ "tracing",
+ "web-std",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "backend-metal"
+version = "0.6.0"
+dependencies = [
+ "backend-cpu",
+ "backend-metal",
+ "block2",
+ "cc",
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "media",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "serde_json",
+ "toml",
+ "tracing",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-vulkan"
+version = "0.6.0"
+dependencies = [
+ "ash",
+ "backend-cpu",
+ "backend-gpu",
+ "backend-vulkan",
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "memmap2",
+ "naga",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "shard",
+ "toml",
+ "tracing",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-wgpu"
+version = "0.6.0"
+dependencies = [
+ "ash",
+ "backend-cpu",
+ "backend-gpu",
+ "backend-wgpu",
+ "checkpoint",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "naga",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "rustc-hash 2.1.3",
+ "shard",
+ "toml",
+ "tracing",
+ "web-std",
+ "wgpu",
+ "windows",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-xla"
+version = "0.6.0"
+dependencies = [
+ "blake3",
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "libloading 0.9.0",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "prost",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "zstd 0.14.3",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -347,7 +617,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease",
+ "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "regex",
@@ -456,7 +726,7 @@ checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 name = "builtins"
 version = "0.6.0"
 dependencies = [
- "plex-host",
+ "policy",
  "wit-component 0.251.0",
 ]
 
@@ -737,6 +1007,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "comm"
+version = "0.6.0"
+dependencies = [
+ "cc",
+ "crc32fast",
+ "cudarc",
+ "libc",
+ "libloading 0.9.0",
+ "objc2",
+ "objc2-metal",
+ "pie-poem-ir",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -797,11 +1085,11 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "builtins",
- "controller-api",
+ "fabric",
  "futures",
  "ids",
- "pie-client-api",
- "plex-host",
+ "pie-client",
+ "policy",
  "rustix",
  "serde",
  "serde_json",
@@ -812,19 +1100,6 @@ dependencies = [
  "toml",
  "tracing",
  "units",
-]
-
-[[package]]
-name = "controller-api"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "ids",
- "serde",
- "serde_json",
- "tarpc",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1298,6 +1573,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5614204febbc33cc07a2806aa6440b904ac012b68eecc37f4493ea4a76455a3d"
 
 [[package]]
+name = "daemon"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1750,7 +2039,7 @@ checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
 name = "engine"
 version = "0.6.0"
 dependencies = [
- "eta-compiler",
+ "comm",
  "libc",
  "pie-eta-ir",
  "pie-poem-ir",
@@ -1762,221 +2051,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "web-std",
-]
-
-[[package]]
-name = "engine-cerebras"
-version = "0.6.0"
-dependencies = [
- "blake3",
- "checkpoint",
- "engine",
- "engine-cpu",
- "eta-compiler",
- "eta-exec",
- "kernels-cerebras",
- "libc",
- "libloading 0.9.0",
- "pie-dtype",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "toml",
- "tracing",
- "ztensor",
-]
-
-[[package]]
-name = "engine-cpu"
-version = "0.6.0"
-dependencies = [
- "engine",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-ir",
- "tokio",
- "tracing",
- "transport",
-]
-
-[[package]]
-name = "engine-cuda"
-version = "0.6.0"
-dependencies = [
- "checkpoint",
- "cudarc",
- "engine",
- "engine-cpu",
- "engine-cuda",
- "eta-compiler",
- "eta-exec",
- "inferlet",
- "kernels-cuda",
- "kernels-ir",
- "kernels-rocm",
- "libc",
- "memmap2",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "state",
- "tempfile",
- "toml",
- "tracing",
- "windows-sys 0.61.2",
- "ztensor",
- "ztensor-compat",
-]
-
-[[package]]
-name = "engine-gpu"
-version = "0.6.0"
-dependencies = [
- "checkpoint",
- "engine",
- "eta-compiler",
- "eta-exec",
- "kernels-slang",
- "libc",
- "memmap2",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "tracing",
- "web-std",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "engine-metal"
-version = "0.6.0"
-dependencies = [
- "block2",
- "checkpoint",
- "engine",
- "engine-cpu",
- "engine-metal",
- "eta-compiler",
- "eta-exec",
- "kernels-metal",
- "libc",
- "media",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "serde_json",
- "toml",
- "tracing",
- "ztensor",
- "ztensor-compat",
-]
-
-[[package]]
-name = "engine-vulkan"
-version = "0.6.0"
-dependencies = [
- "ash",
- "checkpoint",
- "engine",
- "engine-cpu",
- "engine-gpu",
- "engine-vulkan",
- "eta-compiler",
- "eta-exec",
- "kernels-slang",
- "libc",
- "memmap2",
- "naga",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "toml",
- "tracing",
- "ztensor",
- "ztensor-compat",
-]
-
-[[package]]
-name = "engine-wgpu"
-version = "0.6.0"
-dependencies = [
- "ash",
- "checkpoint",
- "engine",
- "engine-cpu",
- "engine-gpu",
- "engine-wgpu",
- "eta-compiler",
- "eta-exec",
- "kernels-slang",
- "naga",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "toml",
- "tracing",
- "web-std",
- "wgpu",
- "windows",
- "ztensor",
-]
-
-[[package]]
-name = "engine-xla"
-version = "0.6.0"
-dependencies = [
- "blake3",
- "checkpoint",
- "engine",
- "eta-compiler",
- "eta-exec",
- "kernels-xla",
- "libc",
- "libloading 0.9.0",
- "pie-dtype",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "prost",
- "serde",
- "serde_json",
- "toml",
- "tracing",
- "zstd 0.14.3",
- "ztensor",
- "ztensor-compat",
 ]
 
 [[package]]
@@ -2087,6 +2161,24 @@ dependencies = [
  "engine",
  "eta-compiler",
  "pie-eta-ir",
+]
+
+[[package]]
+name = "fabric"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "ids",
+ "pie-client",
+ "serde",
+ "serde_json",
+ "state",
+ "tarpc",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-serde",
+ "tracing",
 ]
 
 [[package]]
@@ -2345,10 +2437,10 @@ dependencies = [
  "builtins",
  "bytes",
  "controller",
- "controller-api",
+ "fabric",
  "futures",
  "ids",
- "pie-client-api",
+ "pie-client",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -2356,7 +2448,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "worker-api",
 ]
 
 [[package]]
@@ -2960,7 +3051,6 @@ dependencies = [
 name = "inferlet"
 version = "0.6.0"
 dependencies = [
- "blake3",
  "eta-compiler",
  "inferlet-macros",
  "pie-eta-dsl",
@@ -3112,81 +3202,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "kernels-cerebras"
-version = "0.6.0"
-dependencies = [
- "blake3",
- "kernels-ir",
- "pie-poem-compiler",
- "pie-poem-ir",
- "pie-profile",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "kernels-cuda"
-version = "0.6.0"
-dependencies = [
- "cudarc",
- "engine",
- "kernels-ir",
- "pie-dtype",
- "pie-profile",
- "tracing",
-]
-
-[[package]]
-name = "kernels-ir"
-version = "0.6.0"
-dependencies = [
- "pie-dtype",
-]
-
-[[package]]
-name = "kernels-metal"
-version = "0.6.0"
-dependencies = [
- "block2",
- "cc",
- "objc2",
- "objc2-metal",
- "pie-dtype",
- "pie-profile",
-]
-
-[[package]]
-name = "kernels-rocm"
-version = "0.6.0"
-dependencies = [
- "engine",
- "kernels-ir",
- "kernels-rocm",
- "libloading 0.9.0",
- "miniz_oxide 0.9.1",
- "pie-dtype",
- "pie-profile",
- "tracing",
- "zstd 0.14.3",
-]
-
-[[package]]
-name = "kernels-slang"
-version = "0.6.0"
-dependencies = [
- "ash",
- "pie-dtype",
-]
-
-[[package]]
-name = "kernels-xla"
-version = "0.6.0"
-dependencies = [
- "pie-dtype",
- "pie-profile",
 ]
 
 [[package]]
@@ -4175,37 +4190,44 @@ name = "pie"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "artifact",
+ "backend-cpu",
  "builtins",
  "checkpoint",
  "clap",
+ "comm",
  "controller",
- "controller-api",
- "dirs",
+ "daemon",
+ "engine",
+ "fabric",
  "flate2",
  "gateway",
- "ids",
  "libc",
+ "mimalloc",
  "pie-client",
+ "pie-kernel-abi",
  "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
  "pie-profile",
+ "pool",
  "reqwest",
  "runtime",
  "rustls",
  "serde",
  "serde_bytes",
  "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.0",
+ "server",
+ "shard",
+ "state",
  "tar",
  "tempfile",
- "tokenizer",
  "tokio",
  "toml",
- "toml_edit",
  "tracing",
- "tracing-subscriber",
- "worker",
- "ztensor",
+ "transport",
+ "tune",
 ]
 
 [[package]]
@@ -4213,14 +4235,15 @@ name = "pie-browser"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "backend-wgpu",
  "console_error_panic_hook",
- "engine-wgpu",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "js-sys",
  "runtime",
  "serde_json",
+ "server",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -4230,7 +4253,6 @@ dependencies = [
  "web-std",
  "web-sys",
  "wgpu",
- "worker",
  "ztensor",
 ]
 
@@ -4240,8 +4262,8 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "serde_json",
+ "server",
  "tracing-subscriber",
- "worker",
 ]
 
 [[package]]
@@ -4257,10 +4279,11 @@ dependencies = [
  "p256 0.14.0",
  "p384 0.14.0",
  "pem",
- "pie-client-api",
  "ring",
  "rmp-serde",
  "rsa",
+ "serde",
+ "serde_bytes",
  "serde_json",
  "ssh-key",
  "thiserror 2.0.21",
@@ -4270,13 +4293,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "pie-client-api"
+name = "pie-controller"
 version = "0.6.0"
 dependencies = [
- "rmp-serde",
+ "anyhow",
+ "clap",
+ "controller",
+ "daemon",
+ "mimalloc",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pie-dev"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "artifact",
+ "checkpoint",
+ "clap",
+ "daemon",
+ "mimalloc",
+ "pie-client",
+ "runtime",
  "serde",
- "serde_bytes",
  "serde_json",
+ "server",
+ "tokio",
+ "tune",
 ]
 
 [[package]]
@@ -4304,14 +4349,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-gateway"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "daemon",
+ "gateway",
+ "mimalloc",
+ "tokio",
+]
+
+[[package]]
+name = "pie-kernel-abi"
+version = "0.6.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pie-kotlin-core"
 version = "0.6.0"
 dependencies = [
  "anyhow",
  "jni",
  "serde_json",
+ "server",
  "tracing-subscriber",
- "worker",
 ]
 
 [[package]]
@@ -4323,6 +4388,8 @@ dependencies = [
  "blake3",
  "checkpoint",
  "pie-poem-ir",
+ "serde",
+ "serde_json",
  "starlark",
  "starlark_derive",
  "tempfile",
@@ -4333,13 +4400,16 @@ dependencies = [
 name = "pie-poem-compiler"
 version = "0.6.0"
 dependencies = [
+ "blake3",
  "chat-template",
  "checkpoint",
- "kernels-ir",
  "pie-poem",
  "pie-poem-ir",
  "pie-profile",
+ "poem-loop",
+ "rmp-serde",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokenizer",
  "ztensor",
@@ -4350,6 +4420,9 @@ dependencies = [
 name = "pie-poem-exec"
 version = "0.6.0"
 dependencies = [
+ "engine",
+ "eta-compiler",
+ "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
@@ -4359,9 +4432,11 @@ dependencies = [
 name = "pie-poem-ir"
 version = "0.6.0"
 dependencies = [
+ "blake3",
  "pie-dtype",
  "pie-poem-ir-macros",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4371,6 +4446,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "pie-pool"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "daemon",
+ "ids",
+ "mimalloc",
+ "pool",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4399,9 +4488,9 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "serde_json",
+ "server",
  "toml",
  "tracing-subscriber",
- "worker",
 ]
 
 [[package]]
@@ -4409,9 +4498,26 @@ name = "pie-server-py"
 version = "0.6.0"
 dependencies = [
  "pyo3",
+ "server",
  "toml",
  "tracing-subscriber",
- "worker",
+]
+
+[[package]]
+name = "pie-wafer"
+version = "0.6.0"
+dependencies = [
+ "backend-cerebras",
+ "backend-cpu",
+ "checkpoint",
+ "engine",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-ir",
+ "pie-profile",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -4478,16 +4584,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plex-host"
-version = "1.1.0"
-dependencies = [
- "imbl",
- "serde",
- "serde_json",
- "wasmtime",
-]
-
-[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4498,6 +4594,38 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "poem-loop"
+version = "0.6.0"
+dependencies = [
+ "pie-dtype",
+]
+
+[[package]]
+name = "policy"
+version = "0.2.0"
+dependencies = [
+ "imbl",
+ "serde",
+ "serde_json",
+ "wasmtime",
+ "wit-bindgen 0.58.0",
+]
+
+[[package]]
+name = "pool"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "fabric",
+ "futures",
+ "ids",
+ "tarpc",
+ "tokio",
+ "tracing",
+ "transport",
 ]
 
 [[package]]
@@ -4558,6 +4686,16 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
+
+[[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "prettyplease"
@@ -5152,12 +5290,6 @@ dependencies = [
  "crossbeam",
  "dashmap",
  "engine",
- "engine-cerebras",
- "engine-cuda",
- "engine-metal",
- "engine-vulkan",
- "engine-wgpu",
- "engine-xla",
  "eta-compiler",
  "fancy-regex 0.20.0",
  "futures",
@@ -5168,25 +5300,26 @@ dependencies = [
  "http",
  "http-body-util",
  "ipnet",
+ "libc",
  "lru",
  "media",
  "opentelemetry 0.33.1",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot",
- "pie-client-api",
+ "pie-client",
  "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
- "plex-host",
+ "policy",
  "rand 0.10.3",
- "runtime-sys",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "shard",
  "smallvec",
  "state",
  "tempfile",
@@ -5206,18 +5339,8 @@ dependencies = [
  "wasmtime-wasi-http",
  "wasmtime-web",
  "web-std",
- "wgpu",
  "winapi-util",
  "ztensor",
-]
-
-[[package]]
-name = "runtime-sys"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "libc",
- "wasmtime",
 ]
 
 [[package]]
@@ -5626,6 +5749,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "server"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "backend-cerebras",
+ "backend-cpu",
+ "backend-cuda",
+ "backend-metal",
+ "backend-vulkan",
+ "backend-wgpu",
+ "backend-xla",
+ "blake3",
+ "builtins",
+ "checkpoint",
+ "comm",
+ "controller",
+ "engine",
+ "fabric",
+ "futures",
+ "gateway",
+ "ids",
+ "libmimalloc-sys",
+ "media",
+ "pie-client",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-ir",
+ "pool",
+ "reqwest",
+ "rmp-serde",
+ "runtime",
+ "rustls",
+ "serde",
+ "serde_json",
+ "shard",
+ "state",
+ "tarpc",
+ "tempfile",
+ "tokenizer",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml",
+ "tracing",
+ "transport",
+ "units",
+ "ztensor",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5667,6 +5839,28 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "shard"
+version = "0.6.0"
+dependencies = [
+ "blake3",
+ "checkpoint",
+ "comm",
+ "engine",
+ "pie-eta-ir",
+ "pie-poem-ir",
+ "ring",
+ "rmp-serde",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "state",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "transport",
 ]
 
 [[package]]
@@ -5972,6 +6166,7 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6461,19 +6656,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml_edit"
-version = "0.25.15+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1340ea94a5856333492c9064b02c778b191dd2c853778d9609debdcdfea3a614"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "toml_parser",
- "toml_writer",
- "winnow",
-]
-
-[[package]]
 name = "toml_parser"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6694,13 +6876,18 @@ dependencies = [
 name = "transport"
 version = "0.6.0"
 dependencies = [
+ "anyhow",
  "bindgen",
+ "blake3",
  "bytes",
  "engine",
+ "futures",
  "ids",
  "pie-dtype",
  "serde",
+ "serde_json",
  "socket2",
+ "state",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6721,6 +6908,28 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tune"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "backend-cerebras",
+ "backend-cuda",
+ "backend-metal",
+ "backend-vulkan",
+ "backend-wgpu",
+ "backend-xla",
+ "checkpoint",
+ "engine",
+ "pie-poem",
+ "pie-poem-ir",
+ "pie-profile",
+ "runtime",
+ "serde",
+ "serde_json",
+ "tracing",
+]
 
 [[package]]
 name = "tungstenite"
@@ -8024,9 +8233,6 @@ name = "winnow"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "winx"
@@ -8046,13 +8252,33 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wit-bindgen"
+version = "0.58.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a43552cfa071f246cfd99e5dbb23710dfe7336b3259e09339818483359470749"
+dependencies = [
+ "wit-bindgen-rust-macro 0.58.0",
+]
+
+[[package]]
+name = "wit-bindgen"
 version = "0.63.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b85a987ab61d365382d25c7d47e26edd48941b3bf6e3fbf76eff918bc71dab06"
 dependencies = [
  "bitflags 2.13.1",
  "futures",
- "wit-bindgen-rust-macro",
+ "wit-bindgen-rust-macro 0.63.0",
+]
+
+[[package]]
+name = "wit-bindgen-core"
+version = "0.58.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4738d1c9a78e97bc7f664bfafd5d8e67d7bb26faa5c41e6d628e8bbdad3ec351"
+dependencies = [
+ "anyhow",
+ "heck",
+ "wit-parser 0.251.0",
 ]
 
 [[package]]
@@ -8068,6 +8294,22 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen-rust"
+version = "0.58.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1130ce1f531bc9f9a75922244aa773bf5e2117fda1ef4a86b9f98d6b8135eb46"
+dependencies = [
+ "anyhow",
+ "heck",
+ "indexmap",
+ "prettyplease 0.2.37",
+ "syn 2.0.119",
+ "wasm-metadata 0.251.0",
+ "wit-bindgen-core 0.58.0",
+ "wit-component 0.251.0",
+]
+
+[[package]]
+name = "wit-bindgen-rust"
 version = "0.63.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "84e26e13b9d972026778d2ffb7985736de116026fdc8d9464f966e12df2eb240"
@@ -8075,11 +8317,26 @@ dependencies = [
  "anyhow",
  "heck",
  "indexmap",
- "prettyplease",
+ "prettyplease 0.3.0",
  "syn 3.0.6",
  "wasm-metadata 0.262.0",
- "wit-bindgen-core",
+ "wit-bindgen-core 0.63.0",
  "wit-component 0.262.0",
+]
+
+[[package]]
+name = "wit-bindgen-rust-macro"
+version = "0.58.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07296369e4d598e7e79b64eef66f724d83324ea671bcf677d78fc5cf92604ae5"
+dependencies = [
+ "anyhow",
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "wit-bindgen-core 0.58.0",
+ "wit-bindgen-rust 0.58.0",
 ]
 
 [[package]]
@@ -8090,12 +8347,12 @@ checksum = "16a008a0d6b4840677326beb4edbeb210a2f1b7d0183fb7cc33f466b90fd7fb6"
 dependencies = [
  "anyhow",
  "macro-string",
- "prettyplease",
+ "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "syn 3.0.6",
- "wit-bindgen-core",
- "wit-bindgen-rust",
+ "wit-bindgen-core 0.63.0",
+ "wit-bindgen-rust 0.63.0",
 ]
 
 [[package]]
@@ -8221,64 +8478,6 @@ dependencies = [
  "ff 0.14.0",
  "group 0.14.0",
  "hybrid-array",
-]
-
-[[package]]
-name = "worker"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "blake3",
- "builtins",
- "checkpoint",
- "controller",
- "controller-api",
- "engine",
- "engine-cpu",
- "futures",
- "gateway",
- "ids",
- "libmimalloc-sys",
- "mimalloc",
- "pie-client",
- "pie-client-api",
- "pie-poem",
- "pie-poem-ir",
- "reqwest",
- "rmp-serde",
- "runtime",
- "rustls",
- "serde",
- "serde_json",
- "state",
- "tarpc",
- "tempfile",
- "tokenizer",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "toml",
- "tracing",
- "transport",
- "units",
- "worker-api",
- "ztensor",
-]
-
-[[package]]
-name = "worker-api"
-version = "0.6.0"
-dependencies = [
- "controller-api",
- "futures",
- "ids",
- "pie-client-api",
- "serde",
- "state",
- "tarpc",
- "thiserror 2.0.21",
- "tokio",
- "tokio-serde",
- "tracing",
 ]
 
 [[package]]

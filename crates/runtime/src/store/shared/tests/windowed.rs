@@ -111,7 +111,7 @@ fn lanes_of(
 fn valid(lane: &::engine::Lane, facts: &ChunkFacts) {
     let serves = Serves {
         windowed_state: true,
-        chunks: true,
+        chunks: Some(facts),
         ..Serves::NONE
     };
     lane.validate_for(serves).unwrap();
@@ -346,6 +346,92 @@ fn hybrid_facts() -> ChunkFacts {
         .collect();
     facts.validate().unwrap();
     facts
+}
+
+fn hybrid_growth_facts() -> ChunkFacts {
+    let mut facts = hybrid_facts();
+    let state = facts
+        .shapes
+        .iter_mut()
+        .find(|shape| shape.id == CONV)
+        .unwrap();
+    *state = shape(CONV, SlotKind::Fixed { pieces: 24 }, CHUNK);
+    facts.record_bytes = facts.ring_bytes() + 24 * CHUNK;
+    facts
+}
+
+#[test]
+fn a_hybrid_waits_for_growth_for_its_whole_record() {
+    let facts = hybrid_growth_facts();
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let mut rs = RsStore::shared(&shared, None);
+    assert_eq!(rs.available().slots, 0);
+    for slots in [2, 1] {
+        rs.note_short_shared(RsUnits::of(slots, 0));
+        let pool = shared.lock().unwrap();
+        for (shape, pieces) in [(RINGS, 1), (CONV, 24)] {
+            let pool_id = pool.pool_shape(shape).unwrap();
+            assert_eq!(
+                pool.pool().shape_demand(pool_id).waiting,
+                u64::from(slots) * pieces,
+                "waiter for {shape:?}"
+            );
+        }
+    }
+
+    {
+        let mut pool = shared.lock().unwrap();
+        // There is room for the ring and commit-ahead cushion already.
+        // The recurrent pieces of the same record still need more chunks.
+        let goal = pool.walk_goal(facts.segments.max);
+        assert!(pool.grow_step(goal).is_some(), "the waiter needs to grow");
+        assert_eq!(
+            walk_segments(&mut pool, goal, 0, &mut FakeEngine::new()),
+            Retarget::Reached
+        );
+        assert!(pool.take_records(1).is_some(), "the whole record fits");
+    }
+
+    rs.note_short_shared(RsUnits::default());
+    assert!(!shared.lock().unwrap().pool().waiting());
+}
+
+#[test]
+fn guest_and_record_waiters_keep_their_own_demand() {
+    use crate::store::roles::GUEST_WAITER;
+
+    let instance = EngineShape(8);
+    let mut facts = hybrid_facts();
+    facts.shapes.push(Facts {
+        role: SlotRole::Instance,
+        ..shape(instance, SlotKind::Fixed { pieces: 1 }, CHUNK)
+    });
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let mut rs = RsStore::shared(&shared, None);
+    rs.note_short_shared(RsUnits::of(1, 0));
+    let (ring, guest) = {
+        let mut pool = shared.lock().unwrap();
+        let ring = pool.pool_shape(RINGS).unwrap();
+        let guest = pool.pool_shape(instance).unwrap();
+        assert_eq!(ring, 1);
+        pool.pool_mut().wait(GUEST_WAITER, guest, 2);
+        assert_eq!(pool.pool().shape_demand(ring).waiting, 1);
+        assert_eq!(pool.pool().shape_demand(guest).waiting, 2);
+        (ring, guest)
+    };
+
+    rs.note_short_shared(RsUnits::default());
+    {
+        let pool = shared.lock().unwrap();
+        assert_eq!(pool.pool().shape_demand(ring).waiting, 0);
+        assert_eq!(pool.pool().shape_demand(guest).waiting, 2);
+    }
+
+    rs.note_short_shared(RsUnits::of(1, 0));
+    let mut pool = shared.lock().unwrap();
+    pool.pool_mut().unwait(GUEST_WAITER);
+    assert_eq!(pool.pool().shape_demand(ring).waiting, 1);
+    assert_eq!(pool.pool().shape_demand(guest).waiting, 0);
 }
 
 /// A hybrid parks whole: its record (ring and state pieces), its rs list

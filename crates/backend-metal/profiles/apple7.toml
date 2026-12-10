@@ -1,0 +1,4 @@
+api = 1
+
+[target]
+assumes = { family = 7 }

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
-type Live = Arc<worker::Server>;
+type Live = Arc<server::Server>;
 
 #[pyclass(name = "EngineHandle")]
 struct PyEngineHandle {
@@ -103,10 +103,10 @@ fn init_tracing() {
 #[pyfunction]
 fn bootstrap(py: Python<'_>, toml_str: &str, home: &str) -> PyResult<PyEngineHandle> {
     init_tracing();
-    let config = worker::Config::parse(toml_str)
+    let config = server::Config::parse(toml_str)
         .map_err(|e| PyValueError::new_err(format!("config: {e:#}")))?;
     let server = py
-        .detach(|| worker::Server::serve(config, std::path::Path::new(home)))
+        .detach(|| server::Server::serve(config, std::path::Path::new(home)))
         .map_err(|e| PyRuntimeError::new_err(format!("start: {e:#}")))?;
     let addr = server.listen_addr().expect("a served worker listens");
     Ok(PyEngineHandle {

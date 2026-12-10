@@ -18,7 +18,7 @@
 //! (`<prompt-tokens>/<tokens>:<worker>=<tokens held>,...`), and on
 //! `global`, under `refused`, how many of its rows the router refuses.
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Route {
@@ -97,4 +97,4 @@ impl Policy for Route {
     }
 }
 
-plex::export!(Route);
+policy::export!(Route);

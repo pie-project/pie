@@ -3,16 +3,26 @@ use serde::{Deserialize, Serialize};
 use crate::Op;
 use crate::value::ValueId;
 
+/// Epilogue applied to a [`Ssm::CausalConv1d`] output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConvOut {
+    /// SiLU activation (`x * sigmoid(x)`), standard for GDN / Mamba-2 / KDA.
+    #[default]
+    Silu,
+    /// Linear / no activation (LFM2 / Inkling short conv).
+    Residual,
+}
+
 /// Recurrent sequence mixers: each reads and advances a per-request state
-/// held in a cache. A `*Chunked` op walks a prompt's rows through the state;
-/// the plain one takes each row as a request's one step. They are separate
-/// ops, not a flag, because they read their rows differently (a chunked scan
-/// reads its lanes' runs) and kernels key that by name.
+/// held in a cache. Single-token vs. multi-token chunked execution is selected
+/// by backend `.piepack` `RegimeSplit` (`lane.tokens == 1` vs. `> 1`) or
+/// dynamic window dispatch, never by duplicate `*Chunked` IR ops (Poem v3.5 N4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "ssm")]
 pub enum Ssm {
     /// A depthwise causal conv over the last `conv_width` rows (the state
-    /// holds the earlier ones), then SiLU.
+    /// holds the earlier ones), followed by `epilogue` (SiLU by default, or
+    /// linear for LFM2 / Inkling short conv).
     CausalConv1d {
         #[input]
         x: ValueId,
@@ -23,46 +33,19 @@ pub enum Ssm {
         /// A bias a channel, added before the activation (Mamba-2's).
         #[input]
         bias: Option<ValueId>,
+        /// Where stated, each row's own taps added to `weight`'s (Inkling
+        /// 2's dynamic conv): `[rows, groups * conv_width]`, f32 or `x`'s
+        /// dtype, a run of `conv_width` taps for each of `groups` equal runs
+        /// of channels, laid as `weight`'s are (the last tap the row's own
+        /// input), summed with the weight's in f32. The state still holds
+        /// the raw inputs; the taps apply at the step.
+        #[input]
+        #[serde(default)]
+        coeff: Option<ValueId>,
         conv_width: u32,
         dilation: u32,
-        #[output]
-        y: ValueId,
-    },
-    CausalConv1dChunked {
-        #[input]
-        x: ValueId,
-        #[input]
-        weight: ValueId,
-        #[input(CACHE)]
-        state: ValueId,
-        /// A bias a channel, added before the activation (Mamba-2's).
-        #[input]
-        bias: Option<ValueId>,
-        conv_width: u32,
-        dilation: u32,
-        #[output]
-        y: ValueId,
-    },
-    /// A depthwise causal conv with no activation (LFM2's short conv).
-    ShortConv {
-        #[input]
-        x: ValueId,
-        #[input]
-        weight: ValueId,
-        #[input(CACHE)]
-        state: ValueId,
-        conv_width: u32,
-        #[output]
-        y: ValueId,
-    },
-    ShortConvChunked {
-        #[input]
-        x: ValueId,
-        #[input]
-        weight: ValueId,
-        #[input(CACHE)]
-        state: ValueId,
-        conv_width: u32,
+        #[serde(default)]
+        epilogue: ConvOut,
         #[output]
         y: ValueId,
     },
@@ -81,34 +64,7 @@ pub enum Ssm {
         #[output]
         y: ValueId,
     },
-    /// Gated DeltaNet's decay and write gates from the `b`/`a` projection.
-    GdnGates {
-        #[input]
-        ba: ValueId,
-        #[input]
-        dt_bias: ValueId,
-        #[input]
-        a_log: ValueId,
-        #[output(F32)]
-        gates: ValueId,
-    },
     GatedDelta {
-        #[input]
-        qkv: ValueId,
-        #[input]
-        z: ValueId,
-        #[input]
-        gates: ValueId,
-        #[input(CACHE)]
-        state: ValueId,
-        k_heads: u32,
-        v_heads: u32,
-        k_dim: u32,
-        v_dim: u32,
-        #[output]
-        y: ValueId,
-    },
-    GatedDeltaChunked {
         #[input]
         qkv: ValueId,
         #[input]
@@ -145,56 +101,12 @@ pub enum Ssm {
         #[output]
         y: ValueId,
     },
-    KdaChunked {
-        #[input]
-        mixed: ValueId,
-        #[input]
-        f: ValueId,
-        #[input]
-        b: ValueId,
-        #[input]
-        dt_bias: ValueId,
-        #[input]
-        a_log: ValueId,
-        #[input(CACHE)]
-        state: ValueId,
-        heads: u32,
-        head_dim: u32,
-        norm_eps: f32,
-        gate_floor: f32,
-        #[output]
-        y: ValueId,
-    },
     /// Mamba-2's selective scan over the convolved rows `xbc` (`x`, then
     /// `groups` of `B`, then of `C`, each `state_dim` wide): per head, `dt =
     /// softplus(dt + dt_bias)`, `S = exp(-exp(a_log) dt) S + dt x B^T`, and
     /// `(C S + d x) * silu(z)`, RMS-normed a group of heads and scaled by
     /// `norm`, landed bf16.
     Mamba2 {
-        #[input]
-        xbc: ValueId,
-        #[input]
-        dt: ValueId,
-        #[input]
-        z: ValueId,
-        #[input]
-        a_log: ValueId,
-        #[input]
-        dt_bias: ValueId,
-        #[input]
-        d: ValueId,
-        #[input]
-        norm: ValueId,
-        eps: f32,
-        #[input(CACHE)]
-        state: ValueId,
-        heads: u32,
-        groups: u32,
-        state_dim: u32,
-        #[output]
-        y: ValueId,
-    },
-    Mamba2Chunked {
         #[input]
         xbc: ValueId,
         #[input]

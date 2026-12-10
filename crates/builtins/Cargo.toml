@@ -18,7 +18,7 @@ test-policies = []
 wit-component = "0.251"
 
 [dev-dependencies]
-plex-host = { path = "../plex-host" }
+policy = { path = "../policy", default-features = false, features = ["host"] }
 
 [lints]
 workspace = true

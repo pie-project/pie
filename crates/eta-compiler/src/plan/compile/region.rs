@@ -18,28 +18,7 @@ eta_ir::declare_tagged_enum! {
     }
 }
 
-eta_ir::declare_tagged_enum! {
-    #[derive(serde::Serialize, serde::Deserialize)]
-    pub enum LibraryOp {
-        NucleusSample = 0, "nucleus_sample";
-        TopK = 1, "top_k";
-        Sort = 2, "sort";
-        Scan = 3, "scan";
-        MatMul = 4, "matmul";
-        SecondParty = 5, "second_party";
-        RankSample = 6, "rank_sample";
-        LaneCut = 7, "lane_cut";
-    }
-}
-
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum RegionKind {
-    #[default]
-    Generated,
-    Library(LibraryOp),
-}
+pub use eta_ir::artifact::{LibraryOp, RegionKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelSink {
@@ -87,7 +66,7 @@ pub(crate) fn singleton_partition(stage: &NormalizedStage, index: &StageIndex) -
 
 /// The most cells of a value one block covers in a single pass, a thread a
 /// cell: the most threads a block launches with on CUDA and HIP (their
-/// launch limit, engine-cuda's `MAX_BLOCK_THREADS`; a Metal region's 512
+/// launch limit, backend-cuda's `MAX_BLOCK_THREADS`; a Metal region's 512
 /// threads cover it two cells a thread). A device fact, not a tuned cut.
 pub(crate) const BLOCK_CELLS: u64 = 1024;
 

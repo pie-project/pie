@@ -14,7 +14,7 @@ fn processes_are_keyed_by_what_their_client_states() {
     assert_eq!(rig.keys.rows.len(), 2, "only ranked processes are named");
     assert_eq!(rig.keys.default, None);
 
-    let seven = plex_host::tables::Value::Int(7);
+    let seven = ::policy::tables::Value::Int(7);
     rig.host
         .hint(crate::rig::process("b"), "priority", Some(seven));
     rig.at(1);

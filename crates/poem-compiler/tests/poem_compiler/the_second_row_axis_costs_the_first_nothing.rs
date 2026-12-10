@@ -2,7 +2,6 @@ use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, RowAxis, compil
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Operation, Param, Trace, Ty, ValueDecl, ValueId,
 };
-use poem_ir::{NormAxis, NormWeight};
 
 #[test]
 fn a_plan_that_states_patch_rows_bakes_two_units_and_stands_the_fold_down() {
@@ -57,15 +56,8 @@ fn tower_and_trunk() -> Trace {
     {
         let y = push(&mut values, Def::Op(at as u32), ty);
         nodes.push(Node {
-            op: Operation::Elemwise(poem_ir::Elemwise::Rmsnorm {
-                x: chain,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }),
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x: chain, y }),
             guard: Guard::Always,
-            layer: None,
         });
         chain = y;
     }
@@ -79,18 +71,21 @@ fn tower_and_trunk() -> Trace {
             name: "state".to_string(),
             slab: vec![1],
             dtype: Dtype::Bf16,
-            shard: poem_ir::Shard::Replicated,
+            shard: poem_ir::Split::Replicated,
         }],
         values,
         nodes,
         outputs: vec![poem_ir::Output {
             name: "logits".to_string(),
             value: chain,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         }],
         drafter: None,
         inputs: Vec::new(),
+        covers: Vec::new(),
+        cover_hints: Vec::new(),
+        banks: Vec::new(),
+        ragged_axes: Vec::new(),
     }
 }

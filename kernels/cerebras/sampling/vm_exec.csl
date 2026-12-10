@@ -1,0 +1,1596 @@
+// wafer/ops/vm_exec.csl: the eta VM over a head row's VR lanes (engine-cerebras vm/exec.rs; its
+// whole-row ops as vm/rows.rs splits them). Every row of the head runs the seat's program at once.
+// A register is (vm/device.rs) wide (the row's own VR lanes of the vocabulary), packed (the words
+// its ids' mask bits fall in) or narrow (at most NS lanes, whole on every row). An op is local
+// (each row its own lanes, or a narrow one whole), or crosses the rows through the column's folds
+// (ops/fold.csl): f32 sums and maxes, an exact u32 sum (11-bit limbs), and so a row's words cast to
+// every row. Each fold's control is the same on every row (the shapes', never a lane's).
+//
+// A program: instructions [op | sub << 8 | ty << 16, d, a, b, c, imm], a word per register and per
+// bank slot (bit 31 wide, 30 packed, 24.. the type, 16.. a narrow one's lanes, 0.. its offset: a
+// wide slot's, else a pool word's), the aux words. A seat's entry in `vprog` (6 words): its first
+// instruction, instructions, first register word, first slot word, the token's register, first
+// aux word (all in vrtab). Its bank: narrow words at vbank[seat NB ..], wide slots at
+// vwbank[(seat WB + slot) VR ..].
+//
+// Params: VR, WS (wide slots), NP (pool words), NS (a narrow register's most lanes), CODE / RTAB
+// (arena words), SEATS, NB, WB, fold.
+param VR: u16;
+param WS: u16;
+param NP: u16;
+param NS: u16;
+param CODE: u16;
+param RTAB: u16;
+param SEATS: u16;
+param NB: u16;
+param WB: u16;
+param fold: imported_module;
+// The ops this PE runs: FAM 0 every one; else socket FAM - 1 of three (`pair`, ops/vm_sock.csl):
+// 0 the banks and the lanes' own (LOAD STORE MAP BIN CMP LOGIC SEL MASKW WMASK), 1 the
+// reductions, shapes and noise (RED GARG XPOSE BCAST GATH RNG: the noise tables on one socket),
+// 2 the order (PIV SCAT SCAN SORT MATMUL).
+// Every socket runs CONST IOTA; an op's result crosses from its socket to the other two.
+param FAM: u16 = 0;
+param pair: imported_module;
+const S0 = FAM == 0 or FAM == 1;
+const S1 = FAM == 0 or FAM == 2;
+const S2 = FAM == 0 or FAM == 3;
+fn sock(o: u32) u16 {
+  if (o == 3 or o == 13) { return 3; }
+  if (o == 10 or o == 12 or o == 14 or o == 15 or o == 18) { return 2; }
+  if (o == 9 or o == 11 or o == 16 or o == 17 or o == 19 or o == 22) { return 1; }
+  return 0;
+}
+
+const vmm = @import_module("ops/vm_math.csl");
+
+// Once, before any run: the noise's tables (this import's own).
+fn init() void { if (S1) { vmm.noise_init(); } else if (S0) { vmm.ln_init(); } }
+
+fn fsum(p: [*]f32, n: u16) void { fold.sum(p, n); }
+fn fmax(p: [*]f32, n: u16) void { fold.max(p, n); }
+noinline fn fpair(p: [*]f32) void { fold.pair(p); }
+var vcode = @zeros([CODE]u32);
+var vrtab = @zeros([RTAB]u32);
+var vprog = @zeros([6 * SEATS]u32);
+var vbank = @zeros([if (S0) SEATS * NB else 1]u32);
+var vwbank = @zeros([if (S0) SEATS * WB * VR else 1]u32);
+var vcode_ptr: [*]u32 = &vcode;
+var vrtab_ptr: [*]u32 = &vrtab;
+var vprog_ptr: [*]u32 = &vprog;
+var vbank_ptr: [*]u32 = &vbank;
+var vwbank_ptr: [*]u32 = &vwbank;
+
+const SL: u16 = if (NS > VR) NS else VR;          // a scratch operand's lanes
+const XB: u16 = if (NS > 2 * VR) NS else 2 * VR;  // the crossing words
+
+var wv = @zeros([WS * VR]u32);   // the wide slots
+var nv = @zeros([NP]u32);        // the narrow pool
+var hist = @zeros([257]f32);     // a fold's words (a relative cut's pass 0: the row's sum at 256)
+var relp = false;
+var nonneg = false;   // (a PIV's row an exp's: vm/device.rs NONNEG)                // (select16: a RELMASS cut: need times the rows' sum)
+var rsum: f32 = 0.0;             // (its row's sum)
+var fs = @zeros([3 * SL]f32);    // a's, b's and c's f32 lanes
+var is = @zeros([3 * SL]u32);    // and integer lanes
+var xb = @zeros([XB]u32);        // words crossing the rows
+var xf = @zeros([XB]f32);
+var tk = @zeros([SL]u32);        // a sort's taken lanes, a cut's
+var sx = @zeros([VR]u32);        // a wide result's sources, a sort's places
+
+const T_F32: u32 = 0;
+const T_BF16: u32 = 1;
+const T_BOOL: u32 = 2;
+const T_I32: u32 = 3;
+const T_U32: u32 = 4;
+const NONE: u32 = 0xffffffff;
+const NEG_INF: f32 = @bitcast(f32, @as(u32, 0xff800000));
+const POS_INF: f32 = @bitcast(f32, @as(u32, 0x7f800000));
+const QNAN: f32 = @bitcast(f32, @as(u32, 0x7fc00000));
+
+// the run's row: its first vocabulary id, its live lanes, its index, the vocabulary, the rows
+var base: u32 = 0;
+var live: u16 = 0;
+var row: u32 = 0;
+var width: u32 = 0;
+var nrows: u32 = 0;
+var rt0: u16 = 0;
+var st0: u16 = 0;
+var ax0: u16 = 0;
+var seat: u16 = 0;
+
+fn rw(r: u32) u32 { return vrtab[rt0 + @as(u16, r)]; }
+fn wide(w: u32) bool { return (w >> 31) != 0; }
+fn pk(w: u32) bool { return ((w >> 30) & 1) != 0; }
+fn dist(w: u32) bool { return (w >> 30) != 0; }
+fn ty(w: u32) u32 { return (w >> 24) & 0x3f; }
+fn lanes(w: u32) u16 { return if (dist(w)) VR else @as(u16, (w >> 16) & 0xff); }
+fn off(w: u32) u16 { return @as(u16, w & 0xffff); }
+fn isf(w: u32) bool { return ty(w) == T_F32 or ty(w) == T_BF16; }
+fn isu(w: u32) bool { return ty(w) == T_U32; }
+// a lane's id in the whole register: a wide one's vocabulary id, a narrow one's own
+fn gid(w: u32, i: u16) u32 { return if (wide(w)) base + @as(u32, i) else @as(u32, i); }
+// the lanes this row computes of a register
+fn own(w: u32) u16 { return if (wide(w)) live else lanes(w); }
+// the register's lanes in all
+fn total(w: u32) u32 { return if (wide(w)) width else @as(u32, lanes(w)); }
+// a / b, the common cases (b 1, a b) without the u32 division's software loop
+fn qdiv(a: u32, b: u32) u32 { return if (b == 1) a else if (a == b) 1 else a / b; }
+
+noinline fn ld(w: u32, i: u16) u32 {
+  if (dist(w)) { return wv[off(w) * VR + i]; }
+  return nv[off(w) + (if (lanes(w) == 1) 0 else i)];
+}
+noinline fn st(w: u32, i: u16, v: u32) void {
+  if (dist(w)) { wv[off(w) * VR + i] = v; } else { nv[off(w) + i] = v; }
+}
+
+// A lane as the reference's Lanes::f / ::i read it: an integer as its 32 bits (a U32 register's
+// unsigned; a float's saturated to i32).
+noinline fn getf(w: u32, i: u16) f32 {
+  const v = ld(w, i);
+  const t = ty(w);
+  if (t == T_F32 or t == T_BF16) { return @bitcast(f32, v); }
+  if (t == T_BOOL) { return if (v != 0) 1.0 else 0.0; }
+  if (t == T_I32) { return @as(f32, @bitcast(i32, v)); }
+  return @as(f32, v);
+}
+noinline fn geti(w: u32, i: u16) u32 {
+  if (isf(w)) { return f2i32(@bitcast(f32, ld(w, i))); }
+  if (ty(w) == T_BOOL) { return if (ld(w, i) != 0) 1 else 0; }
+  return ld(w, i);
+}
+// an index lane: none where negative
+noinline fn getx(w: u32, i: u16) u32 {
+  const v = geti(w, i);
+  return if (!isu(w) and (v >> 31) != 0) NONE else v;
+}
+
+// The reference's store: a bf16 rounded (to nearest even), an integer kept to 32 bits.
+noinline fn rbf16(x: f32) f32 {
+  const b = @bitcast(u32, x);
+  if (!(x == x)) { return @bitcast(f32, b | 0x00400000); }
+  return @bitcast(f32, (b + 0x7fff + ((b >> 16) & 1)) & 0xffff0000);
+}
+noinline fn putf(w: u32, i: u16, x: f32) void {
+  const t = ty(w);
+  if (t == T_F32) { st(w, i, @bitcast(u32, x)); }
+  else if (t == T_BF16) { st(w, i, @bitcast(u32, rbf16(x))); }
+  else if (t == T_BOOL) { st(w, i, if (x != 0.0) 1 else 0); }
+  else if (t == T_I32) { st(w, i, f2i32(x)); }
+  else { st(w, i, f2u32(x)); }
+}
+
+// f32 to i32 / u32 as Rust's `as` (saturating, NaN 0), as 32 bits
+noinline fn f2i32(x: f32) u32 {
+  if (!(x == x)) { return 0; }
+  if (x >= 2147483647.0) { return 0x7fffffff; }
+  if (x <= -2147483648.0) { return 0x80000000; }
+  return @bitcast(u32, @as(i32, x));
+}
+noinline fn f2u32(x: f32) u32 {
+  if (!(x == x) or x <= 0.0) { return 0; }
+  if (x >= 4294967295.0) { return 0xffffffff; }
+  return @as(u32, x);
+}
+
+// Two integers' order as the reference's i64 has them: each signed but a U32 register's.
+noinline fn ilt(x: u32, ux: bool, y: u32, uy: bool) bool {
+  const xn = !ux and (x >> 31) != 0;
+  const yn = !uy and (y >> 31) != 0;
+  if (xn != yn) { return xn; }
+  return if (xn) @bitcast(i32, x) < @bitcast(i32, y) else x < y;
+}
+noinline fn ieq(x: u32, ux: bool, y: u32, uy: bool) bool { return x == y and (ux == uy or (x >> 31) == 0); }
+// an integer's order as an unsigned key (its own inverse)
+fn okey(x: u32, u: bool) u32 { return if (u) x else x ^ 0x80000000; }
+
+// The larger / smaller of two lanes: a NaN loses; both NaN, the first; signed zeros by sign.
+noinline fn extremum(l: f32, r: f32, max: bool) f32 {
+  const ln = !(l == l);
+  const rn = !(r == r);
+  if (ln and rn) { return l; }
+  if (ln) { return r; }
+  if (rn) { return l; }
+  if (l == 0.0 and r == 0.0) {
+    const ls = (@bitcast(u32, l) >> 31) != 0;
+    const rs = (@bitcast(u32, r) >> 31) != 0;
+    const neg = if (max) (ls and rs) else (ls or rs);
+    return if (neg) -0.0 else 0.0;
+  }
+  return if ((l > r) == max) l else r;
+}
+
+// An f32's place in descending order, as an unsigned key (NaN: 0, never kept).
+noinline fn key(x: f32) u32 {
+  if (!(x == x)) { return 0; }
+  const b = @bitcast(u32, x);
+  return if ((b >> 31) != 0) ~b else b | 0x80000000;
+}
+// x (id gx) before y (id gy) in descending order: NaNs last, ties by id
+noinline fn before(x: f32, gx: u32, y: f32, gy: u32) bool {
+  const xn = !(x == x);
+  const yn = !(y == y);
+  if (xn or yn) { return if (xn and yn) gx < gy else yn; }
+  return x > y or (x == y and gx < gy);
+}
+
+// ---- the crossings: every row calls each with the same counts ----
+
+// xb[0..n) summed over the rows, exactly (to 32 bits): three limbs each an f32 sum.
+noinline fn isum(n: u16) void {
+  var c: u16 = 0;
+  while (c < n) {
+    const m: u16 = if (n - c < 85) n - c else 85;
+    var j: u16 = 0;
+    while (j < m) : (j += 1) {
+      const x = xb[c + j];
+      hist[3 * j] = @as(f32, x & 0x7ff);
+      hist[3 * j + 1] = @as(f32, (x >> 11) & 0x7ff);
+      hist[3 * j + 2] = @as(f32, x >> 22);
+    }
+    fsum(&hist, 3 * m);
+    j = 0;
+    while (j < m) : (j += 1) {
+      xb[c + j] = @as(u32, hist[3 * j]) + (@as(u32, hist[3 * j + 1]) << 11) + (@as(u32, hist[3 * j + 2]) << 22);
+    }
+    c += m;
+  }
+}
+// xf[0..n) added (`max` false) or the larger kept over the rows.
+noinline fn ffold(n: u16, max: bool) void {
+  var c: u16 = 0;
+  while (c < n) {
+    const m: u16 = if (n - c < 256) n - c else 256;
+    var j: u16 = 0;
+    while (j < m) : (j += 1) { hist[j] = xf[c + j]; }
+    if (max) { fmax(&hist, m); } else { fsum(&hist, m); }
+    j = 0;
+    while (j < m) : (j += 1) { xf[c + j] = hist[j]; }
+    c += m;
+  }
+}
+// xb[0..n) the largest over the rows (unsigned): the top 16 bits, then the rest's.
+noinline fn imax(n: u16) void {
+  var j: u16 = 0;
+  while (j < n) : (j += 1) { xf[j] = @as(f32, xb[j] >> 16); }
+  ffold(n, true);
+  j = 0;
+  while (j < n) : (j += 1) {
+    const hi = @as(u32, xf[j]);
+    xf[j] = if ((xb[j] >> 16) == hi) @as(f32, xb[j] & 0xffff) else -1.0;
+    xb[j] = hi;
+  }
+  ffold(n, true);
+  j = 0;
+  while (j < n) : (j += 1) { xb[j] = (xb[j] << 16) | @as(u32, xf[j]); }
+}
+// Row q's lanes of `w` (and `w2`'s after them, where `two`) cast to every row, into xb.
+noinline fn cast_row(q: u32, w: u32, w2: u32, two: bool) void {
+  const mine = q == row;
+  var j: u16 = 0;
+  while (j < VR) : (j += 1) {
+    const ok = mine and j < live;
+    xb[j] = if (ok) ld(w, j) else 0;
+    if (two) { xb[VR + j] = if (ok) ld(w2, j) else 0; }
+  }
+  isum(if (two) 2 * VR else VR);
+}
+
+// ---- the narrow sums' order: the interpreter's canonical one (32-lane trees), in place ----
+noinline fn canon(at: u16, n0: u16) f32 {
+  var n = n0;
+  if (n == 0) { return 0.0; }
+  while (n > 1) {
+    var c: u16 = 0;
+    var m: u16 = 0;
+    while (c < n) : (c += 32) {
+      var l: u16 = 0;
+      while (l < 32) : (l += 1) { hist[l] = if (c + l < n) fs[at + c + l] else 0.0; }
+      var o: u16 = 16;
+      while (o > 0) : (o >>= 1) {
+        l = 0;
+        while (l < o) : (l += 1) { hist[l] = hist[l] + hist[l + o]; }
+      }
+      fs[at + m] = hist[0];
+      m += 1;
+    }
+    n = m;
+  }
+  return fs[at];
+}
+
+// ---- the argmax: the first lane holding the largest (NaN never) ----
+// The row's best (value, id) by fs (NaN never), folded over the column: the vocabulary id.
+var pv = @zeros([2]f32);
+noinline fn argmax_fold(perturb: bool, scale: f32, seed: u32) u32 {
+  // (the best lane by its index here, bi; 0xffff none yet: its id converted once, at the end)
+  var top: f32 = NEG_INF;
+  var bi: u16 = 0xffff;
+  var i: u16 = 0;
+  if (perturb) {
+    // (a masked lane is out: the mask's words tested by 16-bit halves, a kept lane's taken whole;
+    // m != 0.0 as either half less the sign bit nonzero; by fours: the four words' halves or'ed,
+    // a four with none kept skipped whole)
+    const m16 = @ptrcast([*]u16, &fs[SL]);
+    while (i < live) : (i += 4) {
+      const c = 2 * i;
+      const any = if (i + 4 > live) 1 else ((m16[c + 1] | m16[c + 3] | m16[c + 5] | m16[c + 7]) & 0x7fff)
+        | m16[c] | m16[c + 2] | m16[c + 4] | m16[c + 6];
+      if (any != 0) {
+        var l = i;
+        const e = if (i + 4 < live) i + 4 else live;
+        while (l < e) : (l += 1) {
+          if ((m16[2 * l + 1] & 0x7fff) != 0 or m16[2 * l] != 0) {
+            const x = fs[l] * scale + vmm.noise32(seed, base + @as(u32, l));
+            if (x > top or (x == top and bi == 0xffff)) { top = x; bi = l; }
+          }
+        }
+      }
+    }
+  } else {
+    while (i < live) : (i += 1) {
+      const x = fs[i];
+      if (x > top or (x == top and bi == 0xffff)) { top = x; bi = i; }
+    }
+  }
+  const at: f32 = if (bi == 0xffff) 3.0e38 else @as(f32, base + @as(u32, bi));
+  pv[0] = top;
+  pv[1] = at;
+  fpair(&pv);
+  return if (pv[1] > 2.9e38) 0 else @as(u32, pv[1]);
+}
+// Each `len`-lane segment's argmax of a (fs; `int`: by is' integer keys), its offset in the
+// segment, into is[0..nseg).
+noinline fn seg_argmax(wa: u32, len: u32, nseg: u16, int: bool) void {
+  const u = isu(wa);
+  const m = own(wa);
+  var s: u16 = 0;
+  while (s < nseg) : (s += 1) { xf[s] = NEG_INF; xb[s] = 0; }
+  var i: u16 = 0;
+  while (i < m) : (i += 1) {
+    const s2 = @as(u16, gid(wa, i) / len);
+    if (int) { const k = okey(is[i], u); if (k > xb[s2]) { xb[s2] = k; } }
+    else if (fs[i] > xf[s2]) { xf[s2] = fs[i]; }
+  }
+  if (wide(wa)) { if (int) { imax(nseg); } else { ffold(nseg, true); } }
+  // the first lane at it
+  s = 0;
+  while (s < nseg) : (s += 1) { tk[s] = NONE; }
+  i = 0;
+  while (i < m) : (i += 1) {
+    const g = gid(wa, i);
+    const s2 = @as(u16, g / len);
+    const at = if (int) okey(is[i], u) == xb[s2] else fs[i] == xf[s2];
+    if (at and tk[s2] == NONE) { tk[s2] = g - @as(u32, s2) * len; }
+  }
+  s = 0;
+  while (s < nseg) : (s += 1) { xf[s] = if (tk[s] == NONE) -3.0e38 else -@as(f32, tk[s]); }
+  if (wide(wa)) { ffold(nseg, true); }
+  s = 0;
+  while (s < nseg) : (s += 1) { is[s] = if (xf[s] < -2.9e38) 0 else @as(u32, -xf[s]); }
+}
+
+// ---- the radix select (vm/rows.rs Rows::select) over the lanes of a segment ----
+var above: f32 = 0.0;
+var slo: u32 = 0;
+var shi: u32 = 0;
+
+// The radix select over the lanes' 16-bit order keys (sx, op_piv's: 0 none) from the top, each
+// lane's weight fs (a mass, or ones): the key where the running total reaches `need`, `above` the
+// total before it. Two passes of 8 bits, every shift constant (a 16-bit PE's variable u32 shifts
+// are slow).
+// The digit of hist[0..nb) where the running total from the top (over `above`) reaches `need`,
+// 256 none: by fours, a four's sum ((h[d] + h[d-1]) + h[d-2]) + h[d-3]; the first four reaching
+// it by its digits from d down to d - 2, none reaching it: d - 3 (vm/rows.rs by_fours).
+noinline fn by_fours(nb: u16, need: f32) u16 {
+  var j: u16 = 0;
+  while (j < nb) : (j += 4) {
+    const d = nb - 1 - j;
+    const s4 = ((hist[d] + hist[d - 1]) + hist[d - 2]) + hist[d - 3];
+    if (above + s4 >= need) {
+      var r: u16 = 0;
+      while (r < 3) : (r += 1) {
+        if (above + hist[d - r] >= need) { return d - r; }
+        above += hist[d - r];
+      }
+      return d - 3;
+    }
+    above += s4;
+  }
+  return 256;
+}
+
+// A mass cut over a nonnegative row (an exp's, NONNEG) in one pass of select16, approximate:
+// each lane's 16-bit key k coarsened to its exponent and top three mantissa bits,
+// u = (k >> 4) & 0x7ff, u - 783 held to 0..255 (exponents 98..128 at 1..248: 2^-29 to under 4,
+// an exp of a logit less its max at most 1), halved: 128 bins 2^(1/4) apart; the cut at a bin
+// keeps it whole, its keys from 0x8000 | ((2 bin + 783) << 4) (the mass p or a bin's more;
+// vm/rows.rs mass_nonneg). One fold of 129 words, not two of 257.
+const PIV_APPROX = true;
+noinline fn select16(need0: f32, passes: u16) u32 {
+  var need = need0;
+  above = 0.0;
+  var prefix: u16 = 0;
+  var pass: u16 = 0;
+  while (pass < passes) : (pass += 1) {
+    @fmovs(fd(@ptrcast([*]f32, &hist), 256), 0.0);
+    var i: u16 = 0;
+    // (pass 0 of a nonnegative row's rank cut (an exp's, NONNEG): its keys' top digits 0x80 and
+    // up alone, 128 bins)
+    const off: u16 = if (pass == 0 and nonneg and passes == 2) 0x80 else 0;
+    const nb: u16 = if (passes == 1) 128 else 256 - off;
+    if (pass == 0 and passes == 1) {
+      // (each key's bin by 16-bit DSDs into its word's high half, (k >> 4) - 0x800 - 783 mod 2^16
+      // (a nonnegative value's key from 0x8000: (k >> 4) & 0x7ff's; -0's, massless, at 0): below 0
+      // from 0x8000 up, past 255 below it; a key 0 from 0x8000 up too. The high halves left: op_piv
+      // reads the low. Bin 0 (w below 2) left out: a cut there keeps every lane, as none reached
+      // (by_fours 256), and it is the last bin by_fours reaches: the bins above sum the same)
+      const k16 = @ptrcast([*]u16, &sx);
+      const hb = h16(k16, 1, live);
+      @slr16(hb, h16(k16, 0, live), 4);
+      @add16(hb, hb, @as(u16, 0x10000 - 0x800 - 783));
+      while (i < live) : (i += 1) {
+        const w = k16[2 * i + 1];
+        if (w - 2 < 0x7ffe) { hist[(if (w <= 255) w else 255) >> 1] += fs[i]; }
+      }
+    } else if (pass == 0) {
+      while (i < live) : (i += 1) { const k = @as(u16, sx[i]); if (k != 0) { hist[(k >> 8) - off] += fs[i]; } }
+    } else {
+      while (i < live) : (i += 1) { const k = @as(u16, sx[i]); if (k != 0 and (k >> 8) == prefix) { hist[k & 0xff] += fs[i]; } }
+    }
+    if (relp and pass == 0) {
+      // (the rows' sums ride the first fold as its last word: RED SUM's order)
+      hist[nb] = rsum;
+      fsum(&hist, nb + 1);
+      need = need * hist[nb];
+    } else {
+      fsum(&hist, nb);
+    }
+    const picked = by_fours(nb, need);
+    if (picked == 256) { return NONE; }   // (all of them don't reach it)
+    prefix = (prefix << 8) | (picked + off);
+  }
+  return @as(u32, prefix);
+}
+
+// ---- a lane's source: a gather's, a transpose's, a broadcast's ----
+// The lane of a (`len` lanes) that lane `o` of the op's result reads (NONE: a zero); `bi` the
+// result lane's own index (a wide b's lane).
+noinline fn source(o: u32, len: u32, bi: u16) u32 {
+  if (op == 16) {   // XPOSE: a imm rows
+    const n = len / imm;
+    return (o % imm) * n + o / imm;
+  }
+  if (op == 17) {   // BCAST: aux[imm] dims, (stride in d, in a) each
+    const at = ax0 + @as(u16, imm);
+    const r = @as(u16, vrtab[at]);
+    var rem = o;
+    var src: u32 = 0;
+    var k: u16 = 0;
+    while (k < r) : (k += 1) {
+      var t = vrtab[at + 1 + 2 * k];
+      if (t == 0) { t = 1; }
+      src += (rem / t) * vrtab[at + 2 + 2 * k];
+      rem = rem % t;
+    }
+    return if (src >= len) len - 1 else src;
+  }
+  // GATH: rows of imm lanes at b's ids, or row i's lane b[i]
+  const w = if (imm == 0) 1 else imm;
+  if (sub == 0) {
+    const x = getx(wb, if (wide(wb)) bi else @as(u16, o / w));
+    return if (x == NONE or x >= len / w) NONE else x * w + o % w;
+  }
+  const x = getx(wb, if (wide(wb)) bi else @as(u16, o));
+  return if (x == NONE or x >= w) NONE else o * w + x;
+}
+
+// d's lanes from a's at their sources: a narrow a's read whole; a wide one's by its owners' words
+// cast (a narrow d), or row by row (a wide d).
+noinline fn gather() void {
+  const len = total(wa);
+  const n = own(wd);
+  var i: u16 = 0;
+  if (!wide(wa)) {
+    while (i < n) : (i += 1) {
+      const sid = source(gid(wd, i), len, i);
+      st(wd, i, if (sid == NONE) 0 else ld(wa, @as(u16, sid)));
+    }
+    return;
+  }
+  if (!wide(wd)) {
+    while (i < n) : (i += 1) {
+      const sid = source(@as(u32, i), len, i);
+      xb[i] = if (sid != NONE and sid >= base and sid - base < @as(u32, live)) ld(wa, @as(u16, sid - base)) else 0;
+    }
+    isum(n);
+    i = 0;
+    while (i < n) : (i += 1) { st(wd, i, xb[i]); }
+    return;
+  }
+  while (i < n) : (i += 1) { sx[i] = source(gid(wd, i), len, i); }
+  i = 0;
+  while (i < VR) : (i += 1) { st(wd, i, 0); }
+  var q: u32 = 0;
+  while (q < nrows) : (q += 1) {
+    cast_row(q, wa, wa, false);
+    i = 0;
+    while (i < n) : (i += 1) {
+      const sid = sx[i];
+      if (sid != NONE and sid / @as(u32, VR) == q) { st(wd, i, xb[@as(u16, sid % @as(u32, VR))]); }
+    }
+  }
+}
+
+// An op's operands a, b, c, each fetched once (a narrow lane broadcast) as f32 and as integer
+// lanes, at fs / is [0, SL, 2 SL).
+// a float register's lanes in fs alone (no op reads a float operand's integer lanes); a wide
+// one's words copied whole
+const ftmpl = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{SL} -> fs[i] });
+// The low (`hi` 0) or high (1) 16-bit halves of n words at p.
+var hz = @zeros([2]u16);
+const htmpl = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> hz[i] });
+fn h16(p: [*]u16, hi: u16, n: u16) mem1d_dsd {
+  return @set_dsd_length(@set_dsd_stride(@set_dsd_base_addr(htmpl, @ptrcast([*]u16, &p[hi])), 2), n);
+}
+fn fd(p: [*]f32, n: u16) mem1d_dsd { return @set_dsd_length(@set_dsd_base_addr(ftmpl, p), n); }
+// an integer BIN or compare: its operands read as is alone (op_bin: fl false)
+fn ionly() bool { return (op == 5 or op == 6) and !isf(wa); }
+noinline fn fetch(w: u32, at: u16, n: u16) void {
+  var i: u16 = 0;
+  if (n == 0) { return; }
+  if (isf(w) and dist(w)) {
+    @fmovs(fd(@ptrcast([*]f32, &fs[at]), n), fd(@ptrcast([*]f32, &wv[off(w) * VR]), n));
+    return;
+  }
+  if (isf(w) and lanes(w) == 1) {
+    // (one lane, broadcast: a DSD fill)
+    @fmovs(fd(@ptrcast([*]f32, &fs[at]), n), @bitcast(f32, nv[off(w)]));
+    return;
+  }
+  if (isf(w)) {
+    const o = off(w);
+    const one = lanes(w) == 1;
+    while (i < n) : (i += 1) { fs[at + i] = @bitcast(f32, nv[o + (if (one) 0 else i)]); }
+    return;
+  }
+  if (dist(w)) {
+    // (a wide integer or bool register's lanes, as getf / geti read them, inline)
+    const b0 = off(w) * VR;
+    const t = ty(w);
+    if (FAM == 2 and t == T_BOOL) {
+      // (socket 1 alone, for GARG's masks: the others' memory has no room for it. A bool's words
+      // 0 or 1: is moved whole; fs 1.0 (0x3f80 high) or 0.0 by 16-bit DSDs, (lo << 15) >>s 15 &
+      // 0x3f80 into the high half, the low half 0)
+      @mov32(fd(@ptrcast([*]f32, &is[at]), n), fd(@ptrcast([*]f32, &wv[b0]), n));
+      const s16 = @ptrcast([*]u16, &fs[at]);
+      const w16 = @ptrcast([*]u16, &wv[b0]);
+      @sll16(h16(s16, 1, n), h16(w16, 0, n), 15);
+      @sar16(h16(s16, 1, n), h16(s16, 1, n), 15);
+      @and16(h16(s16, 1, n), h16(s16, 1, n), @as(u16, 0x3f80));
+      @mov16(h16(s16, 0, n), @as(u16, 0));
+      return;
+    }
+    if (ionly()) {
+      // (an integer BIN or compare reads is alone: no float of the lanes)
+      if (t == T_BOOL) { while (i < n) : (i += 1) { is[at + i] = if (wv[b0 + i] != 0) 1 else 0; } }
+      else { @mov32(fd(@ptrcast([*]f32, &is[at]), n), fd(@ptrcast([*]f32, &wv[b0]), n)); }
+      return;
+    }
+    while (i < n) : (i += 1) {
+      const v = wv[b0 + i];
+      if (t == T_BOOL) {
+        is[at + i] = if (v != 0) 1 else 0;
+        fs[at + i] = if (v != 0) 1.0 else 0.0;
+      } else {
+        is[at + i] = v;
+        fs[at + i] = if (t == T_I32) @as(f32, @bitcast(i32, v)) else @as(f32, v);
+      }
+    }
+    return;
+  }
+  if (!isf(w) and ionly()) {
+    const o = off(w);
+    const one = lanes(w) == 1;
+    const bo = ty(w) == T_BOOL;
+    while (i < n) : (i += 1) { const v = nv[o + (if (one) 0 else i)]; is[at + i] = if (bo) (if (v != 0) 1 else 0) else v; }
+    return;
+  }
+  while (i < n) : (i += 1) { fs[at + i] = getf(w, i); is[at + i] = geti(w, i); }
+}
+fn cmp(sub: u32, gt: bool, eq: bool, lt: bool) bool {
+  return if (sub == 0) gt else if (sub == 1) (gt or eq) else if (sub == 2) eq else if (sub == 3) !eq
+    else if (sub == 4) lt else (lt or eq);
+}
+// x rem y as Rust's f32 %: x - trunc(x / y) y, the sign x's
+noinline fn frem(x: f32, y: f32) f32 {
+  if (!(x == x) or !(y == y) or y == 0.0 or x == POS_INF or x == NEG_INF) { return QNAN; }
+  if (y == POS_INF or y == NEG_INF) { return x; }
+  const q = x / y;
+  const t = if (q < 0.0) -vmm.floorf(-q) else vmm.floorf(q);
+  var r = x - t * y;
+  const ay = if (y < 0.0) -y else y;
+  if (x >= 0.0) { if (r < 0.0) { r += ay; } if (r >= ay) { r -= ay; } }
+  else { if (r > 0.0) { r -= ay; } if (r <= -ay) { r += ay; } }
+  return r;
+}
+
+// the instruction running: its fields, d's lanes, a's and b's signedness, whether its result is
+// in fs (else is)
+var pc: u16 = 0;
+var op: u32 = 0;
+var sub: u32 = 0;
+var wd: u32 = 0;
+var wa: u32 = 0;
+var wb: u32 = 0;
+var wc: u32 = 0;
+var imm: u32 = 0;
+var dn: u16 = 0;
+var ua = false;
+var ub = false;
+var fl = false;
+
+// LOAD
+noinline fn op_load() void {
+  var i: u16 = 0;
+  const sw = vrtab[st0 + @as(u16, imm)];
+  i = 0;
+  while (i < dn) : (i += 1) {
+    st(wd, i, if (dist(sw)) vwbank[(seat * WB + off(sw)) * VR + i] else vbank[seat * NB + off(sw) + i]);
+  }
+}
+
+// STORE
+noinline fn op_store() void {
+  var i: u16 = 0;
+  const sw = vrtab[st0 + @as(u16, imm)];
+  i = 0;
+  while (i < lanes(wa)) : (i += 1) {
+    if (dist(sw)) { vwbank[(seat * WB + off(sw)) * VR + i] = ld(wa, i); } else { vbank[seat * NB + off(sw) + i] = ld(wa, i); }
+  }
+}
+
+// CONST
+noinline fn op_konst() void {
+  var i: u16 = 0;
+  const t = ty(wd);
+  st(wd, 0, if (t == T_BOOL) (if (imm != 0) 1 else 0) else if (t == T_BF16) @bitcast(u32, rbf16(@bitcast(f32, imm))) else imm);
+}
+
+// MAP
+// exp: 2^n e^f, |f| <= ln2 / 2, a degree-6 series (a few ulp; the subnormal tail 0)
+noinline fn fexp(x: f32) f32 {
+  if (!(x == x)) { return x; }
+  if (x > 88.72168) { return POS_INF; }
+  if (x < -103.0) { return 0.0; }
+  const tq = x * 1.4426950409;
+  var n = @as(i32, if (tq >= 0.0) tq + 0.5 else tq - 0.5);
+  const nf = @as(f32, n);
+  const f = (x - nf * 6.9314575195e-01) - nf * 1.4286067653e-06;
+  var y = 1.0 + f * (1.0 + f * (0.5 + f * (1.6666667e-1 + f * (4.1666668e-2 + f * (8.3333338e-3 + f * 1.3888889e-3)))));
+  if (n > 127) { y = y * 2.0; n -= 1; }
+  if (n < -126) { y = y * 5.9604645e-08; n += 24; }
+  if (n < -126) { return 0.0; }
+  return y * @bitcast(f32, @as(u32, @bitcast(u32, n + 127)) << 23);
+}
+// ln by the noise table (vm_math fln_fast, ~1e-7): 0 -inf, below 0 or NaN NaN, inf inf, subnormals scaled
+noinline fn flog(x: f32) f32 {
+  if (!(x > 0.0)) { return if (x == 0.0) NEG_INF else @bitcast(f32, @as(u32, 0x7fc00000)); }
+  if (x > 3.4028235e38) { return x; }
+  if (x < 1.1754944e-38) { return vmm.fln_fast(x * 33554432.0) - 17.328679514; }
+  return vmm.fln_fast(x);
+}
+// exp over fs[0..n) by DSDs: 2^k e^f, k rounded by adding 1.5 2^23, |f| <= ln2 / 2 a degree-6
+// series (a few ulp); below 2^-126 0, NaN NaN (fs[SL..), fs[2 SL..) scratch)
+var ec = [6]f32 { 8.3333338e-3, 4.1666668e-2, 1.6666667e-1, 0.5, 1.0, 1.0 };
+// No NaN or infinity among fs[0..n): x - x by a DSD into hist, halved down by fadds to one word, 0
+// (NaN else). (hist: free outside a select)
+noinline fn finite(n: u16) bool {
+  const h = @ptrcast([*]f32, &hist);
+  @fsubs(fd(h, n), fd(@ptrcast([*]f32, &fs), n), fd(@ptrcast([*]f32, &fs), n));
+  return halfsum(h, n) == 0.0;
+}
+// p[0..n) halved down in place by DSDs, the upper half added onto the lower (op_red's one-segment
+// sum, vm/rows.rs half_sum): 0 + the last word (0: none).
+noinline fn halfsum(p: [*]f32, n: u16) f32 {
+  if (n == 0) { return 0.0; }
+  var m = n;
+  while (m > 1) {
+    const q = m / 2;
+    @fadds(fd(p, q), fd(p, q), fd(@ptrcast([*]f32, &p[m - q]), q));
+    m -= q;
+  }
+  return 0.0 + p[0];
+}
+noinline fn vexp(n: u16, short: bool) void {
+  const M: f32 = 12582912.0;
+  const x = fd(@ptrcast([*]f32, &fs), n);
+  const t = fd(@ptrcast([*]f32, &fs[SL]), n);
+  const y = fd(@ptrcast([*]f32, &fs[2 * SL]), n);
+  // x clamped to [-88, 89] (n then in [-127, 128]: 0 and infinity, as the general path's ends;
+  // an infinity's too), then no NaN left among the lanes (x - x halved down by fadds in y: 0,
+  // else NaN; a NaN as the PE's fmaxs passes it): 2^n's words built from t's low halves (n), all
+  // by DSDs. (Else the general path, over the clamped lanes.)
+  var plain = false;
+  if (n > 0) {
+    @fmaxs(x, x, -88.0);
+    @fnegs(x, x);
+    @fmaxs(x, x, -89.0);
+    @fnegs(x, x);
+    @fsubs(y, x, x);
+    var m = n;
+    while (m > 1) {
+      const q = m / 2;
+      @fadds(fd(@ptrcast([*]f32, &fs[2 * SL]), q), fd(@ptrcast([*]f32, &fs[2 * SL]), q), fd(@ptrcast([*]f32, &fs[2 * SL + m - q]), q));
+      m -= q;
+    }
+    plain = fs[2 * SL] == 0.0;
+  }
+  @fmovs(t, M);
+  @fmacs(t, t, x, 1.4426950409);
+  @fadds(y, t, -M);
+  @fmacs(x, x, y, -6.931471806e-01);
+  // (a bf16 result: degree 4, |f|^5 / 120 < 4.2e-5, under its half ulp)
+  @fmovs(y, if (short) ec[1] else 1.3888889e-3);
+  var j: u16 = if (short) 2 else 0;
+  while (j < 6) : (j += 1) { @fmuls(y, y, x); @fadds(y, y, ec[j]); }
+  if (plain) {
+    const t16 = @ptrcast([*]u16, &fs[SL]);
+    @add16(h16(t16, 1, n), h16(t16, 0, n), @as(u16, 127));
+    @sll16(h16(t16, 1, n), h16(t16, 1, n), 7);
+    @mov16(h16(t16, 0, n), @as(u16, 0));
+    @fmuls(fd(@ptrcast([*]f32, &fs), n), y, t);
+    return;
+  }
+  var i: u16 = 0;
+  while (i < n) : (i += 1) {
+    const tv = fs[SL + i];
+    fs[i] = if (!(tv == tv)) tv else if (tv >= M + 128.0) POS_INF else if (tv <= M - 127.0) 0.0
+      else fs[2 * SL + i] * @bitcast(f32, (@bitcast(u32, tv) + 127 - 0x4B400000) << 23);
+  }
+}
+noinline fn op_map() void {
+  var i: u16 = 0;
+  const t = ty(wd);
+  fl = (sub <= 1 or (sub >= 4 and sub <= 8)) or ((sub == 2 or sub == 9 or sub == 10) and isf(wa)) or (sub == 3 and (t == T_F32 or t == T_BF16));
+  i = 0;
+  if (sub == 0) { vexp(dn, t == T_BF16); return; }
+  while (i < dn) : (i += 1) {
+    const x = fs[i];
+    const p = is[i];
+    if (sub == 1) { fs[i] = flog(x); }
+    else if (sub == 2) { fs[i] = -x; is[i] = 0 - p; }
+    else if (sub == 3) {
+      if (t == T_BOOL) { is[i] = if (x != 0.0) 1 else 0; }
+      else if (isf(wa)) { is[i] = if (t == T_I32) f2i32(x) else f2u32(x); }
+    }
+    else if (sub == 4) { fs[i] = 1.0 / x; }
+    else if (sub == 5) { fs[i] = vmm.sinf(x); }
+    else if (sub == 6) { fs[i] = vmm.cosf(x); }
+    else if (sub == 7) { fs[i] = if (x < 0.0) QNAN else vmm.sqrtf(x); }
+    else if (sub == 8) { fs[i] = if (x < 0.0) QNAN else 1.0 / vmm.sqrtf(x); }
+    else if (sub == 9) {
+      fs[i] = @bitcast(f32, @bitcast(u32, x) & 0x7fffffff);
+      is[i] = if (!ua and (p >> 31) != 0) 0 - p else p;
+    } else if (sub == 10) {
+      fs[i] = if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0;
+      is[i] = if (p == 0) 0 else if (!ua and (p >> 31) != 0) 0xffffffff else 1;
+    }
+  }
+}
+
+// BIN, CMP
+noinline fn op_bin() void {
+  var i: u16 = 0;
+  fl = op == 5 and isf(wa);
+  if (fl and sub <= 2) {
+    const x = fd(@ptrcast([*]f32, &fs), dn);
+    const y = fd(@ptrcast([*]f32, &fs[SL]), dn);
+    if (sub == 0) { @fadds(x, x, y); } else if (sub == 1) { @fsubs(x, x, y); } else { @fmuls(x, x, y); }
+    return;
+  }
+  i = 0;
+  if (fl and sub == 3) {
+    // x / y; by one y: x (1 / y)
+    if (!dist(wb) and lanes(wb) == 1) {
+      const r = 1.0 / fs[SL];
+      @fmuls(fd(@ptrcast([*]f32, &fs), dn), fd(@ptrcast([*]f32, &fs), dn), r);
+    } else {
+      while (i < dn) : (i += 1) { fs[i] = fs[i] / fs[SL + i]; }
+    }
+    return;
+  }
+  if (op == 6 and isf(wa) and sub != 2 and sub != 3 and dn > 0) {
+    // (an order compare by DSDs: d = x - y (GE LT) or y - x (GT LE), + 0 (no -0), its sign bit
+    // (flipped for GE LE) into is' low halves; a NaN or infinity among the d's (d - d's halved sum
+    // not 0): the loop below)
+    const x = fd(@ptrcast([*]f32, &fs), dn);
+    const y = fd(@ptrcast([*]f32, &fs[SL]), dn);
+    const dd = fd(@ptrcast([*]f32, &fs[2 * SL]), dn);
+    if (sub == 0 or sub == 5) { @fsubs(dd, y, x); } else { @fsubs(dd, x, y); }
+    @fadds(dd, dd, 0.0);
+    const isf_ = @ptrcast([*]f32, &is);
+    @fsubs(fd(isf_, dn), dd, dd);
+    if (halfsum(isf_, dn) == 0.0) {
+      const o16 = @ptrcast([*]u16, &is);
+      const d16 = @ptrcast([*]u16, &fs[2 * SL]);
+      const lo = h16(o16, 0, dn);
+      @slr16(lo, h16(d16, 1, dn), 15);
+      if (sub == 1 or sub == 5) { @xor16(lo, lo, @as(u16, 1)); }
+      @mov16(h16(o16, 1, dn), @as(u16, 0));
+      return;
+    }
+  }
+  if (op == 6 and isf(wa)) {
+    while (i < dn) : (i += 1) { const x = fs[i]; const y = fs[SL + i]; is[i] = if (cmp(sub, x > y, x == y, x < y)) 1 else 0; }
+    return;
+  }
+  while (i < dn) : (i += 1) {
+    const x = fs[i];
+    const y = fs[SL + i];
+    if (isf(wa)) {
+      if (op == 5) {
+        fs[i] = if (sub == 0) x + y else if (sub == 1) x - y else if (sub == 2) x * y else if (sub == 3) x / y
+          else if (sub == 6) frem(x, y) else extremum(x, y, sub == 4);
+      } else { is[i] = if (cmp(sub, x > y, x == y, x < y)) 1 else 0; }
+    } else {
+      const p = is[i];
+      const q = is[SL + i];
+      if (op == 5 and sub <= 2) {
+        is[i] = if (sub == 0) p + q else if (sub == 1) p - q else p * q;
+        continue;
+      }
+      const lt = ilt(p, ua, q, ub);
+      const eq = ieq(p, ua, q, ub);
+      if (op == 6) { is[i] = if (cmp(sub, !lt and !eq, eq, lt)) 1 else 0; }
+      else if (sub == 3 or sub == 6) {
+        // as i64s (a U32's unsigned): by the magnitudes and the signs
+        const sx = !ua and (p >> 31) != 0;
+        const sy = !ub and (q >> 31) != 0;
+        const ax = if (sx) 0 - p else p;
+        const ay = if (sy) 0 - q else q;
+        var r: u32 = 0;
+        if (q != 0) {
+          if (sub == 3) { r = ax / ay; if (sx != sy) { r = 0 - r; } }
+          else { r = ax % ay; if (sx) { r = 0 - r; } }
+        }
+        is[i] = r;
+      }
+      else { is[i] = if (lt == (sub == 5)) p else q; }
+    }
+  }
+}
+
+// LOGIC
+noinline fn op_logic() void {
+  var i: u16 = 0;
+  i = 0;
+  while (i < dn) : (i += 1) {
+    const p = fs[i] != 0.0;
+    const q = fs[SL + i] != 0.0;
+    is[i] = if (if (sub == 2) !p else if (sub == 0) (p and q) else (p or q)) 1 else 0;
+  }
+}
+
+// SEL: a ? b : c
+noinline fn op_sel() void {
+  var i: u16 = 0;
+  const t = ty(wd);
+  fl = t == T_F32 or t == T_BF16;
+  i = 0;
+  while (i < dn) : (i += 1) {
+    const c = fs[i] != 0.0;
+    fs[i] = if (c) fs[SL + i] else fs[2 * SL + i];
+    is[i] = if (t == T_BOOL) (if (fs[i] != 0.0) 1 else 0) else if (c) is[SL + i] else is[2 * SL + i];
+  }
+}
+
+// RED over a's segments: d's lanes
+noinline fn op_red() void {
+  var i: u16 = 0;
+  const nseg = lanes(wd);
+  const len = qdiv(total(wa), @as(u32, nseg));
+  const int = !isf(wa);
+  if (sub == 3) {
+    if (wide(wa) and nseg == 1 and !int) { is[0] = argmax_fold(false, 0.0, 0); }
+    else { seg_argmax(wa, len, nseg, int); }
+  } else if (!wide(wa)) {
+    fl = !int;
+    var sg: u16 = 0;
+    while (sg < nseg) : (sg += 1) {
+      const at = sg * @as(u16, len);
+      if (!int and sub == 0) { fs[sg] = canon(at, @as(u16, len)); }
+      else if (!int) {
+        var acc = if (sub == 1) NEG_INF else POS_INF;
+        var j: u16 = 0;
+        while (j < @as(u16, len)) : (j += 1) { acc = extremum(acc, fs[at + j], sub == 1); }
+        fs[sg] = acc;
+      } else {
+        var acc = is[at];
+        var j: u16 = 1;
+        while (j < @as(u16, len)) : (j += 1) {
+          const v = is[at + j];
+          if (sub == 0) { acc = acc + v; }
+          else if ((okey(v, ua) > okey(acc, ua)) == (sub == 1) and v != acc) { acc = v; }
+        }
+        is[sg] = acc;
+      }
+    }
+  } else if (!int) {
+    fl = true;
+    var sg: u16 = 0;
+    while (sg < nseg) : (sg += 1) { xf[sg] = if (sub == 0) 0.0 else NEG_INF; }
+    i = 0;
+    if (nseg == 1) {
+      // (one segment: halved by DSDs, the upper half onto the lower (vm/rows.rs half_sum's order);
+      // a max by fmaxs: a NaN's or a zero's sign as the PE takes them)
+      var acc = xf[0];
+      var n = live;
+      if (sub == 2 and n > 0) { @fnegs(fd(@ptrcast([*]f32, &fs), n), fd(@ptrcast([*]f32, &fs), n)); }
+      while (n > 1) {
+        const h = n / 2;
+        const lo = fd(@ptrcast([*]f32, &fs), h);
+        const hi = fd(@ptrcast([*]f32, &fs[n - h]), h);
+        if (sub == 0) { @fadds(lo, lo, hi); } else { @fmaxs(lo, lo, hi); }
+        n -= h;
+      }
+      if (live > 0) { acc = if (sub == 0) acc + fs[0] else fs[0]; }
+      i = live;
+      xf[0] = acc;
+    }
+    while (i < live) : (i += 1) {
+      const g = @as(u16, (base + @as(u32, i)) / len);
+      if (sub == 0) { xf[g] += fs[i]; } else { xf[g] = extremum(xf[g], if (sub == 2) -fs[i] else fs[i], true); }
+    }
+    ffold(nseg, sub != 0);
+    sg = 0;
+    while (sg < nseg) : (sg += 1) { fs[sg] = if (sub == 2) -xf[sg] else xf[sg]; }
+  } else {
+    // the sum, or the keys' max (a min: their complements')
+    var sg: u16 = 0;
+    while (sg < nseg) : (sg += 1) { xb[sg] = 0; }
+    i = 0;
+    while (i < live) : (i += 1) {
+      const g = @as(u16, (base + @as(u32, i)) / len);
+      const v = is[i];
+      if (sub == 0) { xb[g] = xb[g] + v; }
+      else {
+        const k = if (sub == 1) okey(v, ua) else ~okey(v, ua);
+        if (k > xb[g]) { xb[g] = k; }
+      }
+    }
+    if (sub == 0) { isum(nseg); } else { imax(nseg); }
+    sg = 0;
+    while (sg < nseg) : (sg += 1) {
+      is[sg] = if (sub == 0) xb[sg] else okey(if (sub == 2) ~xb[sg] else xb[sg], ua);
+    }
+  }
+}
+
+// PIV over each imm-lane segment of a
+noinline fn op_piv() void {
+  var i: u16 = 0;
+  const len = if (imm == 0) total(wa) else imm;
+  const nseg = @as(u16, qdiv(total(wa), len));
+  const np = lanes(wb);
+  var sg: u16 = 0;
+  while (sg < nseg) : (sg += 1) {
+    const pj = if (np == 1) 0 else sg;
+    const lo = @as(u32, sg) * len;
+    if (!wide(wa)) {
+      // a narrow segment whole
+      const at = @as(u16, lo);
+      const L = @as(u16, len);
+      var j: u16 = 0;
+      if (sub == 0) {
+        const kr = is[SL + pj];
+        const k = if (!ub and (kr >> 31) != 0) 0 else if (kr > len) len else kr;
+        while (j < L) : (j += 1) {
+          const x = fs[at + j];
+          var gt: u32 = 0;
+          var l: u16 = 0;
+          while (l < L) : (l += 1) { if (fs[at + l] > x) { gt += 1; } }
+          tk[j] = if (x == x and gt < k) 1 else 0;
+        }
+      } else if (sub == 2) {
+        while (j < L) : (j += 1) { tk[j] = if (fs[at + j] >= fs[SL + pj]) 1 else 0; }
+      } else {
+        const p = fs[SL + pj];
+        while (j < L) : (j += 1) { tk[j] = 2; }
+        var excl: f32 = 0.0;
+        var step: u16 = 0;
+        while (step < L) : (step += 1) {
+          var b: u16 = L;
+          var l: u16 = 0;
+          while (l < L) : (l += 1) {
+            if (tk[l] == 2 and (b == L or before(fs[at + l], @as(u32, l), fs[at + b], @as(u32, b)))) { b = l; }
+          }
+          tk[b] = if (excl < p) 1 else 0;
+          excl += fs[at + b];
+        }
+      }
+      j = 0;
+      while (j < L) : (j += 1) { is[at + j] = tk[j]; }
+    } else {
+      slo = lo;
+      shi = lo + len;
+      // (each lane's order key once, its top 16 bits: a bf16's whole, an f32's at a bf16's grain,
+      // its ties kept whole; 0: NaN or not this segment's)
+      i = 0;
+      if (sub != 2 and live > 0 and base >= slo and base + @as(u32, live) <= shi and finite(live)) {
+        // (every lane in the segment, none NaN or infinite: by 16-bit DSDs on the words' halves,
+        // h ^ (h <s 0 ? 0xffff : 0x8000) into the low half, the high half 0)
+        const x16 = @ptrcast([*]u16, &fs);
+        const k16 = @ptrcast([*]u16, &sx);
+        @sar16(h16(k16, 0, live), h16(x16, 1, live), 15);
+        @or16(h16(k16, 0, live), h16(k16, 0, live), @as(u16, 0x8000));
+        @xor16(h16(k16, 0, live), h16(k16, 0, live), h16(x16, 1, live));
+        @mov16(h16(k16, 1, live), @as(u16, 0));
+      } else if (sub != 2) {
+        while (i < live) : (i += 1) {
+          const g = base + @as(u32, i);
+          const x = fs[i];
+          const h = @as(u16, @bitcast(u32, x) >> 16);
+          sx[i] = if (x == x and g >= slo and g < shi) @as(u32, if ((h & 0x8000) != 0) ~h else h | 0x8000) else 0;
+        }
+      }
+      var t: u32 = NONE;
+      var all = false;
+      var k: u32 = 0;
+      if (sub == 0) {
+        const kr = is[SL + pj];
+        k = if (!ub and (kr >> 31) != 0) 0 else if (kr > len) len else kr;
+        if (k > 0) {
+          // (counted as a mass of ones)
+          if (live > 0) { @fmovs(fd(@ptrcast([*]f32, &fs), live), 1.0); }
+          t = select16(@as(f32, k), 2);
+          if (t == NONE) { t = 1; }   // (fewer lanes than k: every live lane)
+        }
+      } else if (sub == 1 or sub == 3) {
+        const p = fs[SL + pj];
+        if (p == p) {
+          if (sub == 3) {
+            // (RELMASS: the row's sum as RED SUM's, its lanes halved down by DSDs, in c's lanes)
+            const c0 = @ptrcast([*]f32, &fs[2 * SL]);
+            if (live > 0) { @fmovs(fd(c0, live), fd(@ptrcast([*]f32, &fs), live)); }
+            rsum = halfsum(c0, live);
+            relp = true;
+          }
+          // (the boundary value's ties kept whole, as a rank cut keeps them)
+          if (PIV_APPROX and nonneg) {
+            t = select16(p, 1);
+            if (t != NONE) { t = if (t == 0) 1 else 0x8000 | ((2 * t + 783) << 4); }
+          } else {
+            t = select16(p, 2);
+          }
+          relp = false;
+          if (t == NONE) { all = true; }
+        }
+      }
+      if (nseg == 1 and sub != 2) {
+        // (one segment: each lane's key against one threshold, straight into is)
+        const thr: u32 = if (sub == 0) (if (k > 0) t else NONE) else (if (all) 1 else t);
+        // (key >= thr by 16-bit DSDs: key 2a + p, thr 2b + q, so key >= thr as a + q p - b - q >= 0;
+        // the sign bit, flipped, into the low half, the high half 0; a dead lane 0)
+        @fmovs(fd(@ptrcast([*]f32, &is), VR), 0.0);
+        if (thr <= 0xffff and live > 0) {
+          const q = @as(u16, thr & 1);
+          const nb = @as(u16, (0x10000 - ((thr >> 1) + @as(u32, q))) & 0xffff);
+          const k16 = @ptrcast([*]u16, &sx);
+          const o16 = @ptrcast([*]u16, &is);
+          const lo = h16(o16, 0, live);
+          const hi = h16(o16, 1, live);
+          const kd = h16(k16, 0, live);
+          @slr16(lo, kd, 1);
+          if (q == 1) {
+            @and16(hi, kd, @as(u16, 1));
+            @add16(lo, lo, hi);
+            @mov16(hi, @as(u16, 0));
+          }
+          @add16(lo, lo, nb);
+          @slr16(lo, lo, 15);
+          @xor16(lo, lo, @as(u16, 1));
+        }
+        return;
+      }
+      i = 0;
+      while (i < live) : (i += 1) {
+        const g = base + @as(u32, i);
+        if (g >= slo and g < shi) {
+          const kx = sx[i] & 0xffff;
+          tk[i] = if (if (sub == 2) fs[i] >= fs[SL + pj] else if (sub == 0) (kx != 0 and k > 0 and kx >= t)
+            else (kx != 0 and (all or kx >= t))) 1 else 0;
+        }
+      }
+    }
+  }
+  if (wide(wa)) { i = 0; while (i < VR) : (i += 1) { is[i] = if (i < live) tk[i] else 0; } }
+}
+
+// GARG: per segment, the argmax of keep b ? a c + gumbel(state imm) : -inf
+noinline fn op_garg() void {
+  var i: u16 = 0;
+  const ws = rw(imm);
+  const seed = vmm.seed32(ld(ws, 0), ld(ws, 1));
+  const nseg = lanes(wd);
+  if (wide(wa) and nseg == 1) { is[0] = argmax_fold(true, fs[2 * SL], seed); }
+  else {
+    const m = own(wa);
+    i = 0;
+    while (i < m) : (i += 1) {
+      fs[i] = if (fs[SL + i] != 0.0) fs[i] * fs[2 * SL] + vmm.noise32(seed, gid(wa, i)) else NEG_INF;
+    }
+    seg_argmax(wa, total(wa) / @as(u32, nseg), nseg, false);
+  }
+}
+
+// SCAT: a with b's rows (imm lanes each) set to / plus c's
+noinline fn op_scat() void {
+  var i: u16 = 0;
+  const rest = if (imm == 0) 1 else imm;
+  const nd = own(wd);
+  i = 0;
+  while (i < lanes(wd)) : (i += 1) { st(wd, i, ld(wa, i)); }
+  const lo = if (wide(wd)) base else 0;
+  const rows_d = total(wd) / rest;
+  const one = total(wc) == 1 and total(wb) * rest != 1;
+  const add = sub == 0;
+  var q: u32 = 0;
+  // narrow b and c: once, whole; else every row's lanes of the wide ones cast, in order
+  const passes = if (!wide(wb) and !wide(wc)) 1 else nrows;
+  while (q < passes) : (q += 1) {
+    const cast = wide(wb) or wide(wc);
+    if (cast) { cast_row(q, if (wide(wb)) wb else wc, wc, wide(wb) and wide(wc)); }
+    // the source lanes: b's (each its rest lanes of c), or a wide c's
+    const n0: u32 = if (!cast) total(wb) * rest else @as(u32, VR);
+    var j: u32 = 0;
+    while (j < n0) : (j += 1) {
+      const g = if (cast) q * @as(u32, VR) + j else j;
+      if (g < (if (wide(wb)) width else total(wb) * rest)) {
+        const kk = if (wide(wb)) g else g / rest;
+        const r = if (wide(wb)) 0 else g % rest;
+        var id = if (wide(wb)) xb[@as(u16, j)] else getx(wb, @as(u16, kk));
+        if (wide(wb) and !ub and (id >> 31) != 0) { id = NONE; }
+        const vb = if (wide(wc)) xb[@as(u16, if (wide(wb)) @as(u32, VR) + j else j)] else ld(wc, if (one) 0 else @as(u16, kk * rest + r));
+        if (id != NONE and id < rows_d) {
+          const t = id * rest + r;
+          if (t >= lo and t - lo < @as(u32, nd)) {
+            const jj = @as(u16, t - lo);
+            const vf = if (isf(wc)) @bitcast(f32, vb) else if (isu(wc)) @as(f32, vb) else (if (ty(wc) == T_BOOL) (if (vb != 0) 1.0 else 0.0) else @as(f32, @bitcast(i32, vb)));
+            if (isf(wd)) { putf(wd, jj, (if (add) @bitcast(f32, ld(wd, jj)) else 0.0) + vf); }
+            else if (ty(wd) == T_BOOL) { st(wd, jj, if (add) (if (ld(wd, jj) + vb != 0) 1 else 0) else (if (vb != 0) 1 else 0)); }
+            else { st(wd, jj, (if (add) ld(wd, jj) else 0) + (if (isf(wc)) f2i32(vf) else vb)); }
+          }
+        }
+      }
+    }
+  }
+}
+
+// IOTA
+noinline fn op_iota() void {
+  var i: u16 = 0;
+  i = 0;
+  while (i < dn) : (i += 1) { st(wd, i, gid(wd, i)); }
+}
+
+// SCAN: the running sum / product of each imm-lane segment
+noinline fn op_scan() void {
+  var i: u16 = 0;
+  const len = imm;
+  const prod = sub == 1;
+  const fa = isf(wa);
+  const m = own(wa);
+  // the row's own runs, each from its segment's first lane here
+  var accf: f32 = 0.0;
+  var acci: u32 = 0;
+  i = 0;
+  while (i < m) : (i += 1) {
+    const g = gid(wa, i);
+    if (i == 0 or g % len == 0) { accf = if (prod) 1.0 else 0.0; acci = if (prod) 1 else 0; }
+    const x = getf(wa, i);
+    const y = geti(wa, i);
+    accf = if (prod) accf * x else accf + x;
+    acci = if (prod) acci * y else acci + y;
+    fs[i] = accf;
+    is[i] = acci;
+  }
+  // a segment a row starts inside: the runs of the rows from its first's, in order
+  if (wide(wa) and @as(u32, VR) % len != 0) {
+    const s0 = base / len;
+    const q0 = (s0 * len) / @as(u32, VR);
+    var cf: f32 = if (prod) 1.0 else 0.0;
+    var ci: u32 = if (prod) 1 else 0;
+    var c0: u32 = 0;
+    while (c0 < nrows) : (c0 += 85) {
+      const cn: u16 = if (nrows - c0 < 85) @as(u16, nrows - c0) else 85;
+      var j: u16 = 0;
+      while (j < cn) : (j += 1) {
+        xb[j] = if (c0 + @as(u32, j) == row and m > 0) (if (fa) @bitcast(u32, fs[m - 1]) else is[m - 1]) else 0;
+      }
+      isum(cn);
+      j = 0;
+      while (j < cn) : (j += 1) {
+        const q = c0 + @as(u32, j);
+        if (q >= q0 and q < row) {
+          const v = @bitcast(f32, xb[j]);
+          cf = if (prod) cf * v else cf + v;
+          ci = if (prod) ci * xb[j] else ci + xb[j];
+        }
+      }
+    }
+    if (base % len != 0) {
+      i = 0;
+      while (i < m) : (i += 1) {
+        if ((base + @as(u32, i)) / len == s0) {
+          fs[i] = if (prod) cf * fs[i] else cf + fs[i];
+          is[i] = if (prod) ci * is[i] else ci + is[i];
+        }
+      }
+    }
+  }
+  i = 0;
+  while (i < lanes(wd)) : (i += 1) { if (fa) { putf(wd, i, if (i < m) fs[i] else 0.0); } else { st(wd, i, if (i < m) is[i] else 0); } }
+}
+
+// SORT: each c-lane segment's imm largest, values (sub 0) or ids
+noinline fn op_sort() void {
+  var i: u16 = 0;
+  const L = vcode[pc + 4];
+  const k = imm;
+  const nseg = @as(u16, total(wa) / L);
+  const m = own(wa);
+  i = 0;
+  while (i < m) : (i += 1) { fs[i] = getf(wa, i); tk[i] = 0; }
+  if (!wide(wa)) {
+    var sg: u16 = 0;
+    while (sg < nseg) : (sg += 1) {
+      const at = sg * @as(u16, L);
+      var j: u16 = 0;
+      while (j < @as(u16, k)) : (j += 1) {
+        var b: u16 = 0xffff;
+        var l: u16 = 0;
+        while (l < @as(u16, L)) : (l += 1) {
+          if (tk[at + l] == 0 and (b == 0xffff or before(fs[at + l], @as(u32, l), fs[at + b], @as(u32, b)))) { b = l; }
+        }
+        tk[at + b] = 1;
+        const o = sg * @as(u16, k) + j;
+        if (sub == 0) { st(wd, o, @bitcast(u32, fs[at + b])); } else { st(wd, o, @as(u32, b)); }
+      }
+    }
+  } else if (!wide(wd)) {
+    // a narrow d: each place's (value, id) by the column's best, the taken lanes out (a NaN
+    // as -inf after every real one: its id past the row's)
+    var sg: u16 = 0;
+    while (sg < nseg) : (sg += 1) {
+      var j: u16 = 0;
+      while (j < @as(u16, k)) : (j += 1) {
+        var bv: f32 = NEG_INF;
+        var bi: f32 = 3.0e38;
+        i = 0;
+        while (i < live) : (i += 1) {
+          const g = base + @as(u32, i);
+          if (tk[i] == 0 and g / L == @as(u32, sg)) {
+            const x = fs[i];
+            const v = if (x == x) x else NEG_INF;
+            const id = @as(f32, if (x == x) g else g + width);
+            if (v > bv or (v == bv and id < bi)) { bv = v; bi = id; }
+          }
+        }
+        pv[0] = bv;
+        pv[1] = bi;
+        fpair(&pv);
+        var g = @as(u32, pv[1]);
+        const nan = g >= width;
+        if (nan) { g -= width; }
+        if (g >= base and g - base < @as(u32, live)) { tk[@as(u16, g - base)] = 1; }
+        const o = sg * @as(u16, k) + j;
+        if (sub == 0) { st(wd, o, @bitcast(u32, if (nan) QNAN else pv[0])); } else { st(wd, o, g - @as(u32, sg) * L); }
+      }
+    }
+  } else {
+    // a wide d: each lane's place in its segment (the lanes before it, every row's cast),
+    // then each place's lane by every row's places cast
+    i = 0;
+    while (i < VR) : (i += 1) { sx[i] = 0; }
+    var q: u32 = 0;
+    while (q < nrows) : (q += 1) {
+      cast_row(q, wa, wa, false);
+      i = 0;
+      while (i < m) : (i += 1) {
+        const g = base + @as(u32, i);
+        var j: u16 = 0;
+        while (j < VR) : (j += 1) {
+          const h2 = q * @as(u32, VR) + @as(u32, j);
+          if (h2 < width and h2 / L == g / L and before(@bitcast(f32, xb[j]), h2, fs[i], g)) { sx[i] += 1; }
+        }
+      }
+    }
+    i = 0;
+    while (i < m) : (i += 1) { tk[i] = (base + @as(u32, i)) / L * L + sx[i]; }
+    q = 0;
+    while (q < nrows) : (q += 1) {
+      const mine = q == row;
+      var j: u16 = 0;
+      while (j < VR) : (j += 1) {
+        const ok = mine and j < live;
+        xb[j] = if (ok) tk[j] else 0;
+        xb[VR + j] = if (ok) @bitcast(u32, fs[j]) else 0;
+      }
+      isum(2 * VR);
+      j = 0;
+      while (j < VR) : (j += 1) {
+        const h2 = q * @as(u32, VR) + @as(u32, j);
+        const at = xb[j];
+        if (h2 < width and at >= base and at - base < @as(u32, live)) {
+          st(wd, @as(u16, at - base), if (sub == 0) xb[VR + j] else h2 - h2 / L * L);
+        }
+      }
+    }
+  }
+}
+
+// XPOSE, BCAST, GATH
+noinline fn op_shape() void {
+  var i: u16 = 0;
+  gather();
+}
+
+// MATMUL: a (m by imm) times b (imm by dn)
+noinline fn op_matmul() void {
+  var i: u16 = 0;
+  const k = imm;
+  const mm = total(wa) / k;
+  const nn = total(wb) / k;
+  if (wide(wd)) {
+    i = 0;
+    while (i < live) : (i += 1) {
+      const o = base + @as(u32, i);
+      const r = o / nn;
+      const c = o % nn;
+      var acc: f32 = 0.0;
+      var l: u32 = 0;
+      while (l < k) : (l += 1) {
+        const x = getf(wa, @as(u16, r * k + l));
+        if (x != 0.0) { acc += x * getf(wb, @as(u16, l * nn + c)); }
+      }
+      putf(wd, i, acc);
+    }
+  } else {
+    const mn = @as(u16, mm * nn);
+    var j: u16 = 0;
+    while (j < mn) : (j += 1) { xf[j] = 0.0; }
+    if (!wide(wa) and !wide(wb)) {
+      var r: u32 = 0;
+      while (r < mm) : (r += 1) {
+        var l: u32 = 0;
+        while (l < k) : (l += 1) {
+          const x = getf(wa, @as(u16, r * k + l));
+          if (x != 0.0) {
+            var c: u32 = 0;
+            while (c < nn) : (c += 1) { xf[@as(u16, r * nn + c)] += x * getf(wb, @as(u16, l * nn + c)); }
+          }
+        }
+      }
+    } else if (wide(wa) and !wide(wb)) {
+      i = 0;
+      while (i < live) : (i += 1) {
+        const g = base + @as(u32, i);
+        const x = getf(wa, i);
+        if (x != 0.0) {
+          var c: u32 = 0;
+          while (c < nn) : (c += 1) { xf[@as(u16, (g / k) * nn + c)] += x * getf(wb, @as(u16, (g % k) * nn + c)); }
+        }
+      }
+      ffold(mn, false);
+    } else if (!wide(wa)) {
+      i = 0;
+      while (i < live) : (i += 1) {
+        const g = base + @as(u32, i);
+        const y = getf(wb, i);
+        var r: u32 = 0;
+        while (r < mm) : (r += 1) {
+          const x = getf(wa, @as(u16, r * k + g / nn));
+          if (x != 0.0) { xf[@as(u16, r * nn + g % nn)] += x * y; }
+        }
+      }
+      ffold(mn, false);
+    } else {
+      // both wide: b's rows cast, each against this row's lanes of a
+      var q: u32 = 0;
+      while (q < nrows) : (q += 1) {
+        cast_row(q, wb, wb, false);
+        var jj: u16 = 0;
+        while (jj < VR) : (jj += 1) {
+          const h2 = q * @as(u32, VR) + @as(u32, jj);
+          if (h2 < width) {
+            const y = if (isf(wb)) @bitcast(f32, xb[jj]) else @as(f32, xb[jj]);
+            const l = h2 / nn;
+            const c = h2 % nn;
+            var r: u32 = 0;
+            while (r < mm) : (r += 1) {
+              const ga = r * k + l;
+              if (ga >= base and ga - base < @as(u32, live)) {
+                const x = getf(wa, @as(u16, ga - base));
+                if (x != 0.0) { xf[@as(u16, r * nn + c)] += x * y; }
+              }
+            }
+          }
+        }
+      }
+      ffold(mn, false);
+    }
+    j = 0;
+    while (j < mn) : (j += 1) { putf(wd, j, xf[j]); }
+  }
+}
+
+// MASKW: a's lane j of each imm-lane row -inf where b's bit j is 0
+noinline fn op_maskw() void {
+  var i: u16 = 0;
+  const nl = imm;
+  const m = own(wa);
+  i = 0;
+  while (i < m) : (i += 1) {
+    const c = gid(wa, i) % nl;
+    const wi = c >> 5;
+    var bits: u32 = 0;
+    if (pk(wb)) { bits = ld(wb, @as(u16, wi - base / 32)); }
+    else if (wi < total(wb)) { bits = ld(wb, @as(u16, wi)); }
+    st(wd, i, if (((bits >> (c & 31)) & 1) != 0) ld(wa, i) else @bitcast(u32, NEG_INF));
+  }
+}
+
+// WMASK: per position in a, imm keys (b the window, c the sink)
+noinline fn op_wmask() void {
+  var i: u16 = 0;
+  const nl = imm;
+  const win = vcode[pc + 3];
+  const sink = vcode[pc + 4];
+  const m = own(wd);
+  i = 0;
+  while (i < m) : (i += 1) {
+    const o = gid(wd, i);
+    const kk = o % nl;
+    const pos = if (wide(wa)) ld(wa, i) else ld(wa, @as(u16, o / nl));
+    const reach = kk + win;
+    const near = reach < kk or reach > pos;   // (saturating)
+    st(wd, i, if (kk <= pos and (if (sub == 0) true else if (sub == 1) near else (kk < sink or near))) 1 else 0);
+  }
+}
+
+// RNG: imm lanes of noise, keyed by the state a or by stream c
+noinline fn op_rng() void {
+  var i: u16 = 0;
+  const kind = sub & 7;
+  const seed = if ((sub & 8) != 0) vmm.seed32(0, vcode[pc + 4]) else vmm.seed32(ld(wa, 0), ld(wa, 1));
+  const m = own(wd);
+  i = 0;
+  while (i < m) : (i += 1) {
+    const id = gid(wd, i);
+    putf(wd, i, if (kind == 0) vmm.uniform32(seed, id) else if (kind == 1) vmm.noise32(seed, id) else vmm.normal32(seed, id));
+  }
+}
+
+// Runs seat `s`'s program over the row whose first id is `row_base` (`logits` its VR lanes) of a
+// vocabulary `vocab` wide: the token.
+var base_was: u32 = 0xffffffff;
+var vocab_was: u32 = 0;
+fn run(s: u16, logits: [*]f32, row_base: u32, vocab: u32) u32 {
+  seat = s;
+  base = row_base;
+  width = vocab;
+  // (the row and the rows' count: divided once, a PE's base and the vocabulary fixed)
+  if (row_base != base_was or vocab != vocab_was) {
+    row = row_base / @as(u32, VR);
+    nrows = (vocab + @as(u32, VR) - 1) / @as(u32, VR);
+    base_was = row_base;
+    vocab_was = vocab;
+  }
+  live = if (row_base >= vocab) 0 else (if (vocab - row_base < @as(u32, VR)) @as(u16, vocab - row_base) else VR);
+  const e = 6 * s;
+  pc = @as(u16, vprog[e]);
+  const end = pc + 6 * @as(u16, vprog[e + 1]);
+  rt0 = @as(u16, vprog[e + 2]);
+  st0 = @as(u16, vprog[e + 3]);
+  ax0 = @as(u16, vprog[e + 5]);
+  const r0 = rw(0);
+  var i: u16 = 0;
+  if (dist(r0)) { @fmovs(fd(@ptrcast([*]f32, &wv[off(r0) * VR]), VR), fd(logits, VR)); }
+  else { while (i < VR) : (i += 1) { st(r0, i, @bitcast(u32, logits[i])); } }
+  while (pc < end) : (pc += 6) {
+    const h = vcode[pc];
+    op = h & 0xff;
+    sub = (h >> 8) & 0xff;
+    wd = rw(vcode[pc + 1]);
+    dn = lanes(wd);
+    // the operands each op reads (GARG: its keep b and scale c; PIV a's lanes and its payloads;
+    // RED a's own lanes)
+    const so = sock(op);
+    if (FAM != 0 and op == 2 and FAM != 1) { continue; }   // (a STORE: socket 0's banks)
+    // (bit 24: no other socket reads the result (vm/device.rs LOCAL): neither taken nor sent)
+    const lone = (h >> 24) & 1 != 0;
+    if (FAM != 0 and so != 3 and so != FAM - 1) {
+      if (lone) { continue; }
+      const next = so == (FAM % 3);
+      if (dist(wd)) { pair.take(next, @ptrcast([*]u32, &wv[off(wd) * VR]), VR); } else { pair.take(next, @ptrcast([*]u32, &nv[off(wd)]), dn); }
+      continue;
+    }
+    // (the operands: only where this socket runs the op)
+    wa = rw(vcode[pc + 2]);
+    wb = rw(vcode[pc + 3]);
+    wc = rw(vcode[pc + 4]);
+    imm = vcode[pc + 5];
+    ua = isu(wa);
+    ub = isu(wb);
+    if (op >= 4 and op <= 11) {
+      const m = if (op == 9 or op == 10 or op == 11) lanes(wa) else dn;
+      const nb: u16 = if (op == 9 or op == 4 or (op == 7 and sub == 2)) 0 else if (op == 10) lanes(wb) else m;
+      const nc: u16 = if (op == 8) dn else if (op == 11) 1 else 0;
+      fetch(wa, 0, m);
+      fetch(wb, SL, nb);
+      fetch(wc, 2 * SL, nc);
+    }
+    fl = false;   // the result in fs, else is
+    if (S0 and (op == 1)) { op_load(); }
+    else if (S0 and (op == 2)) { op_store(); }
+    else if ((op == 3)) { op_konst(); }
+    else if (S0 and (op == 4)) { op_map(); }
+    else if (S0 and (op == 5 or op == 6)) { op_bin(); }
+    else if (S0 and (op == 7)) { op_logic(); }
+    else if (S0 and (op == 8)) { op_sel(); }
+    else if (S1 and (op == 9)) { op_red(); }
+    else if (S2 and (op == 10)) { nonneg = (h >> 25) & 1 != 0; op_piv(); }
+    else if (S1 and (op == 11)) { op_garg(); }
+    else if (S2 and (op == 12)) { op_scat(); }
+    else if ((op == 13)) { op_iota(); }
+    else if (S2 and (op == 14)) { op_scan(); }
+    else if (S2 and (op == 15)) { op_sort(); }
+    else if (S1 and (op == 16 or op == 17 or op == 19)) { op_shape(); }
+    else if (S2 and (op == 18)) { op_matmul(); }
+    else if (S0 and (op == 20)) { op_maskw(); }
+    else if (S0 and (op == 21)) { op_wmask(); }
+    else if (S1 and (op == 22)) { op_rng(); }
+    // the result, by d's type
+    if (op >= 4 and op <= 11 and fl and ty(wd) == T_F32 and dist(wd)) {
+      @fmovs(fd(@ptrcast([*]f32, &wv[off(wd) * VR]), dn), fd(@ptrcast([*]f32, &fs), dn));
+    } else if (op >= 4 and op <= 11 and fl and ty(wd) == T_BF16 and dist(wd)) {
+      // (rounded to bf16 by DSDs over the words' 16-bit halves: hi + (lo >> 15), lo 0; half up, not
+      // to even, and a NaN's high half may carry over: a near-tie's difference)
+      const src = @ptrcast([*]u16, &fs);
+      const dst = @ptrcast([*]u16, &wv[off(wd) * VR]);
+      @slr16(h16(dst, 0, dn), h16(src, 0, dn), 15);
+      @add16(h16(dst, 1, dn), h16(src, 1, dn), h16(dst, 0, dn));
+      @mov16(h16(dst, 0, dn), @as(u16, 0));
+    } else if (op >= 4 and op <= 11 and !fl and dist(wd) and !isf(wd)) {
+      // (an integer or bool wide result, inline)
+      const b0 = off(wd) * VR;
+      const bo = ty(wd) == T_BOOL;
+      i = 0;
+      if (!bo or op == 10 or op == 6) {
+        // (an integer's words, or PIV's keeps or a compare's (0 or 1): moved whole by a DSD)
+        if (dn > 0) { @mov32(fd(@ptrcast([*]f32, &wv[b0]), dn), fd(@ptrcast([*]f32, &is), dn)); }
+      } else {
+        while (i < dn) : (i += 1) { const v = is[i]; wv[b0 + i] = if (v != 0) 1 else 0; }
+      }
+    } else if (op >= 4 and op <= 11) {
+      const t = ty(wd);
+      i = 0;
+      while (i < dn) : (i += 1) {
+        if (t == T_F32 or t == T_BF16) {
+          var x = if (fl) fs[i] else if (ua or op == 9 or op == 11) @as(f32, is[i]) else @as(f32, @bitcast(i32, is[i]));
+          if (t == T_BF16) { x = rbf16(x); }
+          st(wd, i, @bitcast(u32, x));
+        } else if (t == T_BOOL) {
+          st(wd, i, if ((if (fl) fs[i] != 0.0 else is[i] != 0)) 1 else 0);
+        } else {
+          st(wd, i, if (fl) f2i32(fs[i]) else is[i]);
+        }
+      }
+    }
+    if (FAM != 0 and so != 3 and op != 2 and !lone) {
+      if (dist(wd)) { pair.send(@ptrcast([*]u32, &wv[off(wd) * VR]), VR); } else { pair.send(@ptrcast([*]u32, &nv[off(wd)]), dn); }
+    }
+  }
+  return geti(rw(vprog[e + 4]), 0);
+}

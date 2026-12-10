@@ -1,7 +1,7 @@
 pub mod format;
 mod int4;
 
-use crate::{Dtype, Platform, Shard, Weight};
+use crate::{Dtype, Platform, Split, Weight};
 use checkpoint::contract::{Expr, ModelContract, Scales, TensorContract, TensorType};
 use checkpoint::types::{
     Axis, DType, Encoding, QuantGranularity, QuantScheme, QuantSpec, RepackLayout, ScaleForm,
@@ -223,6 +223,23 @@ impl<'a> Builder<'a> {
         if recorded(|| format!("read_own {w:?}")) {
             return Ok(());
         }
+        if matches!(w.dtype, Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8) {
+            // Block-fp8's codes and exponents are raw planes of their own,
+            // each claimed whole as the artifact holds it (as the release's
+            // own reading states them: a rank's band is cut at load).
+            for plane in w.planes() {
+                let claim = Claim {
+                    name: format!("{}{}", w.name, plane.suffix),
+                    shape: plane.shape.iter().map(|&d| d as i64).collect(),
+                    bands: None,
+                    encoding: encoding(plane.dtype),
+                    scales: None,
+                };
+                let read = resolve(self.src, claim)?;
+                self.tensors.extend(read);
+            }
+            return Ok(());
+        }
         let read = resolve(self.src, claim(w, self.tp))?;
         self.tensors.extend(read);
         Ok(())
@@ -302,6 +319,28 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Returns `true` when `src` holds a pre-plane-rename counterpart for `missing`
+/// (e.g. `layers.0.attn_norm` instead of `layers.0.attn_norm.w`), indicating
+/// an artifact imported with an older package layout.
+#[must_use]
+pub fn is_older_layout_plane(src: &ztensor::Source, missing: &str) -> bool {
+    if let Some((stem, leaf)) = missing.rsplit_once('.')
+        && matches!(leaf, "w" | "b")
+        && src.get(stem).is_some()
+    {
+        return true;
+    }
+    const OLD_PLANES: &[&str] = &[
+        "layers.0.attn_norm",
+        "layers.0.mixer_norm",
+        "layers.0.ffn_norm",
+        "layers.0.mlp_norm",
+        "final_norm",
+        "norm",
+    ];
+    OLD_PLANES.iter().any(|old| src.get(old).is_some())
+}
+
 pub fn own_contract(
     src: &ztensor::Source,
     params: &[crate::Param],
@@ -322,7 +361,7 @@ pub fn own_contract(
         .collect();
     let mut b = Builder::new(src, tp, platform);
     for param in params {
-        if param.source != crate::ParamSource::Checkpoint || companions.contains(&param.name) {
+        if companions.contains(&param.name) {
             continue;
         }
         let before = b.tensors.len();
@@ -955,6 +994,56 @@ fn stored_raw(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     ))
 }
 
+/// Whether `name` holds e4m3 codes beside the block exponents (or factors)
+/// a cast straight from it reads them through: DeepSeek's `{stem}.scale`
+/// (e8m0), or a `{name}_scale_inv` beside.
+fn stored_fp8_scaled(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
+    if stored_encoding(src, name)? != Encoding::Raw(DType::E4m3) {
+        return Ok(false);
+    }
+    let inv = src.get(&format!("{name}_scale_inv")).is_some_and(|_| {
+        stored_encoding(src, &format!("{name}_scale_inv")).ok() != Some(Encoding::Raw(DType::U8))
+    });
+    let scale = name.strip_suffix(".weight").is_some_and(|stem| {
+        stored_encoding(src, &format!("{stem}.scale")).ok() == Some(Encoding::Raw(DType::E8m0))
+    });
+    Ok(inv || scale)
+}
+
+/// `w`, a quantized weight read from block-scaled fp8 legs `parts`: each leg
+/// cast straight from the checkpoint to bf16 (the cast reads its block
+/// exponents), in a tensor of its own, the legs joined along their rows and
+/// encoded once to `w`'s grouping.
+fn fp8_widened_encoded(w: &Weight, parts: &[String]) -> Result<Vec<TensorContract>, Error> {
+    let bf16 = encoding(Dtype::Bf16);
+    let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
+    let mut tensors = Vec::with_capacity(parts.len() + 1);
+    let mut legs = Vec::with_capacity(parts.len());
+    for (at, part) in parts.iter().enumerate() {
+        let leg = format!("{}.bf16.{at}", w.name);
+        tensors.push(
+            TensorContract::inferred(
+                leg.clone(),
+                Expr::src(part.clone()).cast(bf16.clone()),
+                bf16.clone(),
+            )
+            .internal(),
+        );
+        legs.push(Expr::out(leg));
+    }
+    let values = if legs.len() == 1 {
+        legs.pop().expect("one leg")
+    } else {
+        Expr::concat(axis, legs)
+    };
+    tensors.push(TensorContract::inferred(
+        w.name.clone(),
+        values.cast(grouped(w)),
+        grouped(w),
+    ));
+    Ok(tensors)
+}
+
 fn stored_block(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     Ok(match stored_encoding(src, name)? {
         Encoding::Quant(spec) => spec.scheme.is_self_contained(),
@@ -1002,9 +1091,42 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
         Ok::<bool, Error>(all && stored_block(src, part)? && stored_encoding(src, part)? != want)
     })?;
     if !blocks || !matches!(want, Encoding::Quant(_)) {
-        return Ok(vec![declare(src, w, expr)?]);
+        let mut out = Vec::new();
+        let mut contract = declare(src, w, expr)?;
+        contract.expr = hoist_repacks(w, &contract.encoding, contract.expr, &mut out);
+        out.push(contract);
+        return Ok(out);
     }
     reencoded_from_block(src, w, expr)
+}
+
+/// Hoists `Expr::Repack` nodes into internal tensors whenever they are not
+/// already the outermost expression of `contract`: `checkpoint::plan` executes
+/// `Repack` as a kernel step and cannot lower a nested `Repack` inside
+/// `Concat`, `Transmute`, `Slice`, or `Cast`.
+fn hoist_repacks(
+    w: &Weight,
+    want: &Encoding,
+    expr: Expr,
+    tensors: &mut Vec<TensorContract>,
+) -> Expr {
+    if matches!(&expr, Expr::Repack { to, .. } if &to.encoding == want) {
+        return expr;
+    }
+    let mut repacked = 0usize;
+    rebuilt(expr, &mut |node| match node {
+        repack @ Expr::Repack { .. } => {
+            let Expr::Repack { ref to, .. } = repack else {
+                unreachable!()
+            };
+            let name = format!("{}.repack{repacked}", w.name);
+            repacked += 1;
+            let enc = to.encoding.clone();
+            tensors.push(TensorContract::inferred(name.clone(), repack, enc).internal());
+            Expr::out(name)
+        }
+        other => other,
+    })
 }
 
 /// `expr` with each checkpoint tensor it reads replaced by that tensor
@@ -1166,6 +1288,14 @@ fn planes(
     if matches!(encoding(w.dtype), Encoding::Raw(_)) && stored_mlx_codes(src, &from)? {
         return affine_decoded(src, w, from);
     }
+    if stored_fp8_scaled(src, &from)? && matches!(encoding(w.dtype), Encoding::Quant(_)) {
+        let from = std::slice::from_ref(&from);
+        if placed_road_covers(w) {
+            return placed_from_encode(w, |canon| fp8_widened_encoded(canon, from));
+        }
+        placed_wants_its_own_order(w, "block-scaled fp8 codes")?;
+        return fp8_widened_encoded(w, from);
+    }
     match w.dtype {
         Dtype::U4g64tiled => tiled_planes(src, w, vec![from]),
         Dtype::U4g64
@@ -1221,6 +1351,16 @@ fn planes_fused(
         }
         placed_wants_its_own_order(w, "self-contained blocks to fuse")?;
         return reencoded_from_block(src, w, legs(w));
+    }
+    if parts.iter().try_fold(true, |all, part| {
+        Ok::<bool, Error>(all && stored_fp8_scaled(src, part)?)
+    })? && matches!(encoding(w.dtype), Encoding::Quant(_))
+    {
+        if placed_road_covers(w) {
+            return placed_from_encode(w, |canon| fp8_widened_encoded(canon, &parts));
+        }
+        placed_wants_its_own_order(w, "block-scaled fp8 codes to fuse")?;
+        return fp8_widened_encoded(w, &parts);
     }
     match w.dtype {
         Dtype::U4g64tiled => tiled_planes(src, w, parts),
@@ -2436,8 +2576,8 @@ fn banding(w: &Weight, tp: u32) -> Option<Bands> {
     match &w.shard {
         // A weight whose cut was left to the compiler and reaches the
         // import without one is read whole, as one stated whole is.
-        Shard::Replicated | Shard::Inferred => None,
-        Shard::Cut {
+        Split::Replicated | Split::Inferred => None,
+        Split::Cut {
             axis,
             segments,
             heads,
@@ -2458,7 +2598,7 @@ fn banding(w: &Weight, tp: u32) -> Option<Bands> {
 /// The ways `tp` ranks cut a segment of `heads` heads.
 fn cut_parts(w: &Weight, heads: Option<u64>, tp: u32) -> u32 {
     let parts =
-        Shard::parts(heads, u64::from(tp)).unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
+        Split::parts(heads, u64::from(tp)).unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
     u32::try_from(parts).expect("no more parts than ranks")
 }
 
@@ -2577,8 +2717,8 @@ fn whole(w: &Weight, tp: u32) -> Vec<i64> {
     if let Some((axis, bands)) = banding(w, tp) {
         let at = axis as usize;
         let seams: u64 = match &w.shard {
-            Shard::Cut { segments, .. } => segments.iter().sum(),
-            Shard::Replicated | Shard::Inferred => unreachable!("a band is a cut's"),
+            Split::Cut { segments, .. } => segments.iter().sum(),
+            Split::Replicated | Split::Inferred => unreachable!("a band is a cut's"),
         };
         let dim = dims
             .get_mut(at)
@@ -2682,8 +2822,8 @@ fn channel_axis(w: &Weight) -> u8 {
 /// but NVFP4) was refused at import.
 fn pack_axis(w: &Weight) -> u8 {
     match &w.shard {
-        Shard::Replicated | Shard::Inferred => 0,
-        Shard::Cut { axis, .. } => as_axis(*axis, &w.name),
+        Split::Replicated | Split::Inferred => 0,
+        Split::Cut { axis, .. } => as_axis(*axis, &w.name),
     }
 }
 
@@ -2886,6 +3026,60 @@ mod tests {
         deepseek_fp8_legs_land_their_codes_and_block_exponents_as_stored();
         a_gather_over_k_quants_computes_over_their_decoded_values();
         an_expert_rank_loads_its_slots_of_a_bank();
+        a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
+    }
+
+    /// A bank of four experts cut along its experts over two tensor ranks:
+    /// each rank's plane is its even block of whole experts, rank 0 experts
+    /// 0 and 1, rank 1 experts 2 and 3, bytes as stored.
+    fn a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts() {
+        use checkpoint::executor::Execution;
+        use checkpoint::executor::sink::MemorySink;
+        use checkpoint::plan::{StorageTarget, compile};
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let mut writer =
+            ztensor::Writer::create(dir.path().join("model.zt")).expect("the container opens");
+        // Expert `e`'s four bf16 values are each `e + 1` in their low byte.
+        let bytes: Vec<u8> = (0..4u8).flat_map(|e| [e + 1, 0].repeat(4)).collect();
+        writer
+            .add("bank", vec![4, 2, 2], ztensor::Leaf::BF16, &bytes)
+            .expect("the bank lands");
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(dir.path().join("model.zt")).expect("it reads back");
+        // A rank's param, as the shard pass leaves it: its share of the
+        // experts, cut along axis 0.
+        let param = crate::Param {
+            name: "bank".into(),
+            shape: vec![2, 2, 2],
+            shard: crate::Split::Cut {
+                axis: 0,
+                segments: vec![2],
+                heads: Vec::new(),
+            },
+            dtype: Dtype::Bf16,
+            layout: poem_ir::ParamLayout::Natural,
+            placement: poem_ir::ParamPlacement::Device,
+            experts: None,
+        };
+        let contract =
+            own_contract(&src, &[param], 2, Platform::Metal).expect("the bank's contract");
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
+        for (rank, held) in [(0u32, [1u8, 2]), (1, [3, 4])] {
+            let target = StorageTarget {
+                tp_rank: rank,
+                tp_size: 2,
+                ..StorageTarget::default()
+            };
+            let plan = compile(&metadata, &contract, target).expect("it compiles");
+            let mut sink = MemorySink::default();
+            Execution::new(&plan, dir.path())
+                .sink(&mut sink)
+                .run()
+                .expect("the plan executes");
+            let want: Vec<u8> = held.iter().flat_map(|e| [*e, 0].repeat(4)).collect();
+            assert_eq!(sink.tensors["bank"], want, "rank {rank}");
+        }
     }
 
     /// A bank of four experts over two ranks of three slots: rank 1 holds
@@ -2908,9 +3102,8 @@ mod tests {
         let param = crate::Param {
             name: "bank".into(),
             shape: vec![3, 2, 2],
-            shard: crate::Shard::Replicated,
+            shard: crate::Split::Replicated,
             dtype: Dtype::Bf16,
-            source: crate::ParamSource::Checkpoint,
             layout: poem_ir::ParamLayout::Natural,
             placement: poem_ir::ParamPlacement::Device,
             experts: Some(poem_ir::ExpertSlots {

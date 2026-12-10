@@ -1,19 +1,19 @@
 use std::future::Future;
 
 use anyhow::Result;
-use controller_api::{
+use fabric::control::{
     Ack, ControllerLink, DirectoryView, GatewayDecisions, GatewayInfo, HEARTBEAT_INTERVAL,
     ProcessEvent, RoutingTable, StateReport,
 };
 use futures::future::BoxFuture;
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 use tokio::sync::watch;
 
 pub trait GatewayControl: Clone + Send + Sync + 'static {
     fn register_gateway(&self, info: GatewayInfo)
     -> impl Future<Output = Result<GatewayId>> + Send;
 
-    fn heartbeat(&self, id: NodeId) -> impl Future<Output = Result<Ack>> + Send;
+    fn heartbeat(&self, id: MemberId) -> impl Future<Output = Result<Ack>> + Send;
 
     fn routing_watch(&self) -> watch::Receiver<RoutingTable>;
 
@@ -43,6 +43,12 @@ pub trait GatewayControl: Clone + Send + Sync + 'static {
     /// That worker's link to this gateway went: it holds nothing any more.
     fn forget_state(&self, worker: WorkerId) -> impl Future<Output = Result<()>> + Send;
 
+    /// Immediately deregisters a dead worker (triggering atomic `EpGroup`
+    /// withdrawal on the controller when coupled).
+    fn deregister_worker(&self, _worker: WorkerId) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Which controller this link reaches: a new one after it was dialed
     /// again, which has heard nothing of this gateway's processes.
     fn generation(&self) -> u64 {
@@ -56,6 +62,7 @@ pub(crate) trait DirectorySink: Send + Sync {
     fn report_state(&self, worker: WorkerId, report: StateReport)
     -> BoxFuture<'static, Result<()>>;
     fn forget_state(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>>;
+    fn deregister_worker(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>>;
 }
 
 impl<C: GatewayControl> DirectorySink for C {
@@ -71,6 +78,11 @@ impl<C: GatewayControl> DirectorySink for C {
     fn forget_state(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>> {
         let control = self.clone();
         Box::pin(async move { GatewayControl::forget_state(&control, worker).await })
+    }
+
+    fn deregister_worker(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>> {
+        let control = self.clone();
+        Box::pin(async move { GatewayControl::deregister_worker(&control, worker).await })
     }
 }
 
@@ -94,7 +106,7 @@ impl GatewayControl for ControllerLink {
         .await
     }
 
-    async fn heartbeat(&self, id: NodeId) -> Result<Ack> {
+    async fn heartbeat(&self, id: MemberId) -> Result<Ack> {
         self.call(
             "heartbeat",
             |c, ctx| async move { c.heartbeat(ctx, id).await },
@@ -149,6 +161,13 @@ impl GatewayControl for ControllerLink {
         })
         .await
     }
+
+    async fn deregister_worker(&self, worker: WorkerId) -> Result<()> {
+        self.call("deregister_worker", |c, ctx| async move {
+            c.deregister_worker(ctx, worker).await
+        })
+        .await
+    }
 }
 
 /// Beats for the gateway, registering it again when the controller lost it,
@@ -163,7 +182,7 @@ pub(crate) async fn heartbeat_loop<C: GatewayControl>(
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     loop {
         ticker.tick().await;
-        match control.heartbeat(NodeId::Gateway(id)).await {
+        match control.heartbeat(MemberId::Gateway(id)).await {
             Ok(Ack::Ok) => {}
             Ok(Ack::ReRegister) => {
                 tracing::warn!(%id, "controller lost our registration; re-registering");

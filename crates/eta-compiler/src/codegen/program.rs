@@ -1,5 +1,3 @@
-use serde::{Deserialize, Serialize};
-
 use crate::codegen::error::{EmitError, EmitterKind};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -10,57 +8,31 @@ use crate::plan::{CompiledStage, LibraryOp, Region, RegionKind};
 use eta_ir::op::tags;
 use eta_ir::validate::BoundTrace;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u32)]
-pub enum KernelKind {
-    #[default]
-    Singleton = 0,
-    Fused = 1,
-    Grouped = 2,
-    Readiness = 3,
-    Commit = 4,
-    Streamed = 5,
-}
+pub use eta_ir::artifact::{EmittedKernel, KernelKind};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmittedKernel {
-    pub kind: KernelKind,
-    pub stage_index: u32,
-    pub region_index: u32,
-    pub entry_name: String,
-    /// The text, shared by every copy of the kernel (its program's, a
-    /// registration's, an engine's compile).
-    pub source: Arc<str>,
-    pub error: String,
-    #[serde(default)]
-    pub steps: Vec<u32>,
-}
-
-impl EmittedKernel {
-    fn new(
-        kind: KernelKind,
-        stage_index: usize,
-        region_index: usize,
-        entry_name: String,
-        emitted: Result<String, EmitError>,
-    ) -> Self {
-        let (source, error): (Arc<str>, String) = match emitted {
-            Ok(source) => (Arc::from(source), String::new()),
-            Err(error) => (Arc::default(), error.to_string()),
-        };
-        Self {
-            kind,
-            stage_index: stage_index as u32,
-            region_index: region_index as u32,
-            entry_name: if source.is_empty() {
-                String::new()
-            } else {
-                entry_name
-            },
-            steps: Vec::new(),
-            source,
-            error,
-        }
+fn make_emitted_kernel(
+    kind: KernelKind,
+    stage_index: usize,
+    region_index: usize,
+    entry_name: String,
+    emitted: Result<String, EmitError>,
+) -> EmittedKernel {
+    let (source, error): (Arc<str>, String) = match emitted {
+        Ok(source) => (Arc::from(source), String::new()),
+        Err(error) => (Arc::default(), error.to_string()),
+    };
+    EmittedKernel {
+        kind,
+        stage_index: stage_index as u32,
+        region_index: region_index as u32,
+        entry_name: if source.is_empty() {
+            String::new()
+        } else {
+            entry_name
+        },
+        steps: Vec::new(),
+        source,
+        error,
     }
 }
 
@@ -161,7 +133,7 @@ fn emit_simt_stage(
     for (region_index, region) in stage.fused.regions.iter().enumerate() {
         let entry = format!("ptir_fused_{signature}_r{region_index}");
         let emitted = crate::codegen::simt::emit_region(dialect, &entry, stage, region);
-        out.push(EmittedKernel::new(
+        out.push(make_emitted_kernel(
             KernelKind::Fused,
             stage_index,
             region_index,
@@ -196,7 +168,7 @@ fn push_metal(
         }
         Err(error) => (String::new(), Err(error)),
     };
-    out.push(EmittedKernel::new(
+    out.push(make_emitted_kernel(
         kind,
         stage_index,
         region_index,
@@ -281,7 +253,7 @@ fn emit_metal_stage(stage: &CompiledStage, stage_index: usize, out: &mut Vec<Emi
     let version = crate::codegen::metal::METAL_M1_EMITTER_VERSION;
     let ready = format!("ptir_m3_generic_ready_v{version}");
     let source = crate::codegen::metal::emit_grouped_readiness(&ready);
-    out.push(EmittedKernel::new(
+    out.push(make_emitted_kernel(
         KernelKind::Readiness,
         stage_index,
         0,
@@ -290,7 +262,7 @@ fn emit_metal_stage(stage: &CompiledStage, stage_index: usize, out: &mut Vec<Emi
     ));
     let commit = format!("ptir_m3_generic_commit_v{version}");
     let source = crate::codegen::metal::emit_grouped_commit(&commit);
-    out.push(EmittedKernel::new(
+    out.push(make_emitted_kernel(
         KernelKind::Commit,
         stage_index,
         0,

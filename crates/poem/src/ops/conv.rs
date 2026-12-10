@@ -123,6 +123,18 @@ impl ConvShape {
         self
     }
 
+    /// Causal along time with an explicit front pad (e.g. `k - stride` for
+    /// strided SEANet/Mimi downsampling convs), keeping `causal_t = true` so
+    /// cross-fire frame caches remain active.
+    #[must_use]
+    pub const fn causal_pad(mut self, front: u32, time_pad: TimePad) -> ConvShape {
+        self.causal_t = true;
+        self.pad[0] = front;
+        self.pad_back[0] = 0;
+        self.time_pad = time_pad;
+        self
+    }
+
     #[must_use]
     pub const fn taps(&self) -> u32 {
         self.k[0] * self.k[1] * self.k[2]

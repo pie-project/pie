@@ -460,7 +460,7 @@ pub fn lane_classes(
     let wide = classes_running(trace, compiled, |op| {
         matches!(
             op,
-            poem_ir::Operation::Attn(poem_ir::Attn::Prefill { causal: false, .. })
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged { causal: false, .. })
         )
     });
     let patches: Vec<([u32; 3], ClassSet)> = trace

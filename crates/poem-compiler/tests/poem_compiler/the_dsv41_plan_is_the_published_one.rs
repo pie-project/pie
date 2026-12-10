@@ -96,42 +96,70 @@ fn the_dsv41_plan_is_the_published_one() {
         .position(|fact| *fact == Fact::Builtin(Builtin::Encode))
         .expect("the trace reads the encode flag");
     let skipped = 1u64 << encode;
-    let mut floored = 0;
-    for node in &trace.nodes {
-        let Some(layer) = node.layer else { continue };
+    let cache_name = |v: poem_ir::ValueId| -> Option<&str> {
+        let poem_ir::Def::Cache(c) = trace.values.get(v.0 as usize)?.def else {
+            return None;
+        };
+        match trace.caches.get(c as usize)? {
+            CacheRow::Kv { name, .. } | CacheRow::State { name, .. } => Some(name.as_str()),
+        }
+    };
+    let mut windows = Vec::new();
+    let mut layer20_sources = 0usize;
+    for (at, node) in trace.nodes.iter().enumerate() {
         let runs_skipped = node.guard.holds(skipped);
-        let sources = matches!(
-            node.op,
-            Operation::Attn(Attn::PoolKvAppend { .. } | Attn::PoolBoundary { decode: false, .. })
-        );
-        if layer > 20 || (layer == 20 && !sources && !runs_skipped) {
-            assert!(
-                !runs_skipped,
-                "layer {layer}'s `{}` runs on encoder-only rows",
-                node.op.name()
-            );
-        }
-        if layer == 20 && sources {
-            assert!(
-                runs_skipped,
-                "layer 20's `{}` skips encoder-only rows",
-                node.op.name()
-            );
-        }
-        if let Operation::Attn(Attn::Prefill {
-            floor,
-            mask: None,
-            selection: None,
-            bias: None,
-            lse: Some(_),
-            ..
-        }) = &node.op
-        {
-            assert_eq!(floor.is_some(), layer >= 20, "layer {layer}'s window floor");
-            floored += usize::from(floor.is_some());
+        match &node.op {
+            Operation::Attn(Attn::PoolKvAppend { pool, .. })
+                if cache_name(*pool).is_some_and(|n| n.starts_with("layers.20.")) =>
+            {
+                assert!(
+                    runs_skipped,
+                    "layer 20's `{}` skips encoder-only rows",
+                    node.op.name()
+                );
+                layer20_sources += 1;
+            }
+            Operation::Attn(Attn::PoolBoundary { .. }) => {
+                assert!(runs_skipped, "`{}` skips encoder-only rows", node.op.name());
+            }
+            Operation::Attn(Attn::Paged {
+                floor,
+                mask: None,
+                selection: None,
+                bias: None,
+                lse: Some(_),
+                ..
+            }) => {
+                windows.push((at, floor.is_some(), runs_skipped));
+            }
+            _ => {}
         }
     }
+    assert!(
+        layer20_sources > 0,
+        "layer 20 writes its pool/index sources"
+    );
+    assert_eq!(windows.len(), 40, "20 encoder + 20 decoder windowed layers");
+    let mut floored = 0;
+    for (i, &(_, has_floor, runs_skipped)) in windows.iter().enumerate() {
+        assert_eq!(has_floor, i >= 20, "layer {i}'s window floor");
+        assert_eq!(runs_skipped, i < 20, "layer {i}'s encode guard");
+        floored += usize::from(has_floor);
+    }
     assert_eq!(floored, 20, "every decoder layer's window is floored");
+    // Layer 20 narrows `x` after writing its pool sources, and `hc_fold`
+    // propagates `~encode` onto `streams`; every node from layer 21 onward
+    // skips encoder-only rows.
+    let decoder_start = windows[21].0;
+    let decoder_end = windows[39].0;
+    for (at, node) in trace.nodes[decoder_start..=decoder_end].iter().enumerate() {
+        let at = decoder_start + at;
+        assert!(
+            !node.guard.holds(skipped),
+            "decoder node {at} (`{}`) runs on encoder-only rows",
+            node.op.name()
+        );
+    }
 }
 
 /// V4.1's DSpark head beside its release format: three stages, each over a

@@ -101,40 +101,16 @@ impl Roles {
     /// ([`Self::moves_with`]). Its state is dead between fires; it parks
     /// as one with no slots below, and a member's restore takes it fresh.
     pub(super) fn release_unheld_pairs(&mut self) {
-        let settled = |item: &Item| {
-            item.tier == Tier::Device
-                && !item.shed
-                && item.reads == 0
-                && item.binds == 0
-                && !item.attached.is_empty()
-                && item.attached.iter().all(|id| {
-                    self.items
-                        .get(&Owner::Instance(*id))
-                        .is_none_or(Self::settled_parked)
-                })
-        };
-        // An adapter holds live parts: parked where it lies, its room a
-        // move down a tier takes ([`Self::prepare_park_down`]), its rebind
-        // at its first member's unpark.
-        let adapters: Vec<Owner> = self
-            .items
-            .iter()
-            .filter(|(owner, item)| matches!(owner, Owner::Adapter(_)) && settled(item))
-            .map(|(owner, _)| *owner)
-            .collect();
-        for owner in adapters {
-            self.items.get_mut(&owner).expect("present").shed = true;
-        }
         let unheld: Vec<Owner> = self
             .items
             .iter()
             .filter(|(owner, item)| {
-                matches!(owner, Owner::Pair(_))
+                matches!(owner, Owner::Pair(_) | Owner::Adapter(_))
                     && item.tier == Tier::Device
                     && !item.shed
                     && item.reads == 0
                     && item.binds == 0
-                    && item.parts.iter().all(Part::dead)
+                    && item.parts.iter().all(Part::drop_on_park)
                     && !item.attached.is_empty()
                     && item.attached.iter().all(|id| {
                         self.items
@@ -202,7 +178,7 @@ impl Roles {
                 parts
                     .iter()
                     .map(|part| {
-                        if part.dead() {
+                        if part.drop_on_park() {
                             Part {
                                 refs: Vec::new(),
                                 ..part.clone()
@@ -218,7 +194,7 @@ impl Roles {
             // host with no room for them): left on the device there, a
             // process's tables and rings would hold their chunks until a
             // move down is asked for them, and none is.
-            let moved = if parts.iter().all(Part::dead) {
+            let moved = if parts.iter().all(Part::drop_on_park) {
                 Some((emptied(&parts), Tier::Host))
             } else {
                 let host = self.host.clone().and_then(|host| {
@@ -469,8 +445,8 @@ impl Roles {
         let mut host_chunks = 0u64;
         for owner in owners {
             let parts = self.items[&owner].parts.clone();
-            // Nothing live: nothing to copy, its dead parts given back.
-            if parts.iter().all(Part::dead) {
+            // Nothing live: nothing to copy, its dead/clean-backed parts given back.
+            if parts.iter().all(Part::drop_on_park) {
                 let emptied: Vec<Part> = parts
                     .iter()
                     .map(|part| Part {
@@ -524,7 +500,12 @@ impl Roles {
                 .of(part.role)
                 .and_then(|shape| device.pool().shape(shape.pool))
                 .map_or(1, |shape| shape.slots_per_chunk.max(1));
-            (part.refs.len() as u64).div_ceil(u64::from(per_chunk))
+            let count = if part.refs.is_empty() && part.clean_backed() {
+                u64::from(part.clean_slots)
+            } else {
+                part.refs.len() as u64
+            };
+            count.div_ceil(u64::from(per_chunk))
         }
     }
 
@@ -545,6 +526,8 @@ impl Roles {
             .map_or(0, |shape| shape.slot_bytes);
         let slots = if part.run > 0 {
             part.run as usize
+        } else if part.refs.is_empty() && part.clean_backed() {
+            part.clean_slots as usize
         } else {
             part.refs.len()
         };

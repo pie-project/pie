@@ -28,27 +28,14 @@ pub fn none_active() -> bool {
 /// by.
 static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// When the last active pipeline parked or closed (none active since).
-static IDLE_AT: Mutex<Option<crate::rt::wall::Instant>> = Mutex::new(None);
-
 /// How many pipelines have opened so far ([`OPENED`]).
 #[must_use]
 pub fn opened() -> u64 {
     OPENED.load(Ordering::Acquire)
 }
 
-/// How long no pipeline has been active; `None` while one is.
-#[must_use]
-pub fn idle_for() -> Option<std::time::Duration> {
-    if !none_active() {
-        return None;
-    }
-    IDLE_AT.lock().unwrap().map(|at| at.elapsed())
-}
-
 fn opening() {
     OPENED.fetch_add(1, Ordering::AcqRel);
-    *IDLE_AT.lock().unwrap() = None;
 }
 
 /// Forgets the boot's programs, claims and fires, for
@@ -59,7 +46,6 @@ pub(crate) fn reset() {
     fire::reset();
     ACTIVE.store(0, std::sync::atomic::Ordering::Release);
     OPENED.store(0, std::sync::atomic::Ordering::Release);
-    *IDLE_AT.lock().unwrap() = None;
 }
 
 pub struct Pipeline {
@@ -117,7 +103,6 @@ impl Pipeline {
                 // engines measure behind serving starts once a grace of one
                 // served step has passed with none opening (a back-to-back
                 // request opens inside it and pays nothing).
-                *IDLE_AT.lock().unwrap() = Some(crate::rt::wall::Instant::now());
                 crate::scheduler::lane::turn_behind_after();
             }
         }

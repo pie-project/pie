@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use serde::{Deserialize, Serialize};
 
 use crate::plan::CompiledStage;
 
@@ -7,24 +6,7 @@ use super::fused::analyze_direct_argmax;
 use super::validate::{second_party_region_supported, validate_generated_region};
 use crate::codegen::op_view::{OpView, result_bases};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectArgmax {
-    pub node: u32,
-    pub source_value: u32,
-    /// The slot of the output it scans in its lane's table.
-    pub output: u16,
-    pub requires_single_row: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegionAnalysis {
-    pub stage_index: u32,
-    pub region_index: u32,
-    pub second_party_supported: bool,
-    pub generated_valid: bool,
-    pub direct_argmax: Vec<DirectArgmax>,
-    pub skipped: Vec<u32>,
-}
+pub use eta_ir::artifact::{DirectArgmax, RegionAnalysis};
 
 pub fn analyze_program(stages: &[CompiledStage]) -> Vec<RegionAnalysis> {
     let mut out = Vec::new();

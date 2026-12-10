@@ -1,11 +1,4 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FaultClass {
-    pub base: u32,
-    pub name: String,
-    pub per_channel: bool,
-}
+pub use eta_ir::artifact::FaultClass;
 
 pub const LANE_HEADER_MISMATCH: u32 = 0x100;
 

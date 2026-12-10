@@ -149,21 +149,37 @@ pub(crate) async fn relist_beam<C: FireContext>(
             let pages: Vec<crate::store::kv::page_table::PhysicalKvPageId> =
                 granted.lend_kv().drain(..shared.len()).collect();
             grant = Some(granted);
-            let shape =
-                crate::store::registry::with_kv_lock(&stores.kv, "host-working-set", |kv| {
-                    kv.list_shape()
-                });
-            let copy = crate::scheduler::TierMove {
-                kind: crate::scheduler::TierKind::kv(shape),
-                tier: crate::scheduler::device_domain(engine),
-                out: true,
-                device: shared.iter().map(|page| page.0).collect(),
-                slots: pages.iter().map(|page| page.0).collect(),
-                source: None,
-            };
-            let copied = match crate::scheduler::copy_tier_tracked(engine, &copy) {
-                Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
+            let copied = if crate::store::vm::tracker(engine).is_some() {
+                let pairs: Vec<(u32, u32)> = shared
+                    .iter()
+                    .zip(&pages)
+                    .map(|(src, dst)| (src.0, dst.0))
+                    .collect();
+                match crate::scheduler::clone_pages_tracked(
+                    engine,
+                    ::engine::wire::PageKind::Kv,
+                    pairs,
+                ) {
+                    Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                }
+            } else {
+                let shape =
+                    crate::store::registry::with_kv_lock(&stores.kv, "host-working-set", |kv| {
+                        kv.list_shape()
+                    });
+                let copy = crate::scheduler::TierMove {
+                    kind: crate::scheduler::TierKind::kv(shape),
+                    tier: crate::scheduler::device_domain(engine),
+                    out: true,
+                    device: shared.iter().map(|page| page.0).collect(),
+                    slots: pages.iter().map(|page| page.0).collect(),
+                    source: None,
+                };
+                match crate::scheduler::copy_tier_tracked(engine, &copy) {
+                    Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                }
             };
             if let Err(error) = copied {
                 crate::store::registry::with_kv_lock(&stores.kv, "host-working-set", |kv| {

@@ -299,7 +299,10 @@ impl Inner {
 
     /// A seated lane's growth takes free pages at once rather than parking behind
     /// claims served after it anyway (a waiting prompt holding nothing); a
-    /// higher-ranked seated waiter or preempted process still goes first.
+    /// higher-ranked seated waiter still goes first. An evicted process's
+    /// restore does not: it waits for room no running lane's growth would
+    /// give it (no new start runs while it waits, so the running lanes'
+    /// ends bring it), and parked behind it the younger lanes stalled whole.
     pub(super) fn growth_first(&self, pid: ProcessId) -> bool {
         let Some(proc) = self.procs.get(&pid) else {
             return false;
@@ -312,13 +315,13 @@ impl Inner {
                 waiter.pid != pid
                     && (waiter_rank > rank
                         || !waiter.is_unmet()
+                        || matches!(waiter.kind, super::wait::WaitKind::Restore { .. })
                         || self.procs.get(&waiter.pid).is_some_and(|w| !w.seated))
             })
             && self.procs.iter().all(|(other, proc)| {
                 proc.rank() > rank
-                    || (proc.state == Residency::Resident
-                        && !proc.respawn
-                        && !self.killing.contains(other))
+                    || proc.state != Residency::Resident
+                    || (!proc.respawn && !self.killing.contains(other))
             })
     }
 

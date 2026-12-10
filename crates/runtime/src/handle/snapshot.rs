@@ -3,9 +3,14 @@
 //!
 //! A snapshot is a directory, named for its tenant and its name, that appears
 //! whole by a rename: its manifest, its recurrent state, and a file for each
-//! kv page. Pages live once under `pages/`, by key or by content, and are hard
+//! kv page. Pages live once under `pages/`, by content, and are hard
 //! linked in, so turns of one conversation share what they share, and the disk
 //! gives its space back with the last link.
+//!
+//! On an engine whose shards keep their own memory (a VM pool), a snapshot's
+//! bytes never pass the runtime: each shard keeps its share (its heads, its
+//! layers) on its own machine's disk, as it keeps what it swaps, and the
+//! manifest names each share by the digest its shard answered.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -39,6 +44,11 @@ const TOKENS: &str = "token-hashes.bin";
 const STATE: &str = "state.bin";
 const KV: &str = "kv";
 const SHARED: &str = "pages";
+/// A tenant's record of shares a save put on its shards and has not given
+/// back, one empty file a save (`owed-<id>`): written before the shards
+/// keep anything, removed once a manifest names the shares or the shards
+/// gave them back.
+const OWED: &str = "owed-";
 
 static STORE: crate::slot::Slot<(PathBuf, u64)> = crate::slot::Slot::new();
 /// One save, load or delete at a time: a page's link count is what says
@@ -65,7 +75,12 @@ fn sweep(root: &Path) -> std::io::Result<()> {
         other => other?,
     };
     for tenant in tenants {
-        let tenant = tenant?.path();
+        let tenant = tenant?;
+        // A tenant's directory; the local shards' store beside them keeps its own.
+        if !tenant.file_name().to_string_lossy().starts_with('t') || !tenant.file_type()?.is_dir() {
+            continue;
+        }
+        let tenant = tenant.path();
         for entry in std::fs::read_dir(&tenant)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with("tmp-") {
@@ -149,6 +164,20 @@ struct Manifest {
     /// Each page's file under `pages/`, which holds what `kv/` links.
     files: Vec<String>,
     state: Option<SavedState>,
+    /// Where the shards kept the pages and the state, when they did: then
+    /// `files` is empty and `state` holds no bytes.
+    #[serde(default)]
+    shards: Option<SavedShards>,
+}
+
+/// A snapshot's shares, one a shard, kept on the shards' own disks.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedShards {
+    /// The shares' name in the shards' stores.
+    id: String,
+    /// Each shard's digest of its share, in shard id order.
+    digests: Vec<String>,
 }
 
 /// What writing a snapshot's pages came to.
@@ -211,6 +240,15 @@ fn unhash(text: &str) -> Option<Hash256> {
     unhex(text)?.try_into().ok()
 }
 
+/// A tenant's space in each shard's own snapshot store: its directory's
+/// name here, the store's place the shard's machine names for itself.
+fn space(tenant_root: &Path) -> String {
+    tenant_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 fn tenant_dir(tenant: &str) -> Result<PathBuf, HandleError> {
     Ok(store()?.0.join(format!("t{}", hex(tenant.as_bytes()))))
 }
@@ -226,9 +264,46 @@ fn dir_of(tenant: &str, name: &str) -> Result<PathBuf, HandleError> {
 
 fn no_snapshot(name: &str) -> HandleError {
     HandleError::new(
-        client_api::HandleErrorCode::Unknown,
+        client::HandleErrorCode::Unknown,
         format!("no snapshot named `{name}`"),
     )
+}
+
+/// A save the snapshot store's budget refuses, by `over` bytes.
+fn over_budget(over: u64) -> HandleError {
+    HandleError::new(
+        client::HandleErrorCode::SnapshotBudget,
+        format!(
+            "snapshots would pass the budget by {over} bytes; delete one, or raise \
+             `[runtime] snapshot_budget`"
+        ),
+    )
+}
+
+/// A snapshot's last use, its manifest's: a save writes it, a load touches it.
+fn last_used(manifest: &Path) -> Option<u128> {
+    let modified = std::fs::metadata(manifest).ok()?.modified().ok()?;
+    Some(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+}
+
+/// Marks `dir`'s snapshot used now; a snapshot not marked loads all the same.
+async fn touch(dir: &Path) {
+    let manifest = dir.join(MANIFEST);
+    let touched = blocking(move || {
+        std::fs::File::options()
+            .write(true)
+            .open(manifest)?
+            .set_modified(std::time::SystemTime::now())
+    })
+    .await;
+    if let Err(error) = touched {
+        tracing::warn!(?error, "snapshot: its last use is not marked");
+    }
 }
 
 fn failed(what: &str, error: impl std::fmt::Display) -> HandleError {
@@ -450,21 +525,7 @@ async fn read_state(
         ));
     }
     let bytes = read_tier_state(engine, &stores, &held, &pages).await?;
-    Ok((
-        SavedState {
-            state_size: rs.geom.state_size,
-            buffer_page_tokens: rs.geom.buffer_page_tokens,
-            folded: set.folded.is_some(),
-            buffer: table.iter().map(Option::is_some).collect(),
-            base: set.base,
-            frozen: set.frozen,
-            bytes: bytes.len() as u64,
-            window_state: crate::model::model().rs_caps().window_state,
-            window_buffer: set.wbuffer.iter().map(Option::is_some).collect(),
-            window_base: set.wbase,
-        },
-        bytes,
-    ))
+    Ok((saved_state(rs, set, bytes.len() as u64), bytes))
 }
 
 /// The bytes of a set's state on a shared pool (CONTRACT-BC 22): `held`
@@ -586,9 +647,10 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
     let (root, budget) = store()?;
     let tenant_root = tenant_dir(tenant)?;
     let _busy = BUSY.lock().await;
+    settle_owed(&tenant_root).await;
     if dir.exists() {
         return Err(HandleError::new(
-            client_api::HandleErrorCode::InUse,
+            client::HandleErrorCode::InUse,
             format!("a snapshot named `{name}` exists"),
         ));
     }
@@ -607,6 +669,22 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
         ));
     }
     let (pin, set) = held.pinned().await.map_err(HandleError::moving)?;
+    if let Some(lids) = vm_lids(&stores, &set) {
+        let wrote = save_on_shards(
+            held,
+            &stores,
+            set,
+            lids,
+            &tenant_root,
+            &root,
+            budget,
+            name,
+            dir,
+        )
+        .await;
+        store_registry::with_kv_lock(&stores.kv, "snapshot-pin", |kv| kv.release_reader(pin));
+        return wrote;
+    }
     let wrote = async {
         let rs_set = match rs {
             Some(rs) => {
@@ -657,6 +735,7 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
                     set,
                     state,
                     spent,
+                    None,
                     tmp.clone(),
                     dir,
                 )
@@ -679,6 +758,203 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
     .await;
     store_registry::with_kv_lock(&stores.kv, "snapshot-pin", |kv| kv.release_reader(pin));
     wrote
+}
+
+/// The shards' logical ids of `set`'s pages, where the shards keep their own
+/// memory and every page is on the device; `None` where a snapshot's bytes
+/// pass the runtime's host instead.
+fn vm_lids(stores: &store_registry::Stores, set: &ExportedSet) -> Option<Vec<u32>> {
+    let pages: Option<Vec<_>> = set
+        .pages
+        .iter()
+        .map(|page| match page.backing {
+            KvPageBacking::Resident(page) => Some(page),
+            _ => None,
+        })
+        .collect();
+    store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(&pages?))
+}
+
+/// The state a set's record and buffers stand for, its bytes kept elsewhere.
+fn saved_state(rs: &RsWorkingSet, set: &RsExport, bytes: u64) -> SavedState {
+    SavedState {
+        state_size: rs.geom.state_size,
+        buffer_page_tokens: rs.geom.buffer_page_tokens,
+        folded: set.folded.is_some(),
+        buffer: set.buffer.iter().map(Option::is_some).collect(),
+        base: set.base,
+        frozen: set.frozen,
+        bytes,
+        window_state: crate::model::model().rs_caps().window_state,
+        window_buffer: set.wbuffer.iter().map(Option::is_some).collect(),
+        window_base: set.wbase,
+    }
+}
+
+/// [`save`] where the shards keep the bytes: each keeps its share of the
+/// pages, then the record and its buffers, unit by unit, on its own disk;
+/// the manifest names the shares.
+#[allow(clippy::too_many_arguments, reason = "one snapshot's parts")]
+async fn save_on_shards(
+    held: &Held,
+    stores: &store_registry::Stores,
+    set: ExportedSet,
+    lids: Vec<u32>,
+    tenant_root: &Path,
+    root: &Path,
+    budget: u64,
+    name: &str,
+    dir: PathBuf,
+) -> Result<Value, HandleError> {
+    let Parts { kv, rs, cursor } = held.parts();
+    let mut units = vec![(::engine::wire::PageKind::Kv, lids)];
+    let state =
+        match rs {
+            Some(rs) => {
+                crate::store::rs::device_folds_settled(&stores.rs, &[rs.id]).await;
+                let store = stores.rs.lock().unwrap();
+                let set = store
+                    .export(rs.id)
+                    .map_err(|error| failed("reading recurrent state", error))?;
+                units.extend(store.vm_units(&set).ok_or_else(|| {
+                    HandleError::invalid("a recurrent state the shards do not name")
+                })?);
+                Some((rs, set))
+            }
+            None => None,
+        };
+    let have = {
+        let root = root.to_path_buf();
+        blocking(move || used(&root)).await?
+    };
+    let shards = space(tenant_root);
+    let id = Uuid::new_v4().to_string();
+    let owed = tenant_root.join(format!("{OWED}{id}"));
+    {
+        let owed = owed.clone();
+        blocking(move || {
+            std::fs::File::create(&owed)?.sync_all()?;
+            sync_dir(owed.parent().unwrap_or(&owed))
+        })
+        .await?;
+    }
+    let saved = scheduler::save_slots(kv.engine, shards.clone(), id.clone(), units)
+        .await
+        .map_err(|error| failed("keeping the snapshot on its shards", error));
+    // A share a shard keeps no longer once its shards gave it back; one
+    // they did not stays owed, and the next save or delete gives it back.
+    let dropped = || async {
+        if scheduler::drop_slots(kv.engine, shards.clone(), id.clone())
+            .await
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&owed);
+        }
+    };
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            dropped().await;
+            return Err(error);
+        }
+    };
+    let fresh: u64 = saved.iter().map(|&(_, _, fresh)| fresh).sum();
+    if have + fresh > budget {
+        dropped().await;
+        return Err(over_budget(have + fresh - budget));
+    }
+    // What this save put down, as the host's path answers: a unit another
+    // snapshot keeps costs nothing again.
+    let bytes = fresh;
+    let tmp = tenant_root.join(format!("tmp-{}", Uuid::new_v4()));
+    let t = tmp.clone();
+    blocking(move || std::fs::create_dir_all(t.join(KV))).await?;
+    let finished = finish(
+        kv,
+        stores,
+        cursor,
+        name,
+        set,
+        state.map(|(rs, set)| (saved_state(rs, &set, 0), Vec::new())),
+        Spent {
+            files: Vec::new(),
+            bytes,
+        },
+        Some(SavedShards {
+            id: id.clone(),
+            digests: saved.iter().map(|(digest, ..)| hex(digest)).collect(),
+        }),
+        tmp.clone(),
+        dir,
+    )
+    .await;
+    match finished {
+        Ok(_) => {
+            // The manifest names the shares now.
+            let _ = std::fs::remove_file(&owed);
+        }
+        Err(_) => {
+            let _ = blocking(move || std::fs::remove_dir_all(&tmp)).await;
+            dropped().await;
+        }
+    }
+    finished
+}
+
+/// The shares a tenant's saves left owed (each its record and its id), past
+/// those a manifest names, whose records go.
+fn owed_shares(root: &Path) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let (mut owed, mut kept) = (Vec::new(), HashSet::new());
+    let entries = match std::fs::read_dir(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(owed),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = file.strip_prefix(OWED) {
+            owed.push((entry.path(), id.to_string()));
+        } else if file.starts_with('s')
+            && let Ok(text) = std::fs::read(entry.path().join(MANIFEST))
+            && let Ok(manifest) = serde_json::from_slice::<Manifest>(&text)
+            && let Some(shards) = manifest.shards
+        {
+            kept.insert(shards.id);
+        }
+    }
+    owed.retain(|(file, id)| {
+        let named = kept.contains(id);
+        if named {
+            let _ = std::fs::remove_file(file);
+        }
+        !named
+    });
+    Ok(owed)
+}
+
+/// Gives back the shares a tenant's saves left owed: a save whose process
+/// died before its manifest landed, or whose shards were not there to
+/// take them back. A manifest that names one keeps it.
+async fn settle_owed(tenant_root: &Path) {
+    let root = tenant_root.to_path_buf();
+    let owed = blocking(move || owed_shares(&root)).await;
+    let owed = match owed {
+        Ok(owed) => owed,
+        Err(error) => {
+            tracing::warn!(?error, "snapshots: shares owed to the shards stay owed");
+            return;
+        }
+    };
+    for (file, id) in owed {
+        match scheduler::drop_slots(0, space(tenant_root), id).await {
+            Ok(_) => {
+                let _ = std::fs::remove_file(file);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "snapshots: a share owed to the shards stays owed");
+            }
+        }
+    }
 }
 
 fn store_domain(stores: &store_registry::Stores) -> Hash256 {
@@ -720,24 +996,14 @@ async fn write_pages(
     created: &mut Vec<String>,
 ) -> Result<(Vec<String>, u64), HandleError> {
     let mut files = vec![String::new(); set.pages.len()];
-    let mut wanted = Vec::new();
-    for (at, page) in set.pages.iter().enumerate() {
-        match &page.key {
-            Some(key) if shared.join(hex(key)).exists() => files[at] = hex(key),
-            _ => wanted.push(at),
-        }
-    }
+    // Every page is read and named by its bytes: a key names the tokens a
+    // page holds, not the bytes a run of another fire's width wrote for them.
+    let wanted: Vec<usize> = (0..set.pages.len()).collect();
     let have = {
         let root = root.to_path_buf();
         blocking(move || used(&root)).await?
     };
-    let refuse = |total: u64| {
-        HandleError::quota(format!(
-            "snapshots would pass the budget by {} bytes; delete one, or raise \
-             `[runtime] snapshot_budget`",
-            total - budget
-        ))
-    };
+    let refuse = |total: u64| over_budget(total - budget);
     if have > budget {
         return Err(refuse(have));
     }
@@ -750,11 +1016,11 @@ async fn write_pages(
             .iter()
             .zip(bytes.chunks(each))
             .map(|(&at, page)| {
-                let name = match &set.pages[at].key {
-                    Some(key) => hex(key),
-                    None => format!("c{}", hex(blake3::hash(page).as_bytes())),
-                };
-                (at, name, page.to_vec())
+                (
+                    at,
+                    format!("c{}", hex(blake3::hash(page).as_bytes())),
+                    page.to_vec(),
+                )
             })
             .collect();
         for (at, name, _) in &named {
@@ -828,6 +1094,7 @@ async fn finish(
     set: ExportedSet,
     state: Option<(SavedState, Vec<u8>)>,
     spent: Spent,
+    shards: Option<SavedShards>,
     tmp: PathBuf,
     dir: PathBuf,
 ) -> Result<Value, HandleError> {
@@ -862,6 +1129,7 @@ async fn finish(
             .collect(),
         files: spent.files,
         state,
+        shards,
     };
     let text = serde_json::to_vec(&manifest).map_err(|error| failed("the manifest", error))?;
     let hashes = token_bytes(&set.pages);
@@ -932,6 +1200,11 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         return Err(HandleError::invalid(format!(
             "snapshot `{name}` was kept by another model or layout"
         )));
+    }
+    if manifest.shards.is_some() {
+        let held = load_on_shards(holder, tenant, &dir, &stores, manifest).await?;
+        touch(&dir).await;
+        return Ok(held);
     }
     let count = manifest.pages.len();
     let tier = tier_list(&stores);
@@ -1014,13 +1287,21 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         prompt_pages,
         logged,
     };
-    let host_slots = slots.into_iter().map(HostKvSlotId).collect();
+    let backings = slots
+        .into_iter()
+        .map(|slot| KvPageBacking::Swapped(HostKvSlotId(slot)))
+        .collect();
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.import(exported, host_slots)
+        kv.import(exported, backings, tenant, holder)
     })
     .map_err(|error| failed("taking the pages in", error))?;
     let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
-    let cursor = Cursor {
+    touch(&dir).await;
+    Ok(Held::park(holder, kv, rs, restored(cursor)))
+}
+
+fn restored(cursor: SavedCursor) -> Cursor {
+    Cursor {
         tail: cursor.tail,
         reserved: cursor.reserved,
         written: cursor.written,
@@ -1029,16 +1310,11 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         staged: Vec::new(),
         spans: cursor.spans,
         ..Cursor::default()
-    };
-    Ok(Held::park(holder, kv, rs, cursor))
+    }
 }
 
-async fn load_state(
-    engine: usize,
-    saved: &SavedState,
-    bytes: &[u8],
-) -> Result<RsWorkingSet, HandleError> {
-    let stores = store_registry::get(0, engine);
+/// The geometry a kept state is of, once it is this model's.
+fn state_geometry(saved: &SavedState) -> Result<RsGeometry, HandleError> {
     let geom = RsGeometry {
         state_size: saved.state_size,
         buffer_page_tokens: saved.buffer_page_tokens,
@@ -1053,6 +1329,185 @@ async fn load_state(
             "its recurrent state is not this model's",
         ));
     }
+    Ok(geom)
+}
+
+/// [`load`] of a snapshot its shards keep: device pages and a record taken
+/// fresh, each shard writes its share into them, and the set comes back as
+/// it was saved, on the device.
+async fn load_on_shards(
+    holder: ProcessId,
+    tenant: &str,
+    dir: &Path,
+    stores: &store_registry::Stores,
+    manifest: Manifest,
+) -> Result<Held, HandleError> {
+    let engine = 0;
+    let shares = manifest
+        .shards
+        .as_ref()
+        .expect("a snapshot its shards keep");
+    let digests = shares
+        .digests
+        .iter()
+        .map(|digest| unhash(digest))
+        .collect::<Option<Vec<[u8; 32]>>>()
+        .ok_or_else(|| HandleError::invalid("its shards' digests are not digests"))?;
+    let count = manifest.pages.len();
+    let geom = manifest.state.as_ref().map(state_geometry).transpose()?;
+    let pages = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
+        kv.reserve_device_pages(count)
+    })
+    .ok_or_else(|| HandleError::quota(format!("the device has no room for {count} kv pages")))?;
+    let give_pages = |pages: Vec<_>| {
+        store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
+            kv.release_device_reservation(pages)
+        });
+    };
+    let Some(lids) =
+        store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(&pages))
+    else {
+        give_pages(pages);
+        return Err(HandleError::invalid(
+            "a snapshot its shards keep, loaded where the shards do not keep memory",
+        ));
+    };
+    let mut units = vec![(::engine::wire::PageKind::Kv, lids)];
+    let state = match &manifest.state {
+        Some(saved) => {
+            let need = crate::store::rs::RsUnits {
+                slots: u32::from(saved.folded),
+                pages: (saved.buffer.iter().chain(&saved.window_buffer))
+                    .filter(|&&page| page)
+                    .count() as u32,
+                wbuf: saved.window_buffer.iter().filter(|&&page| page).count() as u32,
+            };
+            let mut store = stores.rs.lock().unwrap();
+            let Some(grant) = store.reserve(need) else {
+                drop(store);
+                give_pages(pages);
+                return Err(HandleError::quota(format!(
+                    "the device has no room for this recurrent state ({need})"
+                )));
+            };
+            let set = state_set(saved, &grant);
+            match store.vm_units(&set) {
+                Some(more) => units.extend(more),
+                None => {
+                    store.release_reservation(grant);
+                    drop(store);
+                    give_pages(pages);
+                    return Err(HandleError::invalid(
+                        "a recurrent state the shards do not name",
+                    ));
+                }
+            }
+            Some((grant, set))
+        }
+        None => None,
+    };
+    let shards = space(&tenant_dir(tenant)?);
+    let (d, n) = (dir.to_path_buf(), count);
+    let hashes = blocking(move || {
+        let hashes = std::fs::read(d.join(TOKENS))?;
+        token_hashes(&hashes, n)
+            .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))
+    })
+    .await;
+    let written = match hashes {
+        Ok(hashes) => scheduler::load_slots(engine, shards, shares.id.clone(), units, digests)
+            .await
+            .map(|()| hashes)
+            .map_err(|error| failed("writing the snapshot from its shards", error)),
+        Err(error) => Err(error),
+    };
+    let hashes = match written {
+        Ok(hashes) => hashes,
+        Err(error) => {
+            if let Some((grant, _)) = state {
+                stores.rs.lock().unwrap().release_reservation(grant);
+            }
+            give_pages(pages);
+            return Err(error);
+        }
+    };
+    let rs = state.map(|(_, set)| {
+        let geom = geom.expect("a state's geometry, checked above");
+        let id = stores.rs.lock().unwrap().import(geom, set);
+        RsWorkingSet::new(0, engine, id, geom)
+    });
+    let Manifest {
+        pages: keys,
+        cursor,
+        page_len,
+        folded,
+        prompt_pages,
+        logged,
+        ..
+    } = manifest;
+    let exported = ExportedSet {
+        pages: keys
+            .into_iter()
+            .zip(hashes)
+            .map(|(key, token_hashes)| ExportedPage {
+                backing: KvPageBacking::Resident(crate::store::kv::page_table::PhysicalKvPageId(0)),
+                key: key.as_deref().and_then(unhash),
+                token_hashes,
+            })
+            .collect(),
+        page_len,
+        folded,
+        prompt_pages,
+        logged,
+    };
+    let backings = pages.into_iter().map(KvPageBacking::Resident).collect();
+    let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
+        kv.import(exported, backings, tenant, holder)
+    })
+    .map_err(|error| failed("taking the pages in", error))?;
+    let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
+    Ok(Held::park(holder, kv, rs, restored(cursor)))
+}
+
+/// A kept state's set on the device slots `grant` gave, table for table.
+fn state_set(saved: &SavedState, grant: &crate::store::rs::RsGrant) -> RsExport {
+    let mut pages = grant.pages.iter().copied();
+    let mut wpages = grant.wpages.iter().copied();
+    let buffer = saved
+        .buffer
+        .iter()
+        .map(|&page| page.then(|| pages.next().expect("granted above")))
+        .collect();
+    // A store of windowed layers alone keeps its window buffer as its pages.
+    let wbuffer = saved
+        .window_buffer
+        .iter()
+        .map(|&page| {
+            page.then(|| {
+                wpages
+                    .next()
+                    .or_else(|| pages.next())
+                    .expect("granted above")
+            })
+        })
+        .collect();
+    RsExport {
+        folded: saved.folded.then(|| grant.slots[0]),
+        buffer,
+        base: saved.base,
+        frozen: saved.frozen,
+        wbuffer,
+        wbase: saved.window_base,
+    }
+}
+
+async fn load_state(
+    engine: usize,
+    saved: &SavedState,
+    bytes: &[u8],
+) -> Result<RsWorkingSet, HandleError> {
+    let stores = store_registry::get(0, engine);
+    let geom = state_geometry(saved)?;
     let slots = usize::from(saved.folded);
     let pages = saved.buffer.iter().filter(|&&page| page).count();
     let wpages = saved.window_buffer.iter().filter(|&&page| page).count();
@@ -1106,10 +1561,23 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
     let dir = dir_of(tenant, name)?;
     let root = tenant_dir(tenant)?;
     let _busy = BUSY.lock().await;
+    settle_owed(&root).await;
     if !dir.exists() {
         return Err(no_snapshot(name));
     }
     let domain = hex(&store_domain(&store_registry::get(0, 0)));
+    let shares = {
+        let d = dir.clone();
+        blocking(move || Ok(std::fs::read(d.join(MANIFEST)).ok())).await?
+    }
+    .and_then(|text| serde_json::from_slice::<Manifest>(&text).ok())
+    .and_then(|manifest| manifest.shards);
+    if let Some(shares) = shares {
+        let shards = space(&root);
+        scheduler::drop_slots(0, shards, shares.id)
+            .await
+            .map_err(|error| failed("giving back the snapshot's shares", error))?;
+    }
     blocking(move || {
         let gone = root.join(format!("tmp-{}", Uuid::new_v4()));
         std::fs::rename(&dir, &gone)?;
@@ -1159,7 +1627,12 @@ pub(super) async fn list(tenant: &str, prefix: &str) -> Result<Value, HandleErro
             let Ok(manifest) = serde_json::from_slice::<Manifest>(&text) else {
                 continue;
             };
-            out.push(json!({ "name": name, "tokens": manifest.tokens, "bytes": manifest.bytes }));
+            out.push(json!({
+                "name": name,
+                "tokens": manifest.tokens,
+                "bytes": manifest.bytes,
+                "last_used": last_used(&entry.path().join(MANIFEST)),
+            }));
         }
         out.sort_by_key(|snapshot| snapshot["name"].to_string());
         Ok(out)
@@ -1192,6 +1665,51 @@ mod tests {
         assert!(!pages.join("orphan").exists());
         assert!(!pages.join("part-x").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_share_a_manifest_names_is_owed_no_more() {
+        let tenant = std::env::temp_dir().join(format!("pie-snapshots-{}", Uuid::new_v4()));
+        let kept = tenant.join("s00");
+        std::fs::create_dir_all(&kept).unwrap();
+        let manifest = Manifest {
+            version: VERSION,
+            name: "a".into(),
+            domain: String::new(),
+            page_tokens: 16,
+            tokens: 0,
+            bytes: 0,
+            cursor: SavedCursor {
+                tail: None,
+                reserved: 0,
+                written: 0,
+                readable: 0,
+                spans: Vec::new(),
+            },
+            page_len: 0,
+            folded: 0,
+            prompt_pages: 0,
+            logged: Vec::new(),
+            pages: Vec::new(),
+            files: Vec::new(),
+            state: None,
+            shards: Some(SavedShards {
+                id: "landed".into(),
+                digests: Vec::new(),
+            }),
+        };
+        std::fs::write(kept.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(tenant.join(format!("{OWED}landed")), b"").unwrap();
+        std::fs::write(tenant.join(format!("{OWED}cut")), b"").unwrap();
+
+        let owed = owed_shares(&tenant).unwrap();
+
+        assert_eq!(
+            owed,
+            vec![(tenant.join(format!("{OWED}cut")), "cut".to_string())]
+        );
+        assert!(!tenant.join(format!("{OWED}landed")).exists());
+        std::fs::remove_dir_all(tenant).unwrap();
     }
 
     #[test]

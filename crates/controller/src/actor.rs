@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use controller_api::{Ack, RoutingTable, WorkerInfo, WorkerStatus};
-use ids::{GatewayId, NodeId, WorkerId};
+use fabric::control::{Ack, RoutingTable, WorkerInfo, WorkerStatus};
+use ids::{GatewayId, MemberId, WorkerId};
 
 use crate::state::Cluster;
 use crate::topology::{Topology, reassign, routing_only};
@@ -18,8 +18,11 @@ pub enum Command {
         prior: Option<GatewayId>,
         reply: oneshot::Sender<GatewayId>,
     },
+    DeregisterWorker {
+        id: WorkerId,
+    },
     Heartbeat {
-        node: NodeId,
+        node: MemberId,
         reply: oneshot::Sender<Ack>,
     },
     ReportWorker {
@@ -76,6 +79,7 @@ impl Actor {
                 Command::RegisterGateway { addr, prior, reply } => {
                     let _ = reply.send(self.register_gateway(addr, prior));
                 }
+                Command::DeregisterWorker { id } => self.deregister_worker(id),
                 Command::Heartbeat { node, reply } => {
                     let ack = if self.cluster.touch(node, Instant::now()) {
                         Ack::Ok
@@ -100,11 +104,20 @@ impl Actor {
         );
         if let Some(worker) = self.cluster.workers.get_mut(&id) {
             worker.engine = info.engine;
+            worker.ep_group = info.ep_group;
         }
         self.cluster.worker_epoch += 1;
         self.cluster.gateway_epoch += 1;
         self.replan_and_publish();
         id
+    }
+
+    fn deregister_worker(&mut self, id: WorkerId) {
+        if self.cluster.remove_worker(id) {
+            self.cluster.worker_epoch += 1;
+            self.cluster.gateway_epoch += 1;
+            self.replan_and_publish();
+        }
     }
 
     /// The gateways changed: workers hear the roster, and gateways the

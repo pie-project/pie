@@ -7,6 +7,7 @@ pub mod chatml;
 pub mod decode;
 pub mod deepseek;
 pub mod dots;
+pub mod ergo;
 pub mod gemma;
 pub mod glm;
 pub mod harmony;

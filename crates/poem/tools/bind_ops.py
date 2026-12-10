@@ -45,16 +45,13 @@ PARAMS = {
     "&[u64]": ("Vec<u64>", "&{}"),
     "&[Value]": ("Vec<Value>", "&{}"),
     "&[&Value]": ("Vec<Value>", "&{}.iter().collect::<Vec<_>>()"),
-    "GateActivation": ("GateActivation", "{}"),
     "RopeForm": ("RopeForm", "{}"),
     "MropeForm": ("MropeForm", "{}"),
     "PixelOrder": ("PixelOrder", "{}"),
     "TapKind": ("TapKind", "{}"),
-    "ModulateForm": ("ModulateForm", "{}"),
     "Option<Yarn>": ("Option<Yarn>", "{}"),
     "Option<RopeScaling>": ("Option<RopeScaling>", "{}"),
     "Turn": ("Turn", "{}"),
-    "GluAct": ("GluAct", "{}"),
     "RouteScore": ("RouteScore", "{}"),
     "Conv": ("Conv", "{}"),
     "VoxelSegment": ("VoxelSegment", "{}"),
@@ -70,8 +67,6 @@ PARAMS = {
 # Parameters naming a row by text in Rust, by op: a package passes the
 # `state(...)` handle the layout holds, never the name.
 ROW_NAMED = {
-    "attn::attend": "kv",
-    "attn::attend_mla": "kv",
     "attn::capture_scores": "kv",
     "attn::score_capture": "kv",
     "inputs::kv": "name",
@@ -80,7 +75,7 @@ ROW_NAMED = {
     "inputs::write_page": "row",
 }
 # Parameters a package may leave out, by name, and what they then pass.
-DEFAULTED = {"per_head": ("bool", "false"), "prefill_only": ("bool", "false"), "mask": ("bool", "false"), "scores": ("bool", "false"), "whole": ("bool", "false"), "lse": ("bool", "false"), "causal": ("bool", "true")}
+DEFAULTED = {"per_head": ("bool", "false"), "mask": ("bool", "false"), "scores": ("bool", "false"), "whole": ("bool", "false"), "lse": ("bool", "false"), "causal": ("bool", "true")}
 RESULTS = {"Value", "(Value, Value)", "(Value, Option<Value>)", "(Value, Value, Value)", "()", "RaggedMask", "ValueId"}
 
 # Bound by hand in `src/star/ops_by_hand.rs`, not here: their parameters or
@@ -90,20 +85,32 @@ BY_HAND = {
     "attn::kv_append",
     "conv::conv3d",
     "conv::upsample_nearest",
-    "elemwise::norm_gate",
-    "gather::gather_rows",
+    "elemwise::mul",
+    "elemwise::scale",
+    "gather::reshape",
+    "gather::slice",
     "gather::split_qkv_padded",
+    "gather::transpose",
     "inputs::readout_attention",
     "inputs::route_hints",
+    "linear::einsum",
+    "linear::matmul",
     "ssm::causal_conv1d",
-    "ssm::causal_conv1d_chunked",
-    "ssm::causal_conv1d_chunked_dilated",
     "ssm::causal_conv1d_dilated",
 }
 
+# Superseded in Starlark by unified / canonical spellings (`pattern.fill_any`,
+# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`).
+NOT_BOUND = {
+    "elemwise::fill_any",
+    "elemwise::mul_scalar",
+    "gather::gather_rows",
+    "gather::split_rows",
+}
+
 # The `Input` methods this does not bind: `on` and `partition` are bound by
-# hand in `src/star/forward.rs`, `recorder` and `walk_layers` not at all.
-NOT_GENERATED = ["recorder", "on", "partition", "walk_layers"]
+# hand in `src/star/forward.rs`, `recorder` not at all.
+NOT_GENERATED = ["recorder", "on", "partition"]
 
 
 def split(params):
@@ -187,6 +194,9 @@ def table(rows, skipped, call, receiver=False):
     out = []
     for module, name, generic, params, result in rows:
         if receiver and name in NOT_GENERATED:
+            continue
+        if f"{module}::{name}" in NOT_BOUND:
+            skipped.append(f"{module}::{name}")
             continue
         if generic or any(t not in PARAMS for _, t in params) or result not in RESULTS:
             skipped.append(f"{module}::{name}")

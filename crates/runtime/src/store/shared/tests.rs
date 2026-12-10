@@ -76,6 +76,7 @@ pub(super) fn facts() -> ChunkFacts {
             floor_slots: 2,
             name: "layers.moe.experts".into(),
             seated: None,
+            lendable: 0,
         }],
         ..ChunkFacts::default()
     };

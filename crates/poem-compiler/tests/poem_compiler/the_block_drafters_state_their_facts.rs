@@ -16,7 +16,7 @@ fn count(trace: &Trace, op: impl Fn(&Operation) -> bool) -> usize {
 fn non_causal(op: &Operation) -> bool {
     matches!(
         op,
-        Operation::Attn(Attn::Prefill {
+        Operation::Attn(Attn::Paged {
             causal: false,
             mask: None,
             selection: None,

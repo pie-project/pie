@@ -225,13 +225,13 @@ pub struct DeviceProfile {
     /// side streams (0: every fire).
     pub dag_streams_until: u32,
 
-    /// Whether chains of elementwise and row ops are lowered to kernels-ir
+    /// Whether chains of elementwise and row ops are lowered to poem-loop
     /// regions and folded into `fused.region` ops (`fuse::chain`,
     /// `compiler.synth_regions`).
     pub synth_regions: bool,
 
     /// Whether each matmul and the pointwise ops over its product are
-    /// lowered to kernels-ir anchored regions and folded into
+    /// lowered to poem-loop anchored regions and folded into
     /// `fused.anchored` ops (`fuse::anchor`, `compiler.synth_anchors`).
     pub synth_anchors: bool,
 
@@ -270,55 +270,8 @@ impl FamilyCosts {
             poem_ir::Operation::Collective(_) => self.collective,
             poem_ir::Operation::Sampling(_) => self.sampling,
             poem_ir::Operation::Ssm(_) => self.ssm,
-            poem_ir::Operation::Fused(op) => match op {
-                poem_ir::Fused::LseSink { .. }
-                | poem_ir::Fused::PoolAttention { .. }
-                | poem_ir::Fused::PoolCompress { .. }
-                | poem_ir::Fused::MlaPrefillExpanded { .. }
-                | poem_ir::Fused::IndexTopkRope { .. } => self.attn,
-                poem_ir::Fused::MatmulGlu { .. }
-                | poem_ir::Fused::MatmulSwigluMatmul { .. }
-                | poem_ir::Fused::MatmulSoftcap { .. }
-                | poem_ir::Fused::MatmulBias { .. }
-                | poem_ir::Fused::ResidualAddRmsnormMatmul { .. }
-                | poem_ir::Fused::ResidualAddRmsnormMatmulSwigluMatmul { .. }
-                | poem_ir::Fused::MatmulMoeRoute { .. }
-                | poem_ir::Fused::MatmulSplitRows { .. }
-                | poem_ir::Fused::Anchored { .. }
-                | poem_ir::Fused::MoeSelectGlu { .. }
-                | poem_ir::Fused::MoeExperts { .. }
-                | poem_ir::Fused::MoeMega { .. } => self.linear,
-                poem_ir::Fused::QkvFusedQknormRopeVnormWrite { .. }
-                | poem_ir::Fused::Epilogue { .. } => self.custom,
-                poem_ir::Fused::GdnStep { .. } => self.attn,
-                poem_ir::Fused::QGateNormRopeAppend {
-                    intermediates: poem_ir::ops::fused::Intermediates::Written,
-                    ..
-                } => self.attn,
-                poem_ir::Fused::ResidualAddRmsnorm { .. }
-                | poem_ir::Fused::RmsnormResidualAdd { .. }
-                | poem_ir::Fused::EmbedScaleAdd { .. }
-                | poem_ir::Fused::EmbedScaleAddSelect { .. }
-                | poem_ir::Fused::NormRope { .. }
-                | poem_ir::Fused::HcNormProject { .. }
-                | poem_ir::Fused::NormRopeLastAppend { .. }
-                | poem_ir::Fused::NormRopePair { .. }
-                | poem_ir::Fused::RopeYarnAppend { .. }
-                | poem_ir::Fused::SplitRopeYarnAppend { .. }
-                | poem_ir::Fused::QGateNormRopeAppend {
-                    intermediates: poem_ir::ops::fused::Intermediates::Unwritten,
-                    ..
-                }
-                | poem_ir::Fused::NormModulate { .. }
-                | poem_ir::Fused::HcPrenormProject { .. }
-                | poem_ir::Fused::HcGatesNorm { .. }
-                | poem_ir::Fused::ResBlendRmsnorm { .. }
-                | poem_ir::Fused::HcFoldPre { .. }
-                | poem_ir::Fused::HcPre { .. }
-                | poem_ir::Fused::GatedResidualNormModulate { .. }
-                | poem_ir::Fused::Region { .. } => self.elemwise,
-            },
             poem_ir::Operation::Conv(_) => self.conv,
+            poem_ir::Operation::Extern(_) => self.linear,
         }
     }
 }

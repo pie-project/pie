@@ -1,0 +1,366 @@
+# Pi0 (`lerobot/pi0_base`): Vision-Language-Action (VLA) robotics policy coupling
+# a PaliGemma-3B backbone (27-layer SigLIP-SO400M 224x224 vision encoder +
+# 18-layer Gemma-2B LLM) with an 18-layer Gemma-300M flow-matching action expert
+# that jointly attends over the shared 18-layer KV cache to denoise continuous
+# action chunks.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add", "sinusoid")
+load("//lib/nn.poem", "geglu", "layernorm", "rmsnorm")
+load("//lib/reads.poem", "flattened")
+
+TEMPLATE = template("raw", stop = ["<eos>"])
+TOKENIZER = tokenizer(
+    markers = [["<eos>"]],
+    parts = {"vision": [["<image>"]]},
+)
+
+SPECS = [
+    spec(
+        "pi0-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        arch = "pi0",
+        layers = 18,
+        vocab = 257152,
+        hidden = 2048,
+        q_heads = 8,
+        kv_heads = 1,
+        head_dim = 256,
+        inter = 16384,
+        expert_hidden = 1024,
+        expert_inter = 4096,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 50,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 10000.0,
+        eps = 1e-6,
+        vision = struct(
+            depth = 27,
+            hidden = 1152,
+            heads = 16,
+            inter = 4304,
+            patch = 14,
+            image_size = 224,
+            norm_eps = 1e-6,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+        ],
+    ),
+    spec(
+        "pi0-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        arch = "pi0",
+        layers = 2,
+        vocab = 16384,
+        hidden = 512,
+        q_heads = 4,
+        kv_heads = 1,
+        head_dim = 128,
+        inter = 1024,
+        expert_hidden = 256,
+        expert_inter = 512,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 16,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 10000.0,
+        eps = 1e-6,
+        vision = struct(
+            depth = 2,
+            hidden = 256,
+            heads = 4,
+            inter = 512,
+            patch = 14,
+            image_size = 112,
+            norm_eps = 1e-6,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+        ],
+    ),
+]
+
+# Submodules: SigLIP vision tower + PaliGemma linear projector, and
+# Mixture-of-Experts joint-attention layer (PaliGemma 2B + Gemma 300M expert).
+
+def vision_block(t, dense_dt):
+    """One SigLIP encoder block: pre-LN dense attention + pre-LN GELU-tanh MLP."""
+    th, ti = t.hidden, t.inter
+    hd = th // t.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(th, dense_dt, eps = t.norm_eps),
+        q_proj = linear(th, th, dense_dt, bias = dense_dt),
+        k_proj = linear(th, th, dense_dt, bias = dense_dt),
+        v_proj = linear(th, th, dense_dt, bias = dense_dt),
+        out_proj = linear(th, th, dense_dt, bias = dense_dt),
+        norm2 = layernorm(th, dense_dt, eps = t.norm_eps),
+        fc1 = linear(th, ti, dense_dt, bias = dense_dt),
+        fc2 = linear(ti, th, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, y, segments):
+        n = s.norm1(y)
+        o = ops.attn.dense(s.q_proj(n), s.k_proj(n), s.v_proj(n), segments, hd, sm_scale)
+        y = residual_add(s.out_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), True)), y)
+
+    return module(s, forward)
+
+def vision_tower(c, t, dense_dt):
+    """PaliGemma SigLIP vision tower and linear multimodal projector."""
+    th = t.hidden
+    patch_w = 3 * t.patch * t.patch
+    grid_side = t.image_size // t.patch
+    positions = grid_side * grid_side
+    s = struct(
+        patch_embed = linear(patch_w, th, dense_dt, bias = dense_dt),
+        pos_embed = weight([positions, th], dense_dt),
+        blocks = [vision_block(t, dense_dt) for _ in range(t.depth)],
+        post_norm = layernorm(th, dense_dt, eps = t.norm_eps),
+        mm_proj = linear(th, c.hidden, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, arm):
+        x = ops.gather.pixels(arm.pixels(patch_w), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        segments = arm.patch_segments()
+        grid = arm.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, arm.image_grids(), segments, "bilinear", grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
+        for blk in s.blocks:
+            y = blk(y, segments)
+        return s.mm_proj(s.post_norm(y))
+
+    return module(s, forward)
+
+def joint_layer(c, proj_dt, kv_dt):
+    """One paired Pi0 layer: PaliGemma VLM stream and Gemma-300M action expert
+    stream sharing the same head geometry and paged KV cache."""
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    vh = c.hidden
+    eh = c.expert_hidden
+    s = struct(
+        vlm_attn_norm = rmsnorm(vh, eps = c.eps, plus_one = True),
+        vlm_q = linear(vh, q_w, proj_dt),
+        vlm_k = linear(vh, kv_w, proj_dt),
+        vlm_v = linear(vh, kv_w, proj_dt),
+        vlm_o = linear(q_w, vh, proj_dt),
+        vlm_mlp_norm = rmsnorm(vh, eps = c.eps, plus_one = True),
+        vlm_mlp = geglu(vh, c.inter, proj_dt),
+        exp_attn_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
+        exp_q = linear(eh, q_w, proj_dt),
+        exp_k = linear(eh, kv_w, proj_dt),
+        exp_v = linear(eh, kv_w, proj_dt),
+        exp_o = linear(q_w, eh, proj_dt),
+        exp_mlp_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
+        exp_mlp = geglu(eh, c.expert_inter, proj_dt),
+        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+    )
+
+    def forward(s, y_vlm, y_act, inputs, positions, is_act):
+        vn = s.vlm_attn_norm(y_vlm)
+        an = s.exp_attn_norm(y_act)
+        q = merge([s.vlm_q(vn), s.exp_q(an)])
+        k = merge([s.vlm_k(vn), s.exp_k(an)])
+        v = merge([s.vlm_v(vn), s.exp_v(an)])
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+
+        o_vlm, o_act = o.on(~is_act), o.on(is_act)
+        y_vlm = residual_add(s.vlm_o(o_vlm), y_vlm)
+        y_vlm = residual_add(s.vlm_mlp(s.vlm_mlp_norm(y_vlm)), y_vlm)
+        y_act = residual_add(s.exp_o(o_act), y_act)
+        y_act = residual_add(s.exp_mlp(s.exp_mlp_norm(y_act)), y_act)
+        return (y_vlm, y_act)
+
+    return module(s, forward)
+
+# Root model: Pi0 VLA (PaliGemma VLM prefix + Gemma-300M action expert suffix).
+
+def model(c, deploy):
+    proj_dt = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj_dt)
+    n_layers = deploy.layers or c.layers
+    build_tower = ("vision" in deploy.parts) and c.vision != None
+    eh = c.expert_hidden
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense_dt),
+        tower = vision_tower(c, c.vision, dense_dt) if build_tower else None,
+        state_proj = linear(c.state_dim, eh, dense_dt, bias = dense_dt),
+        action_in_proj = linear(c.action_dim, eh, dense_dt, bias = dense_dt),
+        action_time_mlp_in = linear(2 * eh, eh, dense_dt, bias = dense_dt),
+        action_time_mlp_out = linear(eh, eh, dense_dt, bias = dense_dt),
+        layers = [joint_layer(c, proj_dt, deploy.kv) for _ in range(n_layers)],
+        vlm_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        exp_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
+        action_out_proj = linear(eh, c.action_dim, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["vlm", "action"])
+        is_act = fact.switch("reading", "action")
+        vlm_arm = inputs.on(~is_act)
+        act_arm = inputs.on(is_act)
+        positions = inputs.positions()
+
+        towered = s.tower(vlm_arm) if s.tower != None else None
+        y_vlm = s.embed(vlm_arm.tokens()) * f32(sqrt(c.hidden))
+        if towered != None:
+            vlm_media = (~is_act) & fact.media
+            y_vlm = ops.gather.scatter_live_rows(
+                towered.on(vlm_media),
+                vlm_arm.patch_routes().on(vlm_media),
+                y_vlm.on(vlm_media),
+            ).everywhere().on(~is_act)
+
+        act_lanes = act_arm.request_of_token()
+        state_emb = ops.gather.rows(s.state_proj(act_arm.input("state", dense_dt, "lane", c.state_dim)), act_lanes)
+        act_emb = s.action_in_proj(act_arm.input("actions", dense_dt, "row", c.action_dim))
+        t = act_arm.input("timestep", dtype.f32, "lane", 1)
+        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 1.0 / c.min_period).cast(dense_dt)
+        time_emb = ops.gather.rows(t_freq, act_lanes)
+        act_time = s.action_time_mlp_out(ops.elemwise.silu(s.action_time_mlp_in(ops.gather.concat_cols([act_emb, time_emb]))))
+        is_state = act_arm.input("is_state", dtype.f32, "row", 1)
+        y_act = is_state.select(state_emb.cast(dtype.f32), act_time.cast(dtype.f32)).cast(dense_dt)
+
+        for layer in s.layers:
+            y_vlm, y_act = layer(y_vlm, y_act, inputs, positions, is_act)
+
+        x_vlm = ops.gather.rows(s.vlm_norm(y_vlm), vlm_arm.readout_rows())
+        output("logits", ops.linear.lm_head(x_vlm, s.embed))
+        x_act = ops.gather.rows(s.exp_norm(y_act), act_arm.readout_rows())
+        output("velocity", s.action_out_proj(x_act))
+
+    return module(s, forward)
+
+# Domain metadata: PaliGemma fixed 224x224 (16x16 patches -> 256 tokens) framing.
+
+def media(c, deploy):
+    """How a camera frame is framed for Pi0's PaliGemma SigLIP vision encoder."""
+    if "vision" not in deploy.parts or c.vision == None:
+        return None
+    t = c.vision
+    return struct(image = struct(
+        patch = t.patch,
+        block = 1,
+        mrope = False,
+        prefix = "",
+        placeholder = "<image>",
+        suffix = "",
+        frame = lambda _h, _w, _budget: (t.image_size, t.image_size),
+    ))
+
+# Checkpoints: LeRobot `lerobot/pi0_base` (`paligemma_with_expert.*` + top-level
+# `state_proj` and `action_*` flow-matching projections).
+# Note: `paligemma_with_expert.paligemma.lm_head.weight` is tied with `embed_tokens`
+# (which is omitted from safetensors); `gemma_expert.lm_head.weight` is an unused
+# artifact of HF Gemma instantiation and is intentionally skipped.
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read(reads, m):
+        emb_key = (
+            "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+            if has("paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight")
+            else "paligemma_with_expert.paligemma.lm_head.weight"
+        )
+        reads.read(m.embed, emb_key)
+        read_b(reads, m.state_proj, "state_proj")
+        read_b(reads, m.action_in_proj, "action_in_proj")
+        read_b(reads, m.action_time_mlp_in, "action_time_mlp_in")
+        read_b(reads, m.action_time_mlp_out, "action_time_mlp_out")
+        read_b(reads, m.action_out_proj, "action_out_proj")
+
+        v_pfx = "paligemma_with_expert.paligemma.model.language_model."
+        e_pfx = "paligemma_with_expert.gemma_expert.model."
+        reads.read(m.vlm_norm.w, v_pfx + "norm.weight")
+        reads.read(m.exp_norm.w, e_pfx + "norm.weight")
+
+        for l, layer in enumerate(m.layers):
+            vn = lambda leaf: "{}layers.{}.{}".format(v_pfx, l, leaf)
+            reads.read(layer.vlm_attn_norm.w, vn("input_layernorm.weight"))
+            reads.read(layer.vlm_q, vn("self_attn.q_proj.weight"))
+            reads.read(layer.vlm_k, vn("self_attn.k_proj.weight"))
+            reads.read(layer.vlm_v, vn("self_attn.v_proj.weight"))
+            reads.read(layer.vlm_o, vn("self_attn.o_proj.weight"))
+            reads.read(layer.vlm_mlp_norm.w, vn("post_attention_layernorm.weight"))
+            reads.read(layer.vlm_mlp.gate, vn("mlp.gate_proj.weight"))
+            reads.read(layer.vlm_mlp.up, vn("mlp.up_proj.weight"))
+            reads.read(layer.vlm_mlp.down, vn("mlp.down_proj.weight"))
+
+            en = lambda leaf: "{}layers.{}.{}".format(e_pfx, l, leaf)
+            reads.read(layer.exp_attn_norm.w, en("input_layernorm.weight"))
+            reads.read(layer.exp_q, en("self_attn.q_proj.weight"))
+            reads.read(layer.exp_k, en("self_attn.k_proj.weight"))
+            reads.read(layer.exp_v, en("self_attn.v_proj.weight"))
+            reads.read(layer.exp_o, en("self_attn.o_proj.weight"))
+            reads.read(layer.exp_mlp_norm.w, en("post_attention_layernorm.weight"))
+            reads.read(layer.exp_mlp.gate, en("mlp.gate_proj.weight"))
+            reads.read(layer.exp_mlp.up, en("mlp.up_proj.weight"))
+            reads.read(layer.exp_mlp.down, en("mlp.down_proj.weight"))
+
+        if m.tower != None:
+            t = m.tower
+            vp = lambda leaf: "paligemma_with_expert.paligemma.model.vision_tower.vision_model." + leaf
+            reads.read_expr(t.patch_embed.w, flattened(vp("embeddings.patch_embedding.weight"), t.patch_embed.w.shape))
+            reads.read(t.patch_embed.bias, vp("embeddings.patch_embedding.bias"))
+            reads.read(t.pos_embed, vp("embeddings.position_embedding.weight"))
+            read_ln(reads, t.post_norm, vp("post_layernorm"))
+            read_b(reads, t.mm_proj, "paligemma_with_expert.paligemma.model.multi_modal_projector.linear")
+            for l, blk in enumerate(t.blocks):
+                bn = lambda leaf: vp("encoder.layers.{}.{}".format(l, leaf))
+                read_ln(reads, blk.norm1, bn("layer_norm1"))
+                read_b(reads, blk.q_proj, bn("self_attn.q_proj"))
+                read_b(reads, blk.k_proj, bn("self_attn.k_proj"))
+                read_b(reads, blk.v_proj, bn("self_attn.v_proj"))
+                read_b(reads, blk.out_proj, bn("self_attn.out_proj"))
+                read_ln(reads, blk.norm2, bn("layer_norm2"))
+                read_b(reads, blk.fc1, bn("mlp.fc1"))
+                read_b(reads, blk.fc2, bn("mlp.fc2"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("action_in_proj.weight")
+                and has("paligemma_with_expert.gemma_expert.model.layers.0.self_attn.q_proj.weight")
+            ),
+            states = {
+                "chunk_size": c.chunk_size,
+                "max_action_dim": c.action_dim,
+                "max_state_dim": c.state_dim,
+                "num_inference_steps": c.steps,
+            },
+            extra = read,
+        ),
+    ]

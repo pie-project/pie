@@ -15,7 +15,14 @@ pub(super) struct ToEnd {
 pub(super) type Units = (u32, RsUnits);
 
 fn fold(old: Units, new: Units) -> Units {
-    let f = |a: u32, b: u32| (3 * a + b).div_ceil(4);
+    // Rounded toward the new peak: up as peaks rise, down as they fall, so
+    // a run of lower peaks reaches them (rounded up, 3 parts of 2 and one
+    // of 1 stay 2 for good).
+    let f = |a: u32, b: u32| {
+        let sum = 3 * u64::from(a) + u64::from(b);
+        let avg = if b >= a { sum.div_ceil(4) } else { sum / 4 };
+        u32::try_from(avg).unwrap_or(u32::MAX)
+    };
     (
         f(old.0, new.0),
         RsUnits {
@@ -33,6 +40,11 @@ impl ToEnd {
             None => peak,
             Some(learned) => fold(learned, peak),
         });
+    }
+
+    /// What a finished process held at most, as learned.
+    pub(super) fn peak(&self) -> Option<Units> {
+        self.peak
     }
 
     /// The most lanes the pools hold to their end at once: started together
@@ -84,5 +96,20 @@ mod tests {
         assert_eq!(to_end.lanes_to_end(1855, rs(9, 0)), Some(4));
         assert_eq!(to_end.lanes_to_end(1855, rs(9, 8)), Some(2));
         assert_eq!(to_end.lanes_to_end(1855, none), Some(68));
+    }
+
+    #[test]
+    fn a_learned_peak_falls_back_to_lower_peaks() {
+        let rs = |slots| RsUnits {
+            slots,
+            ..RsUnits::default()
+        };
+        let mut to_end = ToEnd::default();
+        to_end.learn((24, rs(2)));
+        to_end.learn((24, rs(1)));
+        assert_eq!(to_end.lanes_to_end(62928, rs(87)), Some(87));
+        // A higher peak is taken up at once, rounded up.
+        to_end.learn((24, rs(2)));
+        assert_eq!(to_end.lanes_to_end(62928, rs(87)), Some(43));
     }
 }

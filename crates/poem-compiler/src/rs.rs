@@ -66,17 +66,27 @@ pub struct BufferedConv {
 /// Mamba-2, `rs_mamba2` false), whose conv then commits with it.
 pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = BufferedConv> + '_ {
     let mut feeds: HashMap<u32, Feeds> = HashMap::new();
+    let mut record_feed = |id: ValueId, kind: Feeds| {
+        feeds.insert(id.0, kind);
+        if let Some(decl) = trace.values.get(id.0 as usize)
+            && let Def::Merge(arms) = &decl.def
+        {
+            for &(arm_v, _) in arms {
+                feeds.insert(arm_v.0, kind);
+            }
+        }
+    };
     for node in &trace.nodes {
         if let Operation::Ssm(op) = &node.op {
             match op {
-                Ssm::GatedDelta { qkv, .. } | Ssm::GatedDeltaChunked { qkv, .. } => {
-                    feeds.insert(qkv.0, Feeds::GatedDelta);
+                Ssm::GatedDelta { qkv, .. } => {
+                    record_feed(*qkv, Feeds::GatedDelta);
                 }
-                Ssm::Kda { mixed, .. } | Ssm::KdaChunked { mixed, .. } => {
-                    feeds.insert(mixed.0, Feeds::Kda);
+                Ssm::Kda { mixed, .. } => {
+                    record_feed(*mixed, Feeds::Kda);
                 }
-                Ssm::Mamba2 { xbc, .. } | Ssm::Mamba2Chunked { xbc, .. } => {
-                    feeds.insert(xbc.0, Feeds::Mamba2);
+                Ssm::Mamba2 { xbc, .. } => {
+                    record_feed(*xbc, Feeds::Mamba2);
                 }
                 _ => {}
             }
@@ -89,11 +99,17 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
         )
     };
     trace.nodes.iter().enumerate().filter_map(move |(node, n)| {
-        let (x, state, y, chunked) = match &n.op {
-            Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. }) => (*x, *state, *y, false),
-            Operation::Ssm(Ssm::CausalConv1dChunked { x, state, y, .. }) => (*x, *state, *y, true),
+        let (x, state, y) = match &n.op {
+            Operation::Ssm(Ssm::CausalConv1d {
+                x,
+                state,
+                epilogue: poem_ir::ConvOut::Silu,
+                y,
+                ..
+            }) => (*x, *state, *y),
             _ => return None,
         };
+        let chunked = !crate::regime::is_step_arm(trace, n);
         if !cached(state) {
             return None;
         }

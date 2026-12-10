@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 
-use worker::embedded::Settings;
+use server::Settings;
 
 /// A WebGPU device with the boot document the engine opens on it.
 pub struct Device {
@@ -39,7 +39,7 @@ pub fn parse_config(text: &str) -> Result<(Settings, String)> {
 }
 
 pub async fn request(doc: String) -> Result<Device> {
-    let (adapter, device, queue) = engine_wgpu::request_device(doc.as_bytes())
+    let (adapter, device, queue) = backend_wgpu::request_device(doc.as_bytes())
         .await
         .map_err(|e| anyhow!("{e}"))?;
     let info = adapter.get_info();
@@ -61,11 +61,14 @@ pub async fn request(doc: String) -> Result<Device> {
     })
 }
 
-pub fn open(device: Device) -> Result<runtime::engine::EngineBox> {
-    runtime::engine::backend::open::wgpu_on_device(
+pub fn open(device: Device) -> Result<server::backend::DriverBox> {
+    backend_wgpu::open_with_device(
         device.doc.as_bytes(),
+        runtime::engine::load::contract_for,
         device.adapter,
         device.device,
         device.queue,
     )
+    .map(|engine| Box::new(engine) as server::backend::DriverBox)
+    .map_err(::anyhow::Error::msg)
 }

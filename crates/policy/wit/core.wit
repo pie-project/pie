@@ -1,0 +1,213 @@
+package pie:policy@0.2.0;
+
+/// Types every Pie policy interface shares.
+interface types {
+    /// A request, from arrival to exit.
+    type process-id = string;
+
+    /// Related processes: the turns of a conversation, the branches of a search.
+    type session-id = string;
+
+    /// An engine instance, or a KV pool node: a worker with no `device` tier.
+    type worker-id = string;
+
+    /// KV state: a sequence of tokens from the start of a prompt.
+    type working-set-id = string;
+
+    /// A point on the host's monotonic clock, in nanoseconds.
+    type mark = u64;
+
+    /// A length of time, in nanoseconds.
+    type duration = u64;
+
+    /// Priority ordering score (higher is preferred / kept longer).
+    type priority = s64;
+
+    /// Where on a worker KV can sit, highest first.
+    enum tier {
+        /// Accelerator memory: ready to run.
+        device,
+        /// Host memory.
+        host,
+        /// Local storage.
+        disk,
+    }
+
+    /// The first `tokens` tokens of a working set (None = all of it).
+    record prefix {
+        working-set: working-set-id,
+        tokens: option<u32>,
+    }
+
+    variant subject {
+        global,
+        process(process-id),
+        session(session-id),
+        worker(worker-id),
+        working-set(working-set-id),
+    }
+
+    /// A list or an object travels as `text`, in JSON.
+    variant value {
+        boolean(bool),
+        int(s64),
+        float(f64),
+        text(string),
+    }
+
+    /// Why a write was not taken, or a row not enacted.
+    variant error-code {
+        not-supported,
+        invalid-argument,
+        limit-exceeded,
+        other(option<string>),
+    }
+
+    enum process-state {
+        pending,
+        waiting,
+        running,
+        paused,
+        exited,
+    }
+
+    enum outcome { completed, failed, cancelled }
+
+    enum by {
+        policy,
+        host,
+        client,
+    }
+
+    record exit {
+        process: process-id,
+        outcome: outcome,
+    }
+
+    record dispatch {
+        process: process-id,
+        worker: worker-id,
+    }
+
+    record pause {
+        process: process-id,
+        by: by,
+    }
+
+    record retention {
+        working-set: working-set-id,
+        worker: worker-id,
+    }
+
+    record eviction {
+        working-set: working-set-id,
+        worker: worker-id,
+        by: by,
+    }
+
+    record change {
+        subject: subject,
+        name: string,
+    }
+
+    variant event {
+        arrived(process-id),
+        dispatched(dispatch),
+        started(process-id),
+        paused(pause),
+        exited(exit),
+        closed(session-id),
+        retained(retention),
+        evicted(eviction),
+        worker-changed(worker-id),
+        hint-changed(change),
+        note-changed(change),
+        refused,
+        alarm,
+    }
+}
+
+/// What the host knows, as of the start of this call.
+interface snapshot {
+    use types.{process-id, session-id, worker-id, working-set-id, mark, duration, tier, process-state, subject, value};
+
+    record process {
+        id: process-id,
+        session: option<session-id>,
+        tenant: option<string>,
+        state: process-state,
+        worker: option<worker-id>,
+        arrival: mark,
+        first-token: option<mark>,
+        service: duration,
+        waited: duration,
+        prompt-tokens: option<u32>,
+        cached-tokens: option<u32>,
+        generated-tokens: u32,
+        max-tokens: option<u32>,
+    }
+
+    record room {
+        tier: tier,
+        capacity-tokens: option<u64>,
+        used-tokens: u64,
+    }
+
+    record worker {
+        id: worker-id,
+        draining: bool,
+        tiers: list<room>,
+        running: u32,
+        waiting: u32,
+        step: option<duration>,
+        as-of: mark,
+    }
+
+    record replica {
+        worker: worker-id,
+        tier: tier,
+        tokens: u32,
+    }
+
+    record working-set {
+        id: working-set-id,
+        parent: option<working-set-id>,
+        owner: option<process-id>,
+        session: option<session-id>,
+        tokens: u32,
+        last-use: mark,
+        copies: list<replica>,
+    }
+
+    get-processes: func() -> list<process>;
+    get-workers: func() -> list<worker>;
+    get-working-sets: func() -> list<working-set>;
+    get-process: func(id: process-id) -> option<process>;
+    get-worker: func(id: worker-id) -> option<worker>;
+    get-working-set: func(id: working-set-id) -> option<working-set>;
+    get-attr: func(subject: subject, name: string) -> option<value>;
+}
+
+/// Untrusted client hints on requests and sessions.
+interface hints {
+    use types.{subject, value};
+    get: func(subject: subject, name: string) -> option<value>;
+}
+
+/// Policy-to-policy notes persisted across restarts.
+interface notes {
+    use types.{subject, value, error-code};
+    get: func(subject: subject, writer: string, name: string) -> option<value>;
+    set: func(subject: subject, name: string, value: value) -> result<_, error-code>;
+    delete: func(subject: subject, name: string);
+}
+
+interface alarm {
+    use types.{mark};
+    set: func(when: mark);
+}
+
+interface terminate {
+    use types.{process-id, error-code};
+    terminate: func(process: process-id, reason: string) -> result<_, error-code>;
+}

@@ -51,7 +51,7 @@ pub struct Branches;
 #[decision(id = "compiler.dag_streams", flag, default = false, tune = engine)]
 pub struct DagStreams;
 
-/// Whether each chain of elementwise and row ops is lowered to a kernels-ir
+/// Whether each chain of elementwise and row ops is lowered to a poem-loop
 /// region (`fuse::chain`), for kernels-* to generate one kernel for, and
 /// the trace folded with each chain one `fused.region` op
 /// ([`crate::fuse::chain::fold`]). Off unless the backend registers it on
@@ -62,7 +62,7 @@ pub struct DagStreams;
 pub struct SynthRegions;
 
 /// Whether each matmul and the pointwise ops over its product are lowered
-/// to a kernels-ir anchored region (`fuse::anchor`), for a backend's
+/// to a poem-loop anchored region (`fuse::anchor`), for a backend's
 /// contraction skeletons to fill their hooks with, and the trace folded with
 /// each one `fused.anchored` op ([`crate::fuse::anchor::fold`]), before the
 /// row chains fold. Off unless the backend registers it on

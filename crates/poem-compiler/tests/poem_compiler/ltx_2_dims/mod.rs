@@ -1,4 +1,4 @@
-//! The widths and constants ltx_2's package declares.
+//! The widths and constants ltx2's package declares.
 
 pub const VAE_PATCH: u32 = 4;
 pub const VAE_EPS: f32 = 1e-8;

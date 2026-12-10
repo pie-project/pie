@@ -564,6 +564,39 @@ impl ResidencyPlanner {
         self.poke();
     }
 
+    /// Requeues `pid` after a shard `PinPages`/`PinRecords` returned `Exhausted`
+    /// WITHOUT immediately calling `self.poke()` into an identical retry spin-loop.
+    /// Instead, any eviction/completion wakes the planner naturally, with a bounded
+    /// 10 ms fallback timer so the restore never strands if no other work is active.
+    pub(super) fn requeue_restore_after_pin_exhausted(self: &Arc<Self>, pid: ProcessId) {
+        self.port.release_restore(pid);
+        let (model, engine) = self.port.locus();
+        let demand = Demand {
+            kv_pages: super::holdings::swapped_page_count(pid, model, engine),
+            rs: super::holdings::swapped_rs_units(pid, model, engine),
+        };
+        self.with_inner(|inner| {
+            let Some(proc) = inner.procs.get_mut(&pid) else {
+                return;
+            };
+            if proc.state != Residency::Restoring {
+                return;
+            }
+            proc.state = Residency::Evicted;
+            if inner.bind_restoring == Some(pid) {
+                inner.bind_restoring = None;
+            }
+            inner.enqueue(pid, WaitKind::Restore { demand });
+        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let planner = Arc::clone(self);
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                planner.poke();
+            });
+        }
+    }
+
     fn fail_restore_loud(self: &Arc<Self>, pid: ProcessId, reason: &str) {
         let reason = format!("KV restore failed: {reason}");
         // The engine's scheduler gone: the worker is shutting down, and the

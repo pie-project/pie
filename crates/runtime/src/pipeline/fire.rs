@@ -923,9 +923,19 @@ fn checkpoints_ahead(
 ) {
     for checkpoint in checkpoints
         .iter_mut()
-        .filter(|checkpoint| !checkpoint.snapshot)
+        .filter(|checkpoint| !checkpoint.snapshot && !checkpoint.declined)
     {
-        let forked = stores.rs.lock().unwrap().checkpoint_ahead(checkpoint.rs);
+        let forked = {
+            let mut rs = stores.rs.lock().unwrap();
+            if rs.checkpoint_room() {
+                rs.checkpoint_ahead(checkpoint.rs)
+            } else {
+                // Cache yields to running work: no record for the copy its
+                // set's next write would make, so none is kept.
+                checkpoint.declined = true;
+                continue;
+            }
+        };
         let snapshot = match forked {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => continue,
@@ -1099,7 +1109,7 @@ pub(crate) fn take_checkpoint(
             stores.rs.lock().unwrap().release_working_set(checkpoint.rs);
         }
     };
-    if !success {
+    if !success || checkpoint.declined {
         release();
         return Ok(());
     }
@@ -1178,6 +1188,9 @@ pub(crate) struct TakeCheckpoint {
     pub(crate) kv: crate::store::kv::page_table::WorkingSetId,
     pub(crate) rs: crate::store::rs::RsWorkingSetId,
     pub(crate) snapshot: bool,
+    /// Not taken: the device had no record for the copy it would cost
+    /// ([`crate::store::rs::RsStore::checkpoint_room`]).
+    pub(crate) declined: bool,
     pub(crate) pages: u64,
     pub(crate) key: crate::store::kv::hash::Hash256,
 }

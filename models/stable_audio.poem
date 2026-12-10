@@ -1,0 +1,433 @@
+# Stable Audio Open 1.0 (`Comfy-Org/stable-audio-open-1.0`,
+# `stabilityai/stable-audio-open-1.0`): 24-layer continuous-latent DiT with
+# partial 1D RoPE, GQA cross-attention over T5 + Fourier timing embeddings,
+# packed SwiGLU FFN, and Oobleck 1D Snake-dilated stereo autoencoder (2048x
+# compression between 44.1 kHz stereo audio and 64-ch latents).
+
+load("//lib/elemwise.poem", "residual_add", _snake = "snake")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+
+SPECS = [
+    spec(
+        "stable-audio-open-1.0",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "stable_audio",
+        layers = 24,
+        vocab = 32128,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        dim = 1536,
+        heads = 24,
+        kv_heads = 12,
+        head_dim = 64,
+        rotary_dim = 32,
+        ffn = 6144,
+        cond_dim = 768,
+        latent_dim = 64,
+        fourier_dim = 128,
+        theta = 10000.0,
+        eps = 1e-6,
+        audio_ch = 2,
+        vae_channels = [128, 128, 256, 512, 1024, 2048],
+        vae_strides = [2, 4, 4, 8, 8],
+        vae_dilations = [1, 3, 9],
+    ),
+    spec(
+        "stable-audio-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "stable_audio",
+        layers = 2,
+        vocab = 4096,
+        dim = 256,
+        heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        rotary_dim = 32,
+        ffn = 512,
+        cond_dim = 128,
+        latent_dim = 64,
+        fourier_dim = 32,
+        theta = 10000.0,
+        eps = 1e-6,
+        audio_ch = 2,
+        vae_channels = [32, 32, 64],
+        vae_strides = [2, 4],
+        vae_dilations = [1, 3],
+    ),
+]
+
+# Submodules: SnakeBeta activation, Oobleck residual unit, Oobleck stereo VAE
+# encoder & decoder (Voxel), Fourier timing conditioners, and DiT transformer
+# with partial RoPE self-attention and GQA cross-attention (Token).
+
+def snake_beta(ch):
+    s = struct(
+        alpha = weight([ch], dtype.f32),
+        beta = weight([ch], dtype.f32),
+    )
+
+    def forward(s, x):
+        return _snake(x, s.alpha, s.beta)
+
+    return module(s, forward)
+
+def oobleck_res_unit(ch, dilation):
+    pad7 = 3 * dilation
+    k7 = conv([7, 1, 1], [1, 1, 1], [pad7, 0, 0], dilation = dilation)
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    s = struct(
+        snake1 = snake_beta(ch),
+        conv1 = conv3d(ch, ch, 7, dtype.bf16, bias = dtype.f32),
+        snake2 = snake_beta(ch),
+        conv2 = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(s.snake1(x), grid, k7)[0]
+        h = s.conv2(s.snake2(h), grid, k1)[0]
+        return residual_add(h, x)
+
+    return module(s, forward)
+
+def oobleck_enc_block(c_in, c_out, stride, dilations):
+    k = 2 * stride
+    pad_f = (stride + 1) // 2
+    pad_b = stride // 2
+    s_down = conv([k, 1, 1], [stride, 1, 1], [pad_f, 0, 0], pad_back = [pad_b, 0, 0])
+    s = struct(
+        units = [oobleck_res_unit(c_in, d) for d in dilations],
+        snake = snake_beta(c_in),
+        down = conv3d(c_in, c_out, k, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        for u in s.units:
+            x = u(x, grid)
+        return s.down(s.snake(x), grid, s_down)
+
+    return module(s, forward)
+
+def oobleck_encoder(c):
+    chs = c.vae_channels
+    k7 = conv([7, 1, 1], [1, 1, 1], [3, 0, 0])
+    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    s = struct(
+        first = conv3d(c.audio_ch, chs[0], 7, dtype.bf16, bias = dtype.f32),
+        blocks = [oobleck_enc_block(chs[i], chs[i + 1], st, c.vae_dilations) for i, st in enumerate(c.vae_strides)],
+        snake = snake_beta(chs[-1]),
+        last = conv3d(chs[-1], 2 * c.latent_dim, 3, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("audio", dtype.bf16, "voxel", c.audio_ch)
+        x = s.first(x, grid, k7)[0]
+        for blk in s.blocks:
+            x, grid = blk(x, grid)
+        x = s.last(s.snake(x), grid, k3)[0]
+        output("latent", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def oobleck_dec_block(c_in, c_out, stride, dilations):
+    k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s = struct(
+        snake = snake_beta(c_in),
+        up = conv3d(c_in, stride * c_out, 2, dtype.bf16, bias = dtype.f32),
+        units = [oobleck_res_unit(c_out, d) for d in dilations],
+    )
+
+    def forward(s, x, grid):
+        x = s.up(s.snake(x), grid, k2_up)[0]
+        x, grid = ops.conv.pixel_shuffle(x, grid, [stride, 1, 1])
+        for u in s.units:
+            x = u(x, grid)
+        return (x, grid)
+
+    return module(s, forward)
+
+def oobleck_decoder(c):
+    chs = list(reversed(c.vae_channels))
+    strides = list(reversed(c.vae_strides))
+    k7 = conv([7, 1, 1], [1, 1, 1], [3, 0, 0])
+    s = struct(
+        first = conv3d(c.latent_dim, chs[0], 7, dtype.bf16, bias = dtype.f32),
+        blocks = [oobleck_dec_block(chs[i], chs[i + 1], st, c.vae_dilations) for i, st in enumerate(strides)],
+        snake = snake_beta(chs[-1]),
+        last = conv3d(chs[-1], c.audio_ch, 7, dtype.bf16),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("latent", dtype.bf16, "voxel", c.latent_dim)
+        x = s.first(x, grid, k7)[0]
+        for blk in s.blocks:
+            x, grid = blk(x, grid)
+        x = s.last(s.snake(x), grid, k7)[0]
+        output("audio", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def number_embedder(fourier_dim, cond_dim):
+    s = struct(
+        freqs = weight([fourier_dim], dtype.f32),
+        proj = linear(2 * fourier_dim + 1, cond_dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, x):
+        # x is [lanes, 1] f32 scalar; build [x, sin(2*pi*x*w), cos(2*pi*x*w)].
+        ang = ((iota_like(x, fourier_dim) * 0.0 + x) * s.freqs) * 6.283185307179586
+        feat = ops.gather.concat_cols([x, ang.sin(), ang.cos()]).cast(dtype.bf16)
+        return s.proj(feat)
+
+    return module(s, forward)
+
+def dit_layer(c, dt):
+    dim = c.dim
+    hd = c.head_dim
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        pre_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        self_qkv = linear(dim, 3 * dim, dt),
+        self_out = linear(dim, dim, dt),
+        cross_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        cross_q = linear(dim, dim, dt),
+        cross_kv = linear(c.cond_dim, 2 * kv_w, dt),
+        cross_out = linear(dim, dim, dt),
+        ff_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        ff1 = linear(dim, 2 * c.ffn, dt, bias = True),
+        ff2 = linear(c.ffn, dim, dt, bias = True),
+    )
+
+    def forward(s, x, ctx, positions, lat_g, ctx_g):
+        qkv = s.self_qkv(s.pre_norm(x))
+        q, rest = ops.gather.split_cols(qkv, dim)
+        k, v = ops.gather.split_cols(rest, dim)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        so = ops.attn.ragged(
+            ops.gather.pack_rows(q, lat_g.perm),
+            ops.gather.pack_rows(k, lat_g.perm),
+            ops.gather.pack_rows(v, lat_g.perm),
+            lat_g.csr,
+            lat_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        x = residual_add(s.self_out(ops.gather.unpack_rows(so, lat_g.perm)), x)
+
+        cq = s.cross_q(s.cross_norm(x))
+        ck, cv = ops.gather.split_cols(s.cross_kv(ctx), kv_w)
+        co = ops.attn.ragged(
+            ops.gather.pack_rows(cq, lat_g.perm),
+            ops.gather.pack_rows(ck, ctx_g.perm),
+            ops.gather.pack_rows(cv, ctx_g.perm),
+            lat_g.csr,
+            ctx_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        x = residual_add(s.cross_out(ops.gather.unpack_rows(co, lat_g.perm)), x)
+
+        # Stable Audio GLU splits [value, gate] along channels (gate is the second half).
+        up, gate = ops.gather.split_cols(s.ff1(s.ff_norm(x)), c.ffn)
+        return residual_add(s.ff2(glu(gate, gating.swiglu(), up = up)), x)
+
+    return module(s, forward)
+
+def dit_backbone(c, dt):
+    s = struct(
+        sec_start = number_embedder(c.fourier_dim, c.cond_dim),
+        sec_total = number_embedder(c.fourier_dim, c.cond_dim),
+        t_freqs = weight([c.fourier_dim], dtype.f32),
+        t_fc1 = linear(2 * c.fourier_dim, c.dim, dtype.bf16, bias = True),
+        t_fc2 = linear(c.dim, c.dim, dtype.bf16, bias = True),
+        cond_fc1 = linear(c.cond_dim, c.cond_dim, dtype.bf16),
+        cond_fc2 = linear(c.cond_dim, c.cond_dim, dtype.bf16),
+        global_fc1 = linear(2 * c.cond_dim, c.dim, dtype.bf16),
+        global_fc2 = linear(c.dim, c.dim, dtype.bf16),
+        pre_conv = linear(c.latent_dim, c.latent_dim, dtype.bf16),
+        post_conv = linear(c.latent_dim, c.latent_dim, dtype.bf16),
+        project_in = linear(c.latent_dim, c.dim, dtype.bf16),
+        layers = [dit_layer(c, dt) for _ in range(c.layers)],
+        project_out = linear(c.dim, c.latent_dim, dtype.bf16),
+    )
+
+    def forward(s, arm):
+        is_ctx = fact.switch("stream", "context")
+        ctx_arm, lat_arm = arm.on(is_ctx), arm.on(~is_ctx)
+        ctx_g = struct(perm = ctx_arm.row_permutation(), csr = ctx_arm.group_indptr())
+        lat_g = struct(perm = lat_arm.row_permutation(), csr = lat_arm.group_indptr())
+        lanes = lat_arm.request_of_token()
+        positions = lat_arm.positions()
+
+        t = lat_arm.input("t", dtype.f32, "lane", 1)
+        ang = ((iota_like(t, c.fourier_dim) * 0.0 + t) * s.t_freqs) * 6.283185307179586
+        t_feat = ops.gather.concat_cols([ang.cos(), ang.sin()]).cast(dtype.bf16)
+        temb = s.t_fc2(ops.elemwise.silu(s.t_fc1(t_feat)))
+
+        s0 = s.sec_start(lat_arm.input("seconds_start", dtype.f32, "lane", 1))
+        s1 = s.sec_total(lat_arm.input("seconds_total", dtype.f32, "lane", 1))
+        gemb = s.global_fc2(ops.elemwise.silu(s.global_fc1(ops.gather.concat_cols([s0, s1]))))
+        global_cond = ops.gather.rows(residual_add(gemb, temb), lanes)
+
+        ctx_raw = ctx_arm.input("context", dtype.bf16, "row", c.cond_dim)
+        ctx = s.cond_fc2(ops.elemwise.silu(s.cond_fc1(ctx_raw)))
+
+        z = lat_arm.input("latent", dtype.bf16, "row", c.latent_dim)
+        z_res = residual_add(s.pre_conv(z), z)
+        x = residual_add(s.project_in(z_res), global_cond)
+        for layer in s.layers:
+            x = layer(x, ctx, positions, lat_g, ctx_g)
+        out = s.project_out(x)
+        out = residual_add(s.post_conv(out), out)
+        output("velocity", out)
+
+    return module(s, forward)
+
+# Root model: Stable Audio Open 1.0.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        vae_enc = oobleck_encoder(c),
+        vae_dec = oobleck_decoder(c),
+        dit = dit_backbone(c, dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["dit", "vae.encode", "vae.decode"])
+        switch("stream", ["tokens", "context"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.dit(reading("dit"))
+        s.vae_enc(reading("vae.encode"))
+        s.vae_dec(reading("vae.decode"))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_gb(reads, ln, stem):
+        reads.read(ln.w, stem + ".gamma")
+        reads.read(ln.bias, stem + ".beta")
+
+    def read_snake(reads, sn, stem):
+        reads.read(sn.alpha, stem + ".alpha")
+        reads.read(sn.beta, stem + ".beta")
+
+    def wn_name(stem):
+        if has(stem + ".weight"):
+            return stem + ".weight"
+        if has(stem + ".weight_v"):
+            return stem + ".weight_v"
+        return stem + ".parametrizations.weight.original1"
+
+    def read_wn_conv(reads, cv, stem, biased = True):
+        name = wn_name(stem)
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        if biased:
+            reads.read(cv.bias, stem + ".bias")
+
+    def read_res_unit(reads, u, stem):
+        read_snake(reads, u.snake1, stem + ".layers.0")
+        read_wn_conv(reads, u.conv1, stem + ".layers.1")
+        read_snake(reads, u.snake2, stem + ".layers.2")
+        read_wn_conv(reads, u.conv2, stem + ".layers.3")
+
+    def read(reads, m):
+        d = m.dit
+        cp = "conditioner.conditioners."
+        reads.read(d.sec_start.freqs, cp + "seconds_start.embedder.embedding.0.weights")
+        read_b(reads, d.sec_start.proj, cp + "seconds_start.embedder.embedding.1")
+        reads.read(d.sec_total.freqs, cp + "seconds_total.embedder.embedding.0.weights")
+        read_b(reads, d.sec_total.proj, cp + "seconds_total.embedder.embedding.1")
+
+        mp = "model.model."
+        tf = mp + "timestep_features.weight"
+        reads.read_expr(d.t_freqs, src(tf).transmute([c.fourier_dim], stored(tf)))
+        read_b(reads, d.t_fc1, mp + "to_timestep_embed.0")
+        read_b(reads, d.t_fc2, mp + "to_timestep_embed.2")
+        reads.read(d.cond_fc1, mp + "to_cond_embed.0.weight")
+        reads.read(d.cond_fc2, mp + "to_cond_embed.2.weight")
+        reads.read(d.global_fc1, mp + "to_global_embed.0.weight")
+        reads.read(d.global_fc2, mp + "to_global_embed.2.weight")
+
+        pre_w = mp + "preprocess_conv.weight"
+        post_w = mp + "postprocess_conv.weight"
+        reads.read_expr(d.pre_conv, src(pre_w).transmute([c.latent_dim, c.latent_dim], stored(pre_w)))
+        reads.read_expr(d.post_conv, src(post_w).transmute([c.latent_dim, c.latent_dim], stored(post_w)))
+        reads.read(d.project_in, mp + "transformer.project_in.weight")
+        reads.read(d.project_out, mp + "transformer.project_out.weight")
+
+        for i, layer in enumerate(d.layers):
+            lp = "{}transformer.layers.{}.".format(mp, i)
+            read_gb(reads, layer.pre_norm, lp + "pre_norm")
+            reads.read(layer.self_qkv, lp + "self_attn.to_qkv.weight")
+            reads.read(layer.self_out, lp + "self_attn.to_out.weight")
+            read_gb(reads, layer.cross_norm, lp + "cross_attend_norm")
+            reads.read(layer.cross_q, lp + "cross_attn.to_q.weight")
+            reads.read(layer.cross_kv, lp + "cross_attn.to_kv.weight")
+            reads.read(layer.cross_out, lp + "cross_attn.to_out.weight")
+            read_gb(reads, layer.ff_norm, lp + "ff_norm")
+            read_b(reads, layer.ff1, lp + "ff.ff.0.proj")
+            read_b(reads, layer.ff2, lp + "ff.ff.2")
+
+        ep = "pretransform.model.encoder.layers."
+        read_wn_conv(reads, m.vae_enc.first, ep + "0")
+        for i, blk in enumerate(m.vae_enc.blocks):
+            bp = "{}{}.".format(ep, i + 1)
+            for j, u in enumerate(blk.units):
+                read_res_unit(reads, u, bp + "layers.{}".format(j))
+            read_snake(reads, blk.snake, bp + "layers.{}".format(len(blk.units)))
+            read_wn_conv(reads, blk.down, bp + "layers.{}".format(len(blk.units) + 1))
+        read_snake(reads, m.vae_enc.snake, ep + "{}".format(len(m.vae_enc.blocks) + 1))
+        read_wn_conv(reads, m.vae_enc.last, ep + "{}".format(len(m.vae_enc.blocks) + 2))
+
+        dp = "pretransform.model.decoder.layers."
+        chs = list(reversed(c.vae_channels))
+        strides = list(reversed(c.vae_strides))
+        read_wn_conv(reads, m.vae_dec.first, dp + "0")
+        for i, blk in enumerate(m.vae_dec.blocks):
+            bp = "{}{}.".format(dp, i + 1)
+            c_in, c_out, r = chs[i], chs[i + 1], strides[i]
+            read_snake(reads, blk.snake, bp + "layers.0")
+            up_stem = bp + "layers.1"
+            up_w = wn_name(up_stem)
+            reads.read_expr(
+                blk.up.w,
+                src(up_w).permute([c_in, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * c_in], stored(up_w)),
+            )
+            reads.read_expr(blk.up.bias, src(up_stem + ".bias").gather(0, [o // r for o in range(r * c_out)]))
+            for j, u in enumerate(blk.units):
+                read_res_unit(reads, u, bp + "layers.{}".format(j + 2))
+        read_snake(reads, m.vae_dec.snake, dp + "{}".format(len(m.vae_dec.blocks) + 1))
+        read_wn_conv(reads, m.vae_dec.last, dp + "{}".format(len(m.vae_dec.blocks) + 2), biased = False)
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("model.model.transformer.layers.0.self_attn.to_qkv.weight") and (
+                has("pretransform.model.decoder.layers.0.weight_v") or has("pretransform.model.decoder.layers.0.weight")
+            ),
+            extra = read,
+        ),
+    ]

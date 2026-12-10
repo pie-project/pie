@@ -11,7 +11,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use cluster_defaults::{Helpers, Placement, decode_workers, pools, rank, wake};
-use plex::prelude::*;
+use policy::prelude::*;
 
 /// Workers each run is kept on; the one that computed it may be one of them.
 const COPIES: usize = 2;
@@ -73,4 +73,4 @@ impl Policy for Replicate {
     }
 }
 
-plex::export!(Replicate);
+policy::export!(Replicate);

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Guard {
     Always,
     Fact(u8),
@@ -18,12 +18,27 @@ impl std::ops::Not for Guard {
 }
 
 impl Guard {
+    /// `a ∧ b`, spelled as one side when its conjuncts already hold every
+    /// conjunct of the other: a node narrowed twice by the same condition
+    /// keeps the guard its neighbours spell, so a fusion that joins nodes
+    /// of one guard sees one.
     #[must_use]
     pub fn and(a: Guard, b: Guard) -> Guard {
         match (a, b) {
             (Guard::Always, x) | (x, Guard::Always) => x,
+            (a, b) if a.spells_all(&b) => a,
+            (a, b) if b.spells_all(&a) => b,
             (a, b) => Guard::And(Box::new(a), Box::new(b)),
         }
+    }
+
+    /// Whether every conjunct of `other` is spelled among this guard's.
+    fn spells_all(&self, other: &Guard) -> bool {
+        let mut mine = Vec::new();
+        self.conjuncts(&mut mine);
+        let mut theirs = Vec::new();
+        other.conjuncts(&mut theirs);
+        theirs.iter().all(|t| mine.contains(t))
     }
 
     #[must_use]
@@ -169,5 +184,23 @@ impl Guard {
             self.holds(word)
         });
         if every { Guard::Always } else { self }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Guard;
+
+    #[test]
+    fn a_conjunct_already_held_is_not_spelled_again() {
+        let (a, b) = (!Guard::Fact(0), !Guard::Fact(1));
+        let both = Guard::and(a.clone(), b.clone());
+        let again = Guard::and(Guard::and(both.clone(), a.clone()), b.clone());
+        assert_eq!(again, both);
+        assert_eq!(Guard::and(a.clone(), both.clone()), both);
+        assert_eq!(Guard::and(both.clone(), both.clone()), both);
+        let fresh = Guard::and(both.clone(), Guard::Fact(2));
+        assert!(matches!(fresh, Guard::And(..)));
+        assert!(fresh.equivalent(&Guard::and(Guard::Fact(2), both)));
     }
 }

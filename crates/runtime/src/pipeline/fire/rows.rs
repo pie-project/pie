@@ -438,17 +438,38 @@ pub(super) fn mask_rows(share: u32, span: u64, context: u64, rung: impl Fn(u32) 
 /// The prompt rows one fire on `engine` carries: the prefill budget shared
 /// among the live lanes.
 pub(super) fn prefill_share(page: u32, engine: usize) -> u32 {
+    let live = crate::inferlet::process::live_count();
     crate::engine::get_spec(engine).map_or(u32::MAX, |spec| {
-        crate::inferlet::host::model::prefill_share(
+        let share = crate::inferlet::host::model::prefill_share(
             // Within the pool's activation rung (SPEC decision 6).
             crate::inferlet::host::model::prefill_budget(spec.limits)
                 .min(crate::store::shared::fire_cap(engine) as usize)
                 .max(1),
-            crate::inferlet::process::live_count(),
+            live,
             page as usize,
-        )
+        );
+        share.min(mixed_piece(live, page))
     })
 }
+
+/// The prompt rows a piece takes beside `live - 1` other lanes' decodes:
+/// a few rows for each, so that a step's prompt work stays in proportion
+/// to the decode batch it holds up (a deep batch, already a long step,
+/// takes wide pieces; a shallow one, whose step is short, takes narrow
+/// ones), and never below [`MIXED_PIECE_FLOOR`]. A lone lane takes its
+/// whole share.
+pub(super) fn mixed_piece(live: usize, page: u32) -> u32 {
+    if live <= 1 {
+        return u32::MAX;
+    }
+    let per_lane = MIXED_PIECE_PER_LANE;
+    let page = page.max(1) as usize;
+    let rows = (live - 1).saturating_mul(per_lane).max(MIXED_PIECE_FLOOR);
+    u32::try_from(rows.div_ceil(page) * page).unwrap_or(u32::MAX)
+}
+
+const MIXED_PIECE_PER_LANE: usize = 8;
+const MIXED_PIECE_FLOOR: usize = 1024;
 
 /// The rows a fire on `engine` takes to carry `rows` of a prompt whole
 /// beside the decode row each other live lane spends in it

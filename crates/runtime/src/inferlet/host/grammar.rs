@@ -98,8 +98,8 @@ fn matcher_of(compiled: Arc<CompiledGrammar>) -> Matcher {
 }
 
 /// A matcher at the start of what a client wrote.
-pub(crate) fn compile_matcher(source: &client_api::GrammarSource) -> Result<Matcher> {
-    use client_api::GrammarSource;
+pub(crate) fn compile_matcher(source: &client::GrammarSource) -> Result<Matcher> {
+    use client::GrammarSource;
     let compiler = grammar_compiler();
     Ok(matcher_of(match source {
         GrammarSource::JsonSchema(schema) => {

@@ -9,7 +9,10 @@ use crate::value::ValueId;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "attn")]
 pub enum Attn {
-    PlanDecode {
+    /// Unified paged attention plan (`StructKind::AttnPlan`). Backend
+    /// `RegimeSplit` / dispatch chooses single-token decode vs. multi-token
+    /// prefill or grouped-GQA prefill execution (Poem v3.5 N4).
+    Plan {
         #[input(I32)]
         kv_indptr: ValueId,
         #[input(I32)]
@@ -25,62 +28,13 @@ pub enum Attn {
         #[output]
         plan: ValueId,
     },
-    PlanPrefill {
-        #[input(I32)]
-        kv_indptr: ValueId,
-        #[input(I32)]
-        kv_indices: ValueId,
-        #[input(I32)]
-        last_page_len: ValueId,
-        #[input(I32)]
-        kv_len: ValueId,
-        q_heads: u32,
-        kv_heads: u32,
-        head_dim: u32,
-        window: Option<u32>,
-        #[output]
-        plan: ValueId,
-    },
-    /// Each row's query against its lane's paged keys, as one token's. A
-    /// selection (`selection`, its run of blocks as `selected` lays them out)
-    /// reads only those blocks; a relative bias (`bias`, as `rel` scales it)
-    /// adds each key's learned offset; `lse` writes the rows' log-sum-exp.
-    /// `mask` is the fire's [`crate::RuntimeInput::Mask`]: per-lane data,
-    /// each lane's mask or its word stating none, read as
-    /// [`Attn::Prefill`]'s is.
-    Decode {
+    /// Unified paged attention over a request's KV cache (`causal`, optional
+    /// per-lane `mask`, `selection`, relative `bias`, replay `floor`, `window`,
+    /// and optional per-row `lse`). Replaces split `Attn::Decode`/`Prefill`.
+    Paged {
         #[input]
         q: ValueId,
-        #[input(DECODE_PLAN)]
-        plan: ValueId,
-        #[input(CACHE)]
-        cache: ValueId,
-        #[input]
-        mask: Option<ValueId>,
-        #[input(I32)]
-        selection: Option<ValueId>,
-        #[input(F32)]
-        bias: Option<ValueId>,
-        window: Option<u32>,
-        head_dim: u32,
-        sm_scale: f32,
-        selected: Option<Blocks>,
-        rel: Option<Relative>,
-        #[output]
-        o: ValueId,
-        #[output(F32)]
-        lse: Option<ValueId>,
-    },
-    /// Each row's query against its lane's paged keys, causal where `causal`, masked by `mask`
-    /// (the fire's [`crate::RuntimeInput::Mask`], per-lane data: a lane stating no mask reads
-    /// every key its bounds give, in the same body as a lane stating one). A
-    /// selection, a relative bias and `lse` as [`Attn::Decode`]'s; `floor`,
-    /// each row's least window position (i32 a row, from
-    /// `attn.replay_floor`), below which the window reads no key.
-    Prefill {
-        #[input]
-        q: ValueId,
-        #[input(PREFILL_PLAN)]
+        #[input(ATTN_PLAN)]
         plan: ValueId,
         #[input(CACHE)]
         cache: ValueId,
@@ -162,7 +116,7 @@ pub enum Attn {
     ScoreCapture {
         #[input]
         q: ValueId,
-        #[input(PREFILL_PLAN)]
+        #[input(ATTN_PLAN)]
         plan: ValueId,
         #[input(CACHE)]
         cache: ValueId,
@@ -185,33 +139,6 @@ pub enum Attn {
         keys: ValueId,
         #[output(F32)]
         pages: ValueId,
-    },
-    Sink {
-        #[input]
-        o: ValueId,
-        #[input(F32)]
-        lse: ValueId,
-        #[input]
-        sink: ValueId,
-        head_dim: u32,
-        #[output(alias = o)]
-        o_out: ValueId,
-    },
-    MergeLse {
-        #[input]
-        o1: ValueId,
-        #[input(F32)]
-        lse1: ValueId,
-        #[input]
-        o2: ValueId,
-        #[input(F32)]
-        lse2: ValueId,
-        heads: u32,
-        head_dim: u32,
-        #[output]
-        o: ValueId,
-        #[output(F32)]
-        lse: ValueId,
     },
     /// Each row's key and value written at its page and offset; without
     /// `v`, `k` is one plane a pool reads as both (a shared-kv latent).
@@ -241,45 +168,6 @@ pub enum Attn {
         #[output]
         plan: ValueId,
     },
-    MlaLatents {
-        #[input]
-        kv_a: ValueId,
-        #[input]
-        weight: ValueId,
-        eps: f32,
-        kv_lora_rank: u32,
-        #[output]
-        kv_c: ValueId,
-        #[output]
-        k_pe: ValueId,
-    },
-    MlaLatentsRope {
-        #[input]
-        kv_a: ValueId,
-        #[input(I32)]
-        positions: ValueId,
-        #[input]
-        weight: ValueId,
-        eps: f32,
-        kv_lora_rank: u32,
-        rope_dim: u32,
-        theta: f32,
-        #[output]
-        kv_c: ValueId,
-        #[output]
-        k_pe: ValueId,
-    },
-    MlaSplitQB {
-        #[input]
-        q_b: ValueId,
-        heads: u32,
-        nope_dim: u32,
-        rope_dim: u32,
-        #[output]
-        q_nope: ValueId,
-        #[output]
-        q_pe: ValueId,
-    },
     MlaAbsorbQ {
         #[input]
         q_nope: ValueId,
@@ -304,11 +192,14 @@ pub enum Attn {
         #[output]
         o: ValueId,
     },
+    /// Append compressed latent rows (`kv_c`) and optional rotated key rows
+    /// (`k_pe`) to a paged cache; `k_pe = None` performs an index-only key
+    /// append without RoPE.
     MlaKvAppend {
         #[input]
         kv_c: ValueId,
         #[input]
-        k_pe: ValueId,
+        k_pe: Option<ValueId>,
         #[input(CACHE)]
         cache: ValueId,
         #[input(I32)]
@@ -316,7 +207,11 @@ pub enum Attn {
         #[input(I32)]
         write_offset: ValueId,
     },
-    MlaDecode {
+    /// Unified absorbed MLA paged attention over a request's compressed latent
+    /// KV cache (optional token `selection`, `window`, and per-row `lse`).
+    /// Replaces split `Attn::MlaDecode`/`MlaPrefill`; backend regime dispatch
+    /// chooses single-token decode vs. multi-token prefill execution.
+    MlaPaged {
         #[input]
         q: ValueId,
         #[input(MLA_PLAN)]
@@ -340,58 +235,6 @@ pub enum Attn {
         o: ValueId,
         #[output(F32)]
         lse: Option<ValueId>,
-    },
-    MlaPrefill {
-        #[input]
-        q: ValueId,
-        #[input(MLA_PLAN)]
-        plan: ValueId,
-        #[input]
-        q_pe: ValueId,
-        /// The latent rows a query reads, where a selection picks them;
-        /// none reads its whole window.
-        #[input(I32)]
-        selection: Option<ValueId>,
-        #[input(CACHE)]
-        cache: ValueId,
-        /// The tokens a query reads back through, itself included; none
-        /// reads every row.
-        #[serde(default)]
-        window: Option<u32>,
-        heads: u32,
-        kv_lora_rank: u32,
-        sm_scale: f32,
-        #[output]
-        o: ValueId,
-        #[output(F32)]
-        lse: Option<ValueId>,
-    },
-    IndexLayernormRope {
-        #[input]
-        k: ValueId,
-        #[input(I32)]
-        positions: ValueId,
-        #[input]
-        weight: ValueId,
-        #[input]
-        bias: ValueId,
-        eps: f32,
-        rope_dim: u32,
-        theta: f32,
-        #[output(alias = k)]
-        k_out: ValueId,
-    },
-    IndexRope {
-        #[input]
-        q: ValueId,
-        #[input(I32)]
-        positions: ValueId,
-        heads: u32,
-        head_dim: u32,
-        rope_dim: u32,
-        theta: f32,
-        #[output(alias = q)]
-        q_out: ValueId,
     },
     IndexTopk {
         #[input]
@@ -409,16 +252,6 @@ pub enum Attn {
         #[output(I32)]
         selection: ValueId,
     },
-    IndexKvAppend {
-        #[input]
-        k: ValueId,
-        #[input(CACHE)]
-        keys: ValueId,
-        #[input(I32)]
-        write_page: ValueId,
-        #[input(I32)]
-        write_offset: ValueId,
-    },
     IndexBlockMean {
         #[input(I32)]
         boundary_pos: ValueId,
@@ -432,14 +265,13 @@ pub enum Attn {
         entries: ValueId,
     },
     /// Where the rows close entries of a pool compressing `ratio` positions
-    /// each, for one token's rows (`decode`) or a prompt's.
+    /// each.
     PoolBoundary {
         #[input(I32)]
         positions: ValueId,
         #[input(U8)]
         row_valid: ValueId,
         ratio: u32,
-        decode: bool,
         #[output(I32)]
         boundary_pos: ValueId,
         #[output(I32)]

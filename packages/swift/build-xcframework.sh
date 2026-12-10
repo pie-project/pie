@@ -11,8 +11,9 @@ root="$(cd ../.. && pwd)"
 profile="${1:-release}"
 case "$profile" in
   release) flag="--release"; dir=release ;;
+  dist) flag="--profile dist"; dir=dist ;;
   dev) flag=""; dir=debug ;;
-  *) echo "usage: $0 [release|dev]" >&2; exit 2 ;;
+  *) echo "usage: $0 [release|dist|dev]" >&2; exit 2 ;;
 esac
 
 # Package.swift's platforms, for the C dependencies too.

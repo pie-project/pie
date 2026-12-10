@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use plex::prelude::*;
+use policy::prelude::*;
 use worker_defaults::{Defaults, wake};
 
 /// While a process runs, how often the shares are counted again.
@@ -90,4 +90,4 @@ impl Policy for Fair {
     }
 }
 
-plex::export!(Fair);
+policy::export!(Fair);

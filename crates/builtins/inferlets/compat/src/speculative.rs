@@ -253,6 +253,10 @@ impl Yield {
     }
 }
 
+/// Passes a width may go unfired before its price and yield are measured
+/// again: one round in this many is spent re-measuring at most.
+const STALE_PASSES: u32 = 32;
+
 /// The widths a round may verify at: a fire's price is a staircase in rows.
 fn rungs(widest: u32) -> Vec<u32> {
     let mut out: Vec<u32> = [2u32, 4, 8, 16]
@@ -314,7 +318,18 @@ pub async fn generate(
     // closure waits: a probe that loses doubles it.
     let (mut wait, mut backoff) = (0u32, 8u32);
     let mut rounds = 0u32;
+    // The pass each width last fired at (`[1]` the plain fire): a price, and
+    // the yield of positions past the narrower widths, stand as last measured
+    // until that width fires again. The first rounds price a cold device, so
+    // a width left unfired that long is fired once to measure it afresh.
+    let mut passes = 0u32;
+    let mut fired_at = vec![0u32; widest as usize + 1];
     while generated < max_tokens {
+        passes += 1;
+        let stale = std::iter::once(1)
+            .chain(rungs.iter().copied())
+            .filter(|&w| passes - fired_at[w as usize] > STALE_PASSES)
+            .min_by_key(|&w| fired_at[w as usize]);
         // Price the plain fire first; then draft at the widest rung until the
         // yield is known, then at whichever width (or none) earns the most.
         let best = rungs
@@ -327,6 +342,13 @@ pub async fn generate(
             // nearly nothing, and a round would cost all of them.
             _ if !pipe.speculation_advised() => None,
             (Some(_), _) if rounds < 2 => Some(widest),
+            // Its old record is what went stale: the fire starts a new one.
+            (Some(_), Some(_)) if stale.is_some_and(|w| w > 1) => {
+                let w = stale.unwrap_or(widest);
+                prices.verify[w as usize].clear();
+                Some(w)
+            }
+            (Some(_), _) if stale == Some(1) => None,
             (Some(_), _) if wait > 1 => {
                 wait -= 1;
                 None
@@ -346,6 +368,7 @@ pub async fn generate(
                 None
             }
         };
+        fired_at[width.unwrap_or(1) as usize] = passes;
         let Some(width) = width else {
             // A plain fire folds whatever the last round buffered.
             let fired = inferlet::monotonic_now_ns();

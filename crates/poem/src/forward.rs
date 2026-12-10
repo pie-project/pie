@@ -1,5 +1,5 @@
 use poem_ir::{
-    CacheRow, Dim, Dtype, GeomKind, Guard, InputAxis, Platform, RuntimeInput, Selection, Shard,
+    CacheRow, Dim, Dtype, GeomKind, Guard, InputAxis, Platform, RuntimeInput, Selection, Split,
     Trace, Ty, ValueId,
 };
 
@@ -37,7 +37,7 @@ impl StateRows {
             window: None,
             head_dim,
             live: None,
-            shard: Shard::Replicated,
+            shard: Split::Replicated,
             rows: None,
         });
         DeclaredCache(self.rows.last_mut().expect("a row was just pushed"))
@@ -53,7 +53,7 @@ impl StateRows {
             name: name.into(),
             slab: slab.into_iter().collect(),
             dtype,
-            shard: Shard::Replicated,
+            shard: Split::Replicated,
         });
         DeclaredCache(self.rows.last_mut().expect("a row was just pushed"))
     }
@@ -103,7 +103,7 @@ impl DeclaredCache<'_> {
         let CacheRow::Kv { planes, shard, .. } = self.0 else {
             panic!("only a kv row holds heads");
         };
-        *shard = Shard::Cut {
+        *shard = Split::Cut {
             axis: 0,
             segments: planes.clone(),
             heads: Vec::new(),
@@ -118,7 +118,7 @@ impl DeclaredCache<'_> {
         let extent = *slab
             .get(axis as usize)
             .unwrap_or_else(|| panic!("a slab of {slab:?} has no axis {axis}"));
-        *shard = Shard::Cut {
+        *shard = Split::Cut {
             axis,
             segments: vec![extent],
             heads: Vec::new(),
@@ -140,30 +140,6 @@ pub fn trace_hybrid<M: ForwardHybrid>(name: &str, m: &M, platform: Platform) -> 
         over: Guard::Always,
     });
     rec.finish()
-}
-
-pub struct Layers<'a, T> {
-    rec: &'a Recorder,
-    ws: core::slice::Iter<'a, T>,
-    next: u32,
-}
-
-impl<'a, T> Iterator for Layers<'a, T> {
-    type Item = (u32, &'a T);
-
-    fn next(&mut self) -> Option<(u32, &'a T)> {
-        let w = self.ws.next()?;
-        let l = self.next;
-        self.next += 1;
-        self.rec.enter(l);
-        Some((l, w))
-    }
-}
-
-impl<T> Drop for Layers<'_, T> {
-    fn drop(&mut self) {
-        self.rec.leave();
-    }
 }
 
 #[derive(Clone)]
@@ -196,7 +172,8 @@ impl Input {
 
     /// Every lane's own mask, over every row: what a masked arm reads,
     /// whichever rows it runs on.
-    pub(crate) fn whole_mask(&self) -> Value {
+    #[must_use]
+    pub fn whole_mask(&self) -> Value {
         Input {
             rec: self.rec.clone(),
             caches: self.caches.clone(),
@@ -265,19 +242,6 @@ impl Input {
                 Ty::Tensor {
                     shape: vec![Dim::Tokens],
                     dtype: Dtype::U8,
-                },
-            )
-            .refined(self.over.clone())
-    }
-
-    #[must_use]
-    pub fn adapter_routes(&self) -> Value {
-        self.rec
-            .input(
-                RuntimeInput::AdapterRoutes,
-                Ty::Tensor {
-                    shape: vec![Dim::Tokens],
-                    dtype: Dtype::I32,
                 },
             )
             .refined(self.over.clone())
@@ -389,11 +353,12 @@ impl Input {
     }
 
     /// Whether the backend reads a router's hint of the experts the next
-    /// layer will take (to stream their weights ahead). CUDA holds every
-    /// expert resident and reads none, so a forward computes none for it.
+    /// layer will take (to stream their weights ahead). No backend consumes
+    /// `MoeRoute.hint` today (`backend-cpu` rejects `hint: Some(_)`), so this
+    /// stays `false` until Tier-2 `Def::Bank` prefetch synthesis lands (N5).
     #[must_use]
     pub fn route_hints(&self) -> bool {
-        self.rec.platform() != Platform::Cuda
+        false
     }
 
     /// Whether a decode attention takes readout rows for its queries, each
@@ -538,14 +503,6 @@ impl Input {
             "`{name}` is not a state row the model declares",
         );
         self.rec.cache(name)
-    }
-
-    pub fn walk_layers<'a, T>(&'a self, ws: &'a [T]) -> Layers<'a, T> {
-        Layers {
-            rec: &self.rec,
-            ws: ws.iter(),
-            next: 0,
-        }
     }
 
     /// A page geometry the attention plans read: the All axis's, which

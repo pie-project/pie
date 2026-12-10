@@ -25,7 +25,7 @@ impl ForwardHybrid for Encoder {
         let perm = inputs.row_permutation();
         let indptr = inputs.lane_indptr();
         let layers: Vec<u32> = (0..LAYERS).collect();
-        for (l, _) in inputs.walk_layers(&layers) {
+        for (l, _) in layers.iter().enumerate() {
             let table = ops::elemwise::relative_bucket_bias(
                 inputs.recorder(),
                 &Weight::sym(

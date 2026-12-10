@@ -1,7 +1,7 @@
 //! Traps on every call: for the hosts' fault tests. Its writes are
 //! discarded, and once its lease runs out its rows are withdrawn.
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Trap;
@@ -13,4 +13,4 @@ impl Policy for Trap {
     }
 }
 
-plex::export!(Trap);
+policy::export!(Trap);

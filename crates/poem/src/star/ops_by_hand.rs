@@ -7,10 +7,93 @@
 //! a state's write positions itself). Each is named in
 //! the generator's `BY_HAND`, so it is generated nowhere else.
 
+use crate::AdapterWeight;
 use crate::ops;
 use crate::star::bind::spelled::*;
-use crate::star::bind::{Op, Row, result};
-use crate::star::forward::{dsl, root_input};
+use crate::star::bind::{Arg, Op, Row, result};
+use crate::star::forward::{ValueHandle, dsl, held, root_input};
+use crate::star::values::{AdapterWeightValue, weight};
+use starlark::values::{UnpackValue, Value as Star, ValueLike};
+
+enum MatmulWeight {
+    Weight(Weight),
+    Adapter(AdapterWeight),
+}
+
+impl<'v> Arg<'v> for MatmulWeight {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(a) = v.downcast_ref::<AdapterWeightValue>() {
+            return Ok(Self::Adapter(a.0.clone()));
+        }
+        weight(v).map(Self::Weight)
+    }
+}
+
+enum SplitWidths {
+    Two(u32),
+    Many(Vec<u32>),
+}
+
+impl<'v> Arg<'v> for SplitWidths {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(n) = v.unpack_i32() {
+            return u32::try_from(n)
+                .map(Self::Two)
+                .map_err(|_| anyhow::anyhow!("split width {n} must be non-negative"));
+        }
+        let widths: Vec<u32> = Arg::arg(Some(v))?;
+        Ok(Self::Many(widths))
+    }
+}
+
+enum ScaleFactor {
+    Scalar(f32),
+    Weight(Weight),
+}
+
+impl<'v> Arg<'v> for ScaleFactor {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(f) = starlark::values::float::UnpackFloat::unpack_value_opt(v) {
+            return Ok(Self::Scalar(f.0 as f32));
+        }
+        weight(v).map(Self::Weight)
+    }
+}
+
+enum MulOperand {
+    Value(Value),
+    Adapter(AdapterWeight),
+}
+
+impl<'v> Arg<'v> for MulOperand {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(h) = v.downcast_ref::<ValueHandle>() {
+            return Ok(Self::Value(held(*h)));
+        }
+        if let Some(w) = v.downcast_ref::<crate::star::values::WeightValue>() {
+            return crate::star::forward::lift_weight(&w.0).map(Self::Value);
+        }
+        if let Some(a) = v.downcast_ref::<AdapterWeightValue>() {
+            return Ok(Self::Adapter(a.0.clone()));
+        }
+        anyhow::bail!(
+            "a value, weight, or adapter_weight was wanted, not {}",
+            v.get_type()
+        )
+    }
+}
 
 pub(crate) static OPS: &[Op] = &[
     Op {
@@ -49,17 +132,31 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "ssm",
         name: "causal_conv1d",
-        params: &["x", "weight", "state", "conv_width", "bias"],
+        params: &["x", "weight", "state", "conv_width", "bias", "residual"],
         call: |a, heap| {
             let x: Value = a.next()?;
             let weight: Weight = a.next()?;
             let state: ValueId = a.next()?;
             let conv_width: u32 = a.next()?;
             let bias: Option<Weight> = a.next()?;
+            let residual: Option<bool> = a.next()?;
+            let epilogue = if residual.unwrap_or(false) {
+                poem_ir::ConvOut::Residual
+            } else {
+                poem_ir::ConvOut::Silu
+            };
             result(
                 heap,
                 dsl("ssm.causal_conv1d", || {
-                    ops::ssm::causal_conv1d(&x, &weight, bias.as_ref(), state, conv_width)
+                    ops::ssm::causal_conv1d_epilogue(
+                        &x,
+                        &weight,
+                        bias.as_ref(),
+                        state,
+                        conv_width,
+                        1,
+                        epilogue,
+                    )
                 })?,
             )
         },
@@ -83,83 +180,6 @@ pub(crate) static OPS: &[Op] = &[
         },
     },
     Op {
-        module: "ssm",
-        name: "causal_conv1d_chunked",
-        params: &["x", "weight", "state", "conv_width", "bias"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let state: ValueId = a.next()?;
-            let conv_width: u32 = a.next()?;
-            let bias: Option<Weight> = a.next()?;
-            result(
-                heap,
-                dsl("ssm.causal_conv1d_chunked", || {
-                    ops::ssm::causal_conv1d_chunked(&x, &weight, bias.as_ref(), state, conv_width)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
-        name: "causal_conv1d_chunked_dilated",
-        params: &["x", "weight", "state", "conv_width", "dilation"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let state: ValueId = a.next()?;
-            let conv_width: u32 = a.next()?;
-            let dilation: u32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.causal_conv1d_chunked_dilated", || {
-                    ops::ssm::causal_conv1d_chunked_dilated(
-                        &x, &weight, None, state, conv_width, dilation,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "norm_gate",
-        params: &[
-            "x",
-            "scale",
-            "res",
-            "gate",
-            "eps",
-            "temperature",
-            "next",
-            "next_plus_one",
-        ],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let scale: Option<Weight> = a.next()?;
-            let res: Option<Value> = a.next()?;
-            let gate: Option<Weight> = a.next()?;
-            let eps: f32 = a.next()?;
-            let temperature: f32 = a.next()?;
-            let next: Option<(Weight, f32)> = a.next()?;
-            let plus_one: Option<bool> = a.next()?;
-            let joined = match (&res, &gate) {
-                (Some(stream), Some(gate)) => Some((stream, gate)),
-                (None, None) => None,
-                _ => anyhow::bail!("`elemwise.norm_gate` takes a residual and its gate together"),
-            };
-            let next = next
-                .as_ref()
-                .map(|(w, e)| (w, *e, plus_one.unwrap_or(true)));
-            let (y, z) = dsl("elemwise.norm_gate", || {
-                ops::elemwise::norm_gate(&x, scale.as_ref(), joined, eps, temperature, next)
-            })?;
-            match z {
-                Some(z) => result(heap, (y, z)),
-                None => result(heap, y),
-            }
-        },
-    },
-    Op {
         module: "gather",
         name: "split_qkv_padded",
         params: &[
@@ -180,7 +200,30 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
-        name: "gather_rows",
+        name: "split_cols",
+        params: &["x", "widths"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let widths: SplitWidths = a.next()?;
+            match widths {
+                SplitWidths::Two(width) => result(
+                    heap,
+                    dsl("gather.split_cols", || ops::gather::split_rows(&x, width))?,
+                ),
+                SplitWidths::Many(widths) => {
+                    let outs = dsl("gather.split_cols", || ops::gather::split_cols(&x, &widths))?;
+                    let handles: Vec<Star<'_>> = outs
+                        .into_iter()
+                        .map(|v| heap.alloc(crate::star::forward::hold(v)))
+                        .collect();
+                    Ok(heap.alloc(handles))
+                }
+            }
+        },
+    },
+    Op {
+        module: "gather",
+        name: "rows",
         params: &["x", "rows"],
         call: |a, heap| {
             let x: Value = a.next()?;
@@ -189,6 +232,121 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("gather.rows", || ops::gather::gather_rows(&x, &rows))?,
             )
+        },
+    },
+    Op {
+        module: "gather",
+        name: "reshape",
+        params: &["x", "dims"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let dims: Vec<u64> = a.next()?;
+            result(
+                heap,
+                dsl("gather.reshape", || ops::gather::reshape(&x, &dims))?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
+        name: "slice",
+        params: &["x", "offset", "width"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let offset: u32 = a.next()?;
+            let width: u32 = a.next()?;
+            result(
+                heap,
+                dsl("gather.slice", || ops::gather::slice(&x, offset, width))?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
+        name: "transpose",
+        params: &["x", "perm"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let perm: Vec<u32> = a.next()?;
+            let perm_u8: Vec<u8> = perm
+                .into_iter()
+                .map(|p| {
+                    u8::try_from(p).map_err(|_| anyhow::anyhow!("transpose axis {p} out of range"))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            result(
+                heap,
+                dsl("gather.transpose", || ops::gather::transpose(&x, &perm_u8))?,
+            )
+        },
+    },
+    Op {
+        module: "linear",
+        name: "matmul",
+        params: &["act", "w"],
+        call: |a, heap| {
+            let act: Value = a.next()?;
+            let w: MatmulWeight = a.next()?;
+            result(
+                heap,
+                dsl("linear.matmul", || match &w {
+                    MatmulWeight::Weight(w) => ops::linear::matmul(&act, w),
+                    MatmulWeight::Adapter(bank) => ops::linear::adapter_matmul(&act, bank),
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "scale",
+        params: &["s", "x"],
+        call: |a, heap| {
+            let s: ScaleFactor = a.next()?;
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.scale", || match &s {
+                    ScaleFactor::Scalar(c) => ops::elemwise::mul_scalar(*c, &x),
+                    ScaleFactor::Weight(w) => ops::elemwise::scale(w, &x),
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "mul",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: MulOperand = a.next()?;
+            let y: MulOperand = a.next()?;
+            let out = match (&x, &y) {
+                (MulOperand::Value(x), MulOperand::Value(y)) => {
+                    dsl("elemwise.mul", || ops::elemwise::mul(x, y))?
+                }
+                (MulOperand::Value(x), MulOperand::Adapter(bank))
+                | (MulOperand::Adapter(bank), MulOperand::Value(x)) => {
+                    dsl("elemwise.mul", || ops::elemwise::adapter_scale(x, bank))?
+                }
+                (MulOperand::Adapter(_), MulOperand::Adapter(_)) => {
+                    anyhow::bail!(
+                        "`ops.elemwise.mul` cannot multiply two adapter_weights without an activation"
+                    )
+                }
+            };
+            result(heap, out)
+        },
+    },
+    Op {
+        module: "linear",
+        name: "einsum",
+        params: &["spec", "a", "b"],
+        call: |a, heap| {
+            let spec: String = a.next()?;
+            let x: Value = a.next()?;
+            let w: Weight = a.next()?;
+            let y = ops::linear::try_einsum(&spec, &x, &w)
+                .map_err(|why| anyhow::anyhow!("`ops.einsum` rejected `{spec}`: {why}"))?;
+            result(heap, y)
         },
     },
     Op {

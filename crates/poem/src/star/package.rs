@@ -19,11 +19,12 @@ use crate::star::manifest::Manifest;
 
 /// The globals every file of a package is evaluated with: Starlark's own
 /// library, and every stage's builtins.
-fn globals() -> &'static Globals {
+pub(crate) fn globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         base()
             .with(crate::star::manifest::manifest)
             .with(crate::star::layout::layout)
+            .with(crate::star::module::globals)
             .with(crate::star::state::globals)
             .with(crate::star::generative::generative)
             .with(crate::star::forward::forward)
@@ -36,7 +37,7 @@ fn globals() -> &'static Globals {
 
 /// What every stage may use: Starlark's own library with structs, the
 /// dtypes and float rounding.
-fn base() -> GlobalsBuilder {
+pub(crate) fn base() -> GlobalsBuilder {
     GlobalsBuilder::extended_by(&[
         LibraryExtension::StructType,
         LibraryExtension::Map,
@@ -64,7 +65,13 @@ impl Package {
         sources.entry(CODEC.0).or_insert(CODEC.1);
         let mut modules = BTreeMap::new();
         let mut loaded = BTreeMap::new();
-        for file in sources.keys() {
+        // The package's own files, and the importer's codecs it is always
+        // read with; a library file is frozen only as one of these loads it,
+        // so a catalog does not evaluate every `//lib/` file once a package.
+        let roots = sources
+            .keys()
+            .filter(|file| !file.starts_with(LIBRARY) || **file == CODEC.0);
+        for file in roots {
             freeze(
                 name,
                 file,
@@ -74,7 +81,7 @@ impl Package {
                 &mut Vec::new(),
             )?;
         }
-        let manifest = match defining(name, &modules, &loaded, "MODELS")? {
+        let manifest = match defining(name, &modules, &loaded, "SPECS")? {
             Some(file) => Manifest::of(name, &modules[file])?,
             None => Manifest::default(),
         };
@@ -113,7 +120,7 @@ impl Package {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// What the package states of itself in its `MODELS` and `DEPLOYMENTS`.
+    /// What the package states of itself in its `MODELS` (and `PUBLISHED`).
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
@@ -140,6 +147,15 @@ impl Package {
     pub(crate) fn required(&self, name: &str) -> anyhow::Result<OwnedFrozenValue> {
         self.entry(name)?
             .ok_or_else(|| anyhow::anyhow!("the package `{}` defines no `{name}`", self.name))
+    }
+
+    /// A symbol exported by the built-in `//pie/codec.poem` module (e.g., `mapped`).
+    pub(crate) fn codec_symbol(&self, name: &str) -> anyhow::Result<OwnedFrozenValue> {
+        self.modules
+            .get(CODEC.0)
+            .ok_or_else(|| anyhow::anyhow!("codec module `{}` missing", CODEC.0))?
+            .get(name)
+            .map_err(|e| anyhow::anyhow!("codec symbol `{name}` missing: {e}"))
     }
 }
 
@@ -190,6 +206,8 @@ fn freeze(
     let globals = globals();
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
         {
+            let _stage =
+                crate::star::module::StageGuard::enter(crate::star::module::Stage::TopLevel);
             let mut eval = Evaluator::new(&module);
             eval.set_loader(&loader);
             eval.eval_module(ast, globals)

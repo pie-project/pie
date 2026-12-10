@@ -1,0 +1,326 @@
+# DINOv3 (`timm/vit_{small,base,large,7b}_patch16_dinov3.lvd1689m`):
+# pre-LayerNorm Vision Transformer with Conv2d 16x16 patch stem, CLS + 4
+# register tokens, axial 2D RoPE (no learned position table), fused biasless
+# QKV attention, per-block LayerScale (`gamma_1`, `gamma_2`), and exact-GELU
+# or SwiGLU MLP.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/reads.poem", "flattened")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["</s>"]])
+
+SPECS = [
+    spec(
+        "dinov3-vit-large-patch16",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "dino3",
+        layers = 24,
+        vocab = 0,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "dinov3-vit-base-patch16",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "dino3",
+        layers = 12,
+        vocab = 0,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "dinov3-vit-small-patch16",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "dino3",
+        layers = 12,
+        vocab = 0,
+        hidden = 384,
+        heads = 6,
+        head_dim = 64,
+        inter = 1536,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "dinov3-vit-giant-patch16",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "dino3",
+        layers = 40,
+        vocab = 0,
+        hidden = 4096,
+        heads = 32,
+        head_dim = 128,
+        inter = 8192,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = True,
+        rope_theta = 100.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "dino3-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "dino3",
+        layers = 2,
+        vocab = 0,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        patch = 16,
+        image_size = 128,
+        grid_side = 8,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: Conv2d 16x16 patch stem, GELU / SwiGLU FFN, axial 2D-RoPE
+# LayerScale ViT block, and DINOv3 encoder with CLS + register tokens.
+
+def patch_stem(c):
+    shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
+    s = struct(
+        proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        y, grid = s.proj(x, grid, shape_p)
+        output("patches", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def dinov3_mlp(c, proj):
+    if c.use_swiglu:
+        s = struct(
+            fc1 = linear(c.hidden, 2 * c.inter, proj, bias = True),
+            fc2 = linear(c.inter, c.hidden, proj, bias = True),
+        )
+
+        def forward(s, x):
+            x1, x2 = ops.gather.split_cols(s.fc1(x), c.inter)
+            return s.fc2(glu(x1, gating.swiglu(), up = x2))
+
+        return module(s, forward)
+
+    s = struct(
+        fc1 = linear(c.hidden, c.inter, proj, bias = True),
+        fc2 = linear(c.inter, c.hidden, proj, bias = True),
+    )
+
+    def forward(s, x):
+        return s.fc2(ops.elemwise.gelu(s.fc1(x), False))
+
+    return module(s, forward)
+
+def dinov3_block(c, proj, dense_dt):
+    dim = c.hidden
+    hd = c.head_dim
+    half_r = hd // 2
+    rope_dims = [half_r, half_r, 0, 0]
+    thetas = [c.rope_theta] * 4
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(dim, dense_dt, eps = c.eps),
+        qkv = linear(dim, 3 * dim, proj),
+        proj = linear(dim, dim, proj, bias = True),
+        gamma_1 = weight([dim], dtype.f32),
+        norm2 = layernorm(dim, dense_dt, eps = c.eps),
+        mlp = dinov3_mlp(c, proj),
+        gamma_2 = weight([dim], dtype.f32),
+    )
+
+    def forward(s, y, g, hw):
+        n = s.norm1(y)
+        q, k, v = ops.gather.split_qkv(s.qkv(n), dim, dim)
+        q = ops.elemwise.rope_axes(q, hw, rope_dims, thetas, "neox", hd, hd)
+        k = ops.elemwise.rope_axes(k, hw, rope_dims, thetas, "neox", hd, hd)
+        a = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            unmasked(),
+        )
+        ao = s.proj(ops.gather.unpack_rows(a, g.perm))
+        y = residual_add((ao.cast(dtype.f32) * s.gamma_1).cast(ao.dtype), y)
+        ff = s.mlp(s.norm2(y))
+        return residual_add((ff.cast(dtype.f32) * s.gamma_2).cast(ff.dtype), y)
+
+    return module(s, forward)
+
+def dinov3_encoder(c, n_layers, proj, dense_dt):
+    s = struct(
+        cls_token = weight([c.hidden], dense_dt),
+        reg_token = weight([c.num_register_tokens, c.hidden], dense_dt),
+        blocks = [dinov3_block(c, proj, dense_dt) for _ in range(n_layers)],
+        norm = layernorm(c.hidden, dense_dt, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        y = arm.input("patches", dtype.bf16, "row", c.hidden)
+        pos = arm.positions()
+        posf = pos.cast(dtype.f32)
+        r = c.num_register_tokens
+        is_cls = ops.gather.reshape(posf.eq(0.0), [1])
+        is_reg = ops.gather.reshape(posf.ge(1.0) * posf.le(float(r)), [1])
+        cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
+        reg_idx = (posf - 1.0).max(0.0).min(float(r - 1)).cast(dtype.i32)
+        reg_row = ops.gather.embed(reg_idx, s.reg_token, r)
+        y = is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
+        y = is_reg.select(reg_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
+
+        # Axial 2D coordinates `(row, col)` for spatial patches; `(0, 0)` for CLS & registers.
+        prefix = float(1 + r)
+        is_patch = ops.gather.reshape(posf.ge(prefix), [1])
+        p_idx = ops.gather.reshape((posf - prefix).max(0.0), [1])
+        gs = float(c.grid_side)
+        row_c = (p_idx * (1.0 / gs)).floor() * is_patch
+        col_c = (p_idx % gs) * is_patch
+        hw = ops.gather.concat_cols([row_c, col_c])
+
+        for blk in s.blocks:
+            y = blk(y, g, hw)
+        h = s.norm(y)
+        out = ops.gather.rows(h, arm.readout_rows())
+        output("embeddings", out)
+        return out
+
+    return module(s, forward)
+
+# Root model: DINOv3 Vision Transformer.
+
+def model(c, deploy):
+    if c.heads * c.head_dim != c.hidden:
+        fail("DINOv3: heads * head_dim must equal hidden")
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    n_layers = deploy.layers or c.layers
+    s = struct(
+        stem = patch_stem(c),
+        encoder = dinov3_encoder(c, n_layers, proj, dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["patch", "encode"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.stem(reading("patch"))
+        s.encoder(reading("encode"))
+
+    return module(s, forward)
+
+# Checkpoints: timm DINOv3 (`patch_embed.proj.*`, `cls_token`, `reg_token`,
+# `blocks.{l}.{norm1,norm2,attn.{qkv,proj},gamma_1,gamma_2,mlp.*}`, `norm.*`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read(reads, m):
+        pw = "patch_embed.proj.weight"
+        reads.read_expr(m.stem.proj.w, src(pw).transmute(m.stem.proj.w.shape, stored(pw)))
+        reads.read(m.stem.proj.bias, "patch_embed.proj.bias")
+
+        enc = m.encoder
+        reads.read_expr(enc.cls_token, flattened("cls_token", [c.hidden]))
+        reads.read_expr(enc.reg_token, flattened("reg_token", [c.num_register_tokens, c.hidden]))
+        for l, b in enumerate(enc.blocks):
+            bp = "blocks.{}.".format(l)
+            read_ln(reads, b.norm1, bp + "norm1")
+            reads.read(b.qkv, bp + "attn.qkv.weight")
+            read_b(reads, b.proj, bp + "attn.proj")
+            reads.read(b.gamma_1, bp + "gamma_1")
+            read_ln(reads, b.norm2, bp + "norm2")
+            if has(bp + "mlp.w12.weight"):
+                read_b(reads, b.mlp.fc1, bp + "mlp.w12")
+                read_b(reads, b.mlp.fc2, bp + "mlp.w3")
+            else:
+                read_b(reads, b.mlp.fc1, bp + "mlp.fc1")
+                read_b(reads, b.mlp.fc2, bp + "mlp.fc2")
+            reads.read(b.gamma_2, bp + "gamma_2")
+        read_ln(reads, enc.norm, "norm")
+
+    def matches(chk):
+        if not (has("patch_embed.proj.weight") and has("blocks.0.gamma_1") and has("blocks.0.attn.qkv.weight") and has("reg_token")):
+            return False
+        swi = has("blocks.0.mlp.w12.weight") or (
+            has("blocks.0.mlp.fc1.weight") and shape("blocks.0.mlp.fc1.weight")[0] == 2 * c.inter
+        )
+        return c.use_swiglu == swi
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = matches,
+            states = {
+                "num_features": c.hidden,
+            },
+            extra = read,
+        ),
+    ]

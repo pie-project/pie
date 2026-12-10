@@ -167,7 +167,7 @@ mod tests {
                         if bound { "binds" } else { "leaves" }
                     );
                 }
-                Def::Input(_) | Def::Weight(_) | Def::Cache(_) => {
+                Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => {
                     assert!(!bound, "value {at} is not the arena's to bind");
                 }
             }

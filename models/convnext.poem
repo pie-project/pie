@@ -1,0 +1,286 @@
+# ConvNeXt (`timm/convnext_{tiny,small,base,large}.fb_in1k` and Hugging Face
+# `ConvNextForImageClassification`): modern pure-ConvNet backbone with 4x4
+# patchify stem, 4 hierarchical stages of 7x7 depthwise Conv2d + LayerNorm +
+# 4x inverted-bottleneck GELU MLP + LayerScale blocks, strided 2x2 downsamplers,
+# and pooled LayerNorm + 1000-class ImageNet classification head.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["</s>"]])
+
+SPECS = [
+    spec(
+        "convnext-tiny",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "convnext",
+        layers = 18,
+        vocab = 0,
+        depths = [3, 3, 9, 3],
+        dims = [96, 192, 384, 768],
+        num_classes = 1000,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "convnext-small",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "convnext",
+        layers = 36,
+        vocab = 0,
+        depths = [3, 3, 27, 3],
+        dims = [96, 192, 384, 768],
+        num_classes = 1000,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "convnext-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "convnext",
+        layers = 36,
+        vocab = 0,
+        depths = [3, 3, 27, 3],
+        dims = [128, 256, 512, 1024],
+        num_classes = 1000,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "convnext-large",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "convnext",
+        layers = 36,
+        vocab = 0,
+        depths = [3, 3, 27, 3],
+        dims = [192, 384, 768, 1536],
+        num_classes = 1000,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "convnext-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "convnext",
+        layers = 5,
+        vocab = 0,
+        depths = [1, 1, 2, 1],
+        dims = [64, 128, 128, 256],
+        num_classes = 1000,
+        eps = 1e-6,
+    ),
+]
+
+# Submodules: 7x7 depthwise + inverted-bottleneck ConvNeXt block, downsampling
+# stage, 4-stage voxel backbone, and pooled classification head.
+
+def convnext_block(dim, eps, proj_dt, dense_dt):
+    shape_dw = conv([7, 7], [1, 1], [3, 3], depthwise = True)
+    pw_dt = proj_dt if (dim % 64 == 0) else dense_dt
+    s = struct(
+        dw = conv3d(1, dim, 49, dtype.bf16, bias = dtype.f32),
+        norm = layernorm(dim, dense_dt, eps = eps),
+        pw1 = linear(dim, 4 * dim, pw_dt, bias = True),
+        pw2 = linear(4 * dim, dim, pw_dt, bias = True),
+        gamma = weight([dim], dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        h = s.dw(x, grid, shape_dw)[0]
+        h = s.pw2(ops.elemwise.gelu(s.pw1(s.norm(h)), False))
+        return residual_add((h.cast(dtype.f32) * s.gamma).cast(h.dtype), x)
+
+    return module(s, forward)
+
+def convnext_stage(in_dim, out_dim, depth, downsample, eps, proj_dt, dense_dt):
+    shape_down = conv([2, 2], [2, 2], [0, 0])
+    s = struct(
+        down_norm = layernorm(in_dim, dense_dt, eps = eps) if downsample else None,
+        down_conv = conv3d(in_dim, out_dim, 4, dtype.bf16, bias = dtype.f32) if downsample else None,
+        blocks = [convnext_block(out_dim, eps, proj_dt, dense_dt) for _ in range(depth)],
+    )
+
+    def forward(s, x, grid):
+        if s.down_norm != None:
+            x, grid = s.down_conv(s.down_norm(x), grid, shape_down)
+        for blk in s.blocks:
+            x = blk(x, grid)
+        return (x, grid)
+
+    return module(s, forward)
+
+def convnext_backbone(c, proj_dt, dense_dt):
+    shape_stem = conv([4, 4], [4, 4], [0, 0])
+    stages = []
+    for si in range(4):
+        in_d = c.dims[0] if si == 0 else c.dims[si - 1]
+        stages.append(convnext_stage(in_d, c.dims[si], c.depths[si], si > 0, c.eps, proj_dt, dense_dt))
+    s = struct(
+        stem_conv = conv3d(3, c.dims[0], 16, dtype.bf16, bias = dtype.f32),
+        stem_norm = layernorm(c.dims[0], dense_dt, eps = c.eps),
+        stages = stages,
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        x, grid = s.stem_conv(x, grid, shape_stem)
+        x = s.stem_norm(x)
+        for stage in s.stages:
+            x, grid = stage(x, grid)
+        output("features", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def convnext_head(c, dense_dt):
+    s = struct(
+        head_norm = layernorm(c.dims[3], dense_dt, eps = c.eps),
+        classifier = linear(c.dims[3], c.num_classes, dense_dt, bias = True),
+    )
+
+    def forward(s, arm):
+        x = arm.input("features", dense_dt, "row", c.dims[3])
+        r = ops.gather.rows(s.head_norm(x), arm.readout_rows())
+        output("logits", s.classifier(r))
+        return r
+
+    return module(s, forward)
+
+# Root model: ConvNeXt (voxel `backbone` reading before token `classify`).
+
+def model(c, deploy):
+    proj_dt = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj_dt)
+    s = struct(
+        backbone = convnext_backbone(c, proj_dt, dense_dt),
+        head = convnext_head(c, dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["backbone", "classify"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.backbone(reading("backbone"))
+        s.head(reading("classify"))
+
+    return module(s, forward)
+
+# Checkpoints: `timm` (`stem.{0,1}.*`, `stages.{s}.blocks.{b}.*`,
+# `head.{norm,fc}.*`) and Hugging Face `ConvNextForImageClassification`
+# (`convnext.embeddings.*`, `convnext.encoder.stages.{s}.layers.{b}.*`,
+# `convnext.layernorm.*`, `classifier.*`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        w = stem + ".weight"
+        reads.read_expr(cv.w, src(w).transmute(cv.w.shape, stored(w)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_timm(reads, m):
+        bb = m.backbone
+        read_conv(reads, bb.stem_conv, "stem.0")
+        read_ln(reads, bb.stem_norm, "stem.1")
+        for si, stage in enumerate(bb.stages):
+            if stage.down_norm != None:
+                read_ln(reads, stage.down_norm, "stages.{}.downsample.0".format(si))
+                read_conv(reads, stage.down_conv, "stages.{}.downsample.1".format(si))
+            for bi, blk in enumerate(stage.blocks):
+                bp = "stages.{}.blocks.{}.".format(si, bi)
+                read_conv(reads, blk.dw, bp + "conv_dw")
+                read_ln(reads, blk.norm, bp + "norm")
+                read_b(reads, blk.pw1, bp + "mlp.fc1")
+                read_b(reads, blk.pw2, bp + "mlp.fc2")
+                reads.read(blk.gamma, bp + "gamma")
+        read_ln(reads, m.head.head_norm, "head.norm")
+        read_b(reads, m.head.classifier, "head.fc")
+
+    def read_hf(reads, m):
+        p = "convnext." if has("convnext.embeddings.patch_embeddings.weight") else ""
+        bb = m.backbone
+        read_conv(reads, bb.stem_conv, p + "embeddings.patch_embeddings")
+        read_ln(reads, bb.stem_norm, p + "embeddings.layernorm")
+        for si, stage in enumerate(bb.stages):
+            if stage.down_norm != None:
+                read_ln(reads, stage.down_norm, "{}encoder.stages.{}.downsampling_layer.0".format(p, si))
+                read_conv(reads, stage.down_conv, "{}encoder.stages.{}.downsampling_layer.1".format(p, si))
+            for bi, blk in enumerate(stage.blocks):
+                bp = "{}encoder.stages.{}.layers.{}.".format(p, si, bi)
+                read_conv(reads, blk.dw, bp + "dwconv")
+                read_ln(reads, blk.norm, bp + "layernorm")
+                read_b(reads, blk.pw1, bp + "pwconv1")
+                read_b(reads, blk.pw2, bp + "pwconv2")
+                reads.read(blk.gamma, bp + "layer_scale_parameter")
+        read_ln(reads, m.head.head_norm, p + "layernorm")
+        read_b(reads, m.head.classifier, "classifier")
+
+    def matches_timm(chk):
+        if not (has("stem.0.weight") and has("stages.0.blocks.0.conv_dw.weight") and has("head.fc.weight")):
+            return False
+        last_s2 = "stages.2.blocks.{}.conv_dw.weight".format(c.depths[2] - 1)
+        next_s2 = "stages.2.blocks.{}.conv_dw.weight".format(c.depths[2])
+        return has(last_s2) and not has(next_s2) and shape("stem.0.weight")[0] == c.dims[0]
+
+    def matches_hf(chk):
+        p = "convnext." if has("convnext.embeddings.patch_embeddings.weight") else ""
+        if not (
+            has(p + "embeddings.patch_embeddings.weight")
+            and has(p + "encoder.stages.0.layers.0.dwconv.weight")
+            and has("classifier.weight")
+        ):
+            return False
+        last_s2 = "{}encoder.stages.2.layers.{}.dwconv.weight".format(p, c.depths[2] - 1)
+        next_s2 = "{}encoder.stages.2.layers.{}.dwconv.weight".format(p, c.depths[2])
+        return (
+            has(last_s2)
+            and not has(next_s2)
+            and shape(p + "embeddings.patch_embeddings.weight")[0] == c.dims[0]
+        )
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = matches_timm,
+            states = {
+                "num_features": c.dims[3],
+                "num_classes": c.num_classes,
+            },
+            extra = read_timm,
+        ),
+        checkpoint(
+            "hf",
+            recognizes = matches_hf,
+            states = {
+                "layer_norm_eps": c.eps,
+            },
+            extra = read_hf,
+        ),
+    ]

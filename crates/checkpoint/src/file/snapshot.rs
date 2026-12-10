@@ -85,6 +85,22 @@ fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {
             (name.ends_with(".safetensors") || name.ends_with(".zt")).then_some(path)
         })
         .collect();
+    // Bundled speech codec weights (e.g., Qwen3-TTS `speech_tokenizer/model.safetensors`)
+    // live beside the root safetensors without a diffusers `model_index.json`.
+    let speech_tok = path.join("speech_tokenizer");
+    if !found.is_empty() && speech_tok.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&speech_tok) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".safetensors") || n.ends_with(".zt"))
+                {
+                    found.push(p);
+                }
+            }
+        }
+    }
     found.sort();
     if found.is_empty() {
         return Err(Error::Checkpoint(format!(

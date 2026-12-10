@@ -17,7 +17,7 @@ const root = new URL("../../..", import.meta.url).pathname;
 
 const client = new PieClient(uri);
 await client.connect();
-const program = await client.installProgram(`${root}examples/target/wasm32-wasip3/release/text_completion.wasm`, null, true);
+const program = await client.installProgram(`${root}inferlets/target/wasm32-wasip3/release/text_completion.wasm`, null, true);
 const opts = {
   makeClient: () => new PieClient(uri),
   // a fixture model answers nonsense: the two-client check then only asks for two different answers

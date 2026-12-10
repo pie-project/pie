@@ -625,6 +625,13 @@ pub(super) fn wire_channels_to_pipeline<C: FireContext>(
     for rep in reps {
         let cres: Resource<Channel> = Resource::new_borrow(rep);
         if let Ok(ch) = ctx.resources().get_mut(&cres) {
+            {
+                let mut cell = ch.cell.lock().unwrap();
+                if cell.is_readonly_seeded_device() {
+                    cell.seal_readonly_seeded();
+                    continue;
+                }
+            }
             match &ch.fires {
                 Some(existing) if !Arc::ptr_eq(existing, pipe_fires) => {
                     return Ok(Err("pipeline: a channel is shared across pipelines \

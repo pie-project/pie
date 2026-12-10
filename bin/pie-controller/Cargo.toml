@@ -1,0 +1,25 @@
+[package]
+name = "pie-controller"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Cluster control-plane and policy daemon for Pie."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[[bin]]
+name = "pie-controller"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+controller = { path = "../../crates/controller" }
+daemon = { path = "../../crates/daemon" }
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+
+[lints]
+workspace = true

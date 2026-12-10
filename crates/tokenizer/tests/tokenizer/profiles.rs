@@ -57,6 +57,12 @@ fn profiles_every_case() {
     qwen36_string_merges_are_exact();
     glm_and_nemotron_ignore_merges_are_exact();
     deepseek_multi_regex_profile_is_exact();
+    gpt2_standalone_byte_level_and_legacy_model_type_are_exact();
+    a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
+    falcon_punctuation_digits_byte_level_profile_is_exact();
+    clip_end_of_word_suffix_and_normalizer_profile_is_exact();
+    chatterbox_whitespace_char_bpe_profile_is_exact();
+    bert_wordpiece_profile_is_exact();
     gemma_byte_fallback_profile_is_exact();
     grammar_bytes_are_decoder_aware_and_exclude_specials();
     a_unigram_walks_and_wraps_exactly_as_hugging_face_does();
@@ -116,12 +122,238 @@ fn deepseek_multi_regex_profile_is_exact() {
     assert_exact(&tokenizer, &["abc", "1234", "你好1234", "<|special|>abc"]);
 }
 
+fn gpt2_standalone_byte_level_and_legacy_model_type_are_exact() {
+    let mut tokenizer = byte_level_json(
+        serde_json::Value::Null,
+        &[r".+"],
+        false,
+        MergeFormat::String,
+        false,
+    );
+    tokenizer["pre_tokenizer"] = json!({
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "trim_offsets": true,
+    });
+    tokenizer["model"].as_object_mut().unwrap().remove("type");
+    assert_exact(
+        &tokenizer,
+        &[
+            "abc",
+            "Hello, world!",
+            "It's 1234\n  you're   done!",
+            "<|special|>abc 123",
+        ],
+    );
+}
+
+fn falcon_punctuation_digits_byte_level_profile_is_exact() {
+    let mut tokenizer = byte_level_json(
+        serde_json::Value::Null,
+        &[r".+"],
+        false,
+        MergeFormat::String,
+        false,
+    );
+    tokenizer["pre_tokenizer"] = json!({
+        "type": "Sequence",
+        "pretokenizers": [
+            {"type": "Punctuation", "behavior": "Contiguous"},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            {"type": "Digits", "individual_digits": false},
+            {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated", "invert": false}
+        ]
+    });
+    assert_exact(
+        &tokenizer,
+        &[
+            "Hello, world!!!",
+            "abc 1234567 def-89",
+            "It's a test... 2026!",
+            "<|special|>abc 12345",
+        ],
+    );
+}
+
+fn clip_end_of_word_suffix_and_normalizer_profile_is_exact() {
+    let mut tokenizer = byte_level_json(
+        json!({
+            "type": "Sequence",
+            "normalizers": [
+                {"type": "NFC"},
+                {"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "},
+                {"type": "Lowercase"}
+            ]
+        }),
+        &[r"<\|special\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"],
+        false,
+        MergeFormat::String,
+        false,
+    );
+    // Add `</w>` suffixed atoms and a couple of suffixed merges to match CLIP's vocab.
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    let mut next_id = vocab.len() as u64;
+    vocab.insert("ab".to_string(), json!(next_id));
+    next_id += 1;
+    for ch in ['a', 'b', 'c', '1', '2', '3', '!'] {
+        vocab.insert(format!("{ch}</w>"), json!(next_id));
+        next_id += 1;
+    }
+    vocab.insert("ab</w>".to_string(), json!(next_id));
+    next_id += 1;
+    vocab.insert("abc</w>".to_string(), json!(next_id));
+    tokenizer["model"]["merges"] = json!(["a b", "a b</w>", "ab c</w>"]);
+    tokenizer["model"]["end_of_word_suffix"] = json!("</w>");
+    tokenizer["model"]["unk_token"] = json!("<|special|>");
+    tokenizer["pre_tokenizer"] = json!({
+        "type": "Sequence",
+        "pretokenizers": [
+            {
+                "type": "Split",
+                "pattern": {"Regex": r"<\|special\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"},
+                "behavior": "Removed",
+                "invert": true
+            },
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true}
+        ]
+    });
+    assert_exact(
+        &tokenizer,
+        &["ABC", "A   B\t\nC!", "ab abc 123", "<|special|>ABC"],
+    );
+    // Canonical round-trip check
+    let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
+    let baked = pie.to_canonical().expect("CLIP tokenizer bakes");
+    let back = Tokenizer::from_canonical(&baked).expect("CLIP tokenizer reads back");
+    for text in ["ABC", "A   B\t\nC!", "ab abc 123"] {
+        assert_eq!(back.encode(text), pie.encode(text));
+    }
+}
+
+fn chatterbox_whitespace_char_bpe_profile_is_exact() {
+    let tokenizer = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 0, "content": "[STOP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 2, "content": "[START]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": "[UNK]",
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "vocab": {
+                "[STOP]": 0,
+                "[UNK]": 1,
+                "[START]": 2,
+                "a": 3,
+                "b": 4,
+                "c": 5,
+                "!": 6,
+                "ab": 7,
+                "abc": 8
+            },
+            "merges": ["a b", "ab c"]
+        }
+    });
+    assert_exact(&tokenizer, &["abc", "ab c!", "a z b", "[START]abc[STOP]"]);
+    let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
+    let baked = pie.to_canonical().expect("CharBpe bakes");
+    let back = Tokenizer::from_canonical(&baked).expect("CharBpe reads back");
+    for text in ["abc", "ab c!", "a z b", "[START]abc[STOP]"] {
+        assert_eq!(back.encode(text), pie.encode(text));
+        assert_eq!(
+            back.decode(&pie.encode(text), Specials::Keep),
+            pie.decode(&pie.encode(text), Specials::Keep),
+        );
+    }
+}
+
+fn bert_wordpiece_profile_is_exact() {
+    let tokenizer = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 0, "content": "[PAD]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 2, "content": "[CLS]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 3, "content": "[SEP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": {
+            "type": "BertNormalizer",
+            "clean_text": true,
+            "handle_chinese_chars": true,
+            "strip_accents": null,
+            "lowercase": true
+        },
+        "pre_tokenizer": {"type": "BertPreTokenizer"},
+        "post_processor": null,
+        "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true},
+        "model": {
+            "type": "WordPiece",
+            "unk_token": "[UNK]",
+            "continuing_subword_prefix": "##",
+            "max_input_chars_per_word": 100,
+            "vocab": {
+                "[PAD]": 0,
+                "[UNK]": 1,
+                "[CLS]": 2,
+                "[SEP]": 3,
+                "hello": 4,
+                "world": 5,
+                "play": 6,
+                "##ing": 7,
+                "cafe": 8,
+                ",": 9,
+                "!": 10,
+                "中": 11
+            }
+        }
+    });
+    assert_exact(
+        &tokenizer,
+        &[
+            "Hello, World!",
+            "Playing at Café",
+            "中hello",
+            "[CLS] playing [SEP]",
+            "unknownword",
+        ],
+    );
+    let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
+    let baked = pie.to_canonical().expect("WordPiece bakes");
+    let back = Tokenizer::from_canonical(&baked).expect("WordPiece reads back");
+    for text in ["Hello, World!", "Playing at Café", "中hello", "unknownword"] {
+        assert_eq!(back.encode(text), pie.encode(text));
+        assert_eq!(
+            back.decode(&pie.encode(text), Specials::Keep),
+            pie.decode(&pie.encode(text), Specials::Keep),
+        );
+    }
+}
+
 fn gemma_byte_fallback_profile_is_exact() {
     let tokenizer = gemma_json();
     assert_exact(&tokenizer, &["a b", "叫", "<special>a b"]);
 
     let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
     assert_eq!(pie.decode(&[0xE5 + 6, 0x8F + 6], Specials::Keep), "��");
+}
+
+fn a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact() {
+    let mut tokenizer = gemma_json();
+    tokenizer["pre_tokenizer"] = serde_json::Value::Null;
+    assert_exact(&tokenizer, &["a b", "a  b ", "叫", "<special>a b"]);
 }
 
 fn grammar_bytes_are_decoder_aware_and_exclude_specials() {

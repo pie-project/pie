@@ -3,7 +3,22 @@
 //!
 //! Every op and `Input` method a package can spell the arguments and
 //! result of. Not bound:
+//! `collective::send`
+//! `collective::recv`
 //! `conv::grid`
+//! `elemwise::mul_scalar`
+//! `elemwise::adapter_scale`
+//! `elemwise::unary`
+//! `elemwise::fill_any`
+//! `elemwise::reduce`
+//! `elemwise::reduce_sum`
+//! `elemwise::reduce_max`
+//! `elemwise::reduce_min`
+//! `gather::split_cols`
+//! `gather::split_rows`
+//! `gather::gather_rows`
+//! `linear::adapter_matmul`
+//! `linear::try_einsum`
 
 use crate::ops;
 use crate::star::bind::spelled::*;
@@ -22,12 +37,12 @@ pub(crate) const MODULES: &[&str] = &[
 ];
 
 #[cfg(test)]
-pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition", "walk_layers"];
+pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition"];
 
 pub(crate) static OPS: &[Op] = &[
     Op {
         module: "attn",
-        name: "plan_decode",
+        name: "plan",
         params: &["inputs", "q_heads", "kv_heads", "head_dim", "window"],
         call: |a, heap| {
             let inputs: Input = a.next()?;
@@ -37,90 +52,15 @@ pub(crate) static OPS: &[Op] = &[
             let window: Option<u32> = a.next()?;
             result(
                 heap,
-                dsl("attn.plan_decode", || {
-                    ops::attn::plan_decode(&inputs, q_heads, kv_heads, head_dim, window)
+                dsl("attn.plan", || {
+                    ops::attn::plan(&inputs, q_heads, kv_heads, head_dim, window)
                 })?,
             )
         },
     },
     Op {
         module: "attn",
-        name: "plan_prefill",
-        params: &["inputs", "q_heads", "kv_heads", "head_dim", "window"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let q_heads: u32 = a.next()?;
-            let kv_heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let window: Option<u32> = a.next()?;
-            result(
-                heap,
-                dsl("attn.plan_prefill", || {
-                    ops::attn::plan_prefill(&inputs, q_heads, kv_heads, head_dim, window)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "decode",
-        params: &[
-            "q",
-            "plan",
-            "pages",
-            "window",
-            "head_dim",
-            "sm_scale",
-            "lse",
-            "selection",
-            "ratio",
-            "per_head",
-            "bias",
-            "extent",
-            "log_scaling",
-            "mask",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let plan: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let window: Option<u32> = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let lse: Option<bool> = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            let ratio: Option<u32> = a.next()?;
-            let per_head: Option<bool> = a.next()?;
-            let bias: Option<Value> = a.next()?;
-            let extent: Option<u32> = a.next()?;
-            let log_scaling: Option<(u32, f32)> = a.next()?;
-            let mask: Option<Value> = a.next()?;
-            result(
-                heap,
-                dsl("attn.decode", || {
-                    ops::attn::decode(
-                        &q,
-                        &plan,
-                        pages,
-                        window,
-                        head_dim,
-                        sm_scale,
-                        lse.unwrap_or(false),
-                        selection.as_ref(),
-                        ratio,
-                        per_head.unwrap_or(false),
-                        bias.as_ref(),
-                        extent,
-                        log_scaling,
-                        mask.as_ref(),
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "prefill",
+        name: "paged",
         params: &[
             "q",
             "plan",
@@ -160,8 +100,8 @@ pub(crate) static OPS: &[Op] = &[
             let log_scaling: Option<(u32, f32)> = a.next()?;
             result(
                 heap,
-                dsl("attn.prefill", || {
-                    ops::attn::prefill(
+                dsl("attn.paged", || {
+                    ops::attn::paged(
                         &q,
                         &plan,
                         pages,
@@ -202,48 +142,18 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
-        name: "sink",
+        name: "sink_rows",
         params: &["o", "lse", "sink", "head_dim"],
         call: |a, heap| {
             let o: Value = a.next()?;
             let lse: Value = a.next()?;
-            let sink: Weight = a.next()?;
+            let sink: Value = a.next()?;
             let head_dim: u32 = a.next()?;
             result(
                 heap,
-                dsl("attn.sink", || ops::attn::sink(&o, &lse, &sink, head_dim))?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "merge_lse",
-        params: &["o1", "lse1", "o2", "lse2", "heads", "head_dim"],
-        call: |a, heap| {
-            let o1: Value = a.next()?;
-            let lse1: Value = a.next()?;
-            let o2: Value = a.next()?;
-            let lse2: Value = a.next()?;
-            let heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.merge_lse", || {
-                    ops::attn::merge_lse(&o1, &lse1, &o2, &lse2, heads, head_dim)
+                dsl("attn.sink_rows", || {
+                    ops::attn::sink_rows(&o, &lse, &sink, head_dim)
                 })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "logit_softcap",
-        params: &["x", "cap"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let cap: f32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.logit_softcap", || ops::attn::logit_softcap(&x, cap))?,
             )
         },
     },
@@ -313,59 +223,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("attn.mla_plan", || {
                     ops::attn::mla_plan(&inputs, heads, kv_lora_rank)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "mla_latents",
-        params: &["kv_a", "norm", "eps", "kv_lora_rank"],
-        call: |a, heap| {
-            let kv_a: Value = a.next()?;
-            let norm: Weight = a.next()?;
-            let eps: f32 = a.next()?;
-            let kv_lora_rank: u32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.mla_latents", || {
-                    ops::attn::mla_latents(&kv_a, &norm, eps, kv_lora_rank)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "mla_latents_rope",
-        params: &[
-            "kv_a",
-            "positions",
-            "norm",
-            "eps",
-            "kv_lora_rank",
-            "rope_dim",
-            "theta",
-        ],
-        call: |a, heap| {
-            let kv_a: Value = a.next()?;
-            let positions: Value = a.next()?;
-            let norm: Weight = a.next()?;
-            let eps: f32 = a.next()?;
-            let kv_lora_rank: u32 = a.next()?;
-            let rope_dim: u32 = a.next()?;
-            let theta: f32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.mla_latents_rope", || {
-                    ops::attn::mla_latents_rope(
-                        &kv_a,
-                        &positions,
-                        &norm,
-                        eps,
-                        kv_lora_rank,
-                        rope_dim,
-                        theta,
-                    )
                 })?,
             )
         },
@@ -473,7 +330,7 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
-        name: "mla_decode",
+        name: "mla_paged",
         params: &[
             "q",
             "plan",
@@ -499,8 +356,8 @@ pub(crate) static OPS: &[Op] = &[
             let selection: Option<Value> = a.next()?;
             result(
                 heap,
-                dsl("attn.mla_decode", || {
-                    ops::attn::mla_decode(
+                dsl("attn.mla_paged", || {
+                    ops::attn::mla_paged(
                         &q,
                         &plan,
                         &q_pe,
@@ -512,92 +369,6 @@ pub(crate) static OPS: &[Op] = &[
                         lse.unwrap_or(false),
                         selection.as_ref(),
                     )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "mla_prefill",
-        params: &[
-            "q",
-            "plan",
-            "q_pe",
-            "pages",
-            "heads",
-            "kv_lora_rank",
-            "sm_scale",
-            "window",
-            "lse",
-            "selection",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let plan: Value = a.next()?;
-            let q_pe: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let heads: u32 = a.next()?;
-            let kv_lora_rank: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let window: Option<u32> = a.next()?;
-            let lse: Option<bool> = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            result(
-                heap,
-                dsl("attn.mla_prefill", || {
-                    ops::attn::mla_prefill(
-                        &q,
-                        &plan,
-                        &q_pe,
-                        pages,
-                        heads,
-                        kv_lora_rank,
-                        sm_scale,
-                        window,
-                        lse.unwrap_or(false),
-                        selection.as_ref(),
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "index_layernorm_rope",
-        params: &["k", "positions", "norm", "eps", "bias", "rope_dim", "theta"],
-        call: |a, heap| {
-            let k: Value = a.next()?;
-            let positions: Value = a.next()?;
-            let norm: Weight = a.next()?;
-            let eps: f32 = a.next()?;
-            let bias: Weight = a.next()?;
-            let rope_dim: u32 = a.next()?;
-            let theta: f32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.index_layernorm_rope", || {
-                    ops::attn::index_layernorm_rope(
-                        &k, &positions, &norm, eps, &bias, rope_dim, theta,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "index_rope",
-        params: &["q", "positions", "heads", "head_dim", "rope_dim", "theta"],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let positions: Value = a.next()?;
-            let heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let rope_dim: u32 = a.next()?;
-            let theta: f32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.index_rope", || {
-                    ops::attn::index_rope(&q, &positions, heads, head_dim, rope_dim, theta)
                 })?,
             )
         },
@@ -687,16 +458,15 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "attn",
         name: "pool_boundary",
-        params: &["positions", "row_valid", "ratio", "decode"],
+        params: &["positions", "row_valid", "ratio"],
         call: |a, heap| {
             let positions: Value = a.next()?;
             let row_valid: Value = a.next()?;
             let ratio: u32 = a.next()?;
-            let decode: bool = a.next()?;
             result(
                 heap,
                 dsl("attn.pool_boundary", || {
-                    ops::attn::pool_boundary(&positions, &row_valid, ratio, decode)
+                    ops::attn::pool_boundary(&positions, &row_valid, ratio)
                 })?,
             )
         },
@@ -954,66 +724,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
-        name: "attend",
-        params: &[
-            "q",
-            "inputs",
-            "kv",
-            "q_heads",
-            "kv_heads",
-            "head_dim",
-            "sm_scale",
-            "window",
-            "sinks",
-            "causal",
-            "mask",
-            "selection",
-            "ratio",
-            "per_head",
-            "scores",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let inputs: Input = a.next()?;
-            let kv: StateName = a.next()?;
-            let q_heads: u32 = a.next()?;
-            let kv_heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let window: Option<u32> = a.next()?;
-            let sinks: Option<Weight> = a.next()?;
-            let causal: Option<Predicate> = a.next()?;
-            let mask: Option<bool> = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            let ratio: Option<u32> = a.next()?;
-            let per_head: Option<bool> = a.next()?;
-            let scores: Option<bool> = a.next()?;
-            result(
-                heap,
-                dsl("attn.attend", || {
-                    ops::attn::attend(
-                        &q,
-                        &inputs,
-                        &kv.0,
-                        q_heads,
-                        kv_heads,
-                        head_dim,
-                        sm_scale,
-                        window,
-                        sinks.as_ref(),
-                        causal.as_ref(),
-                        mask.unwrap_or(false),
-                        selection.as_ref(),
-                        ratio,
-                        per_head.unwrap_or(false),
-                        scores.unwrap_or(false),
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
         name: "capture_scores",
         params: &[
             "q", "inputs", "kv", "q_heads", "kv_heads", "head_dim", "sm_scale", "observe",
@@ -1080,54 +790,6 @@ pub(crate) static OPS: &[Op] = &[
             result(
                 heap,
                 dsl("attn.score_pages", || ops::attn::score_pages(&keys))?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "attend_mla",
-        params: &[
-            "q",
-            "q_pe",
-            "inputs",
-            "kv",
-            "heads",
-            "kv_lora_rank",
-            "sm_scale",
-            "window",
-            "selection",
-            "sinks",
-            "prefill_only",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let q_pe: Value = a.next()?;
-            let inputs: Input = a.next()?;
-            let kv: StateName = a.next()?;
-            let heads: u32 = a.next()?;
-            let kv_lora_rank: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let window: Option<u32> = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            let sinks: Option<Weight> = a.next()?;
-            let prefill_only: Option<bool> = a.next()?;
-            result(
-                heap,
-                dsl("attn.attend_mla", || {
-                    ops::attn::attend_mla(
-                        &q,
-                        &q_pe,
-                        &inputs,
-                        &kv.0,
-                        heads,
-                        kv_lora_rank,
-                        sm_scale,
-                        window,
-                        selection.as_ref(),
-                        sinks.as_ref(),
-                        prefill_only.unwrap_or(false),
-                    )
-                })?,
             )
         },
     },
@@ -1328,284 +990,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "rmsnorm",
-        params: &["x", "weight", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm", || {
-                    ops::elemwise::rmsnorm(&x, &weight, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "rmsnorm_per_head",
-        params: &["x", "weight", "head_dim", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm_per_head", || {
-                    ops::elemwise::rmsnorm_per_head(&x, &weight, head_dim, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "rmsnorm_plus_one",
-        params: &["x", "weight", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm_plus_one", || {
-                    ops::elemwise::rmsnorm_plus_one(&x, &weight, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "rmsnorm_per_head_plus_one",
-        params: &["x", "weight", "head_dim", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm_per_head_plus_one", || {
-                    ops::elemwise::rmsnorm_per_head_plus_one(&x, &weight, head_dim, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "rmsnorm_no_scale",
-        params: &["x", "head_dim", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm_no_scale", || {
-                    ops::elemwise::rmsnorm_no_scale(&x, head_dim, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "layernorm_no_scale",
-        params: &["x", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.layernorm_no_scale", || {
-                    ops::elemwise::layernorm_no_scale(&x, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "layernorm",
-        params: &["x", "weight", "bias", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let bias: Weight = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.layernorm", || {
-                    ops::elemwise::layernorm(&x, &weight, &bias, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "clamp_learned",
-        params: &["x", "lo", "hi"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let lo: Weight = a.next()?;
-            let hi: Weight = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.clamp_learned", || {
-                    ops::elemwise::clamp_learned(&x, &lo, &hi)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "clamp",
-        params: &["x", "lo", "hi"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let lo: f32 = a.next()?;
-            let hi: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.clamp", || ops::elemwise::clamp(&x, lo, hi))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "rmsnorm_gated",
-        params: &["x", "gate", "weight", "head_dim", "eps", "act"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let gate: Value = a.next()?;
-            let weight: Option<Weight> = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let eps: f32 = a.next()?;
-            let act: GateActivation = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm_gated", || {
-                    ops::elemwise::rmsnorm_gated(&x, &gate, weight.as_ref(), head_dim, eps, act)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "rmsnorm_gated_by",
-        params: &["x", "gate", "weight", "heads", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let gate: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let heads: u32 = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm_gated_by", || {
-                    ops::elemwise::rmsnorm_gated_by(&x, &gate, &weight, heads, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "rmsnorm_grouped_plus_one",
-        params: &["x", "weight", "group", "eps"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let group: u32 = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.rmsnorm_grouped_plus_one", || {
-                    ops::elemwise::rmsnorm_grouped_plus_one(&x, &weight, group, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "residual_add",
-        params: &["x", "y"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let y: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.residual_add", || {
-                    ops::elemwise::residual_add(&x, &y)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "copy",
-        params: &["x"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            result(heap, dsl("elemwise.copy", || ops::elemwise::copy(&x))?)
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "add_bias",
-        params: &["bias", "out"],
-        call: |a, heap| {
-            let bias: Weight = a.next()?;
-            let out: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.add_bias", || ops::elemwise::add_bias(&bias, &out))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "snake",
-        params: &["x", "alpha", "beta"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let alpha: Weight = a.next()?;
-            let beta: Weight = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.snake", || ops::elemwise::snake(&x, &alpha, &beta))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "standardize",
-        params: &["x", "bias", "scale"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let bias: Weight = a.next()?;
-            let scale: Weight = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.standardize", || {
-                    ops::elemwise::standardize(&x, &bias, &scale)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "mul_scalar",
-        params: &["s", "x"],
-        call: |a, heap| {
-            let s: f32 = a.next()?;
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.mul_scalar", || ops::elemwise::mul_scalar(s, &x))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "silu_scaled",
         params: &["s", "x"],
         call: |a, heap| {
@@ -1614,37 +998,6 @@ pub(crate) static OPS: &[Op] = &[
             result(
                 heap,
                 dsl("elemwise.silu_scaled", || ops::elemwise::silu_scaled(s, &x))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "scale",
-        params: &["s", "x"],
-        call: |a, heap| {
-            let s: Weight = a.next()?;
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.scale", || ops::elemwise::scale(&s, &x))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "res_blend",
-        params: &["prefix", "blocks", "norm", "eps", "proj"],
-        call: |a, heap| {
-            let prefix: Value = a.next()?;
-            let blocks: Vec<Value> = a.next()?;
-            let norm: Weight = a.next()?;
-            let eps: f32 = a.next()?;
-            let proj: Weight = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.res_blend", || {
-                    ops::elemwise::res_blend(&prefix, &blocks, &norm, eps, &proj)
-                })?,
             )
         },
     },
@@ -1672,311 +1025,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("elemwise.rope", || {
                     ops::elemwise::rope(&q, &positions, head_dim, theta, turn, k.as_ref(), scaling)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "gate_sigmoid_mul",
-        params: &["x", "gate"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let gate: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.gate_sigmoid_mul", || {
-                    ops::elemwise::gate_sigmoid_mul(&x, &gate)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "gate_sigmoid_mul_heads",
-        params: &["x", "gate", "head_dim", "scale"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let gate: Value = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let scale: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.gate_sigmoid_mul_heads", || {
-                    ops::elemwise::gate_sigmoid_mul_heads(&x, &gate, head_dim, scale)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_expand",
-        params: &["x", "streams"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let streams: u32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_expand", || {
-                    ops::elemwise::hc_expand(&x, streams)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_rmsnorm_f32",
-        params: &["streams", "eps"],
-        call: |a, heap| {
-            let streams: Value = a.next()?;
-            let eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_rmsnorm_f32", || {
-                    ops::elemwise::hc_rmsnorm_f32(&streams, eps)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_project",
-        params: &["normed", "dynamic", "stream_count"],
-        call: |a, heap| {
-            let normed: Value = a.next()?;
-            let dynamic: Weight = a.next()?;
-            let stream_count: u32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_project", || {
-                    ops::elemwise::hc_project(&normed, &dynamic, stream_count)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_gates",
-        params: &[
-            "normed",
-            "streams",
-            "scale",
-            "base",
-            "stream_count",
-            "gate_eps",
-            "alpha",
-            "sinkhorn",
-        ],
-        call: |a, heap| {
-            let normed: Value = a.next()?;
-            let streams: Value = a.next()?;
-            let scale: Weight = a.next()?;
-            let base: Weight = a.next()?;
-            let stream_count: u32 = a.next()?;
-            let gate_eps: f32 = a.next()?;
-            let alpha: f32 = a.next()?;
-            let sinkhorn: u32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_gates", || {
-                    ops::elemwise::hc_gates(
-                        &normed,
-                        &streams,
-                        &scale,
-                        &base,
-                        stream_count,
-                        gate_eps,
-                        alpha,
-                        sinkhorn,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_gates_independent",
-        params: &[
-            "mixes",
-            "streams",
-            "scale",
-            "base",
-            "stream_count",
-            "gate_eps",
-            "alpha",
-        ],
-        call: |a, heap| {
-            let mixes: Value = a.next()?;
-            let streams: Value = a.next()?;
-            let scale: Weight = a.next()?;
-            let base: Weight = a.next()?;
-            let stream_count: u32 = a.next()?;
-            let gate_eps: f32 = a.next()?;
-            let alpha: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_gates_independent", || {
-                    ops::elemwise::hc_gates_independent(
-                        &mixes,
-                        &streams,
-                        &scale,
-                        &base,
-                        stream_count,
-                        gate_eps,
-                        alpha,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_collapse",
-        params: &[
-            "mixes",
-            "streams",
-            "scale",
-            "base",
-            "stream_count",
-            "hc_eps",
-        ],
-        call: |a, heap| {
-            let mixes: Value = a.next()?;
-            let streams: Value = a.next()?;
-            let scale: Weight = a.next()?;
-            let base: Weight = a.next()?;
-            let stream_count: u32 = a.next()?;
-            let hc_eps: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_collapse", || {
-                    ops::elemwise::hc_collapse(
-                        &mixes,
-                        &streams,
-                        &scale,
-                        &base,
-                        stream_count,
-                        hc_eps,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_fold",
-        params: &["x", "streams", "post_mix", "comb_mix"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let streams: Value = a.next()?;
-            let post_mix: Value = a.next()?;
-            let comb_mix: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_fold", || {
-                    ops::elemwise::hc_fold(&x, &streams, &post_mix, &comb_mix)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_mix",
-        params: &["gates", "normed", "streams"],
-        call: |a, heap| {
-            let gates: Value = a.next()?;
-            let normed: Value = a.next()?;
-            let streams: u32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_mix", || {
-                    ops::elemwise::hc_mix(&gates, &normed, streams)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hc_inject",
-        params: &["o", "gates", "streams", "hyper"],
-        call: |a, heap| {
-            let o: Value = a.next()?;
-            let gates: Value = a.next()?;
-            let streams: u32 = a.next()?;
-            let hyper: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hc_inject", || {
-                    ops::elemwise::hc_inject(&o, &gates, streams, &hyper)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "ple_gate",
-        params: &["key", "query", "value", "streams"],
-        call: |a, heap| {
-            let key: Value = a.next()?;
-            let query: Value = a.next()?;
-            let value: Value = a.next()?;
-            let streams: u32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.ple_gate", || {
-                    ops::elemwise::ple_gate(&key, &query, &value, streams)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "modulate",
-        params: &["x", "m", "lane_of_row", "form"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let m: Value = a.next()?;
-            let lane_of_row: Option<Value> = a.next()?;
-            let form: ModulateForm = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.modulate", || {
-                    ops::elemwise::modulate(&x, &m, lane_of_row.as_ref(), form)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "gated_residual_add",
-        params: &["r_in", "g", "y", "lane_of_row"],
-        call: |a, heap| {
-            let r_in: Value = a.next()?;
-            let g: Value = a.next()?;
-            let y: Value = a.next()?;
-            let lane_of_row: Option<Value> = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.gated_residual_add", || {
-                    ops::elemwise::gated_residual_add(&r_in, &g, &y, lane_of_row.as_ref())
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "sinusoid",
-        params: &["t", "dim", "max_period", "flip_sin_cos", "scale"],
-        call: |a, heap| {
-            let t: Value = a.next()?;
-            let dim: u32 = a.next()?;
-            let max_period: f32 = a.next()?;
-            let flip_sin_cos: bool = a.next()?;
-            let scale: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.sinusoid", || {
-                    ops::elemwise::sinusoid(&t, dim, max_period, flip_sin_cos, scale)
                 })?,
             )
         },
@@ -2056,63 +1104,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "hadamard",
-        params: &["x", "block", "signs"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let block: u32 = a.next()?;
-            let signs: Option<Value> = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hadamard", || {
-                    ops::elemwise::hadamard(&x, block, signs.as_ref())
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hadamard_plain",
-        params: &["x", "block"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let block: u32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hadamard_plain", || {
-                    ops::elemwise::hadamard_plain(&x, block)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hadamard_signed",
-        params: &["x", "block", "signs"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let block: u32 = a.next()?;
-            let signs: Weight = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hadamard_signed", || {
-                    ops::elemwise::hadamard_signed(&x, block, &signs)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "mul",
-        params: &["x", "y"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let y: Value = a.next()?;
-            result(heap, dsl("elemwise.mul", || ops::elemwise::mul(&x, &y))?)
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "add",
         params: &["x", "y"],
         call: |a, heap| {
@@ -2139,6 +1130,455 @@ pub(crate) static OPS: &[Op] = &[
             let x: Value = a.next()?;
             let y: Value = a.next()?;
             result(heap, dsl("elemwise.mod", || ops::elemwise::mod_(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sub",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.sub", || ops::elemwise::sub(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "max",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.max", || ops::elemwise::max(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "min",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.min", || ops::elemwise::min(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "pow",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.pow", || ops::elemwise::pow(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "gt",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.gt", || ops::elemwise::gt(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "ge",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.ge", || ops::elemwise::ge(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "eq",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.eq", || ops::elemwise::eq(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "ne",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.ne", || ops::elemwise::ne(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "lt",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.lt", || ops::elemwise::lt(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "le",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.le", || ops::elemwise::le(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "weight_val",
+        params: &["like", "w"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let w: Weight = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.weight_val", || {
+                    ops::elemwise::weight_val(&like, &w)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "exp",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.exp", || ops::elemwise::exp(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "log",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.log", || ops::elemwise::log(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "recip",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.recip", || ops::elemwise::recip(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sin",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.sin", || ops::elemwise::sin(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "cos",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.cos", || ops::elemwise::cos(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "rsqrt",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.rsqrt", || ops::elemwise::rsqrt(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "erf",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.erf", || ops::elemwise::erf(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "floor",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.floor", || ops::elemwise::floor(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "neg",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.neg", || ops::elemwise::neg(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "abs",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.abs", || ops::elemwise::abs(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sign",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.sign", || ops::elemwise::sign(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sigmoid",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.sigmoid", || ops::elemwise::sigmoid(&x))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "unary_silu",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.unary_silu", || ops::elemwise::unary_silu(&x))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "unary_gelu",
+        params: &["x", "tanh"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let tanh: bool = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.unary_gelu", || {
+                    ops::elemwise::unary_gelu(&x, tanh)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "unary_sqrt",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.unary_sqrt", || ops::elemwise::unary_sqrt(&x))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "select",
+        params: &["cond", "when_true", "when_false"],
+        call: |a, heap| {
+            let cond: Value = a.next()?;
+            let when_true: Value = a.next()?;
+            let when_false: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.select", || {
+                    ops::elemwise::select(&cond, &when_true, &when_false)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "fill",
+        params: &["like", "value"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let value: f32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.fill", || ops::elemwise::fill(&like, value))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "fill_width",
+        params: &["like", "width", "value"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let width: u32 = a.next()?;
+            let value: f32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.fill_width", || {
+                    ops::elemwise::fill_width(&like, width, value)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "cast",
+        params: &["x", "dtype"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let dtype: Dtype = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.cast", || ops::elemwise::cast(&x, dtype))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_sum_row",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_sum_row", || {
+                    ops::elemwise::reduce_sum_row(&x)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_max_row",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_max_row", || {
+                    ops::elemwise::reduce_max_row(&x)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_min_row",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_min_row", || {
+                    ops::elemwise::reduce_min_row(&x)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_sum_head",
+        params: &["x", "head_dim"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let head_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_sum_head", || {
+                    ops::elemwise::reduce_sum_head(&x, head_dim)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_max_head",
+        params: &["x", "head_dim"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let head_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_max_head", || {
+                    ops::elemwise::reduce_max_head(&x, head_dim)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_sum_stride",
+        params: &["x", "stride"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let stride: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_sum_stride", || {
+                    ops::elemwise::reduce_sum_stride(&x, stride)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "iota",
+        params: &["like", "width"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let width: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.iota", || ops::elemwise::iota(&like, width))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "peer",
+        params: &["x", "at"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let at: Value = a.next()?;
+            result(heap, dsl("elemwise.peer", || ops::elemwise::peer(&x, &at))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "bit_unpack",
+        params: &["x", "bits", "signed"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let bits: u32 = a.next()?;
+            let signed: bool = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.bit_unpack", || {
+                    ops::elemwise::bit_unpack(&x, bits, signed)
+                })?,
+            )
         },
     },
     Op {
@@ -2236,6 +1676,23 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
+        name: "split_heads",
+        params: &["x", "heads", "left_dim", "right_dim"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let heads: u32 = a.next()?;
+            let left_dim: u32 = a.next()?;
+            let right_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("gather.split_heads", || {
+                    ops::gather::split_heads(&x, heads, left_dim, right_dim)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
         name: "split_q_gate",
         params: &["packed", "head_dim"],
         call: |a, heap| {
@@ -2246,19 +1703,6 @@ pub(crate) static OPS: &[Op] = &[
                 dsl("gather.split_q_gate", || {
                     ops::gather::split_q_gate(&packed, head_dim)
                 })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
-        name: "split_rows",
-        params: &["x", "width"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let width: u32 = a.next()?;
-            result(
-                heap,
-                dsl("gather.split_rows", || ops::gather::split_rows(&x, width))?,
             )
         },
     },
@@ -2291,22 +1735,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("gather.group_first", || {
                     ops::gather::group_first(&x, &csr, &groups, &lanes)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
-        name: "select",
-        params: &["table", "layer", "width"],
-        call: |a, heap| {
-            let table: Value = a.next()?;
-            let layer: u32 = a.next()?;
-            let width: u32 = a.next()?;
-            result(
-                heap,
-                dsl("gather.select", || {
-                    ops::gather::select(&table, layer, width)
                 })?,
             )
         },
@@ -2363,22 +1791,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("gather.scatter_live_rows", || {
                     ops::gather::scatter_live_rows(&src, &routes, &y)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
-        name: "scatter_rows",
-        params: &["src", "routes", "y"],
-        call: |a, heap| {
-            let src: Value = a.next()?;
-            let routes: Value = a.next()?;
-            let y: Value = a.next()?;
-            result(
-                heap,
-                dsl("gather.scatter_rows", || {
-                    ops::gather::scatter_rows(&src, &routes, &y)
                 })?,
             )
         },
@@ -2486,53 +1898,16 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
-        name: "ngram_ids_chunked",
-        params: &[
-            "ids",
-            "state",
-            "eos",
-            "mults",
-            "primes",
-            "offsets",
-            "heads_per_ngram",
-            "map",
-        ],
+        name: "codebook_lut",
+        params: &["indices", "table"],
         call: |a, heap| {
-            let ids: Value = a.next()?;
-            let state: ValueId = a.next()?;
-            let eos: u32 = a.next()?;
-            let mults: Vec<u64> = a.next()?;
-            let primes: Vec<u64> = a.next()?;
-            let offsets: Vec<u64> = a.next()?;
-            let heads_per_ngram: u32 = a.next()?;
-            let map: Option<Weight> = a.next()?;
+            let indices: Value = a.next()?;
+            let table: Weight = a.next()?;
             result(
                 heap,
-                dsl("gather.ngram_ids_chunked", || {
-                    ops::gather::ngram_ids_chunked(
-                        &ids,
-                        state,
-                        eos,
-                        &mults,
-                        &primes,
-                        &offsets,
-                        heads_per_ngram,
-                        map.as_ref(),
-                    )
+                dsl("gather.codebook_lut", || {
+                    ops::gather::codebook_lut(&indices, &table)
                 })?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "matmul",
-        params: &["act", "w"],
-        call: |a, heap| {
-            let act: Value = a.next()?;
-            let w: Weight = a.next()?;
-            result(
-                heap,
-                dsl("linear.matmul", || ops::linear::matmul(&act, &w))?,
             )
         },
     },
@@ -2560,53 +1935,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("linear.lm_head", || ops::linear::lm_head(&act, &w))?,
             )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "glu",
-        params: &["x", "gating", "intermediate", "up", "weights", "limit"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let gating: GluAct = a.next()?;
-            let intermediate: Option<u32> = a.next()?;
-            let up: Option<Value> = a.next()?;
-            let weights: Option<Value> = a.next()?;
-            let limit: Option<f32> = a.next()?;
-            result(
-                heap,
-                dsl("linear.glu", || {
-                    ops::linear::glu(
-                        &x,
-                        gating,
-                        intermediate,
-                        up.as_ref(),
-                        weights.as_ref(),
-                        limit,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "gelu_tanh",
-        params: &["x"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("linear.gelu_tanh", || ops::linear::gelu_tanh(&x))?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "relu2",
-        params: &["x"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            result(heap, dsl("linear.relu2", || ops::linear::relu2(&x))?)
         },
     },
     Op {
@@ -2695,7 +2023,7 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "linear",
-        name: "moe_matmul_select",
+        name: "indexed_matmul",
         params: &["x", "bank", "routes", "top_k", "bias"],
         call: |a, heap| {
             let x: Value = a.next()?;
@@ -2705,90 +2033,37 @@ pub(crate) static OPS: &[Op] = &[
             let bias: Option<Weight> = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_matmul_select", || {
-                    ops::linear::moe_matmul_select(&x, &bank, &routes, top_k, bias.as_ref())
+                dsl("linear.indexed_matmul", || {
+                    ops::linear::indexed_matmul(&x, &bank, &routes, top_k, bias.as_ref())
                 })?,
             )
         },
     },
     Op {
         module: "linear",
-        name: "moe_weighted_sum",
+        name: "weighted_sum",
         params: &["routed", "weights"],
         call: |a, heap| {
             let routed: Value = a.next()?;
             let weights: Value = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_weighted_sum", || {
-                    ops::linear::moe_weighted_sum(&routed, &weights)
+                dsl("linear.weighted_sum", || {
+                    ops::linear::weighted_sum(&routed, &weights)
                 })?,
             )
         },
     },
     Op {
         module: "linear",
-        name: "moe_sum_add",
+        name: "sum_add",
         params: &["routed", "shared"],
         call: |a, heap| {
             let routed: Value = a.next()?;
             let shared: Value = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_sum_add", || {
-                    ops::linear::moe_sum_add(&routed, &shared)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "moe_bias_sum",
-        params: &["x", "bias", "routes", "weights"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let bias: Weight = a.next()?;
-            let routes: Value = a.next()?;
-            let weights: Value = a.next()?;
-            result(
-                heap,
-                dsl("linear.moe_bias_sum", || {
-                    ops::linear::moe_bias_sum(&x, &bias, &routes, &weights)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "moe_sigmoid_gate_add",
-        params: &["routed", "shared", "gate"],
-        call: |a, heap| {
-            let routed: Value = a.next()?;
-            let shared: Value = a.next()?;
-            let gate: Value = a.next()?;
-            result(
-                heap,
-                dsl("linear.moe_sigmoid_gate_add", || {
-                    ops::linear::moe_sigmoid_gate_add(&routed, &shared, &gate)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "lora_correct",
-        params: &["x", "bank_a", "bank_b", "routes", "y"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let bank_a: Weight = a.next()?;
-            let bank_b: Weight = a.next()?;
-            let routes: Value = a.next()?;
-            let y: Value = a.next()?;
-            result(
-                heap,
-                dsl("linear.lora_correct", || {
-                    ops::linear::lora_correct(&x, &bank_a, &bank_b, &routes, &y)
-                })?,
+                dsl("linear.sum_add", || ops::linear::sum_add(&routed, &shared))?,
             )
         },
     },
@@ -2877,33 +2152,17 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "ssm",
         name: "short_conv",
-        params: &["x", "weight", "state", "conv_width"],
+        params: &["x", "weight", "state", "conv_width", "coeff"],
         call: |a, heap| {
             let x: Value = a.next()?;
             let weight: Weight = a.next()?;
             let state: ValueId = a.next()?;
             let conv_width: u32 = a.next()?;
+            let coeff: Option<Value> = a.next()?;
             result(
                 heap,
                 dsl("ssm.short_conv", || {
-                    ops::ssm::short_conv(&x, &weight, state, conv_width)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
-        name: "short_conv_chunked",
-        params: &["x", "weight", "state", "conv_width"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let state: ValueId = a.next()?;
-            let conv_width: u32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.short_conv_chunked", || {
-                    ops::ssm::short_conv_chunked(&x, &weight, state, conv_width)
+                    ops::ssm::short_conv(&x, &weight, state, conv_width, coeff.as_ref())
                 })?,
             )
         },
@@ -2929,22 +2188,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "ssm",
-        name: "gdn_gates",
-        params: &["ba", "dt_bias", "a_log"],
-        call: |a, heap| {
-            let ba: Value = a.next()?;
-            let dt_bias: Weight = a.next()?;
-            let a_log: Weight = a.next()?;
-            result(
-                heap,
-                dsl("ssm.gdn_gates", || {
-                    ops::ssm::gdn_gates(&ba, &dt_bias, &a_log)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
         name: "gated_delta",
         params: &[
             "qkv", "z", "gates", "state", "k_heads", "v_heads", "k_dim", "v_dim",
@@ -2962,31 +2205,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("ssm.gated_delta", || {
                     ops::ssm::gated_delta(&qkv, &z, &gates, state, k_heads, v_heads, k_dim, v_dim)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
-        name: "gated_delta_chunked",
-        params: &[
-            "qkv", "z", "gates", "state", "k_heads", "v_heads", "k_dim", "v_dim",
-        ],
-        call: |a, heap| {
-            let qkv: Value = a.next()?;
-            let z: Value = a.next()?;
-            let gates: Value = a.next()?;
-            let state: ValueId = a.next()?;
-            let k_heads: u32 = a.next()?;
-            let v_heads: u32 = a.next()?;
-            let k_dim: u32 = a.next()?;
-            let v_dim: u32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.gated_delta_chunked", || {
-                    ops::ssm::gated_delta_chunked(
-                        &qkv, &z, &gates, state, k_heads, v_heads, k_dim, v_dim,
-                    )
                 })?,
             )
         },
@@ -3030,43 +2248,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "ssm",
-        name: "kda_chunked",
-        params: &[
-            "mixed",
-            "f",
-            "b",
-            "dt_bias",
-            "a_log",
-            "state",
-            "heads",
-            "head_dim",
-            "norm_eps",
-            "gate_floor",
-        ],
-        call: |a, heap| {
-            let mixed: Value = a.next()?;
-            let f: Value = a.next()?;
-            let b: Value = a.next()?;
-            let dt_bias: Weight = a.next()?;
-            let a_log: Weight = a.next()?;
-            let state: ValueId = a.next()?;
-            let heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let norm_eps: f32 = a.next()?;
-            let gate_floor: f32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.kda_chunked", || {
-                    ops::ssm::kda_chunked(
-                        &mixed, &f, &b, &dt_bias, &a_log, state, heads, head_dim, norm_eps,
-                        gate_floor,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
         name: "mamba2",
         params: &[
             "xbc",
@@ -3081,7 +2262,6 @@ pub(crate) static OPS: &[Op] = &[
             "heads",
             "groups",
             "state_dim",
-            "chunked",
         ],
         call: |a, heap| {
             let xbc: Value = a.next()?;
@@ -3096,13 +2276,12 @@ pub(crate) static OPS: &[Op] = &[
             let heads: u32 = a.next()?;
             let groups: u32 = a.next()?;
             let state_dim: u32 = a.next()?;
-            let chunked: bool = a.next()?;
             result(
                 heap,
                 dsl("ssm.mamba2", || {
                     ops::ssm::mamba2(
                         &xbc, &dt, &z, &a_log, &dt_bias, &d, &norm, eps, state, heads, groups,
-                        state_dim, chunked,
+                        state_dim,
                     )
                 })?,
             )
@@ -3111,6 +2290,15 @@ pub(crate) static OPS: &[Op] = &[
 ];
 
 pub(crate) static INPUTS: &[Op] = &[
+    Op {
+        module: "inputs",
+        name: "whole_mask",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.whole_mask", || inputs.whole_mask())?)
+        },
+    },
     Op {
         module: "inputs",
         name: "tokens",
@@ -3148,18 +2336,6 @@ pub(crate) static INPUTS: &[Op] = &[
         call: |a, heap| {
             let inputs: Input = a.next()?;
             result(heap, dsl("inputs.mask", || inputs.mask())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "adapter_routes",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(
-                heap,
-                dsl("inputs.adapter_routes", || inputs.adapter_routes())?,
-            )
         },
     },
     Op {

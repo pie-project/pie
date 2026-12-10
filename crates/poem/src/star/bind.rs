@@ -30,10 +30,10 @@ pub(crate) mod spelled {
     pub(crate) use crate::ops::conv::ConvShape;
     pub(crate) use crate::ops::elemwise::{RopeScaling, Yarn};
     pub(crate) use crate::{
-        Dtype, GateActivation, IndexScore, Input, ModulateForm, MropeForm, PixelOrder, RaggedMask,
-        RopeForm, TapKind, Value, ValueId, VoxelSegment, Weight,
+        Dtype, IndexScore, Input, MropeForm, PixelOrder, RaggedMask, RopeForm, TapKind, Value,
+        ValueId, VoxelSegment, Weight,
     };
-    pub(crate) use poem_ir::{GluAct, RouteScore, Turn};
+    pub(crate) use poem_ir::{RouteScore, Turn};
 }
 
 /// One op of the DSL, as a forward calls it.
@@ -84,10 +84,13 @@ fn wanted<T>(what: &str, v: Star<'_>) -> anyhow::Result<T> {
 impl<'v> Arg<'v> for Value {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         let v = given(v)?;
-        match v.downcast_ref::<ValueHandle>() {
-            Some(h) => Ok(held(*h)),
-            None => wanted("a value", v),
+        if let Some(h) = v.downcast_ref::<ValueHandle>() {
+            return Ok(held(*h));
         }
+        if let Some(w) = v.downcast_ref::<crate::star::values::WeightValue>() {
+            return crate::star::forward::lift_weight(&w.0);
+        }
+        wanted("a value", v)
     }
 }
 
@@ -360,13 +363,6 @@ impl<'v> Arg<'v> for poem_ir::RowCount {
     }
 }
 
-impl<'v> Arg<'v> for GateActivation {
-    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
-        use GateActivation::*;
-        spelled(v, "an activation", &[("silu", Silu), ("sigmoid", Sigmoid)])
-    }
-}
-
 impl<'v> Arg<'v> for IndexScore {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         use IndexScore::*;
@@ -427,24 +423,9 @@ impl<'v> Arg<'v> for TapKind {
     }
 }
 
-impl<'v> Arg<'v> for ModulateForm {
-    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
-        use ModulateForm::*;
-        spelled(
-            v,
-            "a modulation",
-            &[
-                ("scale_shift", ScaleShift),
-                ("scale", Scale),
-                ("tanh_gate", TanhGate),
-            ],
-        )
-    }
-}
-
 /// A value of the DSL a package holds whole: a conv's geometry, a grid
-/// rule, a rope's yarn scaling, a ragged mask, the turn a rope makes, the
-/// gating a gated unit applies, the scoring a router picks by.
+/// rule, a rope's yarn scaling, a ragged mask, the turn a rope makes,
+/// the scoring a router picks by.
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
 pub(crate) struct Whole(#[allocative(skip)] pub(crate) Held);
 
@@ -456,7 +437,6 @@ pub(crate) enum Held {
     Mask(RaggedMask),
     Segment(VoxelSegment),
     Turn(Turn),
-    Gating(GluAct),
     Routing(RouteScore),
     Rows(poem_ir::RowCount),
 }
@@ -492,7 +472,6 @@ whole!(RopeScaling, Scaling, "a rope scaling");
 whole!(RaggedMask, Mask, "a ragged mask");
 whole!(VoxelSegment, Segment, "a voxel segment");
 whole!(Turn, Turn, "a rotary turn");
-whole!(GluAct, Gating, "a gating");
 whole!(RouteScore, Routing, "a routing");
 
 /// What an op's result is held as.
@@ -642,6 +621,7 @@ fn call<'v>(
     args: &Arguments<'v, '_>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Star<'v>> {
+    crate::star::module::require_forward(spelled).map_err(starlark::Error::new_other)?;
     let heap = eval.heap();
     let fail = |why: String| starlark::Error::new_other(anyhow::anyhow!("{why}"));
     let mut given: Vec<Option<Star<'v>>> = vec![None; op.params.len()];
@@ -729,7 +709,13 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         }
         conv = match causal.into_option() {
             None => conv,
+            Some("zero") if pad[0] > 0 => {
+                conv.causal_pad(pad[0], poem_ir::ops::conv::TimePad::Zero)
+            }
             Some("zero") => conv.causal(poem_ir::ops::conv::TimePad::Zero),
+            Some("replicate") if pad[0] > 0 => {
+                conv.causal_pad(pad[0], poem_ir::ops::conv::TimePad::Replicate)
+            }
             Some("replicate") => conv.causal(poem_ir::ops::conv::TimePad::Replicate),
             Some(other) => anyhow::bail!("a causal conv pads with zero or replicate, not {other}"),
         };
@@ -1039,38 +1025,6 @@ pub(crate) fn rotary(builder: &mut starlark::environment::GlobalsBuilder) {
             sections: <[u32; 3]>::arg(Some(sections))?,
             form: MropeForm::arg(Some(form))?,
             rotary_dim,
-        })))
-    }
-}
-
-/// The `gating` namespace: the activations a gated unit gates by.
-#[starlark_module]
-pub(crate) fn gating(builder: &mut starlark::environment::GlobalsBuilder) {
-    /// `silu(gate) · up`.
-    fn swiglu() -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Gating(GluAct::Swiglu)))
-    }
-
-    /// `gate · sigmoid(alpha · gate) · (up + 1)`.
-    fn swiglu_alpha<'v>(#[starlark(require = pos)] alpha: Star<'v>) -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Gating(GluAct::SwigluAlpha {
-            alpha: f32::arg(Some(alpha))?,
-        })))
-    }
-
-    /// `gelu_tanh(gate) · up`.
-    fn geglu_tanh() -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Gating(GluAct::GegluTanh)))
-    }
-
-    /// `situ_beta(gate) · up`, `up` capped at `up_cap` where stated.
-    fn situ<'v>(
-        #[starlark(require = pos)] beta: Star<'v>,
-        #[starlark(require = named)] up_cap: Option<Star<'v>>,
-    ) -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Gating(GluAct::Situ {
-            beta: f32::arg(Some(beta))?,
-            up_cap: Option::<f32>::arg(up_cap)?,
         })))
     }
 }

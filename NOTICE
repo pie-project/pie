@@ -59,3 +59,28 @@ Apache License 2.0 with LLVM exception
   `instrument()` and `apply()` in `crates/runtime/src/inferlet/python/snapshot.rs`
   are adapted from the `component_init_transform` crate, as that file's header
   states.
+
+--------------------------------------------------------------------------------
+FlashAttention
+https://github.com/Dao-AILab/flash-attention
+BSD 3-Clause License
+Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file.
+All rights reserved.
+
+  Vendored: `crates/backend-cuda/vendor/fa3/hopper/` holds the Hopper forward
+  kernel's sources from commit cee706055392ec091d41f43a03000dfd965e1709, with
+  one change marked `// pie:` in `epilogue_fwd.hpp`; its `LICENSE` and
+  `AUTHORS` sit in `crates/backend-cuda/vendor/fa3/`, whose README.md lists
+  what was taken.
+
+--------------------------------------------------------------------------------
+CUTLASS
+https://github.com/NVIDIA/cutlass
+BSD-3-Clause
+Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+  Vendored: `crates/backend-cuda/vendor/fa3/cutlass/include/` holds the
+  headers the FlashAttention sources include, from commit
+  7127592069c2fe01b041e174ba4345ef9b279671 (the submodule pin of that
+  FlashAttention commit); its licence is
+  `crates/backend-cuda/vendor/fa3/cutlass/LICENSE.txt`.

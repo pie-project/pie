@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod artifact;
 pub mod container;
 pub mod expand;
 pub mod infer;

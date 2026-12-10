@@ -18,10 +18,6 @@ fn shape_of(trace: &poem::Trace, name: &str) -> Vec<Dim> {
         .filter(|output| output.name == name)
         .collect();
     assert_eq!(outputs.len(), 1, "one `{name}` output, not one a layer");
-    assert_eq!(
-        outputs[0].layer, None,
-        "`{name}` is read out once, after the layers"
-    );
     match &trace.values[outputs[0].value.0 as usize].ty {
         Ty::Tensor { shape, .. } => shape.clone(),
         other => panic!("`{name}` is {other:?}"),

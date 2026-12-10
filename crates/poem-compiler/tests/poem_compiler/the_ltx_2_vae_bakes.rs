@@ -75,7 +75,7 @@ fn the_shapes_are_the_ltx_decoders() {
     let mut convs = 0usize;
     let mut shuffles: Vec<([u32; 3], u32)> = Vec::new();
     let mut rms_eps: BTreeSet<String> = BTreeSet::new();
-    for node in &plan.nodes {
+    for (idx, node) in plan.nodes.iter().enumerate() {
         match &node.op {
             Operation::Conv(Conv::Conv3d {
                 k,
@@ -113,13 +113,13 @@ fn the_shapes_are_the_ltx_decoders() {
             Operation::Conv(other) => {
                 panic!("a spatial member this decoder never states: {other:?}")
             }
-            Operation::Elemwise(poem::Elemwise::Rmsnorm {
-                eps,
-                axis: NormAxis::Head(_),
-                weight: NormWeight::None,
-                ..
-            }) => {
-                rms_eps.insert(format!("{eps:e}"));
+            Operation::Elemwise(poem::Elemwise::Cast { .. }) => {
+                if let Some((_, m)) = poem_ir::decode_rmsnorm_ops_prefix(&plan.nodes[idx..])
+                    && matches!(m.axis, NormAxis::Head(_))
+                    && matches!(m.weight, NormWeight::None)
+                {
+                    rms_eps.insert(format!("{:e}", m.eps));
+                }
             }
             _ => {}
         }

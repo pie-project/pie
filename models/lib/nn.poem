@@ -1,0 +1,264 @@
+# Standard neural-network Leaf modules (`module(s, forward)`):
+# norms, gated MLPs, and convolutions over the pure primitives in `//lib/*.poem`.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/peft.poem", "lora")
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load(
+    "//lib/norm.poem",
+    "layernorm_no_scale",
+    "rmsnorm_grouped_plus_one",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+    _layernorm = "layernorm",
+    _rmsnorm = "rmsnorm",
+)
+
+def rmsnorm(dim, dtype = None, eps = 1e-6, plus_one = False):
+    """Row-wise RMSNorm (`s.w`) with multiplicative or `(1 + w)` gain."""
+    s = struct(w = weight([dim], dtype))
+
+    def forward(s, x):
+        return rmsnorm_plus_one(x, s.w, eps) if plus_one else _rmsnorm(x, s.w, eps)
+
+    return module(s, forward)
+
+def rmsnorm_head(head_dim, dtype = None, eps = 1e-6, plus_one = False):
+    """Per-head RMSNorm (`s.w`) with multiplicative or `(1 + w)` gain."""
+    s = struct(w = weight([head_dim], dtype))
+
+    def forward(s, x):
+        return rmsnorm_per_head_plus_one(x, s.w, head_dim, eps) if plus_one else rmsnorm_per_head(x, s.w, head_dim, eps)
+
+    return module(s, forward)
+
+def rmsnorm_grouped(group, dim, dtype = None, eps = 1e-6):
+    """Per-group RMSNorm (`s.w` of `[group, dim]`) with `(1 + w)` gain."""
+    s = struct(w = weight([group, dim], dtype))
+
+    def forward(s, x):
+        return rmsnorm_grouped_plus_one(x, s.w, dim, eps)
+
+    return module(s, forward)
+
+def layernorm(dim = None, dtype = None, eps = 1e-5, bias = True):
+    """Row-wise LayerNorm (`s.w`, optional `s.bias`, or scale-free when `dim == None`)."""
+    if dim == None:
+        s = struct()
+
+        def forward(_s, x):
+            return layernorm_no_scale(x, eps)
+
+        return module(s, forward)
+
+    bias_dt = dtype if bias == True else bias
+    s = struct(
+        w = weight([dim], dtype),
+        bias = weight([dim], bias_dt) if bias else None,
+    )
+
+    def forward(s, x):
+        return _layernorm(x, s.w, s.bias, eps)
+
+    return module(s, forward)
+
+def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out = None):
+    """SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+    s = struct(
+        gate = linear(hidden, inter, dtype, bias = bias, turn = turn_in),
+        up = linear(hidden, inter, dtype, bias = bias, turn = turn_in),
+        down = linear(inter, hidden, dtype, bias = bias, turn = turn_out),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+
+    return module(s, forward)
+
+def geglu(hidden, inter, dtype = None, bias = False):
+    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+    s = struct(
+        gate = linear(hidden, inter, dtype, bias = bias),
+        up = linear(hidden, inter, dtype, bias = bias),
+        down = linear(inter, hidden, dtype, bias = bias),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
+
+    return module(s, forward)
+
+def moe(
+        hidden,
+        inter,
+        experts,
+        top_k,
+        experts_dt,
+        router_dt = None,
+        router_f32 = False,
+        score = None,
+        bias = False,
+        packed = False,
+        act = None,
+        limit = None,
+        shared = None,
+        shared_gate = None):
+    """Routed gated-MLP mixture of experts (`module(s, forward)`).
+
+    `experts_dt`: dtype of the routed expert banks (`s.gate`, `s.up`, `s.down`,
+        or `s.gate_up` + `s.down` when `packed = True`).
+    `router_dt`: router linear weight dtype (default: model compute dtype).
+    `router_f32`: compute router logits via `ops.linear.matmul_f32` instead of
+        `s.router(x)` (for releases that never round router logits to bf16).
+    `score`: routing rule (`routing.softmax()`, `routing.sigmoid(...)`, ...);
+        defaults to `routing.softmax()`.
+    `bias`: declare f32 routing correction bias `s.bias` (`weight([experts], dtype.f32)`).
+    `packed`: pack gate and up banks into a single `s.gate_up` bank of width `2 * inter`.
+    `act`: GLU activation (default: `gating.swiglu()`).
+    `limit`: optional clamp passed through to `glu(..., limit = limit)`.
+    `shared`: optional dense shared-expert module (`s.shared`, called as `s.shared(x)`).
+    `shared_gate`: optional dtype (or `True` to reuse `router_dt`) for a scalar
+        sigmoid gate `s.shared_gate = linear(hidden, 1, ...)` blended via
+        `moe_sigmoid_gate_add`.
+    """
+    rule = routing.softmax() if score == None else score
+    gating_act = gating.swiglu() if act == None else act
+    fields = dict(
+        router = linear(hidden, experts, router_dt),
+        bias = weight([experts], dtype.f32) if bias else None,
+    )
+    if packed:
+        fields["gate_up"] = expert_bank(experts, 2 * inter, hidden, experts_dt)
+    else:
+        fields["gate"] = expert_bank(experts, inter, hidden, experts_dt)
+        fields["up"] = expert_bank(experts, inter, hidden, experts_dt)
+    fields["down"] = expert_bank(experts, hidden, inter, experts_dt)
+    if shared != None:
+        fields["shared"] = shared
+    if shared_gate:
+        gate_dt = router_dt if shared_gate == True else shared_gate
+        fields["shared_gate"] = linear(hidden, 1, gate_dt)
+    s = struct(**fields)
+
+    def forward(s, x, hint = None):
+        logits = ops.linear.matmul_f32(x, s.router) if router_f32 else s.router(x)
+        routes, weights = ops.linear.moe_route(
+            logits,
+            experts,
+            top_k,
+            rule,
+            bias = s.bias,
+            hint = hint,
+        )
+        if packed:
+            act_h = glu(ops.linear.indexed_matmul(x, s.gate_up, routes, top_k), gating_act, inter, limit = limit)
+        else:
+            gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+            up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
+            act_h = glu(gate, gating_act, up = up, limit = limit)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act_h, s.down, routes, top_k), weights)
+        if shared == None:
+            return routed
+        if shared_gate:
+            return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
+        return residual_add(s.shared(x), routed)
+
+    return module(s, forward)
+
+def attention(
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dtype,
+        kv,
+        theta,
+        eps = 1e-5,
+        rotary_dim = None,
+        qk_norm = None,
+        biased = False,
+        adapted = False,
+        scores = True):
+    """Grouped-query attention over paged `kv` (`module(s, forward)`).
+
+    `biased`: enables linear bias on `q`, `k`, `v` (`s.q.w`, `s.q.bias`, …).
+    `qk_norm`: `"head"` (per-head RMSNorm) or `"width"` (full-width RMSNorm).
+    `rotary_dim`: rotates only that many leading dims per head (default: full).
+    `adapted`: wraps the output projection `o` with single-request LoRA (`lora`).
+    """
+    q_width = q_heads * head_dim
+    kv_width = kv_heads * head_dim
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    rotation = rotary.full() if rotary_dim == None else rotary.partial(rotary_dim)
+
+    o_proj = linear(q_width, hidden, dtype)
+    fields = dict(
+        q = linear(hidden, q_width, dtype, bias = biased),
+        k = linear(hidden, kv_width, dtype, bias = biased),
+        v = linear(hidden, kv_width, dtype, bias = biased),
+        o = lora(o_proj) if adapted else o_proj,
+        kv = kv,
+    )
+    if qk_norm == "head":
+        fields["q_norm"] = rmsnorm_head(head_dim, eps = eps)
+        fields["k_norm"] = rmsnorm_head(head_dim, eps = eps)
+    elif qk_norm == "width":
+        fields["q_norm"] = rmsnorm(q_width, eps = eps)
+        fields["k_norm"] = rmsnorm(kv_width, eps = eps)
+
+    s = struct(**fields)
+
+    def forward(s, x, inputs, positions, scaling = None):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        if qk_norm != None:
+            q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotation, k = k, scaling = scaling)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = scores)
+        return s.o(o)
+
+    return module(s, forward)
+
+def conv1d(in_ch, out_ch, taps, dtype = None, bias = False):
+    """1D convolution (`s.w`, optional `s.bias`) evaluated via `ops.conv.conv3d`."""
+    bias_dt = dtype if bias == True else bias
+    s = struct(
+        w = weight([out_ch, in_ch * taps], dtype),
+        bias = weight([out_ch], bias_dt) if bias else None,
+    )
+
+    def forward(s, x, grid, shape, cache = None):
+        return ops.conv.conv3d(x, grid, s.w, s.bias, shape, cache)
+
+    return module(s, forward)
+
+def conv3d(in_ch, out_ch, taps, dtype = None, bias = False, cache = None):
+    """2D/3D convolution (`s.w`, optional `s.bias`, optional `s.cache`) via `ops.conv.conv3d`."""
+    bias_dt = dtype if bias == True else bias
+    s = struct(
+        w = weight([out_ch, in_ch * taps], dtype),
+        bias = weight([out_ch], bias_dt) if bias else None,
+        cache = cache,
+    )
+
+    def forward(s, x, grid, shape, cache = None):
+        return ops.conv.conv3d(x, grid, s.w, s.bias, shape, s.cache if cache == None else cache)
+
+    return module(s, forward)
+
+def causal_conv(channels, kernel, dtype = None, bias = False):
+    """Depthwise causal 1D convolution (`s.w`, optional `s.bias`) over a recurrent state."""
+    bias_dt = dtype if bias == True else bias
+    s = struct(
+        w = weight([channels, kernel], dtype),
+        bias = weight([channels], bias_dt) if bias else None,
+    )
+
+    def forward(s, x, conv_state, dilation = 1):
+        if dilation == 1:
+            return ops.ssm.causal_conv1d(x, s.w, conv_state, kernel, bias = s.bias)
+        return ops.ssm.causal_conv1d_dilated(x, s.w, conv_state, kernel, dilation)
+
+    return module(s, forward)

@@ -1,86 +1,36 @@
 //! Forms a backend's fused kernels from the primitive ops a model writes.
 //!
-//! Each rule is a pattern written by example with the model-writing ops
-//! (`poem::pattern`) and the fused op that replaces a match of it. A rule is
-//! built by its constructor in [`rules`], parameterised by the forms it
-//! forms (`rules::matmul_glu(&[GluAct::Geglu])`). A backend owns the rules
-//! it implements, so a rule it holds forms only ops its dispatch fires; the
-//! compiler runs those rules alone, in the order [`rules::all`] gives, and
-//! every match is replaced. Past the rules, a backend that generates kernels
-//! folds what kernels-ir describes: each product's pointwise epilogue into
-//! an anchored region ([`anchor`]), then each chain of row ops into a region
-//! ([`chain`]).
+//! Per-backend algebraic fusion patterns and optimization manifests live in
+//! `kernels/<backend>/**/*.poem`, compiled at `cargo build` time into static
+//! [`poem_ir::PatternSpec`] and [`poem_ir::KernelSpec`] tables ([`crate::kernels`]). Single-pass
+//! maximal-munch matching + bottom-up clustering ([`select`]) annotates
+//! non-destructive laminar [`poem_ir::Cover`]s carrying canonical
+//! [`poem_ir::BoundCall`]s. Past the static patterns, a backend that generates
+//! kernels folds what `poem-loop` describes: each product's pointwise epilogue
+//! into an anchored region ([`anchor`]), then each chain of row ops into a
+//! region ([`chain`]).
 
 pub mod anchor;
+mod bound;
 pub mod chain;
+pub mod cover;
 pub mod flags;
-pub mod rules;
 mod search;
+pub mod select;
 
-use std::sync::LazyLock;
-
-use poem::pattern::Template;
-use poem_ir::{Dim, Dtype, Fused, Operation, Trace, Ty, ValueId};
+use poem_ir::{Dim, Dtype, Operation, Trace, Ty, ValueId};
 
 use search::{Binding, Shape};
 
-/// One fusion: the fused op it forms (`kernel`, its label), the patterns it
-/// matches and how a match is replaced.
-pub struct Rule {
-    kernel: &'static str,
-    /// Which of its op's forms the rule forms, where it forms one of several
-    /// (`""` where its op has one): the rules of one op may run apart.
-    form: &'static str,
-    shapes: Vec<Shape>,
-    when: fn(&Match) -> bool,
-    replace: fn(&Match) -> Fused,
-}
-
-impl Rule {
-    /// The label of the fused op this rule forms; its profile flag is
-    /// `fuse.<name>`.
-    #[must_use]
-    pub fn kernel(&self) -> &'static str {
-        self.kernel
-    }
-
-    /// A rule whose alternatives are tried in order at each op.
-    fn new(
-        kernel: &'static str,
-        alternatives: impl IntoIterator<Item = Template>,
-        replace: fn(&Match) -> Fused,
-    ) -> Rule {
-        let shapes: Vec<Shape> = alternatives.into_iter().map(Shape::new).collect();
-        assert!(!shapes.is_empty(), "`{kernel}` states no pattern");
-        Rule {
-            kernel,
-            form: "",
-            shapes,
-            when: |_| true,
-            replace,
-        }
-    }
-
-    /// The rule forms its op's `form`; it runs at that form's place.
-    fn form(mut self, form: &'static str) -> Rule {
-        self.form = form;
-        self
-    }
-
-    fn when(mut self, when: fn(&Match) -> bool) -> Rule {
-        self.when = when;
-        self
-    }
-}
-
-/// One match of a rule's pattern, as the replacement reads it: the trace's
-/// values and ops bound to the pattern's names.
+/// One match of a pattern alternative, as `BoundCall` construction reads it:
+/// the trace's values and ops bound to the pattern's names.
 struct Match<'a> {
     trace: &'a Trace,
     shape: &'a Shape,
     binding: &'a Binding,
 }
 
+#[allow(dead_code)]
 impl Match<'_> {
     /// The trace value bound to `name`, if this alternative names it.
     fn get(&self, name: &str) -> Option<ValueId> {
@@ -152,46 +102,28 @@ impl Match<'_> {
         }
     }
 
-    /// The dtype the weight bound to `name` is stored in (a packed bank's
-    /// own, where its value's type is the element it reads as).
-    fn weight_dtype(&self, name: &str) -> Option<Dtype> {
-        match self.trace.values[self.value(name).0 as usize].def {
-            poem_ir::Def::Weight(i) => Some(self.trace.params[i as usize].dtype),
-            _ => None,
-        }
-    }
-
     fn dtype(&self, name: &str) -> Option<Dtype> {
         match self.ty(name) {
             Ty::Tensor { dtype, .. } => Some(*dtype),
             Ty::Struct(_) => None,
         }
     }
-}
 
-/// Every rule's op and form in the order rules run: a rule that forms a
-/// longer chain runs before one that forms a piece of it.
-static ORDER: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
-    rules::all()
-        .iter()
-        .map(|rule| (rule.kernel, rule.form))
-        .collect()
-});
-
-/// `trace` with every match of `rules` replaced by its fused op. The rules
-/// run in [`rules::all`]'s order whatever order they are given in.
-#[must_use]
-pub fn fuse<'r>(mut trace: Trace, rules: impl IntoIterator<Item = &'r Rule>) -> Trace {
-    let rank = |rule: &&Rule| {
-        ORDER
+    /// The trace nodes matched by this binding, in pattern order.
+    fn ops(&self) -> impl Iterator<Item = &Operation> {
+        self.binding
+            .nodes
             .iter()
-            .position(|at| *at == (rule.kernel, rule.form))
-            .unwrap_or_else(|| panic!("`{}` ({}) is a form no rule forms", rule.kernel, rule.form))
-    };
-    let mut ordered: Vec<&Rule> = rules.into_iter().collect();
-    ordered.sort_by_key(rank);
-    for rule in ordered {
-        trace = search::apply(trace, rule);
+            .flatten()
+            .map(|&idx| &self.trace.nodes[idx].op)
     }
-    search::compact(trace)
+
+    /// The trace nodes matched by this binding, sorted by trace position.
+    fn span_nodes(&self) -> Vec<poem_ir::Node> {
+        let mut idxs: Vec<usize> = self.binding.nodes.iter().flatten().copied().collect();
+        idxs.sort_unstable();
+        idxs.into_iter()
+            .map(|i| self.trace.nodes[i].clone())
+            .collect()
+    }
 }

@@ -9,7 +9,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
-use worker_api::BlobRef;
+use fabric::gateway::BlobRef;
 
 #[derive(Clone, Debug)]
 pub struct Blob {

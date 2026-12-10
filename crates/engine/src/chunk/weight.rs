@@ -58,6 +58,19 @@ pub struct WeightShape {
     /// elsewhere the engine fills again.
     #[serde(default)]
     pub seated: Option<u32>,
+    /// A shape the engine fills itself (0: one the runtime names atoms of):
+    /// the engine keeps its floor in slots of its own and caches its atoms,
+    /// least recently read evicted, filling each miss from its serving
+    /// file. The runtime names none of its atoms and never holds it whole;
+    /// it may lend the cache up to this many slots of pool chunks no state
+    /// needs, as the shape's `staging` in a residency, and take any of them
+    /// back with a residency that leaves them out (the atoms in them are
+    /// filled again on their next read). Its `floor_slots` are the slots
+    /// one fire reads, which the engine holds itself: the runtime claims
+    /// none of them, and weighs a loan by them (what a fire reads of the
+    /// shape, not what the shape holds in all).
+    #[serde(default)]
+    pub lendable: u32,
 }
 
 impl WeightShape {
@@ -128,4 +141,32 @@ pub struct WeightHeld {
     pub resident: u32,
     /// Atoms read from the host copy, or streamed through staging.
     pub host: u32,
+}
+
+/// The experts a fire's `routes` name, each once and ascending: what a
+/// backend that seats a routed bank's experts by the fire's routes copies in
+/// before its select reads them (CUDA's staged experts, Metal's layer fill).
+/// A route outside `0..experts` (a pad row's leftover, a sink's) names none.
+#[must_use]
+pub fn routed_experts(routes: &[i32], experts: u32) -> Vec<i32> {
+    let mut named: Vec<i32> = routes
+        .iter()
+        .copied()
+        .filter(|e| u32::try_from(*e).is_ok_and(|e| e < experts))
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    named
+}
+
+#[cfg(test)]
+mod routed_tests {
+    use super::routed_experts;
+
+    #[test]
+    fn routes_name_each_expert_once_and_pads_name_none() {
+        assert_eq!(routed_experts(&[5, 2, 5, -1, 9, 2, 8], 9), vec![2, 5, 8]);
+        assert!(routed_experts(&[-1, 9, 12], 9).is_empty());
+        assert_eq!(routed_experts(&[0, 0, 0], 1), vec![0]);
+    }
 }

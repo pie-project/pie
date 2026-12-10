@@ -18,7 +18,7 @@ The checks, the ones the rest of the convention leans on:
   * kernels-slang: every unit sits in one of the convention's groups and
     has its host module at the mirrored path; every `pie:instantiate` entry
     is named by host code (kernels-slang's `src/`, an engine's dispatch, or
-    engine-vulkan's device code);
+    backend-vulkan's device code, or the Vulkan/WGPU Poem manifests);
     every entry and unit the host names exists; every host module has its
     test at the mirrored path in each engine's tests.
 
@@ -46,15 +46,17 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
-# crate -> (kernel tree, host trees that may name an entry)
+# crate -> (kernel tree, own host src, host trees that may name an entry)
 CRATES = {
     "kernels-cuda": (
-        "crates/kernels-cuda/kernels",
-        ["crates/kernels-cuda/src", "crates/engine-cuda/src"],
+        "kernels/cuda",
+        "crates/backend-cuda/src/kernels_cuda",
+        ["crates/backend-cuda/src", "kernels/cuda"],
     ),
     "kernels-rocm": (
-        "crates/kernels-rocm/kernels",
-        ["crates/kernels-rocm/src", "crates/engine-cuda/src"],
+        "kernels/rocm",
+        "crates/backend-cuda/src/kernels_rocm",
+        ["crates/backend-cuda/src", "kernels/rocm"],
     ),
 }
 
@@ -62,12 +64,11 @@ CRATES = {
 # an entry only a test fires (an f32-out probe of a decoder) is named.
 METAL = {
     "kernels-metal": (
-        "crates/kernels-metal/kernels",
+        "kernels/metal",
         [
-            "crates/kernels-metal/src",
-            "crates/kernels-metal/tests",
-            "crates/engine-metal/src",
-            "crates/engine-metal/tests",
+            "crates/backend-metal/src",
+            "crates/backend-metal/tests",
+            "kernels/metal",
         ],
     ),
 }
@@ -91,15 +92,24 @@ def host_text(trees):
     """The host's string literals, op names (`"attention.decode"`) left out:
     an entry is named by a symbol or an entry literal, not by an op that
     shares its spelling."""
-    text = "".join(p.read_text() for t in trees for p in (REPO / t).rglob("*.rs"))
+    text = "".join(
+        p.read_text()
+        for t in trees
+        for pat in ("*.rs", "*.poem")
+        for p in (REPO / t).rglob(pat)
+    )
     # Char literals first: a '"' would pair with the next string's quote.
     text = re.sub(r"'(?:\\.|[^'\\])'", "''", text)
     literals = re.findall(r'"(?:[^"\\]|\\.)*"', text, re.S)
     return "\n".join(l for l in literals if not re.fullmatch(r'"[a-z_]+\.[a-z0-9_]+"', l))
 
 
+POEM_FMT = re.compile(r'"(pie_[A-Za-z0-9_]*\{[^"]*\}[A-Za-z0-9_{}]*)"')
+
+
 def spliced(host):
-    """Regexes for symbol strings whose final segment has a placeholder."""
+    """Regexes for symbol strings whose final segment has a placeholder, plus
+    Tier-1 `.poem` format-string entry templates (`"pie_foo_d{}_g{}"`)."""
     out = []
     for lit in SYMBOL.findall(host):
         last = lit.strip('"').split("<", 1)[0].rsplit("::", 1)[-1]
@@ -107,11 +117,16 @@ def spliced(host):
             continue
         parts = re.split(r"\{[^}]*\}", last)
         out.append(re.compile(r"\w*".join(map(re.escape, parts))))
+    for lit in POEM_FMT.findall(host):
+        parts = re.split(r"\{[^}]*\}", lit)
+        if max(map(len, parts)) < 3:
+            continue
+        out.append(re.compile(r"\w*".join(map(re.escape, parts))))
     return out
 
 
 def unnamed_entries(crate):
-    tree, hosts = CRATES[crate]
+    tree, _own_src, hosts = CRATES[crate]
     host = host_text(hosts)
     patterns = spliced(host)
     skip = UNNAMED.get(crate, set())
@@ -203,7 +218,7 @@ def stray_qualifiers(literal, spaces, types):
 
 def misdirected_launches(crate):
     tree = REPO / CRATES[crate][0]
-    src = tree.parent / "src"
+    src = REPO / CRATES[crate][1]
     found = []
     for path in sorted(src.rglob("*.rs")):
         text = path.read_text()
@@ -243,7 +258,7 @@ def stray_symbols(crate):
     """Every `"::pie::..."` literal in a host file (a launch's, or a table's
     it fires from) whose scopes no unit the file names holds."""
     tree = REPO / CRATES[crate][0]
-    src = tree.parent / "src"
+    src = REPO / CRATES[crate][1]
     found = []
     for path in sorted(src.rglob("*.rs")):
         text = path.read_text()
@@ -375,10 +390,13 @@ GROUPS = {
     "prim", "attn", "ssm", "linear", "elemwise", "conv", "gather", "sampling", "collective",
     "runtime",
 }
-SLANG_TREE = "crates/kernels-slang/kernels"
-SLANG_SRC = "crates/kernels-slang/src"
-SLANG_HOSTS = [SLANG_SRC, "crates/engine-gpu/src/dispatch", "crates/engine-vulkan/src"]
-SLANG_TESTS = ["crates/engine-gpu/suite"]
+SLANG_TREES = ["kernels/vulkan", "kernels/wgpu"]
+SLANG_SRC = "crates/backend-gpu/src/kernels_slang"
+SLANG_HOSTS = [SLANG_SRC, "crates/backend-gpu/src/dispatch", "crates/backend-vulkan/src"]
+# The engines' Poem manifests pick entries too (a spec's configure names its
+# `entry`), so their literals name entries the same way host Rust does.
+SLANG_MANIFESTS = ["kernels/vulkan", "kernels/wgpu"]
+SLANG_TESTS = ["crates/backend-gpu/suite"]
 SLANG_INSTANTIATE = re.compile(r"(?m)^\s*// pie:instantiate (\w+)")
 SLANG_UNIT = re.compile(r'"([a-z_0-9/]+\.slang)"')
 SLANG_ENTRY = re.compile(
@@ -386,8 +404,8 @@ SLANG_ENTRY = re.compile(
 )
 
 
-def slang_tree():
-    tree = REPO / SLANG_TREE
+def slang_tree(tree_rel):
+    tree = REPO / tree_rel
     units = {}
     for path in sorted(tree.rglob("*.slang")):
         unit = path.relative_to(tree).with_suffix("").as_posix()
@@ -424,29 +442,34 @@ def slang_host(unit):
 
 
 def slang_checks():
-    units = slang_tree()
-    entries = {name for names in units.values() for name in names}
     findings = []
-    for unit in units:
-        group = unit.split("/")[0]
-        if "/" not in unit or group not in GROUPS:
-            findings.append(f"{SLANG_TREE}/{unit}.slang: `{group}` is not one of the convention's groups")
-        elif group != "prim" and slang_host(unit) is None:
-            findings.append(f"{SLANG_TREE}/{unit}.slang: no host module at {SLANG_SRC}/{unit}.rs")
-        elif group != "prim":
-            host = slang_host(unit).relative_to(REPO / SLANG_SRC).as_posix()
-            for tests in SLANG_TESTS:
-                if not (REPO / tests / host).exists():
-                    findings.append(f"{SLANG_SRC}/{host}: no test at {tests}/{host}")
+    all_units = {}
+    for tree_rel in SLANG_TREES:
+        units = slang_tree(tree_rel)
+        for unit, names in units.items():
+            all_units.setdefault(unit, []).extend(n for n in names if n not in all_units.get(unit, []))
+            if unit == "pie_layout":
+                continue
+            group = unit.split("/")[0]
+            if "/" not in unit or group not in GROUPS:
+                findings.append(f"{tree_rel}/{unit}.slang: `{group}` is not one of the convention's groups")
+            elif group != "prim" and slang_host(unit) is None:
+                findings.append(f"{tree_rel}/{unit}.slang: no host module at {SLANG_SRC}/{unit}.rs")
+            elif group != "prim":
+                host = slang_host(unit).relative_to(REPO / SLANG_SRC).as_posix()
+                for tests in SLANG_TESTS:
+                    if not (REPO / tests / host).exists():
+                        findings.append(f"{SLANG_SRC}/{host}: no test at {tests}/{host}")
+    entries = {name for names in all_units.values() for name in names}
     patterns = []
     for root in SLANG_HOSTS:
         for path in sorted((REPO / root).rglob("*.rs")):
             text = path.read_text()
             rel = path.relative_to(REPO)
             for m in SLANG_UNIT.finditer(text):
-                if m.group(1)[: -len(".slang")] not in units:
+                if m.group(1)[: -len(".slang")] not in all_units:
                     line = text.count("\n", 0, m.start()) + 1
-                    findings.append(f"{rel}:{line}: `{m.group(1)}` is no unit under {SLANG_TREE}")
+                    findings.append(f"{rel}:{line}: `{m.group(1)}` is no unit under {SLANG_TREES}")
             for m in SLANG_ENTRY.finditer(text):
                 pattern = slang_pattern(m.group(1))
                 if pattern is None:
@@ -455,16 +478,25 @@ def slang_checks():
                 if not any(pattern.fullmatch(e) for e in entries):
                     line = text.count("\n", 0, m.start()) + 1
                     findings.append(f"{rel}:{line}: `{m.group(1)}` names no `pie:instantiate` entry")
-    for unit, names in units.items():
-        for name in names:
-            plain = re.sub(r"_(chunked|committed)_snap", r"_\1", name, count=1)
-            if not any(p.fullmatch(name) or p.fullmatch(plain) for p in patterns):
-                findings.append(f"{SLANG_TREE}/{unit}.slang: `{name}` is named by no host code")
+    for root in SLANG_MANIFESTS:
+        for path in sorted((REPO / root).rglob("*.poem")):
+            # Only as namers: a manifest's other literals (attribute names
+            # such as "conv_width") share the groups' prefixes.
+            for m in SLANG_ENTRY.finditer(path.read_text()):
+                pattern = slang_pattern(m.group(1))
+                if pattern is not None:
+                    patterns.append(pattern)
+    for tree_rel in SLANG_TREES:
+        for unit, names in slang_tree(tree_rel).items():
+            for name in names:
+                plain = re.sub(r"_(chunked|committed)_snap", r"_\1", name, count=1)
+                if not any(p.fullmatch(name) or p.fullmatch(plain) for p in patterns):
+                    findings.append(f"{tree_rel}/{unit}.slang: `{name}` is named by no host code")
     return findings
 
 
 # kernels-cuda's host mirror (conventions.md section 7).
-MIRROR = ("crates/kernels-cuda/kernels", "crates/kernels-cuda/src")
+MIRROR = ("kernels/cuda", "crates/backend-cuda/src/kernels_cuda")
 MIRROR_GROUPS = ["attn", "collective", "conv", "elemwise", "gather", "linear", "runtime",
                  "sampling", "ssm"]
 TIER = re.compile(r"_sm\d+a?$")
@@ -472,9 +504,25 @@ TIER = re.compile(r"_sm\d+a?$")
 
 def host_mirror():
     tree, src = (REPO / d for d in MIRROR)
+    # Tier-1 `.poem` manifests launch `.cu` units directly via NVRTC with no
+    # Rust host module under `src/`.
+    poem_owned = set()
+    for poem_path in tree.rglob("*.poem"):
+        group_dir = poem_path.parent.relative_to(tree).as_posix()
+        for m in re.finditer(r'source\s*=\s*"([^"]+\.cu)"', poem_path.read_text()):
+            src_rel = m.group(1)
+            if src_rel.startswith("cuda/"):
+                full = src_rel[len("cuda/"):]
+            elif "/" in src_rel:
+                full = src_rel
+            else:
+                full = f"{group_dir}/{src_rel}"
+            poem_owned.add(pathlib.PurePosixPath(full).with_suffix("").as_posix())
     stems = set()
     for cu in tree.rglob("*.cu"):
         rel = cu.relative_to(tree).with_suffix("").as_posix()
+        if rel in poem_owned:
+            continue
         if rel.split("/")[0] in MIRROR_GROUPS:
             stems.add(TIER.sub("", rel))
     dirs = {d.relative_to(tree).as_posix() for d in tree.rglob("*") if d.is_dir()}

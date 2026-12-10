@@ -32,7 +32,8 @@ use page_table::{
     DiskKvSlotId, HostKvSlotId, KeptPath, KvPageBacking, KvPageTable, KvTableError, NodeId,
     PhysicalKvPageId, PublishedPage, ReclaimQuote, TriePageLocation, WorkingSetId,
 };
-use write::{KvPreparedWrite, PageCommit, PreparedTarget};
+pub(crate) use write::PageCommit;
+use write::{KvPreparedWrite, PreparedTarget};
 
 use crate::inferlet::process::ProcessId;
 use crate::policy::retention::{self, Keys};
@@ -265,6 +266,8 @@ pub struct KvStore {
     shape: Option<::engine::chunk::ShapeId>,
     /// `None` while some are off the device.
     flat: HashMap<WorkingSetId, Option<Vec<PhysicalKvPageId>>>,
+    /// Logical KV pages held in VM-suspended state (`Unpin(Preserve)`) per working set.
+    vm_suspended: HashMap<WorkingSetId, Vec<PhysicalKvPageId>>,
     /// The model's domain ([`state::identity::ModelIdentity::domain`]):
     /// what every set's own domain is derived under, and what the disk
     /// journal and snapshots are checked against.
@@ -334,6 +337,17 @@ pub struct KvStore {
     /// The disk slots whole disk chunks hold for state other than kv
     /// ([`Self::take_disk_chunks`]): a parked guest part's.
     guest_disk_slots: u32,
+    /// Reverse index from resident device page ID -> cache entry keys whose path
+    /// references that page, enabling O(|evicted|) invalidation in `on_vm_evicted_pages`.
+    cache_page_keys: HashMap<u32, Vec<u64>>,
+    /// Forward index from cache entry key -> indexed resident page IDs for O(seq_pages) cleanup.
+    cache_key_pages: HashMap<u64, Vec<u32>>,
+    /// Reverse index from trie NodeId -> cache entry keys whose ancestor path passes
+    /// through that node, used to refresh `cache_page_keys` on `replace_backings`
+    /// (swap-in, swap-out, relocation, compaction).
+    cache_node_keys: HashMap<NodeId, Vec<u64>>,
+    /// Forward index from cache entry key -> indexed ancestor NodeIds.
+    cache_key_nodes: HashMap<u64, Vec<NodeId>>,
 }
 
 /// A persistent disk tier: a copy on disk of sealed pages, by key. A page
@@ -584,6 +598,7 @@ impl KvStore {
             disk_pool: Pool::new(disk_capacity),
             shape: None,
             flat: HashMap::new(),
+            vm_suspended: HashMap::new(),
             domain: hash::cache_domain(&seed),
             scopes: HashMap::new(),
             private_seed: seed,
@@ -614,6 +629,10 @@ impl KvStore {
             returning: HashSet::new(),
             reclaiming: None,
             guest_disk_slots: 0,
+            cache_page_keys: HashMap::new(),
+            cache_key_pages: HashMap::new(),
+            cache_node_keys: HashMap::new(),
+            cache_key_nodes: HashMap::new(),
         }
     }
 
@@ -661,12 +680,18 @@ impl KvStore {
         ws: WorkingSetId,
         ask: crate::policy::share::ShareAs,
     ) -> Result<(), String> {
+        use crate::policy::share::{ShareAs, ShareScope};
         let domain = crate::policy::share::domain_now(&self.domain, &ask);
         let unkeyed = self.unkeyed(ws).map_err(|error| error.to_string())?;
         let Some(entry) = self.scopes.get_mut(&ws) else {
             return Err("share: the working set is gone".to_string());
         };
-        if entry.share.as_ref() == Some(&ask) && entry.domain == domain {
+        // One tenant's scope is one, whichever of its sessions asks.
+        let tenant = |share: &ShareAs| matches!(share, ShareAs::Scope(ShareScope::Tenant, _));
+        if entry.domain == domain
+            && (entry.share.as_ref() == Some(&ask)
+                || (entry.share.as_ref().is_some_and(tenant) && tenant(&ask)))
+        {
             return Ok(());
         }
         if !unkeyed {
@@ -1002,6 +1027,13 @@ impl KvStore {
         }
     }
 
+    /// Returns the backing `SharedPool` credit ref for logical page `id`, or `None`
+    /// when `id` is VM-suspended (holds no device credit).
+    #[must_use]
+    pub fn credit_ref(&self, id: PhysicalKvPageId) -> Option<u32> {
+        self.pool.credit_ref(id)
+    }
+
     /// Every page the trie keeps resident on the device, by its device slot
     /// (for tests: each must lie in a slot the pool counts held).
     #[cfg(test)]
@@ -1009,12 +1041,11 @@ impl KvStore {
         let Some((shared, shape)) = self.pool.shared_shape() else {
             return Vec::new();
         };
-        let base = self.pool.base();
         let shared = shared.lock().unwrap();
         self.table
             .device_pages_by_reader()
             .into_iter()
-            .map(|(_, id, _)| shared.slot(shape, id.0.saturating_sub(base)))
+            .filter_map(|(_, id, _)| self.pool.credit_ref(id).map(|c| shared.slot(shape, c)))
             .collect()
     }
 
@@ -1492,6 +1523,7 @@ impl KvStore {
         if self.table.replace_backings(&replacements).is_err() {
             return 0;
         }
+        self.reindex_cache_after_replace(&replacements);
         if let Some(persisted) = &mut self.persisted {
             moves.iter().for_each(|&(_, _, slot)| persisted.back(slot));
         }
@@ -2261,6 +2293,7 @@ impl KvStore {
             self.abort_relocate(txn);
             return Err(error.into());
         }
+        self.reindex_cache_after_replace(&replacements);
         let freed = self
             .table
             .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
@@ -2410,6 +2443,7 @@ impl KvStore {
         if self.table.replace_backings(&replacements).is_err() {
             return;
         }
+        self.reindex_cache_after_replace(&replacements);
         if let Some(persisted) = &mut self.persisted {
             settled
                 .iter()
@@ -2440,6 +2474,7 @@ impl KvStore {
             self.abort_spill(txn);
             return 0;
         }
+        self.reindex_cache_after_replace(&replacements);
         let freed = self
             .table
             .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
@@ -2836,19 +2871,55 @@ impl KvStore {
         ))
     }
 
-    /// A working set of its own from what `slots` hold.
+    /// A working set of its own on `backings` (host slots a snapshot was
+    /// written into, or device pages its shards wrote), for `holder` of
+    /// `tenant`. Rows keyed under the tenant's scope stay so: the set shares
+    /// what it shared when it was saved, and a lookup finds its prefix. Any
+    /// other set shares nothing until a scope it asks.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn import(
         &mut self,
         set: page_table::ExportedSet,
-        slots: Vec<HostKvSlotId>,
+        backings: Vec<KvPageBacking>,
+        tenant: &str,
+        holder: ProcessId,
     ) -> Result<WorkingSetId, KvStoreError> {
-        let backings = slots.into_iter().map(KvPageBacking::Swapped).collect();
-        let ws = self.table.imported(set, backings)?;
+        use crate::policy::share::{Asker, SessionId, ShareAs, ShareScope, TenantId, domain_now};
+        let ask = ShareAs::Scope(
+            ShareScope::Tenant,
+            Asker {
+                tenant: TenantId(tenant.into()),
+                session: SessionId::Process(holder),
+            },
+        );
+        let domain = domain_now(&self.domain, &ask);
+        // Its first row's hash says the scope it was keyed under.
+        let tenants = set.logged.first().is_some_and(|&token| {
+            let first = set.pages.first().and_then(|page| page.token_hashes.first());
+            first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
+        });
+        let ws = self.table.imported(set, backings, tenants)?;
         self.refresh_flat(ws);
-        // Its rows came keyed: it shares nothing until a scope it asks.
-        self.private_scope(ws);
+        if tenants {
+            self.scopes.insert(
+                ws,
+                SetScope {
+                    domain,
+                    share: Some(ask),
+                },
+            );
+        } else {
+            self.private_scope(ws);
+        }
         Ok(ws)
+    }
+
+    /// The shards' logical ids of device pages `pages`; `None` where no VM
+    /// tracker is attached, or a page is not one of the device's.
+    #[must_use]
+    pub fn vm_lids(&self, pages: &[PhysicalKvPageId]) -> Option<Vec<u32>> {
+        self.pool.vm_kind()?;
+        pages.iter().map(|&page| self.pool.vm_lid(page)).collect()
     }
 
     pub fn release_reader(&mut self, pin: ReaderPin) {
@@ -3009,14 +3080,46 @@ impl KvStore {
         Ok(self.table.privately_writable(ws, index)?)
     }
 
+    /// Attaches a Phase 0b logical VM `Pin`/`Unpin` tracker to the device KV page pool.
+    pub fn attach_vm_tracker(&mut self, tracker: Arc<crate::store::vm::VmTracker>) {
+        self.pool.attach_vm(tracker, ::engine::wire::PageKind::Kv);
+    }
+
+    /// Invalidates any idle prefix-cache entries holding pages autonomously
+    /// evicted by a shard (`ShardEvent::EvictedDroppable`), so future requests
+    /// see a clean miss and re-prefill instead of hitting stale shard pages.
+    pub fn on_vm_evicted_pages(&mut self, pages: &[u32]) -> usize {
+        if pages.is_empty() || self.cache.is_empty() {
+            return 0;
+        }
+        let mut key_set: HashSet<u64> = HashSet::new();
+        for &pid in pages {
+            if let Some(ks) = self.cache_page_keys.get(&pid) {
+                key_set.extend(ks.iter().copied());
+            }
+        }
+        if key_set.is_empty() {
+            return 0;
+        }
+        let keys: Vec<u64> = key_set.into_iter().collect();
+        let freed = self.drop_entries(keys, By::Host);
+        self.retire_idle();
+        freed
+    }
+
     pub fn release_working_set(&mut self, ws: WorkingSetId, epoch: u64) {
         // Its fires through `epoch` may still read what its path holds,
         // whatever stays cached of it.
-        if let Ok(Some(terminal)) = self.table.terminal(ws) {
+        let ancestors = if let Ok(Some(terminal)) = self.table.terminal(ws) {
             self.table.stamp_path(terminal, None, epoch);
-        }
-        // Only a set that shares leaves its prefix for others to find.
-        if self.keeps && self.shares(ws) {
+            self.table.ancestor_chain(terminal)
+        } else {
+            Vec::new()
+        };
+        let was_suspended = self.vm_suspended.remove(&ws).is_some();
+        // Only a set that shares leaves its prefix for others to find (skip if
+        // VM-suspended, since its pages hold no active device credits).
+        if !was_suspended && self.keeps && self.shares(ws) {
             // What its decodes folded seals as it goes, unless a prompt
             // sealed it already.
             if let Err(error) = self.seal_folded(ws, false) {
@@ -3029,7 +3132,18 @@ impl KvStore {
         self.recycle_backings(freed, epoch);
         // What no fire in flight reads is free now, not at a next fire.
         self.retire_idle();
+        if let Some(tracker) = self.pool.vm_tracker().cloned() {
+            let idle = self.table.unused_cache_device_page_ids_along(&ancestors);
+            if !idle.is_empty() {
+                tracker.note_unpin(
+                    ::engine::wire::PageKind::Kv,
+                    &idle,
+                    ::engine::wire::UnpinMode::Droppable,
+                );
+            }
+        }
         self.flat.remove(&ws);
+        self.vm_suspended.remove(&ws);
         self.scopes.remove(&ws);
         self.note_cached();
     }
@@ -3332,9 +3446,43 @@ impl KvStore {
         if let Some(owner) = self.table.path_owner(terminal) {
             self.by_owner.entry(owner).or_default().push(id);
         }
+        let nodes = self.table.ancestor_chain(terminal);
+        for &node in &nodes {
+            self.cache_node_keys.entry(node).or_default().push(id);
+        }
+        if !nodes.is_empty() {
+            self.cache_key_nodes.insert(id, nodes);
+        }
+        let pages = self.table.path_resident_device_pages(terminal);
+        for &pid in &pages {
+            self.cache_page_keys.entry(pid).or_default().push(id);
+        }
+        if !pages.is_empty() {
+            self.cache_key_pages.insert(id, pages);
+        }
     }
 
     fn unlist(&mut self, id: u64, terminal: NodeId) {
+        if let Some(nodes) = self.cache_key_nodes.remove(&id) {
+            for node in nodes {
+                if let Some(ks) = self.cache_node_keys.get_mut(&node) {
+                    ks.retain(|&k| k != id);
+                    if ks.is_empty() {
+                        self.cache_node_keys.remove(&node);
+                    }
+                }
+            }
+        }
+        if let Some(pages) = self.cache_key_pages.remove(&id) {
+            for pid in pages {
+                if let Some(ks) = self.cache_page_keys.get_mut(&pid) {
+                    ks.retain(|&k| k != id);
+                    if ks.is_empty() {
+                        self.cache_page_keys.remove(&pid);
+                    }
+                }
+            }
+        }
         let Some(owner) = self.table.path_owner(terminal) else {
             return;
         };
@@ -3342,6 +3490,47 @@ impl KvStore {
             ids.retain(|listed| *listed != id);
             if ids.is_empty() {
                 self.by_owner.remove(&owner);
+            }
+        }
+    }
+
+    /// Refreshes `cache_page_keys` / `cache_key_pages` whenever `replace_backings`
+    /// swaps a page in, swaps a page out, or relocates a resident page ID.
+    fn reindex_cache_after_replace(
+        &mut self,
+        replacements: &[(TriePageLocation, KvPageBacking, KvPageBacking)],
+    ) {
+        if self.cache_node_keys.is_empty() || replacements.is_empty() {
+            return;
+        }
+        let mut affected: HashSet<u64> = HashSet::new();
+        for (loc, old_b, new_b) in replacements {
+            if (matches!(old_b, KvPageBacking::Resident(_))
+                || matches!(new_b, KvPageBacking::Resident(_)))
+                && let Some(ks) = self.cache_node_keys.get(&loc.node)
+            {
+                affected.extend(ks.iter().copied());
+            }
+        }
+        for key in affected {
+            if let Some(old_pages) = self.cache_key_pages.remove(&key) {
+                for pid in old_pages {
+                    if let Some(ks) = self.cache_page_keys.get_mut(&pid) {
+                        ks.retain(|&k| k != key);
+                        if ks.is_empty() {
+                            self.cache_page_keys.remove(&pid);
+                        }
+                    }
+                }
+            }
+            if let Some(terminal) = self.cache.get(&key).map(|e| e.path.terminal) {
+                let pages = self.table.path_resident_device_pages(terminal);
+                for &pid in &pages {
+                    self.cache_page_keys.entry(pid).or_default().push(key);
+                }
+                if !pages.is_empty() {
+                    self.cache_key_pages.insert(key, pages);
+                }
             }
         }
     }
@@ -4428,6 +4617,7 @@ impl KvStore {
             self.abort_suspend(txn);
             return Err(error.into());
         }
+        self.reindex_cache_after_replace(&replacements);
         self.table.set_suspended(&txn.working_sets, true);
         let freed = self.unpin_move(&txn);
         for &ws in &txn.working_sets {
@@ -4475,7 +4665,113 @@ impl KvStore {
         &self,
         working_sets: &HashSet<WorkingSetId>,
     ) -> Result<usize, KvStoreError> {
-        Ok(self.table.swapped_pages(working_sets)?.len())
+        let vm_count: usize = working_sets
+            .iter()
+            .filter_map(|ws| self.vm_suspended.get(ws))
+            .map(Vec::len)
+            .sum();
+        Ok(self.table.swapped_pages(working_sets)?.len() + vm_count)
+    }
+
+    /// Total logical KV pages currently suspended under shard-autonomous VM swap.
+    #[must_use]
+    pub fn vm_suspended_total(&self) -> usize {
+        self.pool.vm_suspended_count()
+    }
+
+    /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
+    /// device credits back to the planner while retaining logical page IDs in `VmPool`.
+    pub fn vm_suspend(&mut self, working_sets: &HashSet<WorkingSetId>) -> usize {
+        let mut by_ws: HashMap<WorkingSetId, Vec<PhysicalKvPageId>> = HashMap::new();
+        let mut all_pages = Vec::new();
+        let mut seen = HashSet::new();
+        for &ws in working_sets {
+            let single: HashSet<WorkingSetId> = std::iter::once(ws).collect();
+            let movable = self
+                .table
+                .movable_resident_pages(&single)
+                .unwrap_or_default();
+            let mut ws_pages = Vec::new();
+            for (_, pid) in movable {
+                if seen.insert(pid) {
+                    ws_pages.push(pid);
+                    all_pages.push(pid);
+                }
+            }
+            if !ws_pages.is_empty() {
+                by_ws.insert(ws, ws_pages);
+            }
+        }
+        // Also capture pages shared solely among `working_sets` (not with outside readers).
+        if working_sets.len() > 1
+            && let Ok(group_movable) = self.table.movable_resident_pages(working_sets)
+            && let Some(&first_ws) = working_sets.iter().next()
+        {
+            let entry = by_ws.entry(first_ws).or_default();
+            for (_, pid) in group_movable {
+                if seen.insert(pid) {
+                    entry.push(pid);
+                    all_pages.push(pid);
+                }
+            }
+        }
+        let unpinned = self.pool.vm_suspend(&all_pages);
+        for (ws, pages) in by_ws {
+            self.vm_suspended.entry(ws).or_default().extend(pages);
+        }
+        self.table.set_suspended(working_sets, true);
+        unpinned.len()
+    }
+
+    /// Transfers granted device credits onto previously VM-suspended logical pages
+    /// and returns `(resumed_pages, pin_mutations)` to apply via `scheduler::pin_vm`.
+    pub fn vm_prepare_restore(
+        &mut self,
+        working_sets: &HashSet<WorkingSetId>,
+        granted: &mut Vec<PhysicalKvPageId>,
+    ) -> Result<(Vec<PhysicalKvPageId>, Vec<::engine::wire::ShardMutation>), KvStoreError> {
+        let mut saved = Vec::new();
+        for &ws in working_sets {
+            if let Some(pages) = self.vm_suspended.get(&ws) {
+                saved.extend_from_slice(pages);
+            }
+        }
+        if granted.len() < saved.len() {
+            return Err(KvStoreError::GrantMismatch {
+                required: saved.len(),
+                granted: granted.len(),
+            });
+        }
+        if saved.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let dummy: Vec<PhysicalKvPageId> = granted.drain(..saved.len()).collect();
+        let lids = self.pool.vm_resume(&saved, dummy);
+        let ops = if lids.is_empty() {
+            Vec::new()
+        } else {
+            vec![::engine::wire::ShardMutation::PinPages {
+                kind: ::engine::wire::PageKind::Kv,
+                pages: lids,
+            }]
+        };
+        Ok((saved, ops))
+    }
+
+    pub fn vm_commit_restore(&mut self, working_sets: &HashSet<WorkingSetId>) {
+        for &ws in working_sets {
+            self.vm_suspended.remove(&ws);
+        }
+        self.table.set_suspended(working_sets, false);
+        for &ws in working_sets {
+            self.refresh_flat(ws);
+        }
+        self.moved.notify_waiters();
+    }
+
+    pub fn vm_abort_restore(&mut self, resumed_pages: &[PhysicalKvPageId]) {
+        self.pool.vm_abort_resume(resumed_pages);
+        self.moved.notify_waiters();
     }
 
     pub fn held_page_count(
@@ -4538,6 +4834,7 @@ impl KvStore {
             self.abort_restore(txn);
             return Err(error.into());
         }
+        self.reindex_cache_after_replace(&replacements);
         self.table.set_suspended(&txn.working_sets, false);
         let freed = self.unpin_move(&txn);
         for &ws in &txn.working_sets {

@@ -195,6 +195,9 @@ pub struct PreparedRs {
     /// `Lane::fixed`, and a copy is the engine's `[run, cow]`, not a
     /// `StateCopy`.
     pub shared: bool,
+    /// Whether `RsStore` is backed by a shard-autonomous `VmPool` (logical
+    /// record/buffer IDs are translated by `VmPool::translate_step`).
+    pub vm_active: bool,
     /// Lanes whose `slot_ids` name a record their working set writes or
     /// holds.
     pub bound: Vec<bool>,
@@ -274,18 +277,6 @@ impl PreparedRs {
                 };
             }
         }
-        if let [lane] = request.lanes.as_mut_slice() {
-            lane.rs_snapshots = self
-                .snapshots
-                .iter()
-                .map(|snap| engine::fire::RsSnapshot {
-                    row: snap.row,
-                    slot: snap.slot.0,
-                    pieces: Vec::new(),
-                    fixed: Vec::new(),
-                })
-                .collect();
-        }
     }
 }
 
@@ -295,16 +286,18 @@ impl PreparedRs {
 /// writes buffered rows into a slot it shares); nothing where `shared` is
 /// `None`. The lane's other fields stay as they are. A lane's list table is its
 /// translation where one is stated, else its pages (the list shape's slot
-/// refs either way); its fixed records the
-/// `[run, cow]` [`PreparedRs::run_cow`] names, a snapshot the slot ref of its
-/// record's first piece and, where the record takes more than one, every
-/// piece.
+/// refs either way). Its fixed records the `[run, cow]`
+/// [`PreparedRs::run_cow`] names, each snapshot its destination's full record.
 pub fn apply_shared(
     req: &mut crate::engine::FireRequest,
     shared: Option<&crate::store::shared::Shared>,
     rs: Option<&PreparedRs>,
 ) {
     let Some(shared) = shared else {
+        debug_assert!(
+            rs.is_none_or(|rs| rs.snapshots.is_empty()),
+            "snapshots need a shared pool"
+        );
         return;
     };
     let pool = shared.lock().unwrap();
@@ -321,9 +314,15 @@ pub fn apply_shared(
         };
         lane.tables = pool.lane_tables(list);
         let records = rs.filter(|rs| rs.shared).and_then(|rs| rs.run_cow(row));
+        let vm_active = rs.is_some_and(|rs| rs.vm_active);
         // A load that holds state states every lane's record: its pieces,
-        // or none.
+        // or none. Under shard-autonomous VmPool, emit logical `[run, cow]`
+        // record IDs with sentinel `ShapeId(u32::MAX)` for `VmPool::translate_step`.
         lane.record = match records {
+            Some((run, cow)) if vm_active => ::engine::LaneRecord::Pieces(vec![(
+                ::engine::chunk::ShapeId(u32::MAX),
+                vec![[run, cow]],
+            )]),
             Some((run, cow)) => ::engine::LaneRecord::Pieces(pool.lane_fixed(run, cow)),
             None if pool.holds_records() => ::engine::LaneRecord::Null,
             None => ::engine::LaneRecord::Unstated,
@@ -359,17 +358,27 @@ pub fn apply_shared(
                     .filter(|(_, pairs)| !pairs.is_empty()),
             )
             .collect();
-        if records.is_some() {
-            for snap in &mut lane.rs_snapshots {
-                snap.pieces = pool.snapshot_pieces(snap.slot);
-                snap.fixed = pool.record_refs(snap.slot);
-                snap.slot = pool.snapshot_ref(snap.slot);
-            }
-        }
         if let Some(buffer) = pool.window_buffer() {
             let table = rs.and_then(|rs| rs.window_tables.get(row).cloned().flatten());
             lower_window(&mut lane.lane, buffer, table, pool.rs_list().is_some());
         }
+    }
+    // Each snapshot names its record as a lane's is named: every fixed
+    // shape's refs, or, under the shard's VmPool, the logical record id
+    // under the sentinel shape for `VmPool::translate_step` to resolve.
+    if let (Some(rs), [lane]) = (rs, req.lanes.as_mut_slice()) {
+        lane.rs_snapshots = rs
+            .snapshots
+            .iter()
+            .map(|snap| engine::fire::RsSnapshot {
+                row: snap.row,
+                fixed: if rs.vm_active {
+                    vec![(::engine::chunk::ShapeId(u32::MAX), vec![snap.slot.0])]
+                } else {
+                    pool.record_refs(snap.slot.0)
+                },
+            })
+            .collect();
     }
 }
 
@@ -496,6 +505,7 @@ pub fn prepare_many(
         slot_ids: vec![0; lanes],
         slot_flags: vec![0; lanes],
         shared: store.is_shared(),
+        vm_active: store.is_vm_attached(),
         bound: vec![false; lanes],
         window_tables: vec![None; lanes],
         window_buffer_apart: store.window_buffer_apart(),

@@ -18,29 +18,72 @@ impl std::fmt::Display for GatewayId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PoolId(pub u64);
+
+impl std::fmt::Display for PoolId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pool#{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum NodeId {
-    Worker(WorkerId),
+pub enum MemberId {
+    Runtime(WorkerId),
     Gateway(GatewayId),
+    Pool(PoolId),
 }
 
-impl From<WorkerId> for NodeId {
+impl MemberId {
+    /// Typed prefixed PLEX `worker-id` wire encoding (`"rt:<id>"`, `"pool:<id>"`).
+    #[must_use]
+    pub fn plex_worker_id(self) -> Option<String> {
+        match self {
+            MemberId::Runtime(id) => Some(format!("rt:{}", id.0)),
+            MemberId::Pool(id) => Some(format!("pool:{}", id.0)),
+            MemberId::Gateway(_) => None,
+        }
+    }
+
+    /// Parses a typed prefixed PLEX `worker-id` (`"rt:<id>"` or `"pool:<id>"`).
+    #[must_use]
+    pub fn from_plex_worker_id(tag: &str) -> Option<Self> {
+        if let Some(rest) = tag.strip_prefix("rt:") {
+            rest.parse::<u64>()
+                .ok()
+                .map(|n| MemberId::Runtime(WorkerId(n)))
+        } else if let Some(rest) = tag.strip_prefix("pool:") {
+            rest.parse::<u64>().ok().map(|n| MemberId::Pool(PoolId(n)))
+        } else {
+            None
+        }
+    }
+}
+
+impl From<WorkerId> for MemberId {
     fn from(id: WorkerId) -> Self {
-        NodeId::Worker(id)
+        MemberId::Runtime(id)
     }
 }
 
-impl From<GatewayId> for NodeId {
+impl From<GatewayId> for MemberId {
     fn from(id: GatewayId) -> Self {
-        NodeId::Gateway(id)
+        MemberId::Gateway(id)
     }
 }
 
-impl std::fmt::Display for NodeId {
+impl From<PoolId> for MemberId {
+    fn from(id: PoolId) -> Self {
+        MemberId::Pool(id)
+    }
+}
+
+impl std::fmt::Display for MemberId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NodeId::Worker(id) => write!(f, "{id}"),
-            NodeId::Gateway(id) => write!(f, "{id}"),
+            MemberId::Runtime(id) => write!(f, "rt#{}", id.0),
+            MemberId::Gateway(id) => write!(f, "{id}"),
+            MemberId::Pool(id) => write!(f, "{id}"),
         }
     }
 }

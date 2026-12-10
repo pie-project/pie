@@ -151,6 +151,212 @@ pub(super) struct Supplied {
 /// nothing: what the set has folded is what its passes state. A recurrent
 /// state is folded through the checkpoint it resumes from, so it resumes no
 /// further than the `folds` rows the pass folds.
+/// Async variant of [`supply`] used on the live fire path: when adopting an RS
+/// checkpoint whose droppable unpin was already flushed to a VM shard, runs
+/// `scheduler::pin_vm` synchronously BEFORE mapping KV pages, rolling back cleanly
+/// to a full prefill if the shard evicted the record before the pin landed.
+pub(super) async fn supply_async(
+    engine: usize,
+    stores: &crate::store::registry::Stores,
+    ws: crate::store::kv::page_table::WorkingSetId,
+    full: &crate::engine::FireRequest,
+    slots: &[crate::store::kv::hash::Hash256],
+    attach: Attach,
+    folds: u64,
+    page_size: u32,
+) -> Supplied {
+    supply_async_with_pin(
+        stores,
+        ws,
+        full,
+        slots,
+        attach,
+        folds,
+        page_size,
+        |pin_ops| async move { crate::scheduler::pin_vm(engine, pin_ops).await },
+    )
+    .await
+}
+
+async fn supply_async_with_pin<F, Fut>(
+    stores: &crate::store::registry::Stores,
+    ws: crate::store::kv::page_table::WorkingSetId,
+    full: &crate::engine::FireRequest,
+    slots: &[crate::store::kv::hash::Hash256],
+    attach: Attach,
+    folds: u64,
+    page_size: u32,
+    pin_fn: F,
+) -> Supplied
+where
+    F: FnOnce(Vec<::engine::wire::ShardMutation>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if !matches!(attach, Attach::Checkpoint(_)) {
+        return supply(stores, ws, full, slots, attach, folds, page_size);
+    }
+    let Attach::Checkpoint(rs) = attach else {
+        unreachable!()
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    if slots.is_empty() {
+        return Supplied::default();
+    }
+    let held = u64::from(full.lanes[0].kv.held);
+    let rows = slots.len() as u64;
+    let page = u64::from(page_size.max(1));
+    let limit = (held + rows - 1) / page;
+    let tokens_of = |pages: u64| &full.lanes[0].tokens[..((pages * page) - held) as usize];
+    let fresh = (held == 0).then(|| crate::store::kv::KvStore::fresh_page_keys(slots, page_size));
+    let looked = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+        let keys = match fresh {
+            Some(keys) => keys,
+            None => {
+                let Some(keys) = kv.page_keys(ws, held, slots, page_size)? else {
+                    return Ok(None);
+                };
+                keys
+            }
+        };
+        let run = kv.cached_run(&keys);
+        let clean = held.is_multiple_of(page) && kv.mapped_len(ws)? == held / page;
+        Ok::<_, crate::store::kv::KvStoreError>(Some((run, keys, clean)))
+    });
+    let (run, keys, clean) = match looked {
+        Ok(Some(found)) => found,
+        Ok(None) => return Supplied::default(),
+        Err(error) => {
+            tracing::warn!(%error, "kv supply: the lookup failed; the pass computes all it writes");
+            return Supplied::default();
+        }
+    };
+    let mut mapped = 0u64;
+    if clean && held == 0 {
+        let reach = run.len().min((limit.min(folds / page)) as usize);
+        mapped = resume_async_with_pin(stores, ws, rs, &keys, reach, page_size, pin_fn).await;
+        if mapped > 0 {
+            let logged = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+                kv.log_rows(ws, 0, tokens_of(mapped))
+            });
+            if let Err(error) = logged {
+                tracing::debug!(%error, "kv supply: logging what was mapped in");
+            }
+        }
+    }
+    let total = held + rows;
+    let found = (run.len() as u64).min(limit) * page;
+    let mapped_rows = mapped * page;
+    let passes = SUPPLIED.passes.fetch_add(1, Relaxed) + 1;
+    let tokens = SUPPLIED.tokens.fetch_add(total, Relaxed) + total;
+    let held = SUPPLIED.held.fetch_add(held, Relaxed) + held;
+    let found = SUPPLIED.found.fetch_add(found, Relaxed) + found;
+    let mapped_total = SUPPLIED.mapped.fetch_add(mapped_rows, Relaxed) + mapped_rows;
+    if passes.is_multiple_of(256) {
+        tracing::info!(
+            passes,
+            tokens,
+            held,
+            found,
+            mapped = mapped_total,
+            sealed_pages = SEALED_PAGES.load(Relaxed),
+            "kv supply: over keyed passes, what sealed pages held and what was mapped in"
+        );
+    }
+    Supplied {
+        rows: u32::try_from(mapped_rows).unwrap_or(0),
+        keys,
+    }
+}
+
+fn is_vm_not_resident(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<::engine::Error>(),
+            Some(::engine::Error::NotResident { .. })
+        )
+    })
+}
+
+async fn resume_async_with_pin<F, Fut>(
+    stores: &crate::store::registry::Stores,
+    ws: crate::store::kv::page_table::WorkingSetId,
+    rs: crate::store::rs::RsWorkingSetId,
+    keys: &[crate::store::kv::hash::Hash256],
+    reach: usize,
+    page_size: u32,
+    pin_fn: F,
+) -> u64
+where
+    F: FnOnce(Vec<::engine::wire::ShardMutation>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let adopted = {
+        let mut store = stores.rs.lock().unwrap();
+        let mut found = None;
+        for pages in (1..=reach).rev() {
+            let key = &keys[pages - 1];
+            if store.has_checkpoint(key)
+                && let Ok((true, pin_ops)) = store.adopt_checkpoint_checked(rs, key)
+            {
+                found = Some((pages, pin_ops));
+                break;
+            }
+        }
+        found
+    };
+    let Some((pages, pin_ops)) = adopted else {
+        return 0;
+    };
+    if !pin_ops.is_empty()
+        && let Err(error) = pin_fn(pin_ops.clone()).await
+    {
+        let evicted = is_vm_not_resident(&error);
+        tracing::debug!(
+            %error,
+            evicted,
+            "kv supply: rs checkpoint pin_vm failed; falling back to prefill"
+        );
+        let mut store = stores.rs.lock().unwrap();
+        let _ = store.forget_state(rs);
+        // Only invalidate cached checkpoints when the shard explicitly reported
+        // NotResident (evicted/unallocated). Transient capacity errors such as
+        // Exhausted on swap-in leave the shard's record intact and must NOT
+        // drop the runtime's record tracking.
+        if evicted {
+            for op in &pin_ops {
+                if let ::engine::wire::ShardMutation::PinPages { kind, pages } = op {
+                    let _ = store.on_vm_evicted(*kind, pages);
+                }
+            }
+        }
+        return 0;
+    }
+    let pages = pages as u64;
+    let mapped = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+        let run = kv.cached_run(&keys[..pages as usize]);
+        if run.len() as u64 != pages {
+            return Ok(0);
+        }
+        let mapped = kv.attach_run(ws, &run, pages)?;
+        if mapped == pages {
+            kv.freeze(ws, pages * u64::from(page_size.max(1)))?;
+        }
+        Ok::<_, crate::store::kv::KvStoreError>(mapped)
+    });
+    match mapped {
+        Ok(mapped) if mapped == pages => pages,
+        outcome => {
+            if let Err(error) = outcome {
+                tracing::debug!(%error, "kv supply: mapping a checkpoint's pages in");
+            }
+            if let Err(error) = stores.rs.lock().unwrap().forget_state(rs) {
+                tracing::debug!(%error, "kv supply: dropping a state not resumed");
+            }
+            0
+        }
+    }
+}
+
 pub(super) fn supply(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
@@ -504,5 +710,125 @@ mod tests {
             "its checkpoints are named by them"
         );
         assert!(takes_supply(Attach::Kv, false));
+    }
+
+    fn make_hybrid_stores_with_checkpoint() -> (
+        crate::store::registry::Stores,
+        crate::store::kv::hash::Hash256,
+        crate::store::kv::page_table::WorkingSetId,
+        crate::store::rs::RsWorkingSetId,
+        Vec<u32>,
+    ) {
+        use crate::store::chunks::Seats;
+        use crate::store::kv::{KvStore, PageCommit};
+        use crate::store::rs::{RsGeometry, RsStore};
+        use crate::store::shared::SharedPool;
+        use crate::store::vm::VmTracker;
+        use ::engine::chunk::{
+            ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
+            SlotShape,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 10,
+            segment_chunks: 10,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![
+                SlotShape {
+                    id: ShapeId(0),
+                    kind: SlotKind::List {
+                        tokens: 16,
+                        rate: 1,
+                        window: None,
+                    },
+                    slot_bytes: 512,
+                    slots_per_chunk: 2,
+                    sets_per_working_set: 1,
+                    rows: Vec::new(),
+                    pinned: None,
+                    role: SlotRole::State,
+                },
+                SlotShape {
+                    id: ShapeId(1),
+                    kind: SlotKind::Fixed { pieces: 1 },
+                    slot_bytes: 1024,
+                    slots_per_chunk: 1,
+                    sets_per_working_set: 1,
+                    rows: Vec::new(),
+                    pinned: None,
+                    role: SlotRole::State,
+                },
+            ],
+            ..ChunkFacts::default()
+        };
+        let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+        let vm = Arc::new(VmTracker::new(4096));
+        let mut kv = KvStore::new_with_swap(16, 16, 0, [7u8; 32]);
+        let ws_src = kv.create_shared_working_set();
+        kv.reserve(ws_src, 1).unwrap();
+        let need = kv.write_demand(ws_src, &[0]).unwrap();
+        let mut grant = kv.reserve_device_pages(need).unwrap();
+        let prepared = kv.prepare_write_reserved(ws_src, &[0], &mut grant).unwrap();
+        let seq = kv
+            .publish_prepared(
+                prepared,
+                &[PageCommit {
+                    token_hashes: Vec::new(),
+                    page_hash: None,
+                }],
+            )
+            .unwrap();
+        kv.settle(seq);
+        let tokens: Vec<u32> = (10..26).collect();
+        let slots = kv.slot_hashes(ws_src, 0, &tokens, 16).unwrap().unwrap();
+        let keys = KvStore::fresh_page_keys(&slots, 16);
+        kv.seal_rows(ws_src, 0, &slots, 16).unwrap();
+        kv.keep_checkpoint(ws_src, 1, None);
+        kv.release_working_set(ws_src, 1);
+
+        let geom = RsGeometry {
+            state_size: 4096,
+            buffer_page_tokens: 4,
+        };
+        let mut rs = RsStore::shared(&shared, None);
+        rs.attach_vm_tracker(Arc::clone(&vm));
+        let rs_src = rs.create_working_set(geom);
+        let rs_prep = rs
+            .prepare_group(rs_src, true, false, None, None, None)
+            .unwrap();
+        let rs_pub = rs.publish_prepared(rs_prep).unwrap();
+        rs.settle(rs_pub);
+        let key = keys[0];
+        assert!(rs.checkpoint(rs_src, key, None).unwrap());
+        rs.release_working_set(rs_src);
+        // Simulate the shard having received the idle Droppable unpin so adopt_checkpoint_checked
+        // must synchronously re-pin via pin_vm.
+        vm.clear_pending_for_test();
+
+        let ws_dst = kv.create_shared_working_set();
+        let rs_dst = rs.create_working_set(geom);
+
+        let stores = crate::store::registry::Stores {
+            kv: Arc::new(parking_lot::Mutex::new(kv)),
+            rs: Arc::new(Mutex::new(rs)),
+            seats: Arc::new(Mutex::new(Seats::new(8))),
+            kv_page_size: 16,
+            context_pages: 16,
+            shared: Some(shared),
+            host: None,
+            roles: None,
+        };
+        (stores, key, ws_dst, rs_dst, tokens)
     }
 }

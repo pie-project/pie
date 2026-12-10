@@ -1,0 +1,329 @@
+# VoxCPM2 (`openbmb/VoxCPM2`): hierarchical continuous-latent TTS with 28-layer
+# MiniCPM causal GQA base LM (`base_lm.*`), FSQ latent bottleneck (`fsq_layer`),
+# 8-layer no-RoPE residual acoustic LM (`residual_lm.*`), stop predictor,
+# 12-layer local audio feature encoder (`feat_encoder.*`), and 12-layer local
+# DiT flow-matching estimator (`feat_decoder.estimator.*`).
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add", "sinusoid")
+load("//lib/nn.poem", "rmsnorm", "swiglu")
+
+TEMPLATE = template("chatml", stop = ["<|im_end|>", "</s>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "</s>"]])
+
+SPECS = [
+    spec(
+        "voxcpm2",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "voxcpm2",
+        layers = 28,
+        vocab = 73448,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 6144,
+        fsq_dim = 512,
+        res_layers = 8,
+        feat_dim = 64,
+        dit_dim = 1024,
+        dit_heads = 16,
+        dit_kv_heads = 2,
+        dit_head_dim = 128,
+        dit_ffn = 4096,
+        enc_layers = 12,
+        dit_layers = 12,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    spec(
+        "voxcpm2-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "voxcpm2",
+        layers = 2,
+        vocab = 4096,
+        hidden = 512,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 1024,
+        fsq_dim = 128,
+        res_layers = 2,
+        feat_dim = 64,
+        dit_dim = 256,
+        dit_heads = 4,
+        dit_kv_heads = 2,
+        dit_head_dim = 64,
+        dit_ffn = 512,
+        enc_layers = 2,
+        dit_layers = 2,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: causal GQA layer (with or without RoPE), bidirectional GQA layer
+# for local feature encoder and DiT estimator, FSQ bottleneck, and time MLP.
+
+def causal_gqa_layer(hidden, q_heads, kv_heads, hd, inter, theta, eps, dt, kv_dt, use_rope):
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = eps),
+        q = linear(hidden, q_heads * hd, dt),
+        k = linear(hidden, kv_heads * hd, dt),
+        v = linear(hidden, kv_heads * hd, dt),
+        o = linear(q_heads * hd, hidden, dt),
+        mlp_norm = rmsnorm(hidden, eps = eps),
+        mlp = swiglu(hidden, inter, dt),
+        kv = state([tokens, 2, kv_heads, hd], kv_dt),
+    )
+
+    def forward(s, y, arm, positions):
+        x = s.attn_norm(y)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        if use_rope:
+            q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = attend(q, arm, s.kv, q_heads, kv_heads, hd, sm_scale, mask = True)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def bidir_gqa_layer(dim, q_heads, kv_heads, hd, ffn, theta, eps, dt):
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(dim, eps = eps),
+        q = linear(dim, q_heads * hd, dt),
+        k = linear(dim, kv_heads * hd, dt),
+        v = linear(dim, kv_heads * hd, dt),
+        o = linear(q_heads * hd, dim, dt),
+        mlp_norm = rmsnorm(dim, eps = eps),
+        mlp = swiglu(dim, ffn, dt),
+    )
+
+    def forward(s, y, positions, g):
+        x = s.attn_norm(y)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def time_mlp(dim):
+    s = struct(
+        linear_1 = linear(dim, dim, dtype.bf16, bias = True),
+        linear_2 = linear(dim, dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, t):
+        emb = sinusoid(t, dim, 10000.0, False, 1000.0).cast(dtype.bf16)
+        return s.linear_2(ops.elemwise.silu(s.linear_1(emb)))
+
+    return module(s, forward)
+
+def base_lm(c, dt, kv_dt):
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dtype.bf16),
+        enc_to_lm = linear(c.dit_dim, c.hidden, dtype.bf16, bias = True),
+        layers = [causal_gqa_layer(c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, True) for _ in range(c.layers)],
+        norm = rmsnorm(c.hidden, eps = c.eps),
+        fsq_in = linear(c.hidden, c.fsq_dim, dtype.bf16, bias = True),
+        fsq_out = linear(c.fsq_dim, c.hidden, dtype.bf16, bias = True),
+        stop_proj = linear(c.hidden, c.hidden, dtype.bf16, bias = True),
+        stop_head = linear(c.hidden, 2, dtype.bf16),
+        lm_to_dit = linear(c.hidden, c.dit_dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        is_aud = fact.switch("stream", "audio")
+        aud_arm, txt_arm = arm.on(is_aud), arm.on(~is_aud)
+        txt_y = s.embed(txt_arm.tokens())
+        aud_y = s.enc_to_lm(aud_arm.input("audio_feat", dtype.bf16, "row", c.dit_dim))
+        y = merge([txt_y, aud_y])
+        positions = arm.positions()
+        for layer in s.layers:
+            y = layer(y, arm, positions)
+        h = s.norm(y)
+        r = ops.gather.rows(h, arm.readout_rows())
+        q_lat = s.fsq_out(s.fsq_in(r).cast(dtype.f32).tanh().cast(r.dtype))
+        stop_logits = s.stop_head(ops.elemwise.silu(s.stop_proj(q_lat)))
+        output("lm_hidden", q_lat)
+        output("lm_dit_cond", s.lm_to_dit(q_lat))
+        output("stop_logits", stop_logits)
+
+    return module(s, forward)
+
+def residual_lm(c, dt, kv_dt):
+    s = struct(
+        fusion = linear(2 * c.hidden, c.hidden, dtype.bf16, bias = True),
+        layers = [causal_gqa_layer(c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, False) for _ in range(c.res_layers)],
+        norm = rmsnorm(c.hidden, eps = c.eps),
+        res_to_dit = linear(c.hidden, c.dit_dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        lm_h = arm.input("lm_hidden", dtype.bf16, "row", c.hidden)
+        aud_h = arm.input("audio_hidden", dtype.bf16, "row", c.hidden)
+        y = s.fusion(ops.gather.concat_cols([lm_h, aud_h]))
+        positions = arm.positions()
+        for layer in s.layers:
+            y = layer(y, arm, positions)
+        r = ops.gather.rows(s.norm(y), arm.readout_rows())
+        output("res_dit_cond", s.res_to_dit(r))
+
+    return module(s, forward)
+
+def feat_encoder(c, dt):
+    s = struct(
+        in_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
+        special_token = weight([1, c.dit_dim], dtype.bf16),
+        layers = [bidir_gqa_layer(c.dit_dim, c.dit_heads, c.dit_kv_heads, c.dit_head_dim, c.dit_ffn, c.theta, c.eps, dt) for _ in range(c.enc_layers)],
+        norm = rmsnorm(c.dit_dim, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        is_cls = fact.switch("stream", "cls")
+        cls_arm, feat_arm = arm.on(is_cls), arm.on(~is_cls)
+        cls_y = ops.gather.embed(cls_arm.tokens(), s.special_token, 1)
+        feat_y = s.in_proj(feat_arm.input("patch_feat", dtype.bf16, "row", c.feat_dim))
+        y = merge([cls_y, feat_y])
+        positions = arm.positions()
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        for layer in s.layers:
+            y = layer(y, positions, g)
+        x = ops.gather.rows(s.norm(y), arm.readout_rows())
+        output("enc_feat", x)
+
+    return module(s, forward)
+
+def feat_decoder(c, dt):
+    s = struct(
+        in_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
+        cond_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
+        time_mlp = time_mlp(c.dit_dim),
+        delta_time_mlp = time_mlp(c.dit_dim),
+        layers = [bidir_gqa_layer(c.dit_dim, c.dit_heads, c.dit_kv_heads, c.dit_head_dim, c.dit_ffn, c.theta, c.eps, dt) for _ in range(c.dit_layers)],
+        norm = rmsnorm(c.dit_dim, eps = c.eps),
+        out_proj = linear(c.dit_dim, c.feat_dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        lanes = arm.request_of_token()
+        x = s.in_proj(arm.input("noisy_feat", dtype.bf16, "row", c.feat_dim))
+        cond = s.cond_proj(arm.input("cond_feat", dtype.bf16, "row", c.feat_dim))
+        mu = arm.input("mu", dtype.bf16, "row", c.dit_dim)
+        t_emb = residual_add(
+            s.time_mlp(arm.input("t", dtype.f32, "lane", 1)),
+            s.delta_time_mlp(arm.input("dt", dtype.f32, "lane", 1)),
+        )
+        y = residual_add(residual_add(x, cond), residual_add(mu, ops.gather.rows(t_emb, lanes)))
+        positions = arm.positions()
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        for layer in s.layers:
+            y = layer(y, positions, g)
+        output("velocity", s.out_proj(s.norm(y)))
+
+    return module(s, forward)
+
+# Root model: VoxCPM2.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        base = base_lm(c, dt, deploy.kv),
+        res = residual_lm(c, dt, deploy.kv),
+        enc = feat_encoder(c, dt),
+        dec = feat_decoder(c, dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode"])
+        switch("stream", ["text", "audio", "cls"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.base(reading("base_lm"))
+        s.res(reading("residual_lm"))
+        s.enc(reading("feat_encode"))
+        s.dec(reading("feat_decode"))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_stack(reads, layers, norm, pfx):
+        for l, layer in enumerate(layers):
+            p = lambda leaf: "{}layers.{}.{}".format(pfx, l, leaf)
+            reads.read(layer.attn_norm.w, p("input_layernorm.weight"))
+            reads.read(layer.q, p("self_attn.q_proj.weight"))
+            reads.read(layer.k, p("self_attn.k_proj.weight"))
+            reads.read(layer.v, p("self_attn.v_proj.weight"))
+            reads.read(layer.o, p("self_attn.o_proj.weight"))
+            reads.read(layer.mlp_norm.w, p("post_attention_layernorm.weight"))
+            reads.read(layer.mlp.gate, p("mlp.gate_proj.weight"))
+            reads.read(layer.mlp.up, p("mlp.up_proj.weight"))
+            reads.read(layer.mlp.down, p("mlp.down_proj.weight"))
+        reads.read(norm.w, pfx + "norm.weight")
+
+    def read(reads, m):
+        reads.read(m.base.embed, "base_lm.embed_tokens.weight")
+        read_b(reads, m.base.enc_to_lm, "enc_to_lm_proj")
+        read_stack(reads, m.base.layers, m.base.norm, "base_lm.")
+        read_b(reads, m.base.fsq_in, "fsq_layer.in_proj")
+        read_b(reads, m.base.fsq_out, "fsq_layer.out_proj")
+        read_b(reads, m.base.stop_proj, "stop_proj")
+        reads.read(m.base.stop_head, "stop_head.weight")
+        read_b(reads, m.base.lm_to_dit, "lm_to_dit_proj")
+
+        read_b(reads, m.res.fusion, "fusion_concat_proj")
+        read_stack(reads, m.res.layers, m.res.norm, "residual_lm.")
+        read_b(reads, m.res.res_to_dit, "res_to_dit_proj")
+
+        read_b(reads, m.enc.in_proj, "feat_encoder.in_proj")
+        st = "feat_encoder.special_token"
+        reads.read_expr(m.enc.special_token, src(st).transmute([1, c.dit_dim], stored(st)))
+        read_stack(reads, m.enc.layers, m.enc.norm, "feat_encoder.encoder.")
+
+        read_b(reads, m.dec.in_proj, "feat_decoder.estimator.in_proj")
+        read_b(reads, m.dec.cond_proj, "feat_decoder.estimator.cond_proj")
+        read_b(reads, m.dec.time_mlp.linear_1, "feat_decoder.estimator.time_mlp.linear_1")
+        read_b(reads, m.dec.time_mlp.linear_2, "feat_decoder.estimator.time_mlp.linear_2")
+        read_b(reads, m.dec.delta_time_mlp.linear_1, "feat_decoder.estimator.delta_time_mlp.linear_1")
+        read_b(reads, m.dec.delta_time_mlp.linear_2, "feat_decoder.estimator.delta_time_mlp.linear_2")
+        read_stack(reads, m.dec.layers, m.dec.norm, "feat_decoder.estimator.decoder.")
+        read_b(reads, m.dec.out_proj, "feat_decoder.estimator.out_proj")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("base_lm.embed_tokens.weight") and has("feat_decoder.estimator.out_proj.weight") and has("residual_lm.norm.weight"),
+            states = {
+                "feat_dim": c.feat_dim,
+                "residual_lm_num_layers": c.res_layers,
+                "scalar_quantization_latent_dim": c.fsq_dim,
+            },
+            extra = read,
+        ),
+    ]

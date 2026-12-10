@@ -1,0 +1,402 @@
+# T5 / Flan-T5 & UMT5 Encoder-Decoder (`google/flan-t5-base`,
+# `google/flan-t5-large`, `google/flan-t5-xl`, `google/flan-t5-xxl`, `google/umt5-xxl`):
+# pre-RMSNorm encoder-decoder Transformer with unscaled attention (`sm_scale = 1.0`),
+# T5 relative-position bucket bias (layer-0 shared on Flan-T5, per-layer on UMT5),
+# gated-GELU (`wi_0`, `wi_1`, `wo`) FFN, cross-attention over encoder memory, and
+# untied LM head, served via `switch("reading", ["encoder", "decoder"])`.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "rmsnorm")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(
+    markers = [["</s>", "<pad>", "<unk>"]],
+    pinned = {"<pad>": 0, "</s>": 1, "<unk>": 2},
+)
+
+SPECS = [
+    spec(
+        "flan-t5-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "t5",
+        layers = 12,
+        vocab = 32128,
+        d_model = 768,
+        d_kv = 64,
+        heads = 12,
+        d_ff = 2048,
+        dec_layers = 12,
+        rel_buckets = 32,
+        rel_max_dist = 128,
+        max_len = 512,
+        per_layer_bias = False,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "flan-t5-large",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "t5",
+        layers = 24,
+        vocab = 32128,
+        d_model = 1024,
+        d_kv = 64,
+        heads = 16,
+        d_ff = 2816,
+        dec_layers = 24,
+        rel_buckets = 32,
+        rel_max_dist = 128,
+        max_len = 512,
+        per_layer_bias = False,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "flan-t5-xl",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "t5",
+        layers = 24,
+        vocab = 32128,
+        d_model = 2048,
+        d_kv = 64,
+        heads = 32,
+        d_ff = 5120,
+        dec_layers = 24,
+        rel_buckets = 32,
+        rel_max_dist = 128,
+        max_len = 512,
+        per_layer_bias = False,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "flan-t5-xxl",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "t5",
+        layers = 24,
+        vocab = 32128,
+        d_model = 4096,
+        d_kv = 64,
+        heads = 64,
+        d_ff = 10240,
+        dec_layers = 24,
+        rel_buckets = 32,
+        rel_max_dist = 128,
+        max_len = 512,
+        per_layer_bias = False,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "umt5-xxl",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "t5",
+        layers = 24,
+        vocab = 256384,
+        d_model = 4096,
+        d_kv = 64,
+        heads = 64,
+        d_ff = 10240,
+        dec_layers = 24,
+        rel_buckets = 32,
+        rel_max_dist = 128,
+        max_len = 512,
+        per_layer_bias = True,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "t5-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "t5",
+        layers = 2,
+        vocab = 4096,
+        d_model = 256,
+        d_kv = 64,
+        heads = 4,
+        d_ff = 512,
+        dec_layers = 2,
+        rel_buckets = 32,
+        rel_max_dist = 128,
+        max_len = 64,
+        per_layer_bias = False,
+        eps = 1e-6,
+    ),
+]
+
+# Submodules: T5 bidirectional encoder layer & encoder, causal + cross-attention
+# decoder layer & decoder with relative-position bucket bias and GeGLU FFN.
+
+def t5_encoder_layer(c, proj):
+    inner = c.heads * c.d_kv
+    s = struct(
+        attn_norm = rmsnorm(c.d_model, eps = c.eps),
+        q = linear(c.d_model, inner, proj),
+        k = linear(c.d_model, inner, proj),
+        v = linear(c.d_model, inner, proj),
+        o = linear(inner, c.d_model, proj),
+        rel_bias = weight([c.rel_buckets, c.heads]) if c.per_layer_bias else None,
+        ffn_norm = rmsnorm(c.d_model, eps = c.eps),
+        wi_0 = linear(c.d_model, c.d_ff, proj),
+        wi_1 = linear(c.d_model, c.d_ff, proj),
+        wo = linear(c.d_ff, c.d_model, proj),
+    )
+
+    def forward(s, y, arm, rows, shared_table):
+        table = (
+            ops.elemwise.relative_bucket_bias(arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), True)
+            if s.rel_bias != None
+            else shared_table
+        )
+        x = s.attn_norm(y)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.q(x), rows.perm),
+            ops.gather.pack_rows(s.k(x), rows.perm),
+            ops.gather.pack_rows(s.v(x), rows.perm),
+            rows.csr,
+            rows.csr,
+            c.d_kv,
+            1.0,
+            ops.attn.relative_bias(table, c.max_len),
+        )
+        y = residual_add(s.o(ops.gather.unpack_rows(o, rows.perm)), y)
+        x = s.ffn_norm(y)
+        act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
+        return residual_add(s.wo(act), y)
+
+    return module(s, forward)
+
+def t5_encoder(c, n_layers, proj):
+    s = struct(
+        rel_bias = None if c.per_layer_bias else weight([c.rel_buckets, c.heads]),
+        layers = [t5_encoder_layer(c, proj) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.d_model, eps = c.eps),
+    )
+
+    def forward(s, arm, shared):
+        rows = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        table = (
+            None
+            if s.rel_bias == None
+            else ops.elemwise.relative_bucket_bias(arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), True)
+        )
+        y = shared(arm.tokens())
+        for layer in s.layers:
+            y = layer(y, arm, rows, table)
+        out = s.final_norm(y)
+        output("hidden", out)
+        return out
+
+    return module(s, forward)
+
+def t5_decoder_layer(c, proj):
+    inner = c.heads * c.d_kv
+    s = struct(
+        self_norm = rmsnorm(c.d_model, eps = c.eps),
+        self_q = linear(c.d_model, inner, proj),
+        self_k = linear(c.d_model, inner, proj),
+        self_v = linear(c.d_model, inner, proj),
+        self_o = linear(inner, c.d_model, proj),
+        rel_bias = weight([c.rel_buckets, c.heads]) if c.per_layer_bias else None,
+        cross_norm = rmsnorm(c.d_model, eps = c.eps),
+        cross_q = linear(c.d_model, inner, proj),
+        cross_k = linear(c.d_model, inner, proj),
+        cross_v = linear(c.d_model, inner, proj),
+        cross_o = linear(inner, c.d_model, proj),
+        ffn_norm = rmsnorm(c.d_model, eps = c.eps),
+        wi_0 = linear(c.d_model, c.d_ff, proj),
+        wi_1 = linear(c.d_model, c.d_ff, proj),
+        wo = linear(c.d_ff, c.d_model, proj),
+    )
+
+    def forward(s, y, dec_arm, mem, dec_g, mem_g, shared_table):
+        table = (
+            ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False)
+            if s.rel_bias != None
+            else shared_table
+        )
+        n1 = s.self_norm(y)
+        so = ops.attn.ragged(
+            ops.gather.pack_rows(s.self_q(n1), dec_g.perm),
+            ops.gather.pack_rows(s.self_k(n1), dec_g.perm),
+            ops.gather.pack_rows(s.self_v(n1), dec_g.perm),
+            dec_g.csr,
+            dec_g.csr,
+            c.d_kv,
+            1.0,
+            ops.attn.relative_bias(table, c.max_len),
+        )
+        y = residual_add(s.self_o(ops.gather.unpack_rows(so, dec_g.perm)), y)
+
+        n2 = s.cross_norm(y)
+        co = ops.attn.ragged(
+            ops.gather.pack_rows(s.cross_q(n2), dec_g.perm),
+            ops.gather.pack_rows(s.cross_k(mem), mem_g.perm),
+            ops.gather.pack_rows(s.cross_v(mem), mem_g.perm),
+            dec_g.csr,
+            mem_g.csr,
+            c.d_kv,
+            1.0,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
+
+        n3 = s.ffn_norm(y)
+        act = glu(s.wi_0(n3), gating.geglu_tanh(), up = s.wi_1(n3))
+        return residual_add(s.wo(act), y)
+
+    return module(s, forward)
+
+def t5_decoder(c, n_layers, proj, dense_dt):
+    s = struct(
+        rel_bias = None if c.per_layer_bias else weight([c.rel_buckets, c.heads]),
+        layers = [t5_decoder_layer(c, proj) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.d_model, eps = c.eps),
+        lm_head = linear(c.d_model, c.vocab, dense_dt),
+    )
+
+    def forward(s, arm, shared):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dense_dt, "row", c.d_model)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+        table = (
+            None
+            if s.rel_bias == None
+            else ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False)
+        )
+
+        y = shared(dec_arm.tokens())
+        for layer in s.layers:
+            y = layer(y, dec_arm, mem, dec_g, mem_g, table)
+        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.lm_head))
+
+    return module(s, forward)
+
+# Root model: T5 / Flan-T5 / UMT5 encoder-decoder.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    enc_layers = deploy.layers or c.layers
+    dec_layers = deploy.layers or c.dec_layers
+    s = struct(
+        shared = embed(c.vocab, c.d_model, dense_dt),
+        encoder = t5_encoder(c, enc_layers, proj),
+        decoder = t5_decoder(c, dec_layers, proj, dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["encoder", "decoder"])
+        switch("stream", ["tokens", "memory"])
+        s.encoder(inputs.on(fact.switch("reading", "encoder")), s.shared)
+        s.decoder(inputs.on(fact.switch("reading", "decoder")), s.shared)
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face `T5ForConditionalGeneration` / `UMT5ForConditionalGeneration`
+# (`shared.weight`, `encoder.block.{l}.layer.{0,1}.*`, `decoder.block.{l}.layer.{0,1,2}.*`,
+# `lm_head.weight`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read(reads, m):
+        reads.read(m.shared, "shared.weight")
+
+        if m.encoder.rel_bias != None:
+            reads.read(m.encoder.rel_bias, "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
+        for l, w in enumerate(m.encoder.layers):
+            attn = lambda leaf: "encoder.block.{}.layer.0.{}".format(l, leaf)
+            ffn = lambda leaf: "encoder.block.{}.layer.1.{}".format(l, leaf)
+            reads.read(w.attn_norm.w, attn("layer_norm.weight"))
+            reads.read(w.q, attn("SelfAttention.q.weight"))
+            reads.read(w.k, attn("SelfAttention.k.weight"))
+            reads.read(w.v, attn("SelfAttention.v.weight"))
+            reads.read(w.o, attn("SelfAttention.o.weight"))
+            if w.rel_bias != None:
+                reads.read(w.rel_bias, attn("SelfAttention.relative_attention_bias.weight"))
+            reads.read(w.ffn_norm.w, ffn("layer_norm.weight"))
+            reads.read(w.wi_0, ffn("DenseReluDense.wi_0.weight"))
+            reads.read(w.wi_1, ffn("DenseReluDense.wi_1.weight"))
+            reads.read(w.wo, ffn("DenseReluDense.wo.weight"))
+        reads.read(m.encoder.final_norm.w, "encoder.final_layer_norm.weight")
+
+        if m.decoder.rel_bias != None:
+            reads.read(m.decoder.rel_bias, "decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
+        for l, w in enumerate(m.decoder.layers):
+            sa = lambda leaf: "decoder.block.{}.layer.0.{}".format(l, leaf)
+            ca = lambda leaf: "decoder.block.{}.layer.1.{}".format(l, leaf)
+            ffn = lambda leaf: "decoder.block.{}.layer.2.{}".format(l, leaf)
+            reads.read(w.self_norm.w, sa("layer_norm.weight"))
+            reads.read(w.self_q, sa("SelfAttention.q.weight"))
+            reads.read(w.self_k, sa("SelfAttention.k.weight"))
+            reads.read(w.self_v, sa("SelfAttention.v.weight"))
+            reads.read(w.self_o, sa("SelfAttention.o.weight"))
+            if w.rel_bias != None:
+                reads.read(w.rel_bias, sa("SelfAttention.relative_attention_bias.weight"))
+            reads.read(w.cross_norm.w, ca("layer_norm.weight"))
+            reads.read(w.cross_q, ca("EncDecAttention.q.weight"))
+            reads.read(w.cross_k, ca("EncDecAttention.k.weight"))
+            reads.read(w.cross_v, ca("EncDecAttention.v.weight"))
+            reads.read(w.cross_o, ca("EncDecAttention.o.weight"))
+            reads.read(w.ffn_norm.w, ffn("layer_norm.weight"))
+            reads.read(w.wi_0, ffn("DenseReluDense.wi_0.weight"))
+            reads.read(w.wi_1, ffn("DenseReluDense.wi_1.weight"))
+            reads.read(w.wo, ffn("DenseReluDense.wo.weight"))
+        reads.read(m.decoder.final_norm.w, "decoder.final_layer_norm.weight")
+        reads.read(m.decoder.lm_head, "lm_head.weight" if has("lm_head.weight") else "shared.weight")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("shared.weight")
+                and has("encoder.block.0.layer.0.SelfAttention.q.weight")
+                and has("decoder.block.0.layer.1.EncDecAttention.q.weight")
+            ),
+            states = {
+                "d_model": c.d_model,
+                "d_kv": c.d_kv,
+                "d_ff": c.d_ff,
+                "num_heads": c.heads,
+                "num_layers": len(m.encoder.layers),
+                "num_decoder_layers": len(m.decoder.layers),
+                "vocab_size": c.vocab,
+                "relative_attention_num_buckets": c.rel_buckets,
+                "relative_attention_max_distance": c.rel_max_dist,
+                "layer_norm_epsilon": c.eps,
+            },
+            extra = read,
+        ),
+    ]

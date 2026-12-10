@@ -11,12 +11,12 @@ exactly like code that is merely off in this configuration.
 The root `pie` package forwards a driver flavor to the embedded worker:
 
     driver-cuda  = ["worker/driver-cuda"]
-    engine-metal = ["worker/engine-metal"]
+    backend-metal = ["worker/backend-metal"]
     driver-dummy = ["worker/driver-dummy"]
 
 The middle line was deleted in August 2026 when the C++ Metal driver was
 retired -- correctly, because at that moment there was no Metal driver to
-forward to. The Rust `engine-metal` then came back into `worker` and
+forward to. The Rust `backend-metal` then came back into `worker` and
 `runtime`, and the root's forward was never restored. What survived was
 the COMMENT that documented it, which slid down onto `driver-dummy` and
 went on describing a feature that no longer existed:
@@ -26,7 +26,7 @@ went on describing a feature that no longer existed:
 
 That comment was exactly right, and it sat directly above the wrong
 line. Meanwhile `src/ops/config/template.rs` held five
-`#[cfg(feature = "engine-metal")]` blocks, so `pie init` on a Mac wrote
+`#[cfg(feature = "backend-metal")]` blocks, so `pie init` on a Mac wrote
 the fallback template naming `Qwen/Qwen3-0.6B` -- a raw bf16 repo, which
 the dead block's own comment says "imports fine and then fails to bind at
 load", because Metal's llama path is 4-bit-only. The generated default
@@ -39,9 +39,9 @@ lints, which is the same as not firing.
 ## Why a script and not a lint
 
 The gates cannot reach the crates where this bug hides best. `pie`,
-`runtime` and `worker` are ungated on warning count; `engine-cuda` and
+`runtime` and `worker` are ungated on warning count; `backend-cuda` and
 `kernels-cuda` need `nvcc`; `kernels-slang` and its two engines need
-`slangc`; `engine-metal` and `kernels-metal` need a Mac. That is nine of
+`slangc`; `backend-metal` and `kernels-metal` need a Mac. That is nine of
 thirty-five members where `unexpected_cfgs` will not be denied on this
 job, and they are disproportionately the ones with interesting `cfg`s --
 a crate has feature-gated code precisely when it has optional backends.
@@ -76,7 +76,7 @@ A package's `cfg(feature = "x")` is legitimate when `x` is:
     is valid wherever `transport = { ..., optional = true }` is written.
 
 Features are per-package, so a name declared by a sibling does not count.
-That is the whole point: `worker` declaring `engine-metal` is precisely
+That is the whole point: `worker` declaring `backend-metal` is precisely
 what made the root's missing forward invisible to a reader who grepped
 the workspace for the string and found it.
 

@@ -79,7 +79,9 @@ impl TestLane {
                     let (to_disk, from_disk) = match &plan {
                         PreLaunchCopy::Slots(copy) => (copy.dst == disk, copy.src == disk),
                         PreLaunchCopy::Kv(copy) => (copy.dst == disk, copy.src == disk),
-                        PreLaunchCopy::State(_) => (false, false),
+                        PreLaunchCopy::State(_) | PreLaunchCopy::ClonePages { .. } => {
+                            (false, false)
+                        }
                     };
                     let slots = match &plan {
                         PreLaunchCopy::Slots(copy) => Some(copy.clone()),

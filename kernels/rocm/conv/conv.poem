@@ -1,0 +1,530 @@
+# ROCm Convolution & Voxel Kernel Manifest (`kernels/rocm/conv/conv.poem`).
+# Direct Tier-1 primitive dispatch for `conv.upsample`, `conv.pixel_shuffle`,
+# `conv.pixel_unshuffle`, `conv.avg_down`, `conv.cache_store`, `conv.conv3d`,
+# `conv.grid`, `conv.cells`, `conv.patchify`, and `conv.unpatchify`.
+
+def _resample_elem(call):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    return None
+
+def _valid_grid_pair(call):
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return 0
+    if call.dtype("y_grid") != dtype.i32 or call.cols("y_grid") != 4:
+        return 0
+    lanes = call.rows("grid")
+    if lanes <= 0 or call.rows("y_grid") != lanes:
+        return 0
+    return lanes
+
+# 1. conv.upsample
+def _upsample(call, dev):
+    t = _resample_elem(call)
+    if t == None:
+        return None
+    lanes = _valid_grid_pair(call)
+    if lanes <= 0:
+        return None
+    c = call.cols("x")
+    o_rows = call.rows("y")
+    ft = call.attr("ft", 1)
+    fh = call.attr("fh", 1)
+    fw = call.attr("fw", 1)
+    keep_first = 1 if call.attr("keep_first", False) else 0
+    if c <= 0 or o_rows <= 0 or ft <= 0 or fh <= 0 or fw <= 0:
+        return None
+    if call.cols("y") != c or call.dtype("y") != call.dtype("x"):
+        return None
+    if o_rows > 2147483647 // c:
+        return None
+    total = o_rows * c
+    blocks = (total + 255) // 256
+    return launch(
+        source = "resample.hip",
+        entry = "::pie::conv::upsample_nearest<{}>".format(t),
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            IN("y_grid", offset = False),
+            c,
+            lanes,
+            ft,
+            fh,
+            fw,
+            keep_first,
+            GRID_BASE(0),
+            GRID_BASE(1),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.upsample",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["ft", "fh", "fw", "keep_first"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _upsample),
+        variant(when = {"x.dtype": dtype.f16}, configure = _upsample),
+    ],
+)
+
+# 2. conv.pixel_shuffle & conv.unpatchify
+def _pixel_shuffle(call, dev):
+    t = _resample_elem(call)
+    if t == None:
+        return None
+    lanes = _valid_grid_pair(call)
+    if lanes <= 0:
+        return None
+    r1 = call.attr("r1", 1)
+    r2 = call.attr("r2", 1)
+    r3 = call.attr("r3", 1)
+    trim_t = call.attr("trim_t", 0)
+    if r1 <= 0 or r2 <= 0 or r3 <= 0 or trim_t < 0:
+        return None
+    vol = r1 * r2 * r3
+    c_in = call.cols("x")
+    c_out = call.cols("y")
+    o_rows = call.rows("y")
+    if c_out <= 0 or o_rows <= 0 or c_in != c_out * vol:
+        return None
+    if call.dtype("y") != call.dtype("x"):
+        return None
+    if o_rows > 2147483647 // c_out:
+        return None
+    total = o_rows * c_out
+    blocks = (total + 255) // 256
+    return launch(
+        source = "resample.hip",
+        entry = "::pie::conv::pixel_shuffle<{}>".format(t),
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            IN("y_grid", offset = False),
+            c_out,
+            lanes,
+            r1,
+            r2,
+            r3,
+            trim_t,
+            GRID_BASE(0),
+            GRID_BASE(1),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.pixel_shuffle",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3", "trim_t"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_shuffle),
+        variant(when = {"x.dtype": dtype.f16}, configure = _pixel_shuffle),
+    ],
+)
+
+kernel(
+    "conv.unpatchify",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_shuffle),
+        variant(when = {"x.dtype": dtype.f16}, configure = _pixel_shuffle),
+    ],
+)
+
+# 3. conv.pixel_unshuffle & conv.patchify
+def _pixel_unshuffle(call, dev):
+    t = _resample_elem(call)
+    if t == None:
+        return None
+    lanes = _valid_grid_pair(call)
+    if lanes <= 0:
+        return None
+    r1 = call.attr("r1", 1)
+    r2 = call.attr("r2", 1)
+    r3 = call.attr("r3", 1)
+    if r1 <= 0 or r2 <= 0 or r3 <= 0:
+        return None
+    vol = r1 * r2 * r3
+    c_in = call.cols("x")
+    c_out = call.cols("y")
+    o_rows = call.rows("y")
+    if c_in <= 0 or o_rows <= 0 or c_out != c_in * vol:
+        return None
+    if call.dtype("y") != call.dtype("x"):
+        return None
+    if o_rows > 2147483647 // c_out:
+        return None
+    total = o_rows * c_out
+    blocks = (total + 255) // 256
+    return launch(
+        source = "resample.hip",
+        entry = "::pie::conv::pixel_unshuffle<{}>".format(t),
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            IN("y_grid", offset = False),
+            c_in,
+            lanes,
+            r1,
+            r2,
+            r3,
+            GRID_BASE(0),
+            GRID_BASE(1),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.pixel_unshuffle",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_unshuffle),
+        variant(when = {"x.dtype": dtype.f16}, configure = _pixel_unshuffle),
+    ],
+)
+
+kernel(
+    "conv.patchify",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_unshuffle),
+        variant(when = {"x.dtype": dtype.f16}, configure = _pixel_unshuffle),
+    ],
+)
+
+# 4. conv.avg_down
+def _avg_down(call, dev):
+    t = _resample_elem(call)
+    if t == None:
+        return None
+    lanes = _valid_grid_pair(call)
+    if lanes <= 0:
+        return None
+    r1 = call.attr("r1", 1)
+    r2 = call.attr("r2", 1)
+    r3 = call.attr("r3", 1)
+    group = call.attr("group", 1)
+    if r1 <= 0 or r2 <= 0 or r3 <= 0 or group <= 0:
+        return None
+    c_in = call.cols("x")
+    c_out = call.cols("y")
+    o_rows = call.rows("y")
+    widened = c_in * r1 * r2 * r3
+    if c_in <= 0 or o_rows <= 0 or widened % group != 0 or c_out != widened // group:
+        return None
+    if call.dtype("y") != call.dtype("x"):
+        return None
+    if o_rows > 2147483647 // c_out:
+        return None
+    total = o_rows * c_out
+    blocks = (total + 255) // 256
+    return launch(
+        source = "resample.hip",
+        entry = "::pie::conv::avg_down<{}>".format(t),
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            IN("y_grid", offset = False),
+            c_in,
+            lanes,
+            r1,
+            r2,
+            r3,
+            group,
+            GRID_BASE(0),
+            GRID_BASE(1),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.avg_down",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3", "group"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _avg_down),
+        variant(when = {"x.dtype": dtype.f16}, configure = _avg_down),
+    ],
+)
+
+# 5. conv.cache_store
+def _cache_store(call, dev):
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    lanes = call.rows("grid")
+    frames = call.attr("frames", 0)
+    row_elems = call.attr("row_elems", 0)
+    c = call.cols("cache_in")
+    cache_rows = call.rows("cache_in")
+    if lanes <= 0 or frames <= 0 or row_elems <= 0 or c <= 0 or cache_rows <= 0:
+        return None
+    if call.dtype("cache_in") != dtype.bf16 or call.cols("x") != c:
+        return None
+    if cache_rows > 2147483647 // c:
+        return None
+    total = cache_rows * c
+    blocks = (total + 255) // 256
+    return launch(
+        source = "cache.hip",
+        entry = "pie_cache_store",
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("cache_in", offset = False),
+            STATE_ROWS("cache", atoms_attr = "atoms"),
+            IN("grid", offset = False),
+            ATTR("clip_lanes_lo"),
+            ATTR("clip_lanes_hi"),
+            ATTR("lane_base"),
+            lanes,
+            frames,
+            c,
+            u64_val(row_elems),
+            GRID_BASE(0),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.cache_store",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "cache_in", "cache", "grid"],
+    outs = ["x_out"],
+    attrs = ["frames", "atoms", "row_elems", "clip_lanes_lo", "clip_lanes_hi", "lane_base"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _cache_store),
+    ],
+)
+
+# 6. conv.conv3d (CDNA MFMA and direct scalar)
+def _conv3d(call, dev):
+    lanes = _valid_grid_pair(call)
+    if lanes <= 0:
+        return None
+    if call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    c_in = call.cols("x")
+    c_out = call.cols("y")
+    rows_out = call.rows("y")
+    kt = call.attr("kt", 1)
+    kh = call.attr("kh", 1)
+    kw = call.attr("kw", 1)
+    st = call.attr("st", 1)
+    sh = call.attr("sh", 1)
+    sw = call.attr("sw", 1)
+    pt = call.attr("pt", 0)
+    ph = call.attr("ph", 0)
+    pw = call.attr("pw", 0)
+    dt = call.attr("dt", 1)
+    dh = call.attr("dh", 1)
+    dw = call.attr("dw", 1)
+    causal = 1 if call.attr("causal", False) else 0
+    replicate = 1 if call.attr("replicate", False) else 0
+    depthwise = call.attr("depthwise", False)
+    aligned16 = call.attr("aligned16", False)
+    if depthwise or dt != 1 or dh != 1 or dw != 1:
+        return None
+    if c_in <= 0 or c_out <= 0 or rows_out <= 0:
+        return None
+    if kt <= 0 or kh <= 0 or kw <= 0 or st <= 0 or sh <= 0 or sw <= 0:
+        return None
+    if pt < 0 or ph < 0 or pw < 0:
+        return None
+    taps = kt * kh * kw
+    if call.rows("w") != c_out or call.cols("w") != taps * c_in:
+        return None
+    has_bias = call.has("bias")
+    if has_bias and (call.dtype("bias") != dtype.f32 or call.rows("bias") * call.cols("bias") != c_out):
+        return None
+    has_cache = call.has("cache")
+    if has_cache and (not causal or pt == 0 or call.dtype("cache") != dtype.bf16 or call.cols("cache") != c_in):
+        return None
+
+    args = [
+        IN("x", offset = False),
+        IN("grid", offset = False),
+        IN("w", offset = False),
+        IN("bias", offset = False) if has_bias else NULL_PTR,
+        IN("cache", offset = False) if has_cache else NULL_PTR,
+        OUT("y", offset = False),
+        IN("y_grid", offset = False),
+        c_in,
+        c_out,
+        kt,
+        kh,
+        kw,
+        st,
+        sh,
+        sw,
+        pt,
+        ph,
+        pw,
+        causal,
+        replicate,
+        lanes,
+        rows_out,
+        GRID_BASE(0),
+        GRID_BASE(1),
+    ]
+    entry = "pie_conv3d_mfma" if (aligned16 and (c_in % 8 == 0)) else "pie_conv3d_direct"
+    return launch(
+        source = "conv3d.hip",
+        entry = entry,
+        grid = [(rows_out + 63) // 64, (c_out + 63) // 64, 1],
+        block = [256, 1, 1],
+        args = args,
+    )
+
+kernel(
+    "conv.conv3d",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "grid", "w", "bias", "cache", "y_grid"],
+    outs = ["y"],
+    attrs = [
+        "kt", "kh", "kw",
+        "st", "sh", "sw",
+        "pt", "ph", "pw",
+        "causal", "replicate",
+        "dt", "dh", "dw",
+        "depthwise", "aligned16",
+    ],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _conv3d),
+    ],
+)
+
+# 7. conv.grid
+def _grid(call, dev):
+    if call.cols("grid") != 4 or call.dtype("y") != dtype.i32 or call.cols("y") != 4:
+        return None
+    lanes = call.rows("grid")
+    if lanes <= 0 or call.rows("y") != lanes:
+        return None
+    return launch(
+        source = "rocm/elemwise/posenc.hip",
+        entry = "pie_grid_rule",
+        grid = [1, 1, 1],
+        block = [64, 1, 1],
+        args = [
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            ATTR("kind"),
+            ATTR("a0"),
+            ATTR("a1"),
+            ATTR("a2"),
+            ATTR("b0"),
+            ATTR("b1"),
+            ATTR("b2"),
+            ATTR("c0"),
+            ATTR("c1"),
+            ATTR("c2"),
+            ATTR("d0"),
+            ATTR("d1"),
+            ATTR("d2"),
+            ATTR("flag"),
+            lanes,
+        ],
+    )
+
+kernel(
+    "conv.grid",
+    target = "rocm",
+    stage = "pre",
+    ins = ["grid"],
+    outs = ["y"],
+    attrs = [
+        "kind",
+        "a0", "a1", "a2",
+        "b0", "b1", "b2",
+        "c0", "c1", "c2",
+        "d0", "d1", "d2",
+        "flag",
+    ],
+    variants = [
+        variant(when = {"grid.dtype": dtype.i32}, configure = _grid),
+    ],
+)
+
+# 8. conv.cells
+def _cells(call, dev):
+    if call.dtype("tgrid") != dtype.i32 or call.cols("tgrid") != 4:
+        return None
+    if call.dtype("positions") != dtype.i32:
+        return None
+    clips = call.rows("tgrid")
+    axis = call.attr("axis", 0)
+    width = call.cols("y")
+    rows = call.rows("y")
+    expect_w = (axis if axis > 2 else 2) + 4
+    if rows <= 0 or axis < 0 or width != expect_w or call.rows("positions") < rows:
+        return None
+    blocks = (rows + 255) // 256
+    return launch(
+        source = "rocm/elemwise/posenc.hip",
+        entry = "::pie::elemwise::cells",
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("tgrid", offset = False),
+            IN("positions", offset = False),
+            OUT("y", offset = False),
+            clips,
+            axis,
+            width,
+            rows,
+            GRID_BASE(0),
+        ],
+    )
+
+kernel(
+    "conv.cells",
+    target = "rocm",
+    stage = "pre",
+    ins = ["tgrid", "positions"],
+    outs = ["y"],
+    attrs = ["axis"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _cells),
+    ],
+)

@@ -154,12 +154,12 @@ impl Roles {
                 Some(item) if item.tier == Tier::Device => {
                     Some((key, item.parts[0].clone(), false))
                 }
-                Some(_) => {
+                Some(item) if item.tier == Tier::Moving => {
                     self.give(&device, &taken.parts);
                     self.untake_guest(guest);
                     return Err((RolesError::AdapterParked, 0));
                 }
-                None => match self.take(
+                Some(_) | None => match self.take(
                     &device,
                     SlotRole::Adapter,
                     footprint.slots,
@@ -617,17 +617,23 @@ impl Roles {
         let mut item = Item::new(holder, taken.parts);
         item.rings = taken.rings;
         item.channels = taken.channels;
-        if let Some((key, part, _)) = taken.adapter {
-            let shared = self.items.entry(Owner::Adapter(key)).or_insert_with(|| {
+        if let Some((key, part, fresh)) = taken.adapter {
+            if let Some(shared) = self.items.get_mut(&Owner::Adapter(key)) {
+                if fresh && shared.tier != Tier::Device {
+                    shared.parts = vec![part];
+                    shared.tier = Tier::Device;
+                }
+                shared.attached.insert(id);
+                // A live member again: no longer parked where it lies, so no
+                // move down takes it from under this instance.
+                shared.shed = false;
+            } else {
                 let mut adapter = Item::new(holder, vec![part]);
                 // Held by its instances alone: freed at the last close.
                 adapter.open = false;
-                adapter
-            });
-            shared.attached.insert(id);
-            // A live member again: no longer parked where it lies, so no
-            // move down takes it from under this instance.
-            shared.shed = false;
+                adapter.attached.insert(id);
+                self.items.insert(Owner::Adapter(key), adapter);
+            }
             item.adapter = Some(key);
         }
         if let Some((key, part, _, generation)) = taken.pair {

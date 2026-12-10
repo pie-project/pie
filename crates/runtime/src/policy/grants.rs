@@ -1,4 +1,4 @@
-//! Cross-tenant share grants (pie's PLEX extension, `pie:plex-ext/share-groups`,
+//! Cross-tenant share grants (pie's PLEX extension, `pie:policy/share-groups`,
 //! `crates/plex-host/EXTENSION.md`): which tenants may share KV under a named
 //! group.
 //!

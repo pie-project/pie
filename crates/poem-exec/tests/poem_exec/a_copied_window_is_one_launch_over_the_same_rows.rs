@@ -11,11 +11,13 @@ use poem_exec::fire::{
     EventId, Filter, FireDescriptor, Lane, Serve, Sink, compose, fallback, walk,
 };
 use poem_ir::{
-    Attn, Collective, Conv, Elemwise, Fused, Gather, Linear, Operands, Operation, Sampling, Ssm,
-    Trace,
+    Attn, Collective, Conv, Elemwise, Gather, Linear, Operands, Operation, Sampling, Ssm, Trace,
 };
 
-const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
+/// A deployment whose bake, as Metal states it, withdraws masks a copy
+/// carries, over both a prepare and a capture region. (Qwen3.5's withdrawn
+/// masks write rows no copy scatters back: they split at every bucket.)
+const DEPLOYMENT: &str = "gemma4-e2b-bf16-kv-bf16";
 
 fn budget() -> Budget {
     Budget {
@@ -82,8 +84,8 @@ fn payload(op: &Operation) -> usize {
         Operation::Collective(op) => address(op),
         Operation::Sampling(op) => address(op),
         Operation::Ssm(op) => address(op),
-        Operation::Fused(op) => address(op),
         Operation::Conv(op) => address(op),
+        Operation::Extern(op) => address(op),
     }
 }
 
@@ -124,11 +126,7 @@ impl DispatchCollective for MockDispatch {
         self.note(op)
     }
 }
-impl DispatchFused for MockDispatch {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
-        self.note(op)
-    }
-}
+impl DispatchFused for MockDispatch {}
 
 impl DispatchConv for MockDispatch {
     fn dispatch(&mut self, op: &Conv) -> Result<(), KernelError> {
@@ -179,9 +177,11 @@ impl Sink for Runs {
 }
 
 fn deployment() -> (Trace, CompiledModel) {
-    let trace = poem_compiler::catalog::deployment(DEPLOYMENT)
+    let mut trace = poem_compiler::catalog::deployment(DEPLOYMENT)
         .unwrap_or_else(|| panic!("`{DEPLOYMENT}` is in the catalog"))
-        .trace(Platform::Cuda);
+        .trace(Platform::Metal);
+    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+        .expect("regime desugar restores the decode/prefill axis");
     let compiled = compile(&trace, &budget(), &DeviceProfile::default())
         .unwrap_or_else(|refusal| panic!("`{DEPLOYMENT}` bakes: {refusal:?}"));
     (trace, compiled)

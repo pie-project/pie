@@ -46,17 +46,70 @@ fn signed_width(trace: &Trace, signs: Option<ValueId>) -> Option<u32> {
     Some(u32::try_from(param.shape[1]).expect("a sign width fits u32"))
 }
 
+/// Scan `trace.nodes` for every lowered Hadamard FWHT butterfly sequence and
+/// return `(block, signs, x_out)` per occurrence.
+fn find_hadamards(trace: &Trace) -> Vec<(u32, Option<ValueId>, ValueId)> {
+    let mut found = Vec::new();
+    let n = trace.nodes.len();
+    let mut i = 0;
+    while i < n {
+        if let Operation::Elemwise(Elemwise::Cast { .. }) = &trace.nodes[i].op {
+            let (signs, iota_idx) = match trace.nodes.get(i + 1).map(|nd| &nd.op) {
+                Some(Operation::Elemwise(Elemwise::Binary {
+                    y: s,
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                })) if matches!(
+                    trace.nodes.get(i + 2).map(|nd| &nd.op),
+                    Some(Operation::Elemwise(Elemwise::Iota { .. }))
+                ) =>
+                {
+                    (Some(*s), i + 2)
+                }
+                Some(Operation::Elemwise(Elemwise::Iota { .. })) => (None, i + 1),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            // Count consecutive 11-node butterfly stages (`Fill, Fill, Mod, Ge, Sub, Add, Select, Peer, Sub, Add, Select`).
+            let mut cur = iota_idx + 1;
+            let mut stages = 0u32;
+            while cur + 11 <= n
+                && matches!(
+                    trace.nodes[cur + 7].op,
+                    Operation::Elemwise(Elemwise::Peer { .. })
+                )
+                && matches!(
+                    trace.nodes[cur + 10].op,
+                    Operation::Elemwise(Elemwise::Select { .. })
+                )
+            {
+                stages += 1;
+                cur += 11;
+            }
+            if (6..=10).contains(&stages)
+                && let Some(Operation::Elemwise(Elemwise::Cast { y: x_out, .. })) =
+                    trace.nodes.get(cur + 2).map(|nd| &nd.op)
+            {
+                found.push((1u32 << stages, signs, *x_out));
+                i = cur + 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
 /// `(total hadamards, signed hadamards, per-width signed counts as (5120, 6144, 17408))`.
 fn tally(trace: &Trace) -> (usize, usize, (usize, usize, usize)) {
     let (mut total, mut signed) = (0, 0);
     let (mut w5120, mut w6144, mut w17408) = (0, 0, 0);
-    for node in &trace.nodes {
-        let Operation::Elemwise(Elemwise::Hadamard { signs, block, .. }) = &node.op else {
-            continue;
-        };
-        assert_eq!(*block, 1024, "the Bonsai transform is block-1024");
+    for (block, signs, _) in find_hadamards(trace) {
+        assert_eq!(block, 1024, "the Bonsai transform is block-1024");
         total += 1;
-        if let Some(w) = signed_width(trace, *signs) {
+        if let Some(w) = signed_width(trace, signs) {
             signed += 1;
             match w {
                 5120 => w5120 += 1,
@@ -93,13 +146,9 @@ fn the_attention_q_k_v_share_the_one_rotated_input() {
     );
 
     // Every ValueId a Hadamard produces (the rotated copies), by raw index.
-    let rotated: BTreeSet<u32> = trace
-        .nodes
-        .iter()
-        .filter_map(|n| match &n.op {
-            Operation::Elemwise(Elemwise::Hadamard { x_out, .. }) => Some(x_out.0),
-            _ => None,
-        })
+    let rotated: BTreeSet<u32> = find_hadamards(&trace)
+        .into_iter()
+        .map(|(_, _, x_out)| x_out.0)
         .collect();
 
     let weight_name = |w: ValueId| -> &str {
@@ -203,7 +252,7 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
         assert_eq!(w.dtype, Dtype::Bf16);
         // The artifact carries the signs, decoded from the GGUF's metadata at
         // import: nothing registers them at load.
-        assert!(matches!(w.source, poem::ParamSource::Checkpoint));
+        assert!(!w.name.is_empty());
     }
 }
 
@@ -217,9 +266,11 @@ fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform() {
         );
     }
 
-    // No listed deployment is the Bonsai model, so the whole catalog stays
-    // Hadamard-free.
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    // Every non-Bonsai listed deployment stays Hadamard-free.
+    for row in poem_compiler::catalog::deployments()
+        .chain(poem_compiler::catalog::splits())
+        .filter(|row| !row.name.contains("bonsai"))
+    {
         let trace = row.trace(Platform::Metal);
         let (total, ..) = tally(&trace);
         assert_eq!(

@@ -1,0 +1,107 @@
+[package]
+name = "backend-cuda"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "The menlo CUDA engine's dispatch layer: a Run that resolves plan ids to device handles and answers every Dispatch* trait by calling kernels-cuda entries on the stream Ctx. Merges into backend-cuda when the old stack is deleted."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "backend_cuda"
+path = "src/lib.rs"
+
+[dependencies]
+dtype = { package = "pie-dtype", path = "../dtype" }
+state = { path = "../state" }
+blake3 = "1"
+memmap2 = "0.9"
+toml = "1.1"
+tracing = "0.1"
+libc = "0.2"
+poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+pie-kernel-abi = { path = "../kernel-abi" }
+poem-loop = { path = "../poem-loop" }
+
+engine = { path = "../engine" }
+comm = { path = "../comm" }
+
+poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
+
+eta-exec = { path = "../eta-exec" }
+
+eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
+eta-compiler = { path = "../eta-compiler" }
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
+profile = { package = "pie-profile", path = "../profile" }
+checkpoint = { path = "../checkpoint" }
+poem = { package = "pie-poem", path = "../poem" }
+ztensor-compat = { workspace = true }
+
+cudarc = { version = "0.19.8", optional = true, default-features = false, features = [
+    "std",
+    "driver",
+    "runtime",
+    "nvrtc",
+    "cublas",
+    "cublaslt",
+    "nccl",
+    "fallback-dynamic-loading",
+] }
+libloading = { version = "0.9", optional = true }
+miniz_oxide = { version = "0.9", optional = true }
+zstd = { version = "0.14", optional = true }
+
+[features]
+default = ["probe"]
+
+probe = []
+
+cuda = ["device", "dep:cudarc", "comm/cuda", "cudarc/cuda-13000", "cudarc/cupti"]
+
+# The same engine on AMD GPUs over HIP: internalized ROCm runtime, hiprtc and
+# the HIP runtime in place of NVRTC and the CUDA runtime.
+rocm = ["device", "dep:libloading", "dep:miniz_oxide", "dep:zstd", "comm/rocm"]
+
+test-support = []
+
+# A device runtime, either one; enable `cuda` or `rocm`.
+device = []
+
+# Fills memory nothing should read before a launch (a guest lane's dummy
+# bytes), so a kernel that does read it answers wrongly where a golden
+# sees it. Off, no build writes those bytes.
+test-slot-fill = []
+
+# A test build's pins (`Knobs::pin`, `Knobs::weights`): fires launched
+# eagerly, or a load with no weight shape. No profile or config reaches them;
+# serving captures every fire. The crate's own tests turn it on below.
+test-pins = []
+
+# A test seam: `device::health::inject_illegal_address` faults a context on
+# purpose (a kernel writing through an unmapped address). No config, env var
+# or protocol reaches it; the crate's own tests turn it on below.
+fault-injection = []
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+] }
+
+[dev-dependencies]
+backend-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
+eta-compiler = { path = "../eta-compiler", features = ["contract"] }
+eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
+inferlet = { path = "../inferlet" }
+poem = { package = "pie-poem", path = "../poem" }
+ztensor = { workspace = true }
+ztensor-compat = { workspace = true }
+tempfile = "3"
+backend-cpu = { path = "../backend-cpu" }
+shard = { path = "../shard" }
+
+[lints]
+workspace = true

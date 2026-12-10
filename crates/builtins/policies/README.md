@@ -66,11 +66,11 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-plex = { path = "<pie>/crates/plex-sdk" }
+policy = { path = "<pie>/crates/policy" }
 ```
 
 ```rust
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Deadline;
@@ -90,7 +90,7 @@ impl Policy for Deadline {
     }
 }
 
-plex::export!(Deadline);
+policy::export!(Deadline);
 ```
 
 ```sh

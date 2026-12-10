@@ -179,6 +179,8 @@ pub struct StepFire {
 #[derive(Default)]
 pub struct FrameFire {
     pub steps: Vec<StepFire>,
+    /// Scheduled pipeline wave slot (`0` for `P = 1`, `0..W` for `P > 1`).
+    pub wave_slot: u32,
 }
 
 impl FrameFire {

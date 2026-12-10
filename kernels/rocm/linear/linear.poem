@@ -1,0 +1,1533 @@
+# ROCm Linear Kernel Manifest (`kernels/rocm/linear/linear.poem`).
+# Composes hipBLASLt (`blas_gemm`) + hiprtc epilogues and macro LoRA / MoE kernels.
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
+
+W = 64
+
+def _norm(p, x, wname, plus_one):
+    w = p.weight(wname, [W])
+    eps = p.any_f32()
+    if plus_one:
+        return rmsnorm_plus_one(x, w, eps)
+    return rmsnorm(x, w, eps)
+
+def _pat_residual_add_rmsnorm_matmul(plus_one):
+    def trace(p):
+        p.free("value")
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+        z = ops.linear.matmul(out, p.weight("w", [W, W]))
+        p.export("z", z)
+    return trace
+
+def _pat_residual_add_rmsnorm_mlp(plus_one, act = None):
+    act = act if act != None else gating.swiglu()
+    def trace(p):
+        p.free("value")
+        p.free("width")
+        p.free("widths")
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+        packed = ops.linear.matmul(out, p.weight("gate_up", [2 * W, W]))
+        p.name("packed", packed)
+        h = glu(packed, act, W, None, None, None)
+        p.name("h", h)
+        z = ops.linear.matmul(h, p.weight("down", [W, W]))
+        p.export("z", z)
+    return trace
+
+def _pat_rmsnorm_residual_add_rmsnorm_mlp(plus_one, act):
+    def trace(p):
+        p.free("value")
+        p.free("width")
+        p.free("widths")
+        t = rmsnorm(p.rows("x", W), p.weight("pre_weight", [W]), 1e-5)
+        p.export("t", t)
+        y_out = residual_add(t, p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+        packed = ops.linear.matmul(out, p.weight("gate_up", [2 * W, W]))
+        p.name("packed", packed)
+        h = glu(packed, act, W, None, None, None)
+        p.name("h", h)
+        z = ops.linear.matmul(h, p.weight("down", [W, W]))
+        p.export("z", z)
+    return trace
+
+def _pat_matmul_swiglu_matmul(p):
+    p.free("width")
+    p.free("widths")
+    packed = ops.linear.matmul(p.rows("act", W), p.weight("gate_up", [2 * W, W]))
+    p.name("packed", packed)
+    h = glu(packed, gating.swiglu(), W, None, None, None)
+    p.name("h", h)
+    y = ops.linear.matmul(h, p.weight("down", [W, W]))
+    p.export("y", y)
+
+def _pat_matmul_glu(act):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        packed = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
+        p.name("packed", packed)
+        y = glu(packed, act, W, None, None, None)
+        p.export("y", y)
+    return trace
+
+def _pat_matmul_softcap(p):
+    y = ops.linear.lm_head(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    scaled = ops.elemwise.scale(p.f32("inv_cap"), y)
+    p.name("scaled", scaled)
+    t = ops.elemwise.tanh(scaled)
+    p.name("tanh", t)
+    y_out = ops.elemwise.scale(p.f32("cap"), t)
+    p.export("y_out", y_out)
+
+def _pat_matmul_bias(p):
+    y = ops.linear.matmul(p.rows("act", W), p.weight("w", [W, W]))
+    p.name("y", y)
+    y_out = add_bias(p.weight("bias", [W]), y)
+    p.export("y_out", y_out)
+
+def _pat_lora_shrink_expand(scaled, residual, flip_add):
+    def trace(p):
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        bank_a = p.adapter_weight("bank_a", [W, W])
+        bank_b = p.adapter_weight("bank_b", [W, W])
+        h = ops.linear.matmul(x, bank_a)
+        p.name("h", h)
+        delta = ops.linear.matmul(h, bank_b)
+        p.name("delta", delta)
+        if scaled:
+            delta = ops.elemwise.scale(p.f32("scaling"), delta)
+            p.name("scaled", delta)
+        if residual:
+            y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)
+        else:
+            y_out = ops.elemwise.add(y, delta) if flip_add else ops.elemwise.add(delta, y)
+        p.export("y_out", y_out)
+    return trace
+
+def _pat_moe_bias_sum(p):
+    p.free("vocab")
+    x = p.rows("x", W)
+    bias = p.weight("bias", [W, W])
+    routes = p.tensor("routes", ["tokens", W], dtype.i32)
+    weights = p.tensor("weights", ["tokens", W], dtype.f32)
+    p.export("y", moe_bias_sum(x, bias, routes, weights))
+
+pattern_def(
+    symbol = "fused.matmul_bias",
+    patterns = [_pat_matmul_bias],
+    ins = ["act", "w", "bias"],
+    outs = ["y_out"],
+    attrs = ["quant"],
+    priority = 440,
+)
+
+pattern_def(
+    symbol = "fused.matmul_glu",
+    form = "geglu_tanh",
+    patterns = [_pat_matmul_glu(gating.geglu_tanh())],
+    ins = ["act", "w"],
+    outs = ["y"],
+    priority = 590,
+)
+
+pattern_def(
+    symbol = "fused.matmul_softcap",
+    patterns = [_pat_matmul_softcap],
+    ins = ["act", "w"],
+    outs = ["y_out"],
+    attrs = ["cap", "quant"],
+    priority = 540,
+)
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm_matmul",
+    patterns = [_pat_residual_add_rmsnorm_matmul(False), _pat_residual_add_rmsnorm_matmul(True)],
+    ins = ["x", "y", "weight", "w", "in_s", "sc"],
+    outs = ["y_out", "out", "z"],
+    attrs = ["plus_one", "eps", "quant"],
+    priority = 390,
+)
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
+    # Alts 2 and 3 gate by GEGLU (Gemma's MLP); `act` names the gating.
+    # The symbol keeps its swiglu name for this PR (a rename touches every
+    # backend's manifest).
+    patterns = [
+        _pat_residual_add_rmsnorm_mlp(False),
+        _pat_residual_add_rmsnorm_mlp(True),
+        _pat_residual_add_rmsnorm_mlp(False, gating.geglu_tanh()),
+        _pat_residual_add_rmsnorm_mlp(True, gating.geglu_tanh()),
+    ],
+    ins = ["x", "y", "weight", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["y_out", "out", "z"],
+    attrs = ["plus_one", "eps", "intermediate", "gu_quant", "dn_quant", "act"],
+    priority = 610,
+)
+
+pattern_def(
+    symbol = "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
+    patterns = [
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(False, gating.swiglu()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(True, gating.swiglu()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(False, gating.geglu_tanh()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(True, gating.geglu_tanh()),
+    ],
+    ins = ["x", "y", "pre_weight", "weight", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["t", "y_out", "out", "z"],
+    attrs = ["pre_eps", "plus_one", "eps", "intermediate", "gu_quant", "dn_quant", "act"],
+    priority = 615,
+)
+
+pattern_def(
+    symbol = "fused.matmul_swiglu_matmul",
+    patterns = [_pat_matmul_swiglu_matmul],
+    ins = ["act", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["y"],
+    attrs = ["intermediate", "gu_quant", "dn_quant"],
+    priority = 600,
+)
+
+pattern_def(
+    symbol = "fused.lora_shrink_expand",
+    patterns = [
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = True),
+    ],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    priority = 620,
+)
+
+pattern_def(
+    symbol = "fused.moe_bias_sum",
+    patterns = [_pat_moe_bias_sum],
+    ins = ["x", "bias", "routes", "weights"],
+    outs = ["y"],
+    priority = 50,
+)
+
+def _hip_block(width):
+    return 64 if width <= 64 else (128 if width <= 128 else 256)
+
+def _rocm_matmul_bias_bf16(call, dev):
+    if call.attr("quant") != None or not call.has("w") or call.dtype("w") != dtype.bf16:
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    n = call.cols("y_out")
+    bias_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        launch(
+            source = "rocm/elemwise/elemwise_k2.hip",
+            entry = "pie_add_bias_bf16",
+            grid = [m, 1, 1],
+            block = [_hip_block(n), 1, 1],
+            args = [OUT("y_out"), IN("bias", offset = False), OUT("y_out"), WINDOW, LIVE_ROWS, n, bias_f32],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_bias",
+    target = "rocm",
+    stage = "post_chain",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_bias_bf16)],
+)
+
+# A decode product (one to four rows) on the skinny kernel with its epilogue
+# in the store: `epi` 2 (GEGLU over a packed [gate | up] bank of 2N rows) or
+# 3 (softcap), as `kernels_rocm/linear/gemv.rs` `skinny` launched them on
+# main. None past four rows, a ragged K or rows the LDS cannot stage, where
+# the caller's own plan (hipBLASLt plus its epilogue) stands.
+# Five to eight rows on the whole-product kernel (`pie_skinny4_bf16`), as
+# `kernels_rocm/linear/gemv.rs` `skinny_plan` walks them past
+# `gemm_skinny_quad_from` on a bank of at least 8192 rows: the activation
+# staged in LDS where it fits (one block of twelve wavefronts a CU), else
+# read from L2 (two blocks of eight). A long K splits its tiles across two
+# wavefronts. None for a short bank or a ragged K.
+_ROCM_QUAD_MIN_ROWS = 8192
+_ROCM_QUAD_SPLIT_K = 12288
+_ROCM_SKINNY_LDS = 65536
+
+# `io` names the operands ([weight, activation, output, activation windowed,
+# output windowed]; the call's `w`, `act` and `out` by default), `glu`
+# whether the store gates a packed bank (GEGLU's epilogue by default).
+def _rocm_skinny4_epi(call, dev, epi, out, n, cap, m, k, io = None, glu = None):
+    if glu == None:
+        glu = epi == 2
+    if io == None:
+        io = [IN("w", offset = False), IN("act"), OUT(out), 1, 1]
+    rows = 2 * n if glu else n
+    if k <= 0 or n <= 0 or k % 8 != 0 or rows < _ROCM_QUAD_MIN_ROWS:
+        return None
+    cus = max(dev.sm_count, 1)
+    ks = 2 if k >= _ROCM_QUAD_SPLIT_K else 1
+    staged = m * (k // 8 + 1) * 16
+    groups = 2 if glu else 1
+    red = 12 * ((m + 3) // 4) * groups * 64 if ks > 1 else 0
+    if staged + red <= _ROCM_SKINNY_LDS:
+        g, unrl, waves, grid, act_g, smem = 1, (2 if glu else 4), 12, cus, False, staged + red
+    else:
+        g, unrl, waves, grid, act_g = (2 if glu else 4), (1 if glu else 2), 8, 2 * cus, True
+        smem = 8 * ((m + 3) // 4) * (2 * g if glu else g) * 64 if ks > 1 else 0
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny4_bf16<{}, {}, {}, {}, {}, {}>".format(
+            m, g, unrl, epi, "true" if act_g else "false", ks
+        ),
+        grid = [grid, 1, 1],
+        block = [64, waves, 1],
+        shared_mem_bytes = smem,
+        args = io[:3] + [WINDOW, LIVE_ROWS, n, k, waves, cap] + io[3:],
+    )
+
+def _rocm_skinny_epi(call, dev, epi, out, n, cap):
+    m = call.bucket_rows
+    k = call.cols("act")
+    if m > 4 and m <= 8:
+        return _rocm_skinny4_epi(call, dev, epi, out, n, cap, m, k)
+    if m <= 0 or m > 4 or k <= 0 or n <= 0 or k % 8 != 0 or k > 8192:
+        return None
+    glu = epi == 2
+    cus = max(dev.sm_count, 1)
+    yt, unrl, waves, block_waves, grid, act_global = _rocm_skinny_plan(m, 2 * n if glu else n, k, glu, cus)
+    if act_global:
+        return None
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, {}, false>".format(m, yt, unrl, epi),
+        grid = [grid, 1, 1],
+        block = [64, block_waves, 1],
+        shared_mem_bytes = m * k * 2,
+        args = [
+            IN("w", offset = False),
+            IN("act"),
+            OUT(out),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            k,
+            min(waves, block_waves),
+            cap,
+            1,
+            1,
+        ],
+    )
+
+def _rocm_matmul_geglu_bf16(call, dev):
+    if call.attr("quant") != None or not call.has("w") or call.dtype("w") != dtype.bf16:
+        return None
+    return _rocm_skinny_epi(call, dev, 2, "y", call.cols("y"), 0.0)
+
+kernel(
+    "fused.matmul_glu",
+    target = "rocm",
+    form = "geglu_tanh",
+    stage = "pre",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_geglu_bf16)],
+)
+
+def _rocm_matmul_softcap_bf16(call, dev):
+    if call.attr("quant") != None or not call.has("w") or call.dtype("w") != dtype.bf16:
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    n = call.cols("y_out")
+    cap = call.attr("cap", 30.0)
+    if call.dtype("y_out") == dtype.bf16:
+        skinny = _rocm_skinny_epi(call, dev, 3, "y_out", n, cap)
+        if skinny != None:
+            return skinny
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        launch(
+            source = "rocm/elemwise/elemwise_k2.hip",
+            entry = "pie_softcap_bf16",
+            grid = [m, 1, 1],
+            block = [_hip_block(n), 1, 1],
+            args = [OUT("y_out"), OUT("y_out"), WINDOW, LIVE_ROWS, n, cap],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_softcap",
+    target = "rocm",
+    stage = "post_chain",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_softcap_bf16)],
+)
+
+def _rocm_lora_add_bf16(call, dev):
+    w = call.cols("base_y")
+    if w <= 0:
+        return None
+    return launch(
+        source = "moe_k3.hip",
+        entry = "pie_lora_add_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_hip_block(w), 1, 1],
+        args = [IN("base_y"), IN("lora_y"), OUT("out"), WINDOW, LIVE_ROWS, w, call.attr("scale", 1.0)],
+    )
+
+kernel(
+    "linear.lora",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"base_y.dtype": dtype.bf16}, configure = _rocm_lora_add_bf16)],
+)
+
+def _rocm_moe_combine_bf16(call, dev):
+    w = call.cols("routed")
+    top_k = call.attr("top_k", 2)
+    if w <= 0 or top_k <= 0:
+        return None
+    return launch(
+        source = "moe_k3.hip",
+        entry = "pie_moe_combine_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_hip_block(w), 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("out"), WINDOW, LIVE_ROWS, w, top_k],
+    )
+
+kernel(
+    "linear.moe_mega",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _rocm_moe_combine_bf16)],
+)
+
+# ---------------------------------------------------------------------------
+# ROCm Decode Skinny GEMV Fusion (`gemv.hip`: `pie_skinny_norm_bf16` /
+# `pie_skinny_bf16`). Mirrors `kernels_rocm/linear/gemv.rs` `skinny_plan` so
+# decode folds residual_add + rmsnorm into the GEMV prologue and SwiGLU into
+# the gate_up epilogue, declining cleanly at prefill (`m > 4` / `m > 8`) or
+# quantized weights so the laminar cover tree descends to hipBLASLt.
+# ---------------------------------------------------------------------------
+
+def _rocm_skinny_plan(m, rows, k, swiglu, cus):
+    n = rows // 2 if swiglu else rows
+    act_global = (m * k * 2) > 65536
+    k_rounds = max(1, (k // 8 + 63) // 64)
+    if m <= 2 and (not swiglu) and (not act_global) and rows < 65536:
+        return (1, min(4, k_rounds), 12, 12, cus, False)
+    per_round = cus * 4
+    yt_want = (n + per_round - 1) // per_round
+    if yt_want <= 1:
+        yt, unrl = 1, 4
+    elif yt_want <= 8:
+        yt, unrl = 2, 2
+    else:
+        yt, unrl = 4, 1
+    unrl = min(unrl, k_rounds)
+    if m > 4:
+        yt = min(yt, 2)
+        unrl = 1
+    if swiglu:
+        yt = min(yt, 2)
+        unrl = min(unrl, 2)
+        if m > 4:
+            yt, unrl = 1, 1
+    wr = 2 * yt if swiglu else yt
+    for _ in range(8):
+        if 4 * (m * wr + (wr + m) * unrl) <= 112:
+            break
+        if unrl > 1:
+            unrl = unrl - 1
+        elif yt > 1:
+            yt = yt // 2
+            wr = 2 * yt if swiglu else yt
+        else:
+            break
+    target = (n + cus * 16 * yt - 1) // (cus * 16 * yt)
+    waves = 16
+    for w in range(1, 17):
+        if (n + cus * w * yt - 1) // (cus * w * yt) == target:
+            waves = w
+            break
+    return (yt, unrl, waves, 16, cus, act_global)
+
+# The turned kernel (`skinnyt_bf16` via `pie_skinnyt_bf16`) for decode rungs
+# past the skinny norm's four rows. Mirrors `kernels_rocm/linear/gemv.rs`
+# `turn_plan` / `turn_fits` / `skinnyt_norm_covers` and `dense.rs` `route`
+# (`gemm.turn_until` 16 on gfx94; banks under `gemm.skinny_batch_min_n`).
+# `fold_pays`: the norm folds where every block's redundant reads of the
+# rows, at the device's measured cached read rate (`dev.cached_gbps`), stay
+# under one launch (`dev.launch_ns`); unmeasured, MI300X's figures stand in.
+_ROCM_TURN_WAVE_LDS = 8192
+_ROCM_TURN_UNTIL = 16
+_ROCM_FALLBACK_LAUNCH_NS = 1536
+_ROCM_FALLBACK_CACHED_GBPS = 32937.0
+
+def _rocm_fold_pays(m, k, grid, dev):
+    launch_ns = dev.launch_ns if dev.launch_ns != None else _ROCM_FALLBACK_LAUNCH_NS
+    gbps = dev.cached_gbps if dev.cached_gbps != None else _ROCM_FALLBACK_CACHED_GBPS
+    if launch_ns <= 0 or gbps <= 0:
+        return False
+    return grid * (2 * m + 1) * k * 2 < launch_ns * gbps
+
+def _rocm_turn_plan(m, rows, k, cus):
+    if m < 1 or m > 32 or k <= 0 or k % 256 != 0 or k > 2048 or rows <= 0:
+        return None
+    slices = k // 256
+    ks = min(slices, 8 if m > 16 else 4)
+    r = (slices + ks - 1) // ks
+    resident = cus * (65536 // (ks * _ROCM_TURN_WAVE_LDS))
+    return (ks, r, min((rows + 15) // 16, resident))
+
+def _rocm_turn_norm_plan(m, rows, k, cus, dev):
+    if m < 5 or m > _ROCM_TURN_UNTIL or k // 8 > 1024:
+        return None
+    tp = _rocm_turn_plan(m, rows, k, cus)
+    if tp == None:
+        return None
+    ks, r, grid = tp
+    if m * (k * 2 + 32) > ks * _ROCM_TURN_WAVE_LDS:
+        return None
+    if not _rocm_fold_pays(m, k, grid, dev):
+        return None
+    return tp
+
+def _rocm_turn_norm_launch(m, rows, n, k, dev, epi, w, out, out_uses_win, eps, plus_one):
+    tp = _rocm_turn_norm_plan(m, rows, k, max(dev.sm_count, 1), dev)
+    if tp == None:
+        return None
+    ks, r, grid = tp
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinnyt_bf16<{}, {}, {}, {}, true>".format(m, r, ks, epi),
+        grid = [grid, 1, 1],
+        block = [64, ks, 1],
+        shared_mem_bytes = 0,
+        args = [
+            IN(w, offset = False),
+            IN("x"),
+            IN("x"),
+            IN("y"),
+            IN("weight", offset = False),
+            OUT("y_out"),
+            OUT("out"),
+            out,
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            k,
+            0.0,
+            eps,
+            plus_one,
+            1,
+            out_uses_win,
+        ],
+    )
+
+def _rocm_residual_add_rmsnorm_matmul_bf16(call, dev):
+    if call.attr("quant") != None:
+        return None
+    if (
+        not call.has("y")
+        or not call.has("weight")
+        or not call.has("w")
+        or call.dtype("y") != dtype.bf16
+        or call.dtype("weight") != dtype.bf16
+        or call.dtype("w") != dtype.bf16
+    ):
+        return None
+    m = call.bucket_rows
+    k = call.cols("x")
+    n = call.cols("z")
+    if m > 4 and n > 0 and n < 65536:
+        eps = call.attr("eps", 1e-5)
+        plus_one = 1 if call.attr("plus_one", False) else 0
+        return _rocm_turn_norm_launch(m, n, n, k, dev, 0, "w", OUT("z"), 1, eps, plus_one)
+    if m <= 0 or m > 4 or k <= 0 or n <= 0 or k % 8 != 0 or k > 8192:
+        return None
+    # Staged rows + per-row partial sums (`4 * 4 = 16 B/row`) must fit in 64 KiB LDS.
+    if m * k * 2 + m * 16 > 65536:
+        return None
+    cus = max(dev.sm_count, 1)
+    yt, unrl, waves, block_waves, grid, act_global = _rocm_skinny_plan(m, n, k, False, cus)
+    if act_global:
+        return None
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_norm_bf16<{}, {}, {}, 0>".format(m, yt, unrl),
+        grid = [grid, 1, 1],
+        block = [64, block_waves, 1],
+        shared_mem_bytes = m * k * 2,
+        args = [
+            IN("w", offset = False),
+            IN("x"),
+            IN("y"),
+            IN("weight", offset = False),
+            OUT("y_out"),
+            OUT("out"),
+            OUT("z"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            k,
+            min(waves, block_waves),
+            eps,
+            plus_one,
+            1,
+        ],
+    )
+
+kernel(
+    "fused.residual_add_rmsnorm_matmul",
+    target = "rocm",
+    stage = "pre",
+    forbids_aliasing = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_matmul_bf16)],
+)
+
+# Past four rows: the gate_up pass on the turned kernel (norm prologue and
+# SwiGLU epilogue, as `dense.rs` `act_x_wt_swiglu_normed` routes it), the
+# down pass on the skinny kernel as `_rocm_matmul_swiglu_matmul_bf16`'s.
+def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
+    if m > 2 and m * inter * 2 > 65536 and n < 8192:
+        return None
+    cus = max(dev.sm_count, 1)
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    pass1 = _rocm_turn_norm_launch(m, 2 * inter, inter, k, dev, _rocm_mlp_epi(call), "gate_up", SCRATCH, 0, eps, plus_one)
+    if pass1 == None:
+        return None
+    down = blas_gemm("SCRATCH", "down", "z", m, n, inter)
+    return plan(passes = [pass1, down], scratch_bytes = m * inter * 2)
+
+# The down pass of a normed MLP past four rows: the gated rows from scratch
+# on the skinny kernel, the output windowed.
+def _rocm_mlp_down(m, n, inter, cus):
+    yt, unrl, waves, bw, grid, act_g = _rocm_skinny_plan(m, n, inter, False, cus)
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt, unrl, "true" if act_g else "false"),
+        grid = [grid, 1, 1],
+        block = [64, bw, 1],
+        shared_mem_bytes = 0 if act_g else (m * inter * 2),
+        args = [
+            IN("down", offset = False),
+            SCRATCH,
+            OUT("z"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            inter,
+            min(waves, bw),
+            0.0,
+            0,
+            1,
+        ],
+    )
+
+# Five to eight rows the turned kernel declines (a K past 2048): the gate_up
+# on the whole-product skinny, the residual add and RMSNorm staging its rows
+# and the gating in its store (main's gemv.rs quad route for Gemma 4's
+# GEGLU), into scratch; the down pass on hipBLASLt or the skinny kernel.
+# Under `pre` (the post-norm residual's sublayer norm ahead of the residual
+# add) the rows norm first, a block each, into scratch past the gated rows:
+# staged in every block of the product, the two norms' reductions held its
+# weight stream back longer than the separate pass takes.
+def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
+    if k <= 0 or k % 8 != 0 or k // 8 > 1024 or 2 * inter < _ROCM_QUAD_MIN_ROWS:
+        return None
+    cus = max(dev.sm_count, 1)
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    gated = m * inter * 2
+    if pre:
+        packs = k // 8
+        block = 64
+        for _ in range(3):
+            if block < packs:
+                block = block * 2
+        ppt = (packs + block - 1) // block
+        if ppt > 4:
+            return None
+        norm = launch(
+            source = "gemv.hip",
+            entry = "::pie::linear::pie_prenorm_rows_bf16<{}, {}>".format(block, ppt),
+            grid = [m, 1, 1],
+            block = [block, 1, 1],
+            args = [
+                IN("x"),
+                IN("y"),
+                IN("pre_weight", offset = False),
+                IN("weight", offset = False),
+                OUT("t"),
+                OUT("y_out"),
+                OUT("out"),
+                SCRATCH_AT(gated),
+                WINDOW,
+                LIVE_ROWS,
+                k,
+                call.attr("pre_eps", 1e-5),
+                0,
+                eps,
+                plus_one,
+            ],
+        )
+        io = [IN("gate_up", offset = False), SCRATCH_AT(gated), SCRATCH, 0, 0]
+        gate_up = _rocm_skinny4_epi(call, dev, epi, None, inter, 0.0, m, k, io = io, glu = True)
+        if gate_up == None:
+            return None
+        passes = [norm, gate_up]
+        scratch = gated + m * k * 2
+    else:
+        ks = 2 if k >= _ROCM_QUAD_SPLIT_K else 1
+        red = 12 * ((m + 3) // 4) * 2 * 64 if ks > 1 else 0
+        smem = m * (k // 8 + 1) * 16 + max(red, m * 16)
+        if smem > _ROCM_SKINNY_LDS:
+            return None
+        passes = [launch(
+            source = "gemv.hip",
+            entry = "::pie::linear::pie_skinny4_norm_bf16<{}, 1, 2, {}, {}>".format(m, epi, ks),
+            grid = [cus, 1, 1],
+            block = [64, 12, 1],
+            shared_mem_bytes = smem,
+            args = [
+                IN("gate_up", offset = False),
+                IN("x"),
+                IN("y"),
+                IN("weight", offset = False),
+                OUT("y_out"),
+                OUT("out"),
+                SCRATCH,
+                WINDOW,
+                LIVE_ROWS,
+                inter,
+                k,
+                12,
+                eps,
+                plus_one,
+                0,
+            ],
+        )]
+        scratch = gated
+    # A short bank over a gated row past the LDS reads it from L2 on the
+    # skinny kernel, where hipBLASLt (main's route there) runs it faster.
+    if gated > _ROCM_SKINNY_LDS and n < _ROCM_QUAD_MIN_ROWS:
+        down = blas_gemm("SCRATCH", "down", "z", m, n, inter)
+    else:
+        down = _rocm_mlp_down(m, n, inter, cus)
+    return plan(passes = passes + [down], scratch_bytes = scratch)
+
+# The gate_up pass's epilogue for the MLP's gating (`act`, the patterns'
+# alts): SwiGLU 1, GEGLU (tanh) 2; any other gating declines.
+def _rocm_mlp_epi(call):
+    act = call.attr("act", "swiglu")
+    if act == "swiglu":
+        return 1
+    if act == "geglu_tanh":
+        return 2
+    return None
+
+def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
+    epi = _rocm_mlp_epi(call)
+    if epi == None:
+        return None
+    if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
+        return None
+    if (
+        not call.has("y")
+        or not call.has("weight")
+        or not call.has("gate_up")
+        or not call.has("down")
+        or call.dtype("y") != dtype.bf16
+        or call.dtype("weight") != dtype.bf16
+        or call.dtype("gate_up") != dtype.bf16
+        or call.dtype("down") != dtype.bf16
+    ):
+        return None
+    m = call.bucket_rows
+    k = call.cols("x")
+    inter = call.attr("intermediate", 0)
+    n = call.cols("z")
+    if m > 4 and m <= 8 and inter > 0 and n > 0 and inter % 8 == 0 and 2 * inter < 65536:
+        turned = _rocm_turned_norm_mlp(call, dev, m, k, inter, n)
+        if turned != None:
+            return turned
+        return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi)
+    return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi)
+
+# One to four rows of a normed MLP: the gate_up on the skinny kernel, the
+# residual add and RMSNorm (under `pre`, the sublayer norm ahead of them too)
+# staging its rows and the gating in its store, into scratch; the down pass
+# on the skinny kernel.
+def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
+    if m <= 0 or m > 4 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0 or k > 8192:
+        return None
+    if m * k * 2 + m * 16 > 65536:
+        return None
+    if m > 2 and m * inter * 2 > 65536 and n < 8192:
+        return None
+    cus = max(dev.sm_count, 1)
+    yt1, unrl1, waves1, bw1, grid1, act_g1 = _rocm_skinny_plan(m, 2 * inter, k, True, cus)
+    if act_g1:
+        return None
+    yt2, unrl2, waves2, bw2, grid2, act_g2 = _rocm_skinny_plan(m, n, inter, False, cus)
+    act_g2_str = "true" if act_g2 else "false"
+    smem2 = 0 if act_g2 else (m * inter * 2)
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    if pre:
+        name = "pie_skinny_prenorm_bf16"
+        rows = [IN("x"), IN("y"), IN("pre_weight", offset = False), IN("weight", offset = False), OUT("t")]
+        norm = [call.attr("pre_eps", 1e-5), 0, eps, plus_one]
+    else:
+        name = "pie_skinny_norm_bf16"
+        rows = [IN("x"), IN("y"), IN("weight", offset = False)]
+        norm = [eps, plus_one]
+    pass1 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::{}<{}, {}, {}, {}>".format(name, m, yt1, unrl1, epi),
+        grid = [grid1, 1, 1],
+        block = [64, bw1, 1],
+        shared_mem_bytes = m * k * 2,
+        args = [IN("gate_up", offset = False)] + rows + [OUT("y_out"), OUT("out"), SCRATCH, WINDOW, LIVE_ROWS, inter, k, min(waves1, bw1)] + norm + [0],
+    )
+    pass2 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt2, unrl2, act_g2_str),
+        grid = [grid2, 1, 1],
+        block = [64, bw2, 1],
+        shared_mem_bytes = smem2,
+        args = [
+            IN("down", offset = False),
+            SCRATCH,
+            OUT("z"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            inter,
+            min(waves2, bw2),
+            0.0,
+            0,
+            1,
+        ],
+    )
+    return plan(passes = [pass1, pass2], scratch_bytes = m * inter * 2)
+
+kernel(
+    "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
+    target = "rocm",
+    stage = "pre",
+    forbids_aliasing = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_mlp_bf16)],
+)
+
+# An MLP behind a post-norm residual (Gemma's): up to four rows, and five to
+# eight the turned kernel declines, stage the sublayer norm, residual add and
+# MLP norm in the skinny gate_up. Elsewhere it declines to the residual's own
+# cover and the normed MLP's.
+def _rocm_rmsnorm_residual_add_rmsnorm_mlp_bf16(call, dev):
+    epi = _rocm_mlp_epi(call)
+    if epi == None:
+        return None
+    if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
+        return None
+    for slot in ["y", "pre_weight", "weight", "gate_up", "down"]:
+        if not call.has(slot) or call.dtype(slot) != dtype.bf16:
+            return None
+    m = call.bucket_rows
+    k = call.cols("x")
+    inter = call.attr("intermediate", 0)
+    n = call.cols("z")
+    if m <= 4:
+        return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+    if m > 8 or inter <= 0 or n <= 0 or inter % 8 != 0 or 2 * inter >= 65536:
+        return None
+    if _rocm_turned_norm_mlp(call, dev, m, k, inter, n) != None:
+        return None
+    return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+
+kernel(
+    "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
+    target = "rocm",
+    stage = "pre",
+    forbids_aliasing = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_rmsnorm_residual_add_rmsnorm_mlp_bf16)],
+)
+
+def _rocm_matmul_swiglu_matmul_bf16(call, dev):
+    if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
+        return None
+    if (
+        not call.has("gate_up")
+        or not call.has("down")
+        or call.dtype("gate_up") != dtype.bf16
+        or call.dtype("down") != dtype.bf16
+    ):
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    inter = call.attr("intermediate", 0)
+    n = call.cols("y")
+    if m <= 0 or m > 8 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0:
+        return None
+    if m > 2 and m * k * 2 > 65536 and 2 * inter < 8192:
+        return None
+    if m > 2 and m * inter * 2 > 65536 and n < 8192:
+        return None
+    cus = max(dev.sm_count, 1)
+    yt1, unrl1, waves1, bw1, grid1, act_g1 = _rocm_skinny_plan(m, 2 * inter, k, True, cus)
+    yt2, unrl2, waves2, bw2, grid2, act_g2 = _rocm_skinny_plan(m, n, inter, False, cus)
+    act_g1_str = "true" if act_g1 else "false"
+    act_g2_str = "true" if act_g2 else "false"
+    smem1 = 0 if act_g1 else (m * k * 2)
+    smem2 = 0 if act_g2 else (m * inter * 2)
+    pass1 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 1, {}>".format(m, yt1, unrl1, act_g1_str),
+        grid = [grid1, 1, 1],
+        block = [64, bw1, 1],
+        shared_mem_bytes = smem1,
+        args = [
+            IN("gate_up", offset = False),
+            IN("act"),
+            SCRATCH,
+            WINDOW,
+            LIVE_ROWS,
+            inter,
+            k,
+            min(waves1, bw1),
+            0.0,
+            1,
+            0,
+        ],
+    )
+    pass2 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt2, unrl2, act_g2_str),
+        grid = [grid2, 1, 1],
+        block = [64, bw2, 1],
+        shared_mem_bytes = smem2,
+        args = [
+            IN("down", offset = False),
+            SCRATCH,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            inter,
+            min(waves2, bw2),
+            0.0,
+            0,
+            1,
+        ],
+    )
+    return plan(passes = [pass1, pass2], scratch_bytes = m * inter * 2)
+
+kernel(
+    "fused.matmul_swiglu_matmul",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_swiglu_matmul_bf16)],
+)
+
+# ---------------------------------------------------------------------------
+# Tier-1 Direct Primitives (`linear.*`)
+# ---------------------------------------------------------------------------
+
+def _bf16_f16(dt):
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    return None
+
+def _f32_bf16_f16(dt):
+    if dt == dtype.f32:
+        return "float"
+    return _bf16_f16(dt)
+
+def _is_hc_rows(n):
+    for s in range(1, 9):
+        if n == 2 * s + s * s or n == 2 * s or n == s:
+            return True
+    return False
+
+# 1. linear.matmul (dense BF16 / F32-out / LmHead via blas_gemm; F32 non-HC via lane_gemm)
+def _rocm_linear_matmul_bf16(call, dev):
+    if not call.has("act") or not call.has("w") or not call.has("y"):
+        return None
+    if call.dtype("act") != dtype.bf16 or call.dtype("w") != dtype.bf16:
+        return None
+    m = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if m <= 0 or n <= 0 or k <= 0 or call.rows("act") != m:
+        return None
+    logits = call.attr("logits", False)
+    y_dt = call.dtype("y")
+    if logits:
+        if y_dt != dtype.bf16:
+            return None
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "lm_head")])
+    if y_dt == dtype.f32:
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "f32_out")])
+    if y_dt == dtype.bf16:
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "bf16")])
+    return None
+
+def _rocm_linear_matmul_f32(call, dev):
+    if call.attr("logits", False):
+        return None
+    if not call.has("act") or not call.has("w") or not call.has("y"):
+        return None
+    act_dt = call.dtype("act")
+    w_dt = call.dtype("w")
+    y_dt = call.dtype("y")
+    ta = _f32_bf16_f16(act_dt)
+    tw = _f32_bf16_f16(w_dt)
+    ty = _f32_bf16_f16(y_dt)
+    if ta == None or tw == None or ty == None:
+        return None
+    rows = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if rows <= 0 or n <= 0 or k <= 0 or call.rows("act") < rows:
+        return None
+    w_rows = call.rows("w")
+    w_cols = call.cols("w")
+    # Leave HC projections (`m`, `2m`, `2m + m^2` f32 rows) to `hc_project`.
+    if act_dt == dtype.f32 and w_dt == dtype.f32 and y_dt == dtype.f32 and _is_hc_rows(n):
+        return None
+    if w_rows != n or w_cols != k:
+        return None
+    return launch(
+        source = "rocm/linear/lane_gemm.hip",
+        entry = "::pie::linear::lane_gemm<{}, {}, {}>".format(ta, tw, ty),
+        grid = [(n + 3) // 4, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("act", offset = False),
+            IN("w", offset = False),
+            OUT("y", offset = False),
+            i32_val(rows),
+            i32_val(n),
+            i32_val(k),
+        ],
+    )
+
+kernel(
+    "linear.matmul",
+    target = "rocm",
+    stage = "pre",
+    ins = ["act", "w"],
+    outs = ["y"],
+    attrs = ["logits", "aligned16"],
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_linear_matmul_bf16),
+        variant(when = {"act.dtype": dtype.f32}, configure = _rocm_linear_matmul_f32),
+    ],
+)
+
+# 2. linear.rel_bias
+def _rocm_linear_rel_bias(call, dev):
+    if not call.has("x") or not call.has("w") or not call.has("y"):
+        return None
+    dt = call.dtype("x")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("w") != dt or call.dtype("y") != dtype.f32:
+        return None
+    rows = call.rows("x")
+    heads = call.attr("heads", 0)
+    d_rel = call.attr("d_rel", 0)
+    extent = call.attr("extent", 0)
+    if rows <= 0 or heads <= 0 or d_rel <= 0 or extent <= 0:
+        return None
+    if call.cols("x") != heads * d_rel:
+        return None
+    w_rows = call.rows("w")
+    w_cols = call.cols("w")
+    w_ok = (w_rows == d_rel and w_cols == extent) or (extent == 1 and w_rows == 1 and w_cols == d_rel)
+    if not w_ok:
+        return None
+    if call.rows("y") != rows or call.cols("y") != heads * extent:
+        return None
+    return launch(
+        source = "rocm/linear/rel_bias.hip",
+        entry = "::pie::linear::rel_bias<{}>".format(t),
+        grid = [(extent + 255) // 256, heads, rows],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("w", offset = False),
+            OUT("y", offset = False),
+            i32_val(rows),
+            i32_val(heads),
+            i32_val(d_rel),
+            i32_val(extent),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "linear.rel_bias",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "w"],
+    outs = ["y"],
+    attrs = ["heads", "d_rel", "extent"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_linear_rel_bias),
+        variant(when = {"x.dtype": dtype.f16}, configure = _rocm_linear_rel_bias),
+    ],
+)
+
+# 3. linear.group_routes
+def _rocm_linear_group_routes(call, dev):
+    if not call.has("routes") or call.dtype("routes") != dtype.i32:
+        return None
+    rows = call.rows("routes")
+    groups = call.attr("groups", 0)
+    if rows <= 0 or groups <= 0 or call.cols("routes") != groups:
+        return None
+    if rows > 2147483647 // groups:
+        return None
+    lanes = rows * groups
+    return launch(
+        source = "rocm/linear/moe_route.hip",
+        entry = "::pie::linear::group_routes",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("routes", offset = False),
+            i32_val(rows),
+            i32_val(groups),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "linear.group_routes",
+    target = "rocm",
+    stage = "pre",
+    ins = [],
+    outs = ["routes"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"routes.dtype": dtype.i32}, configure = _rocm_linear_group_routes),
+    ],
+)
+
+# 4. linear.moe_route (all 6 score variants in moe.hip & moe_route.hip)
+def _rocm_linear_moe_route(call, dev):
+    if not call.has("logits") or not call.has("routes") or not call.has("weights"):
+        return None
+    if call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    sk = call.attr("score_kind", "")
+    experts = call.attr("experts", 0)
+    top_k = call.attr("top_k", 0)
+    rows = call.rows("logits")
+    if rows <= 0 or top_k <= 0 or call.rows("routes") != rows or call.rows("weights") != rows:
+        return None
+    logits_dt = call.dtype("logits")
+
+    if sk == "softmax" or sk == "softmax_scaled":
+        t = _bf16_f16(logits_dt)
+        if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        has_scale = call.has("scale")
+        if sk == "softmax_scaled" and not has_scale:
+            return None
+        if has_scale and call.dtype("scale") != logits_dt:
+            return None
+        scale_arg = IN("scale", offset = False) if has_scale else NULL_PTR
+        entry = (
+            "::pie::linear::moe_topk_softmax_scaled<{}>".format(t)
+            if has_scale
+            else "::pie::linear::moe_topk_softmax<{}>".format(t)
+        )
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = entry,
+            grid = [rows, 1, 1],
+            block = [64, 1, 1],
+            args = [
+                IN("logits", offset = False),
+                NULL_PTR,
+                scale_arg,
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                i32_val(experts),
+                i32_val(top_k),
+                i32_val(0),
+                WINDOW,
+            ],
+        )
+
+    if sk == "sigmoid" or sk == "sqrt_softplus":
+        t = _f32_bf16_f16(logits_dt)
+        softplus = (sk == "sqrt_softplus")
+        if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        has_bias = call.has("bias")
+        if softplus and not has_bias:
+            return None
+        if has_bias and call.dtype("bias") != dtype.f32:
+            return None
+        renorm = 1 if call.attr("renormalize", False) else 0
+        scaling = call.attr("scaling", 1.0)
+        entry = (
+            "::pie::linear::moe_topk_sqrt_softplus<{}>".format(t)
+            if softplus
+            else "::pie::linear::moe_topk_sigmoid<{}>".format(t)
+        )
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = entry,
+            grid = [rows, 1, 1],
+            block = [64, 1, 1],
+            args = [
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                i32_val(experts),
+                i32_val(top_k),
+                u32_val(renorm),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    if sk == "sigmoid_sink":
+        t = _bf16_f16(logits_dt)
+        sink = call.attr("sink", 0)
+        if t == None or experts <= 0 or sink < 0:
+            return None
+        width = experts + sink
+        fan = top_k + sink
+        if width > 512 or call.cols("logits") != width:
+            return None
+        if call.cols("routes") != fan or call.cols("weights") != fan:
+            return None
+        has_bias = call.has("bias")
+        has_scale = call.has("scale")
+        if has_bias and call.dtype("bias") != dtype.f32:
+            return None
+        if has_scale and call.dtype("scale") != dtype.f32:
+            return None
+        scaling = call.attr("scaling", 1.0)
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = "::pie::linear::moe_topk_sigmoid_sink<{}>".format(t),
+            grid = [rows, 1, 1],
+            block = [64, 1, 1],
+            args = [
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                IN("scale", offset = False) if has_scale else NULL_PTR,
+                i32_val(experts),
+                i32_val(sink),
+                i32_val(top_k),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    if sk == "hash":
+        if logits_dt != dtype.bf16 or not call.has("ids") or not call.has("table"):
+            return None
+        ids_dt = call.dtype("ids")
+        if (ids_dt != dtype.i32 and ids_dt != dtype.u32) or call.dtype("table") != dtype.i64:
+            return None
+        vocab = call.attr("vocab", 0)
+        n_experts = call.cols("logits")
+        if vocab <= 0 or n_experts <= 0 or call.rows("ids") != rows:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        renorm = 1 if call.attr("renormalize", False) else 0
+        scaling = call.attr("scaling", 1.0)
+        return launch(
+            source = "rocm/linear/moe_route.hip",
+            entry = "::pie::linear::hash_route_gather",
+            grid = [(rows + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("table", offset = False),
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                i32_val(rows),
+                i32_val(vocab),
+                i32_val(n_experts),
+                i32_val(top_k),
+                i32_val(renorm),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    return None
+
+kernel(
+    "linear.moe_route",
+    target = "rocm",
+    stage = "pre",
+    ins = ["logits", "bias", "scale", "ids", "table"],
+    outs = ["routes", "weights"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab"],
+    variants = [
+        variant(when = {"logits.dtype": dtype.bf16}, configure = _rocm_linear_moe_route),
+        variant(when = {"logits.dtype": dtype.f16}, configure = _rocm_linear_moe_route),
+        variant(when = {"logits.dtype": dtype.f32}, configure = _rocm_linear_moe_route),
+    ],
+)
+
+# 5. linear.moe_combine (moe_weighted_sum<T, VEC> & moe_sum_add<T, VEC>)
+def _rocm_linear_moe_combine(call, dev):
+    if not call.has("routed") or not call.has("y"):
+        return None
+    dt = call.dtype("routed")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    routed_rows = call.rows("routed")
+    if rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % rows != 0:
+        return None
+    if call.cols("routed") != width:
+        return None
+    top_k = routed_rows // rows
+
+    has_weights = call.has("weights")
+    has_shared = call.has("shared")
+    vec = 8 if (width % 8 == 0 and call.attr("aligned16", False)) else 1
+    threads = (width // 8) if vec == 8 else width
+    if has_weights and not has_shared:
+        if call.dtype("weights") != dtype.f32:
+            return None
+        if call.rows("weights") != rows or call.cols("weights") != top_k:
+            return None
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = "::pie::linear::moe_weighted_sum<{}, {}>".format(t, vec),
+            grid = [rows, (threads + 255) // 256, 1],
+            block = [256, 1, 1],
+            args = [
+                OUT("y", offset = False),
+                IN("routed", offset = False),
+                IN("weights", offset = False),
+                i32_val(top_k),
+                i32_val(width),
+                NULL_PTR,
+                NULL_PTR,
+                i32_val(0),
+                WINDOW,
+                NULL_PTR,
+                NULL_PTR,
+                i32_val(0),
+            ],
+        )
+
+    if has_shared and not has_weights:
+        if call.dtype("shared") != dt or call.rows("shared") != rows or call.cols("shared") != width:
+            return None
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = "::pie::linear::moe_sum_add<{}, {}>".format(t, vec),
+            grid = [rows, (threads + 255) // 256, 1],
+            block = [256, 1, 1],
+            args = [
+                OUT("y", offset = False),
+                IN("routed", offset = False),
+                IN("shared", offset = False),
+                i32_val(top_k),
+                i32_val(width),
+                WINDOW,
+            ],
+        )
+
+    return None
+
+kernel(
+    "linear.weighted_sum",
+    target = "rocm",
+    stage = "pre",
+    ins = ["routed", "weights", "shared"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _rocm_linear_moe_combine),
+        variant(when = {"routed.dtype": dtype.f16}, configure = _rocm_linear_moe_combine),
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# The routed experts' biases summed onto the activation (`fused.moe_bias_sum`,
+# gpt-oss's): y = x + sum_k weights[k] * bias[routes[k]], main's
+# `moe_bias_sum` (`moe.hip`) over the bias bank as the weight cache places it
+# (`EXPERT_TABLE`), 256 columns a block as main's `elementwise_rows`. Unfused,
+# it ran as a weighted row gather and a residual add.
+# ---------------------------------------------------------------------------
+def _rocm_moe_bias_sum(call, dev):
+    for slot in ["x", "bias", "routes", "weights", "y"]:
+        if not call.has(slot):
+            return None
+    w = call.cols("y")
+    top_k = call.cols("routes")
+    if w <= 0 or top_k <= 0 or call.cols("x") != w:
+        return None
+    if call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    if call.dtype("bias") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    return launch(
+        source = "moe.hip",
+        entry = "::pie::linear::moe_bias_sum<::pie::bf16>",
+        grid = [max(call.bucket_rows, 1), (w + 255) // 256, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("y"),
+            IN("x"),
+            IN("bias", offset = False),
+            IN("routes"),
+            IN("weights"),
+            i32_val(top_k),
+            i32_val(w),
+            WINDOW,
+            EXPERT_TABLE("bias"),
+        ],
+    )
+
+# ---------------------------------------------------------------------------
+# 6. fused.lora_shrink_expand (rocm/linear/lora.hip via dynamic pointer tables)
+# ---------------------------------------------------------------------------
+def _rocm_lora_shrink_expand(call, dev):
+    if not call.has("x") or not call.has("bank_a") or not call.has("bank_b") or not call.has("routes") or not call.has("y") or not call.has("y_out"):
+        return None
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        t = "::pie::bf16"
+        elem_bytes = 2
+    elif dt == dtype.f16:
+        t = "::pie::f16"
+        elem_bytes = 2
+    elif dt == dtype.f32:
+        t = "float"
+        elem_bytes = 4
+    else:
+        return None
+    if call.dtype("bank_a") != dt or call.dtype("bank_b") != dt or call.dtype("y") != dt or call.dtype("y_out") != dt:
+        return None
+    if call.dtype("routes") != dtype.i32:
+        return None
+    rows = call.rows("x")
+    in_w = call.cols("x")
+    out_w = call.cols("y_out")
+    if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y") != rows or call.cols("y") != out_w or call.rows("y_out") != rows or call.rows("routes") != rows:
+        return None
+    rank = call.rows("bank_a")
+    if rank <= 0 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
+        return None
+    scaling = call.attr("scaling", 1.0)
+    seg_count = call.attr("seg_count", 0)
+    seg_cap = call.attr("seg_cap", 0)
+    seg_max_rows = call.attr("seg_max_rows", 0)
+    if seg_count > 0:
+        gy = seg_max_rows if seg_max_rows > 1 else 1
+        gz = seg_cap if seg_cap > seg_count else seg_count
+        grid1 = [(rank + 255) // 256, gy, gz]
+        grid2 = [(out_w + 255) // 256, gy, gz]
+        list_arg = EXTRA_PTR
+        segs_arg = i32_val(seg_count)
+    else:
+        grid1 = [(rank + 255) // 256, rows, 1]
+        grid2 = [(out_w + 255) // 256, rows, 1]
+        list_arg = NULL_PTR
+        segs_arg = i32_val(0)
+    pass1 = launch(
+        source = "rocm/linear/lora.hip",
+        entry = "::pie::linear::lora_project<{}>".format(t),
+        grid = grid1,
+        block = [256, 1, 1],
+        args = [
+            IN("routes", offset = False),
+            IN("x", offset = False),
+            IN("bank_a", offset = False),
+            SCRATCH,
+            list_arg,
+            segs_arg,
+            i32_val(in_w),
+            i32_val(rank),
+            WINDOW,
+        ],
+    )
+    pass2 = launch(
+        source = "rocm/linear/lora.hip",
+        entry = "::pie::linear::lora_combine<{}>".format(t),
+        grid = grid2,
+        block = [256, 1, 1],
+        args = [
+            IN("routes", offset = False),
+            SCRATCH,
+            IN("bank_b", offset = False),
+            IN("y", offset = False),
+            OUT("y_out", offset = False),
+            list_arg,
+            segs_arg,
+            i32_val(rank),
+            i32_val(out_w),
+            f32_val(scaling),
+            WINDOW,
+        ],
+    )
+    return plan(passes = [pass1, pass2], scratch_bytes = rows * rank * elem_bytes)
+
+kernel(
+    "fused.lora_shrink_expand",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling", "seg_count", "seg_cap", "seg_max_rows"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f16}, configure = _rocm_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f32}, configure = _rocm_lora_shrink_expand),
+    ],
+)
+
+kernel(
+    "fused.moe_bias_sum",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_moe_bias_sum)],
+)

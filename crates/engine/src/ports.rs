@@ -172,6 +172,17 @@ impl LanePorts<'_> {
         u32::try_from(self.rows.end.saturating_sub(self.rows.start)).unwrap_or(u32::MAX)
     }
 
+    /// The lane's `embed_tokens` ids, as many as its own rows say.
+    pub fn tokens(&self) -> Result<&[u32]> {
+        let source = self.source;
+        let Some(tokens) = &self.envelope.tokens else {
+            return Err(PortError(format!(
+                "lane {source}'s program binds no `embed_tokens` port"
+            )));
+        };
+        self.slice(tokens, "embed_tokens")
+    }
+
     pub fn tokens_for(&self, rows: usize) -> Result<&[u32]> {
         let source = self.source;
         let Some(tokens) = &self.envelope.tokens else {

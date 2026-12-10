@@ -1,0 +1,574 @@
+# Synthetic toy-width Qwen 3.8 Flash Next micro fixture for engine tests
+# (gated delta-net, block-sparse attention indexer, routed MoE, hyper-connected
+# streams, and per-layer n-gram embedding), listing no serving deployment.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
+load("//lib/hyper.poem", "hc_expand", "hc_inject", "hc_mix")
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
+load("//lib/reads.poem", "squeezed")
+load("//lib/rope.poem", "yarn")
+load("//lib/ssm.poem", "gdn_gates")
+load("//pie/codec.poem", read_fused = "fused")
+
+TEMPLATE = template(
+    "chatml",
+    thinking = True,
+    preserve_thinking = True,
+    reasoning_effort = True,
+    tools = True,
+    xml_tools = True,
+    generation_suffix = "<think>\n",
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
+TOKENIZER = tokenizer(
+    markers = [["<|im_end|>", "<|endoftext|>"]],
+    pinned = {
+        "<|audio_start|>": 248070,
+        "<|audio_end|>": 248071,
+        "<tts_pad>": 248072,
+        "<tts_text_bos>": 248073,
+        "<tts_text_eod>": 248074,
+        "<tts_text_bos_single>": 248075,
+        "<|audio_pad|>": 248076,
+    },
+    parts = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]},
+)
+
+SPECS = [
+    spec(
+        "qwen38-flash-next-micro",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        layers = 4,
+        vocab = 256,
+        schema = [],
+        hidden = 64,
+        attn_every = 2,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        rotary_dim = 16,
+        theta = 10000000.0,
+        yarn_native = 262144,
+        k_heads = 2,
+        v_heads = 4,
+        k_dim = 16,
+        v_dim = 16,
+        conv_kernel = 4,
+        streams = 4,
+        lowrank = 16,
+        experts = 8,
+        top_k = 2,
+        inter = 32,
+        shared_inter = 32,
+        ple_layer = 2,
+        ple_heads_per_ngram = 2,
+        ple_ngram = 3,
+        ple_base_vocab = 1000,
+        ple_divisible_by = 128,
+        ple_split_parts = 128,
+        ple_seed = 1234,
+        ple_conv_kernel = 4,
+        index_heads = 2,
+        index_head_dim = 16,
+        index_budget = 32,
+        index_ratio = 4,
+        eos = 3,
+        norm_eps = 1e-6,
+    ),
+]
+
+# Submodules: per-stream grouped RMSNorm, hyper-connection stream mixer,
+# block-sparse key indexer, gated attention, gated delta-net mixer, routed MoE,
+# decoder block, and per-layer n-gram embedding (PLE).
+
+def grouped_rmsnorm(width, group, eps = 1e-6):
+    """Per-group RMSNorm over a 1D `[width]` `(1 + w)` gain split into `group`-wide slices."""
+    s = struct(w = weight([width]))
+
+    def forward(s, x):
+        return rmsnorm_grouped_plus_one(x, s.w, group, eps)
+
+    return module(s, forward)
+
+def hc_mixer(c, proj, inject_dt = None):
+    """Hyper-connection stream mix-in and optional block output injection."""
+    sh = c.streams * c.hidden
+    inv_streams = f32(1.0 / f32(c.streams))
+    s = struct(
+        norm = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
+        down = linear(sh, c.lowrank, proj),
+        up = linear(c.lowrank, sh, proj),
+        inject = linear(sh, c.streams, inject_dt) if inject_dt != None else None,
+    )
+
+    def forward(s, y, fn = None):
+        normed = s.norm(y)
+        mix = s.up(ops.elemwise.silu_scaled(inv_streams, s.down(normed)))
+        x = hc_mix(mix, normed, c.streams)
+        if fn == None:
+            return x
+        return hc_inject(fn(x), s.inject(normed), c.streams, y)
+
+    return module(s, forward)
+
+def qsa_indexer(c, proj, keys):
+    """Block-sparse key indexer selecting top-k pooled key blocks."""
+    hd = c.index_head_dim
+    q_width = c.index_heads * hd
+    top_k = c.index_budget // c.index_ratio
+    s = struct(
+        qk_proj = linear(c.hidden, q_width + hd, proj),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm(hd, eps = c.norm_eps, plus_one = True),
+        keys = keys,
+    )
+
+    def forward(s, x, inputs):
+        kv_keys = inputs.kv(s.keys)
+        write_page = inputs.write_page(s.keys)
+        write_offset = inputs.write_offset(s.keys)
+        pos = inputs.positions()
+
+        q, k = ops.gather.split_cols(s.qk_proj(x), q_width)
+
+        ops.attn.index_kv_append(k, kv_keys, write_page, write_offset)
+        bpos, breq, brope = ops.attn.pool_boundary(pos, inputs.row_valid(), c.index_ratio)
+        blk = ops.attn.index_block_mean(bpos, breq, kv_keys, hd, c.index_ratio, dtype.bf16)
+        blk = s.k_norm(blk)
+        blk = ops.elemwise.rope(blk, brope, hd, c.theta, rotary.partial(c.rotary_dim))
+        ops.attn.pool_kv_append(blk, bpos, breq, kv_keys, write_page, write_offset)
+
+        q = s.q_norm(q)
+        q = ops.elemwise.rope(q, pos, hd, c.theta, rotary.partial(c.rotary_dim))
+        return ops.attn.index_topk(q, None, kv_keys, c.index_heads, hd, top_k, c.index_ratio)
+
+    return module(s, forward)
+
+def gated_attn(c, proj, kv, rope_cfg):
+    """Gated attention over `c`'s heads, its projections at `proj`, keys/values in `kv`."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, proj),
+        k_proj = linear(c.hidden, c.kv_heads * hd, proj),
+        v_proj = linear(c.hidden, c.kv_heads * hd, proj),
+        o_proj = linear(c.q_heads * hd, c.hidden, proj),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, indexer):
+        pages = inputs.kv(s.kv)
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q = s.q_norm(q)
+        k = s.k_norm(k)
+        q, k = ops.elemwise.rope(
+            q,
+            inputs.positions(),
+            hd,
+            c.theta,
+            rotary.partial(c.rotary_dim),
+            k = k,
+            scaling = rope_scaling(rope_cfg),
+        )
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(
+            q,
+            inputs,
+            s.kv,
+            c.q_heads,
+            c.kv_heads,
+            hd,
+            sm_scale,
+            mask = True,
+            selection = indexer(x, inputs),
+            ratio = c.index_ratio,
+            scores = True,
+        )
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def gdn_mixer(c, proj, ba, conv_state, delta_state):
+    """Gated delta-net mixer: its projections at `proj`, beta/alpha at `ba`."""
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
+    qkv_width = 2 * k_w + v_w
+    s = struct(
+        in_qkv = linear(c.hidden, qkv_width, proj),
+        in_z = linear(c.hidden, v_w, proj),
+        in_b = linear(c.hidden, c.v_heads, ba),
+        in_a = linear(c.hidden, c.v_heads, ba),
+        conv = causal_conv(qkv_width, c.conv_kernel),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden, proj),
+        conv_state = conv_state,
+        delta_state = delta_state,
+    )
+
+    def forward(s, x, inputs):
+        conv_st = inputs.state(s.conv_state)
+        delta_st = inputs.state(s.delta_state)
+        qkv = s.in_qkv(x)
+        z = s.in_z(x)
+        ba_out = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        qkv = s.conv(qkv, conv_st)
+        gates = gdn_gates(ba_out, s.dt_bias, s.a_log)
+        o = ops.ssm.gated_delta(qkv, z, gates, delta_st, c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        o = rmsnorm_gated(o, z, s.norm, c.v_dim, c.norm_eps, "sigmoid")
+        return s.out_proj(o)
+
+    return module(s, forward)
+
+def routed_mlp(c, experts_dt, proj, gate_dt):
+    """Routed MoE banks (`c.top_k` of `c.experts`) plus gated shared SwiGLU expert."""
+    s = struct(
+        router = linear(c.hidden, c.experts, gate_dt),
+        gate = expert_bank(c.experts, c.inter, c.hidden, experts_dt),
+        up = expert_bank(c.experts, c.inter, c.hidden, experts_dt),
+        down = expert_bank(c.experts, c.hidden, c.inter, experts_dt),
+        shared = swiglu(c.hidden, c.shared_inter, proj),
+        shared_gate = linear(c.hidden, 1, gate_dt),
+    )
+
+    def forward(s, x):
+        experts, weights = ops.linear.moe_route(
+            s.router(x),
+            c.experts,
+            c.top_k,
+            routing.softmax(),
+        )
+        gate = ops.linear.indexed_matmul(x, s.gate, experts, c.top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, experts, c.top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, experts, c.top_k), weights)
+        return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
+
+    return module(s, forward)
+
+def decoder_block(c, attn, indexer, gdn, experts_dt, proj, inject_dt, gate_dt):
+    """Hyper-connected decoder layer: attention (with indexer) or GDN, plus routed MoE."""
+    s = struct(
+        attn = attn,
+        indexer = indexer,
+        gdn = gdn,
+        attn_res = hc_mixer(c, proj, inject_dt),
+        mlp_res = hc_mixer(c, proj, inject_dt),
+        mlp = routed_mlp(c, experts_dt, proj, gate_dt),
+    )
+
+    def forward(s, y, inputs):
+        y = s.attn_res(y, lambda x: s.attn(x, inputs, s.indexer) if s.attn != None else s.gdn(x, inputs))
+        return s.mlp_res(y, s.mlp)
+
+    return module(s, forward)
+
+def ple_embedding(c, table_dt, proj):
+    """Per-layer n-gram embedding (PLE): hashed n-gram table, gated projection, and dilated conv."""
+    mask = (1 << 64) - 1
+    gamma = 0x9E3779B97F4A7C15
+
+    def splitmix64(v):
+        v = (v + gamma) & mask
+        v = ((v ^ (v >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        v = ((v ^ (v >> 27)) * 0x94D049BB133111EB) & mask
+        return v ^ (v >> 31)
+
+    def is_prime(v):
+        if v < 2:
+            return False
+        if v % 2 == 0:
+            return v == 2
+        for d in range(3, int(sqrt(v)) + 2, 2):
+            if d * d > v:
+                break
+            if v % d == 0:
+                return False
+        return True
+
+    half_bound = max((((1 << 63) - 1) // max(c.vocab, 1)) // 2, 1)
+    mults = [
+        2 * (splitmix64((c.ple_seed + gamma * (i + 1)) & mask) % half_bound) + 1
+        for i in range(c.ple_ngram)
+    ]
+    heads = (c.ple_ngram - 1) * c.ple_heads_per_ngram
+    primes = []
+    offsets = []
+    total = 0
+    prime = c.ple_base_vocab - 1
+    for _ in range(heads):
+        prime += 1
+        for _ in range(100000):
+            if is_prime(prime):
+                break
+            prime += 1
+        primes.append(prime)
+        offsets.append(total)
+        total += prime
+
+    padded = (total + c.ple_divisible_by - 1) // c.ple_divisible_by * c.ple_divisible_by
+    sh = c.streams * c.hidden
+
+    s = struct(
+        table = weight([padded, c.hidden // heads], table_dt),
+        key_proj = linear(c.hidden, sh, proj),
+        value_proj = linear(c.hidden, c.hidden, proj),
+        norm_key = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
+        norm_query = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
+        norm_conv = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
+        conv = causal_conv(sh, c.ple_conv_kernel),
+        ids_state = state([c.ple_ngram - 1], dtype.i32),
+        conv_state = state([(c.ple_conv_kernel - 1) * c.ple_ngram + 1, sh], dtype.bf16),
+    )
+
+    def forward(s, y, ids, inputs):
+        ids_state = inputs.state(s.ids_state)
+        conv_state = inputs.state(s.conv_state)
+
+        grams = ops.gather.ngram_ids(
+            ids,
+            ids_state,
+            c.eos,
+            mults,
+            primes,
+            offsets,
+            c.ple_heads_per_ngram,
+            None,
+        )
+        e = ops.gather.embed_concat(grams, s.table, padded)
+
+        key = s.norm_key(s.key_proj(e))
+        query = s.norm_query(y)
+        value = s.value_proj(e)
+        gated = ple_gate(key, query, value, c.streams)
+
+        normed = s.norm_conv(gated)
+        conv = s.conv(normed, conv_state, dilation = c.ple_ngram)
+        return residual_add(conv, gated)
+
+    return module(s, forward)
+
+# Root model: toy-width Qwen 3.8 Flash Next trunk for engine tests.
+
+def model(c, deploy):
+    if len(deploy.weights) != 1:
+        fail("{} does not ship {}".format(c.id, deploy))
+    w = deploy.weights[0]
+    rope_cfg = yarn(deploy, c.yarn_native)
+
+    if w == dtype.u4g32:
+        mix = struct(
+            embed = dtype.u4g32,
+            head = dtype.u4g32,
+            proj = dtype.u4g32,
+            inject = dtype.u4g32,
+            gdn_ba = dtype.u4g32,
+            experts = dtype.u4g32,
+            table = dtype.u4g32,
+        )
+    else:
+        proj_dt = dtype.u8g64 if w == dtype.u4g64 else compute(w)
+        mix = struct(
+            embed = proj_dt,
+            head = proj_dt,
+            proj = proj_dt,
+            inject = compute(w),
+            gdn_ba = compute(w),
+            experts = w,
+            table = dtype.u4g32 if w == dtype.u4g64 else w,
+        )
+
+    dense = compute(mix.proj)
+    proj = mix.proj
+    attn_kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
+    index_keys = lambda: state([tokens, c.index_head_dim], dtype.bf16)
+
+    def make_layer(l):
+        if l % c.attn_every == c.attn_every - 1:
+            return decoder_block(
+                c,
+                gated_attn(c, proj, attn_kv(), rope_cfg),
+                qsa_indexer(c, proj, index_keys()),
+                None,
+                mix.experts,
+                proj,
+                mix.inject,
+                dense,
+            )
+        qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
+        conv_state = state([c.conv_kernel, qkv], dtype.bf16)
+        delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16)
+        return decoder_block(
+            c,
+            None,
+            None,
+            gdn_mixer(c, proj, mix.gdn_ba, conv_state, delta_state),
+            mix.experts,
+            proj,
+            mix.inject,
+            dense,
+        )
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, mix.embed),
+        head = linear(c.hidden, c.vocab, mix.head),
+        layers = [make_layer(l) for l in range(c.layers)],
+        mixer = hc_mixer(c, proj),
+        ple = ple_embedding(c, mix.table, proj),
+    )
+
+    def forward(s, inputs):
+        ids = inputs.tokens()
+        y = hc_expand(s.embed(ids), c.streams)
+
+        for l, layer in enumerate(s.layers):
+            if c.ple_layer == l:
+                y = residual_add(s.ple(y, ids, inputs), y)
+            y = layer(y, inputs)
+
+        x = s.mixer(y)
+        x = ops.gather.rows(x, inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# How a Qwen 3.8 Flash Next micro fixture checkpoint is laid out: transformers'
+# names, or mlx_lm / mlx_vlm's.
+
+def checkpoints(m):
+    c = m.spec
+
+    layouts = [
+        struct(
+            kind = "hf",
+            trunk = "model.language_model.",
+            head = "lm_head.weight",
+            mlx = False,
+            shard = "shard_{}",
+            folded = False,
+            vlm = False,
+        ),
+        struct(
+            kind = "mlx",
+            trunk = "language_model.model.",
+            head = "language_model.lm_head.weight",
+            mlx = True,
+            shard = "shard_{}",
+            folded = True,
+            vlm = False,
+        ),
+        struct(
+            kind = "mlx",
+            trunk = "language_model.model.",
+            head = "language_model.lm_head.weight",
+            mlx = True,
+            shard = "shards.{}",
+            folded = False,
+            vlm = True,
+        ),
+    ]
+
+    def recognizes(layout):
+        part = "ple.ple_embedding.ngram_embedding.shards.0.weight"
+        vlm = lambda: any([has(layout.trunk + "layers.{}.{}".format(l, part)) for l in range(8)])
+        return lambda chk: has(layout.trunk + "embed_tokens.weight") and vlm() == layout.vlm
+
+    def norm_of(layout):
+        if layout.mlx and layout.folded:
+            return lambda name: src(name).bias(-1.0)
+        return lambda name: src(name)
+
+    def read_attn(reads, a, n, norm):
+        reads.read(a.qg_proj, n("self_attn.q_proj.weight"))
+        reads.read(a.k_proj, n("self_attn.k_proj.weight"))
+        reads.read(a.v_proj, n("self_attn.v_proj.weight"))
+        reads.read(a.o_proj, n("self_attn.o_proj.weight"))
+        reads.read_expr(a.q_norm.w, norm(n("self_attn.q_norm.weight")))
+        reads.read_expr(a.k_norm.w, norm(n("self_attn.k_norm.weight")))
+
+    def read_gdn(reads, g, n):
+        reads.read(g.in_qkv, n("linear_attn.in_proj_qkv.weight"))
+        reads.read(g.in_z, n("linear_attn.in_proj_z.weight"))
+        reads.read(g.in_b, n("linear_attn.in_proj_b.weight"))
+        reads.read(g.in_a, n("linear_attn.in_proj_a.weight"))
+        reads.read_expr(g.conv.w, squeezed(n("linear_attn.conv1d.weight")))
+        reads.read(g.dt_bias, n("linear_attn.dt_bias"))
+        reads.read(g.a_log, n("linear_attn.A_log"))
+        reads.read(g.norm, n("linear_attn.norm.weight"))
+        reads.read(g.out_proj, n("linear_attn.out_proj.weight"))
+
+    def read_routed(reads, f, n, layout):
+        reads.read(f.router, n("mlp.gate.weight"))
+        if layout.mlx:
+            reads.read(f.gate, n("mlp.switch_mlp.gate_proj.weight"))
+            reads.read(f.up, n("mlp.switch_mlp.up_proj.weight"))
+            reads.read(f.down, n("mlp.switch_mlp.down_proj.weight"))
+        else:
+            read_fused(reads, [f.gate, f.up], n("mlp.experts.gate_up_proj"), axis = 1)
+            reads.read(f.down, n("mlp.experts.down_proj"))
+        reads.read(f.shared.gate, n("mlp.shared_expert.gate_proj.weight"))
+        reads.read(f.shared.up, n("mlp.shared_expert.up_proj.weight"))
+        reads.read(f.shared.down, n("mlp.shared_expert.down_proj.weight"))
+        reads.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
+
+    def read_mixer(reads, res, norm, site):
+        reads.read_expr(res.norm.w, norm(site + ".hc_norm.weight"))
+        reads.read(res.down, site + ".input_mix_weight_down.weight")
+        reads.read(res.up, site + ".input_mix_weight_up.weight")
+        if res.inject != None:
+            reads.read(res.inject, site + ".block_inject_weight.weight")
+
+    def read_layer(reads, w, layout, norm, n):
+        if w.attn != None:
+            read_attn(reads, w.attn, n, norm)
+            ix = w.indexer
+            if ix != None:
+                reads.read(ix.qk_proj, n("self_attn.indexer.index_qk_proj.weight"))
+                reads.read_expr(ix.q_norm.w, norm(n("self_attn.indexer.q_layernorm.weight")))
+                reads.read_expr(ix.k_norm.w, norm(n("self_attn.indexer.k_layernorm.weight")))
+        else:
+            read_gdn(reads, w.gdn, n)
+        read_mixer(reads, w.attn_res, norm, n("attn_hyper_connection"))
+        read_mixer(reads, w.mlp_res, norm, n("mlp_hyper_connection"))
+        read_routed(reads, w.mlp, n, layout)
+
+    def read(reads, m, layout):
+        norm = norm_of(layout)
+        trunk = lambda tail: layout.trunk + tail
+
+        reads.read(m.embed, trunk("embed_tokens.weight"))
+        reads.read(m.head, layout.head)
+
+        for l, w in enumerate(m.layers):
+            read_layer(reads, w, layout, norm, lambda tail: trunk("layers.{}.{}".format(l, tail)))
+
+        p = m.ple
+        n = lambda tail: trunk("layers.{}.ple.{}".format(c.ple_layer, tail))
+        shards = [n("ple_embedding.ngram_embedding.{}.weight".format(layout.shard.format(i))) for i in range(c.ple_split_parts)]
+        reads.read_concat(p.table, shards)
+        reads.read(p.key_proj, n("key_proj.weight"))
+        reads.read(p.value_proj, n("value_proj.weight"))
+        reads.read_expr(p.norm_key.w, norm(n("norm_key.weight")))
+        reads.read_expr(p.norm_query.w, norm(n("norm_query.weight")))
+        reads.read_expr(p.norm_conv.w, norm(n("norm_conv.weight")))
+        reads.read_expr(p.conv.w, squeezed(n("conv1d.weight")))
+
+        read_mixer(reads, m.mixer, norm, trunk("hyper_connection_mixer"))
+
+    def make_checkpoint(layout):
+        return checkpoint(
+            layout.kind,
+            map = [],
+            recognizes = recognizes(layout),
+            extra = lambda reads, m: read(reads, m, layout),
+        )
+
+    return [make_checkpoint(layout) for layout in layouts]

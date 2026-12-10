@@ -1,5 +1,5 @@
 //! Anchored regions: a matmul and the pointwise ops over its product tile,
-//! lowered to one kernels-ir [`Anchored`] (a contraction with an epilogue)
+//! lowered to one poem-loop [`Anchored`] (a contraction with an epilogue)
 //! that a backend's contraction skeletons fill their hooks with. The peer of
 //! the row chains ([`super::chain`]): the same forming, lowering and
 //! folding, anchored on a product instead of a row.
@@ -15,7 +15,7 @@
 //! and v, a row's two halves) and the ops over each piece's heads (a head's
 //! norm, q's and k's turn): each piece computed over the whole tile and
 //! landed in its window. Of the run, the longest leading part whose
-//! anchored region kernels-ir verifies (pointwise over the product tile, or
+//! anchored region poem-loop verifies (pointwise over the product tile, or
 //! combining columns only within a head's span: no sum across the row, no
 //! gather past a head) and the backend serves (`serves`) is the anchor's; a
 //! run of no op is no anchor, and the matmul keeps its own kernel.
@@ -45,13 +45,13 @@
 
 use std::collections::BTreeMap;
 
-use kernels_ir::{
+use poem_ir::{
+    Attn, CacheRow, Def, Dim, Dtype, Elemwise, Gather, Linear, Operands, Operation, Trace, Ty,
+    ValueId,
+};
+use poem_loop::{
     Anchored, Binary, CacheDtype, CachePlane, Contraction, Input, Layout, Op, Paged, Pointwise,
     Quant, Region, Shape, Window,
-};
-use poem_ir::{
-    Attn, CacheRow, Def, Dim, Dtype, Elemwise, Fused, Gather, Linear, NormAxis, NormWeight,
-    Operands, Operation, Trace, Ty, ValueId,
 };
 
 use super::chain::{self, Builder, Escapes, Form, In, Out};
@@ -83,58 +83,6 @@ pub struct Anchor {
 /// anchored region states no storage).
 pub type Serves<'a> = &'a dyn Fn(&Anchored, &[Dtype], &[Dtype]) -> bool;
 
-/// `trace` with each anchor `serves` takes replaced by one `fused.anchored`
-/// op, and the anchored regions its ops name, by key
-/// ([`Anchored::key`]).
-#[must_use]
-pub fn fold(trace: Trace, serves: Serves<'_>) -> (Trace, BTreeMap<u64, Anchored>) {
-    let mut anchored = BTreeMap::new();
-    let mut folded: Vec<(Vec<u32>, Fused)> = Vec::new();
-    for anchor in anchors(&trace, serves) {
-        let key = anchor.anchored.key();
-        if anchor.landed {
-            // the product's own op stays; the epilogue reads what it lands
-            let y = landed_y(&trace, anchor.nodes[0]);
-            folded.push((
-                anchor.nodes[1..].to_vec(),
-                Fused::Epilogue {
-                    y,
-                    ins: anchor.ins,
-                    key,
-                    outs: anchor.outs,
-                    cache: anchor.cache,
-                },
-            ));
-            anchored.entry(key).or_insert(anchor.anchored);
-            continue;
-        }
-        folded.push((
-            anchor.nodes,
-            Fused::Anchored {
-                act: anchor.act,
-                w: anchor.w,
-                ins: anchor.ins,
-                key,
-                outs: anchor.outs,
-                cache: anchor.cache,
-            },
-        ));
-        anchored.entry(key).or_insert(anchor.anchored);
-    }
-    if folded.is_empty() {
-        return (trace, anchored);
-    }
-    (
-        super::search::compact(chain::replace(trace, folded)),
-        anchored,
-    )
-}
-
-/// The product node `at` lands apart ([`landed_of`]).
-fn landed_y(trace: &Trace, at: u32) -> ValueId {
-    landed_of(trace, at).map_or(ValueId(0), |p| p.y)
-}
-
 /// Every anchor of `trace` that `serves` takes, in trace order; the ops
 /// outside them run as they are.
 #[must_use]
@@ -142,6 +90,14 @@ pub fn anchors(trace: &Trace, serves: Serves<'_>) -> Vec<Anchor> {
     let escapes = Escapes::of(trace);
     let count = u32::try_from(trace.nodes.len()).unwrap_or(u32::MAX);
     let mut taken = vec![false; trace.nodes.len()];
+    // Never walk into nodes already claimed by an earlier Cover.
+    for c in &trace.covers {
+        for j in c.span.start..c.span.end {
+            if let Some(slot) = taken.get_mut(j as usize) {
+                *slot = true;
+            }
+        }
+    }
     let mut out = Vec::new();
     for at in 0..count {
         if taken[at as usize] {
@@ -155,8 +111,44 @@ pub fn anchors(trace: &Trace, serves: Serves<'_>) -> Vec<Anchor> {
         let mut run = vec![at];
         let mut next = at + 1;
         while next < count && next <= at + chain::REACH && run.len() <= chain::MAX_CHAIN {
+            if run.len() == 1
+                && !taken[next as usize]
+                && trace.nodes[next as usize].guard == trace.nodes[at as usize].guard
+                && let Some((len, _)) = glu_of(trace, next, &product)
+                && run.len() + len <= chain::MAX_CHAIN + 1
+                && (next..next + len as u32).all(|k| {
+                    !taken[k as usize]
+                        && trace.nodes[k as usize].guard == trace.nodes[at as usize].guard
+                })
+            {
+                run.extend(next..next + len as u32);
+                next += len as u32;
+                continue;
+            }
             if !taken[next as usize] && joins(trace, &run, next, &product) {
+                let mut ins = Vec::new();
+                trace.nodes[next as usize].op.inputs(&mut ins);
+                let first_guard = &trace.nodes[run[0] as usize].guard;
+                let whole_rows = chain::Rows {
+                    dim: product.dim,
+                    width: u64::from(product.rows),
+                };
+                for v in ins {
+                    if let Def::Op(src) = trace.values[v.0 as usize].def
+                        && src > at
+                        && src < next
+                        && !taken[src as usize]
+                        && !run.contains(&src)
+                        && run.len() < chain::MAX_CHAIN
+                        && trace.nodes[src as usize].guard == *first_guard
+                        && (chain::row_of(trace, src) == Some(whole_rows)
+                            || chain::joins_narrow(trace, src, whole_rows))
+                    {
+                        run.push(src);
+                    }
+                }
                 run.push(next);
+                run.sort_unstable();
             } else if chain::reads_from(trace, &run, next) {
                 break;
             }
@@ -241,13 +233,9 @@ fn product_of(trace: &Trace, at: u32) -> Option<Product> {
         return None;
     };
     let rows_of = |v: ValueId| match &trace.values[v.0 as usize].ty {
-        Ty::Tensor {
-            shape,
-            dtype: Dtype::Bf16,
-        } => match shape.as_slice() {
-            [dim, Dim::Const(width)] if !matches!(dim, Dim::Const(_)) => Some((*dim, *width)),
-            _ => None,
-        },
+        ty @ Ty::Tensor {
+            dtype: Dtype::Bf16, ..
+        } => ty.row_shape(),
         _ => None,
     };
     let (dim, k) = rows_of(act)?;
@@ -278,24 +266,34 @@ fn product_of(trace: &Trace, at: u32) -> Option<Product> {
 /// quantized one's), or the left half `matmul_split_rows` lands (Muse
 /// Spark's `qkv` of its `qkv | gate`).
 fn landed_of(trace: &Trace, at: u32) -> Option<Product> {
-    let (act, w, y) = match trace.nodes[at as usize].op {
+    let (act, w, y) = match &trace.nodes[at as usize].op {
         Operation::Linear(Linear::Matmul {
             act,
             w,
             y,
             logits: false,
             ..
-        }) => (act, w, y),
-        Operation::Fused(Fused::MatmulSplitRows { act, w, left, .. }) => (act, w, left),
+        }) => (*act, *w, *y),
+        Operation::Gather(Gather::SplitCols { x, outs, .. }) if outs.len() == 2 => {
+            let left = outs[0];
+            let Def::Op(def_node) = trace.values.get(x.0 as usize)?.def else {
+                return None;
+            };
+            let Operation::Linear(Linear::Matmul {
+                act,
+                w,
+                logits: false,
+                ..
+            }) = trace.nodes.get(def_node as usize)?.op
+            else {
+                return None;
+            };
+            (act, w, left)
+        }
         _ => return None,
     };
     let rows_of = |v: ValueId| match &trace.values[v.0 as usize].ty {
-        Ty::Tensor { shape, dtype } => match shape.as_slice() {
-            [dim, Dim::Const(width)] if !matches!(dim, Dim::Const(_)) => {
-                Some((*dim, *width, *dtype))
-            }
-            _ => None,
-        },
+        ty @ Ty::Tensor { dtype, .. } => ty.row_shape().map(|(dim, width)| (dim, width, *dtype)),
         Ty::Struct(_) => None,
     };
     let (dim, k, _) = rows_of(act)?;
@@ -311,23 +309,19 @@ fn landed_of(trace: &Trace, at: u32) -> Option<Product> {
     })
 }
 
-/// The width of each half of the packed product `node`'s GLU reads, where
-/// it is one reading the product as its `[gate | up]` halves.
-fn glu_of(trace: &Trace, node: u32, product: &Product) -> Option<u32> {
-    match trace.nodes[node as usize].op {
-        Operation::Linear(Linear::Glu {
-            packed: Some(packed),
-            gate: None,
-            up: None,
-            weights: None,
-            limit: None,
-            intermediate,
-            ..
-        }) if packed == product.y && intermediate.checked_mul(2) == Some(product.rows) => {
-            Some(intermediate)
-        }
-        _ => None,
-    }
+/// The node count and half-width of the packed product `node`'s GLU, where
+/// `node` starts a packed pure-math GLU reading `product.y` as `[gate | up]`.
+fn glu_of(trace: &Trace, node: u32, product: &Product) -> Option<(usize, u32)> {
+    let (len, m) = poem_ir::decode_glu_prefix(&trace.nodes[node as usize..], &trace.values)?;
+    (m.packed == Some(product.y)
+        && m.weights.is_none()
+        && m.limit.is_none()
+        && m.intermediate.checked_mul(2) == Some(product.rows)
+        && matches!(
+            m.act,
+            poem_ir::GluAct::Swiglu | poem_ir::GluAct::GegluTanh | poem_ir::GluAct::Situ { .. }
+        ))
+    .then_some((len, m.intermediate))
 }
 
 /// The epilogue's width over `run` (a matmul then its ops) and its layout:
@@ -335,16 +329,15 @@ fn glu_of(trace: &Trace, node: u32, product: &Product) -> Option<u32> {
 /// reads it so.
 fn layout_of(trace: &Trace, run: &[u32], product: &Product) -> (u32, Layout) {
     match run.get(1).and_then(|&n| glu_of(trace, n, product)) {
-        Some(half) => (half, Layout::Packed(2)),
+        Some((_, half)) => (half, Layout::Packed(2)),
         None => (product.rows, Layout::Dense),
     }
 }
 
 /// The pieces `node` cuts a value of `windows` (the product itself, its
 /// whole tile, where `windows` holds nothing) into, where it is a split:
-/// a packed qkv row's q, k and v ([`Gather::SplitQkv`]), or a row's two
-/// halves ([`Gather::SplitRows`], Muse Spark's `qkv | gate`), each a
-/// window of the product's tile.
+/// contiguous column splits ([`Gather::SplitCols`]) or per-head interleaved
+/// splits ([`Gather::SplitHeads`]), each a window of the product's tile.
 fn split_of(
     trace: &Trace,
     node: u32,
@@ -359,58 +352,52 @@ fn split_of(
             windows.get(&v).copied()
         }
     };
-    match trace.nodes[node as usize].op {
-        Operation::Gather(Gather::SplitQkv {
-            packed,
-            q_width,
-            kv_width,
-            q,
-            k,
-            v,
-        }) => {
-            let at = whole(packed)?;
-            if !at.whole() || q_width.checked_add(kv_width.checked_mul(2)?)? != at.width {
+    match &trace.nodes[node as usize].op {
+        Operation::Gather(Gather::SplitCols { x, widths, outs }) => {
+            let at = whole(*x)?;
+            if !at.whole() || widths.len() != outs.len() || widths.contains(&0) {
                 return None;
             }
-            let piece = |from: u32, width: u32| Window::of(at.from + from, width);
-            Some(vec![
-                (q, piece(0, q_width)),
-                (k, piece(q_width, kv_width)),
-                (v, piece(q_width + kv_width, kv_width)),
-            ])
-        }
-        // q and its gate interleaved a head (Qwen 3.5's): each a head of every
-        // two, head-major windows of the piece
-        Operation::Gather(Gather::SplitQGate {
-            packed,
-            head_dim,
-            q,
-            gate,
-        }) => {
-            let at = whole(packed)?;
-            let d = head_dim;
-            if !at.whole() || d == 0 || !at.width.is_multiple_of(2 * d) {
+            let total: u32 = widths.iter().try_fold(0u32, |acc, &w| acc.checked_add(w))?;
+            if total != at.width {
                 return None;
             }
-            let width = at.width / 2;
-            Some(vec![
-                (q, Window::strided(at.from, width, d, 2 * d)),
-                (gate, Window::strided(at.from + d, width, d, 2 * d)),
-            ])
+            let mut from = 0u32;
+            let mut pieces = Vec::with_capacity(outs.len());
+            for (&o, &w) in outs.iter().zip(widths) {
+                pieces.push((o, Window::of(at.from + from, w)));
+                from += w;
+            }
+            Some(pieces)
         }
-        Operation::Gather(Gather::SplitRows {
+        // Per-head interleaved split (e.g. q and its gate, or MLA q_nope and q_pe).
+        Operation::Gather(Gather::SplitHeads {
             x,
-            width,
+            heads,
+            left_dim,
+            right_dim,
             left,
             right,
         }) => {
-            let at = whole(x)?;
-            if !at.whole() || width == 0 || width >= at.width {
+            let at = whole(*x)?;
+            let stride = left_dim.checked_add(*right_dim)?;
+            if !at.whole()
+                || *heads == 0
+                || *left_dim == 0
+                || *right_dim == 0
+                || heads.checked_mul(stride) != Some(at.width)
+            {
                 return None;
             }
             Some(vec![
-                (left, Window::of(at.from, width)),
-                (right, Window::of(at.from + width, at.width - width)),
+                (
+                    *left,
+                    Window::strided(at.from, heads * left_dim, *left_dim, stride),
+                ),
+                (
+                    *right,
+                    Window::strided(at.from + left_dim, heads * right_dim, *right_dim, stride),
+                ),
             ])
         }
         _ => None,
@@ -489,13 +476,13 @@ fn full_of(trace: &Trace, run: &[u32], product: &Product) -> Vec<ValueId> {
 
 /// Whether a rotation's stated frequencies (`freqs`, none: `theta`'s) are
 /// one a pair it turns, where no ramp stretches them too.
-fn table_fits(turn: &kernels_ir::build::Turn, freqs: Option<&poem_ir::RopeFreqs>) -> bool {
+fn table_fits(turn: &poem_loop::build::Turn, freqs: Option<&poem_ir::RopeFreqs>) -> bool {
     let Some(freqs) = freqs else {
         return true;
     };
     let pairs = match turn.pairs {
-        kernels_ir::build::Pairs::Halves { rotary, .. }
-        | kernels_ir::build::Pairs::Tail { rotary, .. } => rotary / 2,
+        poem_loop::build::Pairs::Halves { rotary, .. }
+        | poem_loop::build::Pairs::Tail { rotary, .. } => rotary / 2,
     };
     turn.ramp.is_none()
         && turn.mscale.is_none()
@@ -549,22 +536,37 @@ fn over_pieces(
             let (Some(qw), Some(kw)) = (windows.get(&q), windows.get(&k)) else {
                 return false;
             };
+            let pos_ok = match turn {
+                poem_ir::Turn::Mrope {
+                    form: poem_ir::MropeForm::Interleaved,
+                    ..
+                } => chain::axes_of(trace, positions) == Some(3),
+                _ => matches!(chain::form(trace, positions), Some(chain::Form::Each)),
+            };
             whole(head_dim, qw)
                 && whole(head_dim, kw)
-                && matches!(chain::form(trace, positions), Some(chain::Form::Each))
+                && pos_ok
                 && chain::rotation(head_dim, head_dim, theta, &turn)
                     .is_some_and(|t| table_fits(&t, freqs.as_ref()))
         }
-        Operation::Elemwise(Elemwise::Rmsnorm {
-            axis: NormAxis::Head(head),
+        Operation::Elemwise(Elemwise::Reduce {
+            axis: poem_ir::ReduceAxis::Head(head),
             ..
         }) => {
             pieces.iter().all(|w| *w == piece && whole(head, w))
-                && chain::row_of(trace, node) == rows(piece)
+                && (chain::row_of(trace, node) == rows(piece)
+                    || rows(piece).is_some_and(|r| chain::joins_narrow(trace, node, r)))
         }
         Operation::Elemwise(
-            Elemwise::Act { .. } | Elemwise::Binary { .. } | Elemwise::Clamp { .. },
-        ) => pieces.iter().all(|w| *w == piece) && chain::row_of(trace, node) == rows(piece),
+            Elemwise::Binary { .. }
+            | Elemwise::Cast { .. }
+            | Elemwise::Unary { .. }
+            | Elemwise::Fill { .. },
+        ) => {
+            pieces.iter().all(|w| *w == piece)
+                && (chain::row_of(trace, node) == rows(piece)
+                    || rows(piece).is_some_and(|r| chain::joins_narrow(trace, node, r)))
+        }
         Operation::Attn(Attn::KvAppend { .. }) => {
             append_of(trace, node, product, windows).is_some()
         }
@@ -614,12 +616,7 @@ fn joins(trace: &Trace, run: &[u32], node: u32, product: &Product) -> bool {
         dim: product.dim,
         width: u64::from(width),
     };
-    match &trace.nodes[node as usize].op {
-        Operation::Linear(Linear::GeluTanh { x, y } | Linear::Relu2 { x, y }) => [x, y].iter().all(
-            |v| matches!(chain::form(trace, **v), Some(Form::Rows { dim, width }) if dim == rows.dim && width == rows.width),
-        ),
-        _ => chain::row_of(trace, node) == Some(rows),
-    }
+    chain::row_of(trace, node) == Some(rows) || chain::joins_narrow(trace, node, rows)
 }
 
 /// The anchor `run` (the matmul, then its epilogue's ops) lowers to, or
@@ -634,7 +631,11 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
     let epilogue = &run[1..];
     // A split's pieces: each value over one computed over the whole tile,
     // landing its piece.
-    let windows = windows_of(trace, run, product);
+    let windows = if parts == 1 {
+        windows_of(trace, run, product)
+    } else {
+        BTreeMap::new()
+    };
     // A KV append the run ends in: its k and v paged into the cache.
     let append = epilogue
         .iter()
@@ -646,49 +647,68 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
     let mut computed: Vec<ValueId> = vec![product.y];
     let mut ins: Vec<(ValueId, Input)> = Vec::new();
     let mut ids = Vec::new();
+    // Head widths reduced inside the epilogue (a head's norm weight is one head wide).
+    let heads: Vec<u32> = epilogue
+        .iter()
+        .filter_map(|&node| match trace.nodes[node as usize].op {
+            Operation::Elemwise(Elemwise::Reduce {
+                axis: poem_ir::ReduceAxis::Head(head),
+                ..
+            }) => Some(head),
+            _ => None,
+        })
+        .collect();
     for &node in epilogue {
         let op = &trace.nodes[node as usize].op;
         let mut read_ids = Vec::new();
         op.inputs(&mut read_ids);
         let pieced = read_ids.iter().any(|v| windows.contains_key(v));
-        // A head's norm weight, one head wide, every head reading it.
-        let head = match *op {
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                axis: NormAxis::Head(head),
-                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
-                ..
-            }) => Some((w, head)),
-            _ => None,
-        };
         for read in chain::reads_of(op, width) {
             let v = read.value;
-            if computed.contains(&v) || ins.iter().any(|(held, _)| *held == v) {
+            if computed.contains(&v) {
                 continue;
             }
             // the cache a paged store lands in, no value the epilogue reads
             if append.is_some_and(|a| a.cache == v) {
                 continue;
             }
-            if read.by.is_some() || read.from > 0 || read.half || read.elem {
+            if read.by.is_some() || read.half {
                 return None;
             }
-            let input = match chain::form(trace, v)? {
-                Form::Shared { width: w }
-                    if head.is_some_and(|(weight, size)| weight == v && u64::from(size) == w)
-                        && w < u64::from(width) =>
-                {
-                    Input::Head(u32::try_from(w).ok()?)
+            let input = if read.elem {
+                let stride = chain::axes_of(trace, v)?;
+                if read.from >= stride {
+                    return None;
                 }
-                Form::Rows { dim, width: w }
-                    if !pieced && dim == product.dim && w == u64::from(width) =>
-                {
-                    Input::Tile
+                Input::RowAxis {
+                    stride,
+                    axis: read.from,
                 }
-                Form::Shared { width: w } if !pieced && w == u64::from(width) => Input::Column,
-                Form::One => Input::One,
-                Form::Each => Input::Row,
-                _ => return None,
+            } else {
+                if read.from > 0 {
+                    return None;
+                }
+                match chain::form(trace, v)? {
+                    Form::Shared { width: w }
+                        if heads.iter().any(|&size| u64::from(size) == w)
+                            && w < u64::from(width) =>
+                    {
+                        Input::Head(u32::try_from(w).ok()?)
+                    }
+                    Form::Rows { dim, width: w }
+                        if !pieced && dim == product.dim && w == u64::from(width) =>
+                    {
+                        Input::Tile
+                    }
+                    Form::Shared { width: w } if !pieced && w == u64::from(width) => Input::Column,
+                    Form::One => Input::One,
+                    Form::Each => Input::Row,
+                    _ => return None,
+                }
             };
+            if ins.iter().any(|(held, kind)| *held == v && *kind == input) {
+                continue;
+            }
             ins.push((v, input));
         }
         ids.clear();
@@ -704,32 +724,31 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
             b.parts.insert((product.y, p * width), p);
         }
     }
-    for (k, (v, _)) in (parts..).zip(&ins) {
-        b.of.insert(*v, k);
+    for (k, (v, kind)) in (parts..).zip(&ins) {
+        if let Input::RowAxis { axis, .. } = *kind {
+            b.parts.insert((*v, axis), k);
+        } else {
+            b.of.insert(*v, k);
+        }
     }
     for &node in epilogue {
         let op = &trace.nodes[node as usize].op;
-        match *op {
-            // Each piece is what it is cut from, over the whole tile.
-            Operation::Gather(Gather::SplitQkv {
-                packed, q, k, v, ..
-            }) => {
-                let whole = b.get(packed)?;
-                for piece in [q, k, v] {
-                    b.of.insert(piece, whole);
+        match op {
+            // Each piece is what it is cut from, over the whole tile (or a packed GLU's two halves).
+            Operation::Gather(Gather::SplitCols { x, outs, .. }) => {
+                if outs.len() == 2 && parts == 2 && *x == product.y {
+                    b.of.insert(outs[0], b.part(*x, 0)?);
+                    b.of.insert(outs[1], b.part(*x, width)?);
+                } else {
+                    let whole = b.get(*x)?;
+                    for &piece in outs {
+                        b.of.insert(piece, whole);
+                    }
                 }
             }
-            Operation::Gather(Gather::SplitRows { x, left, right, .. }) => {
-                let whole = b.get(x)?;
-                for piece in [left, right] {
-                    b.of.insert(piece, whole);
-                }
-            }
-            Operation::Gather(Gather::SplitQGate {
-                packed, q, gate, ..
-            }) => {
-                let whole = b.get(packed)?;
-                for piece in [q, gate] {
+            Operation::Gather(Gather::SplitHeads { x, left, right, .. }) => {
+                let whole = b.get(*x)?;
+                for piece in [*left, *right] {
                     b.of.insert(piece, whole);
                 }
             }
@@ -741,35 +760,52 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
                 positions,
                 head_dim,
                 theta,
-                ref turn,
-                ref freqs,
+                turn,
+                freqs,
                 q_out,
                 k_out: Some(k_out),
             }) => {
-                let mut turn = chain::rotation(width, head_dim, theta, turn)?;
+                let mut turn_loop = chain::rotation(width, *head_dim, *theta, turn)?;
                 // frequencies stated outright: each pair's, cos and sin
                 // carrying their scale
-                if !table_fits(&turn, freqs.as_ref()) {
+                if !table_fits(&turn_loop, freqs.as_ref()) {
                     return None;
                 }
                 let table = freqs.as_ref().map(|f| f.inv_freq.as_slice());
                 if let Some(f) = freqs
                     && f.mscale != 1.0
                 {
-                    turn.mscale = Some(turn.mscale.unwrap_or(1.0) * f.mscale);
+                    turn_loop.mscale = Some(turn_loop.mscale.unwrap_or(1.0) * f.mscale);
                 }
-                let (xq, xk) = (b.get(q)?, b.get(k)?);
+                let (xq, xk) = (b.get(*q)?, b.get(*k)?);
                 let x = if xq == xk {
                     xq
                 } else {
                     let col = b.b.push(Op::Column);
-                    let edge = b.b.u32(windows.get(&k)?.from);
+                    let edge = b.b.u32(windows.get(k)?.from);
                     let in_q = b.b.push(Op::Binary(Binary::Lt, col, edge));
                     b.b.push(Op::Select(in_q, xq, xk))
                 };
-                let turned = b.b.rotate_with(x, b.get(positions)?, &turn, table);
-                b.of.insert(q_out, turned);
-                b.of.insert(k_out, turned);
+                let turned = match *turn {
+                    poem_ir::Turn::Mrope {
+                        sections,
+                        form: poem_ir::MropeForm::Interleaved,
+                        ..
+                    } => b.b.rotate_mrope_interleaved(
+                        x,
+                        [
+                            b.part(*positions, 0)?,
+                            b.part(*positions, 1)?,
+                            b.part(*positions, 2)?,
+                        ],
+                        sections,
+                        &turn_loop,
+                        table,
+                    ),
+                    _ => b.b.rotate_with(x, b.get(*positions)?, &turn_loop, table),
+                };
+                b.of.insert(*q_out, turned);
+                b.of.insert(*k_out, turned);
             }
             // its k and v land as paged results, below
             Operation::Attn(Attn::KvAppend { .. }) if append.is_some() => {}
@@ -782,6 +818,15 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
         .copied()
         .filter(|&v| escapes.leaves(v, run))
         .collect();
+    // Do not split mid-way through an f32 math chain (such as the leading
+    // `Cast(F32) + Mul(xf, xf)` of a row norm whose `Reduce(Row)` cannot join),
+    // spilling f32 intermediates instead of stopping at the last bf16 boundary.
+    if outs
+        .iter()
+        .any(|&v| chain::dtype_of(trace, v) == Dtype::F32)
+    {
+        return None;
+    }
     // The paged results past them: the append's k into the cache's keys,
     // its v into its values.
     let input_of = |v: ValueId| {

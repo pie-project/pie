@@ -1,0 +1,223 @@
+# GPT-2 (`openai-community/gpt2`, `-medium`, `-large`, `-xl`): pre-LayerNorm
+# causal multi-head attention with learned absolute position embeddings (`wpe`),
+# tanh-approximated GELU MLP, final LayerNorm, and tied token embeddings
+# (`wte`). HF checkpoints store linear projections in transposed Conv1D layout
+# (`[in, out]`) under either bare (`h.{l}.*`) or `transformer.h.{l}.*` names.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gelu_tanh")
+load("//lib/nn.poem", "layernorm")
+
+TEMPLATE = template("raw", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "gpt2",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt2",
+        layers = 12,
+        vocab = 50257,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_position = 1024,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gpt2-medium",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt2",
+        layers = 24,
+        vocab = 50257,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_position = 1024,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gpt2-large",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt2",
+        layers = 36,
+        vocab = 50257,
+        hidden = 1280,
+        heads = 20,
+        head_dim = 64,
+        inter = 5120,
+        max_position = 1024,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gpt2-xl",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt2",
+        layers = 48,
+        vocab = 50257,
+        hidden = 1600,
+        heads = 25,
+        head_dim = 64,
+        inter = 6400,
+        max_position = 1024,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gpt2-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt2",
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 1024,
+        max_position = 1024,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: GPT-2 causal multi-head attention (fused c_attn), GELU-tanh MLP,
+# and pre-LayerNorm decoder block.
+
+def gpt2_attention(c, proj, dense_dt, kv):
+    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
+    s = struct(
+        c_attn = linear(c.hidden, 3 * c.hidden, proj, bias = dense_dt),
+        c_proj = linear(c.hidden, c.hidden, proj, bias = dense_dt),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs):
+        q, k, v = ops.gather.split_qkv(s.c_attn(x), c.hidden, c.hidden)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.heads, c.heads, c.head_dim, sm_scale, mask = True)
+        return s.c_proj(o)
+
+    return module(s, forward)
+
+def gpt2_mlp(c, proj, dense_dt):
+    s = struct(
+        c_fc = linear(c.hidden, c.inter, proj, bias = dense_dt),
+        c_proj = linear(c.inter, c.hidden, proj, bias = dense_dt),
+    )
+
+    def forward(s, x):
+        return s.c_proj(gelu_tanh(s.c_fc(x)))
+
+    return module(s, forward)
+
+def decoder_layer(c, proj, dense_dt, kv):
+    s = struct(
+        ln_1 = layernorm(c.hidden, dense_dt, eps = c.eps),
+        attn = gpt2_attention(c, proj, dense_dt, kv),
+        ln_2 = layernorm(c.hidden, dense_dt, eps = c.eps),
+        mlp = gpt2_mlp(c, proj, dense_dt),
+    )
+
+    def forward(s, y, inputs):
+        y = residual_add(s.attn(s.ln_1(y), inputs), y)
+        return residual_add(s.mlp(s.ln_2(y)), y)
+
+    return module(s, forward)
+
+# Root model: GPT-2 decoder-only language model with learned absolute positions
+# and tied token embedding / LM head.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim], deploy.kv)
+    n_layers = deploy.layers or c.layers
+
+    s = struct(
+        wte = embed(c.vocab, c.hidden),
+        wpe = weight([c.max_position, c.hidden], dense_dt),
+        layers = [decoder_layer(c, proj, dense_dt, kv()) for _ in range(n_layers)],
+        ln_f = layernorm(c.hidden, dense_dt, eps = c.eps),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = residual_add(ops.gather.embed(positions, s.wpe, c.max_position), s.wte(inputs.tokens()))
+        for layer in s.layers:
+            y = layer(y, inputs)
+        x = ops.gather.rows(s.ln_f(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.wte))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face GPT-2 safetensors under either bare (`wte.weight`,
+# `h.{l}.*`) or `transformer.` prefix, transposing Conv1D `[in, out]` weights
+# to `[out, in]`.
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv1d(reads, proj, stem):
+        w_name = stem + ".weight"
+        in_d, out_d = proj.w.shape[1], proj.w.shape[0]
+        reads.read_expr(proj.w, src(w_name).permute([in_d, out_d], [1, 0], stored(w_name)))
+        reads.read(proj.bias, stem + ".bias")
+
+    def read(reads, m):
+        pfx = "" if has("h.0.ln_1.weight") else "transformer."
+        reads.read(m.wte, pfx + "wte.weight")
+        reads.read(m.wpe, pfx + "wpe.weight")
+        read_ln(reads, m.ln_f, pfx + "ln_f")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}h.{}.{}".format(pfx, l, leaf)
+            read_ln(reads, w.ln_1, n("ln_1"))
+            read_conv1d(reads, w.attn.c_attn, n("attn.c_attn"))
+            read_conv1d(reads, w.attn.c_proj, n("attn.c_proj"))
+            read_ln(reads, w.ln_2, n("ln_2"))
+            read_conv1d(reads, w.mlp.c_fc, n("mlp.c_fc"))
+            read_conv1d(reads, w.mlp.c_proj, n("mlp.c_proj"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                (has("wte.weight") and has("wpe.weight") and has("h.0.attn.c_attn.weight"))
+                or (has("transformer.wte.weight") and has("transformer.wpe.weight") and has("transformer.h.0.attn.c_attn.weight"))
+            ),
+            states = {
+                "n_embd": c.hidden,
+                "n_head": c.heads,
+                "n_layer": len(m.layers),
+                "n_positions": c.max_position,
+                "vocab_size": c.vocab,
+                "layer_norm_epsilon": c.eps,
+            },
+            extra = read,
+        ),
+    ]

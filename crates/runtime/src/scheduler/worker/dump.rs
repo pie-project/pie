@@ -10,7 +10,7 @@ impl BatchScheduler {
         in_flight_launches: &VecDeque<PendingLaunchBatch>,
         in_flight_control: &InFlightControls,
         instances: &HashMap<::engine::InstanceId, TrackedInstance>,
-        frame_policy: &FramePolicy,
+        frame_policy: &CohortScheduler,
     ) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -35,9 +35,6 @@ impl BatchScheduler {
                 QueuedItem::PrepareProgram { .. } => "PrepareProgram".to_string(),
                 QueuedItem::FinishProgram { .. } => "FinishProgram".to_string(),
                 QueuedItem::FireFacts { key, .. } => format!("FireFacts({key})"),
-                QueuedItem::StandingAfter { binding, .. } => {
-                    format!("StandingAfter(program {})", binding.program)
-                }
                 QueuedItem::RegisterChannelsBind { .. } => "RegisterChannelsBind".to_string(),
                 QueuedItem::CopyTracked { plan, .. } => format!("CopyTracked({})", plan.label()),
                 QueuedItem::HostKv { op, .. } => format!("HostKv({op:?})"),

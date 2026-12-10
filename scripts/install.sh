@@ -218,15 +218,21 @@ fi
 tar -C "${tmp}" -xzf "${tmp}/${asset}"
 [ -f "${tmp}/pie" ] || err "archive did not contain a 'pie' binary"
 
-step "Installing binary"
+step "Installing binaries"
 if ! mkdir -p "${PIE_INSTALL_DIR}"; then
   err "could not create install directory: ${PIE_INSTALL_DIR}"
 fi
-if ! install -m 0755 "${tmp}/pie" "${PIE_INSTALL_DIR}/pie"; then
-  err "could not install pie to ${PIE_INSTALL_DIR}/pie. Try a user-writable PIE_INSTALL_DIR, for example: PIE_INSTALL_DIR=\"\$HOME/.local/bin\""
-fi
+installed_bins=()
+for bin_name in pie pie-controller pie-gateway pie-pool; do
+  if [ -f "${tmp}/${bin_name}" ]; then
+    if ! install -m 0755 "${tmp}/${bin_name}" "${PIE_INSTALL_DIR}/${bin_name}"; then
+      err "could not install ${bin_name} to ${PIE_INSTALL_DIR}/${bin_name}. Try a user-writable PIE_INSTALL_DIR, for example: PIE_INSTALL_DIR=\"\$HOME/.local/bin\""
+    fi
+    installed_bins+=("${bin_name}")
+  fi
+done
 
-ok "Pie was installed to ${PIE_INSTALL_DIR}/pie"
+ok "Installed ${installed_bins[*]} to ${PIE_INSTALL_DIR}"
 
 # Python and JavaScript inferlets run under a language component per
 # language. Each is its own archive, laid out like PIE_HOME so it extracts

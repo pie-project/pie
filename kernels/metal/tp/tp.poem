@@ -1,0 +1,123 @@
+# Metal Tensor-Parallel Collective Kernel Manifest (`kernels/metal/tp/tp.poem`).
+# Registers `tp/exchange.metal` entrypoints through PoemConfigure so `backend-metal`
+# resolves them from the compiled Metal catalog (and hashes `exchange.metal` into
+# Metal's kernel consensus digest) rather than hardcoding raw `.metal` paths.
+
+def _tp_dtype_suffix(dt):
+    if dt == dtype.bf16:
+        return "bfloat16"
+    if dt == dtype.f16:
+        return "float16"
+    if dt == dtype.f32:
+        return "float32"
+    if dt == dtype.u32:
+        return "uint32"
+    return None
+
+def _metal_tp_copy(call, dev):
+    suf = _tp_dtype_suffix(call.dtype("x"))
+    if suf == None:
+        return None
+    n = call.bucket_rows * max(call.cols("x"), 1)
+    return launch(
+        source = "exchange.metal",
+        entry = "tp_copy_{}".format(suf),
+        grid = [max(n, 1), 1, 1],
+        block = [min(256, max(n, 1)), 1, 1],
+        args = [IN("x"), OUT("y"), n],
+    )
+
+kernel(
+    "collective.tp_copy",
+    target = "metal",
+    stage = "pre",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_tp_copy),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_tp_copy),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_tp_copy),
+        variant(when = {"x.dtype": dtype.u32}, configure = _metal_tp_copy),
+    ],
+)
+
+def _metal_tp_sum(call, dev):
+    suf = _tp_dtype_suffix(call.dtype("x"))
+    if suf == None or suf == "uint32":
+        return None
+    n = call.bucket_rows * max(call.cols("x"), 1)
+    world = call.attr("world", 1)
+    stride = call.attr("stride", n)
+    offset = call.attr("offset", 0)
+    return launch(
+        source = "exchange.metal",
+        entry = "tp_sum_{}".format(suf),
+        grid = [max(n, 1), 1, 1],
+        block = [min(256, max(n, 1)), 1, 1],
+        args = [IN("x"), OUT("y"), n, world, stride, offset],
+    )
+
+kernel(
+    "collective.tp_sum",
+    target = "metal",
+    stage = "pre",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_tp_sum),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_tp_sum),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_tp_sum),
+    ],
+)
+
+def _metal_tp_gather(call, dev):
+    suf = _tp_dtype_suffix(call.dtype("x"))
+    if suf == None:
+        return None
+    n = call.bucket_rows * max(call.cols("x"), 1)
+    world = call.attr("world", 1)
+    stride = call.attr("stride", n)
+    total = call.attr("total", n)
+    offset = call.attr("offset", 0)
+    return launch(
+        source = "exchange.metal",
+        entry = "tp_gather_{}".format(suf),
+        grid = [max(n, 1), 1, 1],
+        block = [min(256, max(n, 1)), 1, 1],
+        args = [IN("x"), OUT("y"), n, world, stride, total, offset],
+    )
+
+kernel(
+    "collective.tp_gather",
+    target = "metal",
+    stage = "pre",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_tp_gather),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_tp_gather),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_tp_gather),
+        variant(when = {"x.dtype": dtype.u32}, configure = _metal_tp_gather),
+    ],
+)
+
+def _metal_tp_gather_rows(call, dev):
+    suf = _tp_dtype_suffix(call.dtype("x"))
+    if suf == None or suf == "uint32":
+        return None
+    w = max(call.cols("x"), 1)
+    world = call.attr("world", 1)
+    stride = call.attr("stride", call.bucket_rows * w)
+    row0 = call.attr("row0", 0)
+    return launch(
+        source = "exchange.metal",
+        entry = "tp_gather_rows_{}".format(suf),
+        grid = [w, max(call.bucket_rows, 1), 1],
+        block = [min(256, w), 1, 1],
+        args = [IN("x"), OUT("y"), w, world, stride, row0],
+    )
+
+kernel(
+    "collective.tp_gather_rows",
+    target = "metal",
+    stage = "pre",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_tp_gather_rows),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_tp_gather_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_tp_gather_rows),
+    ],
+)
