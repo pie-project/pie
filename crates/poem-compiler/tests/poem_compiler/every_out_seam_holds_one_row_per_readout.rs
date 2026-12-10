@@ -8,10 +8,25 @@ use poem::{Dim, Platform, Ty};
 /// seam carries exactly one row per readout.
 #[test]
 fn every_out_seam_holds_one_row_per_readout() {
+    every_out_seam_holds_one_row_per_readout_over(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
+    );
+}
+
+/// [`every_out_seam_holds_one_row_per_readout`] over every split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn every_out_seam_holds_one_row_per_readout_every_split() {
+    every_out_seam_holds_one_row_per_readout_over(poem_compiler::catalog::splits());
+}
+
+fn every_out_seam_holds_one_row_per_readout_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let mut faults = Vec::new();
     let mut seen = 0usize;
 
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    for row in rows {
         let trace = row.trace(Platform::Cuda);
         for out in trace.outputs.iter().filter(|s| s.name == "logits") {
             for value in out.values() {

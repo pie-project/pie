@@ -19,10 +19,25 @@ fn declared(trace: &Trace, v: ValueId) -> Option<Vec<u64>> {
 
 #[test]
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads() {
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
+    );
+}
+
+/// [`a_routed_bank_is_the_rectangle_the_grouped_leg_reads`] over every split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_every_split() {
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::splits());
+}
+
+fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let mut faults = Vec::new();
     let mut checked = 0usize;
 
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    for row in rows {
         let trace = row.trace(Platform::Cuda);
         for node in &trace.nodes {
             let Operation::Linear(Linear::IndexedMatmul {

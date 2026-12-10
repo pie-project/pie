@@ -51,9 +51,24 @@ fn admits(trace: &Trace, compiled: &CompiledModel, at: usize, profile: &DevicePr
 /// not, and no collective is elided.
 #[test]
 fn every_row_bakes_on_every_platform() {
+    every_row_bakes_on_every_platform_over(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
+    );
+}
+
+/// [`every_row_bakes_on_every_platform`] over every split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn every_row_bakes_on_every_platform_every_split() {
+    every_row_bakes_on_every_platform_over(poem_compiler::catalog::splits());
+}
+
+fn every_row_bakes_on_every_platform_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let mut wrong: Vec<String> = Vec::new();
 
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    for row in rows {
         let deployment = row.name.as_str();
         for platform in PLATFORMS {
             let trace = row.trace(platform);

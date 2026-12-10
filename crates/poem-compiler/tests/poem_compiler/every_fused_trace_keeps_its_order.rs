@@ -7,10 +7,24 @@ use poem_ir::{Fault, Platform};
 /// whose laminar cover tree verifies cleanly.
 #[test]
 fn every_fused_trace_keeps_its_order() {
+    every_fused_trace_keeps_its_order_over(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
+    );
+}
+
+/// [`every_fused_trace_keeps_its_order`] over every split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn every_fused_trace_keeps_its_order_every_split() {
+    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::splits());
+}
+
+fn every_fused_trace_keeps_its_order_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let catalog = poem_compiler::kernels::all_catalog();
     let mut broken = Vec::new();
-    for deployment in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits())
-    {
+    for deployment in rows {
         for platform in [Platform::Cuda, Platform::Metal] {
             let fused = poem_compiler::fuse::select::annotate_specs(
                 deployment.trace(platform),

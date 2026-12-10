@@ -14,19 +14,32 @@ fn readouts(trace: &Trace, v: ValueId) -> bool {
     )
 }
 
-/// One sweep traces every listed deployment and every split once, on the
-/// catalog's threads: a split owes the gather its banded head implies, a
-/// single rank owes none.
+/// One sweep traces every listed deployment and a sample of the splits once,
+/// on the catalog's threads: a split owes the gather its banded head implies,
+/// a single rank owes none.
 #[test]
 fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case() {
-    let faults: Vec<String> = poem_compiler::catalog::sweep(Platform::Cuda, |row, trace| {
-        if row.deploy.tp > 1 {
-            a_banded_head_gathers_the_logits_it_holds_a_band_of(row, &trace)
-        } else {
-            a_single_rank_gathers_nothing(row, &trace)
-        }
-    })
-    .concat();
+    gathers(poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()));
+}
+
+/// [`a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case`] over
+/// every split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_split() {
+    gathers(poem_compiler::catalog::splits());
+}
+
+fn gathers(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
+    let faults: Vec<String> =
+        poem_compiler::catalog::sweep_over(rows, Platform::Cuda, |row, trace| {
+            if row.deploy.tp > 1 {
+                a_banded_head_gathers_the_logits_it_holds_a_band_of(row, &trace)
+            } else {
+                a_single_rank_gathers_nothing(row, &trace)
+            }
+        })
+        .concat();
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }
 

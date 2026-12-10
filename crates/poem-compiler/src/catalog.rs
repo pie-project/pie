@@ -401,6 +401,55 @@ impl Catalog {
     }
 
     /// Every split candidate, none of them built yet.
+    /// A few of [`Catalog::splits`] a model: the first of its deployments
+    /// split across the fewest of [`RANKS`] that builds, and the first
+    /// split across the most. What a test checks of a split, short of every
+    /// split: a model's splits are one forward banded at a count, so the
+    /// shapes they take repeat across its schemas and the counts between.
+    pub fn split_sample(&self) -> impl Iterator<Item = &Deployment> {
+        let splits = self.split_rows();
+        let (few, most) = (RANKS[0], RANKS[RANKS.len() - 1]);
+        let mut groups: Vec<((&str, u32), Vec<usize>)> = Vec::new();
+        for (at, split) in splits.iter().enumerate() {
+            let tp = split.deployment.deploy.tp;
+            if tp != few && tp != most {
+                continue;
+            }
+            let key = (split.deployment.model.id.as_str(), tp);
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, ats)) => ats.push(at),
+                None => groups.push((key, vec![at])),
+            }
+        }
+        let picked: Vec<std::sync::Mutex<Option<usize>>> =
+            groups.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, 32)
+            .min(groups.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((_, ats)) = groups.get(idx) else {
+                            break;
+                        };
+                        let first = ats.iter().copied().find(|&at| splits[at].builds());
+                        *picked[idx].lock().expect("sample slot") = first;
+                    }
+                });
+            }
+        });
+        let mut ats: Vec<usize> = picked
+            .into_iter()
+            .filter_map(|m| m.into_inner().expect("sample slot"))
+            .collect();
+        ats.sort_unstable();
+        ats.into_iter().map(move |at| &splits[at].deployment)
+    }
+
     fn split_rows(&self) -> &[Split] {
         self.splits.get_or_init(|| {
             self.split_candidates()
@@ -432,32 +481,7 @@ impl Catalog {
                     .filter(|split| split.model.admits(&split.deploy).is_ok()),
             )
             .collect();
-        let slots: Vec<std::sync::Mutex<Option<T>>> =
-            items.iter().map(|_| std::sync::Mutex::new(None)).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .clamp(1, 32)
-            .min(items.len().max(1));
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(item) = items.get(idx) else {
-                            break;
-                        };
-                        if let Ok(trace) = item.try_trace(platform) {
-                            *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
-                        }
-                    }
-                });
-            }
-        });
-        slots
-            .into_iter()
-            .filter_map(|slot| slot.into_inner().expect("sweep slot"))
-            .collect()
+        sweep_over(items.iter(), platform, f)
     }
 
     /// Each listed deployment at every count of [`RANKS`], whether or not
@@ -998,6 +1022,48 @@ pub fn deployments() -> impl Iterator<Item = &'static Deployment> {
 
 pub fn splits() -> impl Iterator<Item = &'static Deployment> {
     repository().splits()
+}
+
+/// `f` over each of `rows` with its trace on `platform`, where that builds:
+/// tracing each once, on up to 32 threads. The results come back in the
+/// order `rows` lists.
+pub fn sweep_over<'a, T: Send>(
+    rows: impl IntoIterator<Item = &'a Deployment>,
+    platform: Platform,
+    f: impl Fn(&Deployment, Trace) -> T + Sync,
+) -> Vec<T> {
+    let items: Vec<&Deployment> = rows.into_iter().collect();
+    let slots: Vec<std::sync::Mutex<Option<T>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, 32)
+        .min(items.len().max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(idx) else {
+                        break;
+                    };
+                    if let Ok(trace) = item.try_trace(platform) {
+                        *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().expect("sweep slot"))
+        .collect()
+}
+
+/// [`Catalog::split_sample`] of the repository's catalog.
+pub fn split_sample() -> impl Iterator<Item = &'static Deployment> {
+    repository().split_sample()
 }
 
 /// [`Catalog::sweep`] over the repository's catalog.
