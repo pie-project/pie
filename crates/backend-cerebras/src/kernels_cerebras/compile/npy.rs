@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn u32_npy_from_parts_is_the_whole() {
         let data: Vec<u32> = (0..1000)
-            .map(|i| i * 2_654_435_761u32.wrapping_mul(i))
+            .map(|i: u32| i.wrapping_mul(2_654_435_761u32.wrapping_mul(i)))
             .collect();
         let path = std::env::temp_dir().join(format!("npy-parts-{}.npy", std::process::id()));
         write_u32_parts(
