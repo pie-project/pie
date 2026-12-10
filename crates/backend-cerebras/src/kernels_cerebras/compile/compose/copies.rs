@@ -141,14 +141,30 @@ fn split(plan: &Plan) -> R<KernelCopies> {
     let d = Dims::of(plan)?;
     let k = d.k;
     let lwa = d.hcc * d.nqa + d.qo * d.hcc;
+    let both = u32::from(plan.shape.attn.bias && plan.shape.attn.qk_norm);
+    let pick_bias = u32::from(
+        plan.shape
+            .moe
+            .and_then(|m| m.sigmoid)
+            .is_some_and(|g| g.pick_bias),
+    );
     Ok(KernelCopies {
         moe: Some(MoeCopies {
             w: k * lwa,
-            wx: k * d.nex * d.xe,
+            wx: k * d.nb * d.xe,
             wr: k * d.hcc,
-            cx: [2 * k * d.hcc, k * d.hcc, k * d.nex * d.hcc],
-            cya: [k * d.nqa, k * d.qh, d.nlv * 8 * 2 * d.nrot],
-            cym: [k, k * d.nex * 2 * d.ic, k * d.nex * 2],
+            cx: [2 * k * d.hcc, k * d.hcc, k * d.nb * d.hcc],
+            // (q / k / v biases and head norms both: the norms' weights after the biases)
+            cya: [
+                k * d.nqa + both * k * (d.qo + d.dc),
+                k * d.qh,
+                d.nlv * 8 * 2 * d.nrot,
+            ],
+            cym: [
+                2 * k + pick_bias * k * d.nex,
+                k * d.nb * 2 * d.ic,
+                k * d.nb * 2,
+            ],
             wx_from: if plan.shape.moe.is_some_and(|m| m.quantized) {
                 vec![(
                     "model.layers.*.mlp.experts.{gate_up,down}_proj_blocks".to_string(),

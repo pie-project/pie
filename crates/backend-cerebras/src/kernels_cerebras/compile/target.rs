@@ -10,7 +10,7 @@ use poem_ir::{
 use super::compose::BiasOn;
 use super::plan::{
     Act, AttnSpec, GdnSpec, HeadSpec, LayerKind, MlpSpec, MoeSpec, NormSpec, Plan, PleSpec, Preset,
-    RopeSpec, Shape, YarnSpec,
+    RopeSpec, Shape, SigmoidRoute, YarnSpec,
 };
 
 type R<T> = Result<T, String>;
@@ -26,10 +26,11 @@ struct Layer {
     heads: Option<(u32, u32, u32)>,
     gdn: Option<GdnSpec>,
     glu: Option<(u32, GluAct)>,
-    /// GLUs the layer runs (a shared expert's or a parallel dense MLP's beside the first), and
-    /// the node the last one's match ends before.
-    glus: u32,
+    /// The MLPs the layer runs, (routed, width, activation): its routed experts', a shared
+    /// expert's or a dense MLP's; and the node the last one's match ends before.
+    mlps: Vec<(bool, u32, GluAct)>,
     glu_end: usize,
+    sigmoid: Option<SigmoidRoute>,
     moe: Option<(u32, u32)>,
     row_norms: u32,
     head_norm: bool,
@@ -60,17 +61,111 @@ fn maker(trace: &Trace, v: ValueId) -> Option<&Operation> {
     }
 }
 
-/// Whether `v` is a projection's output, through casts and a column split.
-fn projected(trace: &Trace, mut v: ValueId) -> bool {
+/// Whether `v` is a projection's output, through casts and a column split: `Some(true)` the
+/// routed experts', `Some(false)` a dense one's.
+fn projected(trace: &Trace, mut v: ValueId) -> Option<bool> {
     for _ in 0..4 {
         match maker(trace, v) {
-            Some(Operation::Linear(_)) => return true,
+            Some(Operation::Linear(Linear::IndexedMatmul { .. })) => return Some(true),
+            Some(Operation::Linear(_)) => return Some(false),
             Some(Operation::Elemwise(Elemwise::Cast { x, .. }))
             | Some(Operation::Gather(Gather::SplitCols { x, .. })) => v = *x,
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
+}
+
+/// The MoE model's experts (`routes`: the first routed layer's experts and top k): every routed
+/// layer's experts of one width and activation, a shared expert beside them run as `shared` more
+/// experts every token takes (its width a multiple of theirs, its output added), and dense layers
+/// only before the routed ones, each run as experts a token takes (its width padded to theirs,
+/// at most the experts a token takes).
+fn moe_spec(trace: &Trace, layers: &[Layer], routes: (u32, u32)) -> R<MoeSpec> {
+    let (experts, top_k) = routes;
+    let routed = |y: &Layer| y.mlps.iter().filter(|m| m.0).cloned().collect::<Vec<_>>();
+    let first = layers
+        .iter()
+        .position(|y| y.moe.is_some())
+        .ok_or("wafer: no routed layer")?;
+    let (_, ie, act) = routed(&layers[first])
+        .first()
+        .cloned()
+        .ok_or("wafer: routed experts with no GLU")?;
+    let mut shared = None;
+    for (l, y) in layers.iter().enumerate() {
+        let dense: Vec<_> = y.mlps.iter().filter(|m| !m.0).cloned().collect();
+        if dense.iter().any(|m| m.2 != act) {
+            return Err(format!(
+                "wafer: layer {l}'s dense MLP's activation is not its experts'"
+            ));
+        }
+        if l < first {
+            if dense.len() != 1 || y.moe.is_some() {
+                return Err(format!("wafer: layer {l} runs {} dense MLPs", dense.len()));
+            }
+            continue;
+        }
+        let r = routed(y);
+        if y.moe != Some(routes)
+            || r.len() != 1
+            || r[0].1 != ie
+            || r[0].2 != act
+            || y.sigmoid != layers[first].sigmoid
+        {
+            return Err(format!(
+                "wafer: layer {l}'s MLP is not layer {first}'s routed experts (dense layers \
+                 run only before the routed ones)"
+            ));
+        }
+        let width: u32 = dense.iter().map(|m| m.1).sum();
+        if !width.is_multiple_of(ie) {
+            return Err(format!(
+                "wafer: layer {l}'s shared expert is {width} wide, not a multiple of the experts' {ie}"
+            ));
+        }
+        if *shared.get_or_insert(width / ie) != width / ie {
+            return Err(format!("wafer: layer {l}'s shared expert is not the others'"));
+        }
+    }
+    let shared = shared.unwrap_or(0);
+    let picks = top_k + shared;
+    for (l, y) in layers[..first].iter().enumerate() {
+        let w = y.mlps[0].1;
+        if w.div_ceil(ie) > picks {
+            return Err(format!(
+                "wafer: layer {l}'s dense MLP of {w} is more than the {picks} experts of {ie} a \
+                 token takes"
+            ));
+        }
+    }
+    let m = MoeSpec {
+        experts,
+        top_k,
+        expert_intermediate: ie,
+        router_bias: layers.iter().any(|y| y.router_bias),
+        expert_bias: layers.iter().any(|y| y.expert_bias),
+        quantized: layers.iter().any(|y| y.quantized),
+        shared,
+        dense_first: first as u32,
+        sigmoid: layers[first].sigmoid,
+    };
+    if (shared > 0 || first > 0) && (m.quantized || m.expert_bias) {
+        return Err(
+            "wafer: a shared expert or dense layers beside quantized or biased experts".into(),
+        );
+    }
+    // a shared expert's params are its gate | up and down alone (no gate of its own)
+    if shared > 0
+        && let Some(p) = trace.params.iter().find(|p| {
+            p.name.contains("mlp.shared")
+                && !p.name.ends_with("mlp.shared.gate_up")
+                && !p.name.ends_with("mlp.shared.down")
+        })
+    {
+        return Err(format!("wafer: a shared expert with {}", p.name));
+    }
+    Ok(m)
 }
 
 pub(crate) fn act(a: &GluAct) -> R<Act> {
@@ -221,8 +316,8 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             y.glu.get_or_insert((m.intermediate, m.act));
             y.glu_end = at + n.max(1);
             // (an MLP's up leg is a projection's; Gemma's per-layer input gate's is the input)
-            if m.packed.or(m.up).is_some_and(|v| projected(trace, v)) {
-                y.glus += 1;
+            if let Some(routed) = m.packed.or(m.up).and_then(|v| projected(trace, v)) {
+                y.mlps.push((routed, m.intermediate, m.act));
             }
         }
         match &node.op {
@@ -278,6 +373,41 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 return Err(refuse(
                     "linear.moe_combine with a shared expert: no kernel adds one".into(),
                 ));
+            }
+            Operation::Linear(Linear::MoeRoute {
+                ids,
+                table,
+                bias,
+                scale,
+                hint,
+                score,
+                ..
+            }) if ids.is_none()
+                && table.is_none()
+                && scale.is_none()
+                && hint.is_none()
+                && matches!(score, RouteScore::Sigmoid { .. })
+                && bias.is_none_or(|b| {
+                    matches!(
+                        trace.values.get(b.0 as usize).map(|d| &d.def),
+                        Some(Def::Weight(p)) if trace.params[*p as usize].name.ends_with("mlp.bias")
+                    )
+                }) =>
+            {
+                if let RouteScore::Sigmoid {
+                    renormalize,
+                    scaling,
+                } = score
+                {
+                    y.sigmoid = Some(SigmoidRoute {
+                        renormalize: *renormalize,
+                        scaling: *scaling,
+                        pick_bias: bias.is_some(),
+                    });
+                }
+                if let Operation::Linear(Linear::MoeRoute { experts, top_k, .. }) = &node.op {
+                    y.moe = Some((*experts, *top_k));
+                }
             }
             Operation::Linear(Linear::MoeRoute {
                 ids,
@@ -443,33 +573,27 @@ pub fn shape(trace: &Trace) -> R<Shape> {
         .and(attention(false))
         .map(|(_, kv, _)| kv)
         .filter(|&kv| kv != kv_heads);
-    // (the kernels run one MLP a layer, routed or dense, the same kind in every layer)
-    if let Some(l) = layers.iter().position(|y| y.glus > 1) {
-        return Err(format!(
-            "wafer: layer {l} runs {} MLPs (a shared expert or a parallel dense MLP): \
-             the kernels run one",
-            layers[l].glus
-        ));
-    }
-    if let Some(l) = layers
-        .iter()
-        .position(|y| y.moe.is_some() != layers[0].moe.is_some())
-    {
-        return Err(format!(
-            "wafer: layer {l}'s MLP is {} and layer 0's is not: the kernels run one kind",
-            if layers[l].moe.is_some() { "routed" } else { "dense" }
-        ));
-    }
-    let first = &layers[0];
-    let (intermediate, glu) = first.glu.ok_or("wafer: layer 0 has no MLP")?;
-    let moe = first.moe.map(|(experts, top_k)| MoeSpec {
-        experts,
-        top_k,
-        expert_intermediate: intermediate,
-        router_bias: layers.iter().any(|y| y.router_bias),
-        expert_bias: layers.iter().any(|y| y.expert_bias),
-        quantized: layers.iter().any(|y| y.quantized),
-    });
+    let (moe, intermediate, glu) = match layers.iter().find_map(|y| y.moe) {
+        None => {
+            // a dense model: one MLP a layer
+            if let Some(l) = layers.iter().position(|y| y.mlps.len() > 1) {
+                return Err(format!(
+                    "wafer: layer {l} runs {} MLPs (a parallel dense MLP): the kernels run one",
+                    layers[l].mlps.len()
+                ));
+            }
+            let (intermediate, glu) = layers[0].glu.ok_or("wafer: layer 0 has no MLP")?;
+            (None, intermediate, glu)
+        }
+        Some(routes) => {
+            let m = moe_spec(trace, &layers, routes)?;
+            let act = layers
+                .iter()
+                .find_map(|y| y.mlps.iter().find(|m| m.0).map(|m| m.2.clone()))
+                .ok_or("wafer: routed experts with no GLU")?;
+            (Some(m), m.expert_intermediate, act)
+        }
+    };
     let mut rope = layers
         .iter()
         .find_map(|y| y.rope.clone())

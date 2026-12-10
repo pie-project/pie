@@ -105,7 +105,8 @@ params! {
     /// defaults.
     pub struct CyMoe {
         K: u32, Ic: u32, NEX: u32, TK: u32, HR: u32, GLUV: u32, DIAG: u32, TSTAMP: u32, FIFOW: u32,
-        NRM: u32, MIXK: u32, EPS: Lit, RB: u32, GB: u32, PSC: u32, GLU: u32, SWA: Lit,
+        NRM: u32, MIXK: u32, EPS: Lit, RB: u32, GB: u32, PSC: u32, GLU: u32, SWA: Lit, SX: u32,
+        DNS: u32, SIG: u32, RNORM: u32, RSC: Lit, PB: u32,
     }
 }
 
@@ -172,8 +173,12 @@ pub struct Dims {
     pub dc: u32,
     pub nrot: u32,
     pub ic: u32,
+    /// The router's experts and top k; the bank's experts and the picks a token (the shared
+    /// expert's past them, [`crate::kernels_cerebras::compile::plan::MoeSpec::bank`]).
     pub nex: u32,
     pub tk: u32,
+    pub nb: u32,
+    pub tks: u32,
     pub nqa: u32,
     pub qo: u32,
     pub xe: u32,
@@ -212,6 +217,8 @@ impl Dims {
             ic,
             nex: moe.experts,
             tk: moe.top_k,
+            nb: moe.bank(),
+            tks: moe.picks(),
             nqa: qh * dc + 2 * dc,
             qo: qh * dc,
             xe: if moe.quantized {
@@ -260,8 +267,8 @@ pub fn kernels(prog: &Program) -> R<Kernels> {
         K: d.k,
         Hc: d.hcc,
         Ic: d.ic,
-        NEX: d.nex,
-        TK: d.tk,
+        NEX: d.nb,
+        TK: d.tks,
         DIAG: 0,
         TSTAMP: 0,
         FIFOW: 32,
@@ -273,8 +280,8 @@ pub fn kernels(prog: &Program) -> R<Kernels> {
     let cx = CtlCx {
         K: d.k,
         Hc: d.hcc,
-        NEX: d.nex,
-        TK: d.tk,
+        NEX: d.nb,
+        TK: d.tks,
         DIAG: 0,
         XKEEP: 0,
         XDLY: 0,
@@ -305,6 +312,7 @@ pub fn kernels(prog: &Program) -> R<Kernels> {
         SKW: 0,
     };
     out.insert(CYA, KernelBuild::of(&CY_ATT, cya)?);
+    let sig = s.moe.and_then(|m| m.sigmoid);
     let cym = CyMoe {
         K: d.k,
         Ic: d.ic,
@@ -324,6 +332,12 @@ pub fn kernels(prog: &Program) -> R<Kernels> {
         GLU: sc.glu,
         // the GLU's alpha: gpt-oss's 1.702, SiLU's 1
         SWA: Lit::f64(if sc.glu == 1 { 1.0 } else { 1.702 }),
+        SX: d.tks - d.tk,
+        DNS: u32::from(s.moe.is_some_and(|m| m.dense_first > 0)),
+        SIG: u32::from(sig.is_some()),
+        RNORM: u32::from(sig.is_none_or(|g| g.renormalize)),
+        RSC: Lit::f32(sig.map_or(1.0, |g| g.scaling)),
+        PB: u32::from(sig.is_some_and(|g| g.pick_bias)),
     };
     out.insert(CYM, KernelBuild::of(&CY_MOE, cym)?);
     out.insert(Kind::IDLE, KernelBuild::of(&FILLER, Params::default())?);

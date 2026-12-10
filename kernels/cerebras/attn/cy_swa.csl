@@ -6,7 +6,7 @@
 //   l outside the f16 probabilities' window) -> multicast [o | redo] (+ the steps ln l_h after it)
 //   and mref += ln l_h.
 // The host places dims (d, d + 32) of each head side by side, NROT pairs a column.
-// Exports qb (f32 [layer][NQA] biases; QKN 1: the q / k norms' weights), snk (f32 [layer][Qh]),
+// Exports qb (f32 [layer][NQA] biases; QKN 1: the q / k norms' weights, after the biases where both), snk (f32 [layer][Qh]),
 // rot (RoPE tables [NLV][8][cos | sin][NROT]); tdbg[1 + 3 K + l]: each layer's redo passes.
 //
 // Params: pe, math, ON (false: another mixer kind's unit), K, NQA, Qh, Dc, NROT, NLV (positions <
@@ -33,7 +33,11 @@ const QD: u16 = Qh * Dc;
 const NV: u16 = Qh * (Dc + 1);
 const QN: u16 = if (ON) Qh else 1;
 const QAN: u16 = if (ON) NQA else 1;
-var qb = @zeros([if (ON) K * NQA else 1]f32);
+// q / k / v biases (QB) a layer, the head norms' weights (QKN, [Qh Dc | Dc]) in their place, or
+// after every layer's biases where both
+const QNB: u16 = if (QB == 1 and QKN == 1) K * NQA else 0;
+const QNW: u16 = if (QB == 1 and QKN == 1) QD + Dc else NQA;
+var qb = @zeros([if (ON) K * NQA + (if (QNB > 0) K * (QD + Dc) else 0) else 1]f32);
 const qb_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{QAN} -> qb[i] });
 var snk = @zeros([if (ON) K * Qh else 1]f32);
 var mref = @zeros([if (ON) K * Qh else 1]f32); //-seats
@@ -158,7 +162,7 @@ fn layer(l: u16, pos: u32) void {
     var d: u16 = 0;
     while (d < Dc) : (d += 1) { const v = pe.t[QD + d]; ks += v * v; }
     pe.u[QD + 2 * Dc + 1 + Qh] = ks;
-    @fmuls(pe.tv(0, QD + Dc), pe.tv(0, QD + Dc), @set_dsd_length(@set_dsd_base_addr(qb_d, @ptrcast([*]f32, &qb[l * NQA])), QD + Dc));
+    @fmuls(pe.tv(0, QD + Dc), pe.tv(0, QD + Dc), @set_dsd_length(@set_dsd_base_addr(qb_d, @ptrcast([*]f32, &qb[QNB + l * QNW])), QD + Dc));
   }
   rope_tables_at(pos);
   rope_v();

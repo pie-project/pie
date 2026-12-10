@@ -72,7 +72,7 @@ impl Features {
             matvec += mix / (rows * att_cols);
             let mlp = match s.moe {
                 Some(m) => {
-                    f64::from(m.top_k) * 3.0 * h * f64::from(m.expert_intermediate)
+                    f64::from(m.picks()) * 3.0 * h * f64::from(m.expert_intermediate)
                         + h * f64::from(m.experts)
                 }
                 None => 3.0 * h * f64::from(s.mlp.width(l as u32)),

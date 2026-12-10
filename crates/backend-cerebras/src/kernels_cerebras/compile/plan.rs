@@ -98,7 +98,7 @@ impl MlpSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MoeSpec {
     pub experts: u32,
     pub top_k: u32,
@@ -112,6 +112,40 @@ pub struct MoeSpec {
     /// The experts' banks quantized (gpt-oss's MXFP4); else 16-bit.
     #[serde(default, skip_serializing_if = "is_false")]
     pub quantized: bool,
+    /// A shared expert, as this many more experts of the bank (`experts ..`) every token takes
+    /// with weight 1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shared: u32,
+    /// The first layers' dense MLPs, each the bank's first experts (zero past its width) a token
+    /// takes, all of them, with weight 1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_first: u32,
+    /// A sigmoid router; else a softmax over the top k.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigmoid: Option<SigmoidRoute>,
+}
+
+/// A sigmoid router: the top k by score (plus a pick bias, `mlp.bias`, where given), each
+/// weighed by its score (over the picked scores' sum where renormalized), times `scaling`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SigmoidRoute {
+    pub renormalize: bool,
+    pub scaling: f32,
+    pub pick_bias: bool,
+}
+
+impl MoeSpec {
+    /// The experts a layer's bank holds: the routed ones, then the shared expert's.
+    #[must_use]
+    pub fn bank(&self) -> u32 {
+        self.experts + self.shared
+    }
+
+    /// The experts a token takes: the top k, then the shared expert's.
+    #[must_use]
+    pub fn picks(&self) -> u32 {
+        self.top_k + self.shared
+    }
 }
 
 /// Qwen3.5's gated delta net: its key / value heads and their dims (`linear_*` of the config).

@@ -106,7 +106,7 @@ fn body(s: &Shape, l: usize) -> LayerBody {
         ops: vec![op("elemwise.rmsnorm", h)],
     };
     let (width, experts) = match s.moe {
-        Some(m) => (m.expert_intermediate, Some((m.experts, m.top_k))),
+        Some(m) => (m.expert_intermediate, Some((m.bank(), m.picks()))),
         None => (s.mlp.width(l as u32), None),
     };
     let a = &s.attn;

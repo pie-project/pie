@@ -204,10 +204,6 @@ pub fn refuse(shape: &Shape) -> R<()> {
     let (unmet, kernels): (Vec<(bool, &str)>, &str) = if set == KernelSet::Experts {
         (
             vec![
-                (
-                    a.bias && a.qk_norm,
-                    "q / k / v biases together with q / k head norms",
-                ),
                 (a.output_gate, "an attention output gate"),
                 (
                     !matches!(shape.mlp.act, Act::SwigluOai | Act::Silu),

@@ -63,7 +63,7 @@ impl Moving {
                     att += 2.0 * hc * (ceil(outs, att_cols) + ceil(q, att_cols));
                     mlp += match s.moe {
                         Some(m) => {
-                            f64::from(m.experts)
+                            f64::from(m.bank())
                                 * 3.0
                                 * f64::from(s.hidden)
                                 * f64::from(m.expert_intermediate)
