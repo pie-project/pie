@@ -560,6 +560,7 @@ impl Run<'_> {
 
     /// A dry walk's landed collective: the await and take kernels a live
     /// one fires, built over `t` (the dry frame runs nothing).
+    #[cfg(target_vendor = "apple")]
     fn host_landed_dry(
         &self,
         t: crate::kernels_metal::Tensor,
