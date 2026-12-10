@@ -56,7 +56,11 @@ fn unpacks(dtype: Dtype) -> bool {
 /// An adapter bank is not: the model's own weights run without one, and an adapter a registration
 /// or a lane names is refused where it is named.
 pub fn admit(trace: &Trace) -> Result<(), Refusal> {
-    if let Some(bank) = trace.banks.iter().find(|b| matches!(b.kind, BankKind::Experts)) {
+    if let Some(bank) = trace
+        .banks
+        .iter()
+        .find(|b| matches!(b.kind, BankKind::Experts))
+    {
         return Err(Refusal::StreamedBank(bank.name.clone()));
     }
     match trace.params.iter().find(|p| !unpacks(p.dtype)) {

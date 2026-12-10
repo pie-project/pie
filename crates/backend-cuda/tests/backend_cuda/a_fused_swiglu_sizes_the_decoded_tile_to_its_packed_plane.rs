@@ -196,7 +196,7 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> backend_cuda::Result<(Vec<f32>, Vec<
         slots: 1,
         kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
-        context_from: Default::default(),
+        context_declared: false,
         ordinal: 0,
         // Eager: the fold is read off the walk, not a recorded body.
         knobs: Knobs {

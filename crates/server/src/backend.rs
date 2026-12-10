@@ -356,6 +356,13 @@ fn default_disk_kv_dir(
 
 /// The context the model at `snapshot_dir` declares, stretched by the yarn
 /// factor a deployment turns at past the config.
+#[cfg_attr(
+    not(any(feature = "backend-cuda", feature = "net")),
+    allow(
+        dead_code,
+        reason = "with no engine and no remote stages nothing loads a model"
+    )
+)]
 fn declared_context(
     snapshot_dir: &Path,
     overrides: &runtime::engine::load::Overrides,
@@ -2740,7 +2747,14 @@ pub(crate) fn create_gpu_tp_shard_group(
 
     let platform = tp_group_platform(&rank_kinds)?;
     let default_cap = loopback_rank_default_budget(platform, tp, unified_device_capacity(platform));
-    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, platform, default_cap);
+    cap_loopback_vram(
+        &mut residency,
+        all_loopback,
+        tp,
+        max_context,
+        platform,
+        default_cap,
+    );
     let mut stage_res = residency;
     stage_res.disk_kv_budget = Some(0);
     if platform == poem_ir::Platform::Metal {

@@ -167,7 +167,7 @@ fn load(fixture: &Fixture, overrides: &str, tokens: u32) -> Shell {
         slots: 1,
         kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
-        context_from: Default::default(),
+        context_declared: false,
         ordinal: 0,
         // The fixture's own profile directory: the first load times each
         // decode product's kernels and keeps its picks there, and every

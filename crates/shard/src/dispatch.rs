@@ -207,8 +207,10 @@ mod tests {
     }
 
     fn step(lanes: usize) -> StepPacket {
-        let mut step = engine::Step::default();
-        step.lanes = vec![Default::default(); lanes];
+        let step = engine::Step {
+            lanes: vec![Default::default(); lanes],
+            ..engine::Step::default()
+        };
         StepPacket {
             control: engine::wire::ControlPlan::Inline(Default::default()),
             step,

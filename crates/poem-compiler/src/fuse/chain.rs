@@ -411,7 +411,7 @@ fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
         op.outputs(&mut outs);
         let each = |v: &ValueId| match &trace.values[v.0 as usize].ty {
             Ty::Tensor { shape, .. } => match shape.as_slice() {
-                [dim] | [dim, Dim::Const(1)] if !matches!(dim, Dim::Const(_)) => Some(dim.clone()),
+                [dim] | [dim, Dim::Const(1)] if !matches!(dim, Dim::Const(_)) => Some(*dim),
                 _ => None,
             },
             Ty::Struct(_) => None,
@@ -420,8 +420,12 @@ fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
         // scalars, read where they are)
         if !is_reduce
             && !outs.is_empty()
-            && outs.iter().all(|v| matches!(form(trace, *v), Some(Form::Each)))
-            && ins_of(op).iter().all(|v| matches!(form(trace, *v), Some(Form::Each | Form::One)))
+            && outs
+                .iter()
+                .all(|v| matches!(form(trace, *v), Some(Form::Each)))
+            && ins_of(op)
+                .iter()
+                .all(|v| matches!(form(trace, *v), Some(Form::Each | Form::One)))
             && !ins_of(op).iter().any(|v| of_runtime(trace, *v, 64))
             && let Some(dim) = each(&outs[0])
         {

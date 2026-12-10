@@ -5,8 +5,8 @@
 //! weight PE's `AROW` its run's role ([`overrides`]). [`RunCopies`] copies each unit run by run.
 
 use crate::kernels_cerebras::compile::abi::{Overrides, Param};
-use crate::kernels_cerebras::compile::kernels::KernelSet;
 use crate::kernels_cerebras::compile::floor::{Rect, Unit, skip};
+use crate::kernels_cerebras::compile::kernels::KernelSet;
 use crate::kernels_cerebras::compile::plan::{LayerKind, Plan, RowRun};
 use crate::kernels_cerebras::compile::program::Program;
 use crate::kernels_cerebras::compile::role::Place;
@@ -67,7 +67,11 @@ pub fn unit_masks(plan: &Plan) -> Option<Vec<u32>> {
     let (k, units) = (plan.partition.layers_per_unit, plan.partition.units);
     let global = |l: u32| matches!(plan.shape.layers.get(l as usize), Some(LayerKind::Global));
     let m: Vec<u32> = (0..units)
-        .map(|u| (0..k).filter(|&l| global(u * k + l)).fold(0, |m, l| m | (1 << l)))
+        .map(|u| {
+            (0..k)
+                .filter(|&l| global(u * k + l))
+                .fold(0, |m, l| m | (1 << l))
+        })
         .collect();
     m.iter().any(|&x| x != m[0]).then_some(m)
 }

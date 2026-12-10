@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use poem::star::Package;
 pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
@@ -397,7 +397,7 @@ pub fn package(name: &str) -> Option<Arc<Package>> {
     if let Some(catalog) = OVERLAID.get().or_else(|| CATALOG.get()) {
         return catalog.package(name).cloned();
     }
-    let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut served = SERVED.lock().expect("the served catalog lock poisoned");
     if let Some(found) = served.get(name) {
         return found.clone();
     }

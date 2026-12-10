@@ -782,7 +782,11 @@ pub fn gather(p: &Program, a: &HostArray) -> R<Option<Gather>> {
             for t in 0..b.unit.rows {
                 let tr = trace_row(p, *unit, t) as u32;
                 // (a row of a later class of the unit's: its class's own value)
-                let class = b.sched.as_ref().and_then(|s| s.rows.get(t as usize)).map(|r| r.0);
+                let class = b
+                    .sched
+                    .as_ref()
+                    .and_then(|s| s.rows.get(t as usize))
+                    .map(|r| r.0);
                 let mut o = 0;
                 for &(base, from, len) in parts {
                     let base = class

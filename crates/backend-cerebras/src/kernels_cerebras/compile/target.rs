@@ -125,7 +125,9 @@ fn moe_spec(trace: &Trace, layers: &[Layer], routes: (u32, u32)) -> R<MoeSpec> {
             ));
         }
         if *shared.get_or_insert(width / ie) != width / ie {
-            return Err(format!("wafer: layer {l}'s shared expert is not the others'"));
+            return Err(format!(
+                "wafer: layer {l}'s shared expert is not the others'"
+            ));
         }
     }
     let shared = shared.unwrap_or(0);
@@ -589,7 +591,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             let m = moe_spec(trace, &layers, routes)?;
             let act = layers
                 .iter()
-                .find_map(|y| y.mlps.iter().find(|m| m.0).map(|m| m.2.clone()))
+                .find_map(|y| y.mlps.iter().find(|m| m.0).map(|m| m.2))
                 .ok_or("wafer: routed experts with no GLU")?;
             (Some(m), m.expert_intermediate, act)
         }

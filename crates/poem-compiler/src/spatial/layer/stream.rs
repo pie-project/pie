@@ -357,7 +357,9 @@ pub fn lower_with(
                     || matches!(trace.nodes[at].op, Operation::Attn(_))
                     || outs.iter().any(|v| {
                         kept.get(v.0 as usize).copied().unwrap_or(true)
-                            || readers.get(v.0 as usize).is_some_and(|r| r.iter().any(|&m| run[m]))
+                            || readers
+                                .get(v.0 as usize)
+                                .is_some_and(|r| r.iter().any(|&m| run[m]))
                     });
                 run[at] = live;
             }
@@ -382,11 +384,15 @@ pub fn lower_with(
             read.extend(ins.iter().copied());
         }
         let mut outs = Vec::new();
-        let casts: Vec<usize> = (0..nodes).filter(|&at| any[at] && vector_cast(at)).collect();
+        let casts: Vec<usize> = (0..nodes)
+            .filter(|&at| any[at] && vector_cast(at))
+            .collect();
         for at in casts {
             outs.clear();
             trace.nodes[at].op.outputs(&mut outs);
-            if !outs.iter().any(|o| read.contains(o)) && !trace.outputs.iter().any(|o| outs.contains(&o.value)) {
+            if !outs.iter().any(|o| read.contains(o))
+                && !trace.outputs.iter().any(|o| outs.contains(&o.value))
+            {
                 any[at] = false;
             }
         }

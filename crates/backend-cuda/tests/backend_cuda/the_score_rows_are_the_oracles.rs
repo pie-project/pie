@@ -118,7 +118,7 @@ fn shell(trace: Trace, path: &Path) -> Shell {
         slots: LANES,
         kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
-        context_from: Default::default(),
+        context_declared: false,
         ordinal: 0,
         knobs: backend_cuda::Knobs {
             // Every lane fires in one fire: the load lays its rungs to the

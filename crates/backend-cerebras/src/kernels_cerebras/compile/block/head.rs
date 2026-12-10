@@ -43,7 +43,10 @@ pub fn across(plan: &Plan, floor: &Floor) -> R<Class> {
     if plan.head_across {
         Ok(HEAD_ACROSS)
     } else {
-        Err("head: the unit before the last hands x across into the CX the head's x leaves (HH)".into())
+        Err(
+            "head: the unit before the last hands x across into the CX the head's x leaves (HH)"
+                .into(),
+        )
     }
 }
 

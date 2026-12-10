@@ -533,14 +533,7 @@ impl<'g> Gen<'g> {
                         } else {
                             self.val(gt.out)
                         };
-                        gp.extend([
-                            N(fword(f)),
-                            N(ws),
-                            N(rm),
-                            N(cs),
-                            d,
-                            N(g.chunk(gt.out)),
-                        ]);
+                        gp.extend([N(fword(f)), N(ws), N(rm), N(cs), d, N(g.chunk(gt.out))]);
                     }
                     Kind::Shuffle(r, rr) => {
                         h.push(N(3));
@@ -553,15 +546,7 @@ impl<'g> Gen<'g> {
                         if !self.shuf.contains(&(rr, c)) {
                             self.shuf.push((rr, c));
                         }
-                        gp.extend([
-                            N(fword(r)),
-                            N(ws),
-                            N(rm),
-                            N(cs),
-                            d,
-                            N(c),
-                            N(rr),
-                        ]);
+                        gp.extend([N(fword(r)), N(ws), N(rm), N(cs), d, N(c), N(rr)]);
                     }
                     Kind::Unshuffle(r, rh) => {
                         h.push(N(4));
@@ -659,7 +644,11 @@ impl<'g> Gen<'g> {
 /// A resampling factor's program word: a power of two's shift, another factor 32 past it (an
 /// integer divide on the PE: `dv`, `md`, `ml`).
 fn fword(f: u32) -> u32 {
-    if f.is_power_of_two() { f.trailing_zeros() } else { 32 + f }
+    if f.is_power_of_two() {
+        f.trailing_zeros()
+    } else {
+        32 + f
+    }
 }
 
 /// The interpreter every root runs over its program (`prog`): each pass's sweep, its ops a row
@@ -1297,10 +1286,11 @@ pub fn tile_spans(g: &GridProgram, m: usize, i: u32, j: u32) -> Vec<Span> {
                 s.push(match (ki, o) {
                     (Some(a), Some(b))
                         if a < mv.k
-                            && (mv.ones || match &mv.perm {
-                                Some(p) => p.get(b as usize) == Some(&a),
-                                None => i64::from(b) == i64::from(a) + i64::from(mv.shift),
-                            }) =>
+                            && (mv.ones
+                                || match &mv.perm {
+                                    Some(p) => p.get(b as usize) == Some(&a),
+                                    None => i64::from(b) == i64::from(a) + i64::from(mv.shift),
+                                }) =>
                     {
                         [UNIT, 0, 0, 1, 0, flags, 1, 0]
                     }
@@ -1310,9 +1300,8 @@ pub fn tile_spans(g: &GridProgram, m: usize, i: u32, j: u32) -> Vec<Span> {
         }
         return s;
     }
-    if mv.dw > 0 {
+    if let Some(c_in) = mv.k.checked_div(mv.dw) {
         // a depthwise one's: input column `t c_in + i` to output `i` alone, its weight `[i, t]`
-        let c_in = mv.k / mv.dw;
         for r in 0..kc {
             let ki = ins.get(r as usize).copied().filter(|&k| k < mv.k);
             for c in 0..nc {

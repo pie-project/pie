@@ -429,7 +429,7 @@ impl<I: PoolId> ShapePool<I> {
     #[must_use]
     pub fn vm_lid(&self, id: I) -> Option<u32> {
         self.vm.as_ref()?;
-        Some(u32::try_from(id.index()).ok()?.checked_sub(self.base)?)
+        id.index().checked_sub(self.base)
     }
 
     /// Converts a VM-relative logical ID back into this pool's slot ID.

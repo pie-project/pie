@@ -197,7 +197,11 @@ impl Ops {
         let rest = self.bin(Binary::Sub, slot, axis);
         let rung = self.bin(Binary::Div, rest, na);
         let rung = self.push(Op::Cast(rung, Elem::F32));
-        let step = self.f32(if ladder > 1 { 1.0 / (ladder - 1) as f32 } else { 0.0 });
+        let step = self.f32(if ladder > 1 {
+            1.0 / (ladder - 1) as f32
+        } else {
+            0.0
+        });
         let e = self.bin(Binary::Mul, rung, step);
         let mut angle = None;
         for (k, &(theta, pos)) in axes.iter().enumerate().rev() {

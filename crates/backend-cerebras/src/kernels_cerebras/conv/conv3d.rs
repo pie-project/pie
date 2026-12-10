@@ -48,8 +48,7 @@ fn price(p: &TileProgram, i: usize) -> f64 {
         // two 16-bit values a wavelet
         let ew = 4.0 * (th * kc / 2.0 * tuning::get().tiled_word + th * tuning::get().tiled_call)
             + 4.0 * f64::from(1u32 << lx.lsx) * tuning::get().tiled_hop;
-        let ns = 4.0
-            * ((tw + ew) * kc / 2.0 * tuning::get().tiled_word + tuning::get().tiled_call)
+        let ns = 4.0 * ((tw + ew) * kc / 2.0 * tuning::get().tiled_word + tuning::get().tiled_call)
             + 4.0 * f64::from(1u32 << lx.lsy) * tuning::get().tiled_hop;
         chunks * (fill + ew + ns)
     } else {

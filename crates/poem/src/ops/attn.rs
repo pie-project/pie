@@ -715,7 +715,16 @@ pub fn dense(
         && q.width().is_multiple_of(u64::from(head_dim))
         && k.width().is_multiple_of(u64::from(head_dim))
     {
-        return ragged(q, k, v, segments, segments, head_dim, sm_scale, RaggedMask::None);
+        return ragged(
+            q,
+            k,
+            v,
+            segments,
+            segments,
+            head_dim,
+            sm_scale,
+            RaggedMask::None,
+        );
     }
     let o = r.fresh(q.ty().clone());
     r.push(

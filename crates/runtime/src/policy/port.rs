@@ -882,9 +882,6 @@ impl Port {
     }
 }
 
-/// A port with no stores behind it, for tests that run a built-in policy
-/// over reports and read what it committed from the installed tables.
-
 /// A request's prompt length as its props state it before the inferlet
 /// runs: its token ids counted, else its text at about four bytes a token.
 fn arrival_prompt_tokens(props: &Props) -> Option<u32> {

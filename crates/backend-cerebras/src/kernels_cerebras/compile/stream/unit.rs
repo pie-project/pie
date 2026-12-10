@@ -1204,6 +1204,7 @@ pub fn bias_lineage(trace: &Trace, x: ValueId, w: u32) -> Option<Vec<u32>> {
 
 /// The split a biased product's chain is cut by ([`bias_lineage`]): its node, its widths, its
 /// parts and the chain's nodes.
+#[allow(clippy::type_complexity)]
 fn biased_split(trace: &Trace, nodes: &[u32]) -> Vec<(u32, Vec<u32>, Vec<ValueId>, Vec<u32>)> {
     let mut out = Vec::new();
     for &n in nodes {
@@ -1237,9 +1238,11 @@ fn split_lineage(trace: &Trace, n: u32) -> Option<Vec<u32>> {
     l
 }
 
+type LineageCache = std::collections::HashMap<(usize, usize, usize, u32), Option<Vec<u32>>>;
+
 thread_local! {
     /// [`split_lineage`]'s answers: (trace, its nodes, its values, the split) -> the chain.
-    static LINEAGE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, u32), Option<Vec<u32>>>> =
+    static LINEAGE: std::cell::RefCell<LineageCache> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -1385,9 +1388,11 @@ impl Drop for Held {
     }
 }
 
+type PartsCache = std::collections::HashMap<(usize, usize, usize, Vec<u32>), Option<Vec<Chain>>>;
+
 thread_local! {
     /// [`run_parts`]'s answers: (trace, its nodes, its values, the run) -> its regions.
-    static PARTS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, Vec<u32>), Option<Vec<Chain>>>> =
+    static PARTS: std::cell::RefCell<PartsCache> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -2279,7 +2284,7 @@ pub fn lower_through(
                 let g = r.width(narrow);
                 if from == side {
                     let m = moved(narrow);
-                    if !sides.contains_key(&m) {
+                    sides.entry(m).or_insert_with(|| {
                         steps.push(Step::Matvec {
                             node: at,
                             from,
@@ -2292,8 +2297,8 @@ pub fn lower_through(
                             x32: r.dtype(narrow) == Some(Dtype::F32),
                             round: r.round(narrow),
                         });
-                        sides.insert(m, from.flip());
-                    }
+                        from.flip()
+                    });
                     nc = Cols {
                         base: m,
                         from: 0,
@@ -2561,7 +2566,7 @@ pub fn lower_through(
             // (a lane value made on the rows: the lane bus takes the column roots' words, moved
             // across first)
             let m = moved(c.base);
-            if !sides.contains_key(&m) {
+            sides.entry(m).or_insert_with(|| {
                 steps.push(Step::Matvec {
                     node: u32::MAX,
                     from: Side::Row,
@@ -2574,8 +2579,8 @@ pub fn lower_through(
                     x32: r.dtype(c.base) == Some(Dtype::F32),
                     round: r.round(c.base),
                 });
-                sides.insert(m, Side::Col);
-            }
+                Side::Col
+            });
             (Cols { base: m, ..c }, Side::Col)
         } else {
             (c, side)
@@ -2780,9 +2785,12 @@ pub fn concat_out(trace: &Trace) -> BTreeMap<ValueId, (ValueId, u32)> {
     c
 }
 
+type ConcatOutCache =
+    std::collections::HashMap<(usize, usize, usize), BTreeMap<ValueId, (ValueId, u32)>>;
+
 thread_local! {
     /// [`concat_out`]'s answers: (trace, its nodes, its values) -> the parts.
-    static CONCAT_OUT: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), BTreeMap<ValueId, (ValueId, u32)>>> =
+    static CONCAT_OUT: std::cell::RefCell<ConcatOutCache> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -2985,9 +2993,9 @@ fn reader_index(trace: &Trace) -> Vec<Vec<u32>> {
 
 /// Whether a live node not of `own` reads `v` (`readers`: [`reader_index`]).
 fn reads_outside(readers: &[Vec<u32>], live: &[bool], v: ValueId, own: &BTreeSet<u32>) -> bool {
-    readers.get(v.0 as usize).is_some_and(|rs| {
-        rs.iter().any(|&n| live[n as usize] && !own.contains(&n))
-    })
+    readers
+        .get(v.0 as usize)
+        .is_some_and(|rs| rs.iter().any(|&n| live[n as usize] && !own.contains(&n)))
 }
 
 /// The bases a step reads (row and column values only; lanes and statics are resident).

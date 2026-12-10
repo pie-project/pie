@@ -95,7 +95,7 @@ impl Accounting {
             needed: self.minimum,
             room: self.pool,
             why: format!(
-            "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
+                "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
              {working_set} bytes and the device held {outside} of it for this process before \
              the load{budget}, leaving {capacity}; the weights that stay in device memory take \
              {weights} (every dense plane{streamable}) and one fire's activations, staged \
@@ -105,14 +105,14 @@ impl Accounting {
              evicts it, so this is a hard bound: serve a quantized deployment of the model (its \
              dense weights in fewer bytes), lower `[engine] max_context`, or raise \
              `[engine.memory] budget_device` where it is stated.",
-            working_set = self.working_set,
-            outside = self.outside,
-            capacity = self.capacity,
-            weights = self.weights,
-            fire = self.fire,
-            pool = self.pool,
-            minimum = self.minimum,
-        ),
+                working_set = self.working_set,
+                outside = self.outside,
+                capacity = self.capacity,
+                weights = self.weights,
+                fire = self.fire,
+                pool = self.pool,
+                minimum = self.minimum,
+            ),
         })
     }
 }

@@ -326,9 +326,11 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
     })
 }
 
+type GroupCache = std::collections::HashMap<(usize, usize, usize, u32), Option<Group>>;
+
 thread_local! {
     /// [`whole_group`]'s answers: (trace, its nodes, its values, the route) -> its group.
-    static GROUPS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, u32), Option<Group>>> =
+    static GROUPS: std::cell::RefCell<GroupCache> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 

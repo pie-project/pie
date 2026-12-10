@@ -125,6 +125,7 @@ pub fn pack(seats: &[Option<&Placed>], arena: &Arena) -> R<(Vec<u32>, Vec<u32>, 
 /// [`pack`], the programs `keep` first where every one fits beside the seats' (a socket's code
 /// then stays as it was while the seats change programs among them), else the seats' alone; and
 /// the programs laid out, in order.
+#[allow(clippy::type_complexity)]
 pub fn pack_keeping<'a>(
     keep: &[&'a Placed],
     seats: &[Option<&'a Placed>],

@@ -1489,9 +1489,8 @@ pub fn streams(p: &mut GemmProgram) -> R<()> {
                         _ if p == 0 => {}
                         // (a view's block: element by element, its runs a span)
                         m if w.0 == super::host::UNIT || *view != super::unit::View::Plain => {
-                            let os: Vec<u32> = (lo..hi)
-                                .map(|q| sf + m.map_or(q, |m| m.src(q)))
-                                .collect();
+                            let os: Vec<u32> =
+                                (lo..hi).map(|q| sf + m.map_or(q, |m| m.src(q))).collect();
                             ws.extend(view_block(w.0, *view, f16, *k, *n, k0..k1, &os));
                         }
                         None => ws.push([w.0, sf + lo, k0, p, *k, f16, kc, 1]),

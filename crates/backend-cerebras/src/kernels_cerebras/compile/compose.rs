@@ -75,7 +75,11 @@ pub fn bias_on(name: &str) -> Option<BiasOn> {
     let qkv = |o: &str| matches!(o, "q" | "k" | "v" | "qkv" | "q_proj" | "k_proj" | "v_proj");
     let owner = owner?;
     // (a packed projection's: its parts' names joined, q_proj_k_proj_v_proj)
-    if !qkv(owner) && ["q_proj", "k_proj", "v_proj"].iter().all(|p| owner.contains(p)) {
+    if !qkv(owner)
+        && ["q_proj", "k_proj", "v_proj"]
+            .iter()
+            .all(|p| owner.contains(p))
+    {
         return Some(BiasOn::Qkv);
     }
     match owner {

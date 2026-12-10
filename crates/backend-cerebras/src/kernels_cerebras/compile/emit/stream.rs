@@ -531,7 +531,13 @@ pub fn emit(p: &Program) -> R<Emitted> {
                     len: qh * w,
                     fill: Fill::Slices(
                         (0..qh)
-                            .map(|h| (table.0, (kc.head * qh + h) * (2 * max_len - 1) + max_len - n, w))
+                            .map(|h| {
+                                (
+                                    table.0,
+                                    (kc.head * qh + h) * (2 * max_len - 1) + max_len - n,
+                                    w,
+                                )
+                            })
                             .collect(),
                     ),
                 });
@@ -1570,14 +1576,16 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                                 let mut e = 0;
                                 while e < c {
                                     if from + e >= end {
-                                        let off = p.lane_offset(cc.base, last(from + e)).ok_or_else(|| {
-                                            format!(
-                                                "{}: lane %{} column {} is on no bus word",
-                                                u.name,
-                                                cc.base.0,
-                                                last(from + e)
-                                            )
-                                        })?;
+                                        let off = p
+                                            .lane_offset(cc.base, last(from + e))
+                                            .ok_or_else(|| {
+                                                format!(
+                                                    "{}: lane %{} column {} is on no bus word",
+                                                    u.name,
+                                                    cc.base.0,
+                                                    last(from + e)
+                                                )
+                                            })?;
                                         lane_pieces.push((
                                             off,
                                             1,
@@ -1864,7 +1872,12 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                 }
                 for (i, (c, f, len)) in parts.into_iter().enumerate() {
                     if zero(i) {
-                        g.put(late, &format!("  @fmovs(fab.fout(q_ks, {len}), @set_dsd_length(D_kz, {len}));\n"));
+                        g.put(
+                            late,
+                            &format!(
+                                "  @fmovs(fab.fout(q_ks, {len}), @set_dsd_length(D_kz, {len}));\n"
+                            ),
+                        );
                         continue;
                     }
                     for (_, src, m) in g.pieces(c.base, f, len)? {

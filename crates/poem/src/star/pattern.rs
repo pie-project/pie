@@ -2318,7 +2318,7 @@ fn load_libs_for_ast(
         let lib_sources: HashMap<&str, &str> = DEFAULT_MODEL_LIBS.iter().copied().collect();
         let mut cache = DEFAULT_FROZEN_LIBS
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .expect("the frozen libs lock poisoned");
         let mut visiting = Vec::new();
         for load in loads {
             if let Some(&dep_src) = lib_sources.get(load.module_id) {

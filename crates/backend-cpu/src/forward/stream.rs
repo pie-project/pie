@@ -333,7 +333,11 @@ impl Forward {
                     let mut v = vec![0i32];
                     for (l, lane) in step.lanes.iter().enumerate() {
                         let last = *v.last().unwrap_or(&0);
-                        let r = if select.holds(rows.words[l]) { lane.rows as i32 } else { 0 };
+                        let r = if select.holds(rows.words[l]) {
+                            lane.rows as i32
+                        } else {
+                            0
+                        };
                         v.push(last + r);
                     }
                     ints(lanes + 1, 1, v)
@@ -652,7 +656,11 @@ impl Run<'_> {
             } => {
                 let e = self.floats(embedding)?;
                 let heads = e.width;
-                let buckets = if bidirectional { num_buckets / 2 } else { num_buckets } as i32;
+                let buckets = if bidirectional {
+                    num_buckets / 2
+                } else {
+                    num_buckets
+                } as i32;
                 let exact = buckets / 2;
                 let log_ratio = (f64::from(max_distance) / f64::from(exact)).ln() as f32;
                 let bucket = |d: i32| -> usize {
@@ -664,7 +672,8 @@ impl Run<'_> {
                     let b = if n < exact {
                         n
                     } else {
-                        let x = (n as f32 / exact as f32).ln() / log_ratio * (buckets - exact) as f32;
+                        let x =
+                            (n as f32 / exact as f32).ln() / log_ratio * (buckets - exact) as f32;
                         (exact + x as i32).min(buckets - 1)
                     };
                     (base + b) as usize
@@ -975,7 +984,11 @@ impl Run<'_> {
                         for idx in pad..heads * angles {
                             let slot = idx - pad;
                             let (axis, f) = (slot % n, slot / n);
-                            let e = if ladder > 1 { f as f32 / (ladder - 1) as f32 } else { 0.0 };
+                            let e = if ladder > 1 {
+                                f as f32 / (ladder - 1) as f32
+                            } else {
+                                0.0
+                            };
                             let a = pos.v[t * pos.width + axis] * thetas[axis].powf(e);
                             let (sin, cos) = a.sin_cos();
                             let base = t * xs.width + (idx / angles) * hd;
@@ -1066,9 +1079,9 @@ impl Run<'_> {
                 let mut out = vec![0.0f32; rows * w];
                 for (row, &ln) in lv.iter().enumerate() {
                     let gi = usize::try_from(ln).ok().and_then(|ln| g.get(ln).copied());
-                    let first = gi.and_then(|gi| usize::try_from(gi).ok()).and_then(|gi| {
-                        (gi + 1 < c.len() && c[gi + 1] > c[gi]).then_some(c[gi])
-                    });
+                    let first = gi
+                        .and_then(|gi| usize::try_from(gi).ok())
+                        .and_then(|gi| (gi + 1 < c.len() && c[gi + 1] > c[gi]).then_some(c[gi]));
                     if let Some(f) = first.and_then(|f| usize::try_from(f).ok())
                         && f < xr
                     {
@@ -1172,7 +1185,10 @@ impl Run<'_> {
                 v,
                 q_indptr,
                 kv_indptr,
-                mask: mask @ (RaggedMask::None | RaggedMask::GroupBlockDiagonal | RaggedMask::RelativeBias { .. }),
+                mask:
+                    mask @ (RaggedMask::None
+                    | RaggedMask::GroupBlockDiagonal
+                    | RaggedMask::RelativeBias { .. }),
                 head_dim,
                 kv_heads,
                 sm_scale,
@@ -1182,7 +1198,9 @@ impl Run<'_> {
                 // a relative bias: a key `d` rows past its query (in its group) reads the
                 // table's column `d + max_len - 1`
                 let rel = match mask {
-                    RaggedMask::RelativeBias { table, max_len } => Some((self.floats(table)?, max_len as i64)),
+                    RaggedMask::RelativeBias { table, max_len } => {
+                        Some((self.floats(table)?, max_len as i64))
+                    }
                     _ => None,
                 };
                 let (qi, ki) = (self.ints(q_indptr)?, self.ints(kv_indptr)?);
@@ -1311,7 +1329,9 @@ impl Run<'_> {
                         let dst = &mut out[(o.off + r) * cout..(o.off + r + 1) * cout];
                         for (nn, d) in dst.iter_mut().enumerate() {
                             let acc = if depthwise {
-                                (0..taps).map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn]).sum()
+                                (0..taps)
+                                    .map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn])
+                                    .sum()
                             } else {
                                 dot(ws.row(nn), &patch)
                             };

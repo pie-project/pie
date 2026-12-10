@@ -310,7 +310,10 @@ fn twins(
     let mut out = BTreeMap::new();
     let (mut a, mut b) = (Vec::new(), Vec::new());
     for &c in classes.iter().skip(1) {
-        let theirs = runs.get(c).and_then(|r| r.get(si)).map_or(&[][..], |r| &r[..]);
+        let theirs = runs
+            .get(c)
+            .and_then(|r| r.get(si))
+            .map_or(&[][..], |r| &r[..]);
         if theirs.len() != nodes.len() {
             return Err(format!(
                 "stage {si}: class {c} runs {} nodes against its side's {}",
@@ -802,7 +805,9 @@ pub fn lower_units(
                 .iter()
                 .zip(&st.nodes)
                 .flat_map(|(side, nodes)| {
-                    apart(trace, prog, side, nodes).into_iter().map(move |s| (s, nodes))
+                    apart(trace, prog, side, nodes)
+                        .into_iter()
+                        .map(move |s| (s, nodes))
                 })
                 .collect();
             for (side, nodes) in sides.iter().map(|(s, n)| (s, *n)) {
@@ -1020,7 +1025,7 @@ pub fn program_at(
                 round16,
                 rope_lv: lv.max(1),
                 rope_bits: bits,
-                            rope_frac: !whole,
+                rope_frac: !whole,
                 straddle: false,
                 columns: None,
                 dup: at.per.max(1),
@@ -1355,8 +1360,7 @@ fn whole_positions(
                     | poem_ir::RuntimeInput::PatchPositions
                     // (a guest's positions: its tokens' or grid's indices, as it states them)
                     | poem_ir::RuntimeInput::Guest { .. }
-            )
-                || matches!(&trace.values[v.0 as usize].ty, poem_ir::Ty::Tensor { dtype, .. } if matches!(dtype, poem_ir::Dtype::I32 | poem_ir::Dtype::U32))
+            ) || matches!(&trace.values[v.0 as usize].ty, poem_ir::Ty::Tensor { dtype, .. } if matches!(dtype, poem_ir::Dtype::I32 | poem_ir::Dtype::U32))
         }
         Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => false,
         Def::Op(n) => {
@@ -1366,13 +1370,13 @@ fn whole_positions(
             let mut ins = Vec::new();
             node.op.inputs(&mut ins);
             // (a grid's cells: their whole indices)
-            let ok = name == "conv.cells" || moves && ins.iter().all(|&i| {
+
+            name == "conv.cells" || moves && ins.iter().all(|&i| {
                 // (a gather's row index: not an element it moves)
                 matches!(&trace.values[i.0 as usize].ty, poem_ir::Ty::Tensor { dtype, .. } if matches!(dtype, poem_ir::Dtype::I32 | poem_ir::Dtype::U32))
                     && name.starts_with("gather.")
                     || whole_positions(trace, i, word, memo)
-            });
-            ok
+            })
         }
     };
     memo.insert((v.0, word), r);

@@ -138,7 +138,13 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
         // where both (`[Qh Dc | Dc]` a layer)
         let both = a.bias && a.qk_norm;
         let qbw = k * nqa + if both { k * (qh * dc + dc) } else { 0 };
-        let qn_at = |l: usize| if both { k * nqa + l * (qh * dc + dc) } else { l * nqa };
+        let qn_at = |l: usize| {
+            if both {
+                k * nqa + l * (qh * dc + dc)
+            } else {
+                l * nqa
+            }
+        };
         let mut qb = File::new(format!("qb{u}"), vec![ax, qbw], Elem::F32);
         let mut snk = File::new(format!("snk{u}"), vec![ax, k * qh], Elem::F32);
         // the router's biases a layer, then 1 where the layer is dense, then the layers' pick
@@ -178,7 +184,8 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
             } else if pick_bias {
                 let pb = need(ln(ly, "mlp.bias"))?;
                 for c in 0..mx {
-                    rb.fills.push(id(c * rbw + 2 * k + l * nex, pb.clone(), range(0, nex)));
+                    rb.fills
+                        .push(id(c * rbw + 2 * k + l * nex, pb.clone(), range(0, nex)));
                 }
             }
             for r in 0..py {
@@ -219,11 +226,8 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
                         one(ly, &["attn.k_norm", "k_norm"])?,
                     );
                     for x in 0..qh {
-                        qb.fills.push(id(
-                            c * qbw + qn_at(l) + x * dc,
-                            qn.clone(),
-                            cdims(c % swa),
-                        ));
+                        qb.fills
+                            .push(id(c * qbw + qn_at(l) + x * dc, qn.clone(), cdims(c % swa)));
                     }
                     qb.fills
                         .push(id(c * qbw + qn_at(l) + qh * dc, kn, cdims(c % swa)));
@@ -281,7 +285,8 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
                             outs: (0..mx)
                                 .map(|c| {
                                     let g = part(j, width, c);
-                                    let up = g.iter().map(|&d| if d < 0 { d } else { d + width as i64 });
+                                    let up =
+                                        g.iter().map(|&d| if d < 0 { d } else { d + width as i64 });
                                     g.iter().copied().chain(up).collect()
                                 })
                                 .collect(),
@@ -392,9 +397,11 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
         File::new("rot", vec![ax, levels * radix * 2 * nrot], Elem::F32).with(Fill::Rope(Rope {
             freqs: (0..ax)
                 .map(|c| {
-                    vec![(0..nrot)
-                        .map(|q| inv.get((c % swa) * nrot + q).copied().unwrap_or(0.0))
-                        .collect()]
+                    vec![
+                        (0..nrot)
+                            .map(|q| inv.get((c % swa) * nrot + q).copied().unwrap_or(0.0))
+                            .collect(),
+                    ]
                 })
                 .collect(),
             levels,
@@ -455,7 +462,9 @@ mod tests {
     }
 
     fn value(name: &str, at: usize) -> f32 {
-        let h = name.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
+        let h = name.bytes().fold(7usize, |h, b| {
+            h.wrapping_mul(31).wrapping_add(usize::from(b))
+        });
         ((h.wrapping_add(at * 7) % 1999) as f32 - 999.0) / 1024.0
     }
 
@@ -464,7 +473,9 @@ mod tests {
         let b = std::fs::read(path).unwrap();
         let start = b.iter().position(|&c| c == b'\n').unwrap() + 1;
         b[start..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|w| u16::from_le_bytes([w[0], w[1]]))
             .collect()
     }
@@ -473,7 +484,9 @@ mod tests {
         let b = std::fs::read(path).unwrap();
         let start = b.iter().position(|&c| c == b'\n').unwrap() + 1;
         b[start..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]))
             .collect()
     }
@@ -645,7 +658,10 @@ mod tests {
         let shapes = |n: &str| {
             let has = |m: &str| t.params.iter().any(|q| q.name == m);
             let full = tiles::named(n, &has)?;
-            t.params.iter().find(|p| p.name == full).map(|p| p.shape.clone())
+            t.params
+                .iter()
+                .find(|p| p.name == full)
+                .map(|p| p.shape.clone())
         };
         let spec = super::tiles(&plan, &shapes).unwrap();
         let pa = &plan.partition;
@@ -660,20 +676,35 @@ mod tests {
             _ => None,
         };
         for u in 0..pa.units as usize {
-            let qb = spec.files.iter().find(|f| f.name == format!("qb{u}")).unwrap();
+            let qb = spec
+                .files
+                .iter()
+                .find(|f| f.name == format!("qb{u}"))
+                .unwrap();
             assert_eq!(qb.shape, vec![ax, w]);
             let fills: Vec<(usize, String)> = qb.fills.iter().filter_map(at).collect();
             for l in 0..k {
                 let ly = u * k + l;
                 for c in 0..ax {
                     let has = |o: usize, end: &str| {
-                        fills.iter().any(|(a2, s2)| *a2 == o && s2.starts_with(&format!("layers.{ly}.")) && s2.contains(end))
+                        fills.iter().any(|(a2, s2)| {
+                            *a2 == o && s2.starts_with(&format!("layers.{ly}.")) && s2.contains(end)
+                        })
                     };
-                    assert!(has(c * w + l * nqa, "bias"), "layer {ly} column {c}: biases");
+                    assert!(
+                        has(c * w + l * nqa, "bias"),
+                        "layer {ly} column {c}: biases"
+                    );
                     for x in 0..qh {
-                        assert!(has(c * w + k * nqa + l * qn + x * dc, "q_norm"), "layer {ly} column {c}: q norm {x}");
+                        assert!(
+                            has(c * w + k * nqa + l * qn + x * dc, "q_norm"),
+                            "layer {ly} column {c}: q norm {x}"
+                        );
                     }
-                    assert!(has(c * w + k * nqa + l * qn + qh * dc, "k_norm"), "layer {ly} column {c}: k norm");
+                    assert!(
+                        has(c * w + k * nqa + l * qn + qh * dc, "k_norm"),
+                        "layer {ly} column {c}: k norm"
+                    );
                 }
             }
         }
@@ -701,7 +732,10 @@ mod tests {
         let shapes = |n: &str| {
             t.params
                 .iter()
-                .find(|p| tiles::named(n, &|m| t.params.iter().any(|q| q.name == m)).as_deref() == Some(p.name.as_str()))
+                .find(|p| {
+                    tiles::named(n, &|m| t.params.iter().any(|q| q.name == m)).as_deref()
+                        == Some(p.name.as_str())
+                })
                 .map(|p| p.shape.clone())
         };
         let spec = super::tiles(&plan, &shapes).unwrap();
@@ -731,7 +765,11 @@ mod tests {
         }
         let w = 2 * k + k * nex;
         for u in 0..pa.units as usize {
-            let rb = spec.files.iter().find(|f| f.name == format!("rb{u}")).unwrap();
+            let rb = spec
+                .files
+                .iter()
+                .find(|f| f.name == format!("rb{u}"))
+                .unwrap();
             assert_eq!(rb.shape, vec![mx, w]);
             for l in 0..k {
                 let ly = u * k + l;
