@@ -1693,14 +1693,27 @@ fn packs(d2h: &[Back], gaps: bool) -> Vec<(Rect, Vec<usize>)> {
             .map(|&i| (d2h[i].w * d2h[i].h) as usize * len)
             .sum();
         let around = ((x1 - x0) * h) as usize * len;
-        let fits = if gaps { around <= PACK_SLACK * words } else { around == words };
+        let fits = if gaps {
+            around <= PACK_SLACK * words
+        } else {
+            around == words
+        };
         if m.len() > 1 && fits {
-            out.push((Rect { x: x0, y, w: x1 - x0, h }, m));
+            out.push((
+                Rect {
+                    x: x0,
+                    y,
+                    w: x1 - x0,
+                    h,
+                },
+                m,
+            ));
         } else {
             rest.extend(m);
         }
     }
     // a column's backs stacked without a gap: one read of the strip
+    #[allow(clippy::type_complexity)]
     let mut cols: Vec<((&str, usize, i32, i32), Vec<usize>)> = Vec::new();
     for &i in &rest {
         let b = &d2h[i];
@@ -1721,7 +1734,15 @@ fn packs(d2h: &[Back], gaps: bool) -> Vec<(Rect, Vec<usize>)> {
             }
             if end - at > 1 {
                 let (y0, b) = (d2h[m[at]].y, &d2h[m[end - 1]]);
-                out.push((Rect { x, y: y0, w, h: b.y + b.h - y0 }, m[at..end].to_vec()));
+                out.push((
+                    Rect {
+                        x,
+                        y: y0,
+                        w,
+                        h: b.y + b.h - y0,
+                    },
+                    m[at..end].to_vec(),
+                ));
             } else {
                 left.push(m[at]);
             }
@@ -1734,7 +1755,15 @@ fn packs(d2h: &[Back], gaps: bool) -> Vec<(Rect, Vec<usize>)> {
     for run in runs(&sub) {
         let (b, n) = (&sub[run.start], run.len() as i32);
         let (w, hh) = if n > 1 { (n, 1) } else { (b.w, b.h) };
-        out.push((Rect { x: b.x, y: b.y, w, h: hh }, run.map(|j| left[j]).collect()));
+        out.push((
+            Rect {
+                x: b.x,
+                y: b.y,
+                w,
+                h: hh,
+            },
+            run.map(|j| left[j]).collect(),
+        ));
     }
     out
 }

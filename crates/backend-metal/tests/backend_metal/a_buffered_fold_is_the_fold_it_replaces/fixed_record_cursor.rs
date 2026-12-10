@@ -1,9 +1,9 @@
-use engine::chunk::SlotCopy;
-use engine::fire::{FoldLen, Lineage, RsReset, RsSnapshot, RsVerb};
-use engine::transfer::{DeviceReach, MemoryDomain};
 use backend_metal::Lane;
 use backend_metal::serve::Seated;
 use backend_metal::store::layout::FIXED;
+use engine::chunk::SlotCopy;
+use engine::fire::{FoldLen, Lineage, RsReset, RsSnapshot, RsVerb};
+use engine::transfer::{DeviceReach, MemoryDomain};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
 use poem_compiler::Budget;
 

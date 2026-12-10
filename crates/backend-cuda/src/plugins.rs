@@ -4819,7 +4819,7 @@ fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
     }
 }
 
-#[cfg(any(feature = "device", test))]
+#[cfg(feature = "device")]
 fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
     if shape.is_empty() {
         return 0;
@@ -4841,7 +4841,7 @@ fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
     }
 }
 
-#[cfg(any(feature = "device", test))]
+#[cfg(feature = "device")]
 fn shape_rows(shape: &[poem_ir::Dim], bucket_rows: u32) -> u32 {
     match shape.first() {
         Some(poem_ir::Dim::Const(c)) => u32::try_from(*c).unwrap_or(0),
@@ -4851,7 +4851,7 @@ fn shape_rows(shape: &[poem_ir::Dim], bucket_rows: u32) -> u32 {
     }
 }
 
-#[cfg(any(feature = "device", test))]
+#[cfg(feature = "device")]
 pub(crate) fn build_call_snapshot_from_trace(
     trace: &Trace,
     call: &BoundCall,

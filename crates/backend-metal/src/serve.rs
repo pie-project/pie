@@ -4471,6 +4471,15 @@ pub fn fail_next_repoint() {
     FAIL_NEXT_REPOINT.with(|next| next.set(true));
 }
 
+impl Shell {
+    /// Whether the engine holds work in flight ([`crate::keepalive::KeepAlive::hold`]).
+    pub fn hold_warm(&self, held: bool) {
+        if let Some(keepalive) = &self.keepalive {
+            keepalive.hold(held);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tables {
     use super::tables_in_place;
@@ -4492,14 +4501,5 @@ mod tables {
         assert!(!tables_in_place(250, Some(101), 100));
         // A pool that cannot be laid without them: seated.
         assert!(!tables_in_place(150, None, 100));
-    }
-}
-
-impl Shell {
-    /// Whether the engine holds work in flight ([`crate::keepalive::KeepAlive::hold`]).
-    pub fn hold_warm(&self, held: bool) {
-        if let Some(keepalive) = &self.keepalive {
-            keepalive.hold(held);
-        }
     }
 }

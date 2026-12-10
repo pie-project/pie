@@ -61,11 +61,10 @@ impl UnitKernel for Moe {
                 routed.insert(g.nodes[1], g);
             }
             Operation::Linear(Linear::IndexedMatmul { routes, .. })
-                if routed.contains_key(&at)
-                    || orphan(trace, nodes, *routes).is_some() =>
+                if routed.contains_key(&at) || orphan(trace, nodes, *routes).is_some() =>
             {
-                use crate::kernels_cerebras::compile::stream::moe::{Kind, synth};
                 use crate::kernels_cerebras::compile::stream::moe::Act;
+                use crate::kernels_cerebras::compile::stream::moe::{Kind, synth};
                 let g = match routed.remove(&at) {
                     Some(g) => g,
                     // (a route another unit holds, its logits this one's: its group read here)
@@ -73,8 +72,9 @@ impl UnitKernel for Moe {
                         let p = orphan(trace, nodes, *routes).unwrap_or_else(|| unreachable!());
                         let mut with: Vec<u32> = vec![p];
                         with.extend(nodes.iter().copied());
-                        let g = crate::kernels_cerebras::compile::stream::moe::group(trace, p, &with)
-                            .map_err(|e| refuse(at, e))?;
+                        let g =
+                            crate::kernels_cerebras::compile::stream::moe::group(trace, p, &with)
+                                .map_err(|e| refuse(at, e))?;
                         if g.nodes[1] != at {
                             return Err(refuse(at, "a select before its route's first".into()));
                         }
@@ -235,11 +235,7 @@ impl UnitKernel for Moe {
                     view: View::Blocks { block: g.inter },
                     output: g.y,
                     k: ei,
-                    n: if g.act == Act::Head {
-                        r.width(g.y)
-                    } else {
-                        h
-                    },
+                    n: if g.act == Act::Head { r.width(g.y) } else { h },
                     x32: false,
                     round: r.round(g.y),
                 });
@@ -254,8 +250,8 @@ impl UnitKernel for Moe {
 /// The route of `routes` where no node of `nodes` makes it (a route the partition left in
 /// another unit, or in none).
 fn orphan(trace: &poem_ir::Trace, nodes: &[u32], routes: ValueId) -> Option<u32> {
-    let p = trace.nodes.iter().position(|n| {
-        matches!(&n.op, Operation::Linear(Linear::MoeRoute { routes: r, .. }) if *r == routes)
-    })? as u32;
+    let p = trace.nodes.iter().position(
+        |n| matches!(&n.op, Operation::Linear(Linear::MoeRoute { routes: r, .. }) if *r == routes),
+    )? as u32;
     (!nodes.contains(&p)).then_some(p)
 }

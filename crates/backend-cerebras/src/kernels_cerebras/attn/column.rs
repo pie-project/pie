@@ -111,14 +111,17 @@ impl UnitKernel for Attention {
                 ..
             }) => {
                 let bias = match mask {
-                    poem_ir::RaggedMask::RelativeBias { table, max_len } => Some((*table, *max_len)),
+                    poem_ir::RaggedMask::RelativeBias { table, max_len } => {
+                        Some((*table, *max_len))
+                    }
                     _ => None,
                 };
                 let (q, k, v) = (r.cols(*q), r.cols(*k), r.cols(*v));
                 // a cross-attention's side: another class's rows give its keys and values (its
                 // memory: they store them alone), or its queries (they query alone)
                 let at_col = |c: Cols| side_of(sides, c) == Some(Side::Col);
-                let elsewhere = |c: Cols| side_of(sides, c).is_none() && !made_here(r, nodes, c.base);
+                let elsewhere =
+                    |c: Cols| side_of(sides, c).is_none() && !made_here(r, nodes, c.base);
                 let role = if [q, k, v].into_iter().all(at_col) {
                     KvRole::Both
                 } else if at_col(q) && elsewhere(k) && elsewhere(v) {
@@ -138,7 +141,10 @@ impl UnitKernel for Attention {
                     ));
                 };
                 if role != KvRole::Both && **kv != KvRole::Both && **kv != role {
-                    return Err(refuse(at, "a unit both querying and keyed in two cross-attentions".into()));
+                    return Err(refuse(
+                        at,
+                        "a unit both querying and keyed in two cross-attentions".into(),
+                    ));
                 }
                 if bias.is_some() && role != KvRole::Both {
                     return Err(refuse(at, "a cross-attention under a relative bias".into()));
@@ -589,7 +595,11 @@ fn kv_pe_file(p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {
         body.push_str("  att.init(@as(u16, pcfg[0]));\n  red.role = @as(u16, pcfg[1]);\n");
         // (a cross-attention: its queries' rows keep their q alone, unattended)
         for &(u, rows, p0) in &ks.stores {
-            let f = if ks.roles.get(u) == Some(&KvRole::Queries) { "store_qo" } else { "store_q" };
+            let f = if ks.roles.get(u) == Some(&KvRole::Queries) {
+                "store_qo"
+            } else {
+                "store_q"
+            };
             let _ = writeln!(
                 body,
                 "  {{ var t: u16 = 0; while (t < {rows}) : (t += 1) {{ att.{f}({p0} + t); }} }}"

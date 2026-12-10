@@ -11,8 +11,8 @@ use crate::kernels_cerebras::compile::block::eta_vm::{
     EMB_DOWN, EMB_SPLIT, EMB_UP, EMB_WEST, LOOP_CAST, LOOP_REDUCE, TURN_EVEN, TURN_ODD, TURN_TOP,
 };
 use crate::kernels_cerebras::compile::block::head::{
-    HEAD_ACROSS, HEAD_COL_CAST, HEAD_RELAY, HEAD_ROW_REDUCE, HEAD_ROW_WORD, ROLE_RELAY, ROLE_SOURCE,
-    VIA, VIA_HEAD_ACROSS,
+    HEAD_ACROSS, HEAD_COL_CAST, HEAD_RELAY, HEAD_ROW_REDUCE, HEAD_ROW_WORD, ROLE_RELAY,
+    ROLE_SOURCE, VIA, VIA_HEAD_ACROSS,
 };
 use crate::kernels_cerebras::compile::block::segments::{SCORE_CAST, SEGMENT};
 use crate::kernels_cerebras::compile::block::units::{

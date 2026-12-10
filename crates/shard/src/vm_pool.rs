@@ -1674,7 +1674,7 @@ impl VmPool {
         let mut by_shape: std::collections::BTreeMap<u32, (u32, u32)> = Default::default();
         for (&logical, chunk) in &self.open_chunks {
             let below = self.table.physical(logical).is_some_and(|p| p < limit);
-            let e = by_shape.entry(chunk.shape.0 as u32).or_default();
+            let e = by_shape.entry(chunk.shape.0).or_default();
             if below { e.0 += 1 } else { e.1 += 1 }
         }
         let by_shape = format!("{by_shape:?}");

@@ -155,6 +155,7 @@ pub(super) struct Supplied {
 /// checkpoint whose droppable unpin was already flushed to a VM shard, runs
 /// `scheduler::pin_vm` synchronously BEFORE mapping KV pages, rolling back cleanly
 /// to a full prefill if the shard evicted the record before the pin landed.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn supply_async(
     engine: usize,
     stores: &crate::store::registry::Stores,
@@ -178,6 +179,7 @@ pub(super) async fn supply_async(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supply_async_with_pin<F, Fut>(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
@@ -710,125 +712,5 @@ mod tests {
             "its checkpoints are named by them"
         );
         assert!(takes_supply(Attach::Kv, false));
-    }
-
-    fn make_hybrid_stores_with_checkpoint() -> (
-        crate::store::registry::Stores,
-        crate::store::kv::hash::Hash256,
-        crate::store::kv::page_table::WorkingSetId,
-        crate::store::rs::RsWorkingSetId,
-        Vec<u32>,
-    ) {
-        use crate::store::chunks::Seats;
-        use crate::store::kv::{KvStore, PageCommit};
-        use crate::store::rs::{RsGeometry, RsStore};
-        use crate::store::shared::SharedPool;
-        use crate::store::vm::VmTracker;
-        use ::engine::chunk::{
-            ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
-            SlotShape,
-        };
-        use std::sync::{Arc, Mutex};
-
-        let facts = ChunkFacts {
-            chunk_bytes: 1024,
-            total_chunks: 10,
-            segment_chunks: 10,
-            segments: SegmentFacts {
-                committed: 1,
-                max: 1,
-                growth: Growth::Fixed,
-            },
-            reserved: vec![ReservedRun {
-                what: Reserved::Null,
-                first: 0,
-                chunks: 1,
-            }],
-            shapes: vec![
-                SlotShape {
-                    id: ShapeId(0),
-                    kind: SlotKind::List {
-                        tokens: 16,
-                        rate: 1,
-                        window: None,
-                    },
-                    slot_bytes: 512,
-                    slots_per_chunk: 2,
-                    sets_per_working_set: 1,
-                    rows: Vec::new(),
-                    pinned: None,
-                    role: SlotRole::State,
-                },
-                SlotShape {
-                    id: ShapeId(1),
-                    kind: SlotKind::Fixed { pieces: 1 },
-                    slot_bytes: 1024,
-                    slots_per_chunk: 1,
-                    sets_per_working_set: 1,
-                    rows: Vec::new(),
-                    pinned: None,
-                    role: SlotRole::State,
-                },
-            ],
-            ..ChunkFacts::default()
-        };
-        let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
-        let vm = Arc::new(VmTracker::new(4096));
-        let mut kv = KvStore::new_with_swap(16, 16, 0, [7u8; 32]);
-        let ws_src = kv.create_shared_working_set();
-        kv.reserve(ws_src, 1).unwrap();
-        let need = kv.write_demand(ws_src, &[0]).unwrap();
-        let mut grant = kv.reserve_device_pages(need).unwrap();
-        let prepared = kv.prepare_write_reserved(ws_src, &[0], &mut grant).unwrap();
-        let seq = kv
-            .publish_prepared(
-                prepared,
-                &[PageCommit {
-                    token_hashes: Vec::new(),
-                    page_hash: None,
-                }],
-            )
-            .unwrap();
-        kv.settle(seq);
-        let tokens: Vec<u32> = (10..26).collect();
-        let slots = kv.slot_hashes(ws_src, 0, &tokens, 16).unwrap().unwrap();
-        let keys = KvStore::fresh_page_keys(&slots, 16);
-        kv.seal_rows(ws_src, 0, &slots, 16).unwrap();
-        kv.keep_checkpoint(ws_src, 1, None);
-        kv.release_working_set(ws_src, 1);
-
-        let geom = RsGeometry {
-            state_size: 4096,
-            buffer_page_tokens: 4,
-        };
-        let mut rs = RsStore::shared(&shared, None);
-        rs.attach_vm_tracker(Arc::clone(&vm));
-        let rs_src = rs.create_working_set(geom);
-        let rs_prep = rs
-            .prepare_group(rs_src, true, false, None, None, None)
-            .unwrap();
-        let rs_pub = rs.publish_prepared(rs_prep).unwrap();
-        rs.settle(rs_pub);
-        let key = keys[0];
-        assert!(rs.checkpoint(rs_src, key, None).unwrap());
-        rs.release_working_set(rs_src);
-        // Simulate the shard having received the idle Droppable unpin so adopt_checkpoint_checked
-        // must synchronously re-pin via pin_vm.
-        vm.clear_pending_for_test();
-
-        let ws_dst = kv.create_shared_working_set();
-        let rs_dst = rs.create_working_set(geom);
-
-        let stores = crate::store::registry::Stores {
-            kv: Arc::new(parking_lot::Mutex::new(kv)),
-            rs: Arc::new(Mutex::new(rs)),
-            seats: Arc::new(Mutex::new(Seats::new(8))),
-            kv_page_size: 16,
-            context_pages: 16,
-            shared: Some(shared),
-            host: None,
-            roles: None,
-        };
-        (stores, key, ws_dst, rs_dst, tokens)
     }
 }

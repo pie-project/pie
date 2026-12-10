@@ -3,6 +3,7 @@ use std::cell::Cell;
 use crate::kernels_cuda::attn::plan::{
     DecodePlan, Device, Live, MlaPlan, PrefillPlan, Shape, Toggles, Workspace,
 };
+#[cfg(feature = "device")]
 use crate::kernels_cuda::linear::lora::Segments;
 use crate::kernels_cuda::linear::moe::ExpertTable;
 use crate::kernels_cuda::{Ctx, KvPool, Pad, RaggedTensor, RecurrentPool, Tensor};
@@ -1706,6 +1707,7 @@ impl<'c> Run<'c> {
     /// Backing row capacity starting at `self.tensor(id).ptr`: when the
     /// standing window addresses the full plane (`plane_base() == true`),
     /// kernels add `row0` from `WINDOW` so TMA descriptors must span `whole.rows`.
+    #[cfg(feature = "device")]
     pub(crate) fn backing_rows(&self, id: ValueId) -> u32 {
         let t = self.tensor(id);
         if self.plane_base() {
@@ -1895,6 +1897,7 @@ impl<'c> Run<'c> {
             .at(self.place.region.get(), self.place.run.get())
     }
 
+    #[cfg(feature = "device")]
     pub(crate) fn segments(&self) -> Option<Segments> {
         let window = self.window();
         let count = window.segs();

@@ -1935,6 +1935,7 @@ mod tests {
 
     /// Canonical list of Layer-0 elemwise/gather floor operations that BOTH CUDA
     /// and ROCm must bind without returning `Error::Unsupported`.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     const CANONICAL_FLOOR_OPS: &[&str] = &[
         "elemwise.binary",
         "elemwise.cast",
