@@ -26,6 +26,10 @@ struct Layer {
     heads: Option<(u32, u32, u32)>,
     gdn: Option<GdnSpec>,
     glu: Option<(u32, GluAct)>,
+    /// GLUs the layer runs (a shared expert's or a parallel dense MLP's beside the first), and
+    /// the node the last one's match ends before.
+    glus: u32,
+    glu_end: usize,
     moe: Option<(u32, u32)>,
     row_norms: u32,
     head_norm: bool,
@@ -54,6 +58,19 @@ fn maker(trace: &Trace, v: ValueId) -> Option<&Operation> {
         Some(Def::Op(n)) => trace.nodes.get(*n as usize).map(|n| &n.op),
         _ => None,
     }
+}
+
+/// Whether `v` is a projection's output, through casts and a column split.
+fn projected(trace: &Trace, mut v: ValueId) -> bool {
+    for _ in 0..4 {
+        match maker(trace, v) {
+            Some(Operation::Linear(_)) => return true,
+            Some(Operation::Elemwise(Elemwise::Cast { x, .. }))
+            | Some(Operation::Gather(Gather::SplitCols { x, .. })) => v = *x,
+            _ => return false,
+        }
+    }
+    false
 }
 
 pub(crate) fn act(a: &GluAct) -> R<Act> {
@@ -198,10 +215,15 @@ pub fn shape(trace: &Trace) -> R<Shape> {
         }
         let y = &mut layers[l];
         let refuse = |what: String| format!("{}: layer {l}: {what}", trace.name);
-        if y.glu.is_none()
-            && let Some((_, m)) = poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)
+        if at >= y.glu_end
+            && let Some((n, m)) = poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)
         {
-            y.glu = Some((m.intermediate, m.act));
+            y.glu.get_or_insert((m.intermediate, m.act));
+            y.glu_end = at + n.max(1);
+            // (an MLP's up leg is a projection's; Gemma's per-layer input gate's is the input)
+            if m.packed.or(m.up).is_some_and(|v| projected(trace, v)) {
+                y.glus += 1;
+            }
         }
         match &node.op {
             Operation::Elemwise(Elemwise::Binary {
@@ -421,6 +443,23 @@ pub fn shape(trace: &Trace) -> R<Shape> {
         .and(attention(false))
         .map(|(_, kv, _)| kv)
         .filter(|&kv| kv != kv_heads);
+    // (the kernels run one MLP a layer, routed or dense, the same kind in every layer)
+    if let Some(l) = layers.iter().position(|y| y.glus > 1) {
+        return Err(format!(
+            "wafer: layer {l} runs {} MLPs (a shared expert or a parallel dense MLP): \
+             the kernels run one",
+            layers[l].glus
+        ));
+    }
+    if let Some(l) = layers
+        .iter()
+        .position(|y| y.moe.is_some() != layers[0].moe.is_some())
+    {
+        return Err(format!(
+            "wafer: layer {l}'s MLP is {} and layer 0's is not: the kernels run one kind",
+            if layers[l].moe.is_some() { "routed" } else { "dense" }
+        ));
+    }
     let first = &layers[0];
     let (intermediate, glu) = first.glu.ok_or("wafer: layer 0 has no MLP")?;
     let moe = first.moe.map(|(experts, top_k)| MoeSpec {
