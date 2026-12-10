@@ -357,6 +357,26 @@ async def t_snapshot_budget(c, prog, whole):
     check("a refused save leaves the handle usable", len(await run(c, prog, w, [1], 2)) == 2)
     await w.close()
 
+async def t_mid_page_checkpoint(c, prog, whole):
+    name = await c.install_program(Path(__file__).with_name("shared_turn.py"))
+    async def draw(ws, tokens, checkpoint=False):
+        p = await c.run(name, ws=ws, tokens=tokens, checkpoint=checkpoint, share=True)
+        return await p.result()
+
+    for case, start, end in (("live", 70, 109), ("short", 5, 37)):
+        tokens = [5000 + 200 * start + i for i in range(end + 1)]
+        w = await c.working_set()
+        await draw(w, tokens[:start])
+        await draw(w, tokens[start:end], checkpoint=True)
+        expected = await draw(w, tokens[end:])
+        await w.close()
+        fresh = await c.working_set()
+        actual = await draw(fresh, tokens)
+        check(f"{case}: a checkpoint past a partial page is reusable",
+              actual["cached"] == end // 16 * 16, str(actual))
+        check(f"{case}: resumed draw matches", actual["token"] == expected["token"])
+        await fresh.close()
+
 async def t_long_snapshot(c, prog, whole):
     # past a sliding window: what a ring retired stays out, what it holds comes back
     long = [1000 + (i * 37) % 3000 for i in range(args.ctx - 80 if args.ctx else 700)]
@@ -596,7 +616,7 @@ async def main():
     srv, c, prog = await start_server(cfg, args.log)
     try:
         whole = await t_resume(c, prog)
-        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_budget, t_snapshot_sharing, t_snapshot_bytes, t_long_snapshot, t_close, t_keep, t_weak):
+        for f in (t_lazy, t_order, t_dead, t_evict, t_quota, t_script, t_matcher, t_media, t_clients, t_failed, t_snapshot, t_snapshot_budget, t_snapshot_sharing, t_snapshot_bytes, t_mid_page_checkpoint, t_long_snapshot, t_close, t_keep, t_weak):
             if args.only and f.__name__ not in args.only.split(","): continue
             if f == t_snapshot_budget and args.only != "t_snapshot_budget": continue
             if not args.only and f in (t_keep, t_weak): continue
