@@ -1219,7 +1219,7 @@ impl ShardGroup {
             // every step after it with it: the runtime meanwhile goes on to
             // another cohort's frame, which the stages run in between.
             #[cfg(not(target_arch = "wasm32"))]
-            let holds = self.pipelined();
+            let holds = self.posts_waves();
             #[cfg(not(target_arch = "wasm32"))]
             let mut held: Vec<HeldStep> = Vec::new();
             for (idx, sp) in packet.steps.into_iter().enumerate() {
@@ -1487,7 +1487,7 @@ impl ShardGroup {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let outcomes: Vec<(u32, Result<FrameAck>)> = if self.pipelined() {
+        let outcomes: Vec<(u32, Result<FrameAck>)> = if self.posts_waves() {
             // Each shard's worker runs the wave after its earlier ones, in
             // the order posted: a stage starts it once the one before it
             // sends, not once the last stage settled the wave before.
@@ -1654,6 +1654,13 @@ impl ShardGroup {
     #[must_use]
     pub fn pipelined(&self) -> bool {
         self.shards.len() > 1 && self.shards.values().all(Shard::posts)
+    }
+    /// Whether a wave is posted and left in flight: the group pipelines and
+    /// a completion sink takes what its stages settle. With no sink the
+    /// caller reads the wave's readouts from its ack, so it fires through.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn posts_waves(&self) -> bool {
+        self.pipelined() && self.events.lock().unwrap().completion_sink.is_some()
     }
     #[must_use]
     pub fn supports_programs(&self) -> bool {
