@@ -151,3 +151,239 @@ fn a_drafter_head_reads_its_block_both_ways() {
         assert_eq!(count(&trace, non_causal), full, "{prefix}*: {why}");
     }
 }
+
+#[test]
+fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
+    use ztensor::Leaf;
+    use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
+
+    fn recorded_reads(trunk: &str, head: &str, weights: Dtype) -> Vec<String> {
+        let package =
+            poem_compiler::catalog::package_of("qwen38-27b").expect("qwen38-27b package exists");
+        let deploy = poem::star::Deploy {
+            weights: vec![weights.into()],
+            kv: Dtype::Bf16,
+            tp: 1,
+            ep: 1,
+            parts: Vec::new(),
+            drafter: Some("dflash2".into()),
+            yarn: None,
+            tap: None,
+            layers: None,
+            experts: None,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "pie_qwen38_dflash2_norm_{}_{:?}",
+            std::process::id(),
+            weights
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("synthetic.bin");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(268_435_456)
+            .unwrap();
+
+        let mut names = vec![
+            format!("{trunk}embed_tokens.weight"),
+            format!("{trunk}norm.weight"),
+            head.to_string(),
+            "aux.hidden_norm.weight".to_string(),
+            "aux.norm.weight".to_string(),
+            "aux.fc.weight".to_string(),
+            "aux.candidate_selector.hidden_projection.weight".to_string(),
+            "aux.candidate_selector.predecessor_codebook".to_string(),
+            "aux.candidate_selector.successor_codebook".to_string(),
+        ];
+        if weights == Dtype::U4g64 {
+            for stem in [
+                format!("{trunk}embed_tokens"),
+                head.trim_end_matches(".weight").to_string(),
+                "aux.candidate_selector.hidden_projection".to_string(),
+            ] {
+                names.push(format!("{stem}.scales"));
+                names.push(format!("{stem}.biases"));
+            }
+        }
+        for l in 0..64 {
+            let p = format!("{trunk}layers.{l}");
+            for leaf in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+                "linear_attn.in_proj_b.weight",
+                "linear_attn.in_proj_a.weight",
+                "linear_attn.conv1d.weight",
+                "linear_attn.dt_bias",
+                "linear_attn.A_log",
+                "linear_attn.norm.weight",
+            ] {
+                names.push(format!("{p}.{leaf}"));
+            }
+            for proj in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "linear_attn.in_proj_qkv",
+                "linear_attn.in_proj_z",
+                "linear_attn.out_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                names.push(format!("{p}.{proj}.weight"));
+                if weights == Dtype::U4g64 {
+                    names.push(format!("{p}.{proj}.scales"));
+                    names.push(format!("{p}.{proj}.biases"));
+                }
+            }
+        }
+        for l in 0..5 {
+            let p = format!("aux.layers.{l}");
+            for leaf in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+                "attention_conv.base_kernel",
+                "mlp_conv.base_kernel",
+            ] {
+                names.push(format!("{p}.{leaf}"));
+            }
+            for proj in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "attention_conv.kernel_projection",
+                "mlp_conv.kernel_projection",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                names.push(format!("{p}.{proj}.weight"));
+                if weights == Dtype::U4g64 {
+                    names.push(format!("{p}.{proj}.scales"));
+                    names.push(format!("{p}.{proj}.biases"));
+                }
+            }
+        }
+
+        let log = loop {
+            let mut catalog = Catalog::new();
+            for name in &names {
+                let (shape, leaf) = if name.ends_with("conv1d.weight") {
+                    (vec![1, 1, 1], Leaf::BF16)
+                } else if name.ends_with(".base_kernel") {
+                    (vec![4, 5120], Leaf::BF16)
+                } else if name == "aux.fc.weight" {
+                    (vec![5120, 25600], Leaf::BF16)
+                } else if name.ends_with(".scales") || name.ends_with(".biases") {
+                    (vec![1, 1], Leaf::BF16)
+                } else if weights == Dtype::U4g64
+                    && (name.ends_with("_proj.weight")
+                        || name.ends_with("in_proj_qkv.weight")
+                        || name.ends_with("in_proj_z.weight")
+                        || name.ends_with("kernel_projection.weight")
+                        || name.ends_with("hidden_projection.weight")
+                        || name.ends_with("embed_tokens.weight")
+                        || name.ends_with("lm_head.weight"))
+                {
+                    (vec![1, 1], Leaf::U32)
+                } else {
+                    (vec![1], Leaf::BF16)
+                };
+                let elem = match leaf {
+                    Leaf::U32 => 4,
+                    _ => 2,
+                };
+                let len = shape.iter().product::<u64>() * elem;
+                catalog.insert(
+                    name.clone(),
+                    Entry::leaf(
+                        shape,
+                        leaf,
+                        Location {
+                            store: StoreId(0),
+                            offset: 0,
+                            len,
+                        },
+                    ),
+                );
+            }
+            let store = Store::index(&path, "safetensors").unwrap();
+            let src = ztensor::Source::from_parts(vec![store], catalog).unwrap();
+            let (res, log) = poem::import::recording(|| {
+                package.import("qwen38-27b", &deploy, &src, Platform::Cuda)
+            });
+            match res {
+                Ok(_) => break log,
+                Err(poem::import::Error::Missing(missing)) => {
+                    let first = missing.split("` or `").next().unwrap().to_string();
+                    assert!(
+                        !names.contains(&first),
+                        "`{first}` is already present and still reported missing"
+                    );
+                    names.push(first);
+                }
+                Err(other) => panic!("unexpected import error: {other}"),
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        log
+    }
+
+    let read_of = |log: &[String], target: &str| -> String {
+        log.iter()
+            .find(|entry| entry.contains(&format!("name: \"{target}\"")))
+            .unwrap_or_else(|| panic!("missing recorded read for `{target}`"))
+            .clone()
+    };
+
+    let aux_norms = [
+        "dflash.hidden_norm.w",
+        "dflash.norm.w",
+        "dflash.blocks.0.mixer_norm.w",
+        "dflash.blocks.0.mlp_norm.w",
+        "dflash.blocks.0.attn.q_norm.w",
+        "dflash.blocks.0.attn.k_norm.w",
+    ];
+
+    let minus_one = format!("Uniform({})", (-1.0f32).to_bits());
+
+    // HF BF16 target (`is_mlx == false`): trunk norms are zero-centered as stored,
+    // whereas DFlash2 auxiliary norms store direct multipliers and must subtract 1.0.
+    let hf_log = recorded_reads("model.language_model.", "lm_head.weight", Dtype::Bf16);
+    assert!(
+        !read_of(&hf_log, "final_norm.w").contains(&minus_one),
+        "HF Qwen3.8 trunk norm is already zero-centered"
+    );
+    for aux in aux_norms {
+        let entry = read_of(&hf_log, aux);
+        assert!(
+            entry.contains("Bias {") && entry.contains(&minus_one),
+            "HF-paired DFlash2 norm `{aux}` must apply `.bias(-1.0)`: {entry}"
+        );
+    }
+
+    // MLX target (`is_mlx == true`): both trunk norms and DFlash2 auxiliary norms subtract 1.0.
+    let mlx_log = recorded_reads(
+        "language_model.model.",
+        "language_model.lm_head.weight",
+        Dtype::U4g64,
+    );
+    assert!(
+        read_of(&mlx_log, "final_norm.w").contains(&minus_one),
+        "MLX Qwen3.8 trunk norm subtracts 1.0"
+    );
+    for aux in aux_norms {
+        let entry = read_of(&mlx_log, aux);
+        assert!(
+            entry.contains("Bias {") && entry.contains(&minus_one),
+            "MLX-paired DFlash2 norm `{aux}` must apply `.bias(-1.0)`: {entry}"
+        );
+    }
+}

@@ -1621,7 +1621,9 @@ def checkpoints(m):
         read_weight(reads, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
         reads.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
 
-    def read_dflash_aux(d, reads, norm):
+    def read_dflash_aux(d, reads):
+        # DFlash heads store direct RMSNorm multipliers regardless of the target trunk layout.
+        norm = lambda key: src(key).bias(-1.0)
         reads.read_expr(d.hidden_norm.w, norm("aux.hidden_norm.weight"))
         span = c.hidden
         for i, fc in enumerate(d.fc):
@@ -1714,7 +1716,7 @@ def checkpoints(m):
                 reads.read(mtp.norm.w, p + ".norm.weight")
 
         if m.dflash != None:
-            read_dflash_aux(m.dflash, reads, norm)
+            read_dflash_aux(m.dflash, reads)
 
     def read_qwen3_next(reads, m):
         if m.tower != None or m.mtp != None:
