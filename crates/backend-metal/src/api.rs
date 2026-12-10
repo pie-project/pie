@@ -943,6 +943,31 @@ impl Engine for Metal {
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
         let mut cut: Option<engine::chunk::FitShort> = None;
+        // A declared context whose one sequence the budget does not hold
+        // beside the weights even with no fire: no fire's scratch admits,
+        // so the fire narrows to its least (the context comes first) and
+        // the context then shortens. Straight to that least, not one
+        // prepared load a halving.
+        if fits && !admits(0) {
+            let mut least = budgets.max_tokens;
+            loop {
+                let narrower = (least / 2).max(MIN_FITTED_FORWARD_TOKENS);
+                if narrower >= least {
+                    break;
+                }
+                least = narrower;
+            }
+            if least < budgets.max_tokens {
+                tracing::warn!(
+                    "one sequence of the declared {declared}-token context does not fit beside \
+                     the resident weights on this device: fires narrowed from {} to {least} \
+                     forward tokens before the context shortens",
+                    budgets.max_tokens,
+                );
+                budgets.max_tokens = least;
+                budgets.buckets.retain(|&rows| rows <= least);
+            }
+        }
         let mut shell = loop {
             let mut prepared = loop {
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
@@ -1033,13 +1058,20 @@ impl Engine for Metal {
             prepared.set_ane_cache(self.boot.cache.clone());
             match prepared.load_for_runtime() {
                 // The pool's lay shortened a fitted context by the chunks
-                // its tiles round to: prepared again at the context it
-                // lays, so every table and fire is sized for that.
-                Ok(shell) if fits && shell.paging().context() < budgets.max_context => {
+                // its tiles round to, and the load could not lay itself
+                // again at it: prepared again at the context it lays, so
+                // every table and fire is sized for that.
+                Ok(shell) if fits && shell.paging().context() < shell.sized_for() => {
                     budgets.max_context = shell.paging().context();
                     kv_pool.set(demand(budgets.max_context).map_err(fault)?);
                 }
-                Ok(shell) => break shell,
+                // Laid again within the load at the context it lays.
+                Ok(shell) => {
+                    if fits {
+                        budgets.max_context = shell.paging().context();
+                    }
+                    break shell;
+                }
                 Err(Fault::FitShort(short)) => {
                     let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                     if narrower >= budgets.max_tokens {

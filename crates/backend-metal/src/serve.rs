@@ -320,6 +320,9 @@ type ReadbackRows = (String, u64, Vec<u32>, u32, u64);
 pub struct Shell {
     /// How this load's lanes name their slots ([`Addressing`]).
     addressing: Addressing,
+    /// The context every table and fire of this load is sized for: its
+    /// paging's, unless the lay shortened a fitted one past it.
+    sized_for: u32,
     /// What the load weighed its rungs by, where its profile states rates:
     /// the rungs, the estimate and the live range (`--check-estimate`).
     weighed: Option<crate::top::Weighed>,
@@ -818,13 +821,14 @@ impl Shell {
             tuning,
             outside,
             keepalive,
-            budgets,
+            budgets: budgets.clone(),
             compiled,
             profile,
             placed: None,
             ruled: None,
             ane_cache: None,
             addressing: Addressing::Seats,
+            prepared: budgets,
         })
     }
 }
@@ -905,6 +909,9 @@ pub struct PreparedLoad<'a> {
     /// ([`DeviceBoot::cache`](crate::DeviceBoot::cache)).
     ane_cache: Option<std::path::PathBuf>,
     addressing: Addressing,
+    /// The budgets as prepared, before a ruled top narrowed them: what a
+    /// load laid again at a shortened context starts from.
+    prepared: Budgets,
 }
 
 /// The classes a load's compiled regions run masked, wide (a prompt that
@@ -1379,6 +1386,7 @@ impl PreparedLoad<'_> {
             ruled,
             ane_cache,
             addressing,
+            prepared,
         } = self;
         let mut boot = boot;
 
@@ -1861,6 +1869,7 @@ impl PreparedLoad<'_> {
                             ruled,
                             ane_cache,
                             addressing,
+                            prepared,
                         }
                         .load();
                     }
@@ -2024,6 +2033,7 @@ impl PreparedLoad<'_> {
                     ruled: Some(pick),
                     ane_cache,
                     addressing,
+                    prepared,
                 }
                 .load();
             }
@@ -2046,6 +2056,48 @@ impl PreparedLoad<'_> {
             adapter_plane: weights.widest_bank_plane(),
         };
         let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
+        // A fitted context the lay shortened, laid again at that context
+        // over the weights already placed, from the budgets and axes as
+        // prepared and with its top ruled anew: the load preparing it again
+        // at that context makes, with no weight placed twice. Not where the
+        // prepared load read the room the context leaves (a voxel ladder,
+        // fitted frame slots) or tables were taken out of the pool at the
+        // longer context: those are prepared again whole.
+        if boot.context_fits
+            && paging.context() < boot.context
+            && boot.voxels.is_none()
+            && poem_compiler::state_slots(0, &boot.trace, 1) != 0
+            && !boot.residency.tables_in_place()
+        {
+            boot.context = paging.context();
+            let budgets = prepared.clone();
+            boot.budget = budgets.tokens.clone();
+            let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
+            drop(scratch);
+            return PreparedLoad {
+                boot,
+                device,
+                chip,
+                tuning,
+                outside,
+                keepalive,
+                budgets,
+                compiled,
+                profile,
+                placed: Some(Placed {
+                    handles,
+                    weights,
+                    ane,
+                    recipe,
+                    weight_caches,
+                }),
+                ruled: None,
+                ane_cache,
+                addressing,
+                prepared,
+            }
+            .load();
+        }
         // A load whose weights the runtime holds and whose pool cannot seat
         // every atom beside the seats fills each commit's atoms itself, from
         // the serving file, into a ring of its own slots in the tables run
@@ -2335,6 +2387,7 @@ impl PreparedLoad<'_> {
                 })
         });
         let shell = Shell {
+            sized_for: boot.context,
             addressing,
             weighed,
             measured_at_load: chip.tuned().timed.clone(),
@@ -3086,6 +3139,14 @@ impl Shell {
     #[must_use]
     pub fn paging(&self) -> Paging {
         self.pools.paging()
+    }
+
+    /// The context this load's tables and fires are sized for; past its
+    /// paging's where the lay shortened a fitted context it could not lay
+    /// again at (`PreparedLoad::load`), and the load is prepared again.
+    #[must_use]
+    pub fn sized_for(&self) -> u32 {
+        self.sized_for
     }
 
     #[must_use]
