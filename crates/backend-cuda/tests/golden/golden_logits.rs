@@ -695,7 +695,7 @@ pub(super) fn load_under(
         }
         .map(backend_cuda::store::KvSize::Bytes),
         allowance,
-        context_from: Default::default(),
+        context_declared: false,
         ordinal: 0,
         knobs,
         cache_dir: Some(cache),
@@ -721,7 +721,7 @@ fn load_declared(
     Shell::load(Boot {
         kv_budget: None,
         allowance,
-        context_from: engine::load::ContextFrom::Declared,
+        context_declared: true,
         knobs: knobs(),
         cache_dir: Some(cache),
         ..crate::common::boot(
@@ -2726,7 +2726,7 @@ fn every_lane_of_a_wide_replaying_fire_replays_its_own_rows() {
         slots: LANES,
         kv_budget: None,
         allowance: engine::Allowance::WHOLE,
-        context_from: Default::default(),
+        context_declared: false,
         ordinal: 0,
         // Walked eagerly, as a fire no body carries is (a masked class's,
         // a beam's): its lane table is staged at its own lanes, not a

@@ -1,10 +1,10 @@
 #![cfg(target_vendor = "apple")]
 
-use engine::fire::{FoldLen, Lineage, RsSnapshot, WindowFold};
-use engine::frame::Shell as FrameShell;
 use backend_metal::Lane;
 use backend_metal::serve::{Seated, Shell, StepView};
 use backend_metal::store::layout::{FIXED, RING, WINDOWS};
+use engine::fire::{FoldLen, Lineage, RsSnapshot, WindowFold};
+use engine::frame::Shell as FrameShell;
 use poem_ir::{CacheRow, Def, Operands, Operation, ops::Attn};
 
 use super::a_scattered_pool_serves_the_same_logits::{Load, close, fixture_from, word};
@@ -30,7 +30,11 @@ fn a_hybrid_record_snapshots_in_one_fire() {
     // rows stay as they are.
     let mut attended = vec![false; trace.caches.len()];
     let mut inputs = Vec::new();
-    for node in trace.nodes.iter().filter(|node| matches!(node.op, Operation::Attn(_))) {
+    for node in trace
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.op, Operation::Attn(_)))
+    {
         inputs.clear();
         node.op.inputs(&mut inputs);
         for value in &inputs {

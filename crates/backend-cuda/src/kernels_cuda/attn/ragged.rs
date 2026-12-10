@@ -437,28 +437,3 @@ fn ragged_general(
         ],
     )
 }
-
-#[cfg(all(test, feature = "device", feature = "cuda"))]
-#[allow(unsafe_code)]
-mod tests {
-    use super::*;
-    use crate::device::{Buffer, Context};
-
-    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 2);
-        for &v in vals {
-            let bits = v.to_bits();
-            let round = 0x7fffu32 + ((bits >> 16) & 1);
-            let b = ((bits.wrapping_add(round)) >> 16) as u16;
-            out.extend_from_slice(&b.to_le_bytes());
-        }
-        out
-    }
-
-    fn from_bf16_bytes(bytes: &[u8]) -> Vec<f32> {
-        bytes
-            .chunks_exact(2)
-            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
-            .collect()
-    }
-}

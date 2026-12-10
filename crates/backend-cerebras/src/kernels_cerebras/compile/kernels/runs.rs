@@ -220,7 +220,11 @@ impl Dims {
         // unit repeats one pattern (the units of one mask, where there are any, are the plans
         // the chip has run)
         if (1..p.units).any(|u| kinds(u) != kinds(0)) {
-            let g: Vec<bool> = s.layers.iter().map(|l| matches!(l, LayerKind::Global)).collect();
+            let g: Vec<bool> = s
+                .layers
+                .iter()
+                .map(|l| matches!(l, LayerKind::Global))
+                .collect();
             let n = g.len();
             if (1..n).any(|d| n.is_multiple_of(d) && g.chunks(d).all(|c| c == &g[..d])) {
                 return Err("runs: the units' layer kinds differ".into());

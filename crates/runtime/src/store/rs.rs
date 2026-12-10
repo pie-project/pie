@@ -1764,13 +1764,6 @@ impl RsStore {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn checkpoint_record_id(&self, key: &Hash256) -> Option<u32> {
-        let entry = self.checkpoints.get(key)?;
-        let ws = self.working_sets.get(entry.snapshot)?;
-        Self::slots(ws).next().map(|s| s.0)
-    }
-
     /// Sharing its slots until a write copies them. Returns `(adopted, pin_ops)`:
     /// if `pin_ops` is non-empty, the caller MUST synchronously execute `pin_vm`
     /// on the shard (and call `forget_state(ws)` on failure) before firing on `ws`.

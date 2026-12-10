@@ -1698,7 +1698,9 @@ impl Run<'_> {
                             let at = t * rows.width + head * hd;
                             for i in 0..pairs {
                                 let (inv, m) = match freqs {
-                                    Some(f) => (f.inv_freq.get(i).copied().unwrap_or(0.0), f.mscale),
+                                    Some(f) => {
+                                        (f.inv_freq.get(i).copied().unwrap_or(0.0), f.mscale)
+                                    }
                                     None => (theta.powf(-(i as f32) / span as f32), 1.0),
                                 };
                                 let (sin, cos) = (p as f32 * inv).sin_cos();

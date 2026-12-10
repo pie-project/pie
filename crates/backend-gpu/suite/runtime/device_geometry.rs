@@ -486,6 +486,7 @@ fn answers_the_host_path(frames: u8) {
                     capacity: decl.capacity,
                     extern_name: Vec::new(),
                     slots: Vec::new(),
+                    chunks: None,
                 },
             );
             id

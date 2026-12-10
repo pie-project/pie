@@ -790,7 +790,7 @@ static FIRES: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
 
 /// Width-only ABI check used by [`crate::kernels_cuda::sizing::validate_footprint`] after
 /// parallel batch compilation.
-#[cfg(any(feature = "cuda", test))]
+#[cfg(feature = "cuda")]
 pub(crate) fn mismatch_widths(params: &[usize], widths: &[usize]) -> Option<String> {
     if params.len() != widths.len() {
         return Some(format!(

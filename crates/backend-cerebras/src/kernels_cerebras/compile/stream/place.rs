@@ -434,12 +434,7 @@ impl std::hash::Hasher for Fx {
 
 type Seen = std::collections::HashSet<(usize, Slice), std::hash::BuildHasherDefault<Fx>>;
 
-fn push(
-    cols: &mut [Vec<Slice>],
-    seen: &mut Seen,
-    r: usize,
-    s: Slice,
-) {
+fn push(cols: &mut [Vec<Slice>], seen: &mut Seen, r: usize, s: Slice) {
     // (`seen`: every (root, slice) `cols` holds)
     if seen.insert((r, s)) {
         cols[r].push(s);
@@ -518,7 +513,12 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                             );
                         }
                         if u.kv != KvRole::Queries {
-                            push(&mut cols, &mut seen, h as usize, Slice::of(k.base, k.from + kh * d, d));
+                            push(
+                                &mut cols,
+                                &mut seen,
+                                h as usize,
+                                Slice::of(k.base, k.from + kh * d, d),
+                            );
                             push(
                                 &mut cols,
                                 &mut seen,
@@ -529,13 +529,23 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                         // what else its column takes a head (a recurrence's beta and decay
                         // logits)
                         for (c, from, width) in col.head_parts(&j, h) {
-                            push(&mut cols, &mut seen, h as usize, Slice::of(c.base, from, width));
+                            push(
+                                &mut cols,
+                                &mut seen,
+                                h as usize,
+                                Slice::of(c.base, from, width),
+                            );
                         }
                     }
                 }
                 Step::Attend { out, .. } => {
                     for h in 0..heads {
-                        push(&mut cols, &mut seen, h as usize, Slice::of(*out, h * ow, ow));
+                        push(
+                            &mut cols,
+                            &mut seen,
+                            h as usize,
+                            Slice::of(*out, h * ow, ow),
+                        );
                     }
                 }
                 _ => {}
@@ -602,7 +612,12 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
                 );
             }
             for o in &chain.outs {
-                push(&mut placed.cols, &mut seen, root, Slice::of(o.value, ci * cover, cover));
+                push(
+                    &mut placed.cols,
+                    &mut seen,
+                    root,
+                    Slice::of(o.value, ci * cover, cover),
+                );
             }
         }
     }
@@ -615,7 +630,10 @@ fn layout_with(r: &Reader, u: &Unit, py: u32, rest: u32) -> Option<Layout> {
     for v in by.values_mut() {
         coalesce(v);
     }
-    let spread = |cols: &mut Vec<Vec<Slice>>, by: &mut BTreeMap<u32, Vec<(u32, u32)>>, c: Cols| -> Option<()> {
+    let spread = |cols: &mut Vec<Vec<Slice>>,
+                  by: &mut BTreeMap<u32, Vec<(u32, u32)>>,
+                  c: Cols|
+     -> Option<()> {
         let left = uncovered(by, c);
         if left.is_empty() {
             return Some(());

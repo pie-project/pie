@@ -23,9 +23,7 @@ const INDEX: &str = "index";
 static STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn locked() -> std::sync::MutexGuard<'static, ()> {
-    STORE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    STORE.lock().expect("the snapshot store lock poisoned")
 }
 
 /// What a share keeps of each unit: its content's hash and each slot's

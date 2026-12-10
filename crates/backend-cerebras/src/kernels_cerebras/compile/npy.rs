@@ -279,10 +279,16 @@ mod tests {
     /// A u32 npy written from parts is the bytes [`u32_bytes`] lays out for the whole.
     #[test]
     fn u32_npy_from_parts_is_the_whole() {
-        let data: Vec<u32> = (0..1000).map(|i| i * 2_654_435_761u32.wrapping_mul(i)).collect();
+        let data: Vec<u32> = (0..1000)
+            .map(|i| i * 2_654_435_761u32.wrapping_mul(i))
+            .collect();
         let path = std::env::temp_dir().join(format!("npy-parts-{}.npy", std::process::id()));
-        write_u32_parts(&path, &[125, 8], [&data[..3], &data[3..3], &data[3..640], &data[640..]])
-            .unwrap();
+        write_u32_parts(
+            &path,
+            &[125, 8],
+            [&data[..3], &data[3..3], &data[3..640], &data[640..]],
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), u32_bytes(&[125, 8], &data));
         write_u32(&path, &[1000], &data).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), u32_bytes(&[1000], &data));

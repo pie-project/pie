@@ -95,6 +95,7 @@ fn each_lane_hosts_what_it_reads_out_and_a_program_reads_its_rows_on_the_device(
             capacity: 2,
             extern_name: Vec::new(),
             slots: Vec::new(),
+            chunks: None,
         },
     );
     const ROWS: u32 = 3;

@@ -400,7 +400,7 @@ impl L<'_> {
                 // (at most 7 taps a side, stride 1, the grid kept: each side's front pad at most
                 // its dilated span, the rest of the span behind)
                 let fits = |k: u32, d: u32, p: u32| {
-                    (1..=7).contains(&k) && d >= 1 && d < 256 && p <= d * (k - 1)
+                    (1..=7).contains(&k) && (1..256).contains(&d) && p <= d * (k - 1)
                 };
                 let (kh, kw) = match (k, stride, dilation, pad) {
                     ([1, kh, kw], [1, 1, 1], [_, dh, dw], [0, ph, pw])

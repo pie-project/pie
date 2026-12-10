@@ -1675,11 +1675,14 @@ mod tests {
             most.set(most.get().max(k));
             Ok(f64::from(k) * 1.1f64.powi(k.ilog2() as i32))
         };
-        let frames =
-            super::timed_frames(None, None, frame, |why: String| why).expect("it ends");
+        let frames = super::timed_frames(None, None, frame, |why: String| why).expect("it ends");
         assert!(frames.capped, "the doubling was stopped, not settled");
         assert_eq!(frames.fires, super::MAX_FIRES);
-        assert_eq!(most.get(), super::MAX_FIRES, "no frame past the cap is laid");
+        assert_eq!(
+            most.get(),
+            super::MAX_FIRES,
+            "no frame past the cap is laid"
+        );
     }
 
     use super::*;
