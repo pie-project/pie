@@ -41,7 +41,7 @@ const G2: u16 = 2 * Ic;
 const TS: u16 = TK + SX;        // the experts a token takes
 const NB: u16 = NEX + SX;       // a layer's bank
 const TN: u16 = TS * G2;
-const XN: u16 = if (ON) NEX else 8;
+const XN: u16 = if (ON) (NEX + 7) / 8 * 8 else 8;   // the pick tree's leaves: NEX, padded to blocks of 8
 const AN: u16 = if (ON) TS * Ic else 1;
 var g = @zeros([XN]f32);
 var h = @zeros([XN]f32);
@@ -100,16 +100,19 @@ fn layer(l: u16) void {
   }
   @fmovs(h_d, g_d);
   if (SIG == 1 and PB == 1) {
-    @fadds(h_d, h_d, @set_dsd_base_addr(h_d, @ptrcast([*]f32, &rb[2 * K + l * NEX])));
+    const hn = @set_dsd_length(h_d, NEX);
+    @fadds(hn, hn, @set_dsd_base_addr(hn, @ptrcast([*]f32, &rb[2 * K + l * NEX])));
   }
-  pmax(&t1, &h, NEX / 2);
-  pmax(&t2, &t1, NEX / 4);
-  pmax(&t3, &t2, NEX / 8);
+  var ep: u16 = NEX;
+  while (ep < XN) : (ep += 1) { h[ep] = -3.4e38; }   // the pad leaves never win
+  pmax(&t1, &h, XN / 2);
+  pmax(&t2, &t1, XN / 4);
+  pmax(&t3, &t2, XN / 8);
   var k: u16 = 0;
   while (k < TK) : (k += 1) {
     var m: f32 = t3[0];
     var b: u16 = 1;
-    while (b < NEX / 8) : (b += 1) { if (t3[b] > m) { m = t3[b]; } }
+    while (b < XN / 8) : (b += 1) { if (t3[b] > m) { m = t3[b]; } }
     b = 0;
     while (t3[b] != m) : (b += 1) {}
     var j2: u16 = 2 * b;
