@@ -377,6 +377,10 @@ fn run_vm_shard_check(
 
 #[test]
 fn wgpu_vm_pin_unpin_shard_local_and_loopback_bitwise_gate() {
+    if !backend_wgpu::device::present() {
+        eprintln!("not asked: no wgpu adapter");
+        return;
+    }
     let tmp = std::env::temp_dir().join(format!("pie-wgpu-vm-gate-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     let ckpt = tmp.join("micro.zt");
