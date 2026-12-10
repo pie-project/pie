@@ -125,7 +125,9 @@ fn tally(trace: &Trace) -> (usize, usize, (usize, usize, usize)) {
 #[test]
 fn the_bonsai_forward_wires_the_hadamard_rotation_every_case() {
     the_bonsai_flag_declares_three_width_keyed_sign_banks();
-    a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform();
+    a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
+    );
     the_bonsai_forward_rotates_every_site_by_input_width();
     the_attention_q_k_v_share_the_one_rotated_input();
 }
@@ -256,7 +258,17 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
     }
 }
 
-fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform() {
+/// The non-Bonsai half of [`the_bonsai_forward_wires_the_hadamard_rotation_every_case`]
+/// over every split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn no_non_bonsai_split_wires_a_hadamard() {
+    a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(poem_compiler::catalog::splits());
+}
+
+fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     for platform in [Platform::Metal, Platform::Cuda] {
         let trace = trace_of("qwen36-27b", Dtype::Bf16, Dtype::Bf16, platform);
         let (total, ..) = tally(&trace);
@@ -267,10 +279,7 @@ fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform() {
     }
 
     // Every non-Bonsai listed deployment stays Hadamard-free.
-    for row in poem_compiler::catalog::deployments()
-        .chain(poem_compiler::catalog::splits())
-        .filter(|row| !row.name.contains("bonsai"))
-    {
+    for row in rows.filter(|row| !row.name.contains("bonsai")) {
         let trace = row.trace(Platform::Metal);
         let (total, ..) = tally(&trace);
         assert_eq!(
