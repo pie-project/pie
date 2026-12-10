@@ -242,7 +242,22 @@ pub const RANKS: [u32; 3] = [2, 4, 8];
 pub struct Catalog {
     packages: Vec<Arc<Package>>,
     deployments: Vec<Deployment>,
-    splits: OnceLock<Vec<Deployment>>,
+    splits: OnceLock<Vec<Split>>,
+}
+
+/// A listed deployment at one count of [`RANKS`], and whether it builds
+/// there: asked of one split when it is named, of all when they are walked.
+struct Split {
+    deployment: Deployment,
+    builds: OnceLock<bool>,
+}
+
+impl Split {
+    fn builds(&self) -> bool {
+        *self
+            .builds
+            .get_or_init(|| self.deployment.check(Platform::Cuda).is_ok())
+    }
 }
 
 impl Catalog {
@@ -360,46 +375,41 @@ impl Catalog {
 
     /// The listed deployments at every count of [`RANKS`] they shard across.
     pub fn splits(&self) -> impl Iterator<Item = &Deployment> {
-        self.splits
-            .get_or_init(|| {
-                let candidates: Vec<Deployment> = self.split_candidates().collect();
-                let threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(32)
-                    .min(candidates.len().max(1));
-                if threads <= 1 {
-                    return candidates
-                        .into_iter()
-                        .filter(|split| split.check(Platform::Cuda).is_ok())
-                        .collect();
+        let splits = self.split_rows();
+        if splits.iter().any(|split| split.builds.get().is_none()) {
+            let threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZero::get)
+                .clamp(1, 32)
+                .min(splits.len().max(1));
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        while let Some(split) =
+                            splits.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        {
+                            split.builds();
+                        }
+                    });
                 }
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let kept_slots: Vec<std::sync::Mutex<Option<Deployment>>> = (0..candidates.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                std::thread::scope(|scope| {
-                    for _ in 0..threads {
-                        scope.spawn(|| {
-                            loop {
-                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(split) = candidates.get(idx) else {
-                                    break;
-                                };
-                                if split.check(Platform::Cuda).is_ok() {
-                                    *kept_slots[idx].lock().expect("split slot") =
-                                        Some(split.clone());
-                                }
-                            }
-                        });
-                    }
-                });
-                kept_slots
-                    .into_iter()
-                    .filter_map(|m| m.into_inner().expect("split slot"))
-                    .collect()
-            })
+            });
+        }
+        splits
             .iter()
+            .filter(|split| split.builds())
+            .map(|split| &split.deployment)
+    }
+
+    /// Every split candidate, none of them built yet.
+    fn split_rows(&self) -> &[Split] {
+        self.splits.get_or_init(|| {
+            self.split_candidates()
+                .map(|deployment| Split {
+                    deployment,
+                    builds: OnceLock::new(),
+                })
+                .collect()
+        })
     }
 
     /// `f` over every listed deployment and each split the model admits,
@@ -467,9 +477,13 @@ impl Catalog {
     /// A listed deployment or one of its splits, by name.
     #[must_use]
     pub fn deployment(&self, name: &str) -> Option<&Deployment> {
-        self.deployments()
-            .find(|d| d.name == name)
-            .or_else(|| self.splits().find(|d| d.name == name))
+        self.deployments().find(|d| d.name == name).or_else(|| {
+            self.split_rows()
+                .iter()
+                .find(|split| split.deployment.name == name)
+                .filter(|split| split.builds())
+                .map(|split| &split.deployment)
+        })
     }
 
     /// The deployment `name` spells, listed or not.
