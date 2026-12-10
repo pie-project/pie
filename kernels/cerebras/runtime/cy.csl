@@ -291,7 +291,7 @@ comptime {
     @export_symbol(plog_ptr, "plog");
     @export_symbol(pls_ptr, "pls"); //+seats
   }
-  if (MIXK == 0) { @export_symbol(qb_ptr, "qb"); }
+  if (MIXK == 0 and QB == 1) { @export_symbol(qb_ptr, "qb"); }
   if (MIXK == 2) {
     @export_symbol(qb_ptr, "qb");
     @export_symbol(snk_ptr, "snk");

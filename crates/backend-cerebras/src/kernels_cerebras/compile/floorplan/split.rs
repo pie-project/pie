@@ -64,9 +64,10 @@ pub fn plan(s: &Shape, pr: &Preset) -> R<Plan> {
             moe.experts
         ));
     }
-    if !moe.experts.is_multiple_of(8) || moe.top_k == 0 || moe.top_k > moe.experts {
+    // (the pick tree pads its leaves to blocks of 8: ops/cy_moe.csl)
+    if moe.top_k == 0 || moe.top_k > moe.experts {
         return Err(format!(
-            "split: top {} of {} experts (the pick tree takes blocks of 8)",
+            "split: top {} of {} experts",
             moe.top_k, moe.experts
         ));
     }

@@ -68,6 +68,8 @@ pub fn search(shape: &Shape, ask: &Asked, keep: usize) -> R<Vec<Scored>> {
 /// [`search_gapped`] ungapped, then gapped; then, where neither builds, both again with the head's
 /// x in on a class of its own ([`Plan::head_across`]: `HH`, unless the ask sets it).
 fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<Scored>> {
+    let covered = covered(shape, positions);
+    let shape = covered.as_ref().unwrap_or(shape);
     let both = |ask: &Asked| {
         search_gapped(shape, ask, positions, keep, false)
             .or_else(|e| search_gapped(shape, ask, positions, keep, true).map_err(|_| e))
@@ -86,6 +88,28 @@ fn search_at(shape: &Shape, ask: &Asked, positions: u32, keep: usize) -> R<Vec<S
         };
         both(&across).map_err(|_| e)
     })
+}
+
+/// `shape` with its sliding layers global where their window is longer than the positions served
+/// (the window then drops nothing; one of exactly that length stays with the windows kernels), if
+/// it has any and they rotate and shape their heads as the global layers do.
+fn covered(shape: &Shape, positions: u32) -> Option<Shape> {
+    use crate::kernels_cerebras::compile::plan::LayerKind;
+    let a = &shape.attn;
+    if shape.rope.global.is_some() || a.global_head_dim.is_some() || a.global_kv_heads.is_some() {
+        return None;
+    }
+    let wide = |l: &LayerKind| matches!(l, LayerKind::Sliding { window } if *window > positions);
+    if !shape.layers.iter().any(wide) {
+        return None;
+    }
+    let mut s = shape.clone();
+    for l in &mut s.layers {
+        if wide(l) {
+            *l = LayerKind::Global;
+        }
+    }
+    Some(s)
 }
 
 /// [`search_at`], an odd unit count's two unit columns snaked over a gap slot where `gapped`.

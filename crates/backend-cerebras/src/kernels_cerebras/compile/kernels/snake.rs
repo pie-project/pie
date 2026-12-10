@@ -52,6 +52,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("vctr", "u32"),
     ("vhead", "u32"),
     ("vsum", "u32"),
+    ("qb", "f32"),
 ];
 
 params! {
@@ -78,7 +79,7 @@ params! {
         K: u32, KM: u32, NQA: u32, NQG: u32, Qh: u32, Dc: u32, DK: u32, DV: u32, Ic: u32,
         HR: u32, CONV: u32, NROT: u32, HK: u32, HV: u32, DIAG: u32, FIFOW: u32, SILU16: u32,
         CONVQK: u32, ATTV: u32, GDEC: u32, ATTL: u32, TSTAMP: u32, GATE: u32, SLW: u32,
-        RLV: u32, RBITS: u32, EPS: Lit, NRM: u32, MIXK: u32, ACT: u32,
+        RLV: u32, RBITS: u32, EPS: Lit, NRM: u32, MIXK: u32, ACT: u32, QB: u32,
     }
 }
 
@@ -100,7 +101,9 @@ pub const CTL_CX: Kernel = Kernel {
 
 pub const CTL_CY_OWN: Kernel = Kernel {
     source: "cy.csl",
-    owns: &["cw", "gpar", "gnw", "qkw", "rot", "tab", "rcfg", "tdbg"],
+    owns: &[
+        "cw", "gpar", "gnw", "qkw", "rot", "tab", "rcfg", "tdbg", "qb",
+    ],
     params: CtlCyDense::NAMES,
     route_slots: 12,
     rcfg: Some(cy),
@@ -257,6 +260,7 @@ pub fn kernels(prog: &Program) -> R<Kernels> {
                 NRM: sc.nrm,
                 MIXK: sc.mixk,
                 ACT: sc.act,
+                QB: u32::from(s.attn.bias),
             },
         )?,
     );

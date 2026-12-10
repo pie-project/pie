@@ -326,10 +326,28 @@ impl Floorplan {
                 origins: arr.origins(p.cols + 1, p.rows + 1)?,
             },
             (None, HeadAt::Band, _) => {
-                if !p.units.is_multiple_of(2) {
-                    return Err("split: an even unit count (the last unit next to the band)".into());
+                let n = p.units;
+                if n.is_multiple_of(2) {
+                    two_columns(n, true)
+                } else if n >= 5 {
+                    // up the first unit column, down the second past one gap slot under its
+                    // top unit: the last unit still ends at the bottom, next to the band
+                    UnitLayout::Snake {
+                        unx: 2,
+                        uny: n.div_ceil(2),
+                        up_first: true,
+                        gaps: vec![(1, 1)],
+                    }
+                } else {
+                    // 1 or 3: one unit column up from the band (the last unit above it, the
+                    // x's way down the router's)
+                    UnitLayout::Snake {
+                        unx: 1,
+                        uny: n,
+                        up_first: true,
+                        gaps: Vec::new(),
+                    }
                 }
-                two_columns(p.units, true)
             }
             (None, _, Some(ug)) => UnitLayout::Snake {
                 unx: ug.0,

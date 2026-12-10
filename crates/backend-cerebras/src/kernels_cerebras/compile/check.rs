@@ -1155,6 +1155,8 @@ mod tests {
             "qwen35-d9b-bf16-kv-bf16",
             "llama31-8b-bf16-kv-bf16",
             "gptoss-20b-bf16-mxfp4-kv-bf16",
+            // one unit on the band
+            "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
         ];
         let mut plans = Vec::new();
