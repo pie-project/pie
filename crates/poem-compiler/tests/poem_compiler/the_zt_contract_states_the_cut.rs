@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract, Visibility};
@@ -145,17 +144,13 @@ fn block_axis(param: &Param) -> usize {
     })
 }
 
-fn stated() -> &'static [Stated] {
-    static EVERY: OnceLock<Vec<Stated>> = OnceLock::new();
-
-    EVERY.get_or_init(state_every_deployment)
-}
-
-fn state_every_deployment() -> Vec<Stated> {
+fn state_rows(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) -> Vec<Stated> {
     let dir = scratch();
     let mut out = Vec::new();
 
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    for row in rows {
         if !by_load(row) {
             continue;
         }
@@ -215,18 +210,36 @@ fn by_load(row: &poem_compiler::catalog::Deployment) -> bool {
 
 #[test]
 fn the_zt_contract_states_the_cut_every_case() {
-    one_entry_per_plan_param_under_the_plans_own_names();
-    a_cut_param_carries_a_shard_per_leg();
-    a_replicated_param_reads_its_own_name_and_nothing_else();
-    a_declared_shape_is_the_whole_tensors();
-    an_identity_load_states_no_cast();
-    a_bank_the_checkpoint_ships_unquantized_is_cast_on_the_way_in();
+    the_zt_contract_states_the_cut(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
+    );
 }
 
-fn one_entry_per_plan_param_under_the_plans_own_names() {
+/// [`the_zt_contract_states_the_cut_every_case`] over every split the
+/// catalog builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn the_zt_contract_states_the_cut_every_split() {
+    the_zt_contract_states_the_cut(poem_compiler::catalog::splits());
+}
+
+fn the_zt_contract_states_the_cut(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
+    let rows: Vec<&'static poem_compiler::catalog::Deployment> = rows.collect();
+    let stated = state_rows(rows.iter().copied());
+    one_entry_per_plan_param_under_the_plans_own_names(&stated);
+    a_cut_param_carries_a_shard_per_leg(&stated);
+    a_replicated_param_reads_its_own_name_and_nothing_else(&stated);
+    a_declared_shape_is_the_whole_tensors(&stated);
+    an_identity_load_states_no_cast(&stated);
+    a_bank_the_checkpoint_ships_unquantized_is_cast_on_the_way_in(rows.into_iter());
+}
+
+fn one_entry_per_plan_param_under_the_plans_own_names(stated: &[Stated]) {
     let mut faults = Vec::new();
 
-    for one in stated() {
+    for one in stated {
         let supply = published(&one.contract);
         let demand: BTreeSet<&str> = one.params.iter().map(|p| p.name.as_str()).collect();
         let named: BTreeSet<&str> = supply.keys().copied().collect();
@@ -252,10 +265,10 @@ fn one_entry_per_plan_param_under_the_plans_own_names() {
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }
 
-fn a_cut_param_carries_a_shard_per_leg() {
+fn a_cut_param_carries_a_shard_per_leg(stated: &[Stated]) {
     let mut faults = Vec::new();
 
-    for one in stated() {
+    for one in stated {
         let supply = published(&one.contract);
         for param in &one.params {
             let Some(entry) = supply.get(param.name.as_str()) else {
@@ -279,10 +292,10 @@ fn a_cut_param_carries_a_shard_per_leg() {
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }
 
-fn a_replicated_param_reads_its_own_name_and_nothing_else() {
+fn a_replicated_param_reads_its_own_name_and_nothing_else(stated: &[Stated]) {
     let mut faults = Vec::new();
 
-    for one in stated() {
+    for one in stated {
         let supply = published(&one.contract);
         for param in &one.params {
             match param.shard {
@@ -306,10 +319,10 @@ fn a_replicated_param_reads_its_own_name_and_nothing_else() {
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }
 
-fn a_declared_shape_is_the_whole_tensors() {
+fn a_declared_shape_is_the_whole_tensors(stated: &[Stated]) {
     let mut faults = Vec::new();
 
-    for one in stated() {
+    for one in stated {
         let supply = published(&one.contract);
         for param in &one.params {
             let Some(entry) = supply.get(param.name.as_str()) else {
@@ -357,10 +370,10 @@ fn a_declared_shape_is_the_whole_tensors() {
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }
 
-fn an_identity_load_states_no_cast() {
+fn an_identity_load_states_no_cast(stated: &[Stated]) {
     let mut faults = Vec::new();
 
-    for one in stated() {
+    for one in stated {
         if one.tp != 1 {
             continue;
         }
@@ -380,11 +393,13 @@ fn an_identity_load_states_no_cast() {
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }
 
-fn a_bank_the_checkpoint_ships_unquantized_is_cast_on_the_way_in() {
+fn a_bank_the_checkpoint_ships_unquantized_is_cast_on_the_way_in(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let dir = scratch();
     let mut faults = Vec::new();
 
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    for row in rows {
         let (name, tp) = (row.name.as_str(), row.deploy.tp);
         if !name.starts_with("kimik3") {
             continue;

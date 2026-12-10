@@ -405,9 +405,9 @@ fn no_region_lands_an_output_over_its_input() {
 /// trace still checks.
 #[test]
 fn every_folded_catalog_trace_checks() {
-    let mut wrong: Vec<String> = Vec::new();
-    for row in poem_compiler::catalog::deployments() {
-        let t = row.trace(poem::Platform::Cuda);
+    let rows = poem_compiler::catalog::deployments();
+    let wrong = poem_compiler::catalog::sweep_over(rows, poem::Platform::Cuda, |row, t| {
+        let mut wrong: Vec<String> = Vec::new();
         let (folded, bodies) = annotate_chains(t.clone(), SERVES);
         let ops = regions(&folded);
         let held = chains(&t, SERVES).len();
@@ -420,7 +420,9 @@ fn every_folded_catalog_trace_checks() {
         if let Err(faults) = poem_ir::check(&folded) {
             wrong.push(format!("{}: {faults:?}", row.name));
         }
-    }
+        wrong
+    })
+    .concat();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -428,10 +430,10 @@ fn every_folded_catalog_trace_checks() {
 /// the one before, and the row core schedules its region.
 #[test]
 fn every_catalog_chain_has_a_body() {
-    let mut wrong: Vec<String> = Vec::new();
-    let (mut formed, mut ops) = (0usize, 0usize);
-    for row in poem_compiler::catalog::deployments() {
-        let t = row.trace(poem::Platform::Cuda);
+    let rows = poem_compiler::catalog::deployments();
+    let each = poem_compiler::catalog::sweep_over(rows, poem::Platform::Cuda, |row, t| {
+        let mut wrong: Vec<String> = Vec::new();
+        let (mut formed, mut ops) = (0usize, 0usize);
         let mut after = 0u32;
         for chain in chains(&t, SERVES) {
             formed += 1;
@@ -451,7 +453,11 @@ fn every_catalog_chain_has_a_body() {
                 ));
             }
         }
-    }
+        (formed, ops, wrong)
+    });
+    let formed: usize = each.iter().map(|(formed, ..)| formed).sum();
+    let ops: usize = each.iter().map(|(_, ops, _)| ops).sum();
+    let wrong: Vec<String> = each.into_iter().flat_map(|(.., wrong)| wrong).collect();
     eprintln!("{formed} chains of {ops} ops");
     assert!(formed > 0, "the catalog forms chains");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

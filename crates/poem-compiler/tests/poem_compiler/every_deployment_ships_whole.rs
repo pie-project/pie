@@ -5,10 +5,22 @@ use poem::import::Error;
 
 #[test]
 fn every_deployment_ships_whole_every_case() {
-    every_import_row_reads_the_checkpoint_it_is_handed();
+    every_import_row_reads_the_checkpoint_it_is_handed(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
+    );
 }
 
-fn every_import_row_reads_the_checkpoint_it_is_handed() {
+/// [`every_deployment_ships_whole_every_case`] over every split the catalog
+/// builds, not a sample of them.
+#[test]
+#[ignore = "every split: the nightly sweep"]
+fn every_deployment_ships_whole_every_split() {
+    every_import_row_reads_the_checkpoint_it_is_handed(poem_compiler::catalog::splits());
+}
+
+fn every_import_row_reads_the_checkpoint_it_is_handed(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let dir = scratch();
     let path = dir.join("holds-nothing.zt");
     write_a_checkpoint_of_one_stranger(&path);
@@ -21,7 +33,7 @@ fn every_import_row_reads_the_checkpoint_it_is_handed() {
 
     let mut faults = Vec::new();
     let mut sharded = 0usize;
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
+    for row in rows {
         let (deployment, tp) = (row.name.as_str(), row.deploy.tp);
         let refusal = match row.contract(&src, poem::Platform::Cuda) {
             Ok(_) => {
@@ -59,7 +71,7 @@ fn every_import_row_reads_the_checkpoint_it_is_handed() {
     }
     assert!(
         sharded > 0,
-        "`poem_compiler::catalog::splits()` yields no row of more than one rank, so the sharded arm \
+        "the rows yield no row of more than one rank, so the sharded arm \
          above checked nothing"
     );
 
