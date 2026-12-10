@@ -262,7 +262,7 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
 /// over every split the catalog builds, not a sample of them.
 #[test]
 #[ignore = "every split: the nightly sweep"]
-fn no_non_bonsai_split_wires_a_hadamard() {
+fn no_non_bonsai_row_wires_a_hadamard_every_split() {
     a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(poem_compiler::catalog::splits());
 }
 
