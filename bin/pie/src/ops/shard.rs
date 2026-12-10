@@ -77,7 +77,7 @@ pub async fn run_shard(
         checkpoint: args.checkpoint,
         abort_grace: Duration::from_millis(args.abort_grace_ms),
         exit_on_fatal_disconnect: true,
-        home: artifact::paths::pie_home(),
+        home: daemon::paths::pie_home(),
         data_port: args.comm_port,
         comm_advertise: args.comm_advertise,
         diagnostics: diag,

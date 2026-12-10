@@ -26,7 +26,6 @@ cerebras = ["tune/cerebras"]
 
 [dependencies]
 anyhow = "1.0"
-artifact = { path = "../../crates/artifact" }
 checkpoint = { path = "../../crates/checkpoint" }
 clap = { version = "4.6", features = ["derive"] }
 client = { package = "pie-client", path = "../../crates/client" }

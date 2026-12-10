@@ -4,8 +4,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use artifact::{paths, store};
 use clap::Args;
+use daemon::paths;
+use server::store;
 
 #[derive(Args, Debug)]
 pub struct LogitsArgs {
@@ -66,11 +67,12 @@ fn resolve_artifact_and_deployment(
                 .ok_or_else(|| anyhow!("no `.zt` archive found under `{}`", candidate.display()))?
         }
     } else {
-        let direct = store::archive_path(model);
+        let store_dir = paths::artifacts_dir();
+        let direct = store::archive_path_in(&store_dir, model);
         if direct.is_file() {
             direct
         } else {
-            let entries = store::entries()?;
+            let entries = store::entries_in(&store_dir)?;
             let needle = model.to_lowercase();
             let found = entries
                 .into_iter()
@@ -82,7 +84,7 @@ fn resolve_artifact_and_deployment(
                 .ok_or_else(|| {
                     anyhow!(
                         "model `{model}` not found as a path or imported artifact in `{}`",
-                        store::dir().display()
+                        store_dir.display()
                     )
                 })?;
             found.root

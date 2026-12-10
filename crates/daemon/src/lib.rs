@@ -3,6 +3,7 @@
 //! cross-process stop requests, and parent-death watchdogs.
 
 pub mod args;
+pub mod paths;
 pub mod stop;
 pub mod watchdog;
 

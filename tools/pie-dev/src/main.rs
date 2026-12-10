@@ -155,7 +155,7 @@ async fn run_sweep(args: SweepArgs) -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     daemon::init_observability(&cli.log_level);
-    runtime::catalog::install(&artifact::paths::models_dir());
+    runtime::catalog::install(&daemon::paths::models_dir());
 
     match cli.command {
         Command::Logits(args) => tokio::task::spawn_blocking(move || logits::run(args)).await??,
