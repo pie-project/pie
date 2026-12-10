@@ -632,9 +632,13 @@ fn of_runtime(trace: &Trace, v: ValueId, depth: u32) -> bool {
     match trace.values.get(v.0 as usize).map(|d| &d.def) {
         Some(Def::Input(poem_ir::RuntimeInput::Positions)) => true,
         Some(Def::Input(_)) => false,
+        // (a pattern's hole is an op past its trace's nodes: no positions it can see)
         Some(Def::Op(n)) if depth > 0 => {
+            let Some(node) = trace.nodes.get(*n as usize) else {
+                return false;
+            };
             let mut ins = Vec::new();
-            trace.nodes[*n as usize].op.inputs(&mut ins);
+            node.op.inputs(&mut ins);
             ins.iter().any(|&i| {
                 matches!(form(trace, i), Some(Form::Each)) && of_runtime(trace, i, depth - 1)
             })
