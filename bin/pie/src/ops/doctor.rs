@@ -216,7 +216,7 @@ fn check_config(cfg: Option<&(PathBuf, daemon::Origin)>) -> Checks {
         backend: flavor.as_ref().ok().map(|flavor| flavor.as_str()),
         overrides: overrides.as_ref(),
     };
-    match server::weights::resolve(&worker.model.source, want, &artifact::paths::pie_home()) {
+    match server::weights::resolve(&worker.model.source, want, &daemon::paths::pie_home()) {
         Ok(resolved) => out.push((
             "weights".into(),
             match resolved {
@@ -278,7 +278,7 @@ fn absent_because(name: &str) -> String {
 /// What the operator installed of `name` under the inferlets directory,
 /// which serves in place of the built-in.
 fn installed(name: &str) -> Option<Program> {
-    let repo = Repository::new(artifact::paths::inferlets_dir());
+    let repo = Repository::new(daemon::paths::inferlets_dir());
     repo.resolve(None, &ProgramRef::parse(name).ok()?).ok()
 }
 
@@ -292,7 +292,7 @@ fn check_builtin_inferlets() -> Checks {
         .collect();
     programs.sort_unstable();
     programs.dedup();
-    let inferlets_dir = crate::ui::short_path(&artifact::paths::inferlets_dir());
+    let inferlets_dir = crate::ui::short_path(&daemon::paths::inferlets_dir());
     programs
         .into_iter()
         .map(|name| {
@@ -340,7 +340,7 @@ fn check_builtin_inferlets() -> Checks {
 /// Each package under `$PIE_HOME/models`, as it stands beside the built-in.
 fn check_models() -> Checks {
     use runtime::catalog::{Catalog, Seeded, Tree};
-    let models = artifact::paths::models_dir();
+    let models = daemon::paths::models_dir();
     let short = crate::ui::short_path(&models);
     let seeded = runtime::catalog::install(&models);
     let mut out: Checks = Vec::new();
@@ -430,7 +430,7 @@ fn check_models() -> Checks {
                     name.to_string(),
                     format!(
                         "no package.poem; artifacts live under {} now, so move or delete it",
-                        crate::ui::short_path(&artifact::paths::artifacts_dir())
+                        crate::ui::short_path(&daemon::paths::artifacts_dir())
                     ),
                     Status::Warn,
                 ));
@@ -539,7 +539,7 @@ fn check_gpus(named_engine: Option<&str>) -> Checks {
 /// machine: the layers it came from, and what was refused.
 fn check_profiles() -> Checks {
     let mut checks = Vec::new();
-    let dir = artifact::paths::pie_home().join("profiles");
+    let dir = daemon::paths::pie_home().join("profiles");
     for backend in tune::backends() {
         let Some((device, facts)) = (backend.probe)() else {
             checks.push((

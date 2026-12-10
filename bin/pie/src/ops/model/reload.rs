@@ -5,7 +5,7 @@ use clap::Args;
 
 #[derive(Args, Debug)]
 pub struct ReloadArgs {
-    /// A Hugging Face directory or repo id, or a `.zt` artifact, of the model the server serves.
+    /// A local checkpoint directory or `.zt` artifact of the model the server serves.
     pub source: String,
 
     /// The weights version the server reports from here on (default: one past the current).
@@ -18,8 +18,7 @@ pub struct ReloadArgs {
 }
 
 pub fn run(args: ReloadArgs, global: &daemon::GlobalArgs) -> Result<crate::ui::Answer> {
-    let mut observer = super::CliObserver::new(false);
-    let source = artifact::import::resolve_source(&args.source, None, &mut observer)?;
+    let source = super::import::resolve_source(&args.source)?;
     let path = std::fs::canonicalize(&source.path)
         .with_context(|| format!("resolve {}", source.path.display()))?;
     let addr = match args.server {

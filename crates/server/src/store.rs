@@ -1,26 +1,19 @@
+//! Local `$PIE_HOME/artifacts` `.zt` artifact shelf inspection and removal.
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
-
-use checkpoint::file::read::parse_metadata;
-
 use checkpoint::file::meta::{SOURCE_KEY, VERSION_KEY};
+use checkpoint::file::read::parse_metadata;
 
 pub const ARCHIVE_FILE: &str = "archive.zt";
 
 pub const RUNTIME_DIR: &str = "runtime";
 
-pub fn dir() -> PathBuf {
-    crate::paths::artifacts_dir()
-}
-
-pub fn model_dir(name: &str) -> PathBuf {
-    dir().join(name)
-}
-
-pub fn archive_path(name: &str) -> PathBuf {
-    model_dir(name).join(ARCHIVE_FILE)
+#[must_use]
+pub fn archive_path_in(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name).join(ARCHIVE_FILE)
 }
 
 pub struct Runtime {
@@ -47,10 +40,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[must_use]
     pub fn shards(&self) -> usize {
         self.files.len().saturating_sub(1)
     }
 
+    #[must_use]
     pub fn address(&self) -> &str {
         match &self.qualified {
             Some(qualified) if self.siblings > 1 => qualified,
@@ -58,13 +53,10 @@ impl Entry {
         }
     }
 
+    #[must_use]
     pub fn total_bytes(&self) -> u64 {
         self.bytes + self.runtimes.iter().map(|r| r.bytes).sum::<u64>()
     }
-}
-
-pub fn entries() -> Result<Vec<Entry>> {
-    entries_in(&dir())
 }
 
 pub fn entries_in(dir: &Path) -> Result<Vec<Entry>> {
@@ -194,10 +186,6 @@ pub enum Resolved {
     Ambiguous(Vec<String>),
 }
 
-pub fn find(name: &str) -> Result<Resolved> {
-    find_in(&dir(), name)
-}
-
 pub fn find_in(dir: &Path, name: &str) -> Result<Resolved> {
     Ok(resolve_in(entries_in(dir)?, name))
 }
@@ -250,23 +238,6 @@ pub fn remove(entry: &Entry) -> Result<()> {
         let _ = std::fs::remove_dir(dir);
     }
     Ok(())
-}
-
-pub fn staging_bytes(dir: &Path) -> u64 {
-    fn walk(dir: &Path) -> std::io::Result<u64> {
-        let mut total = 0;
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let metadata = entry.metadata()?;
-            if metadata.is_dir() {
-                total += walk(&entry.path())?;
-            } else if metadata.is_file() {
-                total += metadata.len();
-            }
-        }
-        Ok(total)
-    }
-    walk(dir).unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -270,7 +270,7 @@ fn report(error: &anyhow::Error) {
 
 fn install_pie_process_globals() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    runtime::catalog::install(&artifact::paths::models_dir());
+    runtime::catalog::install(&daemon::paths::models_dir());
 }
 
 fn worker_metrics() -> String {
@@ -556,7 +556,7 @@ async fn serve(
                 let _ = tx.send(reason);
             }
         }));
-        let handle = server::run(cfg, &artifact::paths::pie_home()).await?;
+        let handle = server::run(cfg, &daemon::paths::pie_home()).await?;
         tracing::info!(url = %handle.url(), "pie cluster runtime serving");
         println!("✓ Cluster runtime ready at {}", handle.url());
         let handle = std::sync::Arc::new(tokio::sync::Mutex::new(Some(handle)));
@@ -598,13 +598,9 @@ async fn serve(
             let _ = tx.send(reason);
         }
     }));
-    let handle = server::standalone::run_standalone(
-        controller,
-        gateway,
-        worker,
-        &artifact::paths::pie_home(),
-    )
-    .await?;
+    let handle =
+        server::standalone::run_standalone(controller, gateway, worker, &daemon::paths::pie_home())
+            .await?;
     tracing::info!(
         listen = %handle.listen_addr,
         worker = %handle.worker_addr,

@@ -1,8 +1,8 @@
 //! `pie tune`: CLI frontend delegating device profile tuning and home exports to [`tune::session`].
 
 use anyhow::{Result, anyhow};
-use artifact::paths;
 use clap::{Args, Subcommand};
+use daemon::paths;
 use tune::session::{SessionOptions, export_home, run_session};
 
 use super::profile::text;

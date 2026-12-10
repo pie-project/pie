@@ -324,14 +324,10 @@ pub async fn run(
     }
     println!();
 
-    let pie = server::standalone::run_standalone(
-        controller,
-        gateway,
-        worker,
-        &artifact::paths::pie_home(),
-    )
-    .await
-    .context("boot the engine")?;
+    let pie =
+        server::standalone::run_standalone(controller, gateway, worker, &daemon::paths::pie_home())
+            .await
+            .context("boot the engine")?;
     let outcome = drive(
         &pie.listen_addr.to_string(),
         &plan,

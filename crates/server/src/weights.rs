@@ -361,7 +361,7 @@ pub fn resolve(model: &str, want: Want<'_>, home: &Path) -> Result<Model> {
         return Ok(Model::Artifact(artifact));
     }
     bail!(
-        "no model {model:?} in {}; `pie model import {model}` fetches and converts one, \
+        "no model {model:?} in {}; `pie model import <path>` converts a local checkpoint, \
          and `pie model list` shows what is there",
         store.display()
     )

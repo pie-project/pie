@@ -56,13 +56,12 @@ TIERS = {
     "shard": 3,
     # Tier 4: single-model replica runtime
     "runtime": 4,
-    # Tier 5: role hosts, tuning & artifact management libraries
+    # Tier 5: role hosts & tuning libraries
     "controller": 5,
     "gateway": 5,
     "pool": 5,
     "server": 5,
     "tune": 5,
-    "artifact": 5,
     # Tier 6: top-level pure binary crates (no library reverse-edges permitted)
     "pie": 6,
     "pie-controller": 6,
@@ -213,7 +212,6 @@ def check_tiers_and_seams(graph, pkgs):
             "pie-poem-compiler",
             "eta-compiler",
             "tune",
-            "artifact",
         }
     )
     for daemon_bin in ("pie-controller", "pie-gateway", "pie-pool"):

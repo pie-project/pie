@@ -28,8 +28,6 @@ pub enum PlatformChoice {
     /// Use this build's default compiled engine (`tune::this_box()`).
     #[default]
     Auto,
-    /// Target an explicit platform (must be compiled into this build).
-    Explicit(Platform),
     /// Read `engine.type` from a TOML config file if present, falling back to [`Self::Auto`].
     ConfigFile { path: PathBuf, origin: &'static str },
 }
@@ -38,7 +36,6 @@ pub enum PlatformChoice {
 pub struct ImportOptions {
     pub source: String,
     pub aux: Option<String>,
-    pub drafter: Option<String>,
     pub deployment: Option<String>,
     pub out: Option<PathBuf>,
     pub dry_run: bool,
@@ -46,7 +43,6 @@ pub struct ImportOptions {
     pub delete_source: bool,
     pub consume_source: bool,
     pub keep_source: bool,
-    pub revision: Option<String>,
     pub platform: PlatformChoice,
 }
 
@@ -67,42 +63,24 @@ impl Outcome {
 }
 
 pub trait Observer {
-    fn fetch_snapshot(
-        &mut self,
-        repo_id: &str,
-        revision: Option<&str>,
-        allow: &[String],
-    ) -> Result<PathBuf> {
-        crate::fmt::parse_repo_id(repo_id)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        let sink: std::sync::Arc<dyn crate::hf::Progress> =
-            std::sync::Arc::new(crate::hf::NoopProgress);
-        runtime.block_on(crate::hf::snapshot_download(repo_id, revision, allow, sink))
-    }
-
     fn on_convert_progress(&mut self, _progress: &Progress<'_>) {}
 
     fn on_convert_finish(&mut self) {}
 }
 
+#[cfg(test)]
 pub struct NoopObserver;
 
+#[cfg(test)]
 impl Observer for NoopObserver {}
 
 struct Consumed<'a> {
     metadata: &'a Metadata,
-    /// The drafter head's own files, when pie fetched them for this import.
-    head: Option<Metadata>,
 }
 
 impl Drop for Consumed<'_> {
     fn drop(&mut self) {
         let _ = remove_source_files(self.metadata);
-        if let Some(head) = &self.head {
-            let _ = remove_source_files(head);
-        }
     }
 }
 
@@ -119,70 +97,24 @@ fn consuming_marker(source: &Path) -> PathBuf {
     }
 }
 
-/// Source files (including shared `~/.cache/huggingface` snapshots) are NEVER
-/// deleted or hole-punched unless the caller explicitly asks for
-/// `--consume-source` (or `--delete-source`, handled separately after verify).
-fn should_consume_source(args: &ImportOptions, _source_fetched: bool) -> bool {
+/// Source files are NEVER deleted or hole-punched unless the caller explicitly
+/// asks for `--consume-source` (or `--delete-source`, handled after verify).
+fn should_consume_source(args: &ImportOptions) -> bool {
     !args.keep_source && !args.delete_source && args.consume_source
 }
 
-pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
-    let wanted = args.source.to_ascii_lowercase().replace("--", "/");
-    let for_target: Vec<&poem::star::Published> = runtime::catalog::catalog()
-        .published()
-        .filter(|p| p.target.to_ascii_lowercase() == wanted)
-        .collect();
-    let drafter = match args.drafter.take() {
-        Some(name) if name.eq_ignore_ascii_case("none") => None,
-        Some(name) => Some(name),
-        None if args.aux.is_none() && args.deployment.is_none() => for_target.first().map(|p| {
-            println!(
-                "import: {} publishes the `{}` drafter for {}; importing with it \
-                     (`--drafter none` imports without)",
-                p.deployment, p.drafter, args.source
-            );
-            p.drafter.clone()
-        }),
-        None => None,
-    };
-    if let Some(name) = drafter {
-        let Some(published) = for_target
-            .iter()
-            .find(|p| p.drafter.eq_ignore_ascii_case(&name))
-        else {
-            let known: Vec<String> = for_target
-                .iter()
-                .map(|p| format!("`{}` ({})", p.drafter, p.head))
-                .collect();
-            bail!(
-                "--drafter {name}: no published head of that name for {} in this build; {}",
-                args.source,
-                if known.is_empty() {
-                    "this build knows no head for that target — pass the head with `--aux` and \
-                     the deployment with `--deployment`"
-                        .to_string()
-                } else {
-                    format!("it knows {}", known.join(", "))
-                }
-            );
-        };
-        args.aux = Some(published.head.to_string());
-        if args.deployment.is_none() {
-            args.deployment = Some(published.deployment.to_string());
-        }
-    }
+pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
     if let Some(name) = args.deployment.as_deref() {
         runtime::engine::load::deployment(name)
             .map_err(|why| anyhow!("--deployment {name}: {why:#}"))?;
     }
-    let mut source = resolve_source(&args.source, args.revision.as_deref(), observer)?;
+    let mut source = resolve_source(&args.source)?;
     if consuming_marker(&source.path).is_file() {
         bail!(
             "{}: a consuming import of this source died partway (`{CONSUMING_MARKER}` is \
              beside it), so its weight files are holes where they were read and would \
-             convert to zeros. Delete the snapshot and fetch it again — a re-download alone \
-             does not notice, since the files keep their sizes.",
-            crate::fmt::short_path(&source.path)
+             convert to zeros. Restore a clean local checkpoint before importing again.",
+            crate::ui::short_path(&source.path)
         );
     }
     report_pipeline(&source.path)?;
@@ -198,9 +130,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         None if onto_artifact => source.path.clone(),
         None => store_path(&source.name),
     };
-    let mut overlay = match &args.aux {
+    let overlay = match &args.aux {
         Some(spec) => {
-            let head = resolve_source(spec, None, observer)?;
+            let head = resolve_source(spec)?;
             source.origin = format!("{} +aux {}", source.origin, head.origin);
             Some(stage_overlay(&head, &out_file)?)
         }
@@ -228,7 +160,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             "{} is both the source and the destination; an import that overwrote \
              its own input would destroy the weights it was reading. Pass \
              `--out <path>` to write it somewhere else.",
-            crate::fmt::short_path(&out_file),
+            crate::ui::short_path(&out_file),
         );
     }
     if metadata
@@ -262,7 +194,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             let up_to_date = format!(
                 "{} is up to date at {}",
                 source.name,
-                crate::fmt::short_path(&out_file)
+                crate::ui::short_path(&out_file)
             );
             if args.delete_source {
                 println!("{up_to_date}");
@@ -368,7 +300,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         },
     };
 
-    let consume = should_consume_source(&args, source.fetched);
+    let consume = should_consume_source(&args);
     let copy_bytes: u64 = split.copies.iter().map(|copy| copy.raw.span_bytes).sum();
 
     let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
@@ -451,7 +383,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             println!(
                 "dry run: would then consume {} source weight file(s), freeing {}",
                 metadata.files.len(),
-                crate::fmt::bytes(source_bytes(&metadata))
+                crate::ui::bytes(source_bytes(&metadata))
             );
         }
         // The artifact (and the spool) hold the decode's outputs, which a
@@ -461,9 +393,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .map_or(0, checkpoint::plan::LoadPlan::published_bytes);
         println!(
             "dry run: would decode {} (reading {}) and copy {} through",
-            crate::fmt::bytes(decoded),
-            crate::fmt::bytes(decode_bytes),
-            crate::fmt::bytes(copy_bytes)
+            crate::ui::bytes(decoded),
+            crate::ui::bytes(decode_bytes),
+            crate::ui::bytes(copy_bytes)
         );
         println!(
             "{}",
@@ -477,7 +409,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         );
         return Ok(Outcome::noop(format!(
             "dry run: would write {} as `{deployment}`",
-            crate::fmt::short_path(&specialized_path(
+            crate::ui::short_path(&specialized_path(
                 &out_file,
                 &source.name,
                 &stamp,
@@ -531,18 +463,11 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
     if consume {
         println!(
-            "import: consuming the source as it is read; {} will not survive this run",
-            if source.fetched {
-                "the snapshot just downloaded"
-            } else {
-                "the source files"
-            }
+            "import: consuming the source as it is read; the source files will not survive this run"
         );
     }
-    let head = overlay.as_mut().and_then(|overlay| overlay.fetched.take());
-    let consumed = consume.then(|| Consumed {
+    let consumed = consume.then_some(Consumed {
         metadata: &metadata,
-        head,
     });
     let written_bytes = write_artifact(
         &mut writer,
@@ -565,7 +490,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         let removed = std::fs::remove_file(&out_file).is_ok();
         bail!(
             "{}: this import wrote an artifact no boot on this box can load ({why:#}).{}",
-            crate::fmt::short_path(&out_file),
+            crate::ui::short_path(&out_file),
             if removed {
                 " It has been removed."
             } else {
@@ -577,9 +502,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let did = format!(
         "imported {} — {} in {} → {}",
         source.name,
-        crate::fmt::bytes(written_bytes),
-        crate::fmt::duration(started.elapsed()),
-        crate::fmt::short_path(&out_file)
+        crate::ui::bytes(written_bytes),
+        crate::ui::duration(started.elapsed()),
+        crate::ui::short_path(&out_file)
     );
     if args.delete_source {
         delete_source(&source.name, &metadata, &out_file)?;
@@ -591,7 +516,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             "{}: consumed {} source file(s), {}",
             source.name,
             metadata.files.len(),
-            crate::fmt::bytes(source_bytes(&metadata))
+            crate::ui::bytes(source_bytes(&metadata))
         );
     }
     Ok(Outcome::did(did))
@@ -608,7 +533,7 @@ fn overlay_onto_artifact(
         bail!(
             "an overlay onto an artifact is written in place ({}); `--out` would mean a \
              second copy of the artifact, which this command does not make",
-            crate::fmt::short_path(&source.path)
+            crate::ui::short_path(&source.path)
         );
     }
     if args.delete_source || args.consume_source {
@@ -622,7 +547,7 @@ fn overlay_onto_artifact(
             anyhow!(
                 "{} carries no serving stamp; an overlay lands on an artifact `pie model \
                  import` wrote",
-                crate::fmt::short_path(&base_file)
+                crate::ui::short_path(&base_file)
             )
         })?;
 
@@ -646,7 +571,7 @@ fn overlay_onto_artifact(
         bail!(
             "{} already serves `{deployment}`; the overlay lands on a deployment that reads the head, and \
              identification chose the one it already was",
-            crate::fmt::short_path(&base_file)
+            crate::ui::short_path(&base_file)
         );
     }
     refuse_a_decode_of_packed_codes(deployment, &contract, &metadata)?;
@@ -713,7 +638,7 @@ fn overlay_onto_artifact(
     println!(
         "overlay: {deployment} lands {head_planes} head plane(s) onto {} ({} copied through, {} \
          transformed here); {trunk_planes} trunk plane(s) stay where they are",
-        crate::fmt::short_path(&base_file),
+        crate::ui::short_path(&base_file),
         copies.len(),
         decode
             .tensors
@@ -756,12 +681,12 @@ fn overlay_onto_artifact(
     if args.dry_run {
         return Ok(Outcome::noop(format!(
             "dry run: would append {} decoded and {} copied through to {} and restamp it `{deployment}`",
-            crate::fmt::bytes(
+            crate::ui::bytes(
                 plan.as_ref()
                     .map_or(0, checkpoint::plan::LoadPlan::published_bytes)
             ),
-            crate::fmt::bytes(copy_bytes),
-            crate::fmt::short_path(&base_file)
+            crate::ui::bytes(copy_bytes),
+            crate::ui::short_path(&base_file)
         )));
     }
 
@@ -801,13 +726,13 @@ fn overlay_onto_artifact(
         {
             Ok(()) => anyhow!(
                 "{why:#}. {} was cut back to its {} bytes and is as it was.",
-                crate::fmt::short_path(&base_file),
+                crate::ui::short_path(&base_file),
                 held
             ),
             Err(cut) => anyhow!(
                 "{why:#}. {} could NOT be cut back to its {} bytes ({cut}); truncate it \
                  by hand to restore the artifact.",
-                crate::fmt::short_path(&base_file),
+                crate::ui::short_path(&base_file),
                 held
             ),
         }
@@ -863,24 +788,22 @@ fn overlay_onto_artifact(
         bail!(
             "{}: the overlaid artifact does not load as `{deployment}` ({why:#}); cut it back to \
              {held} bytes and rename it for `{}` to restore the artifact",
-            crate::fmt::short_path(&renamed),
+            crate::ui::short_path(&renamed),
             before.deployment
         );
     }
     Ok(Outcome::did(format!(
         "overlaid {} — {} in {} → {}",
         overlay.path.display(),
-        crate::fmt::bytes(written_bytes),
-        crate::fmt::duration(started.elapsed()),
-        crate::fmt::short_path(&renamed)
+        crate::ui::bytes(written_bytes),
+        crate::ui::duration(started.elapsed()),
+        crate::ui::short_path(&renamed)
     )))
 }
 
 struct Overlay {
     path: PathBuf,
     metadata: Metadata,
-    /// The head's source, when pie downloaded it: consumed with the target.
-    fetched: Option<Metadata>,
 }
 
 impl Drop for Overlay {
@@ -941,13 +864,12 @@ fn stage_overlay(head: &Source, out_file: &Path) -> Result<Overlay> {
     println!(
         "convert: overlaying {} tensor(s) ({}) from {} under `{AUX_PREFIX}`",
         tensors.len(),
-        crate::fmt::bytes(copied),
-        crate::fmt::short_path(&head.path),
+        crate::ui::bytes(copied),
+        crate::ui::short_path(&head.path),
     );
     Ok(Overlay {
         path,
         metadata: staged,
-        fetched: head.fetched.then_some(metadata),
     })
 }
 
@@ -1118,7 +1040,7 @@ fn delete_source(repo_id: &str, metadata: &Metadata, artifact: &Path) -> Result<
     println!(
         "{repo_id}: artifact verified ({verified} tensors), deleted {} source file(s), freed {}",
         metadata.files.len(),
-        crate::fmt::bytes(source_bytes(metadata))
+        crate::ui::bytes(source_bytes(metadata))
     );
     Ok(())
 }
@@ -1168,7 +1090,7 @@ fn peak_sentence(source: u64, decode: u64, copy: u64, spooled: bool, consume: bo
              spooled to disk first and the pool sits at its peak for two passes rather \
              than one; the spool itself adds nothing, because it is released as the \
              artifact takes it.",
-            crate::fmt::bytes(decode),
+            crate::ui::bytes(decode),
         )
     } else {
         String::new()
@@ -1178,16 +1100,16 @@ fn peak_sentence(source: u64, decode: u64, copy: u64, spooled: bool, consume: bo
             "dry run: `--consume-source` releases each source range as it is read, so the \
              source shrinks while the artifact grows — peak use is about {}, where holding \
              both at once would be {}.{spool}",
-            crate::fmt::bytes(peak),
-            crate::fmt::bytes(both),
+            crate::ui::bytes(peak),
+            crate::ui::bytes(both),
         )
     } else {
         format!(
             "dry run: peak use is the source ({}) plus the artifact as it grows, about {} \
              in all. `--consume-source` would bring that down to about {}.{spool}",
-            crate::fmt::bytes(source),
-            crate::fmt::bytes(both),
-            crate::fmt::bytes(one),
+            crate::ui::bytes(source),
+            crate::ui::bytes(both),
+            crate::ui::bytes(one),
         )
     }
 }
@@ -1355,7 +1277,6 @@ pub struct Source {
     pub path: PathBuf,
     pub name: String,
     pub origin: String,
-    pub fetched: bool,
 }
 
 impl Source {
@@ -1371,127 +1292,37 @@ impl Source {
     }
 }
 
-pub fn resolve_source(
-    source: &str,
-    revision: Option<&str>,
-    observer: &mut dyn Observer,
-) -> Result<Source> {
+pub fn resolve_source(source: &str) -> Result<Source> {
     let path = Path::new(source);
-    if path.exists() {
-        if revision.is_some() {
-            bail!("--revision pins a commit on the hub, and {source} is a path on this machine");
-        }
-        let name = if path.is_file() {
-            store_archive_name(path).unwrap_or_else(|| {
-                path.file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or("model")
-                    .to_string()
-            })
-        } else {
-            path.file_name()
-                .and_then(|name| name.to_str())
+    if !path.exists() {
+        bail!("{source}: local checkpoint directory or file does not exist");
+    }
+    let name = if path.is_file() {
+        store_archive_name(path).unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
                 .unwrap_or("model")
                 .to_string()
-        };
-        let origin = std::fs::canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-            .display()
-            .to_string();
-        return Ok(Source {
-            path: path.to_path_buf(),
-            name: store_name(&name),
-            origin,
-            fetched: false,
-        });
-    }
-
-    let (snapshot, fetched) = resolve_snapshot(source, revision, observer)?;
+        })
+    } else {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model")
+            .to_string()
+    };
+    let origin = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string();
     Ok(Source {
-        path: snapshot,
-        name: store_name(source),
-        origin: source.to_string(),
-        fetched,
+        path: path.to_path_buf(),
+        name: store_name(&name),
+        origin,
     })
 }
 
-fn resolve_snapshot(
-    repo_id: &str,
-    revision: Option<&str>,
-    observer: &mut dyn Observer,
-) -> Result<(PathBuf, bool)> {
-    if let Some(revision) = revision
-        && (revision.len() != 40
-            || !revision
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    {
-        bail!(
-            "--revision {revision}: name the commit by its full sha, 40 lowercase hex \
-             digits; a branch or a tag can move"
-        );
-    }
-    let repo_dir =
-        crate::hf::resolve_cache_dir().join(format!("models--{}", repo_id.replace('/', "--")));
-    discard_consumed(&repo_dir)?;
-    let snapshots = repo_dir.join("snapshots");
-    if let Some(revision) = revision {
-        let path = snapshots.join(revision);
-        let fetched = !has_weights(&path);
-        if fetched {
-            observer.fetch_snapshot(
-                repo_id,
-                Some(revision),
-                &crate::hf::runtime_snapshot_allow_patterns(),
-            )?;
-        }
-        return Ok((path, fetched));
-    }
-    let mut fetched = !snapshots.exists();
-    if fetched {
-        observer.fetch_snapshot(repo_id, None, &crate::hf::runtime_snapshot_allow_patterns())?;
-    }
-    let entries = std::fs::read_dir(&snapshots)
-        .map_err(|_| anyhow!("{repo_id} is neither a path nor a model any registry has"))?;
-    let snapshot = entries
-        .filter_map(|entry| entry.ok())
-        .find(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|entry| entry.path());
-    let Some(path) = snapshot else {
-        bail!("{repo_id} has no snapshot under {}", snapshots.display())
-    };
-    // A snapshot an earlier download left without its weights fetches the rest.
-    if !fetched && !has_weights(&path) {
-        observer.fetch_snapshot(repo_id, None, &crate::hf::runtime_snapshot_allow_patterns())?;
-        fetched = true;
-    }
-    Ok((path, fetched))
-}
-
-/// A consuming import that died left this download's blobs as holes the
-/// size of the weights, which a re-download takes as present; pie fetched
-/// it, so pie deletes it and fetches it again.
-fn discard_consumed(repo_dir: &Path) -> Result<()> {
-    let consumed = std::fs::read_dir(repo_dir.join("snapshots")).is_ok_and(|mut entries| {
-        entries.any(|entry| entry.is_ok_and(|e| consuming_marker(&e.path()).is_file()))
-    });
-    if consumed {
-        std::fs::remove_dir_all(repo_dir)
-            .with_context(|| format!("cannot delete {}", repo_dir.display()))?;
-    }
-    Ok(())
-}
-
-/// Every weight file the snapshot names is there: an index whose download
-/// stopped before its shards landed is not a snapshot with weights.
-fn has_weights(snapshot: &Path) -> bool {
-    checkpoint::file::read::discover_safetensors_files(snapshot)
-        .is_ok_and(|files| files.iter().all(|file| file.is_file()))
-        || checkpoint::file::read::discover_zt_file(snapshot).is_some()
-}
-
-fn store_name(repo_id: &str) -> String {
-    repo_id.replace('/', "--")
+fn store_name(name: &str) -> String {
+    name.replace('/', "--")
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -1500,7 +1331,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 fn store_archive_name(path: &Path) -> Option<String> {
-    if path.file_name()? != crate::store::ARCHIVE_FILE {
+    if path.file_name()? != server::store::ARCHIVE_FILE {
         return None;
     }
     Some(path.parent()?.file_name()?.to_str()?.to_string())
@@ -1516,7 +1347,7 @@ fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoin
 }
 
 pub(crate) fn store_path(name: &str) -> PathBuf {
-    crate::store::archive_path(name)
+    server::store::archive_path_in(&daemon::paths::artifacts_dir(), name)
 }
 
 pub(crate) fn artifact_path(out: &Path, name: &str) -> PathBuf {
@@ -1602,7 +1433,7 @@ fn choose_deployment(
                 "--deployment {name}: {why:#}\n\
                  This import converts for the deployment named and for no other; drop \
                  `--deployment` to convert {} for the first one whose contract fits it.",
-                crate::fmt::short_path(checkpoint),
+                crate::ui::short_path(checkpoint),
             )
         },
     )
@@ -1615,7 +1446,7 @@ fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyh
          would hold the source's own tensors under the source's own names — a file that \
          converts, verifies and opens, and that no boot on any box with this catalog can \
          load. `pie model list` prints what a checkpoint identifies as.",
-        crate::fmt::short_path(checkpoint),
+        crate::ui::short_path(checkpoint),
     )
 }
 
@@ -1623,7 +1454,6 @@ fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyh
 pub fn resolve_platform(choice: &PlatformChoice) -> Result<Platform> {
     let (wanted, label) = match choice {
         PlatformChoice::Auto => (None, None),
-        PlatformChoice::Explicit(platform) => (Some(*platform), None),
         PlatformChoice::ConfigFile { path, origin } => {
             let doc = std::fs::read_to_string(path).map_err(|why| {
                 anyhow!(
@@ -1808,7 +1638,7 @@ fn report_pipeline(path: &Path) -> Result<()> {
         .map_err(|err| anyhow!("cannot read {}: {err}", path.display()))?;
     println!(
         "convert: {} is a diffusers pipeline of {} component(s)",
-        crate::fmt::short_path(path),
+        crate::ui::short_path(path),
         components.len()
     );
     for component in &components {
@@ -1823,7 +1653,7 @@ fn report_pipeline(path: &Path) -> Result<()> {
             component.folder,
             component.prefix,
             component.weights.len(),
-            crate::fmt::bytes(bytes),
+            crate::ui::bytes(bytes),
             component.library,
             component.class,
         );
@@ -2404,7 +2234,6 @@ mod tests {
         a_deployment_that_does_not_read_the_checkpoint_refuses_by_name();
         the_chosen_row_is_in_the_filename_the_dry_run_reports();
         two_imports_beside_one_output_spool_apart();
-        a_download_a_dead_import_consumed_is_discarded_whole();
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
     }
@@ -2412,34 +2241,27 @@ mod tests {
     fn import_never_deletes_or_consumes_source_without_explicit_flag() {
         let base_args =
             |delete_source: bool, consume_source: bool, keep_source: bool| ImportOptions {
-                source: "Qwen/Qwen3-0.6B".to_string(),
+                source: "/tmp/local-model".to_string(),
                 delete_source,
                 consume_source,
                 keep_source,
                 ..ImportOptions::default()
             };
-        // Even when `source.fetched` is true (e.g. HuggingFace snapshot in shared cache),
-        // importing without `--delete-source` or `--consume-source` must NEVER consume/delete it.
         assert!(
-            !should_consume_source(&base_args(false, false, false), true),
-            "default import must never consume or delete a fetched HF snapshot"
-        );
-        assert!(
-            !should_consume_source(&base_args(false, false, false), false),
+            !should_consume_source(&base_args(false, false, false)),
             "default import must never consume or delete a local source"
         );
         // `--delete-source` deletes only after verification, never via hole-punching consume.
-        assert!(!should_consume_source(&base_args(true, false, false), true));
+        assert!(!should_consume_source(&base_args(true, false, false)));
         // `--consume-source` opts in explicitly unless `--keep-source` is set.
-        assert!(should_consume_source(&base_args(false, true, false), false));
-        assert!(!should_consume_source(&base_args(false, true, true), true));
+        assert!(should_consume_source(&base_args(false, true, false)));
+        assert!(!should_consume_source(&base_args(false, true, true)));
 
-        // Guard check on a real temp HF snapshot directory: default flags keep every shard intact.
         let dir = tempfile::tempdir().unwrap();
         let shard = dir.path().join("model.safetensors");
         std::fs::write(&shard, b"precious-weights").unwrap();
         let args = base_args(false, false, false);
-        let consumed = should_consume_source(&args, true);
+        let consumed = should_consume_source(&args);
         assert!(!consumed);
         assert_eq!(std::fs::read(&shard).unwrap(), b"precious-weights");
     }
@@ -2458,27 +2280,6 @@ mod tests {
             std::fs::read_dir(&snapshot).unwrap().next().is_none(),
             "the snapshot keeps an index over shards that are gone"
         );
-    }
-
-    fn a_download_a_dead_import_consumed_is_discarded_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = |name: &str, consumed: bool| {
-            let repo = dir.path().join(name);
-            let snapshot = repo.join("snapshots/abc");
-            std::fs::create_dir_all(&snapshot).unwrap();
-            std::fs::create_dir_all(repo.join("blobs")).unwrap();
-            std::fs::write(repo.join("blobs/weights"), b"").unwrap();
-            if consumed {
-                std::fs::write(snapshot.join(CONSUMING_MARKER), b"").unwrap();
-            }
-            discard_consumed(&repo).unwrap();
-            repo.exists()
-        };
-        assert!(
-            !repo("models--a--consumed", true),
-            "the blobs it holed go with the snapshot, or a re-download would keep them"
-        );
-        assert!(repo("models--a--whole", false), "a whole download stays");
     }
 
     fn two_imports_beside_one_output_spool_apart() {
@@ -2562,7 +2363,7 @@ mod tests {
 
         let before = peak_disk(source, decode, copy, false);
         assert_eq!(before, source + decode + copy);
-        assert_eq!(crate::fmt::bytes(before), "180GiB");
+        assert_eq!(crate::ui::bytes(before), "180GiB");
 
         let after = peak_disk(source, decode, copy, true);
         assert_eq!(after, decode + copy);
@@ -2570,7 +2371,7 @@ mod tests {
             after > source,
             "the artifact is the larger copy on this one"
         );
-        assert_eq!(crate::fmt::bytes(after), "89.9GiB");
+        assert_eq!(crate::ui::bytes(after), "89.9GiB");
         assert!(
             before > 2 * after - (1 << 30),
             "the flag has to be worth about half: {before} before, {after} after"
@@ -2705,5 +2506,126 @@ mod tests {
         );
         let out = Path::new("/tmp/mine.zt");
         assert_eq!(specialized_path(out, "whatever", &stamp, Some(out)), out);
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "wgpu"
+    ))]
+    fn an_import_that_will_prepare_refuses_a_source_no_deployment_claims() {
+        fn write_snapshot(dir: &Path, dtype: &str) {
+            let (hidden, heads, kv_heads, head_dim, intermediate, vocab) =
+                (64i64, 4i64, 2i64, 16i64, 96i64, 128i64);
+            let mut tensors: Vec<(String, Vec<i64>)> = vec![
+                ("model.embed_tokens.weight".into(), vec![vocab, hidden]),
+                ("model.norm.weight".into(), vec![hidden]),
+                ("lm_head.weight".into(), vec![vocab, hidden]),
+            ];
+            for layer in 0..2 {
+                let p = format!("model.layers.{layer}");
+                tensors.extend([
+                    (format!("{p}.input_layernorm.weight"), vec![hidden]),
+                    (
+                        format!("{p}.self_attn.q_proj.weight"),
+                        vec![heads * head_dim, hidden],
+                    ),
+                    (
+                        format!("{p}.self_attn.k_proj.weight"),
+                        vec![kv_heads * head_dim, hidden],
+                    ),
+                    (
+                        format!("{p}.self_attn.v_proj.weight"),
+                        vec![kv_heads * head_dim, hidden],
+                    ),
+                    (
+                        format!("{p}.self_attn.o_proj.weight"),
+                        vec![hidden, heads * head_dim],
+                    ),
+                    (format!("{p}.post_attention_layernorm.weight"), vec![hidden]),
+                    (
+                        format!("{p}.mlp.gate_proj.weight"),
+                        vec![intermediate, hidden],
+                    ),
+                    (
+                        format!("{p}.mlp.up_proj.weight"),
+                        vec![intermediate, hidden],
+                    ),
+                    (
+                        format!("{p}.mlp.down_proj.weight"),
+                        vec![hidden, intermediate],
+                    ),
+                ]);
+            }
+            let width = match dtype {
+                "BF16" | "F16" => 2u64,
+                "F32" => 4u64,
+                other => panic!("unsupported fixture dtype {other}"),
+            };
+            let mut header = String::from("{");
+            let mut offset = 0u64;
+            for (index, (name, shape)) in tensors.iter().enumerate() {
+                let elements: i64 = shape.iter().product();
+                let nbytes = elements as u64 * width;
+                if index > 0 {
+                    header.push(',');
+                }
+                let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+                header.push_str(&format!(
+                    "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
+                    dims.join(","),
+                    offset + nbytes
+                ));
+                offset += nbytes;
+            }
+            header.push('}');
+            let mut file = Vec::with_capacity(8 + header.len() + offset as usize);
+            file.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            file.extend_from_slice(header.as_bytes());
+            file.extend(std::iter::repeat_n(0u8, offset as usize));
+            std::fs::create_dir_all(dir).expect("create snapshot dir");
+            std::fs::write(dir.join("model.safetensors"), file).expect("write snapshot");
+            std::fs::write(
+                dir.join("config.json"),
+                r#"{"model_type":"llama3","architectures":["LlamaForCausalLM"],
+                    "num_hidden_layers":2,"head_dim":16,"num_attention_heads":4,
+                    "num_key_value_heads":2,"hidden_size":64,"vocab_size":128,
+                    "intermediate_size":96,"max_position_embeddings":2048,
+                    "rope_theta":10000.0,"rms_norm_eps":1e-6,
+                    "tie_word_embeddings":false}"#,
+            )
+            .expect("write config");
+        }
+
+        let staging = tempfile::tempdir().expect("staging");
+        write_snapshot(staging.path(), "F32");
+        let store = tempfile::tempdir().expect("store");
+        let artifact = store.path().join("converted.zt");
+
+        let answered = run(
+            ImportOptions {
+                source: staging.path().to_string_lossy().into_owned(),
+                deployment: None,
+                out: Some(artifact.clone()),
+                ..ImportOptions::default()
+            },
+            &mut NoopObserver,
+        );
+        let Err(why) = answered else {
+            panic!("an import that will prepare wrote an artifact nothing in this build can serve");
+        };
+        let said = format!("{why:#}");
+        for expected in ["no deployment this build ships claims", "pie model list"] {
+            assert!(
+                said.contains(expected),
+                "the refusal has to name the source, the fact and the fix; it said {said:?}"
+            );
+        }
+        assert!(
+            !artifact.exists(),
+            "the refusal has to come before the write, not after it"
+        );
     }
 }

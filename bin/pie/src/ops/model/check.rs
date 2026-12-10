@@ -1,30 +1,14 @@
-//! What this build says of a checkpoint or an adapter before a weight is
-//! downloaded, and the adapter files an import does not fetch.
-//!
-//! | Command | Answers |
-//! | --- | --- |
-//! | `pie model families` | Every architecture a package's models are, with the package |
-//! | `pie model check <source>` | Whether an import takes it, as which deployment, and whether this Mac holds it |
-//! | `pie model fetch <repo> --out <dir>` | An adapter's files at a pinned commit, hash-checked |
-//!
-//! A check of a Hugging Face repository reads only what it states of itself
-//! (`local::hf::stated_download`) and runs the matcher an import runs
-//! (`conversion_contract`) and the planner a boot admits by
-//! (`tune::metal_need`). Answers are kept under
-//! `$PIE_HOME/cache/check` by repository, commit and context.
+//! Local checkpoint or adapter compatibility and memory-fit checking (`pie model families`, `pie model check <dir>`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// The checks `--many` runs at once.
 const AT_ONCE: usize = 8;
 
-/// Numbers the folders checks read into, so two checks of one repository do not share one.
-static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// What a source is.
+/// What a local source folder is.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
@@ -47,6 +31,7 @@ pub enum Verdict {
 }
 
 /// How a model's need compares with this Mac.
+#[allow(clippy::enum_variant_names)]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Fits {
@@ -70,14 +55,12 @@ pub struct Adapter {
     pub rank: Option<u64>,
 }
 
-/// One check's answer.
+/// One local check's answer.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Checked {
-    /// The source as it was given.
-    pub repo: String,
-    /// The commit checked, for a repository.
-    pub revision: Option<String>,
+    /// The local source path as given.
+    pub source: String,
     /// A model or an adapter.
     pub kind: Kind,
     /// What this build does with it.
@@ -90,10 +73,6 @@ pub struct Checked {
     pub deployment: Option<String>,
     /// The deployment's weight dtype, as its name spells it.
     pub quant: Option<String>,
-    /// The bytes of its weight files.
-    pub weights_bytes: Option<u64>,
-    /// The bytes an import downloads.
-    pub download_bytes: Option<u64>,
     /// What a boot of it at `--context` needs of this Mac.
     pub need_bytes: Option<u64>,
     /// How that need compares with this Mac.
@@ -104,43 +83,27 @@ pub struct Checked {
     pub adapter: Option<Adapter>,
 }
 
-/// Parses a batch check input line (`<source> [<40-hex-commit>]`) into `(source, commit)`.
-pub fn parse_source_line(raw: &str) -> Option<(&str, Option<&str>)> {
-    let line = raw.trim();
-    if line.is_empty() {
-        return None;
-    }
-    // A folder's name may hold spaces; a commit is the last word.
-    Some(match line.rsplit_once(' ') {
-        Some((source, commit))
-            if commit.len() == 40
-                && commit
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            (source.trim(), Some(commit))
-        }
-        _ => (line, None),
-    })
-}
-
-/// Checks `lines` concurrently (`AT_ONCE` worker threads) and invokes `on_each`
+/// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
 /// with `(source, Result<Checked>)` as each finishes.
 pub fn check_many<S, F>(lines: &[S], context: u32, on_each: F)
 where
     S: AsRef<str> + Sync,
     F: Fn(&str, Result<Checked>) + Sync,
 {
-    let next = std::sync::Mutex::new(lines.iter().filter_map(|l| parse_source_line(l.as_ref())));
+    let next = std::sync::Mutex::new(
+        lines
+            .iter()
+            .map(|l| l.as_ref().trim())
+            .filter(|l| !l.is_empty()),
+    );
     std::thread::scope(|scope| {
         for _ in 0..AT_ONCE {
             scope.spawn(|| {
                 loop {
-                    let Some((source, commit)) = next.lock().expect("sources poisoned").next()
-                    else {
+                    let Some(source) = next.lock().expect("sources poisoned").next() else {
                         return;
                     };
-                    on_each(source, check(source, commit, context));
+                    on_each(source, check(source, context));
                 }
             });
         }
@@ -195,77 +158,15 @@ pub fn families() -> Families {
     Families { families }
 }
 
-/// `source` at `revision`, from the cache when it was checked at this context before.
-pub fn check(source: &str, revision: Option<&str>, context: u32) -> Result<Checked> {
+/// Checks a local checkpoint or adapter directory at `source`.
+pub fn check(source: &str, context: u32) -> Result<Checked> {
     let path = Path::new(source);
-    if path.is_dir() {
-        if revision.is_some() {
-            bail!("--revision pins a commit on the hub, and {source} is a folder on this machine");
-        }
-        return Ok(of_folder(source, path, context));
+    if !path.is_dir() {
+        bail!("{source}: expected a local checkpoint or adapter directory");
     }
-    crate::fmt::parse_repo_id(source)?;
-    if let Some(revision) = revision
-        && (revision.len() != 40
-            || !revision
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    {
-        bail!("--revision {revision}: name the commit by its full sha");
-    }
-    let repo_dir = crate::paths::pie_home()
-        .join("cache")
-        .join("check")
-        .join(source.replace('/', "--"));
-    let kept = |sha: &str| repo_dir.join(format!("{sha}-{context}.json"));
-    if let Some(revision) = revision
-        && let Ok(text) = std::fs::read_to_string(kept(revision))
-        && let Ok(checked) = serde_json::from_str::<Checked>(&text)
-    {
-        return Ok(checked);
-    }
-    let read = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = repo_dir.join(format!("reading-{}-{read}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let stated = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(crate::hf::stated_download(source, revision, &dir));
-    let checked = match stated {
-        Ok(stated) => {
-            let mut checked = of_folder(source, &dir, context);
-            checked.revision = Some(stated.sha.clone());
-            checked.download_bytes = Some(match checked.kind {
-                Kind::Model => stated.download_bytes,
-                Kind::Adapter => stated.adapter_bytes,
-            });
-            if checked.kind == Kind::Model {
-                checked.weights_bytes = Some(stated.weights_bytes);
-                if stated.weights_bytes == 0 {
-                    checked = unsupported(
-                        checked,
-                        "it has no safetensors weights an import reads (`model*.safetensors`)",
-                    );
-                }
-            }
-            Ok(checked)
-        }
-        Err(why) => match why.downcast_ref::<crate::hf::Gated>() {
-            Some(gated) => Ok(unsupported(blank(source, Kind::Model), &gated.to_string())),
-            None => Err(why),
-        },
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    let checked = checked?;
-    if let Some(sha) = &checked.revision
-        && let Ok(text) = serde_json::to_string(&checked)
-    {
-        let _ = std::fs::write(kept(sha), text);
-    }
-    Ok(checked)
+    Ok(of_folder(source, path, context))
 }
 
-/// A check of the folder `dir`, which holds what `source` states of itself.
 fn of_folder(source: &str, dir: &Path, context: u32) -> Checked {
     if dir.join("stanza.json").is_file() {
         return stanza(source, dir);
@@ -278,16 +179,13 @@ fn of_folder(source: &str, dir: &Path, context: u32) -> Checked {
 
 fn blank(source: &str, kind: Kind) -> Checked {
     Checked {
-        repo: source.to_string(),
-        revision: None,
+        source: source.to_string(),
         kind,
         verdict: Verdict::Unsupported,
         reason: None,
         package: None,
         deployment: None,
         quant: None,
-        weights_bytes: None,
-        download_bytes: None,
         need_bytes: None,
         fits: None,
         base: None,
@@ -355,7 +253,6 @@ fn model(source: &str, dir: &Path, context: u32) -> Checked {
             checked.fits = Some(fits);
         }
         Ok(None) => {}
-        // A deployment the planner cannot size, a boot cannot hold either.
         Err(why) => {
             return unsupported(
                 checked,
@@ -367,11 +264,6 @@ fn model(source: &str, dir: &Path, context: u32) -> Checked {
     checked
 }
 
-/// The deployment an import builds from `source`, in the order
-/// `conversion_contract` tries them: the first that reads it as stored, else
-/// the first that reads it only by quantizing it again, which an import
-/// builds when it is named. None names, if there is one, the deployment
-/// that would read it but quantizes activations, which Metal does not.
 fn matched(
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
@@ -388,7 +280,6 @@ fn matched(
         ) else {
             continue;
         };
-        // Metal multiplies activations as they are, as `identify` holds.
         if platform == runtime::engine::load::Platform::Metal
             && deployment.deploy.weights.iter().any(|w| w.act.is_some())
         {
@@ -405,14 +296,11 @@ fn matched(
         .ok_or(activations)
 }
 
-/// Why no deployment reads a checkpoint whose configuration is `config`.
 fn no_deployment(config: &serde_json::Value) -> String {
     let model_type = config
         .get("model_type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    // A package's architecture names a checkpoint's `model_type`, or the
-    // family its variants (`_moe`, `_vl`) extend.
     let plain = |word: &str| word.replace('_', "");
     let known = runtime::catalog::catalog().models().any(|(_, model)| {
         !model.arch.is_empty()
@@ -437,7 +325,6 @@ fn no_deployment(config: &serde_json::Value) -> String {
     }
 }
 
-/// A checkpoint's quantization in a few words: its method, bits and group size.
 fn quantization_words(quantization: &serde_json::Value) -> String {
     let words: Vec<String> = ["quant_method", "bits", "group_size"]
         .iter()
@@ -456,7 +343,6 @@ fn quantization_words(quantization: &serde_json::Value) -> String {
     }
 }
 
-/// What a boot of `deployment` at `context` tokens needs of this Mac, and how that fits it.
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 fn need(deployment: &str, context: u32) -> Result<Option<(u64, Fits)>> {
     let (need, memory) = tune::metal_need(deployment, context)?;
@@ -471,36 +357,25 @@ fn need(deployment: &str, context: u32) -> Result<Option<(u64, Fits)>> {
     Ok(Some((bytes, fits)))
 }
 
-/// Planned on Apple Silicon only.
 #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
 fn need(_deployment: &str, _context: u32) -> Result<Option<(u64, Fits)>> {
     Ok(None)
 }
 
-/// What a Stanza bundle (`stanza.json` beside `adapter.safetensors`) states.
 #[derive(Deserialize)]
 struct Stanza {
-    /// The model it was trained on, by its id in a package.
     model: String,
-    /// That model's package.
     package: String,
-    /// The Stanza program that trained it.
     stanza: String,
-    /// The banks it holds.
     banks: Vec<Bank>,
 }
 
-/// One bank of a Stanza bundle.
 #[derive(Deserialize)]
 struct Bank {
-    /// Its name, as the base's program would register it.
     name: String,
-    /// Its shape.
     shape: Vec<u64>,
 }
 
-/// A Stanza bundle: supported when every bank it holds is a bank its base's
-/// program registers.
 fn stanza(source: &str, dir: &Path) -> Checked {
     let checked = blank(source, Kind::Adapter);
     let stated: Stanza = match std::fs::read(dir.join("stanza.json"))
@@ -575,21 +450,15 @@ fn stanza(source: &str, dir: &Path) -> Checked {
     }
 }
 
-/// What a PEFT adapter's `adapter_config.json` states.
 #[derive(Deserialize)]
 struct Peft {
-    /// The model it was trained on.
     base_model_name_or_path: Option<String>,
-    /// `LORA` and the rest.
     peft_type: Option<String>,
-    /// The modules it attaches to.
     #[serde(default)]
     target_modules: serde_json::Value,
-    /// Its rank.
     r: Option<u64>,
 }
 
-/// A PEFT adapter, which this build has no reader for.
 fn peft(source: &str, dir: &Path) -> Checked {
     let checked = blank(source, Kind::Adapter);
     let stated: Peft = match std::fs::read(dir.join("adapter_config.json"))
@@ -627,30 +496,4 @@ fn peft(source: &str, dir: &Path) -> Checked {
              as attachment points"
         ),
     )
-}
-
-pub fn fetch_adapter(
-    repo: &str,
-    revision: &str,
-    out: &Path,
-    mut fetch_snapshot: impl FnMut(&str, Option<&str>, &[String]) -> Result<PathBuf>,
-) -> Result<()> {
-    let allow = crate::hf::ADAPTER_FILES.map(str::to_string);
-    let snapshot = fetch_snapshot(repo, Some(revision), &allow)?;
-    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    for entry in
-        std::fs::read_dir(&snapshot).with_context(|| format!("reading {}", snapshot.display()))?
-    {
-        let entry = entry?;
-        let from = std::fs::canonicalize(entry.path())?;
-        if !from.is_file() {
-            continue;
-        }
-        let to = out.join(entry.file_name());
-        let _ = std::fs::remove_file(&to);
-        std::fs::hard_link(&from, &to)
-            .or_else(|_| std::fs::copy(&from, &to).map(drop))
-            .map_err(|why| anyhow!("placing {}: {why}", to.display()))?;
-    }
-    Ok(())
 }

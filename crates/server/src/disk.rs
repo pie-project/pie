@@ -58,8 +58,8 @@ pub struct Entry {
     pub keep: &'static [&'static str],
 }
 
-pub fn entries(home: &Path, hf_cache: Option<PathBuf>) -> Vec<Entry> {
-    let mut entries = vec![
+pub fn entries(home: &Path) -> Vec<Entry> {
+    vec![
         Entry {
             name: "engine",
             path: engine_cache_dir(home),
@@ -90,7 +90,7 @@ pub fn entries(home: &Path, hf_cache: Option<PathBuf>) -> Vec<Entry> {
             name: "artifacts",
             path: home.join("artifacts"),
             what: "Imported `.zt` artifacts -- the models pie serves. Losing \
-                   one costs a re-download and a re-import, not a reload.",
+                   one costs a re-import from its local checkpoint, not a reload.",
             reclaim: Reclaim::OnRequest,
             keep: &[],
         },
@@ -118,19 +118,7 @@ pub fn entries(home: &Path, hf_cache: Option<PathBuf>) -> Vec<Entry> {
             reclaim: Reclaim::Never,
             keep: &[],
         },
-    ];
-    if let Some(hf) = hf_cache {
-        entries.push(Entry {
-            name: "snapshots",
-            path: hf,
-            what: "HuggingFace downloads, kept so a re-convert needs no \
-                   network. Not needed to serve an artifact that already \
-                   exists.",
-            reclaim: Reclaim::OnRequest,
-            keep: &[],
-        });
-    }
-    entries
+    ]
 }
 
 impl Entry {
@@ -186,7 +174,7 @@ mod tests {
 
     #[test]
     fn the_authored_files_are_never_reclaimable() {
-        for entry in entries(Path::new("/home"), None) {
+        for entry in entries(Path::new("/home")) {
             if entry.name == "config" {
                 assert_eq!(
                     entry.reclaim,

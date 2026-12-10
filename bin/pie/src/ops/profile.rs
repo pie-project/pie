@@ -59,7 +59,7 @@ fn pick(name: Option<&str>) -> Result<Backend> {
 }
 
 fn profiles_dir() -> std::path::PathBuf {
-    artifact::paths::pie_home().join("profiles")
+    daemon::paths::pie_home().join("profiles")
 }
 
 #[derive(serde::Serialize)]
