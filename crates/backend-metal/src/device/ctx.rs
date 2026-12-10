@@ -999,6 +999,7 @@ impl Frame {
     /// Whether the buffer open now ends faulted, asked from any thread: a
     /// host-bridged collective's job, whose fence was just encoded in it,
     /// is let go if the buffer faults before running the fence.
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn watch_open(&self) -> Result<Box<dyn Fn() -> bool + Send>> {
         #[cfg(target_vendor = "apple")]
         {
@@ -1049,6 +1050,7 @@ impl Frame {
     /// Commits what is encoded so far and goes on in a fresh buffer without
     /// waiting for any of it: a host-bridged collective's landing is held in
     /// the buffer itself ([`super::host_service`]).
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn commit_ahead(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
@@ -1135,6 +1137,7 @@ impl Frame {
 
 /// The most unfinished command buffers a context's queue holds: opening one
 /// more waits until one finishes ([`Frame::queue_full`]).
+#[cfg(target_vendor = "apple")]
 pub(crate) const QUEUE_DEPTH: usize = 64;
 
 /// Monotonic `MTLSharedEvent` pair for ordering collective staging blits against
