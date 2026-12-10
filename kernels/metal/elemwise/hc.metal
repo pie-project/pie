@@ -745,8 +745,7 @@ template <typename T>
 #pragma unroll
       for (int i = 0; i < N_READS; ++i) {
         const uint h = start + uint(i);
-        const T wv = T(1.0f * float(weight[h]));
-        out[h] = wv * static_cast<T>(xs[q][i] * inv);
+        out[h] = static_cast<T>(float(xs[q][i]) * inv * float(weight[h]));
       }
     }
     return;
@@ -782,8 +781,7 @@ template <typename T>
     for (int i = 0; i < N_READS; ++i) {
       const uint h = start + uint(i);
       if (h < axis) {
-        const T wv = T(1.0f * float(weight[h]));
-        out[h] = wv * static_cast<T>(xs[i] * inv);
+        out[h] = static_cast<T>(float(xs[i]) * inv * float(weight[h]));
       }
     }
   }

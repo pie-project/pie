@@ -4,7 +4,10 @@ use poem_exec::fire::{ClassWindow, WindowTable};
 use poem_exec::store::kv::Geometry;
 use poem_ir::{ClassSet, Platform, Trace};
 
-const SERVED: &str = "qwen3-0.6b";
+/// A text whose bake withdraws a mask a copy carries. (Qwen3's one
+/// withdrawn mask is its score capture, whose rows no copy scatters back: it
+/// splits at every bucket.)
+const SERVED: &str = "gemma4-e2b";
 
 const PAGE: i32 = 4;
 
@@ -124,6 +127,24 @@ fn withdrawn(compiled: &CompiledModel) -> Vec<(u32, ClassSet)> {
             .iter()
             .any(|row| region.nodes.contains(&row.node) && row.fallback == Fallback::Copy);
         if owed {
+            out.push((at as u32, region.mask.clone()));
+        }
+    }
+    out
+}
+
+/// The regions of masks P4 withdrew with a split at every bucket: masks no
+/// copy carries ([`poem_compiler::copy::carried`]).
+fn split_only(compiled: &CompiledModel) -> Vec<(u32, ClassSet)> {
+    let mut out: Vec<(u32, ClassSet)> = Vec::new();
+    for (at, region) in compiled.template().iter().enumerate() {
+        let mut rows = compiled
+            .fallback
+            .rows
+            .iter()
+            .filter(|row| region.nodes.contains(&row.node))
+            .peekable();
+        if rows.peek().is_some() && rows.all(|row| matches!(row.fallback, Fallback::Split { .. })) {
             out.push((at as u32, region.mask.clone()));
         }
     }
@@ -410,23 +431,24 @@ fn the_page_tables_are_re_cut_lane_by_lane_and_not_sliced() {
 }
 
 /// A copy carries token rows, each row's mask and the integer rows a region
-/// only reads (`window::CARRIES`); a region reading what it does not (the
-/// readout rows) is split whatever the switch says.
+/// only reads; a mask whose regions read what no copy carries (the readout
+/// rows) is withdrawn with a split at every bucket, and its window splits
+/// whatever the switch says.
 fn a_window_reading_what_no_copy_carries_splits_however_the_switch_is_set() {
     let (trace, compiled) = baked();
     let copy = windows(&trace, &compiled, true);
     let split = windows(&trace, &compiled, false);
 
-    let refused: Vec<u32> = withdrawn(&compiled)
+    let refused: Vec<u32> = split_only(&compiled)
         .into_iter()
         .map(|(at, _)| at)
-        .filter(|&at| split.runs(at) > 1 && copy.runs(at) > 1)
+        .filter(|&at| split.runs(at) > 1)
         .collect();
     assert!(
         !refused.is_empty(),
-        "every withdrawn window on this catalog was gathered; the readout \
-         window reads rows no copy carries and `fallback::copyable` must decline \
-         it — a copy that permuted the activations and sliced the readouts \
+        "no withdrawn window on this catalog splits at every bucket; the \
+         readout window reads rows no copy carries and the bake must answer it \
+         a split — a copy that permuted the activations and sliced the readouts \
          would compute the wrong bytes with nothing to fault on"
     );
     for at in refused {
@@ -450,7 +472,11 @@ fn only_a_withdrawn_mask_is_ever_in_pieces() {
     let (trace, compiled) = baked();
     let split = windows(&trace, &compiled, false);
     let copy = windows(&trace, &compiled, true);
-    let masks: Vec<ClassSet> = withdrawn(&compiled).into_iter().map(|(_, m)| m).collect();
+    let masks: Vec<ClassSet> = withdrawn(&compiled)
+        .into_iter()
+        .chain(split_only(&compiled))
+        .map(|(_, m)| m)
+        .collect();
     for (at, region) in compiled.template().iter().enumerate() {
         let at = at as u32;
         if split.runs(at) == 1 {

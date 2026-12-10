@@ -421,6 +421,7 @@ impl Forward {
             regions: &self.regions,
             context: self.context,
             pre_allreduce: &self.pre_allreduce,
+            exact: self.exact,
             f64_partials: std::collections::HashMap::new(),
             rows: Some(&rows),
         };

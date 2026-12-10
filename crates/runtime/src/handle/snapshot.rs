@@ -44,6 +44,11 @@ const TOKENS: &str = "token-hashes.bin";
 const STATE: &str = "state.bin";
 const KV: &str = "kv";
 const SHARED: &str = "pages";
+/// A tenant's record of shares a save put on its shards and has not given
+/// back, one empty file a save (`owed-<id>`): written before the shards
+/// keep anything, removed once a manifest names the shares or the shards
+/// gave them back.
+const OWED: &str = "owed-";
 
 static STORE: crate::slot::Slot<(PathBuf, u64)> = crate::slot::Slot::new();
 /// One save, load or delete at a time: a page's link count is what says
@@ -642,6 +647,7 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
     let (root, budget) = store()?;
     let tenant_root = tenant_dir(tenant)?;
     let _busy = BUSY.lock().await;
+    settle_owed(&tenant_root).await;
     if dir.exists() {
         return Err(HandleError::new(
             client::HandleErrorCode::InUse,
@@ -823,20 +829,38 @@ async fn save_on_shards(
     };
     let shards = space(tenant_root);
     let id = Uuid::new_v4().to_string();
+    let owed = tenant_root.join(format!("{OWED}{id}"));
+    {
+        let owed = owed.clone();
+        blocking(move || {
+            std::fs::File::create(&owed)?.sync_all()?;
+            sync_dir(owed.parent().unwrap_or(&owed))
+        })
+        .await?;
+    }
     let saved = scheduler::save_slots(kv.engine, shards.clone(), id.clone(), units)
         .await
         .map_err(|error| failed("keeping the snapshot on its shards", error));
-    let dropped = || scheduler::drop_slots(kv.engine, shards.clone(), id.clone());
+    // A share a shard keeps no longer once its shards gave it back; one
+    // they did not stays owed, and the next save or delete gives it back.
+    let dropped = || async {
+        if scheduler::drop_slots(kv.engine, shards.clone(), id.clone())
+            .await
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&owed);
+        }
+    };
     let saved = match saved {
         Ok(saved) => saved,
         Err(error) => {
-            let _ = dropped().await;
+            dropped().await;
             return Err(error);
         }
     };
     let fresh: u64 = saved.iter().map(|&(_, _, fresh)| fresh).sum();
     if have + fresh > budget {
-        let _ = dropped().await;
+        dropped().await;
         return Err(over_budget(have + fresh - budget));
     }
     // What this save put down, as the host's path answers: a unit another
@@ -864,11 +888,73 @@ async fn save_on_shards(
         dir,
     )
     .await;
-    if finished.is_err() {
-        let _ = blocking(move || std::fs::remove_dir_all(&tmp)).await;
-        let _ = dropped().await;
+    match finished {
+        Ok(_) => {
+            // The manifest names the shares now.
+            let _ = std::fs::remove_file(&owed);
+        }
+        Err(_) => {
+            let _ = blocking(move || std::fs::remove_dir_all(&tmp)).await;
+            dropped().await;
+        }
     }
     finished
+}
+
+/// The shares a tenant's saves left owed (each its record and its id), past
+/// those a manifest names, whose records go.
+fn owed_shares(root: &Path) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let (mut owed, mut kept) = (Vec::new(), HashSet::new());
+    let entries = match std::fs::read_dir(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(owed),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = file.strip_prefix(OWED) {
+            owed.push((entry.path(), id.to_string()));
+        } else if file.starts_with('s')
+            && let Ok(text) = std::fs::read(entry.path().join(MANIFEST))
+            && let Ok(manifest) = serde_json::from_slice::<Manifest>(&text)
+            && let Some(shards) = manifest.shards
+        {
+            kept.insert(shards.id);
+        }
+    }
+    owed.retain(|(file, id)| {
+        let named = kept.contains(id);
+        if named {
+            let _ = std::fs::remove_file(file);
+        }
+        !named
+    });
+    Ok(owed)
+}
+
+/// Gives back the shares a tenant's saves left owed: a save whose process
+/// died before its manifest landed, or whose shards were not there to
+/// take them back. A manifest that names one keeps it.
+async fn settle_owed(tenant_root: &Path) {
+    let root = tenant_root.to_path_buf();
+    let owed = blocking(move || owed_shares(&root)).await;
+    let owed = match owed {
+        Ok(owed) => owed,
+        Err(error) => {
+            tracing::warn!(?error, "snapshots: shares owed to the shards stay owed");
+            return;
+        }
+    };
+    for (file, id) in owed {
+        match scheduler::drop_slots(0, space(tenant_root), id).await {
+            Ok(_) => {
+                let _ = std::fs::remove_file(file);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "snapshots: a share owed to the shards stays owed");
+            }
+        }
+    }
 }
 
 fn store_domain(stores: &store_registry::Stores) -> Hash256 {
@@ -1475,6 +1561,7 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
     let dir = dir_of(tenant, name)?;
     let root = tenant_dir(tenant)?;
     let _busy = BUSY.lock().await;
+    settle_owed(&root).await;
     if !dir.exists() {
         return Err(no_snapshot(name));
     }
@@ -1578,6 +1665,51 @@ mod tests {
         assert!(!pages.join("orphan").exists());
         assert!(!pages.join("part-x").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_share_a_manifest_names_is_owed_no_more() {
+        let tenant = std::env::temp_dir().join(format!("pie-snapshots-{}", Uuid::new_v4()));
+        let kept = tenant.join("s00");
+        std::fs::create_dir_all(&kept).unwrap();
+        let manifest = Manifest {
+            version: VERSION,
+            name: "a".into(),
+            domain: String::new(),
+            page_tokens: 16,
+            tokens: 0,
+            bytes: 0,
+            cursor: SavedCursor {
+                tail: None,
+                reserved: 0,
+                written: 0,
+                readable: 0,
+                spans: Vec::new(),
+            },
+            page_len: 0,
+            folded: 0,
+            prompt_pages: 0,
+            logged: Vec::new(),
+            pages: Vec::new(),
+            files: Vec::new(),
+            state: None,
+            shards: Some(SavedShards {
+                id: "landed".into(),
+                digests: Vec::new(),
+            }),
+        };
+        std::fs::write(kept.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(tenant.join(format!("{OWED}landed")), b"").unwrap();
+        std::fs::write(tenant.join(format!("{OWED}cut")), b"").unwrap();
+
+        let owed = owed_shares(&tenant).unwrap();
+
+        assert_eq!(
+            owed,
+            vec![(tenant.join(format!("{OWED}cut")), "cut".to_string())]
+        );
+        assert!(!tenant.join(format!("{OWED}landed")).exists());
+        std::fs::remove_dir_all(tenant).unwrap();
     }
 
     #[test]

@@ -144,6 +144,7 @@ impl Windows {
 pub const CARRIES: fallback::Carries = fallback::Carries {
     masks: true,
     read_ints: false,
+    every_dtype: false,
 };
 
 fn seat(windows: &mut Vec<Window>, window: Window) -> u32 {

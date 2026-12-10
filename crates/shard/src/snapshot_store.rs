@@ -17,6 +17,17 @@ const UNITS: &str = "units";
 const SHARES: &str = "shares";
 const INDEX: &str = "index";
 
+/// One save, drop or sweep at a time in this process: a unit's link count
+/// is what says whether a share still reads it, and a unit just landed has
+/// no share's link yet.
+static STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn locked() -> std::sync::MutexGuard<'static, ()> {
+    STORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What a share keeps of each unit: its content's hash and each slot's
 /// bytes, in the order the unit's slots were read.
 #[derive(Serialize, Deserialize)]
@@ -58,6 +69,7 @@ pub(crate) fn save(
     units: &[Vec<Vec<u8>>],
 ) -> Result<([u8; 32], u64, u64)> {
     component(snapshot)?;
+    let _store = locked();
     let store = root.join(UNITS);
     let dir = share_dir(root, snapshot, shard);
     let tmp = dir.with_extension("tmp");
@@ -173,6 +185,7 @@ pub(crate) fn load(
 /// unit no other share links.
 pub(crate) fn drop_share(root: &Path, snapshot: &str, shard: u32) -> Result<()> {
     component(snapshot)?;
+    let _store = locked();
     let dir = share_dir(root, snapshot, shard);
     let index = match std::fs::read(dir.join(INDEX)) {
         Ok(text) => rmp_serde::from_slice::<Vec<Unit>>(&text).unwrap_or_default(),
@@ -192,6 +205,43 @@ pub(crate) fn drop_share(root: &Path, snapshot: &str, shard: u32) -> Result<()> 
     if let Some(parent) = dir.parent() {
         // The snapshot's directory goes with its last share.
         let _ = std::fs::remove_dir(parent);
+    }
+    Ok(())
+}
+
+/// What a crash left in the store at `root` (each space's): units it was
+/// writing, shares that never landed, and units no share links now.
+pub(crate) fn sweep(root: &Path) -> std::io::Result<()> {
+    let _store = locked();
+    let spaces = match std::fs::read_dir(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    for space in spaces {
+        let space = space?.path();
+        if let Ok(snapshots) = std::fs::read_dir(space.join(SHARES)) {
+            for snapshot in snapshots {
+                let snapshot = snapshot?.path();
+                for share in std::fs::read_dir(&snapshot)? {
+                    let share = share?.path();
+                    if share.extension().is_some_and(|ext| ext == "tmp") {
+                        drop_dir(&share)?;
+                    }
+                }
+                // A snapshot's directory goes with its last share.
+                let _ = std::fs::remove_dir(&snapshot);
+            }
+        }
+        if let Ok(units) = std::fs::read_dir(space.join(UNITS)) {
+            for unit in units {
+                let unit = unit?;
+                if unit.file_name().to_string_lossy().starts_with("part-")
+                    || links(&unit.metadata()?) == 1
+                {
+                    std::fs::remove_file(unit.path())?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -240,6 +290,26 @@ mod tests {
         drop_share(&root, "b", 0).unwrap();
         assert_eq!(std::fs::read_dir(root.join(UNITS)).unwrap().count(), 0);
         assert!(load(&root, "b", 0, &digest, 2).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_crash_leaves_nothing_a_sweep_keeps() {
+        let root = root("sweep");
+        let space = root.join("t00");
+        let units = vec![vec![vec![1u8; 8]], vec![vec![2u8; 4]]];
+        let (digest, ..) = save(&space, "kept", 0, &units).unwrap();
+        // A save the crash cut: a unit half written, a unit landed and
+        // linked only from a share that never landed, and a lone unit.
+        save(&space, "cut", 0, &[vec![vec![5u8; 6]]]).unwrap();
+        let cut = share_dir(&space, "cut", 0);
+        std::fs::rename(&cut, cut.with_extension("tmp")).unwrap();
+        std::fs::write(space.join(UNITS).join("part-00"), [7u8; 3]).unwrap();
+        std::fs::write(space.join(UNITS).join(hex(&[6u8; 32])), [6u8; 3]).unwrap();
+        sweep(&root).unwrap();
+        assert_eq!(load(&space, "kept", 0, &digest, 2).unwrap(), units);
+        assert_eq!(std::fs::read_dir(space.join(UNITS)).unwrap().count(), 2);
+        assert!(!space.join(SHARES).join("cut").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

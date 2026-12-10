@@ -14,7 +14,10 @@ use poem_ir::{
     Attn, Collective, Conv, Elemwise, Gather, Linear, Operands, Operation, Sampling, Ssm, Trace,
 };
 
-const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
+/// A deployment whose bake, as Metal states it, withdraws masks a copy
+/// carries, over both a prepare and a capture region. (Qwen3.5's withdrawn
+/// masks write rows no copy scatters back: they split at every bucket.)
+const DEPLOYMENT: &str = "gemma4-e2b-bf16-kv-bf16";
 
 fn budget() -> Budget {
     Budget {
@@ -176,7 +179,7 @@ impl Sink for Runs {
 fn deployment() -> (Trace, CompiledModel) {
     let mut trace = poem_compiler::catalog::deployment(DEPLOYMENT)
         .unwrap_or_else(|| panic!("`{DEPLOYMENT}` is in the catalog"))
-        .trace(Platform::Cuda);
+        .trace(Platform::Metal);
     poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
         .expect("regime desugar restores the decode/prefill axis");
     let compiled = compile(&trace, &budget(), &DeviceProfile::default())

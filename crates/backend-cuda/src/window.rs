@@ -6,7 +6,7 @@ use crate::kernels_cuda::Tensor;
 use poem_compiler::{CompiledModel, Lowering, Phase, Region};
 use poem_exec::fire::{EventId, MaskSpan, Sink, WindowTable, fallback};
 use poem_exec::store::check::{self, rebase};
-use poem_ir::{Def, Dim, Dtype, GeomKind, Operands, RuntimeInput, Trace, Ty};
+use poem_ir::{Dtype, Trace};
 
 use crate::error::{Fault, Result};
 use crate::store::kv::Geometry;
@@ -262,51 +262,16 @@ pub struct Windows {
     qo_absolute_lanes: u32,
 }
 
+/// What this engine's copy of a window carries: every row of its lanes,
+/// moved by width, and their masks.
+const CARRIES: poem_compiler::copy::Carries = poem_compiler::copy::Carries {
+    masks: true,
+    read_ints: true,
+    every_dtype: true,
+};
+
 fn copyable(trace: &Trace, region: &Region) -> bool {
-    let mut operands: Vec<poem_ir::ValueId> = Vec::new();
-    for node in region.nodes.clone() {
-        let Some(node) = trace.nodes.get(node as usize) else {
-            return false;
-        };
-        node.op.inputs(&mut operands);
-        node.op.outputs(&mut operands);
-    }
-    operands.iter().all(|id| {
-        let Some(decl) = trace.values.get(id.0 as usize) else {
-            return false;
-        };
-        match &decl.def {
-            Def::Cache(c) => matches!(
-                trace.caches.get(*c as usize),
-                Some(poem_ir::CacheRow::Kv { .. })
-            ),
-            Def::Input(RuntimeInput::Geometry { kind }) => matches!(
-                kind,
-                GeomKind::Indptr | GeomKind::Indices | GeomKind::LastPageLen | GeomKind::KvLen
-            ),
-            // Per-lane data: a copied window carries its lanes' entries.
-            Def::Input(RuntimeInput::Mask) => true,
-            _ => match &decl.ty {
-                Ty::Struct(_) => true,
-                Ty::Tensor { shape, .. } => match shape.first() {
-                    Some(Dim::Tokens) => true,
-                    Some(Dim::TokensTimes(_)) => false,
-                    Some(Dim::Const(_)) | None => true,
-                    Some(Dim::Lanes | Dim::LanesPlus(_) | Dim::Capturing) => false,
-                    Some(Dim::ContextTimes(_) | Dim::ContextPages) => false,
-                    Some(Dim::Readouts) => false,
-                    Some(Dim::Patches | Dim::Images | Dim::ImagesPlus(_)) => false,
-                    Some(
-                        Dim::Voxels
-                        | Dim::VoxelsScaled(..)
-                        | Dim::Ragged { .. }
-                        | Dim::Clips
-                        | Dim::ClipsPlus(_),
-                    ) => false,
-                },
-            },
-        }
-    })
+    poem_compiler::copy::carried(trace, region.nodes.clone(), CARRIES)
 }
 
 impl Windows {
