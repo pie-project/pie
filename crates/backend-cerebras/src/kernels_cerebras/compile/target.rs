@@ -352,7 +352,12 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 bias, quantized, ..
             }) => {
                 y.expert_bias |= bias.is_some();
-                y.quantized |= *quantized;
+                // (an affine bank is landed bf16: only MXFP4 experts stay quantized)
+                y.quantized |= *quantized
+                    && trace
+                        .params
+                        .iter()
+                        .any(|p| p.dtype == poem_ir::Dtype::Mxfp4);
             }
             Operation::Gather(poem_ir::Gather::Embed {
                 ids,

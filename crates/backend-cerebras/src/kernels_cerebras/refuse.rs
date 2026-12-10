@@ -52,6 +52,27 @@ fn unpacks(dtype: Dtype) -> bool {
     )
 }
 
+/// The code width of an affine group encoding (`code · scale + bias`, each group's bf16 scale and
+/// bias in the weight's `.scales` and `.biases`), which a load lands as bf16 before it cuts.
+pub fn affine_bits(dtype: Dtype) -> Option<u32> {
+    match dtype {
+        Dtype::U8g64 => Some(8),
+        Dtype::U4g64 | Dtype::U4g32 => Some(4),
+        Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether `p` is a weight the load lands as bf16: an affine encoding beside its scales and
+/// biases.
+fn affine(trace: &Trace, p: &poem_ir::Param) -> bool {
+    affine_bits(p.dtype).is_some()
+        && [".scales", ".biases"].iter().all(|s| {
+            let name = format!("{}{s}", p.name);
+            trace.params.iter().any(|q| q.name == name)
+        })
+}
+
 /// The first thing `trace` states that the wafer does not run, refused before anything compiles.
 /// An adapter bank is not: the model's own weights run without one, and an adapter a registration
 /// or a lane names is refused where it is named.
@@ -63,7 +84,11 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
     {
         return Err(Refusal::StreamedBank(bank.name.clone()));
     }
-    match trace.params.iter().find(|p| !unpacks(p.dtype)) {
+    match trace
+        .params
+        .iter()
+        .find(|p| !unpacks(p.dtype) && !affine(trace, p))
+    {
         Some(p) => Err(Refusal::Encoding {
             param: p.name.clone(),
             dtype: p.dtype,
