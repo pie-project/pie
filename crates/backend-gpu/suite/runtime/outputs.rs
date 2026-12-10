@@ -234,6 +234,7 @@ pub(super) fn channel(
         capacity,
         extern_name: Vec::new(),
         slots: Vec::new(),
+        chunks: None,
     }
 }
 

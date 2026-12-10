@@ -191,6 +191,7 @@ fn one_program_driving_eight_lanes_settles_every_step() {
                         capacity: decl.capacity,
                         extern_name: Vec::new(),
                         slots: Vec::new(),
+                        chunks: None,
                     },
                 );
             }
