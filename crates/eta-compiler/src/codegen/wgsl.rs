@@ -470,7 +470,9 @@ pub struct Stepwise {
 /// 13: every function that returns a value ends on a return statement
 /// after its switch or if chain (FXC, which wgpu's DX12 path compiles
 /// through, sees no other way out of a switch whose cases all return).
-pub const WGSL_STEP_EMITTER_VERSION: u16 = 13;
+/// 14: the stepwise modules as emitted since the distributed-serving merge
+/// (a01199c32), which changed their text without a bump.
+pub const WGSL_STEP_EMITTER_VERSION: u16 = 14;
 
 /// The binding of the record a step module reads its node, rung, selector
 /// and bases from ([`StepUniform`]), beside the runtime's (0, 1 and 4): a
