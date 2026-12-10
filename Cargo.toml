@@ -154,6 +154,18 @@ undocumented_unsafe_blocks = "warn"
 unimplemented = "deny"
 dbg_macro = "deny"
 
+# The compiler's catalog tests lower thousands of deployments: unoptimized,
+# a lowering is about a second, and CI's test job ran for hours. Optimized,
+# the same sweep is about five times faster; the rest of a dev build is as it was.
+[profile.dev.package.pie-poem-compiler]
+opt-level = 2
+
+[profile.dev.package.pie-poem-ir]
+opt-level = 2
+
+[profile.dev.package.pie-poem]
+opt-level = 2
+
 [profile.release-min]
 inherits = "release"
 lto = "thin"

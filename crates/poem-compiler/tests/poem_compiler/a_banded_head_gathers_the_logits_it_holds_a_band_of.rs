@@ -14,122 +14,121 @@ fn readouts(trace: &Trace, v: ValueId) -> bool {
     )
 }
 
+/// One sweep traces every listed deployment and every split once, on the
+/// catalog's threads: a split owes the gather its banded head implies, a
+/// single rank owes none.
 #[test]
 fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case() {
-    a_banded_head_gathers_the_logits_it_holds_a_band_of();
-    a_single_rank_gathers_nothing();
-}
-
-fn a_banded_head_gathers_the_logits_it_holds_a_band_of() {
-    let mut faults = Vec::new();
-
-    for row in poem_compiler::catalog::splits() {
-        let trace = row.trace(Platform::Cuda);
-
-        let gathered: Vec<ValueId> = trace
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.op {
-                Operation::Collective(Collective::AllGather { x, .. }) => Some(*x),
-                _ => None,
-            })
-            .collect();
-
-        // A vocab-banded head may apply elementwise logit post-ops (e.g.
-        // pure-math softcap: Fill + Binary(Mul) + Cast + Unary(Tanh) + Fill + Binary(Mul) + Cast)
-        // locally on each rank's vocab band before the AllGather.
-        let reaches_gather = |start: ValueId| -> bool {
-            let mut cur = start;
-            for _ in 0..16 {
-                if gathered.contains(&cur) {
-                    return true;
-                }
-                let next = trace.nodes.iter().find_map(|node| match &node.op {
-                    Operation::Elemwise(poem::Elemwise::Unary { x, y, .. }) if *x == cur => {
-                        Some(*y)
-                    }
-                    Operation::Elemwise(poem::Elemwise::Binary { x, y, z, .. })
-                        if *x == cur || *y == cur =>
-                    {
-                        Some(*z)
-                    }
-                    Operation::Elemwise(poem::Elemwise::Cast { x, y }) if *x == cur => Some(*y),
-                    _ => None,
-                });
-                let Some(n) = next else {
-                    break;
-                };
-                cur = n;
-            }
-            false
-        };
-
-        for node in &trace.nodes {
-            let Operation::Linear(Linear::Matmul {
-                act,
-                w,
-                y,
-                quant: None,
-                logits: true,
-                ..
-            }) = &node.op
-            else {
-                continue;
-            };
-            if !banded(&trace, *w) {
-                continue;
-            }
-            if !reaches_gather(*y) {
-                faults.push(format!(
-                    "`{}` reads out through a vocab-banded head and nothing gathers \
-                     the result: this rank lands only its columns of the logits, so \
-                     the readout owes an `all_gather` before anything reads them",
-                    row.name,
-                ));
-            }
-            if !readouts(&trace, *act) {
-                faults.push(format!(
-                    "`{}` feeds its vocab-banded head every row of the fire: the \
-                     gather then carries rows x vocab across the world for a prefill \
-                     whose rows nobody reads out, and the engine reads the `out` seam \
-                     by readout index, so the head owes a `gather_rows` over \
-                     `readout_rows` first",
-                    row.name,
-                ));
-            }
+    let faults: Vec<String> = poem_compiler::catalog::sweep(Platform::Cuda, |row, trace| {
+        if row.deploy.tp > 1 {
+            a_banded_head_gathers_the_logits_it_holds_a_band_of(row, &trace)
+        } else {
+            a_single_rank_gathers_nothing(row, &trace)
         }
-    }
-
+    })
+    .concat();
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }
 
-fn a_single_rank_gathers_nothing() {
+fn a_banded_head_gathers_the_logits_it_holds_a_band_of(
+    row: &poem_compiler::catalog::Deployment,
+    trace: &Trace,
+) -> Vec<String> {
     let mut faults = Vec::new();
 
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
-        if row.deploy.tp > 1 {
+    let gathered: Vec<ValueId> = trace
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.op {
+            Operation::Collective(Collective::AllGather { x, .. }) => Some(*x),
+            _ => None,
+        })
+        .collect();
+
+    // A vocab-banded head may apply elementwise logit post-ops (e.g.
+    // pure-math softcap: Fill + Binary(Mul) + Cast + Unary(Tanh) + Fill + Binary(Mul) + Cast)
+    // locally on each rank's vocab band before the AllGather.
+    let reaches_gather = |start: ValueId| -> bool {
+        let mut cur = start;
+        for _ in 0..16 {
+            if gathered.contains(&cur) {
+                return true;
+            }
+            let next = trace.nodes.iter().find_map(|node| match &node.op {
+                Operation::Elemwise(poem::Elemwise::Unary { x, y, .. }) if *x == cur => Some(*y),
+                Operation::Elemwise(poem::Elemwise::Binary { x, y, z, .. })
+                    if *x == cur || *y == cur =>
+                {
+                    Some(*z)
+                }
+                Operation::Elemwise(poem::Elemwise::Cast { x, y }) if *x == cur => Some(*y),
+                _ => None,
+            });
+            let Some(n) = next else {
+                break;
+            };
+            cur = n;
+        }
+        false
+    };
+
+    for node in &trace.nodes {
+        let Operation::Linear(Linear::Matmul {
+            act,
+            w,
+            y,
+            quant: None,
+            logits: true,
+            ..
+        }) = &node.op
+        else {
+            continue;
+        };
+        if !banded(trace, *w) {
             continue;
         }
-        let trace = row.trace(Platform::Cuda);
-
-        let gathers = trace
-            .nodes
-            .iter()
-            .filter(|node| {
-                matches!(
-                    &node.op,
-                    Operation::Collective(Collective::AllGather { .. })
-                )
-            })
-            .count();
-        if gathers != 0 {
+        if !reaches_gather(*y) {
             faults.push(format!(
-                "`{}` ships one rank and gathers {gathers} time(s); a gather over a \
-                 world of one is a copy nobody asked for",
+                "`{}` reads out through a vocab-banded head and nothing gathers \
+                 the result: this rank lands only its columns of the logits, so \
+                 the readout owes an `all_gather` before anything reads them",
+                row.name,
+            ));
+        }
+        if !readouts(trace, *act) {
+            faults.push(format!(
+                "`{}` feeds its vocab-banded head every row of the fire: the \
+                 gather then carries rows x vocab across the world for a prefill \
+                 whose rows nobody reads out, and the engine reads the `out` seam \
+                 by readout index, so the head owes a `gather_rows` over \
+                 `readout_rows` first",
                 row.name,
             ));
         }
     }
+    faults
+}
 
-    assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
+fn a_single_rank_gathers_nothing(
+    row: &poem_compiler::catalog::Deployment,
+    trace: &Trace,
+) -> Vec<String> {
+    let gathers = trace
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                &node.op,
+                Operation::Collective(Collective::AllGather { .. })
+            )
+        })
+        .count();
+    if gathers == 0 {
+        return Vec::new();
+    }
+    vec![format!(
+        "`{}` ships one rank and gathers {gathers} time(s); a gather over a \
+         world of one is a copy nobody asked for",
+        row.name,
+    )]
 }
