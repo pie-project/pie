@@ -130,6 +130,12 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
     let mut gpar = File::new("gpar", vec![nu, px, gpw], Elem::F32);
     let mut gnw = File::new("gnw", vec![nu, px, gnww], Elem::F32);
     let mut qkw = File::new("qkw", vec![nu, px, qkww], Elem::F32);
+    // the q / k / v biases an attention layer a column (ops/cy_att.csl: q's Qh Dc, k's Dc, v's Dc)
+    let qbw = (k - nlg).max(1) * (qh * dc + 2 * dc);
+    let mut qb = File::new("qb", vec![nu, px, qbw], Elem::F32);
+    if s.attn.bias && gate {
+        return Err("snake: q / k / v biases beside the output gate".into());
+    }
     let mut spec = Spec::default();
     for u in 0..nu {
         let mut parts = Vec::new();
@@ -265,6 +271,25 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
                     src: vec![need(l, &["attn.o_proj", "o"])?],
                     ins: oidx,
                 });
+                if s.attn.bias {
+                    // the packed bias [q (nq hd) | k (nkv hd) | v (nkv hd)], a column's dims as
+                    // its q / k / v rows take them
+                    let src = need(l, &["attn.qkv_bias", "qkv_bias"])?;
+                    for (c, dims) in pd.iter().enumerate() {
+                        let kvh = (c / cpa) as i64;
+                        let mut idx: Vec<i64> = (0..qh as i64)
+                            .flat_map(|x| dims.iter().map(move |d| (qh as i64 * kvh + x) * hd_ + d))
+                            .collect();
+                        idx.extend(dims.iter().map(|d| qr + kvh * hd_ + d));
+                        idx.extend(dims.iter().map(|d| qr + nkv_ * hd_ + kvh * hd_ + d));
+                        qb.fills.push(Fill::Gather(Gather {
+                            at: (u * px + c) * qbw + a * (qh * dc + 2 * dc),
+                            src: src.clone(),
+                            idx,
+                            map: Map::Id,
+                        }));
+                    }
+                }
                 let qn = name(l, &["attn.q_norm", "q_norm"]);
                 let kn = name(l, &["attn.k_norm", "k_norm"]);
                 for (c, dims) in pd.iter().enumerate() {
@@ -326,6 +351,9 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
     }
     for f in [gam, cw, gpar, gnw, qkw] {
         spec.push(f);
+    }
+    if s.attn.bias {
+        spec.push(qb);
     }
 
     // RoPE tables: a position is RLV digits of RBITS bits
@@ -412,4 +440,67 @@ pub fn tiles(plan: &Plan, shapes: &dyn Fn(&str) -> Option<Vec<u64>>) -> R<Spec> 
             .with(Fill::Head(tiles("embed", true, false))),
     );
     Ok(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernels_cerebras::compile::tiles::spec::{Fill, Gather, Part};
+    use crate::kernels_cerebras::compile::{cold, floorplan, target, tiles};
+
+    /// Qwen2.5's packed q / k / v bias: each column's `qb` holds, an attention layer, the bias
+    /// rows its q / k / v weight rows are (ops/cy_att.csl adds them in that order).
+    #[test]
+    fn q_k_v_biases_follow_their_weight_rows() {
+        let t = poem_compiler::catalog::repository()
+            .parse("qwen25-0.5b-bf16-kv-bf16")
+            .unwrap()
+            .trace(poem_ir::Platform::Cerebras);
+        let shape = target::shape(&t).unwrap();
+        assert!(shape.attn.bias && !shape.attn.output_gate);
+        let plan = cold::candidates(&shape, 4096)
+            .iter()
+            .find_map(|p| floorplan::plan(&shape, p).ok())
+            .unwrap();
+        let shapes = |n: &str| {
+            let has = |m: &str| t.params.iter().any(|q| q.name == m);
+            let full = tiles::named(n, &has)?;
+            t.params
+                .iter()
+                .find(|p| p.name == full)
+                .map(|p| p.shape.clone())
+        };
+        let spec = super::tiles(&plan, &shapes).unwrap();
+        let pa = &plan.partition;
+        let px = pa.cols as usize;
+        let qb = spec.files.iter().find(|f| f.name == "qb").unwrap();
+        let qbw = qb.shape[2];
+        let w0 = spec.files.iter().find(|f| f.name == "w0").unwrap();
+        let outs = w0
+            .fills
+            .iter()
+            .find_map(|f| match f {
+                Fill::Grid(g) => g.parts.iter().find_map(|p| match p {
+                    Part::In { src, outs } if src[0].starts_with("layers.0.") => Some(outs.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .unwrap();
+        for (c, rows) in outs.iter().enumerate().take(px) {
+            let g = qb
+                .fills
+                .iter()
+                .find_map(|f| match f {
+                    Fill::Gather(Gather { at, src, idx, .. }) if *at == c * qbw => Some((src, idx)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("column {c}: no layer 0 bias"));
+            assert!(
+                g.0.starts_with("layers.0.") && g.0.ends_with("bias"),
+                "{}",
+                g.0
+            );
+            assert_eq!(g.1, rows, "column {c}");
+        }
+    }
 }

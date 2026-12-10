@@ -127,14 +127,97 @@ pub fn land(trace: &Trace, contract: &ModelContract, checkpoint: &Path) -> R<Lan
         .sink(&mut sink)
         .run()
         .map_err(|e| e.to_string())?;
-    Ok(Landed {
+    let mut landed = Landed {
         shapes: trace
             .params
             .iter()
             .map(|p| (p.name.clone(), (p.shape.clone(), p.dtype)))
             .collect(),
         bytes: sink.tensors,
-    })
+    };
+    landed.dequantize()?;
+    Ok(landed)
+}
+
+impl Landed {
+    /// Every affine-encoded weight ([`affine_bits`]) as the bf16 it decodes to, `code · scale +
+    /// bias` rounded once (its scales and biases stay, as every trace param does): the plan cuts
+    /// 16-bit weights.
+    ///
+    /// [`affine_bits`]: crate::kernels_cerebras::refuse::affine_bits
+    fn dequantize(&mut self) -> R<()> {
+        let names: Vec<String> = self
+            .shapes
+            .iter()
+            .filter(|(_, (_, d))| crate::kernels_cerebras::refuse::affine_bits(*d).is_some())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in names {
+            let (scales, biases) = (format!("{name}.scales"), format!("{name}.biases"));
+            let (Some(s), Some(b), Some((shape, dtype))) =
+                (self.get(&scales), self.get(&biases), self.shapes.get(&name))
+            else {
+                return Err(format!(
+                    "{name}: an affine weight without its scales and biases"
+                ));
+            };
+            let bits = crate::kernels_cerebras::refuse::affine_bits(*dtype).unwrap_or(4);
+            let words = affine_bf16(
+                &name,
+                shape,
+                bits,
+                self.bytes.get(&name).map_or(&[][..], Vec::as_slice),
+                (s.shape, &s.f32()?),
+                &b.f32()?,
+            )?;
+            let shape = shape.clone();
+            self.bytes.insert(name.clone(), words);
+            self.shapes.insert(name, (shape, poem_ir::Dtype::Bf16));
+        }
+        Ok(())
+    }
+}
+
+/// `codes` (`bits` wide, low bits first, rows of `shape`'s last dim) under one scale and bias a
+/// group, `scales` `[.., groups]`, as little-endian bf16 bytes (rounded to nearest even).
+fn affine_bf16(
+    name: &str,
+    shape: &[u64],
+    bits: u32,
+    codes: &[u8],
+    (scale_shape, scales): (&[u64], &[f32]),
+    biases: &[f32],
+) -> R<Vec<u8>> {
+    let cols = shape.last().copied().unwrap_or(0) as usize;
+    let n: usize = shape.iter().product::<u64>() as usize;
+    let groups = scale_shape.last().copied().unwrap_or(0) as usize;
+    let rows = n.checked_div(cols).unwrap_or(0);
+    if cols == 0
+        || groups == 0
+        || !cols.is_multiple_of(groups)
+        || scales.len() != rows * groups
+        || biases.len() != scales.len()
+        || codes.len() * 8 != n * bits as usize
+    {
+        return Err(format!(
+            "{name}: {} bytes of {bits}-bit codes over {shape:?}, {} scales over {scale_shape:?}, \
+             {} biases",
+            codes.len(),
+            scales.len(),
+            biases.len()
+        ));
+    }
+    let (g, per, mask) = (cols / groups, 8 / bits as usize, (1u16 << bits) - 1);
+    let mut out = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let code = (u16::from(codes[i / per]) >> ((i % per) * bits as usize)) & mask;
+        let at = (i / cols) * groups + (i % cols) / g;
+        let v = f32::from(code) * scales[at] + biases[at];
+        let b = v.to_bits();
+        let h = ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16;
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    Ok(out)
 }
 
 fn arch(t: Target) -> Arch {
@@ -733,5 +816,35 @@ fn anneal(cfg: &Config) -> crate::kernels_cerebras::compile::place::anneal::Anne
         per_block: cfg.wafer.anneal.unwrap_or(0),
         seed: 1,
         units: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::affine_bf16;
+
+    fn bf16(b: &[u8]) -> Vec<f32> {
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|h| f32::from_bits(u32::from(u16::from_le_bytes(*h)) << 16))
+            .collect()
+    }
+
+    #[test]
+    fn affine_codes_land_as_code_times_scale_plus_bias() {
+        // two rows of 4 four-bit codes, groups of 2: low nibble first
+        let codes = [0x21u8, 0x43, 0xf0, 0x07];
+        let scales = [1.0, 0.5, 2.0, -1.0];
+        let biases = [0.0, 1.0, -3.0, 0.25];
+        let w = affine_bf16("w", &[2, 4], 4, &codes, (&[2, 2], &scales), &biases).unwrap();
+        assert_eq!(bf16(&w), [1.0, 2.0, 2.5, 3.0, -3.0, 27.0, 0.25 - 7.0, 0.25]);
+        // eight-bit and two-bit codes
+        let w = affine_bf16("w", &[1, 2], 8, &[3, 200], (&[1, 1], &[0.5]), &[1.0]).unwrap();
+        assert_eq!(bf16(&w), [2.5, 101.0]);
+        let w = affine_bf16("w", &[1, 4], 2, &[0b11_10_01_00], (&[1, 1], &[1.0]), &[0.0]).unwrap();
+        assert_eq!(bf16(&w), [0.0, 1.0, 2.0, 3.0]);
+        // codes that do not cover the shape are refused
+        assert!(affine_bf16("w", &[1, 4], 4, &[0], (&[1, 1], &[1.0]), &[0.0]).is_err());
     }
 }
