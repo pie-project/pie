@@ -62,7 +62,7 @@ TOML
 echo "== serve on lavapipe"
 icd=${PIE_VULKAN_ICD:-$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)}
 if [ -z "$icd" ]; then echo "no lavapipe ICD under /usr/share/vulkan/icd.d (install mesa-vulkan-drivers)"; exit 1; fi
-VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" "$pie" serve > "$work/serve.log" 2>&1 &
+VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" "$pie" -c "$PIE_HOME/config.toml" serve > "$work/serve.log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
 for _ in $(seq 1 300); do
