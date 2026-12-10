@@ -1,6 +1,6 @@
 //! The fingerprint of the code that shapes what a deployment's bodies hold
-//! (`serve::measured`), committed bodies records, and embedded NVRTC header
-//! shims (`shim/`) + public CUDA device headers (`kernels/cuda/include/`).
+//! (`serve::measured`) and embedded NVRTC header shims (`shim/`) + public CUDA
+//! device headers (`kernels/cuda/include/`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -473,32 +473,4 @@ fn main() {
     }
     std::fs::write(out.join("bodies_build"), format!("{hash:016x}")).expect("OUT_DIR is writable");
     println!("cargo:rustc-env=PIE_BODIES_BUILD={hash:016x}");
-
-    let committed = manifest.join("profiles").join("bodies");
-    println!("cargo:rerun-if-changed={}", committed.display());
-    let mut records: Vec<(String, PathBuf)> = std::fs::read_dir(&committed)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file())
-                .filter_map(|path| {
-                    let name = path.file_name()?.to_str()?.to_string();
-                    Some((name, path))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    records.sort();
-    let mut table = String::from(
-        "/// The committed bodies records, by key.\npub(crate) const COMMITTED: &[(&str, &str)] = &[\n",
-    );
-    for (name, path) in &records {
-        table.push_str(&format!(
-            "    ({name:?}, include_str!({:?})),\n",
-            path.display().to_string()
-        ));
-    }
-    table.push_str("];\n");
-    std::fs::write(out.join("committed_bodies.rs"), table).expect("OUT_DIR is writable");
 }

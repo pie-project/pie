@@ -239,5 +239,5 @@ tests/browser/models-tiny/
 tests/browser/inferlets/
 tests/browser/languages/
 tests/browser/tools/package*.json
-crates/kernels-slang/tools/wgsl/
+crates/backend-gpu/tools/wgsl/
 .rocprofv3/

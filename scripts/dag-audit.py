@@ -261,6 +261,18 @@ def check_workspace_layout(pkgs):
                 f"layout violation: shared directory `kernels/{banned}` must not exist (keep rules/includes backend-local)"
             )
 
+    ls_out = subprocess.run(
+        ["git", "ls-files", "-s"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for line in ls_out.stdout.splitlines():
+        meta, rel_path = line.split("\t", 1)
+        if meta.split()[0] == "120000" and not (ROOT / rel_path).exists():
+            problems.append(f"dangling tracked symlink: `{rel_path}`")
+
     return problems
 
 

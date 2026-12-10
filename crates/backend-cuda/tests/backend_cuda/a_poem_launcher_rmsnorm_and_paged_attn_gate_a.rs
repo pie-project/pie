@@ -1443,16 +1443,28 @@ fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
         eprintln!("skipping: no CUDA device");
         return;
     }
-    let hf_dir = std::path::Path::new(
-        "/root/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/c1899de289a04d12100db370d81485cdf75e47ca",
-    );
-    if !hf_dir.is_dir() {
+    let hf_dir = std::env::var_os("PIE_TEST_QWEN3_06B_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let hub = std::env::var_os("HF_HOME")
+                .map(|h| std::path::PathBuf::from(h).join("hub"))
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join(".cache/huggingface/hub"))
+                })?;
+            let snaps = hub.join("models--Qwen--Qwen3-0.6B/snapshots");
+            std::fs::read_dir(snaps)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_dir())
+        });
+    let Some(hf_dir) = hf_dir.as_deref().filter(|p| p.is_dir()) else {
         eprintln!(
-            "skipping real Qwen3-0.6B serving check (snapshot not cached at {})",
-            hf_dir.display()
+            "skipping real Qwen3-0.6B serving check (set PIE_TEST_QWEN3_06B_DIR or cache Qwen/Qwen3-0.6B in HF_HOME)"
         );
         return;
-    }
+    };
 
     let row = poem_compiler::catalog::deployment("qwen3-0.6b-bf16-kv-bf16")
         .expect("qwen3-0.6b-bf16-kv-bf16 deployment");

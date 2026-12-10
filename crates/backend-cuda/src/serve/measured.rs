@@ -90,9 +90,6 @@ pub(crate) fn read_judged(path: &Path, total: u64, ceiling: u64, room: u64) -> O
         Verdict::Discard(why) => {
             let removed = match std::fs::remove_file(path) {
                 Ok(()) => "removed".to_string(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    "a committed record, left in the build".to_string()
-                }
                 Err(e) => format!("not removed: {e}"),
             };
             tracing::warn!(
@@ -197,27 +194,13 @@ pub(crate) fn bodies_shape(
     }
 }
 
-/// The record at `path`, else the committed record of the same key
-/// ([`COMMITTED`]: a measured profile's bodies, carried by the build); none
-/// where neither is there and whole.
+/// The record at `path`, if present and whole for this build.
 #[must_use]
 pub(crate) fn read(path: &Path) -> Option<Measured> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| parse(&text))
-        .or_else(|| committed(path))
 }
-
-/// The committed record keyed as `path` is (its file name), where the build
-/// carries one.
-fn committed(path: &Path) -> Option<Measured> {
-    let name = path.file_name()?.to_str()?;
-    let (_, text) = COMMITTED.iter().find(|(key, _)| *key == name)?;
-    parse(text)
-}
-
-// The committed records (`profiles/bodies/<key>`), by key (`build.rs`).
-include!(concat!(env!("OUT_DIR"), "/committed_bodies.rs"));
 
 /// A record's text, read where it is whole and of this build.
 fn parse(text: &str) -> Option<Measured> {

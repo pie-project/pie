@@ -245,7 +245,7 @@ pub fn export_home(
             format!(
                 "wrote {} from {}: the stored measurements of {}, each under its key.\n\
                  A build carries it once it is listed beside the engine's checked-in profiles \
-                 (crates/engine-{}/src/chip.rs, `\"{name}\"`); a load of that device then takes \
+                 (crates/backend-{}/src/chip.rs, `\"{name}\"`); a load of that device then takes \
                  each entry whose key matches.\n",
                 short_path(&path),
                 short_path(&exported.from),
@@ -265,7 +265,7 @@ pub fn export_home(
             std::fs::write(&at, text).map_err(|e| e.to_string())?;
             format!(
                 "wrote {}: the host covers the home's cache holds for it; listed in \
-                 crates/engine-{}/src/chip.rs `COVERS` (`include_str!(\"../profiles/{name}\")`), \
+                 crates/backend-{}/src/chip.rs `COVERS` (`include_str!(\"../profiles/{name}\")`), \
                  a boot whose cover key matches one takes it.\n",
                 short_path(&at),
                 backend.name,
