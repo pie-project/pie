@@ -2939,3 +2939,72 @@ fn a_unified_load_with_defaults_suspends_kv_to_disk() {
     let txn = store.prepare_restore(&sets, &mut granted).unwrap();
     assert_eq!(store.commit_restore(txn).unwrap(), 3, "read back whole");
 }
+
+/// Tokens 0..32 as a shared set's keyed pass writes them, and as they read
+/// once rows 20..28 are cut and written again.
+fn old_and_new() -> (Vec<u32>, Vec<u32>) {
+    let old: Vec<u32> = (0..32).collect();
+    let mut new = old.clone();
+    new[20..28].iter_mut().for_each(|t| *t += 1000);
+    (old, new)
+}
+
+/// The keyed pass lands rows 0..28 and seals: page 1 holds 12 token hashes.
+/// With `fork`, a child is forked here. Then the set is cut to row 20 and
+/// logs and folds `new` rows 20..28.
+fn cut_inside_a_hashed_page(
+    store: &mut KvStore,
+    fork: bool,
+) -> (WorkingSetId, Option<WorkingSetId>) {
+    use crate::policy::share::tenant_of;
+    let (old, new) = old_and_new();
+    let ws = store.create_working_set();
+    store.share(ws, tenant_of("a")).unwrap();
+    commit_opaque(store, ws, 3);
+    let slots = store.slot_hashes(ws, 0, &old[..28], 16).unwrap().unwrap();
+    store.log_rows(ws, 0, &old[..28]).unwrap();
+    store.freeze(ws, 28).unwrap();
+    store.seal_landed(ws, 0, &slots, 16).unwrap();
+    let child = fork.then(|| store.fork(ws).unwrap());
+    store.truncate(ws, 20).unwrap();
+    store.log_rows(ws, 20, &new[20..28]).unwrap();
+    store.fold(ws, 28, true).unwrap();
+    (ws, child)
+}
+
+fn keys_from_zero(store: &mut KvStore, tokens: &[u32]) -> Vec<Hash256> {
+    use crate::policy::share::tenant_of;
+    let fresh = store.create_working_set();
+    store.share(fresh, tenant_of("a")).unwrap();
+    keys_ahead(store, fresh, 0, tokens)
+}
+
+#[test]
+fn a_cut_inside_a_page_keys_what_is_written_after_it() {
+    let mut store = KvStore::new(32, h(15));
+    store.set_page_size(16);
+    let (old, new) = old_and_new();
+    let (ws, _) = cut_inside_a_hashed_page(&mut store, false);
+    let new_keys = keys_from_zero(&mut store, &new);
+    let slots = store.slot_hashes(ws, 28, &new[28..], 16).unwrap().unwrap();
+    store.log_rows(ws, 28, &new[28..]).unwrap();
+    store.freeze(ws, 32).unwrap();
+    store.seal_landed(ws, 28, &slots, 16).unwrap();
+    store.fold(ws, 32, false).unwrap();
+    assert_eq!(store.cached_run(&new_keys).len(), 2);
+    let old_keys = keys_from_zero(&mut store, &old);
+    assert_eq!(store.cached_run(&old_keys).len(), 1);
+}
+
+#[test]
+fn a_fork_keeps_its_keys_when_its_parent_cuts_a_page_they_share() {
+    let mut store = KvStore::new(32, h(15));
+    store.set_page_size(16);
+    let (old, new) = old_and_new();
+    let (ws, child) = cut_inside_a_hashed_page(&mut store, true);
+    let child = child.unwrap();
+    let old_keys = keys_from_zero(&mut store, &old);
+    assert_eq!(keys_ahead(&store, child, 28, &old[28..]), old_keys);
+    let new_keys = keys_from_zero(&mut store, &new);
+    assert_eq!(keys_ahead(&store, ws, 28, &new[28..]), new_keys);
+}

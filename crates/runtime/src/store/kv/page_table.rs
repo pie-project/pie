@@ -527,7 +527,8 @@ impl KvPageTable {
     /// `ws` ends at row `rows`: what it holds past them goes, the pages
     /// wholly past them leave its path (freed where nothing else holds
     /// them), and its folded length, log and prompt reach stop there. The
-    /// page the rows end inside stays, its rows past `rows` the buffer's.
+    /// page the rows end inside stays, its rows past `rows` the buffer's and
+    /// their token hashes gone: a fork whose log reaches them derives its own.
     /// Refused while a fold is on its way unplaced, or where that page is
     /// sealed: a sealed page is frozen whole, and its rows past `rows` would
     /// be written in place under the key that names them.
@@ -561,6 +562,16 @@ impl KvPageTable {
         entry.logged.truncate(rows as usize);
         for cut in entry.pending.values_mut() {
             *cut = (*cut).min(rows);
+        }
+        if !rows.is_multiple_of(page) && rows / page < kept {
+            self.rev += 1;
+            let (owner, local) = self.page_owner(ws, rows / page)?;
+            let node = self.nodes.get_mut(owner).expect("live node");
+            if let Pages::Owned { token_hashes, .. } = &mut node.pages {
+                let past = token_hashes[local as usize].iter_mut();
+                past.skip((rows % page) as usize)
+                    .for_each(|hash| *hash = None);
+            }
         }
         Ok(freed)
     }
