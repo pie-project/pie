@@ -4,20 +4,8 @@ use anyhow::Context;
 
 /// Workers hold shared locks for their boots; offline operations need it exclusively.
 pub(super) fn lock(root: &Path, shared: bool) -> anyhow::Result<std::fs::File> {
-    std::fs::create_dir_all(root)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join(".store.lock"))?;
-    let context = || format!("could not lock snapshot store {}", root.display());
-    if shared {
-        file.lock_shared().with_context(context)?;
-    } else {
-        file.try_lock().with_context(context)?;
-    }
-    Ok(file)
+    shard::lock_store(root, shared)
+        .with_context(|| format!("could not lock snapshot store {}", root.display()))
 }
 
 pub(super) fn read_manifest(dir: &Path) -> std::io::Result<Manifest> {
@@ -84,10 +72,15 @@ pub fn delete_saved(root: &Path, tenant: &str, name: &str) -> anyhow::Result<()>
         return Err(no_snapshot(name).into());
     }
     let manifest = read_manifest(&dir)?;
-    anyhow::ensure!(
-        manifest.shards.is_none(),
-        "delete a sharded snapshot through its running server"
-    );
-    delete(&tenant_dir(root, tenant), &dir, Some(manifest))?;
+    let tenant = tenant_dir(root, tenant);
+    if let Some(shares) = &manifest.shards {
+        shard::drop_local_snapshot(
+            &shard::local_snapshot_dir(root),
+            &space(&tenant),
+            &shares.id,
+            &shares.digests,
+        )?;
+    }
+    delete(&tenant, &dir, Some(manifest))?;
     Ok(())
 }
