@@ -11,12 +11,12 @@ pub(super) fn lock(root: &Path, shared: bool) -> anyhow::Result<std::fs::File> {
         .read(true)
         .write(true)
         .open(root.join(".store.lock"))?;
+    let context = || format!("could not lock snapshot store {}", root.display());
     if shared {
-        file.try_lock_shared()
+        file.lock_shared().with_context(context)?;
     } else {
-        file.try_lock()
+        file.try_lock().with_context(context)?;
     }
-    .with_context(|| format!("could not lock snapshot store {}", root.display()))?;
     Ok(file)
 }
 
