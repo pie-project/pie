@@ -87,18 +87,18 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
             feature = "wgpu",
             all(feature = "metal", target_vendor = "apple")
         ))]
-        let wrap = |eng: crate::backend::DriverBox| -> Box<dyn Backend> {
+        let wrap = |eng: crate::backend::DriverBox| -> engine::error::Result<Box<dyn Backend>> {
             let mut core = shard::ShardCore::new(eng)
                 .with_auth_token(token_for_backend.clone())
                 .with_blob_cache_dir(home.join("cache").join("blobs"))
-                .with_snapshot_dir(snapshot_dir.clone());
+                .with_snapshot_dir(snapshot_dir.clone())?;
             if let Some(ckpt) = &checkpoint_override {
                 core = core.with_checkpoint_override(ckpt.clone());
             }
             if let Some(bytes) = budget_device {
                 core = core.with_device_budget(bytes);
             }
-            Box::new(core)
+            Ok(Box::new(core))
         };
         #[cfg(any(feature = "vulkan", feature = "wgpu"))]
         let dev_idx = || -> u32 {
@@ -132,7 +132,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 };
                 let eng = backend_cuda::open(boot, runtime::engine::load::contract_for)
                     .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                Ok(wrap(Box::new(eng)))
+                wrap(Box::new(eng))
             }
             #[cfg(all(feature = "metal", target_vendor = "apple"))]
             "metal" => {
@@ -146,7 +146,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 let eng =
                     backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                Ok(wrap(Box::new(eng)))
+                wrap(Box::new(eng))
             }
             #[cfg(feature = "vulkan")]
             "vulkan" => {
@@ -162,7 +162,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 let eng =
                     backend_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                Ok(wrap(Box::new(eng)))
+                wrap(Box::new(eng))
             }
             #[cfg(feature = "wgpu")]
             "wgpu" => {
@@ -176,7 +176,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 let eng =
                     backend_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                Ok(wrap(Box::new(eng)))
+                wrap(Box::new(eng))
             }
             other => Err(engine::error::Error::Load(format!(
                 "unsupported shard engine `{other}`"

@@ -741,7 +741,7 @@ pub(crate) fn create_engine_backend(
     let mut backend: runtime::engine::EngineBox = Box::new(shard::group::ShardGroup::solo(
         shard::Shard::local(Box::new(
             shard::ShardCore::new(raw_backend)
-                .with_snapshot_dir(crate::disk::shard_snapshot_dir(home)),
+                .with_snapshot_dir(crate::disk::shard_snapshot_dir(home))?,
         )),
     ));
     let (loaded, deployment, disk_kv_dir) = land(
@@ -1407,8 +1407,8 @@ fn open_gpu_endpoints(
                     }
                 );
             }
-            let mut core =
-                shard::ShardCore::new(eng).with_snapshot_dir(crate::disk::shard_snapshot_dir(home));
+            let mut core = shard::ShardCore::new(eng)
+                .with_snapshot_dir(crate::disk::shard_snapshot_dir(home))?;
             if let Some(tok) = auth_token {
                 core = core.with_auth_token(tok.clone());
             }
