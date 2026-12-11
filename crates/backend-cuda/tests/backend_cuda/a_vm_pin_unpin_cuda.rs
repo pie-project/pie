@@ -98,6 +98,11 @@ fn load_request(trace: poem::Trace, checkpoint: std::path::PathBuf) -> LoadReque
 }
 
 fn try_open_cuda(cache_dir: &std::path::Path) -> Result<backend_cuda::Cuda, String> {
+    // `open` defers the driver to the first fire, so a machine without a
+    // card would get a backend and fail later, on a worker thread.
+    if !backend_cuda::device::present() {
+        return Err("no CUDA device on this machine".to_owned());
+    }
     let boot = backend_cuda::DeviceBoot {
         knobs: backend_cuda::Knobs {
             pin: Some((Graphs::On, None)),

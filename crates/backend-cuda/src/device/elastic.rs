@@ -1433,6 +1433,9 @@ mod tests {
             span - (UNIT - (13 << 20)) - UNIT,
             "both units it touches are backed, each counted where it lies in the span"
         );
+        // The handles above are stand-ins: dropped, the arena would hand
+        // them to the driver to unmap and release.
+        range.arena.units.fill(None);
     }
 
     fn a_pledge_outlives_what_the_device_reports_free() {

@@ -316,6 +316,10 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn a_unit_keys_by_the_exact_nvrtc_that_compiles_it() {
+        if !crate::kernels_cuda::jit::nvrtc::loads() {
+            eprintln!("skipping: no NVRTC on this machine");
+            return;
+        }
         let unit = Root::of("linear/gemv.cu").expect("a carried unit");
         let key = unit.key("x", "sm_89");
         let nvrtc = crate::kernels_cuda::jit::nvrtc::version().expect("NVRTC loads");

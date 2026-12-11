@@ -2285,6 +2285,12 @@ mod resolve_coverage_tests {
             use crate::kernels_cuda::linear::gemm::cublas::select_instantiation_key;
             use crate::kernels_cuda::linear::skeleton::Epilogue;
 
+            // The selector reads the bound device's arch.
+            if !crate::device::present() {
+                eprintln!("skipping: no CUDA device on this machine");
+                return;
+            }
+
             let tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
             let params =
                 ResolveParams::from_tuning(&tuning, max_lanes, max_rows, decode_top, &buckets);
