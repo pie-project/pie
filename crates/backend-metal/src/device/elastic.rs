@@ -49,10 +49,10 @@
 //! so [`shrink_all`] is called only once the caller has drained its frames.
 //!
 //! Destroying a buffer is the same rule wearing different clothes. Freeing
-//! a heap under a queued `updateBufferMappings` that names it is a GPU page
-//! fault, not a leak -- so the destructor checks the mapping timeline is
-//! past the last remap, and leaks rather than frees if that check fails.
-//! See `Fence`.
+//! a heap under a queued `updateBufferMappings` that names it, or under a
+//! mapping still standing, is a GPU page fault, not a leak -- so the
+//! destructor unmaps every tile, checks the mapping timeline is past that
+//! unmap, and leaks rather than frees if that check fails. See `Fence`.
 #![allow(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
@@ -1223,16 +1223,41 @@ impl Elastic {
 #[cfg(target_vendor = "apple")]
 impl Drop for Elastic {
     fn drop(&mut self) {
-        // The mappings are not torn down here: an unmap is a GPU operation
-        // needing a timeline, and releasing the sparse buffer releases the
-        // address space they lived in, so there is nothing left to unmap
-        // from. What CANNOT be skipped is the check that the last remap has
-        // landed: the heaps go when their `Chunk`s do, a few lines below,
-        // and freeing them under a live mapping operation is not a leak and
-        // not a wrong answer -- it is a GPU page fault, raised inside the
-        // Metal driver, which takes the machine down rather than this
-        // process.
-        if self.drained() {
+        // Every tile is unmapped before the heaps and the buffer go, as a
+        // shrink unmaps before it frees: a buffer released with tiles still
+        // mapped leaves page-table entries naming heaps freed a few lines
+        // below, and the next buffer the device places over that address
+        // range (the next load's first frame) faults on them. What CANNOT be
+        // skipped either is the check that the unmap, and every remap before
+        // it, has landed: freeing a heap under a live mapping operation is
+        // not a leak and not a wrong answer -- it is a GPU page fault, raised
+        // inside the Metal driver, which takes the machine down rather than
+        // this process.
+        let top = self.top.iter().enumerate().filter_map(|(slot, chunk)| {
+            let chunk = chunk.as_ref()?;
+            Some((self.top_from + slot as u64 * CHUNK, chunk.mapped))
+        });
+        for (from, bytes) in std::iter::once((0, self.committed))
+            .chain(top)
+            .filter(|&(_, bytes)| bytes > 0)
+        {
+            self.sparse.issue(
+                &self.buffer,
+                None,
+                MTLSparseTextureMappingMode::Unmap,
+                from / TILE,
+                bytes / TILE,
+                0,
+            );
+        }
+        let unmapped = match self.sparse.flush() {
+            Ok(through) => {
+                self.fence_at(through);
+                true
+            }
+            Err(_) => false,
+        };
+        if unmapped && self.drained() {
             let residency = self.sparse.residency();
             residency.removeAllocation(ProtocolObject::from_ref(&*self.buffer));
             for chunk in self
