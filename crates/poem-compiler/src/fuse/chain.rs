@@ -299,8 +299,25 @@ pub(super) fn lands_apart_of(trace: &Trace, nodes: &[u32], ins: &[In], outs: &[O
 pub(super) fn reads_from(trace: &Trace, run: &[u32], node: u32) -> bool {
     let mut ins = Vec::new();
     trace.nodes[node as usize].op.inputs(&mut ins);
-    ins.iter()
-        .any(|v| matches!(trace.values[v.0 as usize].def, Def::Op(by) if run.contains(&by)))
+    ins.iter().any(|&v| {
+        through_merges(
+            trace,
+            v,
+            &mut |v| matches!(trace.values[v.0 as usize].def, Def::Op(by) if run.contains(&by)),
+        )
+    })
+}
+
+/// Whether `v`, or an arm of the merge `v` is (an arm's arms, on), is one
+/// `of` names: a merge's reader reads every arm of it.
+fn through_merges(trace: &Trace, v: ValueId, of: &mut impl FnMut(ValueId) -> bool) -> bool {
+    if of(v) {
+        return true;
+    }
+    match &trace.values[v.0 as usize].def {
+        Def::Merge(arms) => arms.iter().any(|&(arm, _)| through_merges(trace, arm, of)),
+        _ => false,
+    }
 }
 
 /// Whether the ops between the first and the last of `run` keep their
@@ -329,9 +346,9 @@ pub(super) fn keeps_order(trace: &Trace, run: &[u32]) -> bool {
         op.inputs(&mut ids);
         aliases.clear();
         op.aliases(&mut aliases);
-        ids.iter()
-            .all(|v| !written.contains(v) && !caches.contains(v))
-            && aliases.iter().all(|(_, into)| !read.contains(into))
+        ids.iter().all(|&v| {
+            !through_merges(trace, v, &mut |v| written.contains(&v)) && !caches.contains(&v)
+        }) && aliases.iter().all(|(_, into)| !read.contains(into))
     })
 }
 
