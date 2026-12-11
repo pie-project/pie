@@ -35,6 +35,7 @@ struct PieRdmaWc {
 
 unsafe extern "C" {
     fn pie_rdma_available() -> i32;
+    fn pie_rdma_list_active_devices(out_buf: *mut c_char, cap: usize) -> i32;
     fn pie_rdma_open_endpoint(
         dev_name: *const c_char,
         port_num: u32,
@@ -96,6 +97,22 @@ impl MacosVerbsDriver {
     #[must_use]
     pub fn is_available() -> bool {
         unsafe { pie_rdma_available() != 0 }
+    }
+
+    #[must_use]
+    pub fn active_devices() -> Vec<String> {
+        let mut buf = vec![0u8; 1024];
+        let count = unsafe { pie_rdma_list_active_devices(buf.as_mut_ptr().cast(), buf.len()) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end])
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 }
 

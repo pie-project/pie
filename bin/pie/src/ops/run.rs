@@ -304,8 +304,8 @@ pub async fn run(
 
     let target = target(args.inferlet.as_deref(), args.path.as_deref())?;
 
-    let (controller, gateway, mut worker) =
-        server::standalone::derive_standalone(&content, Some(&cfg_path))?;
+    let mut worker =
+        server::Config::parse_file(&content, Some(&cfg_path)).context("parsing config")?;
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
@@ -324,20 +324,21 @@ pub async fn run(
     }
     println!();
 
-    let pie =
-        server::standalone::run_standalone(controller, gateway, worker, &daemon::paths::pie_home())
-            .await
-            .context("boot the engine")?;
-    let outcome = drive(
-        &pie.listen_addr.to_string(),
-        &plan,
-        &args.arguments,
-        files,
-        args.out.as_deref(),
+    let pie = server::Embedded::load(
+        &worker,
+        &daemon::paths::pie_home(),
+        server::Engine::Configured,
+        server::translate::builtins(),
     )
-    .await;
+    .context("prepare the engine")?
+    .start()
+    .await
+    .context("boot the engine")?;
+    let outcome = drive(&plan, &args.arguments, files, args.out.as_deref()).await;
     fire_probes().await;
-    pie.shutdown().await;
+    if let Err(error) = pie.shutdown().await {
+        tracing::warn!("shutdown: {error:#}");
+    }
     Ok(crate::ui::Answer::quiet().with_code(outcome?))
 }
 
@@ -392,16 +393,49 @@ fn write_received(
 }
 
 async fn drive(
-    addr: &str,
+    plan: &Plan,
+    arguments: &[String],
+    files: client::message::Files,
+    out_dir: Option<&Path>,
+) -> Result<std::process::ExitCode> {
+    let session = runtime::server::open_session_for("default".to_string(), "pie-run".to_string())
+        .map_err(|e| anyhow::anyhow!("open in-process session: {e}"))?;
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            if server::send_frame(session, &frame).is_err() {
+                break;
+            }
+        }
+    });
+    let reader = tokio::spawn(async move {
+        while let Ok(frames) = server::recv_frames(session, 1000, 64).await {
+            for frame in frames {
+                if in_tx.send(frame).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let client = Client::from_channels(out_tx, in_rx);
+    let outcome = drive_session(&client, plan, arguments, files, out_dir).await;
+    let _ = client.close().await;
+    runtime::server::close_session(session);
+    reader.abort();
+    let _ = reader.await;
+    let _ = writer.await;
+    outcome
+}
+
+async fn drive_session(
+    client: &Client,
     plan: &Plan,
     arguments: &[String],
     files: client::message::Files,
     out_dir: Option<&Path>,
 ) -> Result<std::process::ExitCode> {
     let program = &plan.program;
-    let client = Client::connect_with_identity(&format!("ws://{addr}/v1/ws"), "pie-run")
-        .await
-        .context("connect to the engine this command just booted")?;
     client
         .authenticate("pie-run", None)
         .await
@@ -481,10 +515,6 @@ async fn drive(
     };
 
     drop(process);
-    client
-        .close()
-        .await
-        .context("closing the client connection")?;
     Ok(code)
 }
 

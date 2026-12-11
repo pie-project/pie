@@ -1,7 +1,7 @@
 #!/bin/sh
-# Persistently set up one Mac of a Thunderbolt 5 ring for `pie shard` /
-# `pie serve --pp-shards` over TCP (and macOS RDMA over TB5). Run once per
-# host; the settings live in the network preferences and survive reboots.
+# Persistently set up one Mac of a Thunderbolt 5 ring for
+# `pie serve --rendezvous` / `pie serve --join` over TCP and macOS RDMA over TB5.
+# Run once per host; the settings live in the network preferences and survive reboots.
 #
 #   sudo scripts/macos-tb5-ring.sh "Thunderbolt 1=10.77.1.1/24" "Thunderbolt 2=10.77.2.1/24"
 #
@@ -12,10 +12,9 @@
 #   C: "Thunderbolt 2=10.77.2.2/24" "Thunderbolt 1=10.77.3.2/24"
 # The names are hardware ports (`networksetup -listallhardwareports`);
 # `system_profiler SPThunderboltDataType` shows which receptacle reaches
-# which peer. Shard endpoints are the peers' addresses on these links
-# (`--pp-shards local,10.77.2.2:9300,10.77.1.3:9300`); the coordinator hands
-# each stage its own address on that stage's link, so no address needs to be
-# reachable from every host.
+# which peer. Start the leader with `--rendezvous 0.0.0.0:9300` and each
+# follower with `pie serve --join <leader_ip>:9300`; pull-rendezvous auto-probes
+# every shared TB5 subnet and active `rdma_enN` verbs device automatically.
 #
 # What it does (the same shape as exo's Thunderbolt setup, with static
 # addresses instead of DHCP link-local so every link is its own subnet):
@@ -32,7 +31,7 @@
 # Undo: restore the printed preferences.plist backup and reboot, or remove
 # the "PIE Thunderbolt N" services and re-enable "Thunderbolt Bridge".
 #
-# Keep `pie shard` and `pie serve` attached to a live login or ssh session:
+# Keep `pie serve` attached to a live login or ssh session:
 # macOS Local Network privacy refuses TCP to the TB subnets from a process
 # detached from its session ("No route to host (os error 65)") unless the
 # terminal has Local Network access.

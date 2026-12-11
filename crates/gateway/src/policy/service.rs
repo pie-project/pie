@@ -703,8 +703,7 @@ mod tests {
 
     use controller::cluster::Host;
     use fabric::control::{
-        Ack, DirectoryView, GatewayInfo, Health, Role, RoutableWorker, RoutingTable, StateReport,
-        WorkerStatus,
+        Ack, DirectoryView, GatewayInfo, Health, Role, RoutableWorker, RoutingTable, WorkerStatus,
     };
     use fabric::gateway::Priority;
     use ids::{MemberId, SessionId, TenantId};
@@ -802,18 +801,6 @@ mod tests {
 
         fn directory_watch(&self) -> watch::Receiver<DirectoryView> {
             watch::channel(DirectoryView::default()).1
-        }
-
-        async fn report_state(
-            &self,
-            _worker: WorkerId,
-            _report: StateReport,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        async fn forget_state(&self, _worker: WorkerId) -> anyhow::Result<()> {
-            Ok(())
         }
 
         async fn cluster_events(
@@ -1349,12 +1336,6 @@ mod tests {
         fn directory_watch(&self) -> watch::Receiver<DirectoryView> {
             watch::channel(DirectoryView::default()).1
         }
-        async fn report_state(&self, _w: WorkerId, _r: StateReport) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn forget_state(&self, _w: WorkerId) -> anyhow::Result<()> {
-            Ok(())
-        }
         async fn cluster_events(&self, _g: GatewayId, e: Vec<ProcessEvent>) -> anyhow::Result<()> {
             self.heard.lock().unwrap().extend(e);
             self.told.notify_one();
@@ -1458,12 +1439,6 @@ mod tests {
         }
         fn directory_watch(&self) -> watch::Receiver<DirectoryView> {
             watch::channel(DirectoryView::default()).1
-        }
-        async fn report_state(&self, _w: WorkerId, _r: StateReport) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn forget_state(&self, _w: WorkerId) -> anyhow::Result<()> {
-            Ok(())
         }
         async fn cluster_events(&self, g: GatewayId, e: Vec<ProcessEvent>) -> anyhow::Result<()> {
             let host = self.up.lock().unwrap().clone();
@@ -1584,12 +1559,6 @@ mod tests {
             }
             fn directory_watch(&self) -> watch::Receiver<DirectoryView> {
                 self.0.directory_watch()
-            }
-            async fn report_state(&self, _w: WorkerId, _r: StateReport) -> anyhow::Result<()> {
-                Ok(())
-            }
-            async fn forget_state(&self, _w: WorkerId) -> anyhow::Result<()> {
-                Ok(())
             }
             async fn cluster_events(
                 &self,

@@ -261,12 +261,9 @@ impl Artifact {
         Ok(())
     }
 
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            clippy::disallowed_methods,
-            reason = "hash() hashes serially on wasm32 and never calls this"
-        )
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "hash() hashes serially on wasm32 and never calls this; off wasm32 (the host build poem-compiler's build script needs) threads are the host's"
     )]
     fn hash_across_readers(&self, work: &[Work<'_>]) -> Result<Vec<Vec<u8>>, Error> {
         let width = READERS.min(work.len().max(1));

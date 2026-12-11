@@ -1,14 +1,13 @@
-"""`pie.server.Server`: what `pie serve` boots, as an async context manager.
+"""`pie.server.Server`: embedded Pie runtime as an async context manager.
 
     async with Server(cfg) as server:
         client = await server.connect()
         ...
 
-`__aenter__` renders the `Config` to the TOML `pie serve --config` reads and
-hands it to `pie._engine.bootstrap`, off-thread since the boot blocks. With
-`ServerConfig.listen` at port 0 the OS picks the port and `url` says which.
-`__aexit__` closes the clients from `connect()` and shuts the engine down;
-the handle's own `Drop` does the same if `__aexit__` never runs.
+`__aenter__` renders the `Config` to TOML and hands it to `pie._engine.bootstrap`,
+off-thread since the boot blocks. `connect()` opens an in-process session with
+zero network sockets. `__aexit__` closes the clients from `connect()` and shuts
+the engine down; the handle's own `Drop` does the same if `__aexit__` never runs.
 """
 
 from __future__ import annotations
@@ -27,9 +26,40 @@ if TYPE_CHECKING:
     from pie_client import PieClient
 
 
+class _InProcessSocket:
+    def __init__(self, handle: Any, session: int) -> None:
+        self._handle = handle
+        self._session = session
+        self._closed = False
+
+    def __aiter__(self):
+        return self._frames()
+
+    async def _frames(self):
+        while not self._closed:
+            frames = await asyncio.to_thread(
+                self._handle.recv_frames, self._session, 1000, 64
+            )
+            if not frames and not self._handle.is_running():
+                break
+            for frame in frames:
+                if self._closed:
+                    return
+                yield frame
+
+    async def send(self, data: bytes) -> None:
+        if self._closed:
+            raise ConnectionError("session is closed")
+        await asyncio.to_thread(self._handle.send_frame, self._session, data)
+
+    async def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            await asyncio.to_thread(self._handle.close_session, self._session)
+
+
 class Server:
     def __init__(self, config: Config, home: str | os.PathLike[str] | None = None):
-        # A copy, so the port the OS picks is never written back to the caller's object.
         self._config = copy.deepcopy(config)
         # Where the runtime keeps its files: installed inferlets, languages, caches, models.
         self._home = Path(home or os.environ.get("PIE_HOME", "").strip() or Path.home() / ".pie")
@@ -42,16 +72,8 @@ class Server:
 
     @property
     def url(self) -> str:
-        """`ws://host:port` the engine listens on."""
-        if self._handle is None:
-            return f"ws://{self._config.server.listen or '127.0.0.1:8080'}"
-        return self._handle.url
-
-    @property
-    def http_url(self) -> str:
-        """`http://host:port`, where the OpenAI / Anthropic / Gemini routes live."""
-        url = self.url
-        return "http" + url[2:] if url.startswith("ws") else url
+        """`pie://local` for the embedded in-process engine."""
+        return "pie://local"
 
     @property
     def running(self) -> bool:
@@ -104,12 +126,14 @@ class Server:
         return await asyncio.to_thread(self._alive().install, source, file)
 
     async def connect(self) -> "PieClient":
-        """A `PieClient` connected to this engine; closed by `shutdown()`."""
-        self._alive()
+        """A `PieClient` connected in-process to this engine; closed by `shutdown()`."""
+        handle = self._alive()
         from pie_client import PieClient
 
+        session = await asyncio.to_thread(handle.open_session)
         client = PieClient(self.url)
-        await client.connect()
+        client.ws = _InProcessSocket(handle, session)
+        client.listener_task = asyncio.create_task(client._listen_to_server())
         self._clients.append(client)
         return client
 

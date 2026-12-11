@@ -280,20 +280,6 @@ fn no_nagle(listener: TcpListener) -> impl axum::serve::Listener<Addr = std::net
 }
 
 impl Gateway {
-    /// Attaches an in-process worker link to this gateway (for `pie serve`).
-    pub fn attach_inproc(
-        &self,
-        server_half: fabric::gateway::GatewayInboundServerChannel,
-        wc_client: fabric::gateway::WorkerControlClient,
-    ) -> tokio::task::JoinHandle<()> {
-        worker::attach_inproc(
-            self.state.sessions.clone(),
-            self.state.workers.clone(),
-            server_half,
-            wc_client,
-        )
-    }
-
     pub async fn serve(self) -> Result<()> {
         axum::serve(no_nagle(self.listener), self.app)
             .await
@@ -448,7 +434,11 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
 }
 
 pub async fn run(config: Config) -> Result<GatewayHandle> {
-    let control = fabric::control::ControllerLink::dial(&config.controller).await?;
+    let control = fabric::control::ControllerLink::dial_with_retry(
+        &config.controller,
+        fabric::control::STARTUP_DIAL_TIMEOUT,
+    )
+    .await?;
     run_with(config, control).await
 }
 

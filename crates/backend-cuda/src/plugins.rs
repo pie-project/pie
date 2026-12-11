@@ -9711,7 +9711,8 @@ mod sm_tma_safeguards {
     ) -> (usize, bool) {
         let mut tma_count = 0usize;
         let mut has_memset = false;
-        let driver_ready = crate::kernels_cuda::jit::bind_context().is_ok()
+        let driver_ready = crate::device::present()
+            && crate::kernels_cuda::jit::bind_context().is_ok()
             && crate::kernels_cuda::jit::compute_capability_major().is_some_and(|m| m >= 9);
         for op in &plan.passes {
             match op {
@@ -10214,6 +10215,9 @@ mod sm_tma_safeguards {
             "expected >= 11 distinct (source, arch) NVRTC units, got {}",
             by_unit.len()
         );
+        if !crate::kernels_cuda::jit::nvrtc::nvrtc_is_here() {
+            return;
+        }
         let mut abi_verified = 0usize;
         for ((stripped, arch), entries) in &by_unit {
             let src = crate::kernels_cuda::source::text_of(stripped)

@@ -6,6 +6,17 @@ use cudarc::nvrtc::sys as nvrtc;
 use crate::kernels_cuda::jit::{Fault, Toolchain};
 use crate::kernels_cuda::source::Header;
 
+#[cfg(test)]
+pub(crate) fn nvrtc_is_here() -> bool {
+    // SAFETY: probing for the library only tries to load it; no symbol
+    // from it is called.
+    let present = unsafe { nvrtc::is_culib_present() };
+    if !present {
+        eprintln!("skipping: libnvrtc is not loadable on this machine");
+    }
+    present
+}
+
 pub(crate) fn version() -> Result<Toolchain, Fault> {
     let mut major = 0i32;
     let mut minor = 0i32;
@@ -340,16 +351,6 @@ mod tests {
         })
         .map(|_| ())
         .map_err(|why| why.to_string())
-    }
-
-    fn nvrtc_is_here() -> bool {
-        // SAFETY: probing for the library only tries to load it; no symbol
-        // from it is called.
-        let present = unsafe { nvrtc::is_culib_present() };
-        if !present {
-            eprintln!("skipped: libnvrtc is not loadable on this box");
-        }
-        present
     }
 
     /// The instantiations the launch sites' source does not spell, each

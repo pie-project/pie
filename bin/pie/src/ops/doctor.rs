@@ -52,7 +52,7 @@ impl Status {
 
 impl crate::ui::Report for DoctorReport {
     fn render(&self, palette: &Palette) {
-        println!("Pie standalone — environment doctor");
+        println!("Pie — environment doctor");
         for section in &self.sections {
             println!("\n{}", palette.bold(format!("[{}]", section.section)));
             let mut table =
@@ -194,8 +194,8 @@ fn check_config(cfg: Option<&(PathBuf, daemon::Origin)>) -> Checks {
             )];
         }
     };
-    let worker = match server::standalone::derive_standalone(&combined, Some(path)) {
-        Ok((_controller, _gateway, worker)) => worker,
+    let worker = match server::Config::parse_file(&combined, Some(path)) {
+        Ok(worker) => worker,
         Err(e) => {
             return vec![(
                 "config".into(),
@@ -286,7 +286,7 @@ fn installed(name: &str) -> Option<Program> {
 /// API. The operator's install of the same name serves in its place; a pie
 /// built with `PIE_BUILTINS=skip` has none.
 fn check_builtin_inferlets() -> Checks {
-    let mut programs: Vec<&str> = gateway::ingress::compat::ROUTES
+    let mut programs: Vec<&str> = client::COMPAT_ROUTES
         .iter()
         .map(|(_, name)| *name)
         .collect();
@@ -296,7 +296,7 @@ fn check_builtin_inferlets() -> Checks {
     programs
         .into_iter()
         .map(|name| {
-            let routes: Vec<&str> = gateway::ingress::compat::ROUTES
+            let routes: Vec<&str> = client::COMPAT_ROUTES
                 .iter()
                 .filter(|(_, program)| *program == name)
                 .map(|(route, _)| *route)
@@ -653,7 +653,7 @@ mod tests {
         {
             return;
         }
-        let routes = gateway::ingress::compat::ROUTES;
+        let routes = client::COMPAT_ROUTES;
         for (route, name) in routes {
             assert!(
                 builtins::find(name).is_some(),

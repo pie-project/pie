@@ -3,7 +3,7 @@ use std::future::Future;
 use anyhow::Result;
 use fabric::control::{
     Ack, ControllerLink, DirectoryView, GatewayDecisions, GatewayInfo, HEARTBEAT_INTERVAL,
-    ProcessEvent, RoutingTable, StateReport,
+    ProcessEvent, RoutingTable,
 };
 use futures::future::BoxFuture;
 use ids::{GatewayId, MemberId, WorkerId};
@@ -32,17 +32,6 @@ pub trait GatewayControl: Clone + Send + Sync + 'static {
     /// The controller's directory, as it changes.
     fn directory_watch(&self) -> watch::Receiver<DirectoryView>;
 
-    /// A report from a worker that links only to this gateway (a pool),
-    /// passed on to the controller's directory.
-    fn report_state(
-        &self,
-        worker: WorkerId,
-        report: StateReport,
-    ) -> impl Future<Output = Result<()>> + Send;
-
-    /// That worker's link to this gateway went: it holds nothing any more.
-    fn forget_state(&self, worker: WorkerId) -> impl Future<Output = Result<()>> + Send;
-
     /// Immediately deregisters a dead worker (triggering atomic `EpGroup`
     /// withdrawal on the controller when coupled).
     fn deregister_worker(&self, _worker: WorkerId) -> impl Future<Output = Result<()>> + Send {
@@ -56,30 +45,13 @@ pub trait GatewayControl: Clone + Send + Sync + 'static {
     }
 }
 
-/// The directory calls a gateway makes for the pools linked to it, behind
+/// Control-plane notifications a gateway sends on worker link drop, behind
 /// whichever [`GatewayControl`] it was bound with.
 pub(crate) trait DirectorySink: Send + Sync {
-    fn report_state(&self, worker: WorkerId, report: StateReport)
-    -> BoxFuture<'static, Result<()>>;
-    fn forget_state(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>>;
     fn deregister_worker(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>>;
 }
 
 impl<C: GatewayControl> DirectorySink for C {
-    fn report_state(
-        &self,
-        worker: WorkerId,
-        report: StateReport,
-    ) -> BoxFuture<'static, Result<()>> {
-        let control = self.clone();
-        Box::pin(async move { GatewayControl::report_state(&control, worker, report).await })
-    }
-
-    fn forget_state(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>> {
-        let control = self.clone();
-        Box::pin(async move { GatewayControl::forget_state(&control, worker).await })
-    }
-
     fn deregister_worker(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>> {
         let control = self.clone();
         Box::pin(async move { GatewayControl::deregister_worker(&control, worker).await })
@@ -146,20 +118,6 @@ impl GatewayControl for ControllerLink {
             |view| view.epoch,
             |c, ctx, since| async move { c.watch_directory(ctx, since).await },
         )
-    }
-
-    async fn report_state(&self, worker: WorkerId, report: StateReport) -> Result<()> {
-        self.call("report_state", |c, ctx| async move {
-            c.report_state(ctx, worker, report).await
-        })
-        .await
-    }
-
-    async fn forget_state(&self, worker: WorkerId) -> Result<()> {
-        self.call("forget_state", |c, ctx| async move {
-            c.forget_state(ctx, worker).await
-        })
-        .await
     }
 
     async fn deregister_worker(&self, worker: WorkerId) -> Result<()> {

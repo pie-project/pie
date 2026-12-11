@@ -14,8 +14,7 @@ FORWARDS = [("runtime", "server"), ("server", "pie"), ("pool", "pie-pool")]
 # `feature -> why it is not forwarded`; an entry that stops being true fails.
 EXCUSED = {
     ("server", "pie"): {
-        "net": "the CLI always links a gateway; `standalone`, which `pie` depends on, turns it on",
-        "standalone": "`pie` depends on it unconditionally; it is no flag for the CLI to offer",
+        "net": "the CLI depends on `server` with default features (`net`) unconditionally; it is no flag for the CLI to offer",
     },
 }
 

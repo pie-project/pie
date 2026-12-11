@@ -311,6 +311,10 @@ fn verbatim_plane(
     })
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "its threads are unix's: the tab, with no file system, reads nothing here"
+)]
 fn read_at(path: &Path, offset: u64, into: &mut [u8]) -> Result<(), Error> {
     let failed = |why: std::io::Error| Error::Checkpoint(format!("read {}: {why}", path.display()));
     let file = std::fs::File::open(path).map_err(failed)?;

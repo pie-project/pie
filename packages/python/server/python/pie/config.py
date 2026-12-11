@@ -62,9 +62,9 @@ class SandboxConfig:
 
 @dataclass
 class ClusterConfig:
-    # The cluster policies the in-process controller runs. None: the
-    # server's default (["default-cluster"]); [] runs none.
-    cluster_policies: Optional[list[str]] = None
+    controller: Optional[str] = None
+    role: Optional[str] = None
+    gateways: Optional[list[str]] = None
 
 
 @dataclass
@@ -220,9 +220,7 @@ class Config:
             if env_context:
                 engine["max_context"] = int(env_context)
 
-        cluster: dict = {}
-        if self.cluster.cluster_policies is not None:
-            cluster["cluster_policies"] = list(self.cluster.cluster_policies)
+        cluster = _block(self.cluster)
 
         buf = io.StringIO()
         _emit_table(buf, "server", _block(self.server))

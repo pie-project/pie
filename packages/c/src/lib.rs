@@ -22,7 +22,6 @@ pub enum pie_status {
 pub struct pie_server {
     server: Server,
     summary: CString,
-    listen_addr: Option<CString>,
 }
 
 pub type pie_frame_fn = extern "C" fn(ctx: *mut c_void, frame: *const u8, len: usize);
@@ -113,12 +112,7 @@ unsafe fn server<'a>(ptr: *const pie_server) -> Result<&'a Server, Failure> {
         .ok_or_else(|| Failure::invalid("server is NULL"))
 }
 
-fn boot(
-    artifact: &Path,
-    settings: Option<&str>,
-    home: &Path,
-    listen: Option<&str>,
-) -> Result<pie_server, Failure> {
+fn boot(artifact: &Path, settings: Option<&str>, home: &Path) -> Result<pie_server, Failure> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
@@ -130,18 +124,11 @@ fn boot(
     let settings = settings
         .map_or_else(|| Ok(Settings::default()), Settings::parse)
         .map_err(|e| Failure::invalid(format!("config: {e:#}")))?;
-    let listen = listen
-        .map(str::parse)
-        .transpose()
-        .map_err(|e| Failure::invalid(format!("listen: {e}")))?;
     let failed = |e: anyhow::Error| Failure(pie_status::PIE_ERR_FAILED, format!("{e:#}"));
-    let server = Server::embed(artifact, &settings, home, listen).map_err(failed)?;
+    let server = Server::embed(artifact, &settings, home).map_err(failed)?;
     let summary = serde_json::to_string(server.summary()).map_err(|e| failed(e.into()))?;
     Ok(pie_server {
         summary: CString::new(summary).map_err(|e| failed(e.into()))?,
-        listen_addr: server
-            .listen_addr()
-            .map(|addr| CString::new(addr.to_string()).unwrap()),
         server,
     })
 }
@@ -156,7 +143,6 @@ pub unsafe extern "C" fn pie_server_start(
     artifact: *const c_char,
     config: *const c_char,
     home: *const c_char,
-    listen: *const c_char,
     out: *mut *mut pie_server,
     error: *mut *mut c_char,
 ) -> pie_status {
@@ -166,8 +152,7 @@ pub unsafe extern "C" fn pie_server_start(
             let artifact = Path::new(str_arg(artifact, "artifact")?);
             let config = opt_str_arg(config, "config")?;
             let home = Path::new(str_arg(home, "home")?);
-            let listen = opt_str_arg(listen, "listen")?;
-            *out = Box::into_raw(Box::new(boot(artifact, config, home, listen)?));
+            *out = Box::into_raw(Box::new(boot(artifact, config, home)?));
             Ok(())
         })
     }
@@ -177,14 +162,6 @@ pub unsafe extern "C" fn pie_server_start(
 pub unsafe extern "C" fn pie_server_summary(server: *const pie_server) -> *const c_char {
     match unsafe { server.as_ref() } {
         Some(server) => server.summary.as_ptr(),
-        None => std::ptr::null(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pie_server_listen_addr(server: *const pie_server) -> *const c_char {
-    match unsafe { server.as_ref() }.and_then(|server| server.listen_addr.as_ref()) {
-        Some(addr) => addr.as_ptr(),
         None => std::ptr::null(),
     }
 }

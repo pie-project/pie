@@ -1580,6 +1580,9 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn nvrtc_compiles_all_floor_reference_kernels() {
+        if !crate::kernels_cuda::jit::nvrtc::nvrtc_is_here() {
+            return;
+        }
         let unit = crate::jit::compile_nvrtc(
             "backend_cuda_floor.cu",
             FLOOR_CUDA_SOURCE,

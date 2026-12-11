@@ -803,6 +803,9 @@ pub fn classes(trace: &Trace, reading: &str, rows: u32) -> Vec<RowClass> {
             streams.push(value.clone());
         }
     }
+    // (an edit's reference rows are a request's to bring or not: the step that carries none
+    // is the one a stream program runs)
+    streams.retain(|v| v != "reference");
     // (a diffusion poem's context before its latents, as its steps have always run them)
     if let (Some(c), Some(l)) = (
         streams.iter().position(|v| v == "context"),
@@ -857,7 +860,8 @@ mod tests {
     }
 
     /// The miniature's denoise: entry a unit a class; double blocks a body a class, joint attention
-    /// between a barrier; single blocks one shared body; the exit the image rows' only.
+    /// between a barrier; single blocks one shared body, but the last's context rows, which end at
+    /// its attention (only the image rows go on); the exit the image rows' only.
     #[test]
     fn flux_2_minis_denoise_lowers_a_unit_a_layer_side() {
         let p = program("flux2-mini-bf16-kv-bf16").unwrap_or_else(|e| panic!("{e}"));
@@ -877,13 +881,21 @@ mod tests {
             ]
         );
         let sides: Vec<usize> = p.stages.iter().map(|s| s.sides.len()).collect();
-        assert_eq!(sides, [2, 2, 2, 1, 1, 1]);
-        assert_eq!(p.units(), 9);
-        assert_eq!(p.layer_bodies().len(), 3);
+        assert_eq!(sides, [2, 2, 2, 1, 2, 1]);
+        assert_eq!(p.units(), 10);
+        assert_eq!(p.layer_bodies().len(), 4);
         // the double blocks share their bodies across layers, a body a class
         assert_eq!(p.stages[1].sides, p.stages[2].sides);
-        assert_eq!(p.stages[3].sides, p.stages[4].sides);
         assert_eq!(p.stages[3].sides[0].classes, [0, 1]);
+        // the last single block: the image rows on the shared body, the context's cut at its
+        // attention
+        assert_eq!(p.stages[4].sides[1].classes, [1]);
+        assert_eq!(p.stages[4].sides[1].body, p.stages[3].sides[0].body);
+        assert_eq!(p.stages[4].sides[0].classes, [0]);
+        assert_eq!(
+            form(&p.bodies[p.stages[4].sides[0].body]),
+            "Rr13 I1 Rr1 I2 Rr5 Cr Mr1 Rc24 Cc X3 B X1"
+        );
         assert_eq!(p.stages[5].sides[0].classes, [1]);
 
         let double = p.bodies[p.stages[1].sides[0].body].clone();
