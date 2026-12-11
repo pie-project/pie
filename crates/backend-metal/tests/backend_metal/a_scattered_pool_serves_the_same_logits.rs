@@ -233,13 +233,15 @@ pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
         trace,
         contract,
         container,
-        owned,
+        _owned: owned,
     }
 }
 
 /// Where a fixture's files go: a directory of its own under the temp dir,
-/// which the fixture removes when dropped (`owned`), passing or failing.
-fn fixture_dir() -> (PathBuf, Option<PathBuf>) {
+/// removed when its [`Owned`] is dropped, passing or failing -- or by the
+/// panic that cuts the fixture short before there is one (a checkpoint the
+/// disk could not hold), which otherwise left every byte written so far.
+fn fixture_dir() -> (PathBuf, Owned) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "pie-bm-pool-{}-{}",
@@ -247,23 +249,27 @@ fn fixture_dir() -> (PathBuf, Option<PathBuf>) {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("the fixture dir");
-    (dir.clone(), Some(dir))
+    (dir.clone(), Owned(Some(dir)))
+}
+
+/// A fixture's own directory, removed with it.
+pub(super) struct Owned(Option<PathBuf>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 pub(super) struct Fixture {
     pub(super) trace: Trace,
     pub(super) contract: ModelContract,
     pub(super) container: PathBuf,
-    /// The directory the fixture made for itself, removed with it.
-    owned: Option<PathBuf>,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if let Some(dir) = self.owned.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
+    /// The directory the fixture made for itself, removed with it (held,
+    /// never read).
+    _owned: Owned,
 }
 
 fn fixture(model: &str) -> Fixture {
@@ -298,7 +304,7 @@ pub(super) fn fixture_from(trace: Trace, name: &str) -> Fixture {
         trace,
         contract,
         container,
-        owned,
+        _owned: owned,
     }
 }
 
@@ -310,7 +316,7 @@ impl Fixture {
             trace,
             contract,
             container,
-            owned: None,
+            _owned: Owned(None),
         }
     }
 }
