@@ -1428,8 +1428,11 @@ mod tests {
         // A 25 MiB hold from the span's base crosses into the next unit.
         range.arena.units[3] = Some(0);
         range.arena.units[4] = Some(0);
+        let unbacked = range.unbacked_in(base, span);
+        // These handles are fake; do not release them through the driver.
+        range.arena.units.fill(None);
         assert_eq!(
-            range.unbacked_in(base, span),
+            unbacked,
             span - (UNIT - (13 << 20)) - UNIT,
             "both units it touches are backed, each counted where it lies in the span"
         );
