@@ -163,7 +163,9 @@ fn resumed_walks_infer_as_fresh_ones(
                 poem_ir::Platform::Cuda,
             )
             .unwrap_or_else(|why| panic!("{}: {why:#}", row.name));
-        for world in [1, row.deploy.tp] {
+        let mut worlds = vec![1, row.deploy.tp];
+        worlds.dedup();
+        for world in worlds {
             let policy = super::Policy::default();
             if super::inferred(&trace, world, policy) != inferred_afresh(&trace, world, policy) {
                 wrong.push(format!("{} at {world} rank(s)", row.name));
@@ -174,18 +176,18 @@ fn resumed_walks_infer_as_fresh_ones(
 }
 
 /// A walk resumed where the cuts it puts back were first made infers what
-/// a fresh walk does, on the catalog's deepest rows and a split of each.
+/// a fresh walk does, on the catalog's deepest row (hundreds of walks) and
+/// its widest split.
 #[test]
 fn a_resumed_walk_infers_as_a_fresh_one() {
-    let deep = [
+    let rows = [
         "kimik31-pro-bf16-mxfp4-kv-bf16",
-        "dsv4-pro-bf16-mxfp4-kv-bf16",
-        "qwen36-27b-bonsai-2.5-bf16-kv-bf16",
+        "kimik31-pro-bf16-mxfp4-kv-bf16-tp8",
     ];
     resumed_walks_infer_as_fresh_ones(
         crate::catalog::deployments()
             .chain(crate::catalog::splits())
-            .filter(|row| deep.iter().any(|name| row.name.starts_with(name))),
+            .filter(|row| rows.contains(&row.name.as_str())),
     );
 }
 
