@@ -48,5 +48,5 @@ and is gone.
 CUDA toolkit and CCCL headers
 -----------------------------
 
-Not carried. Every file under `shim/` is written here; none is copied from a
-CUDA toolkit or a CCCL checkout.
+Not carried. Every file under `crates/backend-cuda/shim/` is written for Pie;
+none is copied from a CUDA toolkit or a CCCL checkout.
