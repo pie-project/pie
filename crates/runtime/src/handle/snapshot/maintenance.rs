@@ -2,8 +2,8 @@
 use super::*;
 use anyhow::Context;
 
-/// The server holds this file for its boot; an offline command must own it too.
-pub(super) fn lock(root: &Path) -> anyhow::Result<std::fs::File> {
+/// Workers hold shared locks for their boots; offline operations need it exclusively.
+pub(super) fn lock(root: &Path, shared: bool) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(root)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -11,8 +11,12 @@ pub(super) fn lock(root: &Path) -> anyhow::Result<std::fs::File> {
         .read(true)
         .write(true)
         .open(root.join(".store.lock"))?;
-    file.try_lock()
-        .with_context(|| format!("snapshot store {} is in use", root.display()))?;
+    if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    }
+    .with_context(|| format!("could not lock snapshot store {}", root.display()))?;
     Ok(file)
 }
 
@@ -89,14 +93,14 @@ pub(super) fn list(root: &Path, prefix: &str) -> std::io::Result<Vec<Value>> {
 
 /// List published saved names in a tenant, without a running model.
 pub fn list_saved(root: &Path, tenant: &str, prefix: &str) -> anyhow::Result<Value> {
-    let _lock = lock(root)?;
+    let _lock = lock(root, false)?;
     let snapshots = list(&tenant_dir(root, tenant), prefix)?;
     Ok(json!({ "snapshots": snapshots }))
 }
 
 /// Delete a single published name, without a running model.
 pub fn delete_saved(root: &Path, tenant: &str, name: &str) -> anyhow::Result<()> {
-    let _lock = lock(root)?;
+    let _lock = lock(root, false)?;
     let (root, dir) = target(root, tenant, name)?;
     delete(&root, &dir)?;
     Ok(())

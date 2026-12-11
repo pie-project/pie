@@ -274,11 +274,15 @@ fn offline_names_are_scoped_and_only_the_last_link_frees_pages() -> anyhow::Resu
     assert_eq!(listed["snapshots"][1]["name"], "prefix/b");
     assert!(listed["snapshots"][0]["last_used"].is_number());
 
-    let running = maintenance::lock(root)?;
-    assert!(maintenance::list_saved(root, "tenant", "prefix/").is_err());
+    let worker = maintenance::lock(root, true)?;
+    let other_worker = maintenance::lock(root, true)?;
+    let error = maintenance::list_saved(root, "tenant", "prefix/").unwrap_err();
+    assert!(error.to_string().contains("could not lock snapshot store"));
     assert!(maintenance::delete_saved(root, "tenant", "prefix/a").is_err());
     assert!(first.exists());
-    drop(running);
+    drop(worker);
+    assert!(maintenance::delete_saved(root, "tenant", "prefix/a").is_err());
+    drop(other_worker);
 
     maintenance::delete_saved(root, "tenant", "prefix/a")?;
     assert!(!first.exists());

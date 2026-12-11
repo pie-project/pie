@@ -53,7 +53,7 @@ static STORE: crate::slot::Slot<(PathBuf, u64, Arc<std::fs::File>)> = crate::slo
 static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn configure(dir: PathBuf, budget: u64) -> anyhow::Result<()> {
-    let guard = maintenance::lock(&dir)?;
+    let guard = maintenance::lock(&dir, true)?;
     if let Err(error) = sweep(&dir) {
         tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
     }

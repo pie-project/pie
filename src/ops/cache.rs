@@ -30,26 +30,36 @@ pub enum CacheCmd {
     },
 }
 
-pub fn run(cmd: CacheCmd, json: bool) -> Result<Answer> {
+pub fn run(cmd: CacheCmd) -> Result<Answer> {
     match cmd {
         CacheCmd::List => list(),
         CacheCmd::ListSaved { tenant, prefix } => {
-            let root = crate::paths::pie_home().join("snapshots");
-            let report = runtime::list_saved(&root, &tenant, &prefix)?;
-            if json {
-                ui::emit_json(&report)?;
-            } else if let Some(snapshots) = report["snapshots"].as_array() {
-                for snapshot in snapshots {
-                    println!("{}", snapshot["name"].as_str().unwrap_or_default());
-                }
-            }
-            Ok(Answer::quiet())
+            let root = disk::saved_states_dir(&crate::paths::pie_home());
+            Ok(Answer::report(SavedNames(runtime::list_saved(
+                &root, &tenant, &prefix,
+            )?)))
         }
         CacheCmd::DeleteSaved { tenant, name } => {
-            runtime::delete_saved(&crate::paths::pie_home().join("snapshots"), &tenant, &name)?;
+            runtime::delete_saved(
+                &disk::saved_states_dir(&crate::paths::pie_home()),
+                &tenant,
+                &name,
+            )?;
             Ok(Answer::did(format!("deleted saved name {name:?}")))
         }
         CacheCmd::Clear { names, yes } => clear(names, yes),
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(transparent)]
+struct SavedNames(serde_json::Value);
+
+impl ui::Report for SavedNames {
+    fn render(&self, _: &Palette) {
+        for row in self.0["snapshots"].as_array().into_iter().flatten() {
+            println!("{}", row["name"].as_str().unwrap_or_default());
+        }
     }
 }
 

@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
 
+pub fn saved_states_dir(home: &Path) -> PathBuf {
+    home.join("snapshots")
+}
+
 pub fn engine_cache_dir(home: &Path) -> PathBuf {
     home.join("cache")
 }
