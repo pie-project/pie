@@ -9,18 +9,51 @@ pub(super) fn lock(root: &Path, shared: bool) -> anyhow::Result<std::fs::File> {
 }
 
 pub(super) fn read_manifest(dir: &Path) -> std::io::Result<Manifest> {
-    serde_json::from_slice(&std::fs::read(dir.join(MANIFEST))?).map_err(std::io::Error::other)
+    let bytes = std::fs::read(dir.join(MANIFEST))?;
+    serde_json::from_slice(&bytes)
+        .or_else(|error| {
+            // Older local saves also recorded a recurrent-state hash. They can be
+            // listed and removed without making their old layout loadable.
+            let mut value: Value = serde_json::from_slice(&bytes)?;
+            if value.get("shards").is_none()
+                && value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("state_hash"))
+                    .is_some()
+            {
+                serde_json::from_value(value)
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(std::io::Error::other)
 }
 
 /// Gives back a name; what its pages share with others stays.
-pub(super) fn delete(root: &Path, dir: &Path, manifest: Option<Manifest>) -> std::io::Result<()> {
+pub(super) fn delete(
+    root: &Path,
+    dir: &Path,
+    manifest: Option<&Manifest>,
+) -> std::io::Result<Option<(String, PathBuf)>> {
+    let owed = if let Some(shares) = manifest.and_then(|m| m.shards.as_ref()) {
+        // The id must be safe to use as the owed record’s filename.
+        Uuid::parse_str(&shares.id).map_err(std::io::Error::other)?;
+        let owed = root.join(format!("{OWED}{}", shares.id));
+        record_owed(&owed)?;
+        Some((shares.id.clone(), owed))
+    } else {
+        None
+    };
     let gone = root.join(format!("tmp-{}", Uuid::new_v4()));
     std::fs::rename(dir, &gone)?;
     std::fs::remove_dir_all(&gone)?;
-    if let Some(manifest) = manifest {
-        unlink_unread(&root.join(SHARED).join(manifest.domain), &manifest.files)?;
+    if owed.is_some() {
+        sync_dir(root)?;
     }
-    Ok(())
+    if let Some(manifest) = manifest {
+        unlink_unread(&root.join(SHARED).join(&manifest.domain), &manifest.files)?;
+    }
+    Ok(owed)
 }
 
 pub(super) fn list(root: &Path, prefix: &str) -> std::io::Result<Vec<Value>> {
@@ -74,13 +107,18 @@ pub fn delete_saved(root: &Path, tenant: &str, name: &str) -> anyhow::Result<()>
     let manifest = read_manifest(&dir)?;
     let tenant = tenant_dir(root, tenant);
     if let Some(shares) = &manifest.shards {
-        shard::drop_local_snapshot(
+        let owed = shard::drop_local_snapshot(
             &shard::local_snapshot_dir(root),
             &space(&tenant),
             &shares.id,
             &shares.digests,
+            || delete(&tenant, &dir, Some(&manifest)),
         )?;
+        if let Some((_, owed)) = owed {
+            let _ = std::fs::remove_file(owed);
+        }
+    } else {
+        delete(&tenant, &dir, Some(&manifest))?;
     }
-    delete(&tenant, &dir, Some(manifest))?;
     Ok(())
 }
