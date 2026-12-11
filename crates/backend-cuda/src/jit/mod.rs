@@ -164,6 +164,9 @@ pub fn compile_nvrtc(
     use cudarc::nvrtc::sys as nvrtc;
     use std::ffi::{CStr, CString, c_char};
 
+    if !crate::kernels_cuda::jit::nvrtc::loads() {
+        return Err("no NVRTC library loads in this process".to_owned());
+    }
     let mut major = 0i32;
     let mut minor = 0i32;
     // SAFETY: `major` and `minor` are valid stack out-pointers for `nvrtcVersion`.
@@ -458,6 +461,10 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn nvrtc_compiles_pie_layout_header_with_static_asserts() {
+        if !crate::kernels_cuda::jit::nvrtc::loads() {
+            eprintln!("skipping: no NVRTC on this machine");
+            return;
+        }
         let src = r#"
 #include "pie_layout.cuh"
 #include "device.cuh"

@@ -177,6 +177,13 @@ fn bound() -> Result<i32> {
     {
         use crate::device::rt;
 
+        // No device answering: cudarc's first call would panic where the
+        // runtime library is missing.
+        if !crate::device::present() {
+            return Err(crate::error::Fault::Unsupported(
+                "no CUDA device answers on this machine".to_owned(),
+            ));
+        }
         let mut device: i32 = 0;
         // SAFETY: a live local; the call only writes it.
         let asked = unsafe { rt::cudaGetDevice(&raw mut device) };

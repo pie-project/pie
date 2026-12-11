@@ -6,7 +6,22 @@ use cudarc::nvrtc::sys as nvrtc;
 use crate::kernels_cuda::jit::{Fault, Toolchain};
 use crate::kernels_cuda::source::Header;
 
+/// Whether this process finds an NVRTC library to load, asked once.
+/// cudarc panics on the first call into a library it cannot find, so a
+/// machine without the CUDA toolkit is told apart here, not by a call.
+pub(crate) fn loads() -> bool {
+    static LOADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: only tries to open the library by its known names.
+    *LOADS.get_or_init(|| unsafe { nvrtc::is_culib_present() })
+}
+
 pub(crate) fn version() -> Result<Toolchain, Fault> {
+    if !loads() {
+        return Err(Fault::Compile {
+            unit: "nvrtc",
+            log: "no NVRTC library loads in this process".to_owned(),
+        });
+    }
     let mut major = 0i32;
     let mut minor = 0i32;
 
