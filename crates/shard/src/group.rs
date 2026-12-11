@@ -403,15 +403,22 @@ fn resolve_from_settled(
         .iter()
         .filter(|a| !a.adapter_only)
         .collect();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while g.faults.is_empty() && waits_on_frame(&g, sp, frame, step) {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            break;
+    // The tab cannot block its only thread, which would settle the step
+    // waited on: it takes what has settled.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while g.faults.is_empty() && waits_on_frame(&g, sp, frame, step) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let settled = Arc::clone(&g.settled);
+            g = settled.wait_timeout(g, deadline - now).unwrap().0;
         }
-        let settled = Arc::clone(&g.settled);
-        g = settled.wait_timeout(g, deadline - now).unwrap().0;
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (frame, step);
     let taken: Vec<Option<engine::SettledTokens>> = attached
         .iter()
         .map(|a| g.next_tokens.remove(&a.instance))
@@ -451,6 +458,7 @@ fn resolve_from_settled(
 
 /// Whether step `step` of `frame` lacks tokens an earlier step of its frame,
 /// still in flight, may yet tell.
+#[cfg(not(target_arch = "wasm32"))]
 fn waits_on_frame(g: &GroupEvents, sp: &StepPacket, frame: FrameId, step: u32) -> bool {
     sp.step
         .attachments
