@@ -435,7 +435,7 @@ mod tests {
     async fn a_set_given_with_its_last_fold_in_flight_lands_at_the_length_the_fold_leaves()
     -> anyhow::Result<()> {
         let kept = std::env::temp_dir().join(format!("pie-snapshots-{}", uuid::Uuid::new_v4()));
-        snapshot::configure(kept.clone(), u64::MAX);
+        snapshot::configure(kept.clone(), u64::MAX)?;
         for dropped in [false, true] {
             let mut ending = ending(dropped).await?;
             let session = uuid::Uuid::new_v4().as_u128() as ClientId;
