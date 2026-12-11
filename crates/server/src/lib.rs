@@ -25,11 +25,9 @@ pub mod config;
 pub mod disk;
 pub mod embed;
 #[cfg(feature = "net")]
-pub mod serve;
+pub mod rendezvous;
 #[cfg(feature = "net")]
-pub mod shard_host;
-#[cfg(feature = "standalone")]
-pub mod standalone;
+pub mod serve;
 pub mod topology;
 pub mod tp_gate;
 pub mod translate;
@@ -46,11 +44,9 @@ mod link;
 pub use config::Config;
 pub use fabric::control::Role;
 #[cfg(feature = "net")]
-pub use link::control::ControlLink;
-#[cfg(feature = "net")]
 pub use link::reshard;
 #[cfg(feature = "net")]
-pub use serve::{WorkerHandle, run, run_with};
+pub use serve::{WorkerHandle, run, run_mesh};
 
 /// Swaps the worker policy for the one `config`'s `[runtime] worker_policy` names
 /// (a SIGHUP's reload): it loads whole or the running one goes on

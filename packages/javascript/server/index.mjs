@@ -17,7 +17,6 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import WebSocket from 'ws';
 import { PieClient, programFile } from '@pie-project/client';
 import { attachLanguages } from '@pie-project/server-web/languages';
 
@@ -86,6 +85,75 @@ async function importInstalledLanguages() {
   }
 }
 
+function inprocSocketClass(handle) {
+  return class InprocSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url) {
+      super();
+      this.url = url;
+      this.binaryType = 'blob';
+      this.readyState = InprocSocket.CONNECTING;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      this.session = null;
+      queueMicrotask(() => {
+        if (this.readyState !== InprocSocket.CONNECTING) return;
+        try {
+          this.session = handle.openSession();
+          this.readyState = InprocSocket.OPEN;
+          this.onopen?.(new Event('open'));
+          this.pump();
+        } catch (error) {
+          this.readyState = InprocSocket.CLOSED;
+          this.onerror?.(error);
+        }
+      });
+    }
+
+    send(data) {
+      if (this.readyState !== InprocSocket.OPEN) throw new Error('socket is not open');
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      try {
+        handle.sendFrame(this.session, buf);
+      } catch (error) {
+        this.onerror?.(error);
+      }
+    }
+
+    async pump() {
+      while (this.readyState === InprocSocket.OPEN) {
+        let frames;
+        try {
+          frames = await handle.recvFrames(this.session, 1000, 64);
+        } catch (error) {
+          if (this.readyState === InprocSocket.OPEN) this.onerror?.(error);
+          break;
+        }
+        if (frames.length === 0 && !handle.running) break;
+        for (const frame of frames) {
+          const data = this.binaryType === 'blob'
+            ? new Blob([frame])
+            : frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength);
+          this.onmessage?.({ data });
+        }
+      }
+    }
+
+    close() {
+      if (this.readyState === InprocSocket.CLOSED) return;
+      this.readyState = InprocSocket.CLOSED;
+      if (this.session !== null) handle.closeSession(this.session);
+      this.onclose?.(new Event('close'));
+    }
+  };
+}
+
 /** A running pie engine in this process. */
 export class Server {
   #handle;
@@ -124,14 +192,9 @@ export class Server {
     return server;
   }
 
-  /** `ws://host:port` the engine listens on. */
+  /** `pie://local` for the embedded in-process engine. */
   get url() {
     return this.#handle.url;
-  }
-
-  /** `http://host:port` — the OpenAI / Anthropic / Gemini routes live here. */
-  get httpUrl() {
-    return this.url.replace(/^ws(s?):\/\//, 'http$1://');
   }
 
   /** True until `shutdown()` resolves. */
@@ -154,9 +217,11 @@ export class Server {
     return handle.install(Buffer.from(await bytesOf(source)), file);
   }
 
-  /** A `PieClient` connected to this engine (over Node's `ws`, which can send the identity header). Closed by `shutdown()`. */
+  /** A `PieClient` connected in-process to this engine. Closed by `shutdown()`. */
   async connect({ identity = 'default/node' } = {}) {
-    const client = new PieClient(this.#alive().url, { WebSocket, identity });
+    const handle = this.#alive();
+    const Socket = inprocSocketClass(handle);
+    const client = new PieClient(handle.url, { WebSocket: Socket, identity });
     await client.connect();
     this.#clients.push(client);
     return client;

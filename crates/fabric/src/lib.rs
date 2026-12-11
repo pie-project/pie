@@ -9,10 +9,7 @@
 //!   RPC (`GatewayInbound`, `WorkerControl`, `TwoWayMessage`).
 //! - [`peer`]: Direct Worker <-> Worker / Shard <-> Pool P/D metadata & hybrid state
 //!   handshake (`Peer`, `Hello`, `Prefill`, `Pages`).
-//! - [`topology`]: Distributed vs single-node topology mode parsing & validation.
 
 pub mod control;
 pub mod gateway;
 pub mod peer;
-#[cfg(feature = "client")]
-pub mod topology;

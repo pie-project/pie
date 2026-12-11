@@ -15,10 +15,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use fabric::control::{
-    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Key, Neighbors, ProcessEvent, RoutingTable,
-    StateReport, WorkerInfo, WorkerStatus,
+    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Key, Neighbors, PoolInfo, PoolOrders,
+    ProcessEvent, RoutingTable, StateReport, WorkerInfo, WorkerStatus,
 };
-use ids::{GatewayId, MemberId, WorkerId};
+use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
 use actor::{Actor, ActorConfig, Command};
 use topology::{Topology, empty_routing, project};
@@ -155,8 +155,18 @@ impl ControllerHandle {
         rx.await.expect("controller actor stopped")
     }
 
+    pub async fn register_pool(&self, info: PoolInfo) -> PoolId {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.cmd.send(Command::RegisterPool { info, reply }).await;
+        rx.await.expect("controller actor stopped")
+    }
+
     pub async fn deregister_worker(&self, id: WorkerId) {
         let _ = self.cmd.send(Command::DeregisterWorker { id }).await;
+    }
+
+    pub async fn deregister_pool(&self, id: PoolId) {
+        let _ = self.cmd.send(Command::DeregisterPool { id }).await;
     }
 
     pub async fn heartbeat(&self, id: MemberId) -> Ack {
@@ -267,6 +277,32 @@ impl ControllerHandle {
         since: u64,
     ) -> GatewayDecisions {
         let mut rx = self.decisions_watch(gateway);
+        loop {
+            if rx.borrow().epoch > since {
+                return rx.borrow().clone();
+            }
+            match tokio::time::timeout(T_HANG, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return rx.borrow().clone(),
+            }
+        }
+    }
+
+    pub fn pool_orders_watch(&self, pool: PoolId) -> watch::Receiver<PoolOrders> {
+        match self.cluster.lock().unwrap().as_ref() {
+            Some(host) => host.pool_orders(pool),
+            None => {
+                watch::channel(PoolOrders {
+                    epoch: 1,
+                    replicate: Vec::new(),
+                })
+                .1
+            }
+        }
+    }
+
+    pub(crate) async fn watch_pool_poll(&self, pool: PoolId, since: u64) -> PoolOrders {
+        let mut rx = self.pool_orders_watch(pool);
         loop {
             if rx.borrow().epoch > since {
                 return rx.borrow().clone();
@@ -395,6 +431,7 @@ pub fn embed(config: Config) -> ControllerHandle {
         directory_dirty.clone(),
         directory_tx,
         gateway_rx.clone(),
+        worker_rx.clone(),
         shutdown.clone(),
     ));
 
@@ -446,19 +483,32 @@ fn start_cluster(
 }
 
 /// Publishes the directory whenever a report changed it, at most every
-/// [`DIRECTORY_EVERY`]; and forgets what a worker held once the controller
-/// lets it go. Pools are not the controller's: their gateway forgets them.
+/// [`DIRECTORY_EVERY`]; and forgets what a runtime worker or pool held once the
+/// controller lets it go.
 async fn publish_directory(
     directory: directory::Directory,
     dirty: Arc<std::sync::atomic::AtomicBool>,
     tx: watch::Sender<DirectoryView>,
     mut routing: watch::Receiver<RoutingTable>,
+    mut topology: watch::Receiver<Topology>,
     shutdown: CancellationToken,
 ) {
     use std::sync::atomic::Ordering;
     let mut epoch = 0u64;
     let mut known: std::collections::HashSet<WorkerId> = std::collections::HashSet::new();
     let mut timer = tokio::time::interval(DIRECTORY_EVERY);
+    let reconcile = |known: &mut std::collections::HashSet<WorkerId>,
+                     routing: &RoutingTable,
+                     topology: &Topology| {
+        let mut now: std::collections::HashSet<WorkerId> =
+            routing.workers.iter().map(|w| w.id).collect();
+        now.extend(topology.pools.iter().map(|p| WorkerId(p.id.0)));
+        for gone in known.difference(&now) {
+            directory.forget(*gone);
+            dirty.store(true, Ordering::Release);
+        }
+        *known = now;
+    };
     loop {
         tokio::select! {
             _ = timer.tick() => {}
@@ -466,13 +516,17 @@ async fn publish_directory(
                 if changed.is_err() {
                     return;
                 }
-                let now: std::collections::HashSet<WorkerId> =
-                    routing.borrow().workers.iter().map(|w| w.id).collect();
-                for gone in known.difference(&now) {
-                    directory.forget(*gone);
-                    dirty.store(true, Ordering::Release);
+                let r = routing.borrow().clone();
+                let t = topology.borrow().clone();
+                reconcile(&mut known, &r, &t);
+            }
+            changed = topology.changed() => {
+                if changed.is_err() {
+                    return;
                 }
-                known = now;
+                let r = routing.borrow().clone();
+                let t = topology.borrow().clone();
+                reconcile(&mut known, &r, &t);
             }
             _ = shutdown.cancelled() => return,
         }

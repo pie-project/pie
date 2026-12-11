@@ -1,35 +1,10 @@
-//! Hardware gate: uneven pipeline parallelism, non-uniform `TP x PP`, and the
-//! flexible PP / TP fabrics, through the real server wiring on one GPU:
-//! `pie shard` processes for every rank but the first, and `pie serve
-//! --pp-shards ...` (or `--topology cluster.toml`) as stage 0's rank 0.
+//! Hardware gate: uneven pipeline parallelism (auto-weighted from per-device
+//! VRAM budgets), `TP x PP`, and pull-rendezvous shard fault recovery on one GPU:
+//! `pie serve --join` processes for every rank except the leader, and
+//! `pie serve --pp P [--tp T] --rendezvous` as stage 0's rank 0, connected to
+//! an external `pie-controller` and `pie-gateway`.
 //!
-//! Every case is checked against a 1-rank `pie serve` of the same checkpoint
-//! by teacher-forced prompt logprobs over HTTP (`/v1/completions`,
-//! `prompt_logprobs = 20`, 33 positions over three short prompts):
-//! - PP alone (uneven `--pp-cuts`, `--pp-weights`, PP=2 under `--pp-topology
-//!   full-mesh` and `ring`) moves activations, not arithmetic: every listed
-//!   logprob equals the 1-rank one bit for bit.
-//! - A mesh with a TP stage (`--pp-tp 1,2`) splits the stage's sums: its
-//!   relative RMS error per position is held to the calibrated TP bound,
-//!   `max(1.5 x the 1-rank benign baseline, 0.020 mean / 0.035 max)`, with the
-//!   top-1 token agreeing at `>= 30 of 33` positions. The baseline is a 1-rank
-//!   serve under a benign kernel-profile nudge, measured in the same test where
-//!   the backend has one (CUDA flips `elemwise.rows_vec`, ROCm nudges dense
-//!   batch thresholds, Metal nudges tile/sdpa).
-//! - Same-node CUDA/ROCm `star` meshes run both `PpEdge` and `OverlayFeedback`
-//!   on device GPU IPC and must report `host_syncs = 0` on every shard.
-//! - The same TP x PP mesh under `full-mesh`, `ring` and a multi-trunk
-//!   `cluster.toml` answers exactly what it answers under `star`: a fabric
-//!   carries bytes, it does not round them.
-//!
-//! And SIGKILL of one shard of a `TP x PP` mesh mid-decode answers the
-//! in-flight request with a structured error, never a hang.
-//!
-//! Backends: CUDA and ROCm (`--engine cuda` on `cuda:0`, the Qwen3-0.6B
-//! `.cuda.zt`), Metal (`--engine metal`, the `.metal.zt`). Each process is
-//! budgeted `dev_gib` of the one device.
-//!
-//! Run: `cargo test --release --features rocm --test pp_topology_serve_gate -- --nocapture --test-threads=1`
+//! Run: `cargo test --release --features metal --test pp_topology_serve_gate -- --nocapture --test-threads=1`
 
 #![cfg(all(any(feature = "cuda", feature = "rocm", feature = "metal"), unix))]
 
@@ -42,12 +17,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{
-    ProcessGuard, free_loopback_addr, pie_bin, post_chat_completion, post_chat_raw,
-    probe_profile_dump, spawn_shard, write_user_profile_override,
+    ProcessGuard, TestCluster, free_loopback_addr, pie_bin, post_chat_completion, post_chat_raw,
+    probe_profile_dump, spawn_join_follower, write_user_profile_override,
 };
 use server::tp_gate::{RelRmseStats, assert_tp_metrics_within_bounds};
 
-/// Short prompts whose positions together give the 33 teacher-forced ones.
 const PROMPTS: [&str; 3] = [
     "In a distributed inference engine, tensor parallelism splits each linear layer",
     "Every rank exchanges partial sums through an all-reduce before the next layer runs",
@@ -57,20 +31,12 @@ const POSITIONS: usize = 33;
 const MIN_ARGMAX_AGREE: usize = 30;
 const TOKEN: &str = "pp-topology-serve-gate-secret";
 
-/// One backend's way of serving the gate.
 struct Backend {
     label: &'static str,
     engine: &'static str,
     device: Option<&'static str>,
-    /// Each process's share of the one device.
     dev_gib: u64,
-    /// Builds a kernel-profile override that rounds differently without being
-    /// wrong (given the dumped default profile) for the 1-rank baseline the TP
-    /// bound scales; `None` takes the floors.
     nudge: Option<fn(&str) -> String>,
-    /// True when same-node star meshes run over device-resident GPU IPC
-    /// (`CudaIpc` / `HipIpc`) with GPU-resident `OverlayFeedback` and must
-    /// report `host_syncs = 0` on every shard.
     device_ipc_zero_host_sync: bool,
 }
 
@@ -101,9 +67,6 @@ const BACKEND: Backend = Backend {
     device_ipc_zero_host_sync: true,
 };
 
-/// ROCm serves as `cuda` over HIP, on `cuda:0`. Every process on the one
-/// card charges its context, hipBLASLt workspace and graph bodies against
-/// what is left of it, so each is budgeted 24 GiB of the MI300X's 192.
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 const BACKEND: Backend = Backend {
     label: "ROCm",
@@ -145,8 +108,6 @@ fn resolve_zt() -> Option<PathBuf> {
     common::resolve_cuda_zt()
 }
 
-/// The gate's cases share the one device: one at a time, whatever the
-/// harness's thread count.
 #[allow(
     clippy::disallowed_methods,
     reason = "the lock guards no state, so a case that panicked holding it left none half-written"
@@ -168,8 +129,6 @@ fn http() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// One position of `prompt_logprobs`: every listed token's logprob (the
-/// prompt token and the top-k) and the top-1 token.
 #[derive(Debug, Clone, PartialEq)]
 struct Position {
     logprobs: BTreeMap<u64, f64>,
@@ -236,9 +195,6 @@ fn prompt_logprobs_of(addr: SocketAddr, prompt: &str) -> Vec<Position> {
         .collect()
 }
 
-/// Per position, every token both runs list: the relative RMS error of
-/// their logprobs, the positions whose top-1 agrees, and the largest
-/// `|dlogprob|`.
 fn compare(
     label: &str,
     reference: &[Position],
@@ -275,7 +231,6 @@ fn compare(
     (stats, agree, max_d)
 }
 
-/// Bit for bit: the same tokens listed at every position, the same logprobs.
 fn assert_exact(label: &str, reference: &[Position], candidate: &[Position]) {
     let (stats, agree, max_d) = compare(label, reference, candidate);
     eprintln!(
@@ -297,8 +252,8 @@ fn assert_exact(label: &str, reference: &[Position], candidate: &[Position]) {
     );
 }
 
-fn serve_cmd(zt: &Path, home: &Path, listen: SocketAddr) -> Command {
-    let budget = (BACKEND.dev_gib << 30).to_string();
+fn serve_cmd(zt: &Path, home: &Path, controller: SocketAddr, budget_bytes: u64) -> Command {
+    let budget = budget_bytes.to_string();
     let mut cmd = Command::new(pie_bin());
     cmd.args([
         "serve",
@@ -306,18 +261,14 @@ fn serve_cmd(zt: &Path, home: &Path, listen: SocketAddr) -> Command {
         "--engine",
         BACKEND.engine,
         "--no-measure",
-        "--listen",
-        &listen.to_string(),
+        "--controller",
+        &controller.to_string(),
         "--budget-device",
         &budget,
-        // The gate's prompts are short: a declared context of Qwen3's 40960
-        // would leave a shard of the shared device no room for its working set.
         "--max-context",
         "2048",
     ])
     .env("PIE_HOME", home);
-    // Metal's device memory is the host's: it has no host kv tier and refuses
-    // a `budget_host`; the discrete-GPU backends take a small one.
     if BACKEND.engine != "metal" {
         cmd.args(["--budget-host", "268435456"]);
     }
@@ -328,19 +279,18 @@ fn serve_cmd(zt: &Path, home: &Path, listen: SocketAddr) -> Command {
 }
 
 fn one_rank(zt: &Path, home: &Path, what: &str) -> Vec<Position> {
-    let addr = free_loopback_addr();
+    let cluster = TestCluster::start();
     let mut serve = ProcessGuard::spawn_and_wait(
-        &mut serve_cmd(zt, home, addr),
-        "Server ready",
+        &mut serve_cmd(zt, home, cluster.controller_addr, BACKEND.dev_gib << 30),
+        "Cluster runtime ready",
         format!("{} {what}", BACKEND.label),
         Duration::from_secs(600),
     );
-    let lp = prompt_logprobs(addr);
+    let lp = prompt_logprobs(cluster.gateway_http_addr);
     serve.stop_graceful(Duration::from_secs(15));
     lp
 }
 
-/// The 1-rank reference, and the benign baseline where the backend has one.
 fn reference(zt: &Path, tmp: &Path) -> (Vec<Position>, Option<RelRmseStats>) {
     let reference = one_rank(zt, &tmp.join("one-home"), "1-rank pie serve");
     let baseline = BACKEND.nudge.and_then(|make_nudge| {
@@ -354,8 +304,8 @@ fn reference(zt: &Path, tmp: &Path) -> (Vec<Position>, Option<RelRmseStats>) {
     (reference, baseline)
 }
 
-/// A mesh being served: `pie serve` and every `pie shard` it drives.
 struct Mesh {
+    _cluster: TestCluster,
     serve: ProcessGuard,
     shards: Vec<ProcessGuard>,
     addr: SocketAddr,
@@ -376,32 +326,11 @@ impl Mesh {
     }
 }
 
-/// Strips ANSI SGR escape sequences (`\x1b[...m`) emitted by `tracing`.
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.as_str().starts_with('[') {
-            let _ = chars.next();
-            for ch in chars.by_ref() {
-                if ch.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Parses `"shard serving live tallies"` lines emitted at graceful shutdown and
-/// verifies every shard (`0..expected_shards`) reported `host_syncs=0`.
 fn assert_zero_host_syncs(label: &str, logs: &str, expected_shards: usize) {
     if !BACKEND.device_ipc_zero_host_sync {
         return;
     }
-    let clean = strip_ansi(logs);
+    let clean = common::strip_ansi(logs);
     let mut seen: BTreeMap<u32, (u64, u64, u64)> = BTreeMap::new();
     for line in clean.lines() {
         if !line.contains("shard serving live tallies") {
@@ -444,56 +373,60 @@ fn token_file(tmp: &Path) -> PathBuf {
     path
 }
 
-/// `tp[s]` ranks a stage: stage 0's rank 0 is `pie serve` itself (`local`),
-/// every other rank a `pie shard` on the same device. `extra` are the flags
-/// the case states (`--pp-cuts`, `--pp-weights`, `--pp-tp`, `--pp-topology`).
-fn spawn_mesh(zt: &Path, tmp: &Path, tag: &str, tp: &[usize], extra: &[&str]) -> Mesh {
+fn spawn_mesh(zt: &Path, tmp: &Path, tag: &str, pp: u32, tp: u32, member_budgets: &[u64]) -> Mesh {
+    let cluster = TestCluster::start();
+    let rdv_addr = free_loopback_addr();
     let token = token_file(tmp);
-    let mut shards = Vec::new();
-    let mut stages = Vec::new();
-    for (s, &width) in tp.iter().enumerate() {
-        let mut ranks = Vec::new();
-        for r in 0..width {
-            if s == 0 && r == 0 {
-                ranks.push("local".to_string());
-                continue;
-            }
-            let (guard, addr) = spawn_shard(
-                &tmp.join(format!("{tag}-shard-{s}-{r}")),
-                &token,
-                BACKEND.engine,
-                BACKEND.device,
-                Some(zt),
-                &format!("{} {tag} stage {s} rank {r} pie shard", BACKEND.label),
-            );
-            shards.push(guard);
-            ranks.push(addr.to_string());
-        }
-        stages.push(ranks.join("+"));
+    let total = (pp * tp) as usize;
+    let default_budget = BACKEND.dev_gib << 30;
+    let leader_budget = member_budgets.first().copied().unwrap_or(default_budget);
+
+    let mut shards = Vec::with_capacity(total.saturating_sub(1));
+    for idx in 1..total {
+        let fb = member_budgets.get(idx).copied().unwrap_or(default_budget);
+        shards.push(spawn_join_follower(
+            &tmp.join(format!("{tag}-shard-{idx}")),
+            &rdv_addr.to_string(),
+            Some(&token),
+            BACKEND.engine,
+            BACKEND.device,
+            Some(zt),
+            Some(fb),
+            &format!("{} {tag} follower {idx} pie serve --join", BACKEND.label),
+        ));
     }
-    let addr = free_loopback_addr();
-    let mut cmd = serve_cmd(zt, &tmp.join(format!("{tag}-serve-home")), addr);
+
+    let mut cmd = serve_cmd(
+        zt,
+        &tmp.join(format!("{tag}-serve-home")),
+        cluster.controller_addr,
+        leader_budget,
+    );
     cmd.args([
-        "--pp-shards",
-        &stages.join(","),
+        "--pp",
+        &pp.to_string(),
+        "--tp",
+        &tp.to_string(),
+        "--rendezvous",
+        &rdv_addr.to_string(),
         "--auth-token-file",
         &token.display().to_string(),
-    ])
-    .args(extra);
+    ]);
     let serve = ProcessGuard::spawn_and_wait(
         &mut cmd,
-        "Server ready",
-        format!("{} {tag} pie serve", BACKEND.label),
+        "Cluster runtime ready",
+        format!("{} {tag} pie serve --rendezvous", BACKEND.label),
         Duration::from_secs(600),
     );
+    let addr = cluster.gateway_http_addr;
     Mesh {
+        _cluster: cluster,
         serve,
         shards,
         addr,
     }
 }
 
-/// The mesh's prompt logprobs and one greedy chat through it, then down.
 fn serve_and_score_with_logs(mesh: Mesh, tag: &str) -> (Vec<Position>, String) {
     let lp = prompt_logprobs(mesh.addr);
     let (toks, text) = post_chat_completion(
@@ -517,10 +450,6 @@ fn serve_and_score_with_logs(mesh: Mesh, tag: &str) -> (Vec<Position>, String) {
     (lp, logs)
 }
 
-fn serve_and_score(mesh: Mesh, tag: &str) -> Vec<Position> {
-    serve_and_score_with_logs(mesh, tag).0
-}
-
 fn skip(case: &str) -> Option<PathBuf> {
     let zt = resolve_zt();
     if zt.is_none() {
@@ -529,9 +458,9 @@ fn skip(case: &str) -> Option<PathBuf> {
     zt
 }
 
-/// Uneven PP=3 by explicit cuts and by capacity weights: bit-exact.
+/// Uneven PP=3 via auto-probed VRAM weights (`NodeFacts.usable_device_bytes` 1:2:1): bit-exact.
 #[test]
-fn uneven_pp3_by_cuts_and_by_weights_answers_one_rank_bit_for_bit() {
+fn uneven_pp3_by_auto_vram_weights_answers_one_rank_bit_for_bit() {
     let _alone = alone();
     let Some(zt) = skip("uneven PP=3") else {
         return;
@@ -539,208 +468,59 @@ fn uneven_pp3_by_cuts_and_by_weights_answers_one_rank_bit_for_bit() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let reference = one_rank(&zt, &tmp.path().join("one-home"), "1-rank pie serve");
 
-    let cuts = spawn_mesh(
-        &zt,
-        tmp.path(),
-        "pp3-cuts",
-        &[1, 1, 1],
-        &["--pp-cuts", "0:6,6:20,20:28"],
-    );
-    assert_exact(
-        "PP=3 --pp-cuts 0:6,6:20,20:28",
-        &reference,
-        &serve_and_score(cuts, "pp3-cuts"),
-    );
-
-    let weights = spawn_mesh(
-        &zt,
-        tmp.path(),
-        "pp3-weights",
-        &[1, 1, 1],
-        &["--pp-weights", "1,2,1"],
-    );
-    assert_exact(
-        "PP=3 --pp-weights 1,2,1",
-        &reference,
-        &serve_and_score(weights, "pp3-weights"),
-    );
+    let b = BACKEND.dev_gib << 30;
+    let weights = spawn_mesh(&zt, tmp.path(), "pp3-auto-weights", 3, 1, &[b, 2 * b, b]);
+    let (got, logs) = serve_and_score_with_logs(weights, "pp3-auto-weights");
+    assert_zero_host_syncs("PP=3 auto-VRAM weights", &logs, 3);
+    assert_exact("PP=3 auto-VRAM weights (1:2:1)", &reference, &got);
 }
 
-/// PP=2 under the direct fabrics: bit-exact, as under the star.
+/// PP=2 over pull-rendezvous: bit-exact vs 1-rank and zero host syncs on GPU IPC.
 #[test]
-fn pp2_under_full_mesh_and_ring_answers_one_rank_bit_for_bit() {
+fn pp2_pull_rendezvous_answers_one_rank_bit_for_bit() {
     let _alone = alone();
-    let Some(zt) = skip("PP=2 fabrics") else {
+    let Some(zt) = skip("PP=2 pull-rendezvous") else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
     let reference = one_rank(&zt, &tmp.path().join("one-home"), "1-rank pie serve");
-    for fabric in ["star", "full-mesh", "ring"] {
-        let tag = format!("pp2-{fabric}");
-        let mesh = spawn_mesh(&zt, tmp.path(), &tag, &[1, 1], &["--pp-topology", fabric]);
-        assert_exact(
-            &format!("PP=2 --pp-topology {fabric}"),
-            &reference,
-            &serve_and_score(mesh, &tag),
-        );
-    }
+    let mesh = spawn_mesh(&zt, tmp.path(), "pp2-rdv", 2, 1, &[]);
+    let (got, logs) = serve_and_score_with_logs(mesh, "pp2-rdv");
+    assert_zero_host_syncs("PP=2 pull-rendezvous", &logs, 2);
+    assert_exact("PP=2 pull-rendezvous", &reference, &got);
 }
 
-/// `--pp-tp 1,2` under the star within the calibrated TP bound; under
-/// `full-mesh`, `ring` and a multi-trunk `cluster.toml`, exactly the star's.
+/// `PP=2 x TP=2` over pull-rendezvous holds calibrated TP bounds with `host_syncs = 0`.
 #[test]
-fn tp_x_pp_1_2_holds_the_tp_bound_and_every_fabric_answers_the_star() {
+fn tp2_x_pp2_holds_the_tp_bound_with_zero_host_syncs() {
     let _alone = alone();
-    let Some(zt) = skip("TP x PP 1,2") else {
+    let Some(zt) = skip("TP=2 x PP=2") else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
     let (reference, baseline) = reference(&zt, tmp.path());
 
-    let (star, star_logs) = serve_and_score_with_logs(
-        spawn_mesh(
-            &zt,
-            tmp.path(),
-            "tpxpp-star",
-            &[1, 2],
-            &["--pp-tp", "1,2", "--pp-topology", "star"],
-        ),
-        "tpxpp-star",
-    );
-    assert_zero_host_syncs("TP x PP 1,2 (star)", &star_logs, 3);
-    let (stats, agree, max_d) = compare("TP x PP 1,2", &reference, &star);
+    let (got, logs) =
+        serve_and_score_with_logs(spawn_mesh(&zt, tmp.path(), "tp2xpp2", 2, 2, &[]), "tp2xpp2");
+    assert_zero_host_syncs("TP=2 x PP=2", &logs, 4);
+    let (stats, agree, max_d) = compare("TP=2 x PP=2", &reference, &got);
     eprintln!(
-        "{} TP x PP 1,2 (star) vs 1 rank: max |dlogprob|={max_d:.3e}",
+        "{} TP=2 x PP=2 vs 1 rank: max |dlogprob|={max_d:.3e}",
         BACKEND.label
     );
     assert_tp_metrics_within_bounds(
-        &format!("{} TP x PP --pp-tp 1,2", BACKEND.label),
+        &format!("{} TP=2 x PP=2", BACKEND.label),
         stats,
         agree,
         POSITIONS,
         MIN_ARGMAX_AGREE,
         baseline,
     );
-
-    for fabric in ["full-mesh", "ring"] {
-        let tag = format!("tpxpp-{fabric}");
-        let mesh = spawn_mesh(
-            &zt,
-            tmp.path(),
-            &tag,
-            &[1, 2],
-            &["--pp-tp", "1,2", "--pp-topology", fabric],
-        );
-        assert_exact(
-            &format!("TP x PP 1,2 --pp-topology {fabric} vs star"),
-            &star,
-            &serve_and_score(mesh, &tag),
-        );
-    }
-
-    let topo = spawn_cluster_toml(&zt, tmp.path());
-    assert_exact(
-        "TP x PP 1,2 --topology cluster.toml (2-trunk bridge) vs star",
-        &star,
-        &serve_and_score(topo, "tpxpp-toml"),
-    );
 }
 
-/// A node's data-port base: the topology opens P2P listeners at `base + 0..16`,
-/// so the whole block must be free and clear of the ephemeral range that
-/// `free_loopback_addr` (shard control ports) draws from, or a P2P dial can
-/// land on another shard's TLS listener.
-fn free_port_block() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let seed = (std::process::id() % 512) as u16;
-    loop {
-        let k = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base = 20_000 + ((seed + k * 7) % 1_200) * 16;
-        let free = (base..base + 16).all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok());
-        if free {
-            return base;
-        }
-    }
-}
-
-/// The `TP x PP 1,2` mesh of `--topology cluster.toml`: stage 0 is `pie
-/// serve` (`m1`), stage 1 two shards (`m2`, `m3`) on a full mesh, and the
-/// PP bridge `m1`-`m2` a two-trunk bundle over loopback.
-fn spawn_cluster_toml(zt: &Path, tmp: &Path) -> Mesh {
-    let token = token_file(tmp);
-    let mut shards = Vec::new();
-    let mut nodes = String::new();
-    for name in ["m2", "m3"] {
-        let comm_port = free_port_block();
-        let home = tmp.join(format!("toml-shard-{name}"));
-        std::fs::create_dir_all(&home).expect("mkdir shard home");
-        let addr = free_loopback_addr();
-        let mut cmd = Command::new(pie_bin());
-        cmd.args([
-            "shard",
-            "--listen",
-            &addr.to_string(),
-            "--auth-token-file",
-            &token.display().to_string(),
-            "--engine",
-            BACKEND.engine,
-            "--checkpoint",
-            &zt.display().to_string(),
-            "--comm-port",
-            &comm_port.to_string(),
-        ])
-        .env("PIE_HOME", &home);
-        if let Some(dev) = BACKEND.device {
-            cmd.args(["--device", dev]);
-        }
-        shards.push(ProcessGuard::spawn_and_wait(
-            &mut cmd,
-            "Shard ready at tls://",
-            format!("{} cluster.toml {name} pie shard", BACKEND.label),
-            Duration::from_secs(60),
-        ));
-        nodes.push_str(&format!(
-            "[nodes.{name}]\nshard = \"{addr}\"\ndata_port = {comm_port}\nlisten_ip = \"127.0.0.1\"\n"
-        ));
-    }
-    let m1_port = free_port_block();
-    let toml = format!(
-        "[nodes.m1]\nshard = \"local\"\ndata_port = {m1_port}\nlisten_ip = \"127.0.0.1\"\n{nodes}\n\
-         [[links]]\na = \"m1\"\nb = \"m2\"\na_addr = \"127.0.0.1\"\nb_addr = \"127.0.0.1\"\nweight = 1\n\n\
-         [[links]]\na = \"m1\"\nb = \"m2\"\na_addr = \"127.0.0.1\"\nb_addr = \"127.0.0.1\"\nweight = 2\n\n\
-         [[links]]\na = \"m2\"\nb = \"m3\"\na_addr = \"127.0.0.1\"\nb_addr = \"127.0.0.1\"\n\n\
-         [[links]]\na = \"m1\"\nb = \"m3\"\na_addr = \"127.0.0.1\"\nb_addr = \"127.0.0.1\"\n\n\
-         [[stages]]\nmembers = [\"m1\"]\n\n\
-         [[stages]]\nmembers = [\"m2\", \"m3\"]\ntp_topology = \"full_mesh\"\n"
-    );
-    let path = tmp.join("cluster.toml");
-    std::fs::write(&path, &toml).expect("write cluster.toml");
-    eprintln!("{} cluster.toml:\n{toml}", BACKEND.label);
-    let addr = free_loopback_addr();
-    let mut cmd = serve_cmd(zt, &tmp.join("toml-serve-home"), addr);
-    cmd.args([
-        "--topology",
-        &path.display().to_string(),
-        "--auth-token-file",
-        &token.display().to_string(),
-    ]);
-    let serve = ProcessGuard::spawn_and_wait(
-        &mut cmd,
-        "Server ready",
-        format!("{} cluster.toml pie serve", BACKEND.label),
-        Duration::from_secs(600),
-    );
-    Mesh {
-        serve,
-        shards,
-        addr,
-    }
-}
-
-/// SIGKILL of stage 1's rank 1 of a `TP x PP 1,2` mesh mid-decode: the
-/// in-flight request is answered with a structured error well inside the
-/// client's bound, never left hanging.
+/// SIGKILL of a follower shard in a `TP x PP` mesh mid-decode answers the
+/// in-flight request with a structured error well inside the client's bound,
+/// and the leader exits non-zero within `DRAIN_GRACE`.
 #[test]
 fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
     let _alone = alone();
@@ -748,7 +528,7 @@ fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut mesh = spawn_mesh(&zt, tmp.path(), "kill", &[1, 2], &["--pp-tp", "1,2"]);
+    let mut mesh = spawn_mesh(&zt, tmp.path(), "kill", 2, 2, &[]);
     let addr = mesh.addr;
     let bound = Duration::from_secs(120);
     let started = Instant::now();
@@ -766,7 +546,7 @@ fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
     let result = request.join().expect("client thread");
     let answered_in = started.elapsed().saturating_sub(killed_at);
     eprintln!(
-        "{} TP x PP stage 1 rank 1 killed at {killed_at:?}; request answered {answered_in:?} later: {result:?}",
+        "{} TP=2 x PP=2 follower killed at {killed_at:?}; request answered {answered_in:?} later: {result:?}",
         BACKEND.label
     );
     match result {
@@ -781,8 +561,6 @@ fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
             mesh.serve.logs_raw()
         ),
     }
-    // A fatal shard fault ends the coordinator non-zero once its error frames
-    // are flushed, within the drain grace, for a supervisor to warm-restart it.
     let within = server::DRAIN_GRACE + Duration::from_secs(10);
     let status = mesh.serve.wait_exit(within);
     eprintln!(
@@ -790,8 +568,6 @@ fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
         BACKEND.label
     );
     match status {
-        // Exited, not killed: a signal (a write to the dead rank's socket
-        // under SIGPIPE's default) skips the error frames' flush.
         Some(status) => assert!(
             status.code().is_some_and(|code| code != 0),
             "pie serve did not exit non-zero by itself after a fatal shard fault \

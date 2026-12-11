@@ -107,7 +107,7 @@ pub struct Client {
 
 #[derive(Debug)]
 struct ClientInner {
-    ws_writer_tx: UnboundedSender<Message>,
+    ws_writer_tx: UnboundedSender<Vec<u8>>,
     corr_id_pool: IdPool<CorrId>,
     pending_requests: DashMap<CorrId, oneshot::Sender<(bool, String)>>,
     process_events: StdMutex<HashMap<String, ProcessEventRoute>>,
@@ -207,7 +207,7 @@ impl Client {
         >,
     ) -> Client {
         let (mut ws_write, mut ws_read) = ws_stream.split();
-        let (ws_writer_tx, mut ws_writer_rx) = unbounded_channel();
+        let (ws_writer_tx, mut ws_writer_rx) = unbounded_channel::<Vec<u8>>();
 
         let inner = Arc::new(ClientInner {
             ws_writer_tx: ws_writer_tx.clone(),
@@ -218,8 +218,12 @@ impl Client {
         });
 
         let writer_handle = task::spawn(async move {
-            while let Some(msg) = ws_writer_rx.recv().await {
-                if ws_write.send(msg).await.is_err() {
+            while let Some(bin) = ws_writer_rx.recv().await {
+                if ws_write
+                    .send(Message::Binary(Bytes::from(bin)))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -242,6 +246,44 @@ impl Client {
             handle_server_termination(&reader_inner).await;
         });
 
+        Client {
+            inner,
+            reader_handle,
+            writer_handle,
+            next_handle: AtomicU64::new(1),
+        }
+    }
+
+    /// Connects directly over raw MessagePack frame channels (used by in-process
+    /// callers such as `pie run` without opening any network socket).
+    pub fn from_channels(
+        outbound_tx: UnboundedSender<Vec<u8>>,
+        mut inbound_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> Client {
+        let (ws_writer_tx, mut ws_writer_rx) = unbounded_channel::<Vec<u8>>();
+        let inner = Arc::new(ClientInner {
+            ws_writer_tx,
+            corr_id_pool: IdPool::new(CorrId::MAX),
+            pending_requests: DashMap::new(),
+            process_events: StdMutex::new(HashMap::new()),
+            pending_downloads: DashMap::new(),
+        });
+        let writer_handle = task::spawn(async move {
+            while let Some(bin) = ws_writer_rx.recv().await {
+                if outbound_tx.send(bin).is_err() {
+                    break;
+                }
+            }
+        });
+        let reader_inner = Arc::clone(&inner);
+        let reader_handle = task::spawn(async move {
+            while let Some(bin) = inbound_rx.recv().await {
+                if let Ok(server_msg) = decode::from_slice::<ServerMessage>(&bin) {
+                    handle_server_message(server_msg, &reader_inner).await;
+                }
+            }
+            handle_server_termination(&reader_inner).await;
+        });
         Client {
             inner,
             reader_handle,
@@ -708,9 +750,7 @@ impl Client {
 impl ClientInner {
     fn send(&self, msg: &ClientMessage) -> Result<()> {
         let bin = encode::to_vec_named(msg).map_err(Error::Encode)?;
-        self.ws_writer_tx
-            .send(Message::Binary(Bytes::from(bin)))
-            .map_err(|_| Error::Disconnected)
+        self.ws_writer_tx.send(bin).map_err(|_| Error::Disconnected)
     }
 }
 

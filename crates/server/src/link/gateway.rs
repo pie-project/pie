@@ -6,7 +6,7 @@ use client::{ClientMessage, ServerMessage};
 use fabric::control::GatewayEndpoint;
 use fabric::gateway::{
     Accepted, Control, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Priority, Request, Tokens,
-    WorkerControl, WorkerControlServerChannel, connect_gateway_link, dispatch_codec,
+    WorkerControl, connect_gateway_link, dispatch_codec,
 };
 use futures::StreamExt;
 use ids::{ReqId, SessionId, TenantId, WorkerId};
@@ -54,7 +54,7 @@ pub async fn connect_gateway(addr: &str, worker_id: WorkerId) -> Result<GatewayL
         {
             let _ = path;
             anyhow::bail!(
-                "{addr}: a `unix://` gateway address is distributed serving, which needs a unix-domain socket; this build is single-node and speaks `tcp://`"
+                "{addr}: a `unix://` gateway address requires a unix-domain socket; this platform speaks `tcp://`"
             )
         }
     } else {
@@ -77,54 +77,7 @@ pub async fn connect_gateway(addr: &str, worker_id: WorkerId) -> Result<GatewayL
     let alive_task = tokio::spawn(keep_alive(gateway.clone(), worker_id));
     let server = WorkerControlServer {
         worker_id,
-        gateway: TokenSink::Rpc(gateway),
-        sessions: Arc::new(SessionRegistry::default()),
-    };
-    let serve_task = tokio::spawn(
-        BaseChannel::with_defaults(server_half)
-            .execute(server.serve())
-            .for_each_concurrent(None, |req| async move {
-                tokio::spawn(req);
-            }),
-    );
-
-    Ok(GatewayLink {
-        serve_task,
-        alive_task,
-    })
-}
-
-/// Connects to an in-process gateway over `tarpc`'s unbounded memory channels
-/// (zero TCP syscalls, zero MessagePack framing, identical lifecycle).
-/// When `direct_sessions` is supplied (standalone `pie serve`), token delivery
-/// calls `gateway::Sessions::feed_from` directly in-process, bypassing per-frame
-/// `tarpc` RPC spans, timers, and `tokio::spawn` overhead.
-pub async fn connect_inproc_gateway(
-    server_half: WorkerControlServerChannel,
-    gateway: GatewayInboundClient,
-    worker_id: WorkerId,
-    #[cfg(feature = "standalone")] direct_sessions: Option<gateway::session::Sessions>,
-) -> Result<GatewayLink> {
-    gateway
-        .register(tarpc::context::current(), worker_id)
-        .await
-        .context("registering worker with in-proc gateway")?;
-    tracing::info!(%worker_id, "worker registered with in-proc gateway");
-
-    let alive_task = tokio::spawn(keep_alive(gateway.clone(), worker_id));
-    #[cfg(feature = "standalone")]
-    let sink = match direct_sessions {
-        Some(sessions) => TokenSink::Direct {
-            sessions,
-            worker_id,
-        },
-        None => TokenSink::Rpc(gateway),
-    };
-    #[cfg(not(feature = "standalone"))]
-    let sink = TokenSink::Rpc(gateway);
-    let server = WorkerControlServer {
-        worker_id,
-        gateway: sink,
+        gateway: TokenSink(gateway),
         sessions: Arc::new(SessionRegistry::default()),
     };
     let serve_task = tokio::spawn(
@@ -173,12 +126,6 @@ impl GatewayLinkManager {
             pinned: pinned.iter().map(|a| canonical_addr(a)).collect(),
             links: HashMap::new(),
         }
-    }
-
-    pub fn insert_inproc(&mut self, addr: &str, link: GatewayLink) {
-        let key = canonical_addr(addr);
-        self.pinned.insert(key.clone());
-        self.links.insert(key, link);
     }
 
     pub async fn dial_pinned(&mut self) -> Result<()> {
@@ -285,14 +232,7 @@ fn canonical_addr(addr: &str) -> String {
 }
 
 #[derive(Clone)]
-enum TokenSink {
-    Rpc(GatewayInboundClient),
-    #[cfg(feature = "standalone")]
-    Direct {
-        sessions: gateway::session::Sessions,
-        worker_id: WorkerId,
-    },
-}
+struct TokenSink(GatewayInboundClient);
 
 impl TokenSink {
     async fn push_one(
@@ -300,17 +240,9 @@ impl TokenSink {
         req_id: ReqId,
         chunk: Tokens,
     ) -> Result<Control, tarpc::client::RpcError> {
-        match self {
-            TokenSink::Rpc(gw) => {
-                gw.push_tokens(fabric::gateway::until_link_lost(), req_id, chunk)
-                    .await
-            }
-            #[cfg(feature = "standalone")]
-            TokenSink::Direct {
-                sessions,
-                worker_id,
-            } => Ok(sessions.feed_from(req_id, chunk, Some(*worker_id)).await),
-        }
+        self.0
+            .push_tokens(fabric::gateway::until_link_lost(), req_id, chunk)
+            .await
     }
 
     async fn push_batch(
@@ -321,31 +253,16 @@ impl TokenSink {
         if chunks.len() == 1 {
             return self.push_one(req_id, chunks.pop().unwrap()).await;
         }
-        match self {
-            TokenSink::Rpc(gw) => {
-                gw.push_tokens_batch(fabric::gateway::until_link_lost(), req_id, chunks)
-                    .await
-            }
-            #[cfg(feature = "standalone")]
-            TokenSink::Direct {
-                sessions,
-                worker_id,
-            } => Ok(sessions
-                .feed_batch_from(req_id, chunks, Some(*worker_id))
-                .await),
-        }
+        self.0
+            .push_tokens_batch(fabric::gateway::until_link_lost(), req_id, chunks)
+            .await
     }
 
     async fn started(&self, req_id: ReqId) {
-        match self {
-            TokenSink::Rpc(gw) => {
-                let _ = gw.started(fabric::gateway::until_link_lost(), req_id).await;
-            }
-            #[cfg(feature = "standalone")]
-            TokenSink::Direct { sessions, .. } => {
-                sessions.started(req_id);
-            }
-        }
+        let _ = self
+            .0
+            .started(fabric::gateway::until_link_lost(), req_id)
+            .await;
     }
 }
 

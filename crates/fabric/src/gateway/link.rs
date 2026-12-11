@@ -181,30 +181,3 @@ where
         GatewayInboundClient::new(tarpc::client::Config::default(), client).spawn(),
     )
 }
-
-pub type GatewayInboundServerChannel = UnboundedChannel<
-    tarpc::ClientMessage<GatewayInboundRequest>,
-    tarpc::Response<GatewayInboundResponse>,
->;
-
-pub type WorkerControlServerChannel = UnboundedChannel<
-    tarpc::ClientMessage<WorkerControlRequest>,
-    tarpc::Response<WorkerControlResponse>,
->;
-
-/// Bidirectional in-process gateway <-> worker link backed directly by
-/// `tarpc`'s unbounded in-memory channels (no TCP syscalls, no MessagePack
-/// serialization, and no two-way mux tasks).
-#[allow(clippy::type_complexity)]
-pub fn inproc_gateway_link() -> (
-    (GatewayInboundServerChannel, WorkerControlClient),
-    (WorkerControlServerChannel, GatewayInboundClient),
-) {
-    let (gw_inbound_srv, gw_inbound_cli) = tarpc::transport::channel::unbounded();
-    let (wk_control_srv, wk_control_cli) = tarpc::transport::channel::unbounded();
-    let wc_client =
-        WorkerControlClient::new(tarpc::client::Config::default(), wk_control_cli).spawn();
-    let gw_client =
-        GatewayInboundClient::new(tarpc::client::Config::default(), gw_inbound_cli).spawn();
-    ((gw_inbound_srv, wc_client), (wk_control_srv, gw_client))
-}

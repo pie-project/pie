@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use client::{ClientMessage, ServerMessage};
 use fabric::control::{
     Ack, DirectoryView, GatewayDecisions, GatewayInfo, Health, ProcessEvent, Role, RoutingTable,
-    StateReport, WorkerInfo, WorkerStatus,
+    WorkerInfo, WorkerStatus,
 };
 use fabric::gateway::{
     Accepted, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControl,
@@ -63,16 +63,6 @@ impl gateway::GatewayControl for EmbeddedControl {
 
     fn directory_watch(&self) -> watch::Receiver<DirectoryView> {
         self.0.directory_watch()
-    }
-
-    async fn report_state(&self, worker: WorkerId, report: StateReport) -> anyhow::Result<()> {
-        self.0.report_state(worker, report);
-        Ok(())
-    }
-
-    async fn forget_state(&self, worker: WorkerId) -> anyhow::Result<()> {
-        self.0.forget_state(worker);
-        Ok(())
     }
 
     async fn deregister_worker(&self, worker: WorkerId) -> anyhow::Result<()> {

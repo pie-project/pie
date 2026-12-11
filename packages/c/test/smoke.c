@@ -1,7 +1,7 @@
 /* The C ABI end to end: the version, a refused boot, then (given models) a
-   real one of each, one after another in this process, each asked one chat
-   completion through its gateway and shut down before the next boots: a
-   shutdown frees the process for the next model.
+   real one of each, one after another in this process, each exercised via an
+   in-process session and shut down before the next boots: a shutdown frees
+   the process for the next model.
      cc test/smoke.c -Iinclude -L<target>/debug -lpie -o smoke && ./smoke [model.zt...] */
 
 #include <stdio.h>
@@ -10,11 +10,7 @@
 #include <time.h>
 
 #ifndef _WIN32
-#include <arpa/inet.h>
 #include <dlfcn.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #endif
 
 #include "pie.h"
@@ -47,42 +43,6 @@ static long long device_bytes(void) {
 #endif
 }
 
-/* One chat completion through the gateway at `addr` (host:port): its reply,
-   printed, and whether it answered 200. */
-static int complete(const char *addr) {
-#ifdef _WIN32
-    (void)addr;
-    return 0;
-#else
-    char host[64];
-    const char *colon = strrchr(addr, ':');
-    if (!colon || (size_t)(colon - addr) >= sizeof host) return 1;
-    memcpy(host, addr, (size_t)(colon - addr));
-    host[colon - addr] = '\0';
-    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(colon + 1))};
-    if (inet_pton(AF_INET, host, &to.sin_addr) != 1) return 1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0) return 1;
-    const char *body = "{\"messages\": [{\"role\": \"user\", \"content\": \"What is the capital of France? Answer in one word.\"}], "
-                       "\"max_tokens\": 16, \"temperature\": 0}";
-    char request[1024];
-    int n = snprintf(request, sizeof request,
-                     "POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
-                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                     addr, strlen(body), body);
-    if (write(fd, request, (size_t)n) != n) return 1;
-    static char response[1 << 16];
-    size_t got = 0;
-    ssize_t r;
-    while (got < sizeof response - 1 && (r = read(fd, response + got, sizeof response - 1 - got)) > 0) got += (size_t)r;
-    close(fd);
-    response[got] = '\0';
-    char *reply = strstr(response, "\r\n\r\n");
-    printf("completion: %s\n", reply ? reply + 4 : response);
-    return strncmp(response, "HTTP/1.1 200", 12) != 0;
-#endif
-}
-
 int main(int argc, char **argv) {
     if (strcmp(pie_version(), PIE_VERSION_STRING) != 0) {
         fprintf(stderr, "pie.h is %s, the library %s\n", PIE_VERSION_STRING, pie_version());
@@ -91,7 +51,7 @@ int main(int argc, char **argv) {
 
     pie_server *server = NULL;
     char *error = NULL;
-    pie_status status = pie_server_start("/nonexistent.zt", NULL, "/tmp/pie-c-smoke", NULL, &server, &error);
+    pie_status status = pie_server_start("/nonexistent.zt", NULL, "/tmp/pie-c-smoke", &server, &error);
     if (status == PIE_OK || server != NULL || error == NULL) {
         fprintf(stderr, "a missing artifact booted\n");
         return 1;
@@ -100,7 +60,7 @@ int main(int argc, char **argv) {
     pie_string_free(error);
     error = NULL;
 
-    status = pie_server_start(NULL, NULL, "/tmp/pie-c-smoke", NULL, &server, &error);
+    status = pie_server_start(NULL, NULL, "/tmp/pie-c-smoke", &server, &error);
     if (status != PIE_ERR_INVALID_ARGUMENT) return fail("a NULL artifact", status, error);
     pie_string_free(error);
     error = NULL;
@@ -108,18 +68,16 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         printf("boot %d: %s\ndevice bytes before boot: %lld\n", i, argv[i], device_bytes());
         double start = now();
-        status = pie_server_start(argv[i], "{\"budget_device\": \"1GiB\"}", "/tmp/pie-c-smoke", "127.0.0.1:0", &server, &error);
+        status = pie_server_start(argv[i], "{\"budget_device\": \"1GiB\"}", "/tmp/pie-c-smoke", &server, &error);
         if (status != PIE_OK) return fail("boot", status, error);
         printf("booted in %.2f s: %s\n", now() - start, pie_server_summary(server));
-        printf("gateway: %s\ndevice bytes serving: %lld\n", pie_server_listen_addr(server), device_bytes());
+        printf("device bytes serving: %lld\n", device_bytes());
 
         uint32_t session = 0;
         status = pie_server_open_session(server, &session, &error);
         if (status != PIE_OK) return fail("session", status, error);
         printf("session %u\n", session);
         pie_server_close_session(server, session);
-        /* The model's own faults are not the ABI's: printed, not fatal. */
-        if (complete(pie_server_listen_addr(server)) != 0) printf("the completion failed\n");
 
         pie_server_shutdown(server);
         status = pie_server_open_session(server, &session, &error);

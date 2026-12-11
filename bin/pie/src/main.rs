@@ -2,11 +2,12 @@ mod ops;
 mod ui;
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::process::{ExitCode, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use fabric::control::{EpGroupId, EpGroupMember, Role};
+use fabric::control::Role;
 
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -34,26 +35,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Serve a model (single replica, `--dp` independent replicas, or `--ep` coupled group).
+    /// Serve a model worker daemon connected to `pie-controller` (`--rendezvous` / `--join` for TP, PP, and EP meshes).
     Serve(Box<ServeArgs>),
-
-    /// Serve a headless remote Shard over authenticated TLS 1.3 (`--listen --auth-token-file`).
-    ///
-    /// macOS: Local Network privacy refuses TCP to other hosts' subnets (a
-    /// Thunderbolt point-to-point link, for one) from a process that is not
-    /// attached to a live login or ssh session and has no Local Network
-    /// permission: `connect` fails with "No route to host (os error 65)"
-    /// though `ping` and `ssh` reach the host. Keep `pie shard` and the
-    /// `pie serve` that drives it in the foreground of a session (not
-    /// detached with `nohup ... &` from an ssh command that then exits), or
-    /// grant the terminal Local Network access in System Settings.
-    ///
-    /// Hosts joined in a ring of point-to-point links (one subnet a link)
-    /// reach the coordinator only at the address on their own link; set
-    /// `PIE_COMM_ADVERTISE_HOST` to an address every stage routes to (a
-    /// loopback alias with a host route on each peer) when stages sit on
-    /// different links.
-    Shard(ops::shard::ShardArgs),
 
     Run(ops::run::RunArgs),
 
@@ -97,10 +80,10 @@ enum Command {
 #[derive(clap::Args, Debug)]
 struct ServeArgs {
     /// Model source (HuggingFace repo, local `.zt`, or catalog deployment).
-    /// Optional when an explicit `--config <path>` is provided.
+    /// Optional when `--config <path>` or `--join <addr>` is provided.
     model: Option<String>,
 
-    /// Client-facing HTTP/WS listen address (`host:port`, default `127.0.0.1:8080`).
+    /// Worker address advertised to `pie-controller` (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
 
@@ -125,10 +108,6 @@ struct ServeArgs {
     #[arg(long)]
     no_kernels: bool,
 
-    /// Data-parallel independent replica count (`D >= 1`, isolated fault domains).
-    #[arg(long, value_name = "D")]
-    dp: Option<u32>,
-
     /// Expert-parallel coupled rank count (`E >= 1`, atomic `EpGroup` fault domain).
     #[arg(long, value_name = "E")]
     ep: Option<u32>,
@@ -137,43 +116,22 @@ struct ServeArgs {
     #[arg(long, value_name = "P")]
     pp: Option<u32>,
 
-    /// Explicit comma-separated PP stage endpoints (`127.0.0.1:9100,local`).
-    /// Use `+` inside a stage to group intra-stage TP ranks (`host64:9001,host128a:9001+host128b:9001`).
-    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
-    pp_shards: Vec<String>,
-
-    /// Explicit comma-separated `[start:end)` decoder layer intervals per PP stage (`0:12,12:36,36:60`).
-    #[arg(long, value_delimiter = ',', value_name = "START:END")]
-    pp_cuts: Vec<String>,
-
-    /// Comma-separated per-stage capacity weights for uneven PP (`1,2,2` or `64,128,128`).
-    #[arg(long, value_delimiter = ',', value_name = "W")]
-    pp_weights: Vec<u64>,
-
-    /// Comma-separated per-stage TP widths (`1,2`) for heterogeneous `TP x PP` meshes.
-    #[arg(long, value_delimiter = ',', value_name = "T")]
-    pp_tp: Vec<u32>,
-
-    /// Explicit comma-separated TP rank endpoints (`local,127.0.0.1:9100`) using `comm` UDS+SHM.
-    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
-    tp_shards: Vec<String>,
-
-    /// Cluster topology TOML (`[[nodes]]`, multi-trunk `[[links]]`, `[[stages]]`) for flexible
-    /// decentralized P2P topologies (3+3 bridged triangles, rings, 4-node full meshes, multi-trunk).
-    #[arg(long, value_name = "PATH")]
-    topology: Option<std::path::PathBuf>,
-
-    /// Collective / P2P fabric topology (`auto`, `star`, `full-mesh`, `ring`).
-    #[arg(long, value_name = "MODE")]
-    pp_topology: Option<server::topology::PpTopologyKind>,
-
-    /// Shared-secret bearer token file for remote `Shard::connect` (`--pp-shards`).
-    #[arg(long, value_name = "PATH")]
-    auth_token_file: Option<std::path::PathBuf>,
-
     /// Tensor-parallel rank count (`T >= 1`), overriding `[engine] tensor_parallel_size`.
     #[arg(long, value_name = "T")]
     tp: Option<u32>,
+
+    /// Bind a TLS 1.3 pull-rendezvous listener (`host:port`) as the mesh leader and wait for
+    /// `(E * P * T - 1)` followers to `--join`.
+    #[arg(long, value_name = "ADDR", conflicts_with = "join")]
+    rendezvous: Option<SocketAddr>,
+
+    /// Join a mesh leader's `--rendezvous` address (`host:port`) as a shard or EP runtime follower.
+    #[arg(long, value_name = "ADDR", conflicts_with = "rendezvous")]
+    join: Option<String>,
+
+    /// Shared-secret bearer token file authenticating `--rendezvous` / `--join` peers.
+    #[arg(long, value_name = "PATH")]
+    auth_token_file: Option<PathBuf>,
 
     /// Device memory budget in bytes, overriding `[engine.memory] budget_device`
     /// (CLI > config) and serving as the static floor when no Tier-1 PLEX lease is active.
@@ -189,37 +147,21 @@ struct ServeArgs {
     #[arg(long = "yield", value_name = "RATIO")]
     yield_ratio: Option<f32>,
 
-    /// Join an existing controller as a cluster runtime (`host:port` or `unix:/path`).
+    /// `pie-controller` RPC address (`host:port` or `unix:/path`; defaults to `[cluster].controller` = `127.0.0.1:7000`).
     #[arg(long, value_name = "ADDR")]
     controller: Option<String>,
 
-    /// Pinned gateway worker endpoint(s) to dial when `--controller` is set.
+    /// Pinned gateway worker endpoint(s) to dial in addition to controller-discovered gateways.
     #[arg(long = "gateway", value_name = "ADDR")]
     gateways: Vec<String>,
 
-    /// Cluster role when `--controller` is set (`decode`, `prefill`).
+    /// Cluster role (`decode`, `prefill`; defaults to `[cluster].role` = `decode`).
     #[arg(long, value_name = "ROLE")]
     role: Option<Role>,
-
-    /// Coupled EP group id when launched as an `--ep` child rank.
-    #[arg(long, value_name = "ID")]
-    ep_group: Option<u64>,
-
-    /// Coupled EP rank index (`0..ep_size`).
-    #[arg(long, value_name = "RANK")]
-    ep_rank: Option<u32>,
-
-    /// Coupled EP group size (`E`).
-    #[arg(long, value_name = "SIZE")]
-    ep_size: Option<u32>,
 
     /// Peer-prefill RPC listen address (`host:port`) for disaggregated P/D workers.
     #[arg(long, value_name = "ADDR")]
     offload_listen: Option<String>,
-
-    /// TCP `pie-pool` address (`host:port`) for direct `Shard -> Pool -> Shard` P/D KV transfer.
-    #[arg(long, value_name = "ADDR")]
-    offload_pool: Option<String>,
 
     /// Minimum uncached prompt suffix tokens to offload to a `Role::Prefill` worker.
     #[arg(long, value_name = "TOKENS")]
@@ -319,7 +261,6 @@ pub(crate) fn init_pie_daemon(global: daemon::GlobalArgs) -> anyhow::Result<daem
 }
 
 fn main() -> ExitCode {
-    daemon::watchdog::install_parent_death_watchdog_from_env();
     #[cfg(feature = "rocm")]
     {
         if let Some(code) = server::region_compiler::main_if_asked() {
@@ -361,35 +302,29 @@ fn exit_status(error: &anyhow::Error) -> ExitCode {
 async fn run() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
 
-    match cli.command {
-        Command::Serve(args) => {
-            if args.no_kernels {
-                #[allow(unsafe_code)]
-                // SAFETY: called once at CLI startup before spawning any worker threads.
-                unsafe {
-                    std::env::set_var("PIE_NO_KERNELS", "1");
-                }
+    if let Command::Serve(args) = &cli.command {
+        if args.no_kernels {
+            #[allow(unsafe_code)]
+            // SAFETY: called once at CLI startup before spawning any worker threads.
+            unsafe {
+                std::env::set_var("PIE_NO_KERNELS", "1");
             }
-            return serve(cli.global, cli.diag.as_deref(), &args).await;
         }
-        Command::Shard(args) => {
-            return ops::shard::run_shard(cli.global, cli.diag.clone(), args).await;
-        }
-        _ => {}
+        return serve(cli.global, cli.diag.as_deref(), args).await;
     }
 
     // A one-shot command piped into a reader that quits (`pie ... | head`)
-    // dies quietly. The long-running ones above keep SIGPIPE ignored: a
-    // write to a peer's closed socket (a shard that died, which the comm
-    // abort then writes to) must come back as an error to handle, not
-    // end the coordinator before it flushes its clients and exits non-zero.
+    // dies quietly. `pie serve` above keeps SIGPIPE ignored: a write to a
+    // peer's closed socket (a shard that died, which the comm abort then
+    // writes to) must come back as an error to handle, not end the process
+    // before it flushes its clients and exits non-zero.
     die_quietly_on_closed_pipe();
     daemon::init_observability(&cli.global.log_level);
     install_pie_process_globals();
 
     let answer = match cli.command {
-        Command::Serve(_) | Command::Shard(_) => {
-            unreachable!("long-running daemon commands return before one-shot op dispatch")
+        Command::Serve(_) => {
+            unreachable!("long-running daemon command returns before one-shot op dispatch")
         }
 
         Command::Model { cmd } => {
@@ -436,13 +371,7 @@ fn default_engine_name() -> &'static str {
     }
 }
 
-fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
-    let source = args.model.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "`pie serve` requires `<model>` or an explicit `--config <path>` \
-             (implicit `$PIE_HOME/config.toml` has been retired)"
-        )
-    })?;
+fn synthesize_cli_toml_with_source(args: &ServeArgs, source: &str) -> Result<String> {
     let engine: &str = args.engine.as_deref().unwrap_or(default_engine_name());
     let devices: Vec<toml::Value> = if args.devices.is_empty() {
         vec![toml::Value::String(format!("{engine}:0"))]
@@ -498,15 +427,22 @@ fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
     toml::to_string(&doc).context("serialize synthesized CLI config")
 }
 
+fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
+    let source = args.model.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "`pie serve` requires `<model>`, `--config <path>`, or `--join <leader_addr>`"
+        )
+    })?;
+    synthesize_cli_toml_with_source(args, source)
+}
+
 async fn serve(
     global: daemon::GlobalArgs,
     diag: Option<&str>,
     args: &ServeArgs,
 ) -> anyhow::Result<ExitCode> {
-    let dp = args.dp.unwrap_or(1);
-    let ep = args.ep.unwrap_or(1);
-    if dp == 0 || ep == 0 {
-        bail!("`--dp` and `--ep` must be >= 1");
+    if args.ep == Some(0) || args.pp == Some(0) || args.tp == Some(0) {
+        bail!("`--ep`, `--pp`, and `--tp` must be >= 1");
     }
 
     // Install fail-closed static CLI memory floor before booting runtime.
@@ -518,13 +454,10 @@ async fn serve(
     }
     runtime::policy::budgets::set_static_floor(args.budget_device, floor_yield);
 
-    let ctx = init_pie_daemon(global.clone())?;
+    let ctx = init_pie_daemon(global)?;
 
-    // Multi-process `--dp G` / `--ep E` orchestrator (`G * E > 1`): boots controller +
-    // gateway and spawns `G` fault-isolated groups of `E` coupled child runtimes
-    // watched via `PIE_WATCH_PARENT_PID` (`pidfd_open` on Linux, `EVFILT_PROC` on macOS).
-    if dp.saturating_mul(ep) > 1 && args.controller.is_none() {
-        return serve_multi_process(ctx, global, args, dp, ep).await;
+    if let Some(leader_addr) = args.join.as_deref() {
+        return serve_join(ctx, diag, args, leader_addr).await;
     }
 
     let raw_toml = if !ctx.config_str().trim().is_empty() {
@@ -532,65 +465,228 @@ async fn serve(
     } else {
         synthesize_cli_toml(args)?
     };
+    let mut cfg = server::Config::parse_file(&raw_toml, ctx.config_path())?;
+    apply_serve_overrides(&mut cfg, diag, args)?;
 
-    // Cluster-joined runtime mode (replaces deleted `pie-worker` binary).
-    if let Some(ctrl_addr) = args.controller.as_deref() {
-        let mut cfg = server::Config::parse_file(&raw_toml, ctx.config_path())?;
-        apply_serve_overrides(&mut cfg, diag, args)?;
-        cfg.cluster.controller = Some(ctrl_addr.to_string());
-        cfg.cluster.role = Some(args.role.unwrap_or(Role::Decode));
-        cfg.cluster.gateways = args.gateways.clone();
-        cfg.cluster.cluster_policies = None;
-        if let (Some(g), Some(r), Some(s)) = (args.ep_group, args.ep_rank, args.ep_size) {
-            cfg.cluster.ep_group = Some(EpGroupMember {
-                group: EpGroupId(g),
-                ep_rank: r,
-                ep_size: s,
-            });
+    let mesh = if let Some(bind_addr) = args.rendezvous {
+        let ep = cfg.engine.expert_parallel_size.max(1);
+        let pp = cfg.engine.pipeline_parallel_size.max(1);
+        let tp = if cfg.engine.tensor_parallel_size == 0 {
+            u32::try_from(cfg.engine.device.len().max(1)).unwrap_or(1)
+        } else {
+            cfg.engine.tensor_parallel_size
+        };
+        let total = ep.saturating_mul(pp).saturating_mul(tp);
+        if total <= 1 {
+            bail!(
+                "`--rendezvous` requires a multi-rank mesh (`--ep`, `--pp`, or `--tp` > 1); got ep={ep}, pp={pp}, tp={tp}"
+            );
         }
-        cfg.validate()?;
-        let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<String>();
-        let fault_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(fault_tx)));
-        let _fault_guard = server::on_fatal_shard_fault(std::sync::Arc::new(move |reason| {
-            if let Some(tx) = fault_tx.lock().ok().and_then(|mut g| g.take()) {
-                let _ = tx.send(reason);
+        let auth_token =
+            server::rendezvous::load_optional_token_file(cfg.engine.auth_token_file.as_deref())?;
+        let mut listener =
+            server::rendezvous::RendezvousListener::bind(bind_addr, auth_token.clone())?;
+        tracing::info!(
+            listen = %listener.local_addr(),
+            ep,
+            pp,
+            tp,
+            followers = total - 1,
+            "pull-rendezvous leader waiting for followers"
+        );
+        println!("✓ Rendezvous listening at {}", listener.local_addr());
+        Some(
+            listener
+                .collect_full_mesh(
+                    ep,
+                    pp,
+                    tp,
+                    &cfg,
+                    auth_token.as_deref(),
+                    server::rendezvous::DEFAULT_RENDEZVOUS_TIMEOUT,
+                )
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    run_worker_until_exit(ctx, cfg, mesh).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn first(&self) -> Option<&str> {
+        match self {
+            Self::One(s) => Some(s.as_str()),
+            Self::Many(v) => v.first().map(String::as_str),
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct FollowerConfigFile {
+    #[serde(default)]
+    model: Option<toml::Value>,
+    #[serde(default)]
+    engine: FollowerEngineSection,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct FollowerEngineSection {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    device: Option<StringOrVec>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    auth_token_file: Option<PathBuf>,
+    #[serde(default)]
+    memory: FollowerMemorySection,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct FollowerMemorySection {
+    #[serde(default)]
+    budget_device: Option<server::ByteSize>,
+}
+
+async fn serve_join(
+    ctx: daemon::Ctx,
+    diag: Option<&str>,
+    args: &ServeArgs,
+    leader_addr: &str,
+) -> Result<ExitCode> {
+    if args.ep.is_some() || args.pp.is_some() || args.tp.is_some() {
+        bail!(
+            "`--join` receives mesh dimensions (`--ep`, `--pp`, `--tp`) from the `--rendezvous` leader"
+        );
+    }
+
+    let follower_doc: FollowerConfigFile = if !ctx.config_str().trim().is_empty() {
+        toml::from_str(ctx.config_str()).context("parse follower `--config` TOML")?
+    } else {
+        FollowerConfigFile::default()
+    };
+
+    let engine = args
+        .engine
+        .clone()
+        .or(follower_doc.engine.kind)
+        .unwrap_or_else(|| default_engine_name().to_string());
+
+    let device = args.devices.first().cloned().or_else(|| {
+        follower_doc
+            .engine
+            .device
+            .as_ref()
+            .and_then(StringOrVec::first)
+            .map(ToOwned::to_owned)
+    });
+
+    let seed = follower_doc.engine.seed;
+    let auth_token_file = args
+        .auth_token_file
+        .clone()
+        .or(follower_doc.engine.auth_token_file);
+    let auth_token = server::rendezvous::load_optional_token_file(auth_token_file.as_deref())?;
+    let budget_device = args.budget_device.or_else(|| {
+        follower_doc
+            .engine
+            .memory
+            .budget_device
+            .map(|b| b.as_bytes())
+    });
+
+    let checkpoint_override = args.model.as_deref().and_then(|m| {
+        let p = Path::new(m);
+        p.exists().then(|| p.to_path_buf())
+    });
+
+    let home = artifact::paths::pie_home();
+    let follower_cfg = server::rendezvous::FollowerBackendConfig {
+        engine,
+        device,
+        auth_token,
+        seed,
+        checkpoint_override,
+        home: home.clone(),
+        diagnostics: diag.map(ToOwned::to_owned),
+        budget_device,
+        snapshot_dir: None,
+        abort_grace: shard::remote::DEFAULT_ABORT_GRACE,
+        exit_on_fatal_disconnect: true,
+    };
+
+    match server::rendezvous::join_cluster(
+        leader_addr,
+        follower_cfg,
+        None,
+        server::rendezvous::DEFAULT_JOIN_TIMEOUT,
+    )
+    .await?
+    {
+        server::rendezvous::JoinOutcome::ShardServed => Ok(ExitCode::SUCCESS),
+        server::rendezvous::JoinOutcome::EpRuntimeBoot {
+            welcome,
+            sub_shards,
+            leader_watch,
+        } => {
+            let mut cfg = if !ctx.config_str().trim().is_empty() && follower_doc.model.is_some() {
+                server::Config::parse_file(ctx.config_str(), ctx.config_path())?
+            } else {
+                let source = args.model.as_deref().unwrap_or(&welcome.model.source);
+                let raw = synthesize_cli_toml_with_source(args, source)?;
+                let mut c = server::Config::parse_file(&raw, ctx.config_path())?;
+                if args.model.is_none() {
+                    c.model = welcome.model;
+                }
+                c
+            };
+            apply_serve_overrides(&mut cfg, diag, args)?;
+            cfg.engine.expert_parallel_size = welcome.ep_group.ep_size;
+            cfg.engine.pipeline_parallel_size = welcome.pp;
+            cfg.engine.tensor_parallel_size = welcome.tp;
+            cfg.engine.expert_replicas = welcome.expert_replicas;
+            if cfg.engine.max_context.is_none() {
+                cfg.engine.max_context = welcome.max_context;
             }
-        }));
-        let handle = server::run(cfg, &artifact::paths::pie_home()).await?;
-        tracing::info!(url = %handle.url(), "pie cluster runtime serving");
-        println!("✓ Cluster runtime ready at {}", handle.url());
-        let handle = std::sync::Arc::new(tokio::sync::Mutex::new(Some(handle)));
-        let h_sig = std::sync::Arc::clone(&handle);
-        let h_flt = std::sync::Arc::clone(&handle);
-        return Ok(ctx
-            .run_until_signal_or_fault(
-                fault_rx,
-                server::DRAIN_GRACE,
-                async move {
-                    if let Some(h) = h_sig.lock().await.take() {
-                        h.drain(std::time::Duration::from_secs(15)).await;
-                        h.shutdown().await;
-                    }
-                },
-                async move {
-                    if let Some(mut h) = h_flt.lock().await.take() {
-                        h.disconnect_control_plane().await;
-                        h.shutdown().await;
-                    }
-                },
-            )
-            .await);
-    }
+            cfg.cluster.ep_group = Some(welcome.ep_group);
+            if args.controller.is_none() {
+                cfg.cluster.controller = welcome.controller_addr;
+            }
+            if args.role.is_none() {
+                cfg.cluster.role = welcome.role;
+            }
+            if args.gateways.is_empty() {
+                cfg.cluster.gateways = welcome.gateways;
+            }
+            cfg.validate()?;
 
-    // Single-replica standalone mode (`dp = 1, ep = 1`).
-    let (controller, mut gateway, mut worker) =
-        server::standalone::derive_standalone(&raw_toml, ctx.config_path())?;
-    if let Some(listen) = args.listen {
-        gateway.listen = listen;
-        worker.server.listen = listen;
+            let mesh = server::rendezvous::RendezvousMesh {
+                joined_shards: sub_shards,
+                ep_group: Some(welcome.ep_group),
+                ep_wire_channel: Some(welcome.ep_wire_channel),
+                ep_coordinators: Vec::new(),
+                ep_watch_guard: Some(leader_watch),
+            };
+            run_worker_until_exit(ctx, cfg, Some(mesh)).await
+        }
     }
-    apply_serve_overrides(&mut worker, diag, args)?;
+}
 
+async fn run_worker_until_exit(
+    ctx: daemon::Ctx,
+    cfg: server::Config,
+    mesh: Option<server::rendezvous::RendezvousMesh>,
+) -> Result<ExitCode> {
     let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<String>();
     let fault_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(fault_tx)));
     let _fault_guard = server::on_fatal_shard_fault(std::sync::Arc::new(move |reason| {
@@ -598,36 +694,25 @@ async fn serve(
             let _ = tx.send(reason);
         }
     }));
-    let handle = server::standalone::run_standalone(
-        controller,
-        gateway,
-        worker,
-        &artifact::paths::pie_home(),
-    )
-    .await?;
-    tracing::info!(
-        listen = %handle.listen_addr,
-        worker = %handle.worker_addr,
-        "pie standalone serving",
-    );
-    println!("✓ Server ready at ws://{}", handle.listen_addr);
 
-    if let Some(path) = ctx.config_path().map(std::path::Path::to_path_buf) {
-        let reload = handle.policy_reload();
-        ctx.on_hangup(move |config| {
-            let reload = reload.clone();
+    let handle = server::run_mesh(cfg, &artifact::paths::pie_home(), mesh).await?;
+    tracing::info!(url = %handle.url(), "pie cluster runtime serving");
+    println!("✓ Cluster runtime ready at {}", handle.url());
+
+    if let Some(path) = ctx.config_path().map(Path::to_path_buf) {
+        ctx.on_hangup(move |raw_config| {
             let path = path.clone();
             async move {
-                let config = match server::standalone::derive_standalone(&config, Some(&path)) {
-                    Ok((_, _, worker)) => worker,
+                let parsed = match server::Config::parse_file(&raw_config, Some(&path)) {
+                    Ok(c) => c,
                     Err(e) => {
                         tracing::error!(
-                            "SIGHUP: the config does not parse, so the policies stand: {e:#}"
+                            "SIGHUP: the config does not parse, so the worker policy stands: {e:#}"
                         );
                         return;
                     }
                 };
-                if let Err(e) = reload.reload(&config).await {
+                if let Err(e) = server::reload_policy(&parsed).await {
                     tracing::error!("SIGHUP: {e:#}");
                 }
             }
@@ -643,12 +728,14 @@ async fn serve(
             server::DRAIN_GRACE,
             async move {
                 if let Some(h) = h_sig.lock().await.take() {
+                    h.drain(std::time::Duration::from_secs(15)).await;
                     h.shutdown().await;
                 }
             },
             async move {
-                if let Some(h) = h_flt.lock().await.take() {
-                    h.shutdown_on_fault(std::time::Duration::from_secs(2)).await;
+                if let Some(mut h) = h_flt.lock().await.take() {
+                    h.disconnect_control_plane().await;
+                    h.shutdown().await;
                 }
             },
         )
@@ -660,38 +747,22 @@ fn apply_serve_overrides(
     diag: Option<&str>,
     args: &ServeArgs,
 ) -> Result<()> {
-    if args.pp.is_some() && !args.pp_shards.is_empty() {
-        bail!(
-            "`--pp` and `--pp-shards` are mutually exclusive; stage count is derived from `--pp-shards`"
-        );
+    if let Some(listen) = args.listen {
+        worker.server.listen = listen;
     }
-    if args.tp.is_some() && !args.tp_shards.is_empty() {
-        bail!(
-            "`--tp` and `--tp-shards` are mutually exclusive; rank count is derived from `--tp-shards`"
-        );
+    if let Some(model) = &args.model {
+        worker.model.source = model.clone();
+        if worker.model.name.is_empty() {
+            worker.model.name = model.clone();
+        }
     }
-    if !args.pp_cuts.is_empty() && !args.pp_weights.is_empty() {
-        bail!("`--pp-cuts` and `--pp-weights` are mutually exclusive");
+    if let Some(engine) = &args.engine {
+        worker.engine.kind = toml::Value::String(engine.clone())
+            .try_into()
+            .with_context(|| format!("invalid `--engine {engine}`"))?;
     }
-    if args.tp.is_some() && !args.pp_tp.is_empty() {
-        bail!("`--tp` and `--pp-tp` are mutually exclusive");
-    }
-    if !args.tp_shards.is_empty() && (!args.pp_shards.is_empty() || !args.pp_tp.is_empty()) {
-        bail!(
-            "`--tp-shards` cannot be combined with `--pp-shards`/`--pp-tp`; use `+` inside `--pp-shards` (e.g. `host64:9001,host128a:9001+host128b:9001`)"
-        );
-    }
-    if args.topology.is_some()
-        && (args.pp.is_some()
-            || args.tp.is_some()
-            || !args.pp_shards.is_empty()
-            || !args.tp_shards.is_empty()
-            || !args.pp_tp.is_empty())
-    {
-        bail!(
-            "`--topology` defines nodes and stages directly and cannot be combined with \
-             `--pp`, `--tp`, `--pp-shards`, `--tp-shards`, or `--pp-tp`"
-        );
+    if !args.devices.is_empty() {
+        worker.engine.device = args.devices.clone();
     }
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
@@ -699,73 +770,17 @@ fn apply_serve_overrides(
     if args.no_measure {
         worker.skip_measuring()?;
     }
-    if let Some(path) = &args.topology {
-        let topo = server::topology::ClusterTopology::load(path)?;
-        worker.engine.topology_file = Some(path.clone());
-        if topo.stages.len() > 1 {
-            worker.engine.pp_shards = topo.pp_shards();
-            worker.engine.pipeline_parallel_size =
-                u32::try_from(topo.stages.len()).context("topology stages fit u32")?;
-        } else if topo.stages[0].members.len() > 1 {
-            worker.engine.tp_shards = topo.stages[0]
-                .members
-                .iter()
-                .map(|m| topo.nodes[m].shard.clone())
-                .collect();
-            worker.engine.tensor_parallel_size =
-                u32::try_from(topo.stages[0].members.len()).context("topology TP fits u32")?;
-        }
-        if args.pp_cuts.is_empty() && args.pp_weights.is_empty() {
-            match topo.stage_cut()? {
-                server::config::PpStageCut::Explicit(cuts) => {
-                    worker.engine.pp_cuts =
-                        cuts.into_iter().map(|(a, b)| format!("{a}:{b}")).collect();
-                    worker.engine.pp_weights.clear();
-                }
-                server::config::PpStageCut::Weighted(w) => {
-                    worker.engine.pp_weights = w;
-                    worker.engine.pp_cuts.clear();
-                }
-                server::config::PpStageCut::Balanced => {}
-            }
-        }
-    }
-    if let Some(pp_topo) = args.pp_topology {
-        worker.engine.pp_topology = pp_topo;
+    if let Some(ep) = args.ep {
+        worker.engine.expert_parallel_size = ep;
     }
     if let Some(pp) = args.pp {
         worker.engine.pipeline_parallel_size = pp;
     }
-    if !args.pp_shards.is_empty() {
-        worker.engine.pp_shards = args.pp_shards.clone();
-        worker.engine.pipeline_parallel_size =
-            u32::try_from(args.pp_shards.len()).context("pp_shards fits u32")?;
-    }
-    if !args.pp_tp.is_empty() {
-        worker.engine.pp_tp = args.pp_tp.clone();
-        if args.pp.is_none() && args.pp_shards.is_empty() {
-            worker.engine.pipeline_parallel_size =
-                u32::try_from(args.pp_tp.len()).context("pp_tp fits u32")?;
-        }
-    }
-    if !args.pp_cuts.is_empty() {
-        worker.engine.pp_cuts = args.pp_cuts.clone();
-        worker.engine.pp_weights.clear();
-    }
-    if !args.pp_weights.is_empty() {
-        worker.engine.pp_weights = args.pp_weights.clone();
-        worker.engine.pp_cuts.clear();
-    }
-    if !args.tp_shards.is_empty() {
-        worker.engine.tp_shards = args.tp_shards.clone();
-        worker.engine.tensor_parallel_size =
-            u32::try_from(args.tp_shards.len()).context("tp_shards fits u32")?;
+    if let Some(tp) = args.tp {
+        worker.engine.tensor_parallel_size = tp;
     }
     if let Some(path) = &args.auth_token_file {
         worker.engine.auth_token_file = Some(path.clone());
-    }
-    if let Some(tp) = args.tp {
-        worker.engine.tensor_parallel_size = tp;
     }
     if let Some(max_ctx) = args.max_context {
         worker.engine.max_context = Some(max_ctx);
@@ -779,161 +794,22 @@ fn apply_serve_overrides(
     if let Some(y) = args.yield_ratio {
         worker.engine.memory.yield_share = Some(f64::from(y));
     }
+    if let Some(ctrl) = &args.controller {
+        worker.cluster.controller = ctrl.clone();
+    }
+    if !args.gateways.is_empty() {
+        worker.cluster.gateways = args.gateways.clone();
+    }
+    if let Some(role) = args.role {
+        worker.cluster.role = role;
+    }
     if let Some(listen) = &args.offload_listen {
         worker.offload.listen = Some(listen.clone());
-    }
-    if let Some(pool) = &args.offload_pool {
-        worker.offload.pool = Some(pool.clone());
     }
     if let Some(min_tokens) = args.offload_min_tokens {
         worker.offload.prefill_min_suffix_tokens = Some(min_tokens);
     }
     worker.validate()
-}
-
-async fn serve_multi_process(
-    ctx: daemon::Ctx,
-    global: daemon::GlobalArgs,
-    args: &ServeArgs,
-    dp: u32,
-    ep: u32,
-) -> Result<ExitCode> {
-    let probe = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-    let ctrl_addr = probe.local_addr()?;
-    drop(probe);
-
-    let ctrl_cfg = controller::Config {
-        listen: ctrl_addr.to_string(),
-        ..controller::Config::default()
-    };
-    let ctrl = controller::run(ctrl_cfg)
-        .await
-        .context("start controller")?;
-
-    let listen = args
-        .listen
-        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
-    let gw_cfg = gateway::Config {
-        listen,
-        worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        controller: ctrl_addr.to_string(),
-    };
-    let gw = gateway::run(gw_cfg).await.context("start gateway")?;
-    let gw_worker = gw.worker_addr.to_string();
-
-    let total = dp * ep;
-    let exe = std::env::current_exe().context("resolve current pie binary")?;
-    let mut children = Vec::with_capacity(total as usize);
-
-    for dp_idx in 0..dp {
-        for ep_rank in 0..ep {
-            let slot = (dp_idx * ep + ep_rank) as usize;
-            let mut cmd = tokio::process::Command::new(&exe);
-            if let Some(cfg) = &global.config {
-                cmd.arg("--config").arg(cfg);
-            }
-            cmd.arg("--log-level").arg(&global.log_level);
-            cmd.arg("serve");
-            if let Some(model) = &args.model {
-                cmd.arg(model);
-            }
-            if let Some(engine) = &args.engine {
-                cmd.arg("--engine").arg(engine);
-            }
-            if !args.devices.is_empty() {
-                let dev = &args.devices[slot % args.devices.len()];
-                cmd.arg("--device").arg(dev);
-            }
-            if let Some(pp) = args.pp {
-                cmd.arg("--pp").arg(pp.to_string());
-            }
-            if let Some(tp) = args.tp {
-                cmd.arg("--tp").arg(tp.to_string());
-            }
-            if let Some(max_ctx) = args.max_context {
-                cmd.arg("--max-context").arg(max_ctx.to_string());
-            }
-            if args.no_measure {
-                cmd.arg("--no-measure");
-            }
-            if let Some(bytes) = args.budget_device {
-                cmd.arg("--budget-device").arg(bytes.to_string());
-            }
-            if let Some(bytes) = args.budget_host {
-                cmd.arg("--budget-host").arg(bytes.to_string());
-            }
-            if let Some(y) = args.yield_ratio {
-                cmd.arg("--yield").arg(format!("{y:.4}"));
-            }
-            cmd.arg("--controller")
-                .arg(ctrl_addr.to_string())
-                .arg("--gateway")
-                .arg(&gw_worker)
-                .arg("--role")
-                .arg("decode");
-            if ep > 1 {
-                cmd.arg("--ep-group")
-                    .arg((dp_idx + 1).to_string())
-                    .arg("--ep-rank")
-                    .arg(ep_rank.to_string())
-                    .arg("--ep-size")
-                    .arg(ep.to_string());
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .env(
-                    daemon::watchdog::WATCH_PARENT_PID_ENV,
-                    std::process::id().to_string(),
-                );
-            let child = cmd
-                .spawn()
-                .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?;
-            if let Some(pid) = child.id() {
-                daemon::watchdog::adopt_child(pid);
-            }
-            children.push(child);
-        }
-    }
-
-    println!(
-        "✓ Server ready at ws://{} ({})",
-        gw.listen_addr,
-        if dp > 1 && ep > 1 {
-            format!("dp={dp} x ep={ep} ({dp} isolated EpGroups)")
-        } else if ep > 1 {
-            format!("ep={ep} coupled EpGroup")
-        } else {
-            format!("dp={dp} independent replicas")
-        }
-    );
-
-    Ok(ctx
-        .run_until_signal(async move {
-            graceful_stop_children(&mut children, std::time::Duration::from_secs(5)).await;
-            gw.shutdown().await;
-            ctrl.shutdown().await;
-        })
-        .await)
-}
-
-async fn graceful_stop_children(
-    children: &mut [tokio::process::Child],
-    grace: std::time::Duration,
-) {
-    for child in children.iter() {
-        if let Some(pid) = child.id() {
-            let _ = daemon::stop::request_stop(pid);
-        }
-    }
-    let deadline = tokio::time::Instant::now() + grace;
-    for child in children.iter_mut() {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || tokio::time::timeout(remaining, child.wait()).await.is_err() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -949,29 +825,19 @@ mod tests {
             max_context: Some(1024),
             no_measure: true,
             no_kernels: false,
-            dp: None,
             ep: None,
             pp: None,
-            pp_shards: Vec::new(),
-            pp_cuts: Vec::new(),
-            pp_weights: Vec::new(),
-            pp_tp: Vec::new(),
-            tp_shards: Vec::new(),
-            topology: None,
-            pp_topology: None,
-            auth_token_file: None,
             tp: None,
+            rendezvous: None,
+            join: None,
+            auth_token_file: None,
             budget_device: Some(1 << 30),
             budget_host: None,
             yield_ratio: None,
             controller: None,
             gateways: Vec::new(),
             role: None,
-            ep_group: None,
-            ep_rank: None,
-            ep_size: None,
             offload_listen: None,
-            offload_pool: None,
             offload_min_tokens: None,
         }
     }
@@ -985,98 +851,37 @@ mod tests {
     }
 
     #[test]
-    fn apply_serve_overrides_rejects_conflicting_shard_flags() {
+    fn cli_rejects_rendezvous_and_join_together() {
+        let res = Cli::try_parse_from([
+            "pie",
+            "serve",
+            "Qwen/Qwen3-0.6B",
+            "--rendezvous",
+            "127.0.0.1:9100",
+            "--join",
+            "127.0.0.1:9100",
+        ]);
+        assert!(res.is_err(), "--rendezvous and --join must conflict");
+    }
+
+    #[test]
+    fn apply_serve_overrides_sets_mesh_degrees_and_controller_defaults() {
         let args = empty_serve_args();
         let raw = synthesize_cli_toml(&args).unwrap();
         let mut cfg = server::Config::parse_file(&raw, None).unwrap();
 
-        let mut conflict_tp = empty_serve_args();
-        conflict_tp.tp = Some(2);
-        conflict_tp.tp_shards = vec!["local".into(), "127.0.0.1:9100".into()];
-        let err = apply_serve_overrides(&mut cfg, None, &conflict_tp)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("mutually exclusive"), "{err}");
-
-        let mut conflict_pp = empty_serve_args();
-        conflict_pp.pp = Some(2);
-        conflict_pp.pp_shards = vec!["local".into(), "127.0.0.1:9100".into()];
-        let err = apply_serve_overrides(&mut cfg, None, &conflict_pp)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("mutually exclusive"), "{err}");
-
-        let mut conflict_cuts = empty_serve_args();
-        conflict_cuts.pp = Some(2);
-        conflict_cuts.pp_cuts = vec!["0:12".into(), "12:28".into()];
-        conflict_cuts.pp_weights = vec![1, 2];
-        let err = apply_serve_overrides(&mut cfg, None, &conflict_cuts)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("mutually exclusive"), "{err}");
-
-        // Heterogeneous '+'-grouped --pp-shards + --pp-weights validates cleanly.
-        let mut hetero = empty_serve_args();
-        hetero.pp_shards = vec!["host64:9001".into(), "host128a:9001+host128b:9001".into()];
-        hetero.pp_weights = vec![64, 256];
-        apply_serve_overrides(&mut cfg, None, &hetero).expect("hetero TPxPP + weights");
-        assert_eq!(cfg.engine.effective_pp_degree(), 2);
-        assert_eq!(cfg.engine.effective_tp_per_stage(1).unwrap(), vec![1, 2]);
-        assert_eq!(
-            cfg.engine.pp_stage_cut().unwrap(),
-            server::config::PpStageCut::Weighted(vec![64, 256])
-        );
-
-        // --topology conflicts with --pp-shards, and loads valid multi-stage cluster.toml.
-        let mut conflict_topo = empty_serve_args();
-        conflict_topo.topology = Some(std::path::PathBuf::from("/tmp/dummy.toml"));
-        conflict_topo.pp_shards = vec!["local".into(), "127.0.0.1:9100".into()];
-        let err = apply_serve_overrides(&mut cfg, None, &conflict_topo)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("--topology"), "{err}");
-
-        let tmp_dir = std::env::temp_dir().join(format!("pie-cli-topo-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let topo_file = tmp_dir.join("cluster.toml");
-        std::fs::write(
-            &topo_file,
-            r#"
-[nodes.m1]
-shard = "local"
-[nodes.m2]
-shard = "10.0.0.2:9001"
-[nodes.m3]
-shard = "10.0.0.3:9001"
-[[stages]]
-members = ["m1"]
-weight = 64
-[[stages]]
-members = ["m2", "m3"]
-tp_topology = "ring"
-weight = 256
-"#,
-        )
-        .unwrap();
-        let mut cfg_topo = server::Config::parse_file(&raw, None).unwrap();
-        let mut with_topo = empty_serve_args();
-        with_topo.topology = Some(topo_file.clone());
-        with_topo.pp_topology = Some(server::topology::PpTopologyKind::Ring);
-        apply_serve_overrides(&mut cfg_topo, None, &with_topo).expect("apply --topology");
-        assert_eq!(cfg_topo.engine.effective_pp_degree(), 2);
-        assert_eq!(
-            cfg_topo.engine.effective_tp_per_stage(1).unwrap(),
-            vec![1, 2]
-        );
-        assert_eq!(
-            cfg_topo.engine.pp_topology,
-            server::topology::PpTopologyKind::Ring
-        );
-        assert_eq!(
-            cfg_topo.engine.pp_stage_cut().unwrap(),
-            server::config::PpStageCut::Weighted(vec![64, 256])
-        );
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut mesh_args = empty_serve_args();
+        mesh_args.ep = Some(2);
+        mesh_args.pp = Some(3);
+        mesh_args.tp = Some(4);
+        mesh_args.controller = Some("10.0.0.1:7000".into());
+        mesh_args.role = Some(Role::Prefill);
+        apply_serve_overrides(&mut cfg, None, &mesh_args).expect("apply mesh overrides");
+        assert_eq!(cfg.engine.expert_parallel_size, 2);
+        assert_eq!(cfg.engine.pipeline_parallel_size, 3);
+        assert_eq!(cfg.engine.tensor_parallel_size, 4);
+        assert_eq!(cfg.cluster.controller, "10.0.0.1:7000");
+        assert_eq!(cfg.cluster.role, Role::Prefill);
     }
 
     #[test]
@@ -1098,6 +903,9 @@ yield = 0.25
         // 1. CLI flags unset -> config values stand.
         let mut cfg = server::Config::parse_file(toml_with_cfg_budget, None).unwrap();
         let mut no_cli = empty_serve_args();
+        no_cli.model = None;
+        no_cli.engine = None;
+        no_cli.devices.clear();
         no_cli.budget_device = None;
         no_cli.budget_host = None;
         no_cli.yield_ratio = None;
@@ -1118,6 +926,10 @@ yield = 0.25
         with_cli.budget_host = Some(1_500_000_000);
         with_cli.yield_ratio = Some(0.75);
         apply_serve_overrides(&mut cfg, None, &with_cli).unwrap();
+        // Passing `<model>` on top of a config file overrides `source` without clobbering
+        // the configured gateway routing key (`[model] name = "default"`).
+        assert_eq!(cfg.model.name, "default");
+        assert_eq!(cfg.model.source, "org/model-\"quoted\"\\path");
         assert_eq!(
             cfg.engine.memory.residency().device.budget,
             Some(2_300_000_000)

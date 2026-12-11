@@ -70,6 +70,11 @@ pub fn on_fatal_shard_fault(hook: FatalFaultHook) -> FatalFaultGuard {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub fn trigger_fatal_shard_fault(reason: impl Into<String>) {
+    notify_fatal_shard_fault(reason.into());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn notify_fatal_shard_fault(reason: String) {
     let snapshot: Vec<FatalFaultHook> = FATAL_FAULT_HOOKS
         .get()
@@ -3238,7 +3243,7 @@ mod tests {
             ("pp2_remote_stage0_local_eta", Kind::Remote, Kind::Local),
             ("pp2_local_stage0_remote_eta", Kind::Local, Kind::Remote),
         ] {
-            let mut servers = Vec::new();
+            let mut tasks = Vec::new();
             let mut plans = BTreeMap::new();
             let mut shards = BTreeMap::new();
             for (stage, kind) in [(0u32, s0_kind), (1u32, s1_kind)] {
@@ -3268,25 +3273,32 @@ mod tests {
                         Shard::loopback(Box::new(ShardCore::new(Box::new(CountingDriver::new()))))
                     }
                     Kind::Remote => {
+                        let (srv_io, cli_io) = tokio::io::duplex(256 * 1024);
                         let tok = token.clone();
-                        let srv = crate::remote::ShardServer::bind(
-                            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
-                            Arc::new(move || {
-                                Ok(Box::new(
-                                    ShardCore::new(Box::new(CountingDriver::new()))
-                                        .with_auth_token(tok.clone()),
-                                ))
-                            }),
-                            crate::remote::RemoteServerConfig::new(token.clone()),
+                        let rt = crate::remote::remote_io_runtime().expect("remote io rt");
+                        let handle = rt.spawn(crate::remote::serve_connected_shard(
+                            srv_io,
+                            format!("stage-{stage}"),
+                            Box::new(
+                                ShardCore::new(Box::new(CountingDriver::new()))
+                                    .with_auth_token(tok),
+                            ),
+                            crate::remote::DEFAULT_ABORT_GRACE,
+                            false,
+                        ));
+                        tasks.push(handle);
+                        let client = crate::remote::RemoteClient::from_stream(
+                            cli_io,
+                            crate::remote::ConnectedShardMeta {
+                                peer_label: format!("stage-{stage}"),
+                                backend_kind: "cpu".into(),
+                                data_port: None,
+                                comm_advertise: Vec::new(),
+                                fire_ceiling: None,
+                            },
                         )
-                        .expect("bind remote shard server");
-                        let addr = srv.bound_addr().to_string();
-                        servers.push(srv);
-                        Shard::connect(
-                            &addr,
-                            crate::remote::RemoteConnectConfig::new(token.clone()),
-                        )
-                        .expect("connect remote shard")
+                        .expect("wrap duplex remote shard");
+                        Shard::from_remote_client(client)
                     }
                 };
                 shards.insert(stage, shard);
@@ -3338,8 +3350,8 @@ mod tests {
                 "{label} group.live()"
             );
             drop(group);
-            for srv in servers {
-                srv.shutdown();
+            for task in tasks {
+                task.abort();
             }
         }
 

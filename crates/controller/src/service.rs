@@ -10,10 +10,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use fabric::control::{
-    Ack, Control, ControlRequest, ControlResponse, GatewayInfo, Neighbors, RoutingTable,
-    WorkerInfo, WorkerStatus,
+    Ack, Control, ControlRequest, ControlResponse, GatewayInfo, Neighbors, PoolInfo, PoolOrders,
+    RoutingTable, WorkerInfo, WorkerStatus,
 };
-use ids::{GatewayId, MemberId, WorkerId};
+use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
 use crate::Handle;
 
@@ -31,8 +31,16 @@ impl Control for ControlServer {
         self.handle.register_gateway(info).await
     }
 
+    async fn register_pool(self, _: tarpc::context::Context, info: PoolInfo) -> PoolId {
+        self.handle.register_pool(info).await
+    }
+
     async fn deregister_worker(self, _: tarpc::context::Context, id: WorkerId) {
         self.handle.deregister_worker(id).await;
+    }
+
+    async fn deregister_pool(self, _: tarpc::context::Context, id: PoolId) {
+        self.handle.deregister_pool(id).await;
     }
 
     async fn heartbeat(self, _: tarpc::context::Context, id: MemberId) -> Ack {
@@ -51,6 +59,10 @@ impl Control for ControlServer {
         self.handle.watch_gateway_poll(since).await
     }
 
+    async fn watch_pool(self, _: tarpc::context::Context, id: PoolId, since: u64) -> PoolOrders {
+        self.handle.watch_pool_poll(id, since).await
+    }
+
     async fn report_state(
         self,
         _: tarpc::context::Context,
@@ -58,10 +70,6 @@ impl Control for ControlServer {
         report: fabric::control::StateReport,
     ) {
         self.handle.report_state(worker, report);
-    }
-
-    async fn forget_state(self, _: tarpc::context::Context, worker: WorkerId) {
-        self.handle.forget_state(worker);
     }
 
     async fn locate(
@@ -131,7 +139,7 @@ pub(crate) async fn serve(
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "{listen_addr}: a `unix://` control address is distributed serving, which needs a unix-domain socket; this build is single-node and speaks `tcp://`"
+                    "{listen_addr}: a `unix://` control address requires a unix-domain socket; this platform speaks `tcp://`"
                 ),
             ))
         }
