@@ -260,6 +260,10 @@ impl Split {
     }
 
     /// What one thread's spawn and join cost on this machine.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a unix measurement the tab never builds; the host's threads"
+    )]
     #[cfg(unix)]
     fn spawn(&self) -> f64 {
         if let Some(spawn) = self.spawn.get() {
@@ -980,12 +984,9 @@ impl Walk<'_, '_> {
     }
 
     /// Reads `out.len()` bytes of file `file_id` at `offset` into `out`.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            clippy::disallowed_methods,
-            reason = "a file path: the tab has no file system, so its open fails before the clock"
-        )
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a file path: the tab has no file system, so its open fails before the clock; off wasm32 (the host build poem-compiler's build script needs) threads are the host's"
     )]
     fn read_file_into(
         &self,
@@ -1934,12 +1935,9 @@ impl Walk<'_, '_> {
         Ok(out)
     }
 
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            clippy::disallowed_methods,
-            reason = "available_parallelism is Err on wasm32, so one worker: the serial branch returns before the scope"
-        )
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "available_parallelism is Err on wasm32, so one worker: the serial branch returns before the scope; off wasm32 (the host build poem-compiler's build script needs) threads are the host's"
     )]
     fn decode_bytes(
         &self,

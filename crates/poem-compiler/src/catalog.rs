@@ -377,20 +377,12 @@ impl Catalog {
     pub fn splits(&self) -> impl Iterator<Item = &Deployment> {
         let splits = self.split_rows();
         if splits.iter().any(|split| split.builds.get().is_none()) {
-            let threads = std::thread::available_parallelism()
-                .map_or(1, std::num::NonZero::get)
-                .clamp(1, 32)
-                .min(splits.len().max(1));
             let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..threads {
-                    scope.spawn(|| {
-                        while let Some(split) =
-                            splits.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                        {
-                            split.builds();
-                        }
-                    });
+            on_threads(splits.len(), || {
+                while let Some(split) =
+                    splits.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    split.builds();
                 }
             });
         }
@@ -423,23 +415,15 @@ impl Catalog {
         }
         let picked: Vec<std::sync::Mutex<Option<usize>>> =
             groups.iter().map(|_| std::sync::Mutex::new(None)).collect();
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .clamp(1, 32)
-            .min(groups.len().max(1));
         let next = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((_, ats)) = groups.get(idx) else {
-                            break;
-                        };
-                        let first = ats.iter().copied().find(|&at| splits[at].builds());
-                        *picked[idx].lock().expect("sample slot") = first;
-                    }
-                });
+        on_threads(groups.len(), || {
+            loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((_, ats)) = groups.get(idx) else {
+                    break;
+                };
+                let first = ats.iter().copied().find(|&at| splits[at].builds());
+                *picked[idx].lock().expect("sample slot") = first;
             }
         });
         let mut ats: Vec<usize> = picked
@@ -1024,6 +1008,29 @@ pub fn splits() -> impl Iterator<Item = &'static Deployment> {
     repository().splits()
 }
 
+/// `work` on as many threads as `items` and the machine allow, up to 32, each
+/// taking items until none are left. On wasm32, which spawns no thread, the
+/// caller's thread takes them all.
+fn on_threads(items: usize, work: impl Fn() + Sync) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = items;
+        work();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, 32)
+            .min(items.max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(&work);
+            }
+        });
+    }
+}
+
 /// `f` over each of `rows` with its trace on `platform`, where that builds:
 /// tracing each once, on up to 32 threads. The results come back in the
 /// order `rows` lists.
@@ -1036,23 +1043,15 @@ pub fn sweep_over<'a, T: Send>(
     let slots: Vec<std::sync::Mutex<Option<T>>> =
         items.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .clamp(1, 32)
-        .min(items.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        break;
-                    };
-                    if let Ok(trace) = item.try_trace(platform) {
-                        *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
-                    }
-                }
-            });
+    on_threads(items.len(), || {
+        loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            if let Ok(trace) = item.try_trace(platform) {
+                *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
+            }
         }
     });
     slots
