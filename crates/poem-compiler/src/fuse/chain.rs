@@ -330,9 +330,30 @@ pub(super) fn keeps_order(trace: &Trace, run: &[u32]) -> bool {
         aliases.clear();
         op.aliases(&mut aliases);
         ids.iter()
-            .all(|v| !written.contains(v) && !caches.contains(v))
+            .all(|v| !reads_one_of(trace, *v, &written) && !caches.contains(v))
             && aliases.iter().all(|(_, into)| !read.contains(into))
     })
+}
+
+/// Whether reading `v` reads one of `among`: `v` itself, or an arm of a
+/// merge it is, at any depth (a merge reads the arm its guard took).
+fn reads_one_of(trace: &Trace, v: ValueId, among: &[ValueId]) -> bool {
+    let mut stack = vec![v];
+    let mut seen = vec![v];
+    while let Some(v) = stack.pop() {
+        if among.contains(&v) {
+            return true;
+        }
+        if let Def::Merge(arms) = &trace.values[v.0 as usize].def {
+            for &(arm, _) in arms {
+                if !seen.contains(&arm) {
+                    seen.push(arm);
+                    stack.push(arm);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// The rows a lowerable op runs over: their leading dim and width.
