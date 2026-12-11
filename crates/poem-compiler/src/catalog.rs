@@ -1233,6 +1233,9 @@ mod lb1_tests {
             ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("ergo", "ergo-mini-bf16-kv-bf16"),
             ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
+            ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
+            ("lfm2_moe", "lfm25-24b-a2b-mini-bf16-kv-bf16"),
+            ("nanbeige4", "nanbeige43-3b-mini-bf16-kv-bf16"),
             ("infix", "infix-v1-mini-bf16-kv-bf16"),
             ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
             ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
@@ -1389,8 +1392,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            111,
-            "expected 111 single-file model packages in models/"
+            114,
+            "expected 114 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
