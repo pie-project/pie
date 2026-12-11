@@ -138,9 +138,14 @@ pub(super) fn cluster_and_attach_in_place(
     if already_contiguous {
         let span = (first as u32)..((last + 1) as u32);
         let cover_id = insert_cover(trace, uses, span, realization, explicit_io);
-        debug_assert_eq!(
-            poem_ir::cover::verify_laminar(&trace.covers, trace.nodes.len()),
-            Ok(())
+        // In place, the insert moves no other cover: the family stays laminar
+        // if the new one nests with each other cover and holds its children.
+        // (The whole family is verified once [`super::select::annotate_specs_where`]
+        // is done.)
+        debug_assert!(
+            nests_among(&trace.covers, cover_id),
+            "cover {cover_id:?} at {:?} breaks the laminar family",
+            trace.covers[cover_id.0 as usize].span
         );
         return Some((cover_id, None));
     }
@@ -215,6 +220,23 @@ pub(super) fn cluster_and_attach_in_place(
         Ok(())
     );
     Some((cover_id, Some(new_pos)))
+}
+
+/// Whether cover `id` nests with every other cover of `covers` (apart from it,
+/// or one inside the other, never the same span) and holds each child it
+/// names: what an insert in place must keep of a laminar family.
+fn nests_among(covers: &[Cover], id: CoverId) -> bool {
+    let new = &covers[id.0 as usize].span;
+    let inside = |a: &Range<u32>, b: &Range<u32>| b.start <= a.start && a.end <= b.end;
+    covers.iter().enumerate().all(|(i, c)| {
+        i == id.0 as usize
+            || c.span.end <= new.start
+            || new.end <= c.span.start
+            || (c.span != *new && (inside(&c.span, new) || inside(new, &c.span)))
+    }) && covers[id.0 as usize].children.iter().all(|child| {
+        let span = &covers[child.0 as usize].span;
+        *span != *new && inside(span, new)
+    })
 }
 
 /// Inserts a [`Realization`] at contiguous `span` into `trace.covers`,

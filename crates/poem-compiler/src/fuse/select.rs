@@ -498,6 +498,10 @@ pub fn annotate_specs_where(
             }
         }
     }
+    debug_assert_eq!(
+        poem_ir::cover::verify_laminar(&trace.covers, trace.nodes.len()),
+        Ok(())
+    );
 
     trace
 }
