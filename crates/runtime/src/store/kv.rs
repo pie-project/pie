@@ -2965,6 +2965,7 @@ impl KvStore {
     /// The shards' logical ids of device pages `pages`; `None` where no VM
     /// tracker is attached, or a page is not one of the device's.
     #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn vm_lids(&self, pages: &[PhysicalKvPageId]) -> Option<Vec<u32>> {
         self.pool.vm_kind()?;
         pages.iter().map(|&page| self.pool.vm_lid(page)).collect()

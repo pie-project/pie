@@ -603,6 +603,12 @@ pub fn verify_laminar(covers: &[Cover], node_count: usize) -> Result<(), CoverEr
             }
         }
     }
+    // A sweep decides a laminar, fully linked tree in O(n log n); only a
+    // tree it refuses is walked pair by pair, to name the first fault as
+    // ever.
+    if linked_laminar(covers, &parent_of) {
+        return Ok(());
+    }
     let is_descendant = |inner: usize, outer: usize| -> bool {
         let mut cur = parent_of[inner];
         while let Some(p) = cur {
@@ -647,6 +653,42 @@ pub fn verify_laminar(covers: &[Cover], node_count: usize) -> Result<(), CoverEr
         }
     }
     Ok(())
+}
+
+/// Whether `covers` (spans in bounds, each child strictly inside its one
+/// parent) is laminar with each cover's parent its innermost enclosing
+/// cover: no two spans equal, none partly overlapping, and every nesting
+/// linked. Swept in start order (an enclosing span first), the open covers
+/// are a nested chain; the innermost one a span does not outlive must hold
+/// it, and is the parent it must name.
+fn linked_laminar(covers: &[Cover], parent_of: &[Option<usize>]) -> bool {
+    let mut order: Vec<usize> = (0..covers.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (a, b) = (&covers[a].span, &covers[b].span);
+        a.start.cmp(&b.start).then(b.end.cmp(&a.end))
+    });
+    let mut open: Vec<usize> = Vec::new();
+    for (k, &i) in order.iter().enumerate() {
+        let span = &covers[i].span;
+        if k > 0 && covers[order[k - 1]].span == *span {
+            return false;
+        }
+        while open
+            .last()
+            .is_some_and(|&o| covers[o].span.end <= span.start)
+        {
+            open.pop();
+        }
+        let enclosing = open.last().copied();
+        if enclosing.is_some_and(|o| covers[o].span.end < span.end) {
+            return false;
+        }
+        if parent_of[i] != enclosing {
+            return false;
+        }
+        open.push(i);
+    }
+    true
 }
 
 /// Root (top-level) covers not referenced as children of any other cover,
@@ -1125,6 +1167,129 @@ mod tests {
             banks: Vec::new(),
             ragged_axes: Vec::new(),
         }
+    }
+
+    /// The pairwise reading of a laminar tree, as `verify_laminar` had it.
+    fn pairwise_ok(covers: &[Cover], n: u32) -> bool {
+        if covers
+            .iter()
+            .any(|c| c.span.start >= c.span.end || c.span.end > n)
+        {
+            return false;
+        }
+        let mut parent_of = vec![None; covers.len()];
+        for (i, p) in covers.iter().enumerate() {
+            for &c in &p.children {
+                let Some(child) = covers.get(c.0 as usize) else {
+                    return false;
+                };
+                if parent_of[c.0 as usize].is_some()
+                    || !(child.span.start >= p.span.start
+                        && child.span.end <= p.span.end
+                        && child.span != p.span)
+                {
+                    return false;
+                }
+                parent_of[c.0 as usize] = Some(i);
+            }
+        }
+        let below = |inner: usize, outer: usize| {
+            let mut cur = parent_of[inner];
+            while let Some(p) = cur {
+                if p == outer {
+                    return true;
+                }
+                cur = parent_of[p];
+            }
+            false
+        };
+        for i in 0..covers.len() {
+            for j in (i + 1)..covers.len() {
+                let (a, b) = (&covers[i].span, &covers[j].span);
+                let disjoint = a.end <= b.start || b.end <= a.start;
+                let a_in_b = a.start >= b.start && a.end <= b.end;
+                let b_in_a = b.start >= a.start && b.end <= a.end;
+                if a == b
+                    || (!disjoint && !a_in_b && !b_in_a)
+                    || (a_in_b && !below(i, j))
+                    || (b_in_a && !below(j, i))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn the_sweep_reads_a_laminar_tree_as_the_pairs_do() {
+        // Every family of up to four spans over six nodes, each cover naming
+        // its innermost enclosing cover, none, or the wrong one as parent.
+        let spans: Vec<Range<u32>> = (0..6u32)
+            .flat_map(|s| (s + 1..=6).map(move |e| s..e))
+            .collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let (mut ok, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let count = 1 + next(4);
+            let mut covers: Vec<Cover> = (0..count)
+                .map(|_| Cover {
+                    span: spans[next(spans.len())].clone(),
+                    children: vec![],
+                    ins: vec![],
+                    outs: vec![],
+                    candidates: vec![],
+                })
+                .collect();
+            for i in 0..count {
+                let inner = (0..count)
+                    .filter(|&j| {
+                        let (a, b) = (&covers[i].span, &covers[j].span);
+                        j != i && b.start <= a.start && a.end <= b.end && a != b
+                    })
+                    .min_by_key(|&j| covers[j].span.end - covers[j].span.start);
+                let parent = match next(5) {
+                    0 => None,
+                    1 => Some(next(count)),
+                    _ => inner,
+                };
+                if let Some(p) = parent.filter(|&p| p != i) {
+                    covers[p].children.push(CoverId(i as u32));
+                }
+            }
+            let expected = pairwise_ok(&covers, 6);
+            assert_eq!(verify_laminar(&covers, 6).is_ok(), expected, "{covers:?}");
+            // (and the sweep alone, past the checks before it, says so too)
+            let mut parent_of = vec![None; count];
+            let mut linked = true;
+            for (p, cover) in covers.iter().enumerate() {
+                for c in &cover.children {
+                    let c = c.0 as usize;
+                    let (a, b) = (&covers[c].span, &cover.span);
+                    linked &=
+                        parent_of[c].is_none() && b.start <= a.start && a.end <= b.end && a != b;
+                    parent_of[c] = Some(p);
+                }
+            }
+            if linked {
+                assert_eq!(linked_laminar(&covers, &parent_of), expected, "{covers:?}");
+            }
+            if expected {
+                ok += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(
+            ok > 1_000 && refused > 1_000,
+            "{ok} laminar, {refused} refused"
+        );
     }
 
     #[test]

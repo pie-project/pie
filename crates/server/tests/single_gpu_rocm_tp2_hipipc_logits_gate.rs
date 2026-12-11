@@ -2,8 +2,8 @@
 //! `CommTransportKind::HipIpc`.
 //!
 //! Rank 0 is a local `ShardCore` in this process; rank 1 is a real
-//! `server::shard_host` daemon in a child OS process sharing `hip:0`, reached
-//! through `Shard::connect`, so `hipIpcOpenMemHandle` runs across two genuine
+//! `server::rendezvous::join_cluster` follower in a child OS process sharing `hip:0`,
+//! reached through `RendezvousListener`, so `hipIpcOpenMemHandle` runs across two genuine
 //! processes. Logits must match the 1-rank oracle within the CUDA `TP=2`
 //! tolerances, and both ranks must report zero unrecorded/eager fires and zero
 //! host syncs.
@@ -15,7 +15,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -33,9 +32,9 @@ use engine::wire::{
 };
 use poem_compiler::project::{MeshPlan, project_all_stages};
 use poem_ir::Platform;
+use server::rendezvous::{FollowerBackendConfig, RendezvousListener, join_cluster};
 use server::tp_gate::{assert_tp_logits_within_bounds, rel_rmse_stats};
 use shard::group::ShardGroup;
-use shard::remote::RemoteConnectConfig;
 use shard::{Shard, ShardCore};
 
 const TOKEN: &str = "single-gpu-rocm-tp2-hipipc-logits-secret";
@@ -78,76 +77,76 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Child half: serves one `cuda` (HIP) backend over `shard_host` until the
-/// parent closes our stdin, then exits.
+/// Child half: dials the parent's `RendezvousListener` via `join_cluster` and
+/// serves one `cuda` (HIP) backend until clean coordinator shutdown.
 #[test]
-fn rocm_tp2_shard_host_child() {
+fn rocm_tp2_shard_follower_child() {
     let Some(dir) = std::env::var_os(CHILD_ENV) else {
         return;
     };
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = PathBuf::from(dir);
     let home = dir.join("child-home");
     std::fs::create_dir_all(&home).unwrap();
-    let server = server::shard_host::start(server::shard_host::ShardHostConfig {
-        diagnostics: None,
-        listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        auth_token_file: dir.join("token"),
-        engine: "cuda".into(),
-        device: Some("cuda:0".into()),
-        seed: None,
-        checkpoint: None,
-        abort_grace: Duration::from_secs(5),
-        exit_on_fatal_disconnect: false,
-        home,
-        data_port: None,
-        comm_advertise: Vec::new(),
-        budget_device: None,
-        snapshot_dir: None,
-    })
-    .expect("start shard host");
-    let tmp_addr = dir.join("addr.tmp");
-    std::fs::write(&tmp_addr, server.bound_addr().to_string()).unwrap();
-    std::fs::rename(&tmp_addr, dir.join("addr")).unwrap();
-    let mut sink = Vec::new();
-    let _ = std::io::stdin().read_to_end(&mut sink);
-    server.shutdown();
+    let leader_addr = std::fs::read_to_string(dir.join("leader_addr")).expect("read leader_addr");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(join_cluster(
+        leader_addr.trim(),
+        FollowerBackendConfig {
+            engine: "cuda".into(),
+            device: Some("cuda:0".into()),
+            auth_token: Some(TOKEN.into()),
+            home,
+            abort_grace: Duration::from_secs(5),
+            exit_on_fatal_disconnect: false,
+            ..FollowerBackendConfig::default()
+        },
+        None,
+        Duration::from_secs(120),
+    ))
+    .expect("join_cluster as ROCm shard follower");
 }
 
-fn spawn_child(dir: &Path) -> (ChildGuard, String) {
+fn spawn_child(dir: &Path) -> (ChildGuard, Shard) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut listener = RendezvousListener::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Some(TOKEN.to_string()),
+    )
+    .expect("bind rendezvous listener");
+    std::fs::write(dir.join("leader_addr"), listener.local_addr().to_string()).unwrap();
+
     let exe = std::env::current_exe().expect("current_exe");
     let child = Command::new(exe)
         .args([
             "--exact",
-            "rocm_tp2_shard_host_child",
+            "rocm_tp2_shard_follower_child",
             "--nocapture",
             "--test-threads=1",
         ])
         .env(CHILD_ENV, dir)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .spawn()
-        .expect("spawn shard-host child");
-    let mut guard = ChildGuard(child);
-    let addr_file = dir.join("addr");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if let Ok(addr) = std::fs::read_to_string(&addr_file) {
-            return (guard, addr);
-        }
-        if let Some(status) = guard.0.try_wait().expect("try_wait") {
-            panic!("shard-host child exited before binding: {status}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "shard-host child did not bind within 120 s"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        .expect("spawn shard follower child");
+    let guard = ChildGuard(child);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build test tokio runtime");
+    let mut joined = rt
+        .block_on(listener.collect_shards(1, Duration::from_secs(120)))
+        .expect("collect 1 ROCm shard follower");
+    assert_eq!(joined.len(), 1);
+    (guard, joined.remove(0).shard)
 }
 
-/// Opens a `TP=2` group sharing `hip:0`: rank 0 local, rank 1 the shard-host
-/// child. Both all-reduce over HipIpc, rendezvousing through one UDS coordinator.
+/// Opens a `TP=2` group sharing `hip:0`: rank 0 local, rank 1 the joined
+/// follower child. Both all-reduce over HipIpc, rendezvousing through one UDS coordinator.
 fn open_tp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, ShardGroup) {
-    let (child, child_addr) = spawn_child(dir);
+    let (child, child_shard) = spawn_child(dir);
     let policy = HandshakePolicy::open_loopback(CommId::DEFAULT_TP, 2)
         .with_shared_secret("shard-auth", TOKEN.to_string());
     let tp_coord = HostCoordinator::bind_uds(dir.join("tp.sock"), policy, None).expect("bind UDS");
@@ -206,10 +205,7 @@ fn open_tp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, 
             ShardCore::new(open_cuda(shared_cache)).with_auth_token(TOKEN.to_string()),
         )),
     );
-    shards.insert(
-        1,
-        Shard::connect(&child_addr, RemoteConnectConfig::new(TOKEN)).expect("connect rank 1"),
-    );
+    shards.insert(1, child_shard);
 
     let plan = ShardGroupPlan {
         replica_id: 0,
@@ -495,7 +491,7 @@ fn single_gpu_rocm_tp2_hipipc_killed_rank_faults_without_hang() {
 /// Opens a `PP=2` group sharing `hip:0`: stage 0 local, stage 1 the shard-host
 /// child, the stage edge over a live TCP coordinator.
 fn open_pp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, ShardGroup) {
-    let (child, child_addr) = spawn_child(dir);
+    let (child, child_shard) = spawn_child(dir);
     let edge = CommId(100);
     let edge_coord = HostCoordinator::bind_tcp(
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -578,10 +574,7 @@ fn open_pp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, 
             ShardCore::new(open_cuda(shared_cache)).with_auth_token(TOKEN.to_string()),
         )),
     );
-    shards.insert(
-        1,
-        Shard::connect(&child_addr, RemoteConnectConfig::new(TOKEN)).expect("connect stage 1"),
-    );
+    shards.insert(1, child_shard);
     let plan = ShardGroupPlan {
         replica_id: 0,
         mesh: MeshDims {

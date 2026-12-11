@@ -30,10 +30,8 @@ export class Server {
    * language component (`import "@pie-project/language-python"`) installed.
    */
   static start(options: StartOptions | Config): Promise<Server>;
-  /** `ws://host:port` the engine listens on; `pie://local` in the browser. */
+  /** `pie://local` for the embedded in-process engine. */
   readonly url: string;
-  /** Node: `http://host:port`, where the OpenAI / Anthropic / Gemini routes live. */
-  readonly httpUrl?: string;
   /** True until `shutdown()` resolves. */
   readonly running: boolean;
   /** A language component (`python`, `javascript`) from bytes or a URL. */

@@ -29,12 +29,18 @@ PIE = Path(os.environ.get("PIE_BIN", ROOT / "target/release/pie"))
 BUILT = ("built_at_register", "built_in_fire", "compiled", "unrecorded")
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 async def main():
     home = Path(tempfile.mkdtemp(prefix="pie-prefill-lengths."))
     cache = Path(tempfile.mkdtemp(prefix="pie-prefill-lengths-cc."))
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
+    ctrl_port = free_port()
+    worker_port = free_port()
     cfg = home / "cfg.toml"
     cfg.write_text(f'[server]\nlisten = "127.0.0.1:{port}"\nverbose = false\n\n[model]\nname = "default"\n'
                    f'source = "{args.model}"\n\n[engine]\ntype = "{args.engine}"\ndevice = ["{args.engine}:0"]\n'
@@ -43,12 +49,27 @@ async def main():
     subprocess.run([str(PIE), "--config", str(cfg), "model", "import", args.model], env=env, check=True,
                    capture_output=True, timeout=1800)
     log_path = home / "serve.log"
-    srv = subprocess.Popen([str(PIE), "--config", str(cfg), "serve"], stdout=open(log_path, "w"),
-                           stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    ctrl = subprocess.Popen(
+        [str(PIE.parent / "pie-controller"), "--listen", f"127.0.0.1:{ctrl_port}"],
+        stdout=open(home / "controller.log", "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
+    )
+    gw = subprocess.Popen(
+        [
+            str(PIE.parent / "pie-gateway"),
+            "--listen", f"127.0.0.1:{port}",
+            "--worker-listen", f"127.0.0.1:{worker_port}",
+            "--controller", f"127.0.0.1:{ctrl_port}",
+        ],
+        stdout=open(home / "gateway.log", "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
+    )
+    srv = subprocess.Popen(
+        [str(PIE), "--config", str(cfg), "serve", "--controller", f"127.0.0.1:{ctrl_port}"],
+        stdout=open(log_path, "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
+    )
     failed = []
     try:
         t0 = time.monotonic()
-        while "Server ready" not in log_path.read_text(errors="ignore"):
+        while "Cluster runtime ready" not in log_path.read_text(errors="ignore"):
             if srv.poll() is not None or time.monotonic() - t0 > 2400:
                 raise SystemExit(f"the server did not come up: see {log_path}")
             await asyncio.sleep(0.1)
@@ -82,13 +103,14 @@ async def main():
             before = now
         await asyncio.wait_for(c.close(), 30)
     finally:
-        if srv.poll() is None:
-            os.killpg(srv.pid, signal.SIGTERM)
-            try:
-                srv.wait(30)
-            except subprocess.TimeoutExpired:
-                os.killpg(srv.pid, signal.SIGKILL)
-                srv.wait()
+        for proc in (srv, gw, ctrl):
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
         shutil.rmtree(cache, ignore_errors=True)
         if not args.keep_home and not failed:
             shutil.rmtree(home, ignore_errors=True)

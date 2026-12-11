@@ -458,6 +458,9 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn nvrtc_compiles_pie_layout_header_with_static_asserts() {
+        if !crate::kernels_cuda::jit::nvrtc::nvrtc_is_here() {
+            return;
+        }
         let src = r#"
 #include "pie_layout.cuh"
 #include "device.cuh"

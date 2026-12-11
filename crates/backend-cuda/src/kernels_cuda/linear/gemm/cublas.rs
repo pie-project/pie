@@ -1654,6 +1654,10 @@ mod tests {
 
     #[test]
     fn tile_and_skinny_rows_are_invariant_to_lt_pick() {
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
         let tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
         let (m, n, k) = (32u32, 248_320u32, 1024u32);
         let before_tile = tile(&tuning, m, n, k);

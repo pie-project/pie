@@ -1,19 +1,34 @@
-//! Gate (A): Authenticated TLS 1.3 remote `Shard::connect`, `pie shard --listen`,
-//! and `pie serve --pp-shards 127.0.0.1:<port>,local` across 2 OS processes.
+//! Gate (A): Authenticated TLS 1.3 Pull-Rendezvous (`--rendezvous` / `--join`),
+//! multi-process `PP=2` shard serving, `ABORT_GRACE` fatal exit on coordinator
+//! loss, and multi-process `--ep 2` coupled expert-parallel runtime serving.
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "wgpu"
+))]
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use backend_cpu::{CpuBackend, deterministic_weights};
 use comm::{CommConfig, CommGroupKind, CommTransportKind};
-use common::{ProcessGuard, argmax, bind_tcp_coord, comm_channel, free_loopback_addr, pie_bin};
-#[cfg(any(feature = "cuda", feature = "vulkan", feature = "wgpu"))]
-use common::{query_chat_concurrent, spawn_serve, spawn_shard};
+use common::{
+    ProcessGuard, argmax, bind_tcp_coord, comm_channel, free_loopback_addr, pie_bin,
+    spawn_joined_shard,
+};
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "wgpu"
+))]
+use common::{TestCluster, query_chat_concurrent, spawn_join_follower, spawn_serve};
 use engine::StepRules;
 use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
@@ -24,9 +39,13 @@ use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weigh
 use poem_compiler::project::{MeshPlan, project_all_stages};
 use runtime::scheduler::ProcessId;
 use runtime::scheduler::cohort::{CohortScheduler, StepKind};
+use server::rendezvous::{
+    FollowerBackendConfig, JoinHello, JoinWelcome, RendezvousListener, join_cluster,
+    probe_node_facts,
+};
 use shard::Shard;
 use shard::group::{DRAIN_GRACE, ShardGroup};
-use shard::remote::RemoteConnectConfig;
+use shard::remote::{build_client_tls_config, read_msg, write_msg};
 
 fn four_layer_trace() -> Trace {
     struct FourLayer;
@@ -117,83 +136,104 @@ fn make_submission(slot: u32, tokens: &[u32], held: u32) -> FrameSubmission {
     })
 }
 
-fn spawn_cpu_shard(
-    addr: SocketAddr,
-    token_file: &Path,
-    seed: u64,
-    abort_grace_ms: u64,
-    pie_home: &Path,
-) -> ProcessGuard {
-    std::fs::create_dir_all(pie_home).expect("mkdir home");
-    let mut cmd = Command::new(pie_bin());
-    cmd.args([
-        "shard",
-        "--listen",
-        &addr.to_string(),
-        "--auth-token-file",
-        &token_file.display().to_string(),
-        "--engine",
-        "cpu",
-        "--seed",
-        &seed.to_string(),
-        "--abort-grace-ms",
-        &abort_grace_ms.to_string(),
-    ])
-    .env("PIE_HOME", pie_home);
-    ProcessGuard::spawn_and_wait(
-        &mut cmd,
-        "Shard ready at tls://",
-        "cpu pie shard",
-        Duration::from_secs(15),
-    )
-}
-
 #[test]
 fn remote_shard_tls13_auth_abi_pp2_64tok_3concurrent_and_drain_grace_gate() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let tmp = tempfile::tempdir().expect("tempdir");
     let token_file = tmp.path().join("shard.token");
     let token = "pie-remote-shard-secret-token-2026";
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
-    let shard_addr = free_loopback_addr();
-    let mut shard_guard =
-        spawn_cpu_shard(shard_addr, &token_file, 4242, 500, &tmp.path().join("home"));
-    let addr_str = shard_addr.to_string();
 
-    // 1. Wrong auth token & mismatched ABI/schema hashes rejected over TLS 1.3.
-    assert!(
-        Shard::connect(&addr_str, RemoteConnectConfig::new("wrong-secret"))
+    // 1. Wrong auth token & mismatched ABI/schema hashes rejected over TLS 1.3 pull-rendezvous.
+    {
+        let rdv = RendezvousListener::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Some(token.to_string()),
+        )
+        .expect("bind rendezvous");
+        let rdv_addr = rdv.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let auth_err = rt
+            .block_on(join_cluster(
+                &rdv_addr.to_string(),
+                FollowerBackendConfig {
+                    engine: "cpu".into(),
+                    auth_token: Some("wrong-secret".into()),
+                    exit_on_fatal_disconnect: false,
+                    ..FollowerBackendConfig::default()
+                },
+                None,
+                Duration::from_secs(5),
+            ))
             .err()
-            .unwrap()
-            .to_string()
-            .contains("AuthFailed")
-    );
-    for bad in [
-        {
-            let mut c = RemoteConnectConfig::new(token);
-            c.handshake.poem_ir_schema_hash ^= 0x1234_5678;
-            c
-        },
-        {
-            let mut c = RemoteConnectConfig::new(token);
-            c.handshake.eta_ir_schema_hash ^= 0xabcd_ef01;
-            c
-        },
-        {
-            let mut c = RemoteConnectConfig::new(token);
-            c.handshake.build_abi_stamp = "0.0.0-incompatible".into();
-            c
-        },
-    ] {
-        assert!(
-            Shard::connect(&addr_str, bad)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("AbiMismatch")
-        );
+            .expect("wrong auth token must fail")
+            .to_string();
+        assert!(auth_err.contains("AuthFailed"), "got: {auth_err}");
+
+        let facts = probe_node_facts("cpu", None, None).unwrap();
+        for bad_hs in [
+            {
+                let mut h = ShardHandshake::default();
+                h.poem_ir_schema_hash ^= 0x1234_5678;
+                h
+            },
+            {
+                let mut h = ShardHandshake::default();
+                h.eta_ir_schema_hash ^= 0xabcd_ef01;
+                h
+            },
+            ShardHandshake {
+                build_abi_stamp: "0.0.0-incompatible".into(),
+                ..ShardHandshake::default()
+            },
+        ] {
+            let welcome = rt.block_on(async {
+                let tcp = tokio::net::TcpStream::connect(rdv_addr).await.unwrap();
+                let tls_cfg = build_client_tls_config(None).unwrap();
+                let sn = "pie-shard.local".try_into().unwrap();
+                let mut tls = tokio_rustls::TlsConnector::from(tls_cfg)
+                    .connect(sn, tcp)
+                    .await
+                    .unwrap();
+                write_msg(
+                    &mut tls,
+                    &JoinHello {
+                        handshake: bad_hs,
+                        auth_token: token.to_string(),
+                        facts: facts.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+                read_msg::<_, JoinWelcome>(&mut tls).await.unwrap()
+            });
+            assert!(
+                matches!(
+                    welcome,
+                    JoinWelcome::Rejected {
+                        code: shard::remote::RejectCode::AbiMismatch,
+                        ..
+                    }
+                ),
+                "expected AbiMismatch, got {welcome:?}"
+            );
+        }
     }
 
-    // 2. 1-rank PP=1 oracle vs 2-process remote PP=2 over authenticated TCP HostCoordinator.
+    // 2. 1-rank PP=1 oracle vs 2-process pull-rendezvous PP=2 over authenticated TCP HostCoordinator.
+    let (mut shard_guard, joined_shard) = spawn_joined_shard(
+        &tmp.path().join("home"),
+        &token_file,
+        "cpu",
+        None,
+        None,
+        Some(4242),
+        "cpu pie serve --join",
+    );
+
     let whole = four_layer_trace();
     let oracle_plan = ShardGroupPlan {
         replica_id: 0,
@@ -238,10 +278,7 @@ fn remote_shard_tls13_auth_abi_pp2_64tok_3concurrent_and_drain_grace_gate() {
     );
     let projections = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
     let pp_shards = BTreeMap::from([
-        (
-            0u32,
-            Shard::connect(&addr_str, RemoteConnectConfig::new(token)).expect("TLS 1.3 connect"),
-        ),
+        (0u32, joined_shard),
         (
             1u32,
             Shard::loopback(Box::new(
@@ -376,11 +413,18 @@ fn remote_shard_tls13_auth_abi_pp2_64tok_3concurrent_and_drain_grace_gate() {
 
 #[test]
 fn remote_shard_abort_grace_helper_entry() {
-    let Ok(addr) = std::env::var("PIE_TEST_COORDINATOR_TARGET") else {
+    let Ok(bind_str) = std::env::var("PIE_TEST_COORDINATOR_BIND") else {
         return;
     };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let bind_addr: SocketAddr = bind_str.parse().expect("bind addr");
     let token = std::env::var("PIE_TEST_COORDINATOR_TOKEN").expect("token env");
-    let mut shard = Shard::connect(&addr, RemoteConnectConfig::new(token)).expect("helper connect");
+    let mut listener =
+        RendezvousListener::bind(bind_addr, Some(token)).expect("helper bind rendezvous");
+    let mut joined = common::http_runtime()
+        .block_on(listener.collect_shards(1, Duration::from_secs(15)))
+        .expect("helper collect follower");
+    let mut shard = joined.remove(0).shard;
     shard
         .open(ShardLoadPlan {
             handshake: ShardHandshake::default(),
@@ -400,41 +444,30 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
     let token_file = tmp.path().join("shard.token");
     let token = "abort-grace-token-99";
     std::fs::write(&token_file, token).unwrap();
-    let shard_addr = free_loopback_addr();
+    let rdv_addr = free_loopback_addr();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
+    let cfg_path = home.join("follower.toml");
+    std::fs::write(&cfg_path, "[engine]\ntype = \"cpu\"\nseed = 77\n").unwrap();
+
+    // Start `--join` follower BEFORE coordinator helper binds `rdv_addr`!
     let mut shard_child = Command::new(pie_bin())
         .args([
-            "shard",
-            "--listen",
-            &shard_addr.to_string(),
+            "-c",
+            &cfg_path.display().to_string(),
+            "serve",
+            "--join",
+            &rdv_addr.to_string(),
             "--auth-token-file",
             &token_file.display().to_string(),
             "--engine",
             "cpu",
-            "--seed",
-            "77",
-            "--abort-grace-ms",
-            "300",
         ])
         .env("PIE_HOME", &home)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn shard");
-    let stdout = shard_child.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.contains("Shard ready at tls://") {
-                let _ = tx.send(());
-                break;
-            }
-        }
-    });
-    rx.recv_timeout(Duration::from_secs(15))
-        .expect("shard ready");
+        .expect("spawn --join follower");
 
     let mut helper_cmd = Command::new(std::env::current_exe().unwrap());
     helper_cmd
@@ -443,27 +476,27 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
             "remote_shard_abort_grace_helper_entry",
             "--nocapture",
         ])
-        .env("PIE_TEST_COORDINATOR_TARGET", shard_addr.to_string())
+        .env("PIE_TEST_COORDINATOR_BIND", rdv_addr.to_string())
         .env("PIE_TEST_COORDINATOR_TOKEN", token);
     let mut coord_guard = ProcessGuard::spawn_and_wait(
         &mut helper_cmd,
         "HELPER_OPENED",
         "coord helper",
-        Duration::from_secs(15),
+        Duration::from_secs(20),
     );
     let killed_at = Instant::now();
     coord_guard.kill_now();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(6);
     let status = loop {
         if let Some(st) = shard_child.try_wait().unwrap() {
             break st;
         }
         assert!(
             Instant::now() < deadline,
-            "remote pie shard did not exit within ABORT_GRACE"
+            "pie serve --join follower did not exit within ABORT_GRACE"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
     };
     assert_eq!(
         status.code(),
@@ -473,7 +506,46 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
     );
 }
 
-#[cfg(any(feature = "cuda", feature = "vulkan", feature = "wgpu"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "wgpu"
+))]
+fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> std::path::PathBuf {
+    let snap_dir = tmp.join("qwen3-sim-snap");
+    let zt_path = tmp.join("qwen3-sim.zt");
+    std::fs::create_dir_all(home).unwrap();
+    write_qwen3_sim_snapshot(&snap_dir);
+
+    let imp = Command::new(pie_bin())
+        .args([
+            "model",
+            "import",
+            &snap_dir.display().to_string(),
+            "--deployment",
+            "qwen3-sim-bf16-kv-bf16",
+            "--keep-source",
+            "--out",
+            &zt_path.display().to_string(),
+        ])
+        .env("PIE_HOME", home)
+        .output()
+        .expect("pie model import");
+    assert!(
+        imp.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    zt_path
+}
+
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "wgpu"
+))]
 fn write_qwen3_sim_snapshot(dir: &Path) {
     let (hidden, heads, kv_heads, head_dim, inter, vocab, layers) =
         (256i64, 2i64, 1i64, 128i64, 256i64, 512i64, 2i64);
@@ -607,40 +679,22 @@ fn write_qwen3_sim_snapshot(dir: &Path) {
 }
 
 #[test]
-#[cfg(any(feature = "cuda", feature = "vulkan", feature = "wgpu"))]
-fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() {
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "wgpu"
+))]
+fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_rank() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (snap_dir, zt_path, home) = (
-        tmp.path().join("qwen3-sim-snap"),
-        tmp.path().join("qwen3-sim.zt"),
-        tmp.path().join("home"),
-    );
-    std::fs::create_dir_all(&home).unwrap();
-    write_qwen3_sim_snapshot(&snap_dir);
-
-    let imp = Command::new(pie_bin())
-        .args([
-            "model",
-            "import",
-            &snap_dir.display().to_string(),
-            "--deployment",
-            "qwen3-sim-bf16-kv-bf16",
-            "--out",
-            &zt_path.display().to_string(),
-        ])
-        .env("PIE_HOME", &home)
-        .output()
-        .expect("pie model import");
-    assert!(
-        imp.status.success(),
-        "import failed: {}",
-        String::from_utf8_lossy(&imp.stderr)
-    );
+    let home = tmp.path().join("home");
+    let zt_path = import_qwen3_sim_zt(tmp.path(), &home);
 
     let prompts = ["t10 t11 t12 t13", "t20 t21 t22 t23 t24", "t30 t31 t32"];
     let zt_str = zt_path.display().to_string();
-    let base_addr = free_loopback_addr();
-    let base_listen = base_addr.to_string();
+
+    let base_cluster = TestCluster::start();
+    let base_ctrl = base_cluster.controller_addr.to_string();
     let mut base_proc = spawn_serve(
         &home,
         &[
@@ -649,37 +703,41 @@ fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() 
             "cpu",
             "--pp",
             "1",
-            "--listen",
-            &base_listen,
+            "--controller",
+            &base_ctrl,
         ],
-        "Server ready",
+        "Cluster runtime ready",
         "baseline CPU pie serve",
-        Duration::from_secs(60),
+        Duration::from_secs(90),
     );
-    let base_texts = query_chat_concurrent(base_addr, &prompts, 64)
+    let base_texts = query_chat_concurrent(base_cluster.gateway_http_addr, &prompts, 64)
         .unwrap_or_else(|e| panic!("baseline failed: {e}\n{}", base_proc.logs_raw()));
     base_proc.kill_now();
+    drop(base_cluster);
     assert!(
         base_texts
             .iter()
             .all(|(toks, txt)| *toks > 0 && !txt.is_empty())
     );
 
+    let pp_cluster = TestCluster::start();
+    let pp_ctrl = pp_cluster.controller_addr.to_string();
+    let rdv_addr = free_loopback_addr();
+    let rdv_str = rdv_addr.to_string();
     let token_file = tmp.path().join("pp.token");
-    std::fs::write(&token_file, "cli-pp-shards-token-2026\n").unwrap();
-    let (mut shard_proc, shard_addr) = spawn_shard(
-        &home,
-        &token_file,
+    std::fs::write(&token_file, "cli-pull-rendezvous-token-2026\n").unwrap();
+    let tok_str = token_file.display().to_string();
+
+    // Start `--join` follower BEFORE `--rendezvous` leader to test startup-race retry!
+    let mut shard_proc = spawn_join_follower(
+        &tmp.path().join("follower-home"),
+        &rdv_str,
+        Some(&token_file),
         "cpu",
         None,
         None,
-        "remote CPU pie shard",
-    );
-    let pp_addr = free_loopback_addr();
-    let (pp_spec, tok_str, pp_listen) = (
-        format!("{shard_addr},local"),
-        token_file.display().to_string(),
-        pp_addr.to_string(),
+        None,
+        "remote CPU pie serve --join",
     );
     let mut pp_proc = spawn_serve(
         &home,
@@ -687,28 +745,134 @@ fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() 
             &zt_str,
             "--engine",
             "cpu",
-            "--pp-shards",
-            &pp_spec,
+            "--pp",
+            "2",
+            "--rendezvous",
+            &rdv_str,
             "--auth-token-file",
             &tok_str,
-            "--listen",
-            &pp_listen,
+            "--controller",
+            &pp_ctrl,
         ],
-        "Server ready",
-        "CPU pie serve --pp-shards",
-        Duration::from_secs(60),
+        "Cluster runtime ready",
+        "CPU pie serve --pp 2 --rendezvous",
+        Duration::from_secs(90),
     );
-    let remote_texts = query_chat_concurrent(pp_addr, &prompts, 64)
-        .unwrap_or_else(|e| panic!("pp-shards failed: {e}\n{}", pp_proc.logs_raw()));
+    let remote_texts = query_chat_concurrent(pp_cluster.gateway_http_addr, &prompts, 64)
+        .unwrap_or_else(|e| {
+            panic!(
+                "pull-rendezvous PP=2 failed: {e}\n--- leader ---\n{}\n--- follower ---\n{}",
+                pp_proc.logs_raw(),
+                shard_proc.logs_raw()
+            )
+        });
     pp_proc.kill_now();
     shard_proc.kill_now();
 
     for i in 0..base_texts.len() {
         assert_eq!(
             remote_texts[i], base_texts[i],
-            "2-process pp-shards HTTP mismatch on request {i}"
+            "2-process pull-rendezvous PP=2 HTTP mismatch on request {i}"
         );
     }
+}
+
+#[test]
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "vulkan",
+    feature = "wgpu"
+))]
+fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let leader_home = tmp.path().join("ep-leader-home");
+    let zt_path = import_qwen3_sim_zt(tmp.path(), &leader_home);
+    let zt_str = zt_path.display().to_string();
+
+    let cluster = TestCluster::start();
+    let ctrl_str = cluster.controller_addr.to_string();
+    let rdv_addr = free_loopback_addr();
+    let rdv_str = rdv_addr.to_string();
+    let token_file = tmp.path().join("ep.token");
+    std::fs::write(&token_file, "cli-ep2-rendezvous-token\n").unwrap();
+    let tok_str = token_file.display().to_string();
+
+    // Follower runs bare `pie serve --engine cpu --join <rdv_addr> --auth-token-file <tok>`:
+    // zero model, zero controller, zero --ep-group/--ep-rank/--ep-size flags!
+    let mut follower_cmd = Command::new(pie_bin());
+    follower_cmd
+        .args([
+            "serve",
+            "--engine",
+            "cpu",
+            "--join",
+            &rdv_str,
+            "--auth-token-file",
+            &tok_str,
+        ])
+        .env("PIE_HOME", tmp.path().join("ep-follower-home"));
+    let mut ep_follower = ProcessGuard::spawn_piped(&mut follower_cmd, "EP rank 1 follower");
+
+    let mut ep_leader = spawn_serve(
+        &leader_home,
+        &[
+            &zt_str,
+            "--engine",
+            "cpu",
+            "--ep",
+            "2",
+            "--rendezvous",
+            &rdv_str,
+            "--auth-token-file",
+            &tok_str,
+            "--controller",
+            &ctrl_str,
+        ],
+        "Cluster runtime ready",
+        "EP rank 0 leader",
+        Duration::from_secs(90),
+    );
+
+    // Wait for EP follower to also print "Cluster runtime ready" so both EP runtimes
+    // are registered with `pie-controller` and dialed by `pie-gateway`.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ep_follower
+        .logs_stripped()
+        .contains("Cluster runtime ready")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "EP follower did not boot runtime within 60s:\n{}",
+            ep_follower.logs_raw()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let prompts = ["t10 t11 t12 t13", "t20 t21 t22 t23 t24", "t30 t31 t32"];
+    let out = query_chat_concurrent(cluster.gateway_http_addr, &prompts, 16).unwrap_or_else(|e| {
+        panic!(
+            "EP=2 serving failed: {e}\n--- leader ---\n{}\n--- follower ---\n{}",
+            ep_leader.logs_raw(),
+            ep_follower.logs_raw()
+        )
+    });
+    assert!(out.iter().all(|(toks, txt)| *toks > 0 && !txt.is_empty()));
+
+    // Killing EP follower triggers atomic EpWatchGuard fatal fault exit on EP leader!
+    ep_follower.kill_now();
+    let status = ep_leader
+        .wait_exit(server::DRAIN_GRACE + Duration::from_secs(10))
+        .unwrap_or_else(|| {
+            panic!(
+                "EP leader did not exit after EP follower died:\n{}",
+                ep_leader.logs_raw()
+            )
+        });
+    assert!(
+        !status.success(),
+        "EP leader must exit non-zero when coupled EP peer dies, got {status:?}"
+    );
 }
 
 #[test]

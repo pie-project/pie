@@ -7,8 +7,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use common::{
-    bind_tcp_coord, comm_channel, extract_u64_field, free_loopback_addr, free_loopback_port_pair,
-    post_chat_raw, query_chat_concurrent, rel_rmse, resolve_cuda_zt, spawn_serve, start_tcp_pool,
+    TestCluster, bind_tcp_coord, comm_channel, extract_u64_field, free_loopback_addr,
+    free_loopback_port_pair, post_chat_raw, query_chat_concurrent, rel_rmse, resolve_cuda_zt,
+    spawn_serve, start_tcp_pool,
 };
 
 const PD_PROMPTS: [&str; 3] = [
@@ -17,15 +18,8 @@ const PD_PROMPTS: [&str; 3] = [
     "Compare TCP-based shard-to-pool KV cache transfer against proxying raw KV page bytes through a central runtime control process, focusing on memory copies, head-of-line blocking, and why keeping the runtime control plane strictly metadata-only simplifies fault isolation.",
 ];
 
-fn start_cluster_infra() -> (
-    SocketAddr,
-    SocketAddr,
-    SocketAddr,
-    SocketAddr,
-    mpsc::Sender<()>,
-) {
-    let (ctrl_addr, gw_http_addr, gw_worker_addr, pool_addr) = (
-        free_loopback_addr(),
+fn start_cluster_infra() -> (SocketAddr, SocketAddr, SocketAddr, mpsc::Sender<()>) {
+    let (ctrl_addr, gw_http_addr, gw_worker_addr) = (
         free_loopback_addr(),
         free_loopback_addr(),
         free_loopback_addr(),
@@ -51,16 +45,17 @@ fn start_cluster_infra() -> (
             })
             .await
             .expect("start gateway");
-            let pool_listener = tokio::net::TcpListener::bind(pool_addr)
-                .await
-                .expect("bind TCP pool");
-            let pool_task = tokio::spawn(transport::tcp::serve(
-                pool_listener,
-                Arc::new(pool::Pool::new(512 << 20)),
-            ));
+            let pool_handle = pool::run(
+                "127.0.0.1:0",
+                &ctrl_addr.to_string(),
+                512 << 20,
+                pool::PoolStore::Memory,
+            )
+            .await
+            .expect("start pie-pool connected to controller");
             let _ = ready_tx.send(());
             let _ = tokio::task::spawn_blocking(move || stop_rx.recv()).await;
-            pool_task.abort();
+            pool_handle.shutdown().await;
             gw.shutdown().await;
             ctrl.shutdown().await;
         });
@@ -68,7 +63,7 @@ fn start_cluster_infra() -> (
     ready_rx
         .recv_timeout(Duration::from_secs(15))
         .expect("cluster infra ready");
-    (ctrl_addr, gw_http_addr, gw_worker_addr, pool_addr, stop_tx)
+    (ctrl_addr, gw_http_addr, gw_worker_addr, stop_tx)
 }
 
 fn assert_zero_runtime_proxy_logs(
@@ -139,18 +134,19 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
     let zt_str = cuda_zt.display().to_string();
 
     // 1. Solo single-runtime CPU baseline (`TP=1`).
-    let solo_addr = free_loopback_addr();
-    let solo_listen = solo_addr.to_string();
+    let solo_cluster = TestCluster::start();
+    let solo_ctrl = solo_cluster.controller_addr.to_string();
     let mut solo_proc = spawn_serve(
         &tmp.path().join("solo-home"),
-        &[&zt_str, "--engine", "cpu", "--listen", &solo_listen],
-        "Server ready",
+        &[&zt_str, "--engine", "cpu", "--controller", &solo_ctrl],
+        "Cluster runtime ready",
         "solo CPU pie serve",
         Duration::from_secs(120),
     );
-    let solo_out = query_chat_concurrent(solo_addr, &PD_PROMPTS, 64)
+    let solo_out = query_chat_concurrent(solo_cluster.gateway_http_addr, &PD_PROMPTS, 64)
         .unwrap_or_else(|e| panic!("solo CPU failed: {e}\n{}", solo_proc.logs_raw()));
     solo_proc.kill_now();
+    drop(solo_cluster);
     for (i, (toks, txt)) in solo_out.iter().enumerate() {
         assert!(
             *toks >= 8 && !txt.trim().is_empty(),
@@ -158,13 +154,9 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
         );
     }
 
-    // 2. Disaggregated cluster: Prefill (CPU TP=2) + Decode (CPU TP=1).
-    let (ctrl_addr, gw_http_addr, gw_worker_addr, pool_addr, stop_infra) = start_cluster_infra();
-    let (ctrl_s, gw_s, pool_s) = (
-        ctrl_addr.to_string(),
-        gw_worker_addr.to_string(),
-        pool_addr.to_string(),
-    );
+    // 2. Disaggregated cluster: Prefill (CPU TP=2) + Decode (CPU TP=1) + controller-discovered Pool.
+    let (ctrl_addr, gw_http_addr, gw_worker_addr, stop_infra) = start_cluster_infra();
+    let (ctrl_s, gw_s) = (ctrl_addr.to_string(), gw_worker_addr.to_string());
     let (p_peer, d_peer) = (
         free_loopback_port_pair().to_string(),
         free_loopback_port_pair().to_string(),
@@ -185,8 +177,6 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
             &gw_s,
             "--offload-listen",
             &p_peer,
-            "--offload-pool",
-            &pool_s,
         ],
         "Cluster runtime ready",
         "CPU TP=2 prefill runtime",
@@ -208,8 +198,6 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
             &gw_s,
             "--offload-listen",
             &d_peer,
-            "--offload-pool",
-            &pool_s,
             "--offload-min-tokens",
             "16",
         ],
@@ -557,12 +545,10 @@ fn run_gpu_two_process_pd_teacher_forced_logits_gate(
     dev_gib: u64,
 ) {
     use common::{
-        argmax, build_load_req, kv_shape_id, make_recorded_step, single_token_word, spawn_shard,
-        submit_recorded_step, test_budgets, test_residency,
+        argmax, build_load_req, kv_shape_id, make_recorded_step, single_token_word,
+        spawn_joined_shard, submit_recorded_step, test_budgets, test_residency,
     };
     use engine::wire::PageKind;
-    use shard::Shard;
-    use shard::remote::RemoteConnectConfig;
 
     const PROMPT: [u32; 32] = [
         151644, 872, 198, 3838, 374, 279, 6722, 315, 9625, 30, 151645, 198, 151644, 77091, 198,
@@ -586,19 +572,15 @@ fn run_gpu_two_process_pd_teacher_forced_logits_gate(
     let (pool_addr, pool_stop_tx) = start_tcp_pool(128 << 20);
 
     // Process 1: Prefill CUDA shard + export to TCP pool + solo oracle continuation.
-    let (_prefill_child, prefill_addr) = spawn_shard(
+    let (_prefill_child, mut prefill_shard) = spawn_joined_shard(
         &tmp.join("pd-shard-prefill"),
         &token_file,
         "cuda",
         Some("cuda:0"),
         None,
+        None,
         &format!("{backend} prefill shard"),
     );
-    let mut prefill_shard = Shard::connect(
-        &prefill_addr.to_string(),
-        RemoteConnectConfig::new(token.clone()),
-    )
-    .unwrap();
     let loaded = prefill_shard.load(load_req()).unwrap();
     let (stated, decode_word, kv_shape) = (
         loaded.caps.steps.clone(),
@@ -642,16 +624,15 @@ fn run_gpu_two_process_pd_teacher_forced_logits_gate(
     }
 
     // Process 2: Fresh Decode CUDA shard -> import KV pages [0, 1] into [10, 11] -> compare logits.
-    let (_decode_child, decode_addr) = spawn_shard(
+    let (_decode_child, mut decode_shard) = spawn_joined_shard(
         &tmp.join("pd-shard-decode"),
         &token_file,
         "cuda",
         Some("cuda:0"),
         None,
+        None,
         &format!("{backend} decode shard"),
     );
-    let mut decode_shard =
-        Shard::connect(&decode_addr.to_string(), RemoteConnectConfig::new(token)).unwrap();
     let _ = decode_shard.load(load_req()).unwrap();
     decode_shard
         .alloc_pages(PageKind::Kv, &[10, 11, 12])
@@ -725,13 +706,12 @@ fn run_single_gpu_two_process_pd_gate(backend: &str, dev_gib: u64) {
     let tmp = tempfile::tempdir().expect("tempdir");
     run_gpu_two_process_pd_teacher_forced_logits_gate(&cuda_zt, tmp.path(), backend, dev_gib);
 
-    let (ctrl_addr, gw_http_addr, gw_worker_addr, pool_addr, stop_infra) = start_cluster_infra();
+    let (ctrl_addr, gw_http_addr, gw_worker_addr, stop_infra) = start_cluster_infra();
     let budget_device = (dev_gib << 30).to_string();
-    let (zt_str, ctrl_s, gw_s, pool_s) = (
+    let (zt_str, ctrl_s, gw_s) = (
         cuda_zt.display().to_string(),
         ctrl_addr.to_string(),
         gw_worker_addr.to_string(),
-        pool_addr.to_string(),
     );
     let (p_peer, d_peer) = (
         free_loopback_port_pair().to_string(),
@@ -758,8 +738,6 @@ fn run_single_gpu_two_process_pd_gate(backend: &str, dev_gib: u64) {
             &gw_s,
             "--offload-listen",
             &p_peer,
-            "--offload-pool",
-            &pool_s,
         ],
         "Cluster runtime ready",
         &format!("{backend} prefill runtime"),
@@ -786,8 +764,6 @@ fn run_single_gpu_two_process_pd_gate(backend: &str, dev_gib: u64) {
             &gw_s,
             "--offload-listen",
             &d_peer,
-            "--offload-pool",
-            &pool_s,
             "--offload-min-tokens",
             "16",
         ],

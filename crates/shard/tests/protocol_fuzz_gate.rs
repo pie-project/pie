@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use engine::error::{Error, Result};
 use engine::fire::{FireTicket, FrameId, Lane, Masking, Readout, Step};
@@ -20,14 +20,12 @@ use engine::wire::{
     ShardMutation, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot, WireError,
     WireRequest, WireResponse,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
 use shard::Shard;
-use shard::remote::{RemoteConnectConfig, RemoteServerConfig, ShardServer};
+use shard::remote::{
+    ConnectedShardMeta, DEFAULT_ABORT_GRACE, RemoteClient, remote_io_runtime, serve_connected_shard,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsConnector;
 
 struct Rng(u64);
 impl Rng {
@@ -94,50 +92,6 @@ impl Backend for DummyBackend {
     }
 }
 
-#[derive(Debug)]
-struct AcceptAnyCert(rustls::crypto::WebPkiSupportedAlgorithms);
-impl ServerCertVerifier for AcceptAnyCert {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 disabled".into()))
-    }
-    fn verify_tls13_signature(
-        &self,
-        msg: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(msg, cert, dss, &self.0)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_schemes()
-    }
-}
-
-fn tls_connector() -> TlsConnector {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
-    let cfg = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(algs)))
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(cfg))
-}
-
 async fn write_raw_frame<W: tokio::io::AsyncWrite + Unpin>(
     w: &mut W,
     tag: u8,
@@ -148,17 +102,6 @@ async fn write_raw_frame<W: tokio::io::AsyncWrite + Unpin>(
     w.write_all(&[tag]).await?;
     w.write_all(payload).await?;
     w.flush().await
-}
-
-fn assert_healthy_client(addr: &str, token: &str, cert: [u8; 32]) {
-    let mut cfg = RemoteConnectConfig::new(token);
-    cfg.expected_cert_sha256 = Some(cert);
-    cfg.connect_timeout = Duration::from_secs(5);
-    let shard = Shard::connect(addr, cfg).expect("healthy client must still connect after attack");
-    let ack = shard
-        .apply(vec![ShardMutation::EnsureFireTokens(1)])
-        .expect("healthy client apply must succeed");
-    assert_eq!(ack.results.len(), 1);
 }
 
 #[test]
@@ -459,229 +402,114 @@ fn wire_decoders_reject_truncated_bitflipped_and_random_garbage_without_panic() 
 }
 
 #[test]
-fn shard_server_rejects_malformed_oversized_wrong_handshake_and_replay() {
-    let token = "q7-protocol-hardening-secret";
-    let mut scfg = RemoteServerConfig::new(token);
-    scfg.handshake_timeout = Duration::from_millis(500);
-    let server = ShardServer::bind(
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        Arc::new(|| Ok(Box::new(DummyBackend))),
-        scfg,
-    )
-    .unwrap();
-    let addr = server.bound_addr();
-    let addr_str = addr.to_string();
-    let cert = server.cert_sha256();
-
-    // 1. Plaintext non-TLS garbage (HTTP, zeros, random) -> rejected cleanly.
-    for junk in [
-        b"GET / HTTP/1.1\r\n\r\n".as_slice(),
-        &[0u8; 64],
-        &[0xffu8; 128],
-    ] {
-        if let Ok(mut s) = StdTcpStream::connect(addr) {
-            let _ = s.write_all(junk);
-            let _ = s.shutdown(std::net::Shutdown::Write);
-            let mut out = [0u8; 64];
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = s.read(&mut out);
-        }
-    }
-
-    // 2. Wrong auth token / protocol version / schema hash / ABI stamp.
-    assert!(Shard::connect(&addr_str, RemoteConnectConfig::new("wrong-token")).is_err());
-    let mut bad_ver = RemoteConnectConfig::new(token);
-    bad_ver.handshake.protocol_version = 999;
-    assert!(Shard::connect(&addr_str, bad_ver).is_err());
-    let mut bad_poem = RemoteConnectConfig::new(token);
-    bad_poem.handshake.poem_ir_schema_hash ^= 1;
-    assert!(Shard::connect(&addr_str, bad_poem).is_err());
-    let mut bad_eta = RemoteConnectConfig::new(token);
-    bad_eta.handshake.eta_ir_schema_hash ^= 1;
-    assert!(Shard::connect(&addr_str, bad_eta).is_err());
-    let mut bad_abi = RemoteConnectConfig::new(token);
-    bad_abi.handshake.build_abi_stamp = "0.0.0-invalid".into();
-    assert!(Shard::connect(&addr_str, bad_abi).is_err());
-
-    // 3. Adversarial TLS frames: zero-len, > MAX_HANDSHAKE_BYTES (unauth OOM attempt),
-    //    truncated hello, garbage hello, and post-auth handshake replay + unknown tag.
+fn connected_shard_rejects_malformed_oversized_and_unknown_frames() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let conn = tls_connector();
-        let sn = ServerName::try_from("pie-shard.local").unwrap();
+        let spawn_session = || {
+            let (srv_io, cli_io) = tokio::io::duplex(256 * 1024);
+            let task = tokio::spawn(serve_connected_shard(
+                srv_io,
+                "fuzz-peer".into(),
+                Box::new(DummyBackend),
+                DEFAULT_ABORT_GRACE,
+                false,
+            ));
+            (cli_io, task)
+        };
 
-        // 3a. Zero-length frame header.
+        // 1. Zero-length frame header -> clean disconnect.
         {
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
-            let _ = tls.write_all(&0u32.to_le_bytes()).await;
-            let _ = tls.flush().await;
+            let (mut cli, task) = spawn_session();
+            let _ = cli.write_all(&0u32.to_le_bytes()).await;
+            let _ = cli.flush().await;
             let mut buf = [0u8; 16];
-            let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
-                .await
-                .unwrap()
-                .unwrap_or(0);
-            assert_eq!(n, 0, "server must close on zero-length handshake frame");
-        }
-
-        // 3b. Oversized unauthenticated handshake frame (128 KiB > 64 KiB cap, and u32::MAX).
-        for bad_len in [128u32 * 1024, u32::MAX] {
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
-            let _ = tls.write_all(&bad_len.to_le_bytes()).await;
-            let _ = tls.flush().await;
-            let mut buf = [0u8; 16];
-            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+            let res = tokio::time::timeout(Duration::from_secs(2), cli.read(&mut buf))
                 .await
                 .unwrap();
             assert!(
                 matches!(res, Ok(0) | Err(_)),
-                "server must reject oversized unauth handshake frame {bad_len}"
+                "session must close on zero-length frame"
             );
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
 
-        // 3c. Truncated handshake frame (claims 100 bytes, sends 10, closes).
+        // 2. Unknown tag (e.g. replayed 0x00 handshake tag) -> clean disconnect.
         {
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
-            let _ = tls.write_all(&100u32.to_le_bytes()).await;
-            let _ = tls.write_all(&[0u8; 10]).await;
-            let _ = tls.shutdown().await;
-        }
-
-        // 3d. Authenticated session followed by handshake replay (tag 0x00) -> disconnected.
-        {
-            #[derive(serde::Serialize)]
-            struct ReplayHello<'a> {
-                handshake: ShardHandshake,
-                auth_token: &'a str,
-            }
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
-            let hello = rmp_serde::to_vec_named(&ReplayHello {
-                handshake: ShardHandshake::default(),
-                auth_token: token,
-            })
-            .unwrap();
-            write_raw_frame(&mut tls, 0x00, &hello).await.unwrap();
-            let mut hdr = [0u8; 4];
-            tls.read_exact(&mut hdr).await.unwrap();
-            let resp_len = u32::from_le_bytes(hdr) as usize;
-            let mut resp = vec![0u8; resp_len];
-            tls.read_exact(&mut resp).await.unwrap();
-            // Now replay ClientHello (tag 0x00) on the established session!
-            write_raw_frame(&mut tls, 0x00, &hello).await.unwrap();
+            let (mut cli, task) = spawn_session();
+            write_raw_frame(&mut cli, 0x00, b"replay").await.unwrap();
             let mut buf = [0u8; 16];
-            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+            let res = tokio::time::timeout(Duration::from_secs(2), cli.read(&mut buf))
                 .await
                 .unwrap();
             assert!(
                 matches!(res, Ok(0) | Err(_)),
-                "replayed ClientHello after auth must close session"
+                "unknown tag on established session must close session"
             );
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
 
-        // 3e. Authenticated session sending malformed TAG_SYNC_REQ & TAG_ASYNC_FIRE payloads.
+        // 3. Corrupt msgpack on TAG_SYNC_REQ -> structured TAG_SYNC_RESP error, no panic;
+        //    then oversized length (300 MiB > 256 MiB cap) -> clean disconnect.
         {
-            #[derive(serde::Serialize)]
-            struct ReplayHello<'a> {
-                handshake: ShardHandshake,
-                auth_token: &'a str,
-            }
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
-            let hello = rmp_serde::to_vec_named(&ReplayHello {
-                handshake: ShardHandshake::default(),
-                auth_token: token,
-            })
-            .unwrap();
-            write_raw_frame(&mut tls, 0x00, &hello).await.unwrap();
-            let mut hdr = [0u8; 4];
-            tls.read_exact(&mut hdr).await.unwrap();
-            let mut resp = vec![0u8; u32::from_le_bytes(hdr) as usize];
-            tls.read_exact(&mut resp).await.unwrap();
-            // Send corrupt msgpack on TAG_SYNC_REQ (0x01) -> structured error response, no panic.
-            write_raw_frame(&mut tls, 0x01, &[0xde, 0xad, 0xbe, 0xef])
+            let (mut cli, task) = spawn_session();
+            write_raw_frame(&mut cli, 0x01, &[0xde, 0xad, 0xbe, 0xef])
                 .await
                 .unwrap();
-            tls.read_exact(&mut hdr).await.unwrap();
+            let mut hdr = [0u8; 4];
+            cli.read_exact(&mut hdr).await.unwrap();
             let mut err_resp = vec![0u8; u32::from_le_bytes(hdr) as usize];
-            tls.read_exact(&mut err_resp).await.unwrap();
+            cli.read_exact(&mut err_resp).await.unwrap();
             assert_eq!(
                 err_resp[0], 0x81,
                 "corrupt sync req must still yield TAG_SYNC_RESP"
             );
-            // Then send oversized frame length (300 MiB) -> server disconnects cleanly.
-            let _ = tls.write_all(&(300u32 * 1024 * 1024).to_le_bytes()).await;
-            let _ = tls.flush().await;
+
+            let _ = cli.write_all(&(300u32 * 1024 * 1024).to_le_bytes()).await;
+            let _ = cli.flush().await;
             let mut buf = [0u8; 16];
-            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+            let res = tokio::time::timeout(Duration::from_secs(2), cli.read(&mut buf))
                 .await
                 .unwrap();
             assert!(
                 matches!(res, Ok(0) | Err(_)),
-                "oversized post-auth frame must close session"
+                "oversized frame must close session"
             );
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
     });
 
-    assert_healthy_client(&addr_str, token, cert);
-    server.shutdown();
-}
-
-#[test]
-fn shard_server_slowloris_has_bounded_resources_and_recovers() {
-    let token = "q7-slowloris-secret";
-    let mut scfg = RemoteServerConfig::new(token);
-    scfg.handshake_timeout = Duration::from_millis(400);
-    let server = ShardServer::bind(
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        Arc::new(|| Ok(Box::new(DummyBackend))),
-        scfg,
+    // 4. Healthy `RemoteClient::from_stream` + `Shard::from_remote_client` roundtrip succeeds.
+    let (srv_io, cli_io) = tokio::io::duplex(256 * 1024);
+    let srv = remote_io_runtime().unwrap().spawn(serve_connected_shard(
+        srv_io,
+        "healthy".into(),
+        Box::new(DummyBackend),
+        DEFAULT_ABORT_GRACE,
+        false,
+    ));
+    let client = RemoteClient::from_stream(
+        cli_io,
+        ConnectedShardMeta {
+            peer_label: "healthy".into(),
+            backend_kind: "cpu".into(),
+            data_port: None,
+            comm_advertise: Vec::new(),
+            fire_ceiling: None,
+        },
     )
     .unwrap();
-    let addr = server.bound_addr();
-    let addr_str = addr.to_string();
-    let cert = server.cert_sha256();
-
-    // Open 80 slowloris connections (> MAX_CONCURRENT_HANDSHAKES = 64) sending 1 byte and stalling.
-    let mut stalled = Vec::with_capacity(80);
-    for _ in 0..80 {
-        if let Ok(mut s) = StdTcpStream::connect(addr) {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = s.write_all(&[0x16]); // partial TLS record byte
-            stalled.push(s);
-        }
-    }
-    assert!(stalled.len() >= 64, "opened slowloris sockets");
-
-    // Wait past handshake_timeout (400ms) -> server must drop all stalled handshakes promptly.
-    let t0 = Instant::now();
-    std::thread::sleep(Duration::from_millis(750));
-    let mut closed = 0usize;
-    for s in &mut stalled {
-        let mut b = [0u8; 8];
-        if matches!(s.read(&mut b), Ok(0) | Err(_)) {
-            closed += 1;
-        }
-    }
-    assert_eq!(
-        closed,
-        stalled.len(),
-        "all slowloris connections must be dropped within handshake_timeout"
-    );
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "slowloris cleanup must be bounded"
-    );
-    drop(stalled);
-
-    // Server must immediately serve healthy authenticated clients afterward.
-    assert_healthy_client(&addr_str, token, cert);
-    server.shutdown();
+    let shard = Shard::from_remote_client(client);
+    let ack = shard
+        .apply(vec![ShardMutation::EnsureFireTokens(1)])
+        .expect("healthy client apply must succeed");
+    assert_eq!(ack.results.len(), 1);
+    drop(shard);
+    let _ = remote_io_runtime()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), srv).await });
 }
 
 #[test]

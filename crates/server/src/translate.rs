@@ -82,7 +82,7 @@ fn runtime_config(
         port: user.server.listen.port(),
         cache_dir: home.join("inferlets"),
         snapshots: Some((
-            home.join("snapshots"),
+            crate::disk::saved_states_dir(home),
             user.runtime.snapshot_budget.as_bytes(),
         )),
         builtin_programs,

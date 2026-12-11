@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use fabric::control::{Ack, RoutingTable, WorkerInfo, WorkerStatus};
-use ids::{GatewayId, MemberId, WorkerId};
+use fabric::control::{Ack, PoolInfo, RoutingTable, WorkerInfo, WorkerStatus};
+use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
 use crate::state::Cluster;
 use crate::topology::{Topology, reassign, routing_only};
@@ -18,8 +18,15 @@ pub enum Command {
         prior: Option<GatewayId>,
         reply: oneshot::Sender<GatewayId>,
     },
+    RegisterPool {
+        info: PoolInfo,
+        reply: oneshot::Sender<PoolId>,
+    },
     DeregisterWorker {
         id: WorkerId,
+    },
+    DeregisterPool {
+        id: PoolId,
     },
     Heartbeat {
         node: MemberId,
@@ -79,7 +86,11 @@ impl Actor {
                 Command::RegisterGateway { addr, prior, reply } => {
                     let _ = reply.send(self.register_gateway(addr, prior));
                 }
+                Command::RegisterPool { info, reply } => {
+                    let _ = reply.send(self.register_pool(info));
+                }
                 Command::DeregisterWorker { id } => self.deregister_worker(id),
+                Command::DeregisterPool { id } => self.deregister_pool(id),
                 Command::Heartbeat { node, reply } => {
                     let ack = if self.cluster.touch(node, Instant::now()) {
                         Ack::Ok
@@ -130,6 +141,22 @@ impl Actor {
         id
     }
 
+    fn register_pool(&mut self, info: PoolInfo) -> PoolId {
+        let id = self
+            .cluster
+            .insert_pool_as(info.prior, info.addr, Instant::now());
+        self.cluster.worker_epoch += 1;
+        self.replan_and_publish();
+        id
+    }
+
+    fn deregister_pool(&mut self, id: PoolId) {
+        if self.cluster.remove_pool(id) {
+            self.cluster.worker_epoch += 1;
+            self.replan_and_publish();
+        }
+    }
+
     fn report_worker(&mut self, id: WorkerId, status: WorkerStatus) {
         if let Some(true) = self.cluster.report(id, status, Instant::now()) {
             self.cluster.gateway_epoch += 1;
@@ -138,15 +165,17 @@ impl Actor {
     }
 
     fn tick(&mut self) {
-        let (workers_removed, gateways_removed) = self
+        let (workers_removed, gateways_removed, pools_removed) = self
             .cluster
             .evict_expired(Instant::now(), self.config.heartbeat_timeout);
         let regraded = self
             .cluster
             .grade(Instant::now(), self.config.heartbeat_timeout / 2);
-        if workers_removed > 0 || gateways_removed > 0 {
+        if workers_removed > 0 || gateways_removed > 0 || pools_removed > 0 {
             self.cluster.worker_epoch += 1;
-            self.cluster.gateway_epoch += 1;
+            if workers_removed > 0 || gateways_removed > 0 {
+                self.cluster.gateway_epoch += 1;
+            }
             self.replan_and_publish();
         } else if regraded {
             self.cluster.gateway_epoch += 1;

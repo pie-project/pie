@@ -57,6 +57,42 @@ pub struct Recorder {
     /// True while tracing a fusion pattern template (`poem::pattern`), so
     /// width-derived scalar constants like `1.0 / width` stamp `Attr::ANY_F32`.
     pattern: bool,
+
+    /// The first value each weight, bank and cache is, as far as the values
+    /// have been read: they are only ever appended, and only an op's value
+    /// is restated, so the first is the first for good.
+    firsts: Rc<RefCell<Firsts>>,
+}
+
+/// [`Recorder::firsts`]: the values read so far, and the first of each
+/// weight, bank and cache among them.
+#[derive(Default)]
+struct Firsts {
+    read: usize,
+    first: std::collections::HashMap<(u8, u32), ValueId>,
+}
+
+impl Firsts {
+    fn key(def: &Def) -> Option<(u8, u32)> {
+        match *def {
+            Def::Weight(i) => Some((0, i)),
+            Def::Bank(i) => Some((1, i)),
+            Def::Cache(i) => Some((2, i)),
+            _ => None,
+        }
+    }
+
+    /// The first of `values` that is `def` (a weight, bank or cache), as
+    /// `values.iter().position(..)` finds it.
+    fn of(&mut self, values: &[ValueDecl], def: &Def) -> Option<ValueId> {
+        for (at, decl) in values.iter().enumerate().skip(self.read) {
+            if let Some(key) = Self::key(&decl.def) {
+                self.first.entry(key).or_insert(ValueId(at as u32));
+            }
+        }
+        self.read = values.len();
+        self.first.get(&Self::key(def)?).copied()
+    }
 }
 
 impl Recorder {
@@ -80,6 +116,7 @@ impl Recorder {
             })),
             once: Rc::default(),
             pattern: false,
+            firsts: Rc::default(),
         }
     }
 
@@ -232,8 +269,8 @@ impl Recorder {
             .position(|q| q.name == name)
             .unwrap_or_else(|| panic!("`{}` stores no `{name}` plane", w.name));
         let def = Def::Weight(at as u32);
-        if let Some(seen) = p.values.iter().position(|v| v.def == def) {
-            return ValueId(seen as u32);
+        if let Some(seen) = self.firsts.borrow_mut().of(&p.values, &def) {
+            return seen;
         }
         let param = &p.params[at];
         let ty = Ty::Tensor {
@@ -255,8 +292,8 @@ impl Recorder {
             first.get_or_insert(index);
         }
         let first = first.expect("a weight stores at least one plane");
-        if let Some(seen) = p.values.iter().position(|v| v.def == Def::Weight(first)) {
-            return ValueId(seen as u32);
+        if let Some(seen) = self.firsts.borrow_mut().of(&p.values, &Def::Weight(first)) {
+            return seen;
         }
         p.values.push(ValueDecl {
             def: Def::Weight(first),
@@ -293,8 +330,8 @@ impl Recorder {
                 (p.banks.len() - 1) as u32
             }
         };
-        if let Some(seen) = p.values.iter().position(|v| v.def == Def::Bank(index)) {
-            return ValueId(seen as u32);
+        if let Some(seen) = self.firsts.borrow_mut().of(&p.values, &Def::Bank(index)) {
+            return seen;
         }
         p.values.push(ValueDecl {
             def: Def::Bank(index),
@@ -364,8 +401,8 @@ impl Recorder {
             .position(|row| cache_name(row) == name)
             .unwrap_or_else(|| panic!("`{name}` is not a cache the model declares"))
             as u32;
-        if let Some(seen) = p.values.iter().position(|v| v.def == Def::Cache(index)) {
-            return ValueId(seen as u32);
+        if let Some(seen) = self.firsts.borrow_mut().of(&p.values, &Def::Cache(index)) {
+            return seen;
         }
         p.values.push(ValueDecl {
             def: Def::Cache(index),

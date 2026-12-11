@@ -218,6 +218,10 @@ fn run_engine(
 }
 
 fn try_open_cuda(cache_dir: &std::path::Path) -> Result<backend_cuda::Cuda, String> {
+    if !backend_cuda::device::present() {
+        eprintln!("skipping: no CUDA device on this machine");
+        return Err("no CUDA device".into());
+    }
     let boot = backend_cuda::DeviceBoot {
         knobs: backend_cuda::Knobs {
             pin: Some((Graphs::On, None)),

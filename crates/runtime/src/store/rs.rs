@@ -1238,6 +1238,7 @@ impl RsStore {
         ])
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn import(&mut self, geom: RsGeometry, set: RsExport) -> RsWorkingSetId {
         self.working_sets.insert(RsEntry {
             geom,

@@ -260,6 +260,7 @@ fn build(workspace: &Path, target_dir: &Path, builtins: &[Builtin], target: &str
     ] {
         command.env_remove(var);
     }
+    command.env("RUSTFLAGS", "");
     command.env("CARGO_TARGET_DIR", target_dir);
 
     let output = command

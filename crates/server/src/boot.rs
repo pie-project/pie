@@ -15,6 +15,8 @@ pub(crate) struct LoadedModelEngines {
     pub(crate) kv_handle: Option<engine::KvHandle>,
     pub(crate) engines: ModelEngines,
     pub(crate) metadata: runtime::model::ModelMetadata,
+    #[cfg(feature = "net")]
+    pub(crate) ep_watch_guard: Option<crate::rendezvous::EpWatchGuard>,
 }
 
 /// The wafer's token loops answer each lane as far as its guest has posted,
@@ -42,229 +44,195 @@ pub(crate) fn load_model_engines(
     user_cfg: &config::Config,
     home: &Path,
     mut opened: Option<crate::backend::DriverBox>,
+    #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<LoadedModelEngines> {
     #[cfg(feature = "net")]
     engine::memory::on_return_freed_heap(crate::return_freed_heap);
-    let (engine_groups, metadata) = {
-        let m = &user_cfg.model;
-        let e = &user_cfg.engine;
-        let flavor = crate::backend::flavor::resolve(e.kind, &m.name)?;
-        if e.kind == config::EngineKind::Cerebras {
-            advise_cerebras_frames(&user_cfg.runtime);
-        }
 
-        let cluster_topo = match &e.topology_file {
-            Some(path) => Some(crate::topology::ClusterTopology::load(path)?),
-            None => None,
-        };
-        let effective_pp_shards: Vec<String> = if !e.pp_shards.is_empty() {
-            e.pp_shards.clone()
-        } else if let Some(topo) = &cluster_topo
-            && topo.staged()
-        {
-            topo.pp_shards()
-        } else {
-            Vec::new()
-        };
-        let effective_tp_shards: Vec<String> = if !e.tp_shards.is_empty() {
-            e.tp_shards.clone()
-        } else if let Some(topo) = &cluster_topo
-            && !topo.staged()
-            && topo.stages.len() == 1
-            && topo.stages[0].members.len() > 1
-        {
-            topo.stages[0]
-                .members
-                .iter()
-                .map(|m| topo.nodes[m].shard.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let m = &user_cfg.model;
+    let e = &user_cfg.engine;
+    let flavor = crate::backend::flavor::resolve(e.kind, &m.name)?;
+    if e.kind == config::EngineKind::Cerebras {
+        advise_cerebras_frames(&user_cfg.runtime);
+    }
 
-        let world_size = e.device.len();
-        let tp_degree = if !effective_tp_shards.is_empty() {
-            effective_tp_shards.len()
-        } else if e.tensor_parallel_size == 0 {
-            world_size
-        } else {
-            e.tensor_parallel_size as usize
-        };
-        let pp_degree = if !effective_pp_shards.is_empty() {
-            effective_pp_shards.len()
-        } else {
-            e.effective_pp_degree()
-        };
-        let tp_per_stage = if !effective_pp_shards.is_empty() && e.pp_shards.is_empty() {
-            crate::config::parse_pp_stage_shards(&effective_pp_shards)?
-                .iter()
-                .map(|g| u32::try_from(g.len()).context("stage TP fits u32"))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            e.effective_tp_per_stage(tp_degree as u32)?
-        };
-        let stage_cut = if !e.pp_cuts.is_empty() || !e.pp_weights.is_empty() {
-            e.pp_stage_cut()?
-        } else if let Some(topo) = &cluster_topo {
-            topo.stage_cut()?
-        } else {
-            e.pp_stage_cut()?
-        };
-        let max_stage_tp = tp_per_stage.iter().copied().max().unwrap_or(1) as usize;
-        #[cfg(feature = "net")]
-        let is_cpu = flavor == Flavor::Cpu;
-        #[cfg(not(feature = "net"))]
-        let is_cpu = false;
-        let topology =
-            if is_cpu || !effective_tp_shards.is_empty() || !effective_pp_shards.is_empty() {
-                vec![vec![0]]
-            } else {
-                crate::backend::calculate_topology(world_size, tp_degree)
-                    .with_context(|| format!("model {:?} topology", m.name))?
-            };
-
-        #[allow(unreachable_patterns)]
-        if tp_degree > 1 || max_stage_tp > 1 {
-            match flavor {
-                #[cfg(feature = "net")]
-                Flavor::Cpu => {}
-                #[cfg(feature = "net")]
-                _ if !effective_tp_shards.is_empty() || !effective_pp_shards.is_empty() => {}
-                _ => anyhow::bail!(
-                    "model {:?}: tensor_parallel_size={max_stage_tp} uses the distributed \
-                     ShardGroup path (pass `--tp-shards`, `+`-grouped `--pp-shards`, `--topology`, \
-                     or `--engine cpu`)",
-                    m.name,
-                ),
-            }
-        }
-        #[allow(unreachable_patterns)]
-        if pp_degree > 1 {
-            match flavor {
-                #[cfg(feature = "net")]
-                Flavor::Cpu => {}
-                #[cfg(feature = "net")]
-                _ if !effective_pp_shards.is_empty() => {}
-                _ => anyhow::bail!(
-                    "model {:?}: pipeline_parallel_size={pp_degree} requires `--pp-shards` or \
-                     `--topology` for GPU backends (or `--engine cpu`)",
-                    m.name,
-                ),
-            }
-        }
-        #[cfg(not(feature = "net"))]
-        let _ = (&tp_per_stage, &stage_cut, &cluster_topo);
-
-        let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
-        apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
-        let resolved_model = weights::resolve(
-            &m.source,
-            weights::Want {
-                backend: Some(if is_cpu { "cuda" } else { flavor.as_str() }),
-                overrides: Some(&m.overrides()?),
-            },
-            home,
-        )
-        .with_context(|| format!("resolving the model for {:?}", m.name))?;
-        let lifted = resolved_model
-            .metadata()
-            .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-        let snapshot_dir = resolved_model.path().to_path_buf();
-        let mut group_engines: Vec<GroupEngine> = Vec::with_capacity(topology.len());
-        for (group_idx, group) in topology.iter().enumerate() {
-            // The default swap tiers hold every seat the runtime admits.
-            let mut residency = user_cfg.engine.memory.residency();
-            residency.kv_seats = user_cfg
-                .runtime
-                .max_concurrent_processes
-                .and_then(|n| u32::try_from(n).ok());
-            // Other workers read this one's kv in place where the
-            // configuration asks for NIXL (a build without it refuses that).
-            residency.kv_export = user_cfg.offload.transfer == crate::config::OffloadTransfer::Nixl;
-            #[cfg(feature = "net")]
-            #[allow(irrefutable_let_patterns)]
-            if let EngineOptions::Cpu(opts) = &embedded_base_opts {
-                group_engines.push(crate::backend::create_cpu_shard_group(
-                    opts,
-                    &snapshot_dir,
-                    home,
-                    pp_degree,
-                    &tp_per_stage,
-                    &stage_cut,
-                    &effective_pp_shards,
-                    e.auth_token_file.as_deref(),
-                    u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
-                    residency,
-                    e.max_context,
-                    &m.overrides()?,
-                )?);
-                continue;
-            }
-            #[cfg(feature = "net")]
-            {
-                let staged = cluster_topo
-                    .as_ref()
-                    .is_some_and(crate::topology::ClusterTopology::staged);
-                if (pp_degree > 1 || staged) && !effective_pp_shards.is_empty() {
-                    group_engines.push(crate::backend::create_gpu_pp_shard_group(
-                        &embedded_base_opts,
-                        &snapshot_dir,
-                        home,
-                        group_idx,
-                        &effective_pp_shards,
-                        &stage_cut,
-                        e.pp_topology,
-                        cluster_topo.as_ref(),
-                        e.auth_token_file.as_deref(),
-                        u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
-                        residency,
-                        e.max_context,
-                        e.measure,
-                        &m.overrides()?,
-                    )?);
-                    continue;
-                }
-            }
-            #[cfg(feature = "net")]
-            if tp_degree > 1 && !effective_tp_shards.is_empty() {
-                group_engines.push(crate::backend::create_gpu_tp_shard_group(
-                    &embedded_base_opts,
-                    &snapshot_dir,
-                    home,
-                    group_idx,
-                    &effective_tp_shards,
-                    e.pp_topology,
-                    cluster_topo.as_ref(),
-                    e.auth_token_file.as_deref(),
-                    u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
-                    residency,
-                    e.max_context,
-                    e.measure,
-                    &m.overrides()?,
-                )?);
-                continue;
-            }
-            group_engines.push(create_engine_group(
-                user_cfg,
-                residency,
-                group_idx,
-                group,
-                flavor,
-                &embedded_base_opts,
-                &snapshot_dir,
-                home,
-                tp_degree,
-                u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
-                opened.take(),
-            )?);
-        }
-        (
-            ModelEngines {
-                groups: group_engines,
-            },
-            lifted,
-        )
+    let world_size = e.device.len();
+    let tp_degree = if e.tensor_parallel_size == 0 {
+        world_size.max(1)
+    } else {
+        e.tensor_parallel_size as usize
     };
+    let pp_degree = e.pipeline_parallel_size.max(1) as usize;
+
+    #[cfg(feature = "net")]
+    let is_cpu = flavor == Flavor::Cpu;
+    #[cfg(not(feature = "net"))]
+    let is_cpu = false;
+
+    #[cfg(feature = "net")]
+    let (mut prepared_mesh, ep_watch_guard) = crate::backend::PreparedMesh::from_rendezvous(
+        mesh,
+        user_cfg,
+        flavor.as_str(),
+        pp_degree,
+        tp_degree,
+    )?;
+
+    #[cfg(feature = "net")]
+    let has_synthesized_mesh = prepared_mesh.has_synthesized_mesh();
+    #[cfg(not(feature = "net"))]
+    let has_synthesized_mesh = false;
+
+    let topology = if is_cpu || has_synthesized_mesh {
+        vec![vec![0]]
+    } else {
+        crate::backend::calculate_topology(world_size, tp_degree)
+            .with_context(|| format!("model {:?} topology", m.name))?
+    };
+
+    #[allow(unreachable_patterns)]
+    if tp_degree > 1 {
+        match flavor {
+            #[cfg(feature = "net")]
+            Flavor::Cpu => {}
+            #[cfg(feature = "net")]
+            _ if has_synthesized_mesh => {}
+            _ => anyhow::bail!(
+                "model {:?}: tensor_parallel_size={tp_degree} requires a multi-process \
+                     pull-rendezvous mesh (`pie serve --tp {tp_degree} --rendezvous <bind_addr>` \
+                     with `pie serve --join <leader_addr>`, or `--engine cpu`)",
+                m.name,
+            ),
+        }
+    }
+    #[allow(unreachable_patterns)]
+    if pp_degree > 1 {
+        match flavor {
+            #[cfg(feature = "net")]
+            Flavor::Cpu => {}
+            #[cfg(feature = "net")]
+            _ if has_synthesized_mesh => {}
+            _ => anyhow::bail!(
+                "model {:?}: pipeline_parallel_size={pp_degree} requires a multi-process \
+                     pull-rendezvous mesh (`pie serve --pp {pp_degree} --rendezvous <bind_addr>` \
+                     with `pie serve --join <leader_addr>`, or `--engine cpu`)",
+                m.name,
+            ),
+        }
+    }
+    #[cfg(feature = "net")]
+    if prepared_mesh.ep_wire.ep_size > 1 && !is_cpu && prepared_mesh.ep_wire.wire_channel.is_none()
+    {
+        anyhow::bail!(
+            "model {:?}: expert_parallel_size={} requires a pull-rendezvous mesh \
+                 (`pie serve --ep {} --rendezvous <bind_addr>` with `pie serve --join <leader_addr>`)",
+            m.name,
+            prepared_mesh.ep_wire.ep_size,
+            prepared_mesh.ep_wire.ep_size,
+        );
+    }
+
+    let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
+    apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
+    let base_overrides = m.overrides()?;
+    let resolved_model = weights::resolve(
+        &m.source,
+        weights::Want {
+            backend: Some(if is_cpu { "cuda" } else { flavor.as_str() }),
+            overrides: Some(&base_overrides),
+        },
+        home,
+    )
+    .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    let lifted = resolved_model
+        .metadata()
+        .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
+    let snapshot_dir = resolved_model.path().to_path_buf();
+
+    #[cfg(feature = "net")]
+    let model_overrides = {
+        let mut ov = base_overrides;
+        if prepared_mesh.ep_wire.ep_size > 1 {
+            ov.ep = Some(prepared_mesh.ep_wire.ep_size);
+            ov.rank = Some(prepared_mesh.ep_wire.ep_rank);
+            if e.expert_replicas > 0 {
+                ov.expert_replicas = Some(e.expert_replicas);
+            }
+        }
+        ov
+    };
+
+    let mut group_engines: Vec<GroupEngine> = Vec::with_capacity(topology.len());
+    let frames_in_flight = u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX);
+    for (group_idx, group) in topology.iter().enumerate() {
+        let mut residency = user_cfg.engine.memory.residency();
+        residency.kv_seats = user_cfg
+            .runtime
+            .max_concurrent_processes
+            .and_then(|n| u32::try_from(n).ok());
+        residency.kv_export = user_cfg.offload.transfer == crate::config::OffloadTransfer::Nixl;
+
+        #[cfg(feature = "net")]
+        #[allow(irrefutable_let_patterns)]
+        if let EngineOptions::Cpu(opts) = &embedded_base_opts {
+            let ctx = crate::backend::ShardGroupContext {
+                snapshot_dir: &snapshot_dir,
+                home,
+                group_id: group_idx,
+                auth_token_file: e.auth_token_file.as_deref(),
+                frames_in_flight,
+                residency,
+                max_context: e.max_context,
+                measure: e.measure,
+                overrides: &model_overrides,
+            };
+            group_engines.push(crate::backend::create_cpu_shard_group(
+                opts,
+                pp_degree,
+                tp_degree,
+                ctx,
+                &mut prepared_mesh,
+            )?);
+            continue;
+        }
+        #[cfg(feature = "net")]
+        if prepared_mesh.has_distributed_gpu_mesh() {
+            let ctx = crate::backend::ShardGroupContext {
+                snapshot_dir: &snapshot_dir,
+                home,
+                group_id: group_idx,
+                auth_token_file: e.auth_token_file.as_deref(),
+                frames_in_flight,
+                residency,
+                max_context: e.max_context,
+                measure: e.measure,
+                overrides: &model_overrides,
+            };
+            group_engines.push(crate::backend::create_gpu_shard_group(
+                &embedded_base_opts,
+                ctx,
+                &mut prepared_mesh,
+            )?);
+            continue;
+        }
+        group_engines.push(create_engine_group(
+            user_cfg,
+            residency,
+            group_idx,
+            group,
+            flavor,
+            &embedded_base_opts,
+            &snapshot_dir,
+            home,
+            tp_degree,
+            frames_in_flight,
+            opened.take(),
+        )?);
+    }
+    let engine_groups = ModelEngines {
+        groups: group_engines,
+    };
+    let metadata = lifted;
 
     let caps = engine_groups
         .groups
@@ -278,6 +246,8 @@ pub(crate) fn load_model_engines(
         caps,
         kv_handle,
         engines: engine_groups,
+        #[cfg(feature = "net")]
+        ep_watch_guard,
     })
 }
 
@@ -308,6 +278,8 @@ pub struct Summary {
 /// boots once per process.
 pub struct Embedded {
     pub(crate) runtime: runtime::bootstrap::BootstrapHandle,
+    #[cfg(feature = "net")]
+    pub(crate) ep_watch_guard: Option<crate::rendezvous::EpWatchGuard>,
     pub summary: Summary,
 }
 
@@ -322,10 +294,32 @@ impl Embedded {
         engine: Engine,
         builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     ) -> Result<Loaded> {
-        load(config, home, engine, builtins)
+        load(
+            config,
+            home,
+            engine,
+            builtins,
+            #[cfg(feature = "net")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "net")]
+    pub fn load_with_mesh(
+        config: &config::Config,
+        home: &Path,
+        engine: Engine,
+        builtins: Vec<runtime::bootstrap::BuiltinProgram>,
+        mesh: Option<crate::rendezvous::RendezvousMesh>,
+    ) -> Result<Loaded> {
+        load(config, home, engine, builtins, mesh)
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        #[cfg(feature = "net")]
+        if let Some(guard) = &self.ep_watch_guard {
+            guard.mark_clean_shutdown();
+        }
         self.runtime.shutdown().await
     }
 }
@@ -346,6 +340,8 @@ pub struct Loaded {
         allow(dead_code, reason = "only the networked worker offers its kv to peers")
     )]
     pub(crate) kv_handle: Option<engine::KvHandle>,
+    #[cfg(feature = "net")]
+    pub(crate) ep_watch_guard: Option<crate::rendezvous::EpWatchGuard>,
     summary: Summary,
     config: runtime::bootstrap::Config,
 }
@@ -361,6 +357,8 @@ impl Loaded {
             .map_err(|e| anyhow!("runtime::bootstrap::bootstrap: {e}"))?;
         Ok(Embedded {
             runtime,
+            #[cfg(feature = "net")]
+            ep_watch_guard: self.ep_watch_guard,
             summary: self.summary,
         })
     }
@@ -371,6 +369,7 @@ fn load(
     home: &Path,
     engine: Engine,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
+    #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<Loaded> {
     // Before any engine loads: what the sandbox pool leaves the rest of
     // the process to grow by (what an engine maps does not grow after its
@@ -388,7 +387,15 @@ fn load(
         kv_handle,
         engines,
         metadata,
-    } = load_model_engines(user_cfg, home, opened)?;
+        #[cfg(feature = "net")]
+        ep_watch_guard,
+    } = load_model_engines(
+        user_cfg,
+        home,
+        opened,
+        #[cfg(feature = "net")]
+        mesh,
+    )?;
     let group = &engines.groups[0];
     let summary = Summary {
         model: artifact_name(&group.snapshot_dir),
@@ -405,6 +412,8 @@ fn load(
     Ok(Loaded {
         model,
         kv_handle,
+        #[cfg(feature = "net")]
+        ep_watch_guard,
         summary,
         config,
     })
@@ -436,6 +445,8 @@ fn load_without_engine(
     Ok(Loaded {
         model: m.name.clone(),
         kv_handle: None,
+        #[cfg(feature = "net")]
+        ep_watch_guard: None,
         summary: Summary {
             model: artifact_name(&artifact),
             deployment: deployment.clone(),

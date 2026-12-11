@@ -1438,7 +1438,7 @@ mod tests {
     }
 
     /// flux2-mini's denoise builds: the lane prologue, 2 entries, 4 double sides, 2 single
-    /// blocks and the exit, a K / V column a head under each of the 4 attending blocks, coloured
+    /// blocks (the last's context rows a side of their own) and the exit, a K / V column a head under each of the 4 attending blocks, coloured
     /// in the fabric's 21.
     #[test]
     fn flux_2_minis_denoise_builds_a_stream_program() {
@@ -1458,7 +1458,7 @@ mod tests {
             );
         }
         eprintln!("fabric {} x {}", p.stream.w, p.stream.h);
-        assert_eq!(p.units.len(), 10);
+        assert_eq!(p.units.len(), 11);
         assert_eq!(p.kv.len(), 4);
         assert_eq!(p.stream.kv.len(), 8);
         assert_eq!(p.lane_words, 1536 + 1536 + 768 + 512);

@@ -5,9 +5,8 @@ internal object NativeCore {
         System.loadLibrary("pie_jni")
     }
 
-    external fun start(artifact: String, config: String, home: String, listen: String?): Long
+    external fun start(artifact: String, config: String, home: String): Long
     external fun summary(handle: Long): String
-    external fun listenAddr(handle: Long): String?
     external fun install(handle: Long, program: ByteArray, file: String): String
     external fun installLanguage(handle: Long, language: String, component: ByteArray)
     external fun openSession(handle: Long): Int

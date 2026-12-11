@@ -925,6 +925,10 @@ fn slice_natural(
 /// for `elem_bytes`-wide elements (bitwise identical to `RepackLayout::Transposed`
 /// and XLA TPU `ColMajor` weight landing).
 #[must_use]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "available_parallelism is Err on wasm32, so one thread: the serial branch returns before the scope"
+)]
 pub fn transpose_elems(bytes: &[u8], rows: usize, cols: usize, elem_bytes: usize) -> Vec<u8> {
     if rows == 0 || cols == 0 || elem_bytes == 0 {
         return Vec::new();

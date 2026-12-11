@@ -1,9 +1,7 @@
-//! [`Server`]: the worker in a native host's process (an app, a Node or
-//! Python process), on a tokio runtime of its own, behind blocking calls that
-//! are safe from any thread. With `listen` the gateway serves it too, the way
-//! `pie serve` does.
+//! [`Server`]: the embedded runtime in a native host's process (an app, a
+//! Node or Python process), on a tokio runtime of its own, behind blocking
+//! calls that are safe from any thread.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::RwLock;
 
@@ -14,97 +12,45 @@ use super::{Config, Embedded, Engine, Settings, Summary};
 
 pub struct Server {
     summary: Summary,
-    listen_addr: Option<SocketAddr>,
     live: RwLock<Option<Live>>,
     stop: watch::Sender<bool>,
 }
 
 struct Live {
-    serving: Serving,
+    embedded: Embedded,
     runtime: tokio::runtime::Runtime,
-}
-
-enum Serving {
-    Embedded(Embedded),
-    #[cfg(feature = "standalone")]
-    Standalone(Box<crate::standalone::StandaloneHandle>),
 }
 
 impl Server {
     /// Boots `config` on `engine`, with the built-in inferlets and its files
-    /// under `home`; with `listen` the gateway serves it there too. One at a
-    /// time per process: the next starts once this one is shut down.
-    pub fn start(
-        config: Config,
-        home: &Path,
-        engine: Engine,
-        listen: Option<SocketAddr>,
-    ) -> Result<Server> {
+    /// under `home`. One at a time per process: the next starts once this one
+    /// is shut down.
+    pub fn start(config: Config, home: &Path, engine: Engine) -> Result<Server> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(config.server.worker_threads)
             .thread_stack_size(8 << 20)
             .enable_all()
             .build()?;
-        let (serving, summary, listen_addr) = match listen {
-            None => {
-                let embedded = runtime.block_on(
-                    Embedded::load(&config, home, engine, crate::translate::builtins())?.start(),
-                )?;
-                let summary = embedded.summary.clone();
-                (Serving::Embedded(embedded), summary, None)
-            }
-            #[cfg(feature = "standalone")]
-            Some(listen) => {
-                anyhow::ensure!(
-                    matches!(engine, Engine::Configured),
-                    "a gateway serves the configured engine"
-                );
-                let mut config = config;
-                config.server.listen = listen;
-                let controller = controller::Config::parse("")?;
-                let gateway = gateway::Config::parse("")?;
-                let handle = runtime.block_on(crate::standalone::run_standalone(
-                    controller, gateway, config, home,
-                ))?;
-                let summary = handle.summary().clone();
-                let addr = handle.listen_addr;
-                (Serving::Standalone(Box::new(handle)), summary, Some(addr))
-            }
-            #[cfg(not(feature = "standalone"))]
-            Some(_) => {
-                anyhow::bail!("this build serves no gateway (the `standalone` feature)")
-            }
-        };
+        let embedded = runtime.block_on(
+            Embedded::load(&config, home, engine, crate::translate::builtins())?.start(),
+        )?;
+        let summary = embedded.summary.clone();
         Ok(Server {
             summary,
-            listen_addr,
-            live: RwLock::new(Some(Live { serving, runtime })),
+            live: RwLock::new(Some(Live { embedded, runtime })),
             stop: watch::channel(false).0,
         })
     }
 
     /// Boots `artifact` for an app: `settings` laid onto a worker config
     /// that keeps its files under `home`.
-    pub fn embed(
-        artifact: &Path,
-        settings: &Settings,
-        home: &Path,
-        listen: Option<SocketAddr>,
-    ) -> Result<Server> {
+    pub fn embed(artifact: &Path, settings: &Settings, home: &Path) -> Result<Server> {
         let engine = if settings.engine {
             Engine::Configured
         } else {
             Engine::None
         };
-        Server::start(settings.config(artifact, home)?, home, engine, listen)
-    }
-
-    /// Boots `config` the way `pie serve` does: the gateway at its
-    /// `[server] listen`.
-    #[cfg(feature = "standalone")]
-    pub fn serve(config: Config, home: &Path) -> Result<Server> {
-        let listen = config.server.listen;
-        Server::start(config, home, Engine::Configured, Some(listen))
+        Server::start(settings.config(artifact, home)?, home, engine)
     }
 
     /// True until [`Server::shutdown`].
@@ -114,11 +60,6 @@ impl Server {
 
     pub fn summary(&self) -> &Summary {
         &self.summary
-    }
-
-    /// Where the gateway listens, with `listen`; port 0 resolves to the OS's.
-    pub fn listen_addr(&self) -> Option<SocketAddr> {
-        self.listen_addr
     }
 
     /// Installs a program among the system's, which every session runs
@@ -187,18 +128,12 @@ impl Server {
     /// using it. Idempotent; every other call fails from then on.
     pub fn shutdown(&self) {
         self.stop.send_replace(true);
-        let Some(Live { serving, runtime }) = self.live.write().unwrap().take() else {
+        let Some(Live { embedded, runtime }) = self.live.write().unwrap().take() else {
             return;
         };
         runtime.block_on(async {
-            match serving {
-                Serving::Embedded(embedded) => {
-                    if let Err(error) = embedded.shutdown().await {
-                        tracing::warn!("shutdown: {error:#}");
-                    }
-                }
-                #[cfg(feature = "standalone")]
-                Serving::Standalone(handle) => handle.shutdown().await,
+            if let Err(error) = embedded.shutdown().await {
+                tracing::warn!("shutdown: {error:#}");
             }
         });
         // The boot's tasks end with its runtime; then what it set goes, and

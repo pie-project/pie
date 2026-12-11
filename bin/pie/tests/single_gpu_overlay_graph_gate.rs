@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use comm::{CommConfig, CommGroupKind, CommTransportKind};
 use common::{
-    ProcessGuard, argmax, assert_live_tallies, assert_per_shard_live, bind_tcp_coord,
+    ProcessGuard, TestCluster, argmax, assert_live_tallies, assert_per_shard_live, bind_tcp_coord,
     build_load_req, comm_channel, free_loopback_addr, probe_profile_dump, query_chat_concurrent,
-    rel_rmse, resolve_cuda_zt, run_teacher_forced, spawn_serve, spawn_shard, test_budgets,
-    test_residency, write_user_profile_override,
+    rel_rmse, resolve_cuda_zt, run_teacher_forced, spawn_join_follower, spawn_joined_shard,
+    spawn_serve, test_budgets, test_residency, write_user_profile_override,
 };
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
@@ -24,7 +24,6 @@ use poem_compiler::project::{MeshPlan, project_all_stages};
 use server::tp_gate::{assert_tp_logits_within_bounds, rel_rmse_stats};
 use shard::Shard;
 use shard::group::ShardGroup;
-use shard::remote::RemoteConnectConfig;
 
 const PAGE_SIZE: u32 = 16;
 const DECODE_STEPS: usize = 16;
@@ -38,8 +37,16 @@ fn spawn_cuda_shard(
     token_file: &Path,
     ckpt: &Path,
     label: &str,
-) -> (ProcessGuard, SocketAddr) {
-    spawn_shard(home, token_file, "cuda", Some("cuda:0"), Some(ckpt), label)
+) -> (ProcessGuard, Shard) {
+    spawn_joined_shard(
+        home,
+        token_file,
+        "cuda",
+        Some("cuda:0"),
+        Some(ckpt),
+        None,
+        label,
+    )
 }
 
 fn load_req(ckpt: &Path, tp: Option<u32>) -> engine::load::LoadRequest {
@@ -87,21 +94,26 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
         eprintln!("skipping single_gpu_pp2_cuda_ipc_overlay_serving_gate: missing CUDA .zt");
         return;
     };
+    let cluster = TestCluster::start();
+    let rdv_addr = free_loopback_addr();
     let tmp = tempfile::tempdir().expect("tempdir");
     let token_file = tmp.path().join("pp2.token");
     std::fs::write(&token_file, "single-gpu-pp2-overlay-secret\n").expect("write token");
-    let (shard_guard, shard_addr) = spawn_cuda_shard(
+    let shard_guard = spawn_join_follower(
         &tmp.path().join("shard-home"),
-        &token_file,
-        &cuda_zt,
+        &rdv_addr.to_string(),
+        Some(&token_file),
+        "cuda",
+        Some("cuda:0"),
+        Some(&cuda_zt),
+        Some(8_589_934_592),
         "PP2 Stage 1 CUDA shard",
     );
 
-    let pp_addr = free_loopback_addr();
     let zt_str = cuda_zt.display().to_string();
-    let pp_spec = format!("local,{shard_addr}");
+    let rdv_str = rdv_addr.to_string();
     let tok_str = token_file.display().to_string();
-    let listen_str = pp_addr.to_string();
+    let ctrl_str = cluster.controller_addr.to_string();
     let mut pp_proc = spawn_serve(
         &tmp.path().join("pie-home"),
         &[
@@ -110,8 +122,10 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
             "cuda",
             "--device",
             "cuda:0",
-            "--pp-shards",
-            &pp_spec,
+            "--pp",
+            "2",
+            "--rendezvous",
+            &rdv_str,
             "--auth-token-file",
             &tok_str,
             "--budget-device",
@@ -119,10 +133,10 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
             "--max-context",
             "4096",
             "--no-measure",
-            "--listen",
-            &listen_str,
+            "--controller",
+            &ctrl_str,
         ],
-        "Server ready",
+        "Cluster runtime ready",
         "1-GPU multi-process CUDA PP=2 pie serve",
         Duration::from_secs(180),
     );
@@ -131,7 +145,7 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
         "What is the sum of the first five prime numbers? Show the steps.",
         "Describe why CUDA Graphs reduce CPU launch overhead.",
     ];
-    let out = query_chat_concurrent(pp_addr, &prompts, 48).unwrap_or_else(|e| {
+    let out = query_chat_concurrent(cluster.gateway_http_addr, &prompts, 48).unwrap_or_else(|e| {
         panic!(
             "1-GPU CUDA PP=2 query failed: {e}\n--- pp_logs ---\n{}\n--- shard_logs ---\n{}",
             pp_proc.logs_raw(),
@@ -175,14 +189,12 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
 
     // 1. 1-rank CUDA oracle on `cuda:0`.
     let (ref_tokens, ref_logits) = {
-        let (_p0, addr) = spawn_cuda_shard(
+        let (_p0, mut shard) = spawn_cuda_shard(
             &tmp.path().join("oracle-home"),
             &token_file,
             &cuda_zt,
             "oracle CUDA shard",
         );
-        let mut shard = Shard::connect(&addr.to_string(), RemoteConnectConfig::new(token.clone()))
-            .expect("connect oracle");
         let loaded = shard.load(load_req(&cuda_zt, None)).expect("load oracle");
         run_teacher_forced(
             &mut shard,
@@ -209,15 +221,12 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
                 &device,
                 &format!("[kernel]\nelemwise.rows_vec = {flipped}\n"),
             );
-            let (_p0, addr) = spawn_cuda_shard(
+            let (_p0, mut shard) = spawn_cuda_shard(
                 &nudged_home,
                 &token_file,
                 &cuda_zt,
                 "oracle nudged CUDA shard",
             );
-            let mut shard =
-                Shard::connect(&addr.to_string(), RemoteConnectConfig::new(token.clone()))
-                    .expect("connect nudged oracle");
             let loaded = shard
                 .load(load_req(&cuda_zt, None))
                 .expect("load nudged oracle");
@@ -234,22 +243,11 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
 
     // 2. 2-process CUDA `TP=2` over `CudaIpc` + `OverlayFeedback` (`CommId(200)`).
     {
-        let (_p0, a0) =
+        let (_p0, s0) =
             spawn_cuda_shard(&tmp.path().join("tp0"), &token_file, &cuda_zt, "TP2 rank0");
-        let (_p1, a1) =
+        let (_p1, s1) =
             spawn_cuda_shard(&tmp.path().join("tp1"), &token_file, &cuda_zt, "TP2 rank1");
-        let shards = BTreeMap::from([
-            (
-                0,
-                Shard::connect(&a0.to_string(), RemoteConnectConfig::new(token.clone()))
-                    .expect("tp0"),
-            ),
-            (
-                1,
-                Shard::connect(&a1.to_string(), RemoteConnectConfig::new(token.clone()))
-                    .expect("tp1"),
-            ),
-        ]);
+        let shards = BTreeMap::from([(0, s0), (1, s1)]);
         let (tp_coord, tp_addr) = bind_tcp_coord(loop0, CommId::DEFAULT_TP, 2, Some(&token));
         let (ov_coord, ov_addr) = bind_tcp_coord(loop0, CommId(200), 2, Some(&token));
         let base_req = load_req(&cuda_zt, Some(2));
@@ -347,22 +345,11 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
 
     // 3. 2-process CUDA `PP=2` over `CudaIpc` + `OverlayFeedback` (`CommId(200)`).
     {
-        let (_p0, a0) =
+        let (_p0, s0) =
             spawn_cuda_shard(&tmp.path().join("pp0"), &token_file, &cuda_zt, "PP2 stage0");
-        let (_p1, a1) =
+        let (_p1, s1) =
             spawn_cuda_shard(&tmp.path().join("pp1"), &token_file, &cuda_zt, "PP2 stage1");
-        let shards = BTreeMap::from([
-            (
-                0,
-                Shard::connect(&a0.to_string(), RemoteConnectConfig::new(token.clone()))
-                    .expect("pp0"),
-            ),
-            (
-                1,
-                Shard::connect(&a1.to_string(), RemoteConnectConfig::new(token.clone()))
-                    .expect("pp1"),
-            ),
-        ]);
+        let shards = BTreeMap::from([(0, s0), (1, s1)]);
         let (edge_coord, edge_addr) = bind_tcp_coord(loop0, CommId(100), 2, Some(&token));
         let (ov_coord, ov_addr) = bind_tcp_coord(loop0, CommId(200), 2, Some(&token));
         let base_req = load_req(&cuda_zt, None);

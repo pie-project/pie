@@ -906,6 +906,13 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn size_walk_fire_surfaces_abi_and_resolve_errors() {
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        if !crate::kernels_cuda::jit::nvrtc::nvrtc_is_here() {
+            return;
+        }
         // 1. Unresolvable symbol recorded during size-walk is caught by
         //    `validate_footprint` with exact `op` and kernel name context.
         let broken = crate::kernels_cuda::jit::kernel(

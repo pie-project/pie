@@ -7,7 +7,7 @@ pub use ids::{GatewayId, MemberId, PoolId, WorkerId};
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "client")]
-pub use client::{ControllerLink, HEARTBEAT_INTERVAL};
+pub use client::{ControllerLink, HEARTBEAT_INTERVAL, STARTUP_DIAL_TIMEOUT};
 
 /// Identifier of an expert-parallel coupled fault domain (`--ep E`).
 ///
@@ -100,6 +100,15 @@ pub struct GatewayInfo {
     pub prior: Option<GatewayId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolInfo {
+    /// Where this pool serves its pages' bytes (`host:port`).
+    pub addr: String,
+    /// The id this pool had, registering again; as for a worker.
+    #[serde(default)]
+    pub prior: Option<PoolId>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkerStatus {
     pub kv_pressure_bucket: u8,
@@ -131,11 +140,20 @@ pub struct GatewayEndpoint {
     pub addr: String,
 }
 
-/// What a worker hears from the controller: the gateways to link to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolEndpoint {
+    pub id: PoolId,
+    pub addr: String,
+}
+
+/// What a worker hears from the controller: the gateways to link to and the
+/// pools serving KV pages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Neighbors {
     pub epoch: u64,
     pub gateways: Vec<GatewayEndpoint>,
+    #[serde(default)]
+    pub pools: Vec<PoolEndpoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,14 +422,26 @@ pub struct GatewayDecisions {
     pub budgets: BudgetDirectives,
 }
 
+/// The cluster policy's replication orders targeting one pool, as of `epoch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolOrders {
+    pub epoch: u64,
+    pub replicate: Vec<ReplicateOrder>,
+}
+
 #[tarpc::service]
 pub trait Control {
     async fn register_worker(info: WorkerInfo) -> WorkerId;
 
     async fn register_gateway(info: GatewayInfo) -> GatewayId;
 
+    async fn register_pool(info: PoolInfo) -> PoolId;
+
     /// Cleanly deregisters a worker (or triggers atomic `EpGroup` withdrawal if coupled).
     async fn deregister_worker(id: WorkerId);
+
+    /// Cleanly deregisters a pool and forgets the pages it held.
+    async fn deregister_pool(id: PoolId);
 
     async fn heartbeat(id: MemberId) -> Ack;
 
@@ -421,13 +451,12 @@ pub trait Control {
 
     async fn watch_gateway(since: u64) -> RoutingTable;
 
-    /// What `worker` holds, gained and lost since its last report: the
-    /// directory's one input. A pool's comes through the gateway it links to.
-    async fn report_state(worker: WorkerId, report: StateReport);
+    /// Replication orders for `pool` once their epoch is past `since`; long-polled.
+    async fn watch_pool(id: PoolId, since: u64) -> PoolOrders;
 
-    /// `worker` holds nothing any more: its link to the gateway that relayed
-    /// its reports went.
-    async fn forget_state(worker: WorkerId);
+    /// What `worker` (or a pool under `WorkerId(pool_id.0)`) holds, gained and
+    /// lost since its last report: the directory's one input.
+    async fn report_state(worker: WorkerId, report: StateReport);
 
     /// The workers other than `asker`, reachable by their peers, that hold a
     /// run of `keys` from the first: id, address and run length, longest

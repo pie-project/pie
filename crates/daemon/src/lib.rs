@@ -1,11 +1,10 @@
 //! What a long-running pie process does at start and stop: the role it boots
-//! as, its config file, tracing and `/metrics`, signals, panics, graceful
-//! cross-process stop requests, and parent-death watchdogs.
+//! as, its config file, tracing and `/metrics`, signals, panics, and bounded
+//! fatal-fault teardown.
 
 pub mod args;
 pub mod paths;
 pub mod stop;
-pub mod watchdog;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -374,7 +373,6 @@ async fn wait_for_signal() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => tracing::info!("received Ctrl-C"),
             () = ctrl_break => tracing::info!("received Ctrl-Break"),
-            () = stop::stop_requested() => tracing::info!("received a stop request"),
         }
     }
 }

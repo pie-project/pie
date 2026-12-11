@@ -513,38 +513,11 @@ pub fn set_hello(hello: Hello) {
     let _ = HELLO.set(hello);
 }
 
-/// What this worker asks the controller's directory, behind whichever
-/// [`crate::ControlLink`] it runs with.
-pub(crate) trait Lookup: Send + Sync {
-    fn locate(
-        &self,
-        asker: WorkerId,
-        keys: Vec<[u8; 32]>,
-    ) -> BoxFuture<'static, Result<Vec<(WorkerId, String, u32)>>>;
-    fn link(&self, worker: WorkerId) -> BoxFuture<'static, Result<Option<String>>>;
-}
-
-impl<C: crate::ControlLink> Lookup for C {
-    fn locate(
-        &self,
-        asker: WorkerId,
-        keys: Vec<[u8; 32]>,
-    ) -> BoxFuture<'static, Result<Vec<(WorkerId, String, u32)>>> {
-        let control = self.clone();
-        Box::pin(async move { crate::ControlLink::locate(&control, asker, keys).await })
-    }
-
-    fn link(&self, worker: WorkerId) -> BoxFuture<'static, Result<Option<String>>> {
-        let control = self.clone();
-        Box::pin(async move { crate::ControlLink::link(&control, worker).await })
-    }
-}
-
 /// Reaches the workers the cluster names by id: their links' addresses
 /// from the controller's directory, each greeted once and kept while it
 /// stays where it was and its calls succeed.
 struct ControlDialer {
-    lookup: Arc<dyn Lookup>,
+    control: fabric::control::ControllerLink,
     dialed: Arc<Mutex<Reached>>,
     /// This worker: a default that names every helper names it too, and a
     /// pass is not sent to where it already runs.
@@ -559,7 +532,7 @@ impl runtime::offload::executors::Dialer for ControlDialer {
         &self,
         worker: String,
     ) -> BoxFuture<'static, Result<Arc<dyn runtime::offload::prefill::PrefillPeer>>> {
-        let lookup = self.lookup.clone();
+        let control = self.control.clone();
         let kept = self.dialed.lock().unwrap().get(&worker).cloned();
         let cache = self.dialed.clone();
         let own = self.own;
@@ -568,8 +541,10 @@ impl runtime::offload::executors::Dialer for ControlDialer {
             if id == own.0 {
                 bail!("worker {worker} is this one");
             }
-            let addr = lookup
-                .link(WorkerId(id))
+            let addr = control
+                .call("link", move |c, ctx| async move {
+                    c.link(ctx, WorkerId(id)).await
+                })
                 .await
                 .context("asking the controller's directory")?
                 .ok_or_else(|| anyhow::anyhow!("worker {worker} has no peer link"))?;
@@ -596,7 +571,7 @@ impl runtime::offload::executors::Dialer for ControlDialer {
 
 /// The controller's directory, asked by this worker.
 struct ControlDirectory {
-    lookup: Arc<dyn Lookup>,
+    control: fabric::control::ControllerLink,
     worker: WorkerId,
 }
 
@@ -605,10 +580,12 @@ impl runtime::offload::directory::Directory for ControlDirectory {
         &self,
         keys: Vec<[u8; 32]>,
     ) -> BoxFuture<'static, Result<Vec<runtime::offload::directory::Holder>>> {
-        let (lookup, worker) = (self.lookup.clone(), self.worker);
+        let (control, worker) = (self.control.clone(), self.worker);
         Box::pin(async move {
-            let found = lookup
-                .locate(worker, keys)
+            let found = control
+                .call("locate", move |c, ctx| async move {
+                    c.locate(ctx, worker, keys).await
+                })
                 .await
                 .context("asking the controller's directory")?;
             Ok(found
@@ -626,15 +603,14 @@ const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// all of it first and then what changed, for as long as the worker lives
 /// (all of it again after a report that did not arrive); and makes that
 /// directory the runtime's.
-pub async fn report_state<C: crate::ControlLink>(control: C, worker: WorkerId) {
+pub async fn report_state(control: fabric::control::ControllerLink, worker: WorkerId) {
     clients();
-    let lookup: Arc<dyn Lookup> = Arc::new(control.clone());
     runtime::offload::directory::set_directory(Some(Arc::new(ControlDirectory {
-        lookup: lookup.clone(),
+        control: control.clone(),
         worker,
     })));
     runtime::offload::executors::set_dialer(Some(Arc::new(ControlDialer {
-        lookup,
+        control: control.clone(),
         dialed: Arc::default(),
         own: worker,
     })));
@@ -668,7 +644,10 @@ pub async fn report_state<C: crate::ControlLink>(control: C, worker: WorkerId) {
                 .collect();
         let walk = walk.elapsed();
         let report = fabric::gateway::StateReport {
-            peer: peer.clone(),
+            peer: runtime::offload::pool_addr()
+                .is_none()
+                .then(|| peer.clone())
+                .flatten(),
             added: if full {
                 now.iter().copied().collect()
             } else {
@@ -721,7 +700,12 @@ pub async fn report_state<C: crate::ControlLink>(control: C, worker: WorkerId) {
                     .collect()
             }),
         };
-        match control.report_state(worker, report).await {
+        let rep = control
+            .call("report_state", move |c, ctx| async move {
+                c.report_state(ctx, worker, report).await
+            })
+            .await;
+        match rep {
             Ok(()) => {
                 said = now;
                 said_runs = runs;

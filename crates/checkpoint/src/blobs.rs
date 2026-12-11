@@ -105,6 +105,10 @@ impl BlobStore {
 
     /// Reads and checksum-verifies `key`, touching its mtime on hit for LRU.
     /// A corrupt or truncated file is removed and reported as a cache miss.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a file cache: the tab has no file system, so the read fails before the clock"
+    )]
     pub fn get(&self, key: BlobKey) -> Result<Option<Vec<u8>>, Error> {
         let path = self.path_of(key);
         let raw = match fs::read(&path) {

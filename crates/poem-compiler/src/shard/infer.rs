@@ -199,9 +199,30 @@ pub fn uncut_banks(trace: &Trace) -> Vec<String> {
 fn inferred(trace: &Trace, world: u32, policy: Policy) -> (Vec<Split>, Vec<Split>) {
     let reading = Reading::of(trace, world, policy);
     let mut whole = BTreeSet::new();
+    // A walk reads `whole` only where it cuts a param (`Walk::decide`), so
+    // the next walk is this one up to the first node that cut a param the
+    // next puts back: it resumes from the walk as it stood there, kept.
+    let mut kept: Option<(usize, Walk)> = None;
+    let mut first: Vec<usize> = Vec::new();
+    let mut before = BTreeSet::new();
     loop {
-        let mut walk = Walk::new(&reading, &whole);
-        walk.run();
+        let at = whole
+            .difference(&before)
+            .filter_map(|p: &usize| first.get(*p).copied())
+            .min()
+            .unwrap_or(usize::MAX)
+            .min(trace.nodes.len());
+        let mut walk = match kept.take() {
+            Some((from, mut walk)) if from <= at => {
+                walk.whole.clone_from(&whole);
+                walk.at = from;
+                walk
+            }
+            _ => Walk::new(&reading, whole.clone()),
+        };
+        kept = walk.run(at).map(|walk| (at, walk));
+        first.clone_from(&walk.first);
+        before.clone_from(&whole);
         let mut rejected = std::mem::take(&mut walk.rejected);
         if rejected.is_subset(&whole) {
             let (shards, lead) = walk.shards();
@@ -414,9 +435,14 @@ enum Cut {
     Experts,
 }
 
+#[derive(Clone)]
 struct Walk<'r, 't> {
     reading: &'r Reading<'t>,
-    whole: &'r BTreeSet<usize>,
+    whole: BTreeSet<usize>,
+    /// The node the walk is at; the outputs' past the last.
+    at: usize,
+    /// The node at which each param was first cut other than whole.
+    first: Vec<usize>,
     held: Vec<Option<Held>>,
     cuts: Vec<Option<Cut>>,
     /// Where the ops that read a column cut's share take it apart.
@@ -454,12 +480,14 @@ struct Walk<'r, 't> {
 }
 
 impl<'r, 't> Walk<'r, 't> {
-    fn new(reading: &'r Reading<'t>, whole: &'r BTreeSet<usize>) -> Walk<'r, 't> {
+    fn new(reading: &'r Reading<'t>, whole: BTreeSet<usize>) -> Walk<'r, 't> {
         let trace = reading.trace;
         let total = trace.params.len() + trace.banks.len();
         Walk {
             reading,
             whole,
+            at: 0,
+            first: vec![usize::MAX; total],
             held: vec![None; trace.values.len()],
             cuts: vec![None; total],
             bounds: BTreeMap::new(),
@@ -482,10 +510,21 @@ impl<'r, 't> Walk<'r, 't> {
         self.reading.trace
     }
 
-    fn run(&mut self) {
+    /// Walks the nodes from where the walk is, then the outputs; and the
+    /// walk as it stood at node `keep` (the outputs past the last node).
+    fn run(&mut self, keep: usize) -> Option<Self> {
         let trace = self.trace();
-        for (at, node) in trace.nodes.iter().enumerate() {
+        let mut kept = None;
+        for (at, node) in trace.nodes.iter().enumerate().skip(self.at) {
+            self.at = at;
+            if at == keep {
+                kept = Some(self.clone());
+            }
             self.node(at, &node.op);
+        }
+        self.at = trace.nodes.len();
+        if keep == self.at {
+            kept = Some(self.clone());
         }
         // An output read a row a lane is gathered whole cheaply; the rest
         // want their shares back whole before they are read.
@@ -502,6 +541,7 @@ impl<'r, 't> Walk<'r, 't> {
                 }
             }
         }
+        kept
     }
 
     /// The leading param or bank a weight/bank value reads, if `v` is one.
@@ -644,6 +684,9 @@ impl<'r, 't> Walk<'r, 't> {
     /// Param `p` decided `cut`, or put back whole where another read of it
     /// decided otherwise.
     fn decide(&mut self, p: usize, cut: Cut) -> bool {
+        if cut != Cut::Whole {
+            self.first[p] = self.first[p].min(self.at);
+        }
         if self.whole.contains(&p) && cut != Cut::Whole {
             return false;
         }

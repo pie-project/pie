@@ -302,6 +302,10 @@ mod tests {
 
     #[test]
     fn an_arch_specific_unit_keys_apart_from_the_plain_one() {
+        #[cfg(feature = "cuda")]
+        if !crate::kernels_cuda::jit::nvrtc::nvrtc_is_here() {
+            return;
+        }
         let plain = Root::of("linear/gemv.cu").expect("a carried unit");
         let specific = plain.arch_specific();
         let a = plain.key("x", &plain.target("sm_100", true).expect("plain"));
@@ -316,6 +320,9 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn a_unit_keys_by_the_exact_nvrtc_that_compiles_it() {
+        if !crate::kernels_cuda::jit::nvrtc::nvrtc_is_here() {
+            return;
+        }
         let unit = Root::of("linear/gemv.cu").expect("a carried unit");
         let key = unit.key("x", "sm_89");
         let nvrtc = crate::kernels_cuda::jit::nvrtc::version().expect("NVRTC loads");

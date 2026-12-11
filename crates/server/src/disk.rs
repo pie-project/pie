@@ -4,11 +4,15 @@ pub fn engine_cache_dir(home: &Path) -> PathBuf {
     home.join("cache")
 }
 
+pub fn saved_states_dir(home: &Path) -> PathBuf {
+    home.join("snapshots")
+}
+
 /// Where this machine's shards keep their shares of snapshots when it names
 /// no place (`pie shard --snapshot-dir`): beside the snapshots a server here
 /// keeps, so its budget counts what its own shards put down.
 pub fn shard_snapshot_dir(home: &Path) -> PathBuf {
-    home.join("snapshots").join("shards")
+    saved_states_dir(home).join("shards")
 }
 
 /// Where a load's kv slot files live when the config names no path.

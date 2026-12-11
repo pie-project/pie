@@ -17,8 +17,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::{
-    ProcessGuard, assert_live_tallies, free_loopback_addr, pie_bin, query_chat_concurrent,
-    resolve_cuda_zt, resolve_qwen3_snapshot, spawn_shard,
+    ProcessGuard, TestCluster, assert_live_tallies, free_loopback_addr, pie_bin,
+    query_chat_concurrent, resolve_cuda_zt, resolve_qwen3_snapshot, spawn_join_follower,
 };
 
 fn resolve_or_import_artifact(
@@ -103,7 +103,7 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
     ];
 
     // 1. 1-rank CUDA oracle baseline (64 tokens x 3 concurrent prompts)
-    let base_addr = free_loopback_addr();
+    let base_cluster = TestCluster::start();
     let mut base_cmd = Command::new(pie_bin());
     base_cmd
         .args([
@@ -118,23 +118,25 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
             "--max-context",
             "4096",
             "--no-measure",
-            "--listen",
-            &base_addr.to_string(),
+            "--controller",
+            &base_cluster.controller_addr.to_string(),
         ])
         .env("PIE_HOME", &home);
     let mut base_proc = ProcessGuard::spawn_and_wait(
         &mut base_cmd,
-        "Server ready",
+        "Cluster runtime ready",
         "1-rank CUDA pie serve",
         Duration::from_secs(120),
     );
-    let base_out = query_chat_concurrent(base_addr, &prompts, 64).unwrap_or_else(|e| {
-        panic!(
-            "1-rank baseline query failed: {e}\nbase logs:\n{}",
-            base_proc.logs_raw()
-        );
-    });
+    let base_out = query_chat_concurrent(base_cluster.gateway_http_addr, &prompts, 64)
+        .unwrap_or_else(|e| {
+            panic!(
+                "1-rank baseline query failed: {e}\nbase logs:\n{}",
+                base_proc.logs_raw()
+            );
+        });
     base_proc.kill_now();
+    drop(base_cluster);
     for (i, (toks, text)) in base_out.iter().enumerate() {
         assert!(
             *toks >= 8 && !text.trim().is_empty(),
@@ -143,21 +145,23 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
     }
 
     // 2. Heterogeneous PP=2:
-    //    Stage 0 = local CUDA (`cuda:0`, layers 0..14)
-    //    Stage 1 = remote Vulkan (`vulkan:0`, layers 14..28) via TLS 1.3 `Shard::connect`
+    //    Stage 0 = local CUDA (`cuda:0`, layers 0..14) via `--pp 2 --rendezvous`
+    //    Stage 1 = joined Vulkan (`vulkan:0`, layers 14..28) via `--join`
+    let pp_cluster = TestCluster::start();
+    let rdv_addr = free_loopback_addr();
     let token_file = tmp.path().join("hetero.token");
     std::fs::write(&token_file, "hetero-cuda-vulkan-pp2-secret\n").expect("write token");
-    let (mut shard_proc, shard_addr) = spawn_shard(
+    let mut shard_proc = spawn_join_follower(
         &tmp.path().join("shard-home"),
-        &token_file,
+        &rdv_addr.to_string(),
+        Some(&token_file),
         "vulkan",
         Some("vulkan:0"),
         Some(&vulkan_zt),
-        "remote Vulkan pie shard",
+        None,
+        "remote Vulkan follower",
     );
 
-    let pp_addr = free_loopback_addr();
-    let pp_spec = format!("local,{shard_addr}");
     let mut pp_cmd = Command::new(pie_bin());
     pp_cmd
         .args([
@@ -167,8 +171,10 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
             "cuda",
             "--device",
             "cuda:0",
-            "--pp-shards",
-            &pp_spec,
+            "--pp",
+            "2",
+            "--rendezvous",
+            &rdv_addr.to_string(),
             "--auth-token-file",
             &token_file.display().to_string(),
             "--budget-device",
@@ -176,23 +182,24 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
             "--max-context",
             "4096",
             "--no-measure",
-            "--listen",
-            &pp_addr.to_string(),
+            "--controller",
+            &pp_cluster.controller_addr.to_string(),
         ])
         .env("PIE_HOME", &home);
     let mut pp_proc = ProcessGuard::spawn_and_wait(
         &mut pp_cmd,
-        "Server ready",
+        "Cluster runtime ready",
         "heterogeneous CUDA+Vulkan pie serve",
         Duration::from_secs(180),
     );
-    let hetero_out = query_chat_concurrent(pp_addr, &prompts, 64).unwrap_or_else(|e| {
-        panic!(
-            "hetero CUDA+Vulkan query failed: {e}\n--- pp_logs ---\n{}\n--- shard_logs ---\n{}",
-            pp_proc.logs_raw(),
-            shard_proc.logs_raw()
-        );
-    });
+    let hetero_out = query_chat_concurrent(pp_cluster.gateway_http_addr, &prompts, 64)
+        .unwrap_or_else(|e| {
+            panic!(
+                "hetero CUDA+Vulkan query failed: {e}\n--- pp_logs ---\n{}\n--- shard_logs ---\n{}",
+                pp_proc.logs_raw(),
+                shard_proc.logs_raw()
+            );
+        });
 
     // Gracefully terminate `pie serve` with SIGTERM so `ShardGroup::drop` emits
     // per-stage `Live` serving tallies (`unrecorded`, `eager`, `compiled`, `built_in_fire`).

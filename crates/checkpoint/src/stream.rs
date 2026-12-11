@@ -556,6 +556,10 @@ pub struct SliceStreamServer {
 }
 
 impl SliceStreamServer {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a socket server: the tab never builds this module"
+    )]
     pub fn bind(
         listen_addr: SocketAddr,
         zt_path: PathBuf,

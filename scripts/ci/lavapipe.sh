@@ -15,6 +15,8 @@ work=${PIE_LAVAPIPE_WORK:-$(mktemp -d)}
 export PIE_HOME="$work/home"
 mkdir -p "$PIE_HOME"
 port=${PIE_LAVAPIPE_PORT:-28419}
+ctrl_port=$((port + 1))
+worker_port=$((port + 2))
 ws="ws://127.0.0.1:$port/v1/ws"
 http="http://127.0.0.1:$port"
 
@@ -24,7 +26,10 @@ if [ -n "${PIE_TOKENIZER_DIR:-}" ]; then tok=(--tokenizer "$PIE_TOKENIZER_DIR");
 python3 scripts/tiny_qwen35.py "$work/snapshot" "${tok[@]}"
 
 echo "== pie with the $engine engine"
+cargo build --release -p pie-controller -p pie-gateway
 cargo build --release -p pie --features "$engine"
+controller=./target/release/pie-controller
+gateway=./target/release/pie-gateway
 pie=./target/release/pie
 echo "== inferlets (wasm32-wasip3)"
 (cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
@@ -62,15 +67,24 @@ TOML
 echo "== serve on lavapipe"
 icd=${PIE_VULKAN_ICD:-$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)}
 if [ -z "$icd" ]; then echo "no lavapipe ICD under /usr/share/vulkan/icd.d (install mesa-vulkan-drivers)"; exit 1; fi
-VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" "$pie" -c "$PIE_HOME/config.toml" serve > "$work/serve.log" 2>&1 &
+"$controller" --listen "127.0.0.1:$ctrl_port" > "$work/controller.log" 2>&1 &
+ctrl_pid=$!
+"$gateway" --listen "127.0.0.1:$port" --worker-listen "127.0.0.1:$worker_port" --controller "127.0.0.1:$ctrl_port" > "$work/gateway.log" 2>&1 &
+gw_pid=$!
+VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" "$pie" -c "$PIE_HOME/config.toml" serve --controller "127.0.0.1:$ctrl_port" > "$work/serve.log" 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null || true' EXIT
+trap 'kill $server $gw_pid $ctrl_pid 2>/dev/null || true' EXIT
 for _ in $(seq 1 300); do
-  grep -q "Server ready" "$work/serve.log" && break
+  grep -q "Cluster runtime ready" "$work/serve.log" && break
   if ! kill -0 $server 2>/dev/null; then sed 's/\x1b\[[0-9;]*m//g' "$work/serve.log" | grep -v "RPC{" | tail -20; exit 1; fi
   sleep 1
 done
-grep -q "Server ready" "$work/serve.log" || { echo "the server did not come up"; tail -20 "$work/serve.log"; exit 1; }
+grep -q "Cluster runtime ready" "$work/serve.log" || { echo "the server did not come up"; tail -20 "$work/serve.log"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
+for _ in $(seq 1 30); do
+  curl -fsS "$http/v1/models" 2>/dev/null | grep -q '"id"' && break
+  sleep 0.5
+done
+curl -fsS "$http/v1/models" | grep -q '"id"' || { echo "gateway did not see the worker"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
 
 echo "== corners"
 PIE_CORNERS_FIXTURE=1 node tests/browser/tools/native.mjs "$ws" | grep -v "^RESULT" | cut -c1-160

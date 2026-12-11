@@ -3,9 +3,8 @@
 
 /* pie in the caller's process: the runtime, this build's engine (Metal on
    Apple, Vulkan on Android, else what the library was built with) and the
-   inferlet sandbox. Clients reach it through sessions that carry the
-   MessagePack frames of `pie serve`'s WebSocket (crates/client), or,
-   with `listen`, through the gateway itself.
+   inferlet sandbox. Clients reach it through in-process sessions that carry the
+   MessagePack frames of Pie's client protocol (crates/client).
 
    Every call blocks and is safe from any thread, including during and after
    pie_server_shutdown (calls then fail with PIE_ERR_SHUT_DOWN); only
@@ -28,7 +27,7 @@ extern "C" {
 typedef enum pie_status {
     PIE_OK = 0,
     /* A NULL or non-UTF-8 argument (a buffer may be NULL only with length 0),
-       or a config or `listen` that does not parse. */
+       or a config that does not parse. */
     PIE_ERR_INVALID_ARGUMENT = 1,
     /* The server was shut down. */
     PIE_ERR_SHUT_DOWN = 2,
@@ -56,19 +55,14 @@ const char *pie_version(void);
       "sandbox_memory_mb": 512, "max_concurrent_processes": null, "engine": true,
       "frame_size": 4, "frame_dispatch_depth": 2, "verbose": false}
 
-   `home` is a writable directory the runtime keeps its files under;
-   `listen` (`"host:port"`, or NULL) also serves pie's gateway there. One
+   `home` is a writable directory the runtime keeps its files under. One
    server at a time per process: the next, of any model, starts once this
    one is shut down. */
 pie_status pie_server_start(const char *artifact, const char *config, const char *home,
-                            const char *listen, pie_server **out, char **error);
+                            pie_server **out, char **error);
 
 /* The boot summary as JSON; valid until pie_server_free. */
 const char *pie_server_summary(const pie_server *server);
-
-/* `"host:port"` the gateway listens on (the OS's port for `listen` port 0),
-   or NULL without `listen`; valid until pie_server_free. */
-const char *pie_server_listen_addr(const pie_server *server);
 
 /* Installs a program among the system's (`file` names it: `x.wasm`, `x.py`,
    `x.js`). Stores its `name@<hash>`, which launches this build, in `*name`,

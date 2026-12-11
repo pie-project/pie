@@ -38,6 +38,21 @@ use crate::{CommError, CommResult, TbRdmaPeerEntry};
 
 /// Hardware limits measured on macOS TB5 RDMA (`rdma_en1`/`en6`/`en2`).
 pub const MAX_QP_PER_DEVICE: usize = 3;
+
+/// Enumerates all macOS Thunderbolt 5 RDMA verbs devices (`rdma_enX`) whose
+/// port 1 is currently `IBV_PORT_ACTIVE`. Returns an empty list on non-macOS
+/// hosts or when `librdma.dylib` is unavailable.
+#[must_use]
+pub fn active_rdma_devices() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_verbs::MacosVerbsDriver::active_devices()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
 pub const MAX_CQ_PER_DEVICE: usize = 6;
 pub const MAX_PD_PER_DEVICE: usize = 6;
 pub const MAX_SGE: usize = 1;

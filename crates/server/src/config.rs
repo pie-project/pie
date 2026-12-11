@@ -36,8 +36,7 @@ pub struct Config {
     /// The box an inferlet runs in: what it may reach, and how big it may get.
     #[serde(default)]
     pub sandbox: SandboxConfig,
-    /// The cluster plane: its policies, and the topology this worker joins
-    /// (controller + role + gateways). `controller` unset ⇒ single-node.
+    /// The cluster plane this worker joins (controller + role + gateways).
     #[serde(default)]
     pub cluster: ClusterConfig,
     /// Other workers' part in this one's passes, and its in theirs.
@@ -158,10 +157,6 @@ pub struct OffloadConfig {
     /// the cluster policy's (`placement/helpers`, `replication/workers`).
     #[serde(default)]
     pub listen: Option<String>,
-    /// Optional TCP `pie-pool` address (`host:port`) for direct `Shard -> Pool -> Shard`
-    /// asymmetric KV + hybrid state disaggregation (bypasses the Runtime process).
-    #[serde(default)]
-    pub pool: Option<String>,
 }
 
 impl Default for OffloadConfig {
@@ -170,7 +165,6 @@ impl Default for OffloadConfig {
             prefill_min_suffix_tokens: None,
             transfer: OffloadTransfer::Auto,
             listen: None,
-            pool: None,
         }
     }
 }
@@ -205,62 +199,78 @@ pub enum OffloadTransfer {
     Auto,
 }
 
-/// Distributed-cluster topology. Absent, or `controller` unset ⇒ single-node
-/// (the worker terminates clients directly; no controller/gateway).
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// Cluster topology this worker joins (`pie-controller` + role + gateways).
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
-    /// The cluster-plane policies, run by the controller: each a built-in
-    /// policy's name or a component path, no two granted the same write.
-    /// Omitted, `["default-cluster"]` ([`Self::policies`]); `[]` runs none.
-    /// Single-node only: a distributed worker's controller states its own.
-    /// The worker plane's is `[runtime] worker_policy`.
-    #[serde(default)]
-    pub cluster_policies: Option<Vec<String>>,
-    /// Controller endpoint (`tcp://host:port`, a bare `host:port`, or
-    /// `unix:/path`); set ⇒ this worker joins a distributed cluster.
-    #[serde(default)]
-    pub controller: Option<String>,
-    /// This worker's role (required when `controller` is set).
-    #[serde(default)]
-    pub role: Option<Role>,
-    /// Gateway endpoint(s) this worker dials into (distributed).
+    /// Controller endpoint (`tcp://host:port`, a bare `host:port`, or `unix:/path`).
+    #[serde(default = "default_controller")]
+    pub controller: String,
+    /// This worker's role (`decode` or `prefill`).
+    #[serde(default = "default_role")]
+    pub role: Role,
+    /// Pinned gateway endpoint(s) this worker dials into beyond controller discovery.
     #[serde(default)]
     pub gateways: Vec<String>,
-    /// Coupled EP group membership (`--ep`, `None` for independent `--dp` replicas).
-    #[serde(default)]
+    /// Coupled EP group membership (`--ep`, `None` for independent DP replicas).
+    #[serde(skip)]
     pub ep_group: Option<fabric::control::EpGroupMember>,
 }
 
-impl ClusterConfig {
-    /// The cluster policies this file states, or the default.
-    #[must_use]
-    pub fn policies(&self) -> Vec<String> {
-        self.cluster_policies
-            .clone()
-            .unwrap_or_else(|| vec![DEFAULT_CLUSTER_POLICY.to_string()])
-    }
+fn default_controller() -> String {
+    "127.0.0.1:7000".to_string()
+}
 
-    fn validate(&self) -> Result<()> {
-        if self.controller.is_some() {
+fn default_role() -> Role {
+    Role::Decode
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            controller: default_controller(),
+            role: default_role(),
+            gateways: Vec::new(),
+            ep_group: None,
+        }
+    }
+}
+
+impl ClusterConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            is_valid_endpoint(&self.controller),
+            "[cluster] controller must be a valid `host:port`, `tcp://host:port`, or `unix:/path` endpoint (got {:?})",
+            self.controller
+        );
+        for gw in &self.gateways {
             ensure!(
-                self.role.is_some(),
-                "[cluster] role is required when controller is set"
-            );
-            ensure!(
-                self.cluster_policies.is_none(),
-                "[cluster] cluster_policies is the controller's to run: a worker that \
-                 joins one (`controller` set) runs none, so state them in the \
-                 controller's file"
+                is_valid_endpoint(gw),
+                "[cluster] gateway endpoint must be a valid `host:port`, `tcp://host:port`, or `unix:/path` endpoint (got {gw:?})"
             );
         }
         ensure!(
-            self.role != Some(Role::Encode),
+            self.role != Role::Encode,
             "[cluster] role \"encode\" is not served: no worker computes a media encode for \
              another"
         );
         Ok(())
     }
+}
+
+fn is_valid_endpoint(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return false;
+    }
+    if let Some(path) = addr.strip_prefix("unix:") {
+        return !path.trim().is_empty();
+    }
+    let host_port = addr.strip_prefix("tcp://").unwrap_or(addr);
+    let Some((host, port)) = host_port.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty() && port.parse::<u16>().is_ok()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -742,11 +752,10 @@ pub struct RuntimeConfig {
     pub prefix_caching: bool,
 }
 
-/// The policies a worker and a controller run when their configuration
-/// names none: `builtins`' names, said here too because a wasm32 worker (the
-/// tab's) links no `builtins`, which builds its components natively.
+/// The worker policy a worker runs when its configuration names none:
+/// `builtins`' name, said here too because a wasm32 worker (the tab's) links
+/// no `builtins`, which builds its components natively.
 const DEFAULT_WORKER_POLICY: &str = "default";
-const DEFAULT_CLUSTER_POLICY: &str = "default-cluster";
 
 fn default_worker_policy() -> String {
     DEFAULT_WORKER_POLICY.to_string()
@@ -830,43 +839,16 @@ pub struct EngineConfig {
     /// string or a list.
     #[serde(deserialize_with = "deserialize_string_or_list")]
     pub device: Vec<String>,
-    /// Ranks the model is sharded across. Must divide the device list.
+    /// Ranks the model is sharded across within each pipeline stage (`T >= 1`).
     #[serde(default = "default_tp_size")]
     pub tensor_parallel_size: u32,
     /// Pipeline stages the model is partitioned across (`P >= 1`).
     #[serde(default = "default_pp_size")]
     pub pipeline_parallel_size: u32,
-    /// Optional explicit per-stage shard endpoints (`--pp-shards 127.0.0.1:9100,local`).
-    /// Each stage entry is either a single endpoint (`"local"` or `"host:port"`) or a
-    /// `'+'`-delimited intra-stage TP rank group (`"host128a:9001+host128b:9001"`),
-    /// supporting both uniform PP and non-uniform per-stage `TP x PP`.
-    #[serde(default)]
-    pub pp_shards: Vec<String>,
-    /// Optional explicit `[start:end)` decoder layer intervals per PP stage
-    /// (`--pp-cuts 0:12,12:36,36:60`). Mutually exclusive with `pp_weights`.
-    #[serde(default)]
-    pub pp_cuts: Vec<String>,
-    /// Optional relative per-stage capacity weights (`--pp-weights 64,128,128` or
-    /// `--pp-weights 1,2,2`) for uneven memory-ratio PP partitioning. Mutually
-    /// exclusive with `pp_cuts`.
-    #[serde(default)]
-    pub pp_weights: Vec<u64>,
-    /// Optional explicit per-stage TP widths (`--pp-tp 1,2`) for heterogeneous
-    /// `TP x PP` meshes (auto-derived from `'+'` groups when `pp_shards` is set).
-    #[serde(default)]
-    pub pp_tp: Vec<u32>,
-    /// Explicit per-rank TP shard endpoints (`--tp-shards local,127.0.0.1:9100`).
-    /// Enables multi-process TP over `comm` UDS+SHM (including single-GPU multi-process verification).
-    #[serde(default)]
-    pub tp_shards: Vec<String>,
-    /// Collective / P2P fabric topology mode (`auto`, `star`, `full-mesh`, `ring`).
-    #[serde(default)]
-    pub pp_topology: crate::topology::PpTopologyKind,
-    /// Optional path to a `cluster.toml` physical topology graph (`--topology <PATH>`)
-    /// describing `[[nodes]]`, multi-trunk `[[links]]`, and heterogeneous `[[stages]]`.
-    #[serde(default)]
-    pub topology_file: Option<PathBuf>,
-    /// Bearer token file authenticating remote `Shard::connect` and cross-process `comm` links.
+    /// Expert-parallel ranks across which MoE routed experts are partitioned (`E >= 1`).
+    #[serde(default = "default_ep_size")]
+    pub expert_parallel_size: u32,
+    /// Bearer token file authenticating `--rendezvous` / `--join` and cross-process `comm` links.
     #[serde(default)]
     pub auth_token_file: Option<PathBuf>,
     /// Slots each expert-parallel rank holds past its share of a MoE layer's
@@ -1049,149 +1031,18 @@ impl MemoryConfig {
     }
 }
 
-/// Parsed stage layer partitioning strategy from `[engine] pp_cuts` / `pp_weights`.
+/// Stage layer partitioning strategy across pipeline stages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PpStageCut {
     Balanced,
     Weighted(Vec<u64>),
-    Explicit(Vec<(u32, u32)>),
 }
 
-/// Parses `--pp-shards` entries into per-stage TP rank endpoint lists.
-///
-/// Each comma-separated stage entry may list one endpoint (`"local"`, `"host:port"`)
-/// or a `'+'`-separated intra-stage TP group (`"host128a:9001+host128b:9001"`).
-pub fn parse_pp_stage_shards(pp_shards: &[String]) -> Result<Vec<Vec<String>>> {
-    let mut out = Vec::with_capacity(pp_shards.len());
-    for (stage_idx, raw) in pp_shards.iter().enumerate() {
-        let ranks: Vec<String> = raw.split('+').map(|part| part.trim().to_string()).collect();
-        ensure!(
-            !ranks.is_empty() && ranks.iter().all(|r| !r.is_empty()),
-            "pp_shards[{stage_idx}] = {raw:?} contains an empty endpoint"
-        );
-        out.push(ranks);
-    }
-    Ok(out)
-}
-
-/// Parses `--pp-cuts` entries (`"start:end"` or `"start..end"`) into contiguous
-/// half-open `[start, end)` layer intervals beginning at layer `0`.
-pub fn parse_pp_cuts(cuts: &[String]) -> Result<Vec<(u32, u32)>> {
-    let mut parsed = Vec::with_capacity(cuts.len());
-    let mut prev = 0u32;
-    for (idx, raw) in cuts.iter().enumerate() {
-        let s = raw.trim();
-        let (a, b) = s
-            .split_once(':')
-            .or_else(|| s.split_once(".."))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "pp_cuts[{idx}] = {raw:?} must be formatted as `start:end` (e.g. `0:12`)"
-                )
-            })?;
-        let lo: u32 = a
-            .trim()
-            .parse()
-            .map_err(|e| anyhow::anyhow!("pp_cuts[{idx}] start `{a}`: {e}"))?;
-        let hi: u32 = b
-            .trim()
-            .parse()
-            .map_err(|e| anyhow::anyhow!("pp_cuts[{idx}] end `{b}`: {e}"))?;
-        ensure!(
-            lo == prev && hi >= lo,
-            "pp_cuts[{idx}] = ({lo}, {hi}) must be contiguous from {prev} with end >= start"
-        );
-        parsed.push((lo, hi));
-        prev = hi;
-    }
-    Ok(parsed)
+const fn default_ep_size() -> u32 {
+    1
 }
 
 impl EngineConfig {
-    /// Effective pipeline-parallel stage count derived from `pp_shards`, `pp_tp`,
-    /// or `pipeline_parallel_size`.
-    #[must_use]
-    pub fn effective_pp_degree(&self) -> usize {
-        if !self.pp_shards.is_empty() {
-            self.pp_shards.len()
-        } else if !self.pp_tp.is_empty() {
-            self.pp_tp.len()
-        } else {
-            self.pipeline_parallel_size.max(1) as usize
-        }
-    }
-
-    /// Parses `pp_shards` into per-stage TP rank lists.
-    pub fn parsed_pp_stage_shards(&self) -> Result<Vec<Vec<String>>> {
-        parse_pp_stage_shards(&self.pp_shards)
-    }
-
-    /// Resolves effective per-stage TP widths (`len == effective_pp_degree()`).
-    pub fn effective_tp_per_stage(&self, uniform_tp: u32) -> Result<Vec<u32>> {
-        if !self.pp_shards.is_empty() {
-            let groups = self.parsed_pp_stage_shards()?;
-            let derived: Vec<u32> = groups
-                .iter()
-                .map(|g| u32::try_from(g.len()).map_err(|_| anyhow::anyhow!("stage TP fits u32")))
-                .collect::<Result<_>>()?;
-            if !self.pp_tp.is_empty() {
-                ensure!(
-                    self.pp_tp == derived,
-                    "engine.pp_tp ({:?}) conflicts with per-stage '+' group sizes in pp_shards ({derived:?})",
-                    self.pp_tp
-                );
-            }
-            return Ok(derived);
-        }
-        let pp = self.effective_pp_degree();
-        if !self.pp_tp.is_empty() {
-            ensure!(
-                self.pp_tp.len() == pp,
-                "engine.pp_tp has {} entries, expected pipeline stage count {pp}",
-                self.pp_tp.len()
-            );
-            ensure!(
-                self.pp_tp.iter().all(|&t| t >= 1),
-                "every engine.pp_tp entry must be >= 1, got {:?}",
-                self.pp_tp
-            );
-            return Ok(self.pp_tp.clone());
-        }
-        Ok(vec![uniform_tp.max(1); pp])
-    }
-
-    /// Resolves the validated [`PpStageCut`] from `pp_cuts` / `pp_weights`.
-    pub fn pp_stage_cut(&self) -> Result<PpStageCut> {
-        ensure!(
-            self.pp_cuts.is_empty() || self.pp_weights.is_empty(),
-            "engine.pp_cuts and engine.pp_weights are mutually exclusive"
-        );
-        let pp = self.effective_pp_degree();
-        if !self.pp_cuts.is_empty() {
-            let cuts = parse_pp_cuts(&self.pp_cuts)?;
-            ensure!(
-                cuts.len() == pp,
-                "engine.pp_cuts has {} entries, expected pipeline stage count {pp}",
-                cuts.len()
-            );
-            return Ok(PpStageCut::Explicit(cuts));
-        }
-        if !self.pp_weights.is_empty() {
-            ensure!(
-                self.pp_weights.len() == pp,
-                "engine.pp_weights has {} entries, expected pipeline stage count {pp}",
-                self.pp_weights.len()
-            );
-            ensure!(
-                self.pp_weights.iter().all(|&w| w > 0),
-                "every engine.pp_weights entry must be > 0, got {:?}",
-                self.pp_weights
-            );
-            return Ok(PpStageCut::Weighted(self.pp_weights.clone()));
-        }
-        Ok(PpStageCut::Balanced)
-    }
-
     /// The named engine's own keys as its options struct.
     ///
     /// # Errors
@@ -1222,11 +1073,10 @@ impl EngineConfig {
             self.pipeline_parallel_size >= 1,
             "engine.pipeline_parallel_size must be >= 1"
         );
-        if !self.pp_shards.is_empty() {
-            self.parsed_pp_stage_shards()?;
-        }
-        let _ = self.effective_tp_per_stage(self.tensor_parallel_size.max(1))?;
-        let _ = self.pp_stage_cut()?;
+        ensure!(
+            self.expert_parallel_size >= 1,
+            "engine.expert_parallel_size must be >= 1"
+        );
         self.memory.validate()?;
         ensure!(
             self.measure
@@ -1367,10 +1217,6 @@ mod tests {
             super::DEFAULT_WORKER_POLICY,
             builtins::DEFAULT_WORKER_POLICY
         );
-        assert_eq!(
-            super::DEFAULT_CLUSTER_POLICY,
-            builtins::DEFAULT_CLUSTER_POLICY
-        );
     }
 
     use super::*;
@@ -1388,7 +1234,7 @@ device = ["metal:0"]
     #[test]
     fn config_every_case() {
         an_unknown_key_is_refused();
-        a_distributed_worker_states_no_cluster_policies();
+        a_worker_states_no_cluster_policies();
         the_policies_default_to_the_built_in_defaults();
         the_diag_flag_states_the_engines_diagnostics_key();
         measuring_is_skipped_where_the_engine_skips_and_refused_elsewhere();
@@ -1475,39 +1321,33 @@ device = ["metal:0"]
         }
     }
 
-    fn a_distributed_worker_states_no_cluster_policies() {
-        let toml = format!(
-            "{MINIMAL_METAL}\n[cluster]\ncontroller = \"10.0.0.1:7000\"\nrole = \"decode\"\n\
-             cluster_policies = [\"my-policy\"]\n"
+    fn a_worker_states_no_cluster_policies() {
+        let toml = format!("{MINIMAL_METAL}\n[cluster]\ncluster_policies = [\"my-policy\"]\n");
+        assert!(
+            Config::parse(&toml).is_err(),
+            "cluster_policies belongs solely in pie-controller's config"
         );
-        let err = Config::parse(&toml).unwrap_err().to_string();
-        assert!(err.contains("the controller's to run"), "got: {err}");
-        let alone = format!("{MINIMAL_METAL}\n[cluster]\ncluster_policies = [\"my-policy\"]\n");
-        Config::parse(&alone).expect("single-node runs them in its own controller");
     }
 
-    /// Unstated, a worker runs `default` and its controller
-    /// `default-cluster`; `noop` and `[]` are how a file asks for no rows.
+    /// Unstated, a worker runs `default` and joins `127.0.0.1:7000` as `decode`.
     fn the_policies_default_to_the_built_in_defaults() {
         let cfg = Config::parse(MINIMAL_METAL).unwrap();
         assert_eq!(cfg.runtime.worker_policy, "default");
-        assert_eq!(cfg.cluster.policies(), ["default-cluster"]);
+        assert_eq!(cfg.cluster.controller, "127.0.0.1:7000");
+        assert_eq!(cfg.cluster.role, Role::Decode);
         assert_eq!(
             cfg.offload.prefill_min_suffix_tokens, None,
             "passes stay home"
         );
-        let none = format!(
-            "{MINIMAL_METAL}\n[runtime]\nworker_policy = \"noop\"\n\
-             [cluster]\ncluster_policies = []\n"
-        );
+        let none = format!("{MINIMAL_METAL}\n[runtime]\nworker_policy = \"noop\"\n");
         let cfg = Config::parse(&none).unwrap();
         assert_eq!(cfg.runtime.worker_policy, "noop");
-        assert!(cfg.cluster.policies().is_empty());
         let distributed = format!(
-            "{MINIMAL_METAL}\n[cluster]\ncontroller = \"10.0.0.1:7000\"\nrole = \"decode\"\n"
+            "{MINIMAL_METAL}\n[cluster]\ncontroller = \"10.0.0.1:7000\"\nrole = \"prefill\"\n"
         );
-        Config::parse(&distributed)
-            .expect("a distributed worker states none, and takes no default");
+        let cfg = Config::parse(&distributed).expect("explicit cluster controller and role");
+        assert_eq!(cfg.cluster.controller, "10.0.0.1:7000");
+        assert_eq!(cfg.cluster.role, Role::Prefill);
     }
 
     /// `--diag` writes `[engine] diagnostics`, and a flavor with no

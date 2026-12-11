@@ -23,7 +23,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-server = { path = "../../../crates/server", default-features = false, features = ["standalone"] }
+server = { path = "../../../crates/server", default-features = false }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
 toml = "1.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

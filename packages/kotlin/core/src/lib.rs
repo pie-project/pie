@@ -67,12 +67,7 @@ fn server<'a>(handle: jlong) -> anyhow::Result<&'a Server> {
     unsafe { (handle as *const Server).as_ref() }.ok_or_else(|| anyhow::anyhow!("no server"))
 }
 
-fn boot(
-    artifact: &Path,
-    settings: Option<&str>,
-    home: &Path,
-    listen: Option<&str>,
-) -> anyhow::Result<Server> {
+fn boot(artifact: &Path, settings: Option<&str>, home: &Path) -> anyhow::Result<Server> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
@@ -82,12 +77,7 @@ fn boot(
         .try_init();
 
     let settings = settings.map_or_else(|| Ok(Settings::default()), Settings::parse)?;
-    Server::embed(
-        artifact,
-        &settings,
-        home,
-        listen.map(str::parse).transpose()?,
-    )
+    Server::embed(artifact, &settings, home)
 }
 
 #[unsafe(no_mangle)]
@@ -97,14 +87,12 @@ pub extern "system" fn Java_org_pieproject_server_NativeCore_start(
     artifact: JString,
     config: JString,
     home: JString,
-    listen: JString,
 ) -> jlong {
     throwing(&mut env, |env| {
         let artifact = PathBuf::from(string(env, &artifact)?);
         let config = optional_string(env, &config)?;
         let home = PathBuf::from(string(env, &home)?);
-        let listen = optional_string(env, &listen)?;
-        let server = boot(&artifact, config.as_deref(), &home, listen.as_deref())?;
+        let server = boot(&artifact, config.as_deref(), &home)?;
         Ok(Box::into_raw(Box::new(server)) as jlong)
     })
 }
@@ -118,20 +106,6 @@ pub extern "system" fn Java_org_pieproject_server_NativeCore_summary<'a>(
     throwing(&mut env, |env| {
         let summary = serde_json::to_string(server(handle)?.summary())?;
         Ok(env.new_string(summary)?)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_pieproject_server_NativeCore_listenAddr<'a>(
-    mut env: EnvUnowned<'a>,
-    _: JClass,
-    handle: jlong,
-) -> JString<'a> {
-    throwing(&mut env, |env| {
-        Ok(match server(handle)?.listen_addr() {
-            Some(addr) => env.new_string(addr.to_string())?,
-            None => JString::default(),
-        })
     })
 }
 

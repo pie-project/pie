@@ -9,6 +9,15 @@ pub use message::{
 };
 pub use props::Props;
 
+/// API-compatible HTTP routes → the built-in inferlet that serves each one.
+pub const COMPAT_ROUTES: &[(&str, &str)] = &[
+    ("/v1/chat/completions", "compat-openai"),
+    ("/v1/completions", "compat-openai"),
+    ("/v1/responses", "compat-openai"),
+    ("/v1/messages", "compat-anthropic"),
+    ("/v1beta/models/{model}", "compat-gemini"),
+];
+
 #[cfg(feature = "net")]
 pub mod client;
 #[cfg(feature = "net")]

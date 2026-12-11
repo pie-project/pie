@@ -1,9 +1,9 @@
-//! `pie._engine`: what `pie serve` boots, inside a Python process — the
+//! `pie._engine`: the embedded Pie engine inside a Python process — the
 //! Python twin of `@pie-project/server`.
 //!
-//! [`worker::Server::serve`] brings up the worker and, beside it, the
-//! controller and the gateway with its HTTP routes, from the same config file
-//! the CLI reads. Its calls block with the GIL released; `pie.server.Server`
+//! [`server::Server::start`] brings up the embedded runtime and engine from the
+//! same config schema the CLI reads, speaking in-process sessions with zero
+//! network listeners. Its calls block with the GIL released; `pie.server.Server`
 //! runs them off-thread. A handle dropped without `shutdown()` (GC,
 //! interpreter exit) still tears the engine down, on a thread of its own so
 //! the GIL is not held.
@@ -12,22 +12,21 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 type Live = Arc<server::Server>;
 
 #[pyclass(name = "EngineHandle")]
 struct PyEngineHandle {
-    url: String,
     live: Mutex<Option<Live>>,
 }
 
 #[pymethods]
 impl PyEngineHandle {
-    /// `ws://host:port` the gateway listens on; its HTTP routes share the
-    /// port. With `server.listen` at port 0 this is the port the OS handed out.
+    /// In-process engine URI (`pie://local`).
     #[getter]
-    fn url(&self) -> String {
-        self.url.clone()
+    fn url(&self) -> &'static str {
+        "pie://local"
     }
 
     /// True until `shutdown()` returns.
@@ -57,6 +56,42 @@ impl PyEngineHandle {
         let bytes = bytes.to_vec();
         py.detach(|| server.install(bytes, file))
             .map_err(|e| PyRuntimeError::new_err(format!("install: {e:#}")))
+    }
+
+    fn open_session(&self, py: Python<'_>) -> PyResult<u32> {
+        let server = self.live()?;
+        py.detach(|| server.open_session())
+            .map_err(|e| PyRuntimeError::new_err(format!("open session: {e:#}")))
+    }
+
+    fn close_session(&self, py: Python<'_>, session: u32) {
+        if let Ok(server) = self.live() {
+            py.detach(|| server.close_session(session));
+        }
+    }
+
+    fn send_frame(&self, py: Python<'_>, session: u32, frame: &[u8]) -> PyResult<()> {
+        let server = self.live()?;
+        let frame = frame.to_vec();
+        py.detach(|| server.send_frame(session, &frame))
+            .map_err(|e| PyRuntimeError::new_err(format!("send frame: {e:#}")))
+    }
+
+    fn recv_frames<'py>(
+        &self,
+        py: Python<'py>,
+        session: u32,
+        max_wait_ms: u64,
+        max: usize,
+    ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let server = self.live()?;
+        let frames = py
+            .detach(|| server.recv_frames(session, max_wait_ms, max))
+            .map_err(|e| PyRuntimeError::new_err(format!("recv frames: {e:#}")))?;
+        Ok(frames
+            .into_iter()
+            .map(|frame| PyBytes::new(py, &frame))
+            .collect())
     }
 
     /// Stop every engine, join them, and release the runtime. Idempotent;
@@ -98,19 +133,23 @@ fn init_tracing() {
 }
 
 /// Boot from the TOML text `pie serve --config` reads, keeping the runtime's
-/// files under `home`. Blocks, with the GIL released, until engines are up,
-/// weights are loaded and the listener is bound.
+/// files under `home`. Blocks, with the GIL released, until engines are up
+/// and weights are loaded.
 #[pyfunction]
 fn bootstrap(py: Python<'_>, toml_str: &str, home: &str) -> PyResult<PyEngineHandle> {
     init_tracing();
     let config = server::Config::parse(toml_str)
         .map_err(|e| PyValueError::new_err(format!("config: {e:#}")))?;
     let server = py
-        .detach(|| server::Server::serve(config, std::path::Path::new(home)))
+        .detach(|| {
+            server::Server::start(
+                config,
+                std::path::Path::new(home),
+                server::Engine::Configured,
+            )
+        })
         .map_err(|e| PyRuntimeError::new_err(format!("start: {e:#}")))?;
-    let addr = server.listen_addr().expect("a served worker listens");
     Ok(PyEngineHandle {
-        url: format!("ws://{addr}"),
         live: Mutex::new(Some(Arc::new(server))),
     })
 }

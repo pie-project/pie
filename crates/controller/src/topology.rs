@@ -1,4 +1,6 @@
-use fabric::control::{GatewayEndpoint, Health, Neighbors, RoutableWorker, RoutingTable};
+use fabric::control::{
+    GatewayEndpoint, Health, Neighbors, PoolEndpoint, RoutableWorker, RoutingTable,
+};
 use ids::WorkerId;
 
 use crate::state::Cluster;
@@ -7,6 +9,7 @@ use crate::state::Cluster;
 pub struct Topology {
     pub epoch: u64,
     pub gateways: Vec<GatewayEndpoint>,
+    pub pools: Vec<PoolEndpoint>,
 }
 
 fn gateway_roster(cluster: &Cluster) -> Vec<GatewayEndpoint> {
@@ -22,10 +25,24 @@ fn gateway_roster(cluster: &Cluster) -> Vec<GatewayEndpoint> {
     gateways
 }
 
+fn pool_roster(cluster: &Cluster) -> Vec<PoolEndpoint> {
+    let mut pools: Vec<PoolEndpoint> = cluster
+        .pools
+        .iter()
+        .map(|(&id, p)| PoolEndpoint {
+            id,
+            addr: p.addr.clone(),
+        })
+        .collect();
+    pools.sort_unstable_by_key(|p| p.id.0);
+    pools
+}
+
 pub fn reassign(cluster: &Cluster) -> (Topology, RoutingTable) {
     let topology = Topology {
         epoch: cluster.worker_epoch,
         gateways: gateway_roster(cluster),
+        pools: pool_roster(cluster),
     };
 
     let healthy_ep = cluster.healthy_ep_groups();
@@ -75,6 +92,7 @@ pub fn project(topology: &Topology, _id: WorkerId) -> Neighbors {
     Neighbors {
         epoch: topology.epoch,
         gateways: topology.gateways.clone(),
+        pools: topology.pools.clone(),
     }
 }
 

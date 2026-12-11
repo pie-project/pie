@@ -113,6 +113,63 @@ pub struct ProcessGuard {
 }
 
 impl ProcessGuard {
+    /// Spawns `cmd` with piped stdout/stderr captured in the background without
+    /// waiting for a stdout readiness line (for `--join` followers that retry
+    /// dialing the `--rendezvous` leader).
+    pub fn spawn_piped(cmd: &mut Command, label: impl Into<String>) -> Self {
+        let label = label.into();
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {label}: {e}"));
+
+        let stdout = child.stdout.take().expect("child stdout");
+        let stderr = child.stderr.take().expect("child stderr");
+        let logs = Arc::new(Mutex::new(String::new()));
+
+        let logs_out = Arc::clone(&logs);
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stdout);
+            let mut line = String::new();
+            while let Ok(n) = r.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                {
+                    let mut g = logs_out.lock().unwrap();
+                    g.push_str("[stdout] ");
+                    g.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+
+        let logs_err = Arc::clone(&logs);
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = r.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                {
+                    let mut g = logs_err.lock().unwrap();
+                    g.push_str("[stderr] ");
+                    g.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+
+        Self {
+            child,
+            logs,
+            label,
+            exited: false,
+        }
+    }
+
     /// Spawns `cmd` with piped stdout/stderr and waits up to `timeout` for
     /// `marker` to appear on stdout. Kills & reaps the child automatically if
     /// readiness times out.
@@ -214,8 +271,12 @@ impl ProcessGuard {
                 .args(["-TERM", &self.child.id().to_string()])
                 .status();
         }
-        #[cfg(windows)]
-        daemon::stop::request_stop(self.child.id());
+        #[cfg(not(unix))]
+        {
+            let _ = grace;
+            self.kill_now();
+            return;
+        }
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -260,23 +321,152 @@ impl Drop for ProcessGuard {
     }
 }
 
-/// Spawns a local `pie shard` process on an ephemeral loopback port and returns
-/// `(ProcessGuard, listen_addr)`.
-pub fn spawn_shard(
+/// Ephemeral in-process `pie-controller` + `pie-gateway` cluster for `pie serve`
+/// integration tests. Shuts down cleanly on drop.
+pub struct TestCluster {
+    pub controller_addr: SocketAddr,
+    pub gateway_http_addr: SocketAddr,
+    pub gateway_worker_addr: SocketAddr,
+    stop_tx: Option<mpsc::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TestCluster {
+    pub fn start() -> Self {
+        let controller_addr = free_loopback_addr();
+        let gateway_http_addr = free_loopback_addr();
+        let gateway_worker_addr = free_loopback_addr();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let join = std::thread::spawn(move || {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("build TestCluster tokio runtime");
+            rt.block_on(async move {
+                let ctrl = controller::run(controller::Config {
+                    listen: controller_addr.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .expect("start TestCluster controller");
+                let gw = gateway::run(gateway::Config {
+                    listen: gateway_http_addr,
+                    worker_listen: gateway_worker_addr,
+                    controller: controller_addr.to_string(),
+                })
+                .await
+                .expect("start TestCluster gateway");
+                let _ = ready_tx.send(());
+                let _ = tokio::task::spawn_blocking(move || stop_rx.recv()).await;
+                gw.shutdown().await;
+                ctrl.shutdown().await;
+            });
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("TestCluster ready");
+
+        Self {
+            controller_addr,
+            gateway_http_addr,
+            gateway_worker_addr,
+            stop_tx: Some(stop_tx),
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for TestCluster {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Spawns a `pie serve --join <leader_addr>` follower process (retrying startup
+/// `ECONNREFUSED` automatically until the leader binds `--rendezvous`).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_join_follower(
+    home: &Path,
+    leader_addr: &str,
+    token_file: Option<&Path>,
+    engine: &str,
+    device: Option<&str>,
+    checkpoint: Option<&Path>,
+    budget_device: Option<u64>,
+    label: &str,
+) -> ProcessGuard {
+    std::fs::create_dir_all(home).expect("mkdir follower home");
+    let mut cmd = Command::new(pie_bin());
+    cmd.arg("serve");
+    if let Some(ckpt) = checkpoint {
+        cmd.arg(ckpt);
+    }
+    cmd.args(["--join", leader_addr, "--engine", engine]);
+    if let Some(tok) = token_file {
+        cmd.args(["--auth-token-file", &tok.display().to_string()]);
+    }
+    if let Some(dev) = device {
+        cmd.args(["--device", dev]);
+    }
+    if let Some(bytes) = budget_device {
+        cmd.args(["--budget-device", &bytes.to_string()]);
+    }
+    cmd.env("PIE_HOME", home);
+    ProcessGuard::spawn_piped(&mut cmd, label)
+}
+
+/// Binds an in-process [`server::rendezvous::RendezvousListener`], spawns a
+/// `pie serve --join` child follower process, and returns `(ProcessGuard, Shard)`
+/// for low-level `Shard` / `ShardGroup` integration gates.
+pub fn spawn_joined_shard(
     home: &Path,
     token_file: &Path,
     engine: &str,
     device: Option<&str>,
     checkpoint: Option<&Path>,
+    seed: Option<u64>,
     label: &str,
-) -> (ProcessGuard, SocketAddr) {
-    std::fs::create_dir_all(home).expect("mkdir shard home");
-    let addr = free_loopback_addr();
+) -> (ProcessGuard, shard::Shard) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    std::fs::create_dir_all(home).expect("mkdir follower home");
+    let token = std::fs::read_to_string(token_file)
+        .expect("read auth token file")
+        .trim()
+        .to_string();
+    let mut listener = server::rendezvous::RendezvousListener::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Some(token),
+    )
+    .expect("bind RendezvousListener");
+    let leader_addr = listener.local_addr().to_string();
+
     let mut cmd = Command::new(pie_bin());
+    if let Some(s) = seed {
+        let cfg_path = home.join("follower.toml");
+        std::fs::write(
+            &cfg_path,
+            format!("[engine]\ntype = \"{engine}\"\nseed = {s}\n"),
+        )
+        .expect("write follower seed config");
+        cmd.arg("-c").arg(&cfg_path);
+    }
+    cmd.arg("serve");
+    if let Some(ckpt) = checkpoint {
+        cmd.arg(ckpt);
+    }
     cmd.args([
-        "shard",
-        "--listen",
-        &addr.to_string(),
+        "--join",
+        &leader_addr,
         "--auth-token-file",
         &token_file.display().to_string(),
         "--engine",
@@ -285,17 +475,16 @@ pub fn spawn_shard(
     if let Some(dev) = device {
         cmd.args(["--device", dev]);
     }
-    if let Some(ckpt) = checkpoint {
-        cmd.args(["--checkpoint", &ckpt.display().to_string()]);
-    }
     cmd.env("PIE_HOME", home);
-    let guard = ProcessGuard::spawn_and_wait(
-        &mut cmd,
-        "Shard ready at tls://",
-        label,
-        Duration::from_secs(60),
-    );
-    (guard, addr)
+    let guard = ProcessGuard::spawn_piped(&mut cmd, label);
+    let mut joined = http_runtime()
+        .block_on(listener.collect_shards(1, Duration::from_secs(90)))
+        .unwrap_or_else(|e| {
+            let dump = guard.logs_raw();
+            panic!("{label} failed to --join {leader_addr}: {e}\nlogs:\n{dump}");
+        });
+    assert_eq!(joined.len(), 1);
+    (guard, joined.remove(0).shard)
 }
 
 /// Strips ANSI CSI (`ESC [ ... <final>`) and OSC/two-byte escape sequences
@@ -338,7 +527,7 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-fn http_runtime() -> &'static tokio::runtime::Runtime {
+pub fn http_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();

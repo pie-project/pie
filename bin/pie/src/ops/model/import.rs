@@ -68,10 +68,26 @@ pub trait Observer {
     fn on_convert_finish(&mut self) {}
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "wgpu"
+    )
+))]
 pub struct NoopObserver;
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "wgpu"
+    )
+))]
 impl Observer for NoopObserver {}
 
 struct Consumed<'a> {
@@ -466,7 +482,8 @@ pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> 
             "import: consuming the source as it is read; the source files will not survive this run"
         );
     }
-    let consumed = consume.then_some(Consumed {
+    // (lazily: a guard built and dropped deletes the source it guards)
+    let consumed = consume.then(|| Consumed {
         metadata: &metadata,
     });
     let written_bytes = write_artifact(

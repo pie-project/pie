@@ -90,6 +90,12 @@ pub struct Cuda {
     pending_gpu_comm: Option<(comm::CommConfig, Option<String>)>,
     /// Opened direct GPU-to-GPU transport (`CudaIpc` / `Nccl`).
     gpu_comm: Option<Arc<comm::GpuComm>>,
+    /// Pending multi-process EP CUDA IPC wire bootstrap configuration.
+    #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+    pending_ep_wire: Option<(comm::CommChannelConfig, Option<String>)>,
+    /// Live cross-process CUDA IPC wire mappings for EP (`Dispatch`/`Combine`).
+    #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+    ep_wire_guard: Option<crate::ep::IpcWireGuard>,
     /// Rank of the Eta owner (`Stage P-1, TP Rank 0`) inside the `OverlayFeedback`
     /// GPU communicator (`(pp_size - 1) * tp_size`).
     overlay_root: u32,
@@ -124,6 +130,10 @@ impl Cuda {
             host_comm: None,
             pending_gpu_comm: None,
             gpu_comm: None,
+            #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+            pending_ep_wire: None,
+            #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+            ep_wire_guard: None,
             overlay_root: 0,
             torn: false,
         }
@@ -674,17 +684,39 @@ impl Engine for Cuda {
             rank: coord.tp_rank,
             size: coord.tp_size.max(1),
         };
+        self.expert = World {
+            rank: coord.ep_rank,
+            size: coord.ep_size.max(1),
+        };
         self.overlay_root = comm_cfg
             .overlay_root
             .unwrap_or_else(|| coord.pp_size.saturating_sub(1) * coord.tp_size.max(1));
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+        if coord.ep_size > 1
+            && let Some(ep_ch) = comm_cfg
+                .channels
+                .iter()
+                .find(|c| matches!(c.kind, comm::CommGroupKind::Ep { .. }))
+        {
+            self.pending_ep_wire = Some((ep_ch.clone(), auth_token.map(str::to_string)));
+        }
+        let non_ep_cfg = comm::CommConfig {
+            channels: comm_cfg
+                .channels
+                .iter()
+                .filter(|c| !matches!(c.kind, comm::CommGroupKind::Ep { .. }))
+                .cloned()
+                .collect(),
+            overlay_root: comm_cfg.overlay_root,
+        };
         let bridge =
-            comm::HostBridge::open(comm_cfg, auth_token.map(str::to_string)).map_err(|e| {
+            comm::HostBridge::open(&non_ep_cfg, auth_token.map(str::to_string)).map_err(|e| {
                 engine::Error::Device(format!("opening the peer-to-peer channels: {e}"))
             })?;
         if !bridge.is_empty() {
             self.host_comm = Some(Arc::new(bridge));
         }
-        let has_gpu = comm_cfg.channels.iter().any(|c| {
+        let has_gpu = non_ep_cfg.channels.iter().any(|c| {
             matches!(
                 c.transport,
                 comm::CommTransportKind::CudaIpc
@@ -694,7 +726,7 @@ impl Engine for Cuda {
             )
         });
         if has_gpu {
-            self.pending_gpu_comm = Some((comm_cfg.clone(), auth_token.map(str::to_string)));
+            self.pending_gpu_comm = Some((non_ep_cfg, auth_token.map(str::to_string)));
         }
         Ok(())
     }
@@ -879,6 +911,26 @@ impl Engine for Cuda {
                 staged.shell.set_overlay_root(self.overlay_root);
                 self.gpu_comm = Some(gpu);
             }
+        }
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+        if self.expert.size > 1
+            && let Some((ep_wire_cfg, ep_auth)) = self.pending_ep_wire.take()
+            && let Some(shape) = staged.shell.ep_shape()
+        {
+            let (wires, guard) = crate::ep::wire_ipc_bootstrap(
+                &ep_wire_cfg,
+                ep_auth.as_deref(),
+                bound,
+                shape.widest,
+            )
+            .map_err(fault)?;
+            let ep =
+                crate::ep::EpRank::new(wires, self.expert.rank, &shape.layers).map_err(fault)?;
+            staged
+                .shell
+                .join_ep(ep)
+                .map_err(|e| Error::Load(format!("join_ep: {e}")))?;
+            self.ep_wire_guard = Some(guard);
         }
         let mut shell = staged.finish().map_err(fault)?;
         // The context the load serves, a declared one as the load's room cut it.

@@ -54,13 +54,7 @@ use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::session::{Identity, Resume, SessionError, SessionHandle, TokenRx, TurnInput};
 
 /// Route → the built-in inferlet that serves it.
-pub const ROUTES: &[(&str, &str)] = &[
-    ("/v1/chat/completions", "compat-openai"),
-    ("/v1/completions", "compat-openai"),
-    ("/v1/responses", "compat-openai"),
-    ("/v1/messages", "compat-anthropic"),
-    ("/v1beta/models/{model}", "compat-gemini"),
-];
+pub use client::COMPAT_ROUTES as ROUTES;
 
 /// The handler for one of [`ROUTES`]: a `POST` relayed to `inferlet`.
 pub fn route(inferlet: &'static str) -> MethodRouter<GatewayState> {
