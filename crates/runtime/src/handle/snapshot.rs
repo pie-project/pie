@@ -838,11 +838,7 @@ async fn save_on_shards(
     let owed = tenant_root.join(format!("{OWED}{id}"));
     {
         let owed = owed.clone();
-        blocking(move || {
-            std::fs::File::create(&owed)?.sync_all()?;
-            sync_dir(owed.parent().unwrap_or(&owed))
-        })
-        .await?;
+        blocking(move || record_owed(&owed)).await?;
     }
     let saved = scheduler::save_slots(kv.engine, shards.clone(), id.clone(), units)
         .await
@@ -905,6 +901,13 @@ async fn save_on_shards(
         }
     }
     finished
+}
+
+fn record_owed(owed: &Path) -> std::io::Result<()> {
+    let tenant = owed.parent().unwrap_or(owed);
+    std::fs::create_dir_all(tenant)?;
+    std::fs::File::create(owed)?.sync_all()?;
+    sync_dir(tenant)
 }
 
 /// The shares a tenant's saves left owed (each its record and its id), past
@@ -1574,12 +1577,14 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
     }
     let d = dir.clone();
     let manifest = blocking(move || Ok(maintenance::read_manifest(&d).ok())).await?;
-    if let Some(shares) = manifest.as_ref().and_then(|m| m.shards.as_ref()) {
-        scheduler::drop_slots(0, space(&root), shares.id.clone())
+    let shard_space = space(&root);
+    let owed = blocking(move || maintenance::delete(&root, &dir, manifest.as_ref())).await?;
+    if let Some((id, owed)) = owed {
+        scheduler::drop_slots(0, shard_space, id)
             .await
-            .map_err(|error| failed("giving back the snapshot's shares", error))?;
+            .map_err(|error| failed("the snapshot name was removed; shares remain owed", error))?;
+        let _ = std::fs::remove_file(owed);
     }
-    blocking(move || maintenance::delete(&root, &dir, manifest)).await?;
     Ok(json!({ "ok": true }))
 }
 
