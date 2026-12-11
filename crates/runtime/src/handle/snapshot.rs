@@ -832,11 +832,7 @@ async fn save_on_shards(
     let owed = tenant_root.join(format!("{OWED}{id}"));
     {
         let owed = owed.clone();
-        blocking(move || {
-            std::fs::File::create(&owed)?.sync_all()?;
-            sync_dir(owed.parent().unwrap_or(&owed))
-        })
-        .await?;
+        blocking(move || record_owed(&owed)).await?;
     }
     let saved = scheduler::save_slots(kv.engine, shards.clone(), id.clone(), units)
         .await
@@ -899,6 +895,13 @@ async fn save_on_shards(
         }
     }
     finished
+}
+
+fn record_owed(owed: &Path) -> std::io::Result<()> {
+    let tenant = owed.parent().unwrap_or(owed);
+    std::fs::create_dir_all(tenant)?;
+    std::fs::File::create(owed)?.sync_all()?;
+    sync_dir(tenant)
 }
 
 /// The shares a tenant's saves left owed (each its record and its id), past
@@ -1665,6 +1668,17 @@ mod tests {
         assert!(!pages.join("orphan").exists());
         assert!(!pages.join("part-x").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_first_shard_save_records_what_it_owes() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tenant = temp.path().join("t00");
+        let owed = tenant.join(format!("{OWED}first"));
+        assert!(!tenant.exists());
+        record_owed(&owed)?;
+        assert_eq!(owed_shares(&tenant)?, vec![(owed, "first".into())]);
+        Ok(())
     }
 
     #[test]
