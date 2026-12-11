@@ -8,6 +8,21 @@ use crate::ui::{self, Align, Answer, Mark, Palette, Row, Table};
 pub enum CacheCmd {
     List,
 
+    /// List saved working-set names in a tenant while the server is stopped.
+    ListSaved {
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        prefix: String,
+    },
+
+    /// Delete one saved working-set name while the server is stopped.
+    DeleteSaved {
+        #[arg(long)]
+        tenant: String,
+        name: String,
+    },
+
     Clear {
         names: Vec<String>,
         #[arg(long)]
@@ -15,9 +30,25 @@ pub enum CacheCmd {
     },
 }
 
-pub fn run(cmd: CacheCmd) -> Result<Answer> {
+pub fn run(cmd: CacheCmd, json: bool) -> Result<Answer> {
     match cmd {
         CacheCmd::List => list(),
+        CacheCmd::ListSaved { tenant, prefix } => {
+            let root = crate::paths::pie_home().join("snapshots");
+            let report = runtime::list_saved(&root, &tenant, &prefix)?;
+            if json {
+                ui::emit_json(&report)?;
+            } else if let Some(snapshots) = report["snapshots"].as_array() {
+                for snapshot in snapshots {
+                    println!("{}", snapshot["name"].as_str().unwrap_or_default());
+                }
+            }
+            Ok(Answer::quiet())
+        }
+        CacheCmd::DeleteSaved { tenant, name } => {
+            runtime::delete_saved(&crate::paths::pie_home().join("snapshots"), &tenant, &name)?;
+            Ok(Answer::did(format!("deleted saved name {name:?}")))
+        }
         CacheCmd::Clear { names, yes } => clear(names, yes),
     }
 }

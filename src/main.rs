@@ -163,7 +163,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Cache { cmd } => {
-            tokio::task::spawn_blocking(move || ops::cache::run(cmd)).await??
+            tokio::task::spawn_blocking(move || ops::cache::run(cmd, cli.json)).await??
         }
         Command::Doctor => {
             let global = cli.global.clone();
