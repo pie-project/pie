@@ -22,6 +22,8 @@ pub mod rendezvous;
 pub mod tb_rdma;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wait;
+// (a headless peer shard's abort timer: a thread and a clock the tab has not)
+#[cfg(not(target_arch = "wasm32"))]
 pub mod watchdog;
 
 use std::collections::HashSet;
@@ -50,6 +52,7 @@ pub use tb_rdma::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use wait::{PeerWait, abort_peer_waits};
+#[cfg(not(target_arch = "wasm32"))]
 pub use watchdog::{AbortWatchdog, hard_exit};
 
 /// Errors returned by collective, P2P, rendezvous, and rebalance operations.
