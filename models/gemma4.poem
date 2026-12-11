@@ -1,6 +1,8 @@
 # Gemma 4: 26B-A4B (experts; with a DFlash drafter, its MTP assistant or its
 # vision tower), 31B (with its assistant or vision tower), 12B, E4B (with an
-# EAGLE head or vision tower), E2B and E4B's miniatures.
+# EAGLE head or vision tower), E2B and E4B's miniatures. NVIDIA's
+# Nemotron-3.5-Bolt E2B and E4B are post-trains of E2B and E4B on their
+# configurations, so an import reads them as those.
 
 load("//lib/attn.poem", "logit_softcap", _attend = "attend")
 load("//lib/elemwise.poem", "clamp_learned", "copy", "residual_add")

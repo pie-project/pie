@@ -1,0 +1,231 @@
+# LiquidAI LFM3 (`LiquidAI/LFM3-1.7B`): gated short-convolution layers
+# (`B*x` through a width-7 depthwise causal conv, gated by `C`) between GQA
+# layers, which alternate full attention (zero-tail partial RoPE over the
+# first quarter of each head's pairs) and 256-token sliding attention (full
+# RoPE), each with per-head q/k RMSNorm and a per-head sigmoid output gate;
+# sandwich RMSNorms around every operator and SwiGLU MLP, a final
+# `embedding_norm`, and tied embeddings. Its miniature reads the first five
+# layers (conv, conv, full, conv, sliding) of the whole model's checkpoint;
+# a u4g64 row reads mlx_lm's 4-bit export (LiquidAI/LFM3-1.7B-MLX-4bit).
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
+load("//lib/peft.poem", "lora")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/reads.poem", "squeezed")
+
+TEMPLATE = template(
+    "chatml",
+    thinking = True,
+    tools = True,
+    xml_tools = True,
+    generation_suffix = "<think>",
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>", "<think>", "</think>"]])
+
+def _layer_types(n):
+    """The release's `layer_types`: two convs, then full attention, then
+    (conv, sliding, conv, full) on repeat, ending in a conv; its first `n`."""
+    kinds = ["conv", "conv", "full_attention"] + ["conv", "sliding_attention", "conv", "full_attention"] * 5 + ["conv"]
+    return kinds[:n]
+
+def _spec(id, layers, mini = False):
+    return spec(
+        id,
+        mini = mini,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "lfm3",
+        layers = layers,
+        vocab = 128000,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        layer_types = _layer_types(layers),
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 128,
+        inter = 7680,
+        conv_width = 7,
+        window = 256,
+        theta_full = 1000000.0,
+        full_rotary_dim = 64,
+        theta_sliding = 10000.0,
+        norm_eps = 1e-5,
+    )
+
+SPECS = [
+    _spec("lfm3-1.7b", 24),
+    _spec("lfm3-1.7b-mini", 5, mini = True),
+]
+
+# Submodules: gated short convolution, gated GQA (full or sliding), and the
+# sandwich-normed decoder layer.
+
+def _mul(a, b):
+    return (a.cast(dtype.f32) * b.cast(dtype.f32)).cast(a.dtype)
+
+def short_conv(c, proj):
+    """LFM's gated short conv: `in_proj` packs `[B | C | x]`; `C * conv(B * x)`."""
+    h, kw = c.hidden, c.conv_width
+    s = struct(
+        in_proj = linear(h, 3 * h, proj),
+        conv = weight([h, kw]),
+        out_proj = linear(h, h, proj),
+        state = state([kw, h], dtype.bf16),
+    )
+
+    def forward(s, x, inputs):
+        b, gate, v = ops.gather.split_cols(s.in_proj(x), [h, h, h])
+        bx = _mul(b, v)
+        # The short conv's linear epilogue lands `conv(bx) + bx`; LFM's conv
+        # adds no residual, so the input comes back off in f32.
+        both = ops.ssm.causal_conv1d(bx, s.conv, inputs.state(s.state), kw, residual = True)
+        conv = both.cast(dtype.f32) - bx.cast(dtype.f32)
+        return s.out_proj((gate.cast(dtype.f32) * conv).cast(x.dtype))
+
+    return module(s, forward)
+
+def attention(c, kind, proj, kv):
+    """GQA with per-head q/k RMSNorm and a per-head sigmoid output gate: full
+    attention turns the first `full_rotary_dim / 2` pairs `(i, i + head_dim/2)`
+    at the whole head's frequencies (the rest unturned); sliding attention
+    turns every pair over a `window`-token reach."""
+    hd = c.head_dim
+    is_full = kind == "full_attention"
+    theta = c.theta_full if is_full else c.theta_sliding
+    turn = rotary.partial(c.full_rotary_dim, span = hd // 2) if is_full else rotary.full()
+    win = None if is_full else c.window
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(c.hidden, c.q_heads * hd, proj),
+        k_proj = linear(c.hidden, c.kv_heads * hd, proj),
+        v_proj = linear(c.hidden, c.kv_heads * hd, proj),
+        gate_proj = linear(c.hidden, c.q_heads, proj),
+        o_proj = lora(linear(c.q_heads * hd, c.hidden, proj)),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        q = s.q_norm(s.q_proj(x))
+        k = s.k_norm(s.k_proj(x))
+        v = s.v_proj(x)
+        q, k = ops.elemwise.rope(q, positions, hd, theta, turn, k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, window = win, mask = True, scores = is_full)
+        return s.o_proj(gate_sigmoid_mul_heads(o, s.gate_proj(x), hd, 1.0))
+
+    return module(s, forward)
+
+def decoder_layer(c, kind, proj, kv_dt):
+    is_conv = kind == "conv"
+    s = struct(
+        operator_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        conv = short_conv(c, proj) if is_conv else None,
+        attn = None if is_conv else attention(c, kind, proj, state([tokens, 2, c.kv_heads, c.head_dim], kv_dt)),
+        post_operator_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = swiglu(c.hidden, c.inter, proj),
+        post_ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.operator_norm(y)
+        o = s.conv(x, inputs) if s.conv != None else s.attn(x, inputs, positions)
+        y = residual_add(s.post_operator_norm(o), y)
+        f = s.mlp(s.ffn_norm(y))
+        return residual_add(s.post_ffn_norm(f), y)
+
+    return module(s, forward)
+
+# Root model: LFM3 language model.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    n_layers = deploy.layers or c.layers
+    if n_layers > len(c.layer_types):
+        fail("{} states {} layer types and the deployment asks {} layers".format(c.id, len(c.layer_types), n_layers))
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, proj),
+        layers = [decoder_layer(c, c.layer_types[l], proj, deploy.kv) for l in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.embed))
+
+    return module(s, forward)
+
+# How an LFM3 checkpoint is laid out: Hugging Face under `model.`, mlx_lm's
+# under `language_model.model.` (its projections and table 4-bit, group 64);
+# the head tied to the table in both.
+
+def checkpoints(m):
+    c = m.spec
+
+    def states(at):
+        return [
+            config(at + "hidden_size", c.hidden),
+            config(at + "vocab_size", c.vocab),
+            config(at + "num_attention_heads", c.q_heads),
+            config(at + "num_key_value_heads", c.kv_heads),
+            config(at + "head_dim", c.head_dim),
+            config(at + "intermediate_size", c.inter),
+            config(at + "num_hidden_layers", len(m.layers), or_deeper = True),
+            config(at + "norm_eps", c.norm_eps),
+            config(at + "conv_L_cache", c.conv_width),
+            config(at + "sliding_window", c.window),
+            config(at + "rope_parameters.full_attention.rope_theta", c.theta_full),
+            config(at + "rope_parameters.full_attention.partial_rotary_factor", float(c.full_rotary_dim) / c.head_dim),
+            config(at + "rope_parameters.sliding_attention.rope_theta", c.theta_sliding),
+        ]
+
+    def read(reads, m, trunk):
+        reads.read(m.embed, trunk + "embed_tokens.weight")
+        reads.read(m.final_norm.w, trunk + "embedding_norm.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+            reads.read(w.operator_norm.w, n("operator_norm.weight"))
+            reads.read(w.post_operator_norm.w, n("post_operator_norm.weight"))
+            reads.read(w.ffn_norm.w, n("ffn_norm.weight"))
+            reads.read(w.post_ffn_norm.w, n("post_ffn_norm.weight"))
+            reads.read(w.mlp.gate, n("feed_forward.w1.weight"))
+            reads.read(w.mlp.up, n("feed_forward.w3.weight"))
+            reads.read(w.mlp.down, n("feed_forward.w2.weight"))
+            if w.conv != None:
+                reads.read(w.conv.in_proj, n("conv.in_proj.weight"))
+                reads.read_expr(w.conv.conv, squeezed(n("conv.conv.weight")))
+                reads.read(w.conv.out_proj, n("conv.out_proj.weight"))
+            else:
+                a = w.attn
+                reads.read(a.q_proj, n("self_attn.q_proj.weight"))
+                reads.read(a.k_proj, n("self_attn.k_proj.weight"))
+                reads.read(a.v_proj, n("self_attn.v_proj.weight"))
+                reads.read(a.gate_proj, n("self_attn.gate_proj.weight"))
+                reads.read(a.o_proj, n("self_attn.o_proj.weight"))
+                reads.read(a.q_norm.w, n("self_attn.q_norm.weight"))
+                reads.read(a.k_norm.w, n("self_attn.k_norm.weight"))
+
+    def layout(kind, trunk):
+        return checkpoint(
+            kind,
+            recognizes = lambda chk: has(trunk + "embedding_norm.weight") and has(trunk + "layers.0.operator_norm.weight"),
+            states = states(""),
+            extra = lambda reads, m: read(reads, m, trunk),
+        )
+
+    return [
+        layout("hf", "model."),
+        layout("mlx", "language_model.model."),
+    ]

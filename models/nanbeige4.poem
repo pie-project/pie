@@ -1,0 +1,168 @@
+# Nanbeige 4.3 (Nanbeige/Nanbeige4.3-3B): a looped dense transformer. Its
+# whole stack (pre-norm layers of full grouped-query attention, rotated in
+# full, and a SwiGLU MLP) runs twice over shared weights, each pass with keys
+# and values of its own, and the final norm closes each pass: the second
+# pass reads the first's normed output, the head the second's. Its miniature
+# keeps the first four layers, still looped, reading a prefix of the full
+# checkpoint.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "rmsnorm", "swiglu")
+
+# Its template ends a thinking request's prompt inside an open `<think>`,
+# replays every earlier turn's reasoning (unless told not to) and, asked for
+# `tool_call_format = 'json'`, describes tools and reads calls as Hermes does.
+TEMPLATE = template(
+    "chatml",
+    thinking = True,
+    preserve_thinking = True,
+    tools = True,
+    generation_suffix = "<think>\n",
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>", "<think>", "</think>"]])
+
+SPECS = [
+    spec(
+        "nanbeige43-3b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "nanbeige",
+        layers = 22,
+        passes = 2,
+        vocab = 166144,
+        hidden = 3072,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 10752,
+        theta = 120000000.0,
+        eps = 1e-5,
+        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+    ),
+    spec(
+        "nanbeige43-3b-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "nanbeige",
+        layers = 4,
+        passes = 2,
+        vocab = 166144,
+        hidden = 3072,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 10752,
+        theta = 120000000.0,
+        eps = 1e-5,
+        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+    ),
+]
+
+# Grouped-query attention whose keys and values are a pass's own: `kv[p]`.
+
+def attention(c, w, kv_dt):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(c.hidden, c.q_heads * hd, w),
+        k = linear(c.hidden, c.kv_heads * hd, w),
+        v = linear(c.hidden, c.kv_heads * hd, w),
+        o = linear(c.q_heads * hd, c.hidden, w),
+        # A pass's keys and values, two planes of its kv heads a token.
+        kv = [state([tokens, 2, c.kv_heads, hd], kv_dt) for _ in range(c.passes)],
+    )
+
+    def forward(s, x, inputs, positions, p):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv[p])
+        o = attend(q, inputs, s.kv[p], c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o(o)
+
+    return module(s, forward)
+
+def layer(c, w, kv_dt):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(c, w, kv_dt),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, w),
+    )
+
+    def forward(s, y, inputs, positions, p):
+        o = s.attn(s.attn_norm(y), inputs, positions, p)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# The weights and forward of Nanbeige 4.3: the stack `passes` times, the
+# final norm after each; the head untied.
+
+def model(c, deploy):
+    w = roles(deploy, "w", exact = True).w
+    n_layers = deploy.layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden, w),
+        layers = [layer(c, w, deploy.kv) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab, w),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for p in range(c.passes):
+            if p > 0:
+                y = s.final_norm(y)
+            for blk in s.layers:
+                y = blk(y, inputs, positions, p)
+        # The last pass's norm is a row's own: only the rows read out need it.
+        x = s.final_norm(ops.gather.rows(y, inputs.readout_rows()))
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# How a Nanbeige 4.3 checkpoint is laid out: transformers' safetensors under
+# `model.`, as released (bf16), checked against its config; the miniature
+# reads the first layers of the whole model's, so its depth goes unchecked.
+
+def checkpoints(m):
+    c = m.spec
+    states = {
+        "hidden_size": c.hidden,
+        "vocab_size": c.vocab,
+        "num_attention_heads": c.q_heads,
+        "num_key_value_heads": c.kv_heads,
+        "head_dim": c.head_dim,
+        "intermediate_size": c.inter,
+        "num_loops": c.passes,
+        "rms_norm_eps": c.eps,
+        "rope_theta": c.theta,
+    }
+    if not c.mini:
+        states["num_hidden_layers"] = len(m.layers)
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda checkpoint: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_proj.weight") and not has("model.layers.0.self_attn.q_norm.weight"),
+            states = states,
+            map = [
+                ("model.embed_tokens.weight", "embed"),
+                ("model.norm.weight", "final_norm.w"),
+                ("lm_head.weight", "head"),
+                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
+                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
+                ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
+                ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
+                ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
+            ],
+        ),
+    ]
