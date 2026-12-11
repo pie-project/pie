@@ -79,7 +79,7 @@ pub(in crate::handle) async fn load(
     tenant: &str,
     name: &str,
 ) -> Result<Held, HandleError> {
-    let dir = dir_of(tenant, name)?;
+    let dir = dir_of(&store()?.0, tenant, name)?;
     let engine = 0;
     let stores = store_registry::get(0, engine);
     if !dir.exists() {

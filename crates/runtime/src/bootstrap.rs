@@ -43,6 +43,8 @@ impl ActiveRuntimeGuard {
 impl Drop for ActiveRuntimeGuard {
     fn drop(&mut self) {
         if self.armed {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::handle::snapshot::reset();
             RUNTIME_ACTIVE.store(false, Ordering::Release);
         }
     }
@@ -383,8 +385,12 @@ pub async fn bootstrap(config: Config) -> Result<BootstrapHandle> {
 }
 
 async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
-    verify_config(&config)?;
     let mut active_guard = ActiveRuntimeGuard::acquire()?;
+    verify_config(&config)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((dir, budget)) = &config.snapshots {
+        crate::handle::snapshot::configure(dir.clone(), *budget)?;
+    }
 
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
@@ -1471,10 +1477,6 @@ fn shared_steered_pool(
 }
 
 fn verify_config(config: &Config) -> Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some((dir, budget)) = &config.snapshots {
-        crate::handle::snapshot::configure(dir.clone(), *budget);
-    }
     #[cfg(not(target_arch = "wasm32"))]
     fs::create_dir_all(&config.cache_dir)
         .with_context(|| format!("Could not create cache dir: {:?}", config.cache_dir))?;

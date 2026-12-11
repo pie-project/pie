@@ -8,14 +8,16 @@
 //! gives its space back with the last link.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod load;
+pub(crate) mod maintenance;
 mod transfer;
 pub(super) use load::load;
 use transfer::{alloc_slots, direct_domain, page_location, read_pages, read_state, tier_list};
@@ -46,15 +48,17 @@ const STATE: &str = "state.bin";
 const KV: &str = "kv";
 const SHARED: &str = "pages";
 
-static STORE: crate::slot::Slot<(PathBuf, u64)> = crate::slot::Slot::new();
+static STORE: crate::slot::Slot<(PathBuf, u64, Arc<std::fs::File>)> = crate::slot::Slot::new();
 /// Serialize saves and deletes to preserve the shared pages' link counts.
 static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(crate) fn configure(dir: PathBuf, budget: u64) {
+pub(crate) fn configure(dir: PathBuf, budget: u64) -> anyhow::Result<()> {
+    let guard = maintenance::lock(&dir, true)?;
     if let Err(error) = sweep(&dir) {
         tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
     }
-    let _ = STORE.set((dir, budget));
+    let _ = STORE.set((dir, budget, Arc::new(guard)));
+    Ok(())
 }
 
 /// The next boot states its own store, or none.
@@ -70,7 +74,11 @@ fn sweep(root: &Path) -> std::io::Result<()> {
         other => other?,
     };
     for tenant in tenants {
-        let tenant = tenant?.path();
+        let tenant = tenant?;
+        if !tenant.file_type()?.is_dir() {
+            continue;
+        }
+        let tenant = tenant.path();
         for entry in std::fs::read_dir(&tenant)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with("tmp-") {
@@ -131,6 +139,7 @@ mod links {
 fn store() -> Result<(PathBuf, u64), HandleError> {
     STORE
         .get()
+        .map(|(root, budget, _)| (root, budget))
         .ok_or_else(|| HandleError::invalid("this server keeps no snapshots"))
 }
 
@@ -229,17 +238,17 @@ fn unhash(text: &str) -> Option<Hash256> {
     unhex(text)?.try_into().ok()
 }
 
-fn tenant_dir(tenant: &str) -> Result<PathBuf, HandleError> {
-    Ok(store()?.0.join(format!("t{}", hex(tenant.as_bytes()))))
+fn tenant_dir(root: &Path, tenant: &str) -> PathBuf {
+    root.join(format!("t{}", hex(tenant.as_bytes())))
 }
 
-fn dir_of(tenant: &str, name: &str) -> Result<PathBuf, HandleError> {
+fn dir_of(root: &Path, tenant: &str, name: &str) -> Result<PathBuf, HandleError> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(HandleError::invalid(format!(
             "a snapshot's name must be 1 to {MAX_NAME_BYTES} bytes"
         )));
     }
-    Ok(tenant_dir(tenant)?.join(format!("s{}", hex(name.as_bytes()))))
+    Ok(tenant_dir(root, tenant).join(format!("s{}", hex(name.as_bytes()))))
 }
 
 fn no_snapshot(name: &str) -> HandleError {
@@ -334,9 +343,9 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
 }
 
 async fn save_claimed(held: &Held, tenant: &str, name: &str) -> Result<Value, HandleError> {
-    let dir = dir_of(tenant, name)?;
     let (root, budget) = store()?;
-    let tenant_root = tenant_dir(tenant)?;
+    let dir = dir_of(&root, tenant, name)?;
+    let tenant_root = tenant_dir(&root, tenant);
     if dir.exists() {
         return Err(HandleError::new(
             client_api::HandleErrorCode::InUse,
@@ -645,86 +654,17 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Gives back a name; what its pages share with others stays.
 pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleError> {
-    let dir = dir_of(tenant, name)?;
-    let root = tenant_dir(tenant)?;
     let _busy = BUSY.lock().await;
-    if !dir.exists() {
-        return Err(no_snapshot(name));
-    }
-    let domain = hex(&store_domain(&store_registry::get(0, 0)));
-    blocking(move || {
-        let gone = root.join(format!("tmp-{}", Uuid::new_v4()));
-        std::fs::rename(&dir, &gone)?;
-        let manifest: Option<Manifest> = std::fs::read(gone.join(MANIFEST))
-            .ok()
-            .and_then(|text| serde_json::from_slice(&text).ok());
-        std::fs::remove_dir_all(&gone)?;
-        let domain = manifest.as_ref().map_or(domain, |m| m.domain.clone());
-        for file in manifest.iter().flat_map(|m| m.files.iter()) {
-            let page = root.join(SHARED).join(&domain).join(file);
-            if std::fs::metadata(&page).is_ok_and(|meta| links::count(&page, &meta).unwrap() == 1) {
-                std::fs::remove_file(page)?;
-            }
-        }
-        Ok(())
-    })
-    .await?;
+    let (root, dir) = maintenance::target(&store()?.0, tenant, name)?;
+    blocking(move || maintenance::delete(&root, &dir)).await?;
     Ok(json!({ "ok": true }))
 }
 
 pub(super) async fn list(tenant: &str, prefix: &str) -> Result<Value, HandleError> {
-    let root = tenant_dir(tenant)?;
+    let root = tenant_dir(&store()?.0, tenant);
     let prefix = prefix.to_string();
-    let snapshots = blocking(move || {
-        let mut out = Vec::new();
-        let entries = match std::fs::read_dir(&root) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-            other => other?,
-        };
-        for entry in entries {
-            let entry = entry?;
-            let file = entry.file_name();
-            let Some(name) = file
-                .to_str()
-                .and_then(|name| name.strip_prefix('s'))
-                .and_then(unhex)
-                .and_then(|name| String::from_utf8(name).ok())
-            else {
-                continue;
-            };
-            if !name.starts_with(&prefix) {
-                continue;
-            }
-            let Ok(mut file) = std::fs::File::open(entry.path().join(MANIFEST)) else {
-                continue;
-            };
-            let mut text = Vec::new();
-            if file.read_to_end(&mut text).is_err() {
-                continue;
-            }
-            let Ok(manifest) = serde_json::from_slice::<Manifest>(&text) else {
-                continue;
-            };
-            let Ok(modified) = file.metadata().and_then(|meta| meta.modified()) else {
-                continue;
-            };
-            let last_used = modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            out.push(json!({
-                "name": name,
-                "tokens": manifest.tokens,
-                "bytes": manifest.bytes,
-                "last_used": last_used,
-            }));
-        }
-        out.sort_by_key(|snapshot| snapshot["name"].to_string());
-        Ok(out)
-    })
-    .await?;
+    let snapshots = blocking(move || maintenance::list(&root, &prefix)).await?;
     Ok(json!({ "snapshots": snapshots }))
 }
 
