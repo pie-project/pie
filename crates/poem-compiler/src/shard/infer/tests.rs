@@ -116,3 +116,84 @@ fn a_chain_is_cut_only_where_it_outweighs_its_collectives() {
     assert!(cut(&shards[up], 0), "{:?}", shards[up]);
     assert!(cut(&shards[down], 1), "a light product read cut follows");
 }
+
+/// [`super::inferred`] as it was before a walk resumed: each walk afresh
+/// from the first node.
+fn inferred_afresh(
+    trace: &poem_ir::Trace,
+    world: u32,
+    policy: super::Policy,
+) -> (Vec<poem_ir::Split>, Vec<poem_ir::Split>) {
+    use std::collections::BTreeSet;
+    let reading = super::Reading::of(trace, world, policy);
+    let mut whole = BTreeSet::new();
+    loop {
+        let mut walk = super::Walk::new(&reading, whole.clone());
+        walk.run(usize::MAX);
+        let mut rejected = std::mem::take(&mut walk.rejected);
+        if rejected.is_subset(&whole) {
+            let (shards, lead) = walk.shards();
+            rejected.extend(
+                (0..shards.len())
+                    .filter(|p| !super::splits(&shards[*p], world))
+                    .map(|p| reading.owner[p].unwrap_or(p)),
+            );
+            rejected.extend(walk.cheap());
+            if rejected.is_subset(&whole) {
+                return (shards, lead);
+            }
+        }
+        whole.extend(rejected);
+    }
+}
+
+/// Each row's recorded trace, its cuts inferred by walks that resume and
+/// by walks afresh, across the ranks it is split for and none.
+fn resumed_walks_infer_as_fresh_ones(
+    rows: impl Iterator<Item = &'static crate::catalog::Deployment>,
+) {
+    let mut wrong = Vec::new();
+    for row in rows {
+        let trace = row
+            .package
+            .trace(
+                &row.model.id,
+                &row.deploy,
+                &row.name,
+                poem_ir::Platform::Cuda,
+            )
+            .unwrap_or_else(|why| panic!("{}: {why:#}", row.name));
+        for world in [1, row.deploy.tp] {
+            let policy = super::Policy::default();
+            if super::inferred(&trace, world, policy) != inferred_afresh(&trace, world, policy) {
+                wrong.push(format!("{} at {world} rank(s)", row.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "resumed walks infer otherwise: {wrong:?}");
+}
+
+/// A walk resumed where the cuts it puts back were first made infers what
+/// a fresh walk does, on the catalog's deepest rows and a split of each.
+#[test]
+fn a_resumed_walk_infers_as_a_fresh_one() {
+    let deep = [
+        "kimik31-pro-bf16-mxfp4-kv-bf16",
+        "dsv4-pro-bf16-mxfp4-kv-bf16",
+        "qwen36-27b-bonsai-2.5-bf16-kv-bf16",
+    ];
+    resumed_walks_infer_as_fresh_ones(
+        crate::catalog::deployments()
+            .chain(crate::catalog::splits())
+            .filter(|row| deep.iter().any(|name| row.name.starts_with(name))),
+    );
+}
+
+/// [`a_resumed_walk_infers_as_a_fresh_one`] over every row and split.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn a_resumed_walk_infers_as_a_fresh_one_every_row() {
+    resumed_walks_infer_as_fresh_ones(
+        crate::catalog::deployments().chain(crate::catalog::splits()),
+    );
+}
