@@ -547,3 +547,20 @@ fn m9_basis_rmsnorm_and_hadamard_lower_to_one_region() {
         had_chains.len()
     );
 }
+
+/// The qwen3-asr rows, folded, on CUDA: a merge between a chain's ops reads
+/// an arm the chain writes (the audio rows' embed, the text rows' gather),
+/// so the chain leaves that op out and the folded trace checks.
+#[test]
+fn a_merge_between_a_chains_ops_keeps_its_arm_first() {
+    let rows = poem_compiler::catalog::deployments().filter(|r| r.name.starts_with("qwen3-asr"));
+    let checked = poem_compiler::catalog::sweep_over(rows, poem::Platform::Cuda, |row, t| {
+        let (folded, _) = annotate_chains(t, SERVES);
+        poem_ir::check(&folded)
+            .err()
+            .map(|faults| format!("{}: {faults:?}", row.name))
+    });
+    assert!(!checked.is_empty(), "the catalog lists a qwen3-asr row");
+    let wrong: Vec<String> = checked.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
