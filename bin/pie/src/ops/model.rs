@@ -1,27 +1,28 @@
-use std::io::{BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use artifact::check::{Checked, Families, Verdict};
-use artifact::import::{ImportOptions, Observer, Outcome, PlatformChoice};
-use artifact::{facts, fmt, hf, paths, store};
 use checkpoint::executor::Progress;
 use clap::{Args, Subcommand};
+use daemon::paths;
+use server::store;
 
 use crate::ui::{Align, Answer, Bar, JsonProgress, Mark, Palette, Row, Table};
 
+pub mod check;
+pub mod facts;
+pub mod import;
 pub mod reload;
+
+use check::{Checked, Families, Verdict};
+use import::{ImportOptions, Observer, Outcome, PlatformChoice};
 
 #[derive(Args, Debug)]
 pub struct ImportArgs {
+    /// Local checkpoint directory (`config.json` + `*.safetensors`) or `.gguf` / `.zt` file.
     pub source: String,
-    #[arg(long, value_name = "SOURCE")]
+    #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
-    #[arg(long, value_name = "NAME", conflicts_with = "aux")]
-    pub drafter: Option<String>,
     #[arg(long, value_name = "NAME")]
     pub deployment: Option<String>,
     #[arg(long)]
@@ -36,9 +37,6 @@ pub struct ImportArgs {
     pub consume_source: bool,
     #[arg(long)]
     pub keep_source: bool,
-    /// The commit to import, by its full sha; the hub must resolve it to itself.
-    #[arg(long, value_name = "COMMIT")]
-    pub revision: Option<String>,
     /// Exit when standard input closes, so an import never outlives the program that started it.
     #[arg(long)]
     pub parent_stdin: bool,
@@ -46,34 +44,16 @@ pub struct ImportArgs {
 
 #[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// A Hugging Face repository (`owner/name`) or a folder on this machine.
+    /// A local checkpoint or adapter directory on this machine.
     #[arg(required_unless_present = "many")]
     pub source: Option<String>,
-    /// The commit to check, by its full sha.
-    #[arg(long, value_name = "COMMIT")]
-    pub revision: Option<String>,
     /// The tokens one chat holds, which the memory need is planned at.
     #[arg(long, default_value_t = 32768)]
     pub context: u32,
-    /// Read sources from standard input, one a line as `<source> [<commit>]`,
+    /// Read local directory paths from standard input, one per line,
     /// and print one JSON line for each as its check ends.
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct FetchArgs {
-    /// The adapter's Hugging Face repository (`owner/name`).
-    pub repo: String,
-    /// The commit to fetch, by its full sha.
-    #[arg(long, value_name = "COMMIT")]
-    pub revision: String,
-    /// The folder its files are linked into.
-    #[arg(long)]
-    pub out: PathBuf,
-    /// Exit when standard input closes.
-    #[arg(long)]
-    pub parent_stdin: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -84,7 +64,7 @@ pub enum ModelCmd {
         name: String,
     },
     Import(ImportArgs),
-    /// Writes a checkpoint's weights over a running server's model, in place.
+    /// Writes a local checkpoint's weights over a running server's model, in place.
     Reload(reload::ReloadArgs),
     Remove {
         name: String,
@@ -93,14 +73,11 @@ pub enum ModelCmd {
     },
     /// Every architecture this build's packages hold models of.
     Families,
-    /// Whether an import takes a repository or a folder, and whether this Mac holds it, before a weight is downloaded.
+    /// Whether an import takes a local checkpoint directory, and whether this machine holds it.
     Check(CheckArgs),
-    /// An adapter's files at a pinned commit, hash-checked, linked into a folder.
-    Fetch(FetchArgs),
 }
 
 pub(crate) struct CliObserver {
-    json: bool,
     bar: Bar,
     current: String,
     convert_json: Option<JsonProgress>,
@@ -109,7 +86,6 @@ pub(crate) struct CliObserver {
 impl CliObserver {
     pub(crate) fn new(json: bool) -> Self {
         Self {
-            json,
             bar: Bar::new(),
             current: String::new(),
             convert_json: json.then(|| JsonProgress::new("convert")),
@@ -118,15 +94,6 @@ impl CliObserver {
 }
 
 impl Observer for CliObserver {
-    fn fetch_snapshot(
-        &mut self,
-        repo_id: &str,
-        revision: Option<&str>,
-        allow: &[String],
-    ) -> Result<PathBuf> {
-        fetch_snapshot(repo_id, revision, allow, self.json)
-    }
-
     fn on_convert_progress(&mut self, progress: &Progress<'_>) {
         if let Some(name) = progress.finalized {
             self.current = name.to_string();
@@ -175,7 +142,7 @@ impl crate::ui::Report for CheckedReport {
             Verdict::Convert => "convert",
             Verdict::Unsupported => "unsupported",
         };
-        println!("{}: {verdict}", self.0.repo);
+        println!("{}: {verdict}", self.0.source);
         for (label, value) in [
             ("deployment", self.0.deployment.clone()),
             ("base", self.0.base.clone()),
@@ -190,8 +157,6 @@ impl crate::ui::Report for CheckedReport {
 }
 
 fn exit_when_stdin_closes(who: &'static str) {
-    // Stopping here leaves what a kill leaves: the next import resumes
-    // the download, and discards a source a conversion was consuming.
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
         eprintln!("{who}: standard input closed; stopping");
@@ -201,7 +166,7 @@ fn exit_when_stdin_closes(who: &'static str) {
 
 #[derive(serde::Serialize)]
 struct CheckFailed<'a> {
-    repo: &'a str,
+    source: &'a str,
     error: String,
 }
 
@@ -223,7 +188,6 @@ pub fn run(cmd: ModelCmd, global: &daemon::GlobalArgs, json: bool) -> Result<Ans
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
-                drafter: args.drafter,
                 deployment: args.deployment,
                 out: args.out,
                 dry_run: args.dry_run,
@@ -231,23 +195,21 @@ pub fn run(cmd: ModelCmd, global: &daemon::GlobalArgs, json: bool) -> Result<Ans
                 delete_source: args.delete_source,
                 consume_source: args.consume_source,
                 keep_source: args.keep_source,
-                revision: args.revision,
                 platform,
             };
             let mut observer = CliObserver::new(json);
-            match artifact::import::run(opts, &mut observer)? {
+            match import::run(opts, &mut observer)? {
                 Outcome::Did(msg) => Ok(Answer::did(msg)),
                 Outcome::Noop(msg) => Ok(Answer::noop(msg)),
             }
         }
         ModelCmd::Reload(args) => reload::run(args, global),
         ModelCmd::Remove { name, yes } => remove(name, yes),
-        ModelCmd::Families => Ok(Answer::report(FamiliesReport(artifact::check::families()))),
+        ModelCmd::Families => Ok(Answer::report(FamiliesReport(check::families()))),
         ModelCmd::Check(args) => {
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
-                let checked =
-                    artifact::check::check(source, args.revision.as_deref(), args.context)?;
+                let checked = check::check(source, args.context)?;
                 Ok(Answer::report(CheckedReport(checked)))
             } else {
                 let lines: Vec<String> = std::io::stdin()
@@ -255,11 +217,11 @@ pub fn run(cmd: ModelCmd, global: &daemon::GlobalArgs, json: bool) -> Result<Ans
                     .lines()
                     .collect::<std::io::Result<_>>()
                     .context("reading the sources on standard input")?;
-                artifact::check::check_many(&lines, args.context, |source, res| {
+                check::check_many(&lines, args.context, |source, res| {
                     let line = match res {
                         Ok(checked) => serde_json::to_string(&checked),
                         Err(why) => serde_json::to_string(&CheckFailed {
-                            repo: source,
+                            source,
                             error: format!("{why:#}"),
                         }),
                     };
@@ -271,71 +233,6 @@ pub fn run(cmd: ModelCmd, global: &daemon::GlobalArgs, json: bool) -> Result<Ans
                 Ok(Answer::quiet())
             }
         }
-        ModelCmd::Fetch(args) => {
-            if args.parent_stdin {
-                exit_when_stdin_closes("fetch");
-            }
-            artifact::check::fetch_adapter(
-                &args.repo,
-                &args.revision,
-                &args.out,
-                |repo, rev, allow| fetch_snapshot(repo, rev, allow, json),
-            )?;
-            Ok(Answer::did(format!(
-                "fetched {}@{} into {}",
-                args.repo,
-                args.revision,
-                crate::ui::short_path(&args.out)
-            )))
-        }
-    }
-}
-
-fn hub_dir() -> PathBuf {
-    hf::resolve_cache_dir()
-}
-
-fn dirname_to_repo_id(dir: &str) -> Option<String> {
-    let stripped = dir.strip_prefix("models--")?;
-    let parts: Vec<&str> = stripped.split("--").collect();
-    match parts.len() {
-        1 => Some(parts[0].to_string()),
-        2 => Some(format!("{}/{}", parts[0], parts[1])),
-        _ => None,
-    }
-}
-
-fn check_pie_compatibility(repo_dir: &Path) -> (bool, String) {
-    let snapshots = repo_dir.join("snapshots");
-    let snapshot = match std::fs::read_dir(&snapshots) {
-        Ok(it) => it
-            .filter_map(|e| e.ok())
-            .find(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|e| e.path()),
-        Err(_) => None,
-    };
-    let Some(snap) = snapshot else {
-        return (false, "no snapshot".to_string());
-    };
-    let pipeline = checkpoint::file::diffusers::is_pipeline(&snap);
-    let weights = pipeline
-        || std::fs::read_dir(&snap).is_ok_and(|entries| {
-            entries.filter_map(|entry| entry.ok()).any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.ends_with(".safetensors") || name.ends_with(".zt")
-            })
-        });
-    if !weights {
-        return (false, "no safetensors".to_string());
-    }
-    let Some(platform) = tune::this_box() else {
-        return (false, "no engine".to_string());
-    };
-    match runtime::engine::load::identify(&snap, platform) {
-        Ok(deployment) => (true, deployment.to_string()),
-        Err(_) if pipeline => (false, "(no deployment)".to_string()),
-        Err(_) => (false, "no deployment".to_string()),
     }
 }
 
@@ -343,9 +240,6 @@ fn check_pie_compatibility(repo_dir: &Path) -> (bool, String) {
 pub struct ModelList {
     store: PathBuf,
     artifacts: Vec<Artifact>,
-    snapshots_dir: PathBuf,
-    snapshots: Vec<Snapshot>,
-    snapshot_bytes: u64,
     dead: Option<DeadWeight>,
 }
 
@@ -379,21 +273,13 @@ struct RuntimeBuild {
     runtime_quant: Option<String>,
 }
 
-#[derive(serde::Serialize)]
-struct Snapshot {
-    repo_id: String,
-    servable: bool,
-    detail: String,
-    bytes: u64,
-}
-
 impl crate::ui::Report for ModelList {
     fn render(&self, palette: &Palette) {
         println!("Artifacts ({}):", self.store.display());
         if self.artifacts.is_empty() {
             println!(
                 "  {}",
-                palette.dim("(none — `pie model import <org>/<name>`)")
+                palette.dim("(none — `pie model import <checkpoint-dir>`)")
             );
         }
         let mut table = Table::new(
@@ -472,41 +358,6 @@ impl crate::ui::Report for ModelList {
         }
         table.print(palette);
 
-        if self.snapshots.is_empty() {
-            return;
-        }
-        println!(
-            "\nRaw snapshots ({}, {}):",
-            self.snapshots_dir.display(),
-            crate::ui::bytes(self.snapshot_bytes)
-        );
-        let mut table = Table::new([Align::Left, Align::Right, Align::Left], 1);
-        for snapshot in &self.snapshots {
-            table.push(Row::new(
-                if snapshot.servable {
-                    Mark::Plain
-                } else {
-                    Mark::Absent
-                },
-                [
-                    snapshot.repo_id.clone(),
-                    crate::ui::bytes(snapshot.bytes),
-                    snapshot.detail.clone(),
-                ],
-            ));
-        }
-        table.print(palette);
-        if self.snapshots.iter().any(|snapshot| snapshot.servable) {
-            println!(
-                "  {}",
-                palette.dim(
-                    "The deployment shown is the one an import picks by itself; `pie model import \
-                     <repo> --deployment <NAME>` imports as another (`--deployment '?'` lists every deployment this \
-                     build ships)."
-                )
-            );
-        }
-
         if let Some(dead) = &self.dead {
             println!(
                 "\nDead weight ({}, {}):",
@@ -542,30 +393,11 @@ fn dead_weight() -> Option<DeadWeight> {
 }
 
 fn list() -> Result<Answer> {
-    let artifacts = store::entries()?;
-    let hub = hub_dir();
-    let mut snapshots: Vec<Snapshot> = match std::fs::read_dir(&hub) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let repo_id = dirname_to_repo_id(&name)?;
-                let (servable, detail) = check_pie_compatibility(&e.path());
-                Some(Snapshot {
-                    repo_id,
-                    servable,
-                    detail,
-                    bytes: store::staging_bytes(&e.path()),
-                })
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    snapshots.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+    let store_dir = paths::artifacts_dir();
+    let artifacts = store::entries_in(&store_dir)?;
 
     Ok(Answer::report(ModelList {
-        store: store::dir(),
+        store: store_dir,
         artifacts: artifacts
             .into_iter()
             .map(|e| Artifact {
@@ -591,19 +423,17 @@ fn list() -> Result<Answer> {
                 source: e.source,
             })
             .collect(),
-        snapshots_dir: hub,
-        snapshot_bytes: snapshots.iter().map(|s| s.bytes).sum(),
-        snapshots,
         dead: dead_weight(),
     }))
 }
 
 fn one(name: &str) -> Result<store::Entry> {
-    match store::find(name)? {
+    let store_dir = paths::artifacts_dir();
+    match store::find_in(&store_dir, name)? {
         store::Resolved::One(entry) => Ok(*entry),
         store::Resolved::Missing => bail!(
             "no artifact {name:?} in {}; `pie model list` shows what is there",
-            store::dir().display()
+            store_dir.display()
         ),
         store::Resolved::Ambiguous(candidates) => bail!(
             "{name:?} names {} artifacts of one model, not one: {}. Name the \
@@ -775,164 +605,6 @@ impl crate::ui::Report for ModelInfo {
     }
 }
 
-pub(crate) fn fetch_snapshot(
-    repo_id: &str,
-    revision: Option<&str>,
-    allow: &[String],
-    json: bool,
-) -> Result<PathBuf> {
-    fmt::parse_repo_id(repo_id)?;
-    println!("Fetching {repo_id}");
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let label = repo_id.to_string();
-    let revision = revision.map(str::to_string);
-    let allow = allow.to_vec();
-    let progress = ProgressBar::new(json);
-    let sink = progress.sink();
-    let snapshot_path = runtime.block_on(async move {
-        hf::snapshot_download(&label, revision.as_deref(), &allow, sink).await
-    });
-    progress.finish();
-    let snapshot_path = snapshot_path?;
-    println!(
-        "{} fetched to {}{}",
-        crate::ui::Mark::Did.render(&crate::ui::Palette::for_stream(crate::ui::Stream::Stdout)),
-        crate::ui::short_path(&snapshot_path),
-        progress.summary()
-    );
-    Ok(snapshot_path)
-}
-
-#[derive(Clone)]
-struct ProgressBar {
-    inner: std::sync::Arc<ProgressBarInner>,
-}
-
-struct ProgressBarInner {
-    total_files: AtomicU64,
-    total_bytes: AtomicU64,
-    bytes_done: AtomicU64,
-    /// The wanted bytes already on disk when the download started.
-    held: AtomicU64,
-    started: Instant,
-    last_draw: Mutex<Instant>,
-    finished: AtomicBool,
-    is_tty: bool,
-    /// Under the global `--json`, progress is JSON lines on stdout instead of the bar.
-    json: Option<crate::ui::JsonProgress>,
-}
-
-impl ProgressBarInner {
-    fn draw(&self) {
-        if let Some(json) = &self.json {
-            let held = self.held.load(Ordering::Relaxed);
-            json.emit(
-                held + self.bytes_done.load(Ordering::Relaxed),
-                held + self.total_bytes.load(Ordering::Relaxed),
-            );
-            return;
-        }
-        if !self.is_tty {
-            return;
-        }
-        let now = Instant::now();
-        {
-            let mut last = self.last_draw.lock().unwrap();
-            if now.duration_since(*last).as_millis() < 100 {
-                return;
-            }
-            *last = now;
-        }
-        let done = self.bytes_done.load(Ordering::Relaxed);
-        let total = self.total_bytes.load(Ordering::Relaxed);
-        let elapsed = now.duration_since(self.started).as_secs_f64().max(0.001);
-        let rate = done as f64 / elapsed;
-        let pct = if total > 0 {
-            (done as f64 / total as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        let bar_width = 30usize;
-        let filled = (pct * bar_width as f64).round() as usize;
-        let bar: String = "█".repeat(filled) + &"░".repeat(bar_width - filled);
-        let eta = if total > done && rate > 1.0 && elapsed > 2.0 {
-            let remaining = std::time::Duration::from_secs_f64((total - done) as f64 / rate);
-            format!(" {} left", crate::ui::duration(remaining))
-        } else {
-            String::new()
-        };
-        let body = format!(
-            "  {bar} {pct:>5.1}% {done} / {total} @ {rate}{eta}",
-            pct = pct * 100.0,
-            done = crate::ui::bytes(done),
-            total = crate::ui::bytes(total),
-            rate = crate::ui::rate(rate),
-        );
-        eprint!("\r\x1b[K{}", crate::ui::clip(&body, crate::ui::width()));
-        let _ = std::io::stderr().flush();
-    }
-}
-
-impl hf::Progress for ProgressBarInner {
-    fn start(&self, files: u64, bytes: u64, held: u64) {
-        self.total_files.store(files, Ordering::Relaxed);
-        self.total_bytes.store(bytes, Ordering::Relaxed);
-        self.held.store(held, Ordering::Relaxed);
-        self.draw();
-    }
-
-    fn advance(&self, bytes: u64) {
-        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
-        self.draw();
-    }
-}
-
-impl ProgressBar {
-    fn new(json: bool) -> Self {
-        Self {
-            inner: std::sync::Arc::new(ProgressBarInner {
-                total_files: AtomicU64::new(0),
-                total_bytes: AtomicU64::new(0),
-                bytes_done: AtomicU64::new(0),
-                held: AtomicU64::new(0),
-                started: Instant::now(),
-                last_draw: Mutex::new(Instant::now()),
-                finished: AtomicBool::new(false),
-                is_tty: std::io::stderr().is_terminal(),
-                json: json.then(|| crate::ui::JsonProgress::new("download")),
-            }),
-        }
-    }
-
-    fn sink(&self) -> std::sync::Arc<dyn hf::Progress> {
-        self.inner.clone()
-    }
-
-    fn finish(&self) {
-        self.inner.finished.store(true, Ordering::Relaxed);
-        if self.inner.is_tty {
-            eprint!("\r\x1b[K");
-            let _ = std::io::stderr().flush();
-        }
-    }
-
-    fn summary(&self) -> String {
-        let moved = self.inner.bytes_done.load(Ordering::Relaxed);
-        if moved == 0 {
-            return String::new();
-        }
-        format!(
-            " ({} in {})",
-            crate::ui::bytes(moved),
-            crate::ui::duration(self.inner.started.elapsed())
-        )
-    }
-}
-
 fn remove(name: String, skip_confirm: bool) -> Result<Answer> {
     let entry = one(&name)?;
 
@@ -972,12 +644,12 @@ mod tests {
             args: ImportArgs,
         }
 
-        let plain = Just::parse_from(["pie", "google/gemma-4-E4B-it"]).args;
+        let plain = Just::parse_from(["pie", "/models/gemma-4-E4B-it"]).args;
         assert_eq!(plain.deployment, None, "no flag is no override");
 
         let named = Just::parse_from([
             "pie",
-            "google/gemma-4-E4B-it",
+            "/models/gemma-4-E4B-it",
             "--deployment",
             "gemma4-e4b-vision-bf16-kv-bf16",
         ])
@@ -987,6 +659,6 @@ mod tests {
             Some("gemma4-e4b-vision-bf16-kv-bf16")
         );
 
-        assert!(Just::try_parse_from(["pie", "google/gemma-4-E4B-it", "--deployment"]).is_err());
+        assert!(Just::try_parse_from(["pie", "/models/gemma-4-E4B-it", "--deployment"]).is_err());
     }
 }

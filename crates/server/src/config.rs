@@ -600,8 +600,8 @@ pub struct ModelConfig {
     pub skip_parts: Vec<String>,
     /// The drafter to serve with (`mtp`, `dflash`, `dflash2`, `dspark`,
     /// `eagle`), or `none` to serve without the checkpoint's. The artifact
-    /// must carry it — `pie model import <target> --drafter <name>` is what
-    /// adds a published head. Omit to serve with whatever the checkpoint
+    /// must carry it — `pie model import <target-dir> --aux <head-dir> --deployment <name>`
+    /// overlays an auxiliary head. Omit to serve with whatever the checkpoint
     /// carries.
     #[serde(default)]
     pub drafter: Option<String>,

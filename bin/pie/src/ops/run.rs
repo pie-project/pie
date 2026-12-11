@@ -326,7 +326,7 @@ pub async fn run(
 
     let pie = server::Embedded::load(
         &worker,
-        &artifact::paths::pie_home(),
+        &daemon::paths::pie_home(),
         server::Engine::Configured,
         server::translate::builtins(),
     )

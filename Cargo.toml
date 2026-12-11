@@ -6,7 +6,6 @@ members = [
     "bin/pie-gateway",
     "bin/pie-pool",
 
-    "crates/artifact",
     "crates/builtins",
     "crates/daemon",
     "crates/runtime",
@@ -80,7 +79,6 @@ default-members = [
     "bin/pie-controller",
     "bin/pie-gateway",
     "bin/pie-pool",
-    "crates/artifact",
     "crates/builtins",
     "crates/daemon",
     "crates/runtime",

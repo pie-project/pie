@@ -3,6 +3,7 @@
 //! fatal-fault teardown.
 
 pub mod args;
+pub mod paths;
 pub mod stop;
 
 use std::future::Future;

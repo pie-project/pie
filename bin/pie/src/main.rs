@@ -212,7 +212,7 @@ fn report(error: &anyhow::Error) {
 
 fn install_pie_process_globals() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    runtime::catalog::install(&artifact::paths::models_dir());
+    runtime::catalog::install(&daemon::paths::models_dir());
 }
 
 fn worker_metrics() -> String {
@@ -610,7 +610,7 @@ async fn serve_join(
         p.exists().then(|| p.to_path_buf())
     });
 
-    let home = artifact::paths::pie_home();
+    let home = daemon::paths::pie_home();
     let follower_cfg = server::rendezvous::FollowerBackendConfig {
         engine,
         device,
@@ -694,8 +694,7 @@ async fn run_worker_until_exit(
             let _ = tx.send(reason);
         }
     }));
-
-    let handle = server::run_mesh(cfg, &artifact::paths::pie_home(), mesh).await?;
+    let handle = server::run_mesh(cfg, &daemon::paths::pie_home(), mesh).await?;
     tracing::info!(url = %handle.url(), "pie cluster runtime serving");
     println!("✓ Cluster runtime ready at {}", handle.url());
 
