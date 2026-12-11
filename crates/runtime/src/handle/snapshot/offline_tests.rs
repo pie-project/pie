@@ -45,6 +45,12 @@ fn offline_names_are_scoped_and_only_the_last_link_frees_pages() -> anyhow::Resu
     };
     let first = write("tenant", "prefix/a", &["shared", "first"])?;
     let last = write("tenant", "prefix/b", &["shared", "last"])?;
+    // The old local format had a state hash; maintenance can still remove it.
+    let manifest_path = last.join(MANIFEST);
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    old.as_object_mut().unwrap().remove("shards");
+    old["state_hash"] = json!("0".repeat(64));
+    std::fs::write(&manifest_path, serde_json::to_vec(&old)?)?;
     let other = write("tenant", "other", &[])?;
     let foreign = write("foreign", "prefix/a", &[])?;
     let sharded = write("tenant", "remote", &[])?;
