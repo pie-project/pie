@@ -9711,7 +9711,8 @@ mod sm_tma_safeguards {
     ) -> (usize, bool) {
         let mut tma_count = 0usize;
         let mut has_memset = false;
-        let driver_ready = crate::kernels_cuda::jit::bind_context().is_ok()
+        let driver_ready = crate::device::present()
+            && crate::kernels_cuda::jit::bind_context().is_ok()
             && crate::kernels_cuda::jit::compute_capability_major().is_some_and(|m| m >= 9);
         for op in &plan.passes {
             match op {
@@ -10177,6 +10178,10 @@ mod sm_tma_safeguards {
     /// and the compiled ELF `.nv.info.<mangled>` `EIATTR_KPARAM_INFO` metadata.
     #[test]
     fn every_sm90_sm100_sm120_tma_poem_entry_compiles_with_nvrtc() {
+        if !crate::kernels_cuda::jit::nvrtc::loads() {
+            eprintln!("skipping: no NVRTC on this machine");
+            return;
+        }
         let specs = poem_compiler::kernels::builtin_specs("cuda");
         let cases = build_all_tma_cases();
 
