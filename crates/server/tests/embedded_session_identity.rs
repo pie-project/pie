@@ -1,0 +1,69 @@
+use anyhow::Result;
+use checkpoint::{file::write::Writer, serving::Stamp};
+use client::{ClientMessage, HandleOp, ServerMessage};
+use serde_json::{Value, json};
+use server::{Server, Settings};
+
+#[test]
+fn an_embedded_session_reads_only_its_tenants_saved_names() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let artifact = home.path().join("model.zt");
+    let package = runtime::catalog::package("vit").unwrap();
+    let mut writer = Writer::create_serving(
+        &artifact,
+        &Default::default(),
+        Stamp::of("metal", "vit-mini-bf16-kv-bf16").with_package(package.name(), &package.digest()),
+    )?;
+    writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
+    writer.finish()?;
+    // The test lists state and never runs a forward pass.
+    let server = Server::embed(
+        &artifact,
+        &Settings {
+            engine: false,
+            ..Settings::default()
+        },
+        home.path(),
+    )?;
+
+    let saved = home.path().join("snapshots/t61636d65/s7361766564"); // acme/saved
+    std::fs::create_dir_all(&saved)?;
+    std::fs::write(
+        saved.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "version": 2, "name": "saved", "domain": "model", "page_tokens": 16,
+            "tokens": 16, "bytes": 0, "page_len": 0, "folded": 0, "prompt_pages": 0,
+            "logged": [], "pages": [], "files": [], "state": null,
+            "cursor": {"tail": null, "reserved": 0, "written": 0, "readable": 0, "spans": []}
+        }))?,
+    )?;
+    let query = rmp_serde::to_vec_named(&ClientMessage::Handles {
+        corr_id: 1,
+        ops: vec![HandleOp::ListSnapshots {
+            prefix: String::new(),
+        }],
+    })?;
+    let list = |session| -> Result<Value> {
+        server.send_frame(session, &query)?;
+        let frames = server.recv_frames(session, 5_000, 1)?;
+        let [frame] = frames.as_slice() else {
+            anyhow::bail!("missing reply")
+        };
+        let ServerMessage::Response {
+            corr_id: 1,
+            ok: true,
+            result,
+        } = rmp_serde::from_slice(frame)?
+        else {
+            anyhow::bail!("expected a list of saved names")
+        };
+        server.close_session(session);
+        Ok(serde_json::from_str(&result)?)
+    };
+    assert_eq!(
+        list(server.open_session_for("acme".into(), "alice".into())?)?[0]["snapshots"][0]["name"],
+        "saved"
+    );
+    assert_eq!(list(server.open_session()?)?[0]["snapshots"], json!([]));
+    Ok(())
+}
