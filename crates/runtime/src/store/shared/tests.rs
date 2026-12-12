@@ -988,3 +988,67 @@ async fn a_refused_evacuation_is_taken_back_whole_and_a_later_one_goes_through()
     assert_eq!(shared.lock().unwrap().mapped_segments(), 7);
     assert_eq!(grow.retarget(6), Retarget::NoRoom { held: 7 });
 }
+
+/// Under the VM layer a lane names kv pages by logical id, which after a
+/// suspend is not the slot ref the page's credit holds: the stale-ref check
+/// passes a live page named so, and refuses a page given back.
+#[test]
+fn the_stale_ref_check_reads_kv_page_ids_through_their_credits() {
+    use crate::store::kv::write::PageCommit;
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts(), 256).unwrap()));
+    let stores = crate::store::registry::shared_stores(&shared, &Tiers::default(), 16, 256);
+    let mut kv = stores.kv.lock();
+    kv.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+    let ws = kv.create_working_set();
+    kv.reserve(ws, 2).unwrap();
+    let need = kv.write_demand(ws, &[0, 1]).unwrap();
+    let mut granted = kv.reserve_device_pages(need).unwrap();
+    let prepared = kv
+        .prepare_write_reserved(ws, &[0, 1], &mut granted)
+        .unwrap();
+    let commit = || PageCommit {
+        token_hashes: Vec::new(),
+        page_hash: None,
+    };
+    let seq = kv
+        .publish_prepared(prepared, &[commit(), commit()])
+        .unwrap();
+    kv.settle(seq);
+    // The pool full, the pages taken after the suspend hold its pages' slots.
+    let mut rest = Vec::new();
+    while let Some(page) = kv.reserve_device_pages(1) {
+        rest.extend(page);
+    }
+    assert_eq!(kv.vm_suspend(&std::collections::HashSet::from([ws])), 2);
+    let moved = kv.reserve_device_pages(2).unwrap();
+    assert!(
+        moved
+            .iter()
+            .all(|&page| kv.credit_ref(page).is_some_and(|slot| slot != page.0))
+    );
+    let gone = rest.pop().unwrap();
+    kv.release_device_reservation(vec![gone]);
+    drop(kv);
+    let fire = |pages: Vec<u32>| crate::engine::FrameFire {
+        steps: vec![crate::engine::StepFire {
+            submission: ::engine::Step {
+                lanes: vec![Lane {
+                    tables: vec![(LIST, pages)],
+                    ..Lane::default()
+                }],
+                ..::engine::Step::default()
+            },
+            terminal_cells: Vec::new(),
+            completions: Vec::new(),
+            member_lanes: vec![0, 1],
+            instances: Vec::new(),
+            fire_stamps: Vec::new(),
+            lane_sets: Vec::new(),
+            shapes: None,
+        }],
+        wave_slot: 0,
+    };
+    let check = |pages| crate::scheduler::lane::unassigned_ref_of(&stores, &fire(pages));
+    assert_eq!(check(moved.iter().map(|page| page.0).collect()), None);
+    assert!(check(vec![gone.0]).is_some_and(|why| why.contains(&format!("slot ref {}", gone.0))));
+}
