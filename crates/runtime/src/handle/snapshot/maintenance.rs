@@ -21,18 +21,60 @@ pub(super) fn lock(root: &Path, shared: bool) -> anyhow::Result<std::fs::File> {
 }
 
 pub(super) fn read_manifest(dir: &Path) -> std::io::Result<Manifest> {
-    serde_json::from_slice(&std::fs::read(dir.join(MANIFEST))?).map_err(std::io::Error::other)
+    let bytes = std::fs::read(dir.join(MANIFEST))?;
+    serde_json::from_slice(&bytes)
+        .or_else(|error| {
+            // Older local saves can be listed and removed even if they cannot be loaded.
+            let mut value: Value = serde_json::from_slice(&bytes)?;
+            if value.get("shards").is_none()
+                && value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("state_hash"))
+                    .is_some()
+            {
+                serde_json::from_value(value)
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(std::io::Error::other)
 }
 
 /// Gives back a name; what its pages share with others stays.
-pub(super) fn delete(root: &Path, dir: &Path, manifest: Option<Manifest>) -> std::io::Result<()> {
+pub(super) fn delete(root: &Path, dir: &Path, manifest: Option<&Manifest>) -> std::io::Result<()> {
     let gone = root.join(format!("tmp-{}", Uuid::new_v4()));
     std::fs::rename(dir, &gone)?;
     std::fs::remove_dir_all(&gone)?;
     if let Some(manifest) = manifest {
-        unlink_unread(&root.join(SHARED).join(manifest.domain), &manifest.files)?;
+        unlink_unread(&root.join(SHARED).join(&manifest.domain), &manifest.files)?;
     }
     Ok(())
+}
+
+pub(super) fn retire_sharded(
+    root: &Path,
+    dir: &Path,
+    manifest: &Manifest,
+    shares: &SavedShards,
+) -> std::io::Result<PathBuf> {
+    Uuid::parse_str(&shares.id).map_err(std::io::Error::other)?;
+    let owed = root.join(format!("{OWED}{}", shares.id));
+    record_owed(&owed)?;
+    delete(root, dir, Some(manifest))?;
+    sync_dir(root)?;
+    Ok(owed)
+}
+
+pub(super) fn retire(root: &Path, dir: &Path) -> std::io::Result<Option<(String, PathBuf)>> {
+    let manifest = read_manifest(dir).ok();
+    if let Some(manifest) = &manifest
+        && let Some(shares) = &manifest.shards
+    {
+        let owed = retire_sharded(root, dir, manifest, shares)?;
+        return Ok(Some((shares.id.clone(), owed)));
+    }
+    delete(root, dir, manifest.as_ref())?;
+    Ok(None)
 }
 
 pub(super) fn list(root: &Path, prefix: &str) -> std::io::Result<Vec<Value>> {
@@ -88,6 +130,6 @@ pub fn delete_saved(root: &Path, tenant: &str, name: &str) -> anyhow::Result<()>
         manifest.shards.is_none(),
         "delete a sharded snapshot through its running server"
     );
-    delete(&tenant_dir(root, tenant), &dir, Some(manifest))?;
+    delete(&tenant_dir(root, tenant), &dir, Some(&manifest))?;
     Ok(())
 }
