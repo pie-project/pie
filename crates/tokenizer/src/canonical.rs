@@ -25,6 +25,37 @@ pub const OBJECTS: [&str; 5] = [
 
 pub const OPTIONAL_OBJECTS: [&str; 1] = [UNIGRAM_SCORES];
 
+pub fn descriptor_for_model(config: &[u8], descriptor: &[u8]) -> Result<Option<Vec<u8>>> {
+    let config: serde_json::Value = serde_json::from_slice(config)?;
+    if !matches!(
+        config["model_type"].as_str(),
+        Some("qwen3_5" | "qwen3_5_moe" | "qwen3_5_text" | "qwen3_5_moe_text")
+    ) {
+        return Ok(None);
+    }
+    let mut descriptor: Descriptor = serde_json::from_slice(descriptor)?;
+    let PipelineDescriptor::ByteLevelRegex {
+        nfc: true,
+        collapse_whitespace: false,
+        lowercase: false,
+        prefer_whole_token: false,
+        end_of_word_suffix: None,
+        splitters,
+    } = &mut descriptor.pipeline
+    else {
+        return Ok(None);
+    };
+    let [SplitterDescriptor::Isolated(pattern)] = splitters.as_mut_slice() else {
+        return Ok(None);
+    };
+    const LETTERS_ONLY: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    if pattern != LETTERS_ONLY {
+        return Ok(None);
+    }
+    crate::loader::QWEN_SPLIT_REGEX.clone_into(pattern);
+    Ok(Some(serde_json::to_vec(&descriptor)?))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTokenizer {
     pub byte_fallback: Vec<u8>,
