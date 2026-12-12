@@ -11,6 +11,8 @@ use crate::scheduler::ProcessId;
 use anyhow::{Result, anyhow};
 
 use super::stats::SchedulerStats;
+use crate::store::kv::page_table::PhysicalKvPageId;
+use crate::store::registry::with_kv_lock;
 use crate::store::roles::Pump;
 
 use super::worker::{BindRespond, HostKvOp, PoolOp, PreLaunchCopy, QueuedItem};
@@ -274,22 +276,36 @@ fn unassigned_ref(engine_idx: usize, frame: &crate::engine::FrameFire) -> Option
     if !cfg!(debug_assertions) {
         return None;
     }
-    let stores = crate::store::registry::try_get(0, engine_idx)?;
+    unassigned_ref_of(&crate::store::registry::try_get(0, engine_idx)?, frame)
+}
+
+/// [`unassigned_ref`] against `stores`.
+pub(crate) fn unassigned_ref_of(
+    stores: &crate::store::registry::Stores,
+    frame: &crate::engine::FrameFire,
+) -> Option<String> {
     let shared = stores.shared.clone()?;
+    let list = shared.lock().unwrap().list().map(|list| list.id);
     // Read off the pool's lock: the kv store and the roles take it
-    // themselves. Each lane's set's pages as its table stands now.
-    let sets: std::collections::HashMap<
-        crate::store::kv::page_table::WorkingSetId,
-        Option<std::collections::HashSet<u32>>,
-    > = crate::store::registry::with_kv_lock(&stores.kv, "slot-ref-check", |kv| {
-        frame
+    // themselves. Each lane's set's pages as its table stands now, and the
+    // pool slot ref each kv page a lane names holds (a page id is not one).
+    let (sets, credits) = with_kv_lock(&stores.kv, "slot-ref-check", |kv| {
+        let sets: HashMap<_, _> = frame
             .steps
             .iter()
             .flat_map(|step| step.lane_sets.iter().flatten().copied())
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .map(|ws| (ws, kv.device_refs_of(ws)))
-            .collect()
+            .collect();
+        let credits: HashMap<_, _> = frame
+            .steps
+            .iter()
+            .flat_map(|step| &step.submission.lanes)
+            .flat_map(|lane| kv_refs(lane, list))
+            .map(|page| (page, kv.credit_ref(PhysicalKvPageId(page))))
+            .collect();
+        (sets, credits)
     });
     let instance_slots = |id: ::engine::InstanceId| {
         stores
@@ -324,7 +340,6 @@ fn unassigned_ref(engine_idx: usize, frame: &crate::engine::FrameFire) -> Option
         })
         .collect();
     let pool = shared.lock().unwrap();
-    let list = pool.list().map(|list| list.id);
     frame.steps.iter().enumerate().find_map(|(at, step)| {
         // The fire a lane is of: its logical id and how long ago its
         // request was handed to the scheduler.
@@ -347,15 +362,19 @@ fn unassigned_ref(engine_idx: usize, frame: &crate::engine::FrameFire) -> Option
                 .iter()
                 .map(|(shape, pairs)| (*shape, pairs.iter().flatten().copied().collect()))
                 .collect();
-            let reserve: Vec<(::engine::chunk::ShapeId, Vec<u32>)> = list
-                .filter(|_| !lane.reserve.is_empty())
-                .map(|shape| (shape, lane.reserve.clone()))
-                .into_iter()
-                .collect();
+            let tables: Vec<(::engine::chunk::ShapeId, Vec<u32>)> =
+                lane.tables.iter().filter(|(shape, _)| Some(*shape) != list).cloned().collect();
+            let unlent = list.and_then(|shape| {
+                kv_refs(lane, list)
+                    .find(|page| {
+                        credits[page].is_none_or(|credit| pool.unassigned(&[(shape, vec![credit])]).is_some())
+                    })
+                    .map(|page| (shape, page))
+            });
             let held = [
-                ("its tables", pool.unassigned(&lane.tables)),
+                ("its tables", pool.unassigned(&tables)),
                 ("its record", pool.unassigned(&fixed)),
-                ("its reserve (its set's page table at submit)", pool.unassigned(&reserve)),
+                ("its kv list or reserve", unlent),
             ]
             .into_iter()
             .find_map(|(what, found)| found.map(|found| (what, found, "which the pool has not handed out to its shape")));
@@ -387,14 +406,7 @@ fn unassigned_ref(engine_idx: usize, frame: &crate::engine::FrameFire) -> Option
             // pages its own set holds now, not merely someone's.
             let owned = || {
                 let pages = sets.get(&set?)?.as_ref()?;
-                let kv_refs = lane
-                    .tables
-                    .iter()
-                    .filter(|(shape, _)| Some(*shape) == list)
-                    .flat_map(|(_, refs)| refs.iter())
-                    .chain(lane.reserve.iter());
-                kv_refs
-                    .copied()
+                kv_refs(lane, list)
                     .find(|slot_ref| !pages.contains(slot_ref))
                     .map(|slot_ref| ("its kv list or reserve", (list.unwrap_or_default(), slot_ref), "which its set's table no longer holds"))
             };
@@ -417,6 +429,19 @@ fn unassigned_ref(engine_idx: usize, frame: &crate::engine::FrameFire) -> Option
             })
         })
     })
+}
+
+/// The kv page ids `lane` names: its kv list table's and its reserve's.
+fn kv_refs(
+    lane: &::engine::Lane,
+    list: Option<::engine::chunk::ShapeId>,
+) -> impl Iterator<Item = u32> + '_ {
+    lane.tables
+        .iter()
+        .filter(move |(shape, _)| Some(*shape) == list)
+        .flat_map(|(_, refs)| refs)
+        .chain(&lane.reserve)
+        .copied()
 }
 
 /// Fails the fires of `steps[at]` whose lanes the engine `refused`, each
