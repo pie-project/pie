@@ -119,6 +119,11 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
             }
         }
     }
+    // The last run no part of which is held: `held` is a function of the
+    // part alone, so no part of a run within it is held either (a run one
+    // op on from a run of width-one rows none serves, ninety ops long,
+    // would try each of its parts again).
+    let mut missed: Vec<u32> = Vec::new();
     let mut at = 0u32;
     while at < count {
         if taken[at as usize] {
@@ -169,7 +174,20 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
             }
             next += 1;
         }
-        if let Some(chain) = held(trace, &run, &escapes, serves) {
+        let within_missed = missed
+            .iter()
+            .position(|&n| n == run[0])
+            .is_some_and(|from| missed[from..].starts_with(&run));
+        let chain = if within_missed {
+            None
+        } else {
+            let chain = held(trace, &run, &escapes, serves);
+            if chain.is_none() {
+                missed.clone_from(&run);
+            }
+            chain
+        };
+        if let Some(chain) = chain {
             for &n in &chain.nodes {
                 taken[n as usize] = true;
             }
