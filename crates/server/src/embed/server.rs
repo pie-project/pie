@@ -89,9 +89,17 @@ impl Server {
     }
 
     pub fn open_session(&self) -> Result<u32> {
+        self.open_session_for(
+            runtime::server::DEFAULT_TENANT.into(),
+            runtime::server::DEFAULT_USER.into(),
+        )
+    }
+
+    /// Opens a session on the embedded runtime with the caller's identity.
+    pub fn open_session_for(&self, tenant: String, username: String) -> Result<u32> {
         self.with(|live| {
             let _entered = live.runtime.enter();
-            runtime::server::open_session()
+            runtime::server::open_session_for(tenant, username)
         })
     }
 
