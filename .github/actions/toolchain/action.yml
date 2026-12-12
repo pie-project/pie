@@ -82,8 +82,21 @@ runs:
         echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
         rm -f /usr/bin/link /usr/bin/link.exe || true
 
+    # actions/cache, not ./.github/actions/cache: an action two composites
+    # deep loses its inputs in the post step ("Input required and not
+    # supplied: path"), so the cache was restored but never written again,
+    # and every build compiled from a cache of 2026-10-12. Main writes it;
+    # every other ref only reads it. The key carries the compiler: a new
+    # stable rebuilds every crate, so a cache from the old one only costs
+    # the download, and with Cargo.lock unchanged its key would match and
+    # never be written again.
     - if: inputs.cache-key != ''
-      uses: ./.github/actions/cache
+      id: rustc
+      shell: bash
+      run: echo "release=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+    - if: inputs.cache-key != '' && github.ref == 'refs/heads/main'
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -91,5 +104,17 @@ runs:
           target
           C:/t/pie
           C:/t/pie-inferlets
-        key: ${{ inputs.cache-key }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: ${{ inputs.cache-key }}-
+        key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
+
+    - if: inputs.cache-key != '' && github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+          C:/t/pie
+          C:/t/pie-inferlets
+        key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
