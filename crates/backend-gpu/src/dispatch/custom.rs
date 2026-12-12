@@ -79,7 +79,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     let o_t = self.tensor(call.req_in(0));
                     let hyper_t = self.tensor(call.req_in(2));
                     let dst = self.tensor(call.req_out(0));
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[hyper_t], dst)
+                    self.copy_into(hyper_t, dst)
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::hc::inject(
                                 self.ctx,
@@ -98,7 +98,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     if let (Some(lo), Some(hi)) =
                         (call.attr(0).as_opt_f32(), call.attr(1).as_opt_f32())
                     {
-                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                        self.copy_into(src, dst)
                             .and_then(|()| {
                                 crate::kernels_slang::elemwise::pointwise::clamp(
                                     self.ctx, lo, hi, dst,
@@ -108,7 +108,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                         return Ok(true);
                     }
                     if let (Some(lo), Some(hi)) = (call.opt_in(1), call.opt_in(2)) {
-                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                        self.copy_into(src, dst)
                             .and_then(|()| {
                                 crate::kernels_slang::elemwise::pointwise::clamp_learned(
                                     self.ctx,
@@ -124,7 +124,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.standardize" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    self.copy_into(src, dst)
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::norm::standardize(
                                 self.ctx,
@@ -139,7 +139,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.snake" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    self.copy_into(src, dst)
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::pointwise::snake(
                                 self.ctx,
@@ -191,7 +191,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.gate_sigmoid_mul" if !call.attr(0).as_bool() => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    self.copy_into(src, dst)
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::pointwise::sigmoid_mul(
                                 self.ctx,
@@ -232,7 +232,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.index_layernorm_rope" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    self.copy_into(src, dst)
                         .and_then(|()| {
                             crate::kernels_slang::attn::index::layernorm_rope(
                                 self.ctx,
@@ -251,7 +251,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.index_rope" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    self.copy_into(src, dst)
                         .and_then(|()| {
                             crate::kernels_slang::attn::index::rope(
                                 self.ctx,
@@ -330,10 +330,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.residual_add" => {
                     let src = self.tensor(call.req_in(1));
                     let dst = self.tensor(call.req_out(0));
-                    if !self.handles().same_place(src.buf, dst.buf) {
-                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
-                            .map_err(crate::error::kernel)?;
-                    }
+                    self.copy_into(src, dst).map_err(crate::error::kernel)?;
                     if let Some(g) = call.opt_in(2) {
                         let lanes = call.opt_in(3);
                         crate::kernels_slang::elemwise::modulate::gated_residual_add(
@@ -360,7 +357,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.add_bias" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    self.copy_into(src, dst)
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::pointwise::add_bias(
                                 self.ctx,

@@ -864,6 +864,16 @@ impl<'c, B: GpuApi> Run<'c, B> {
         self.cut(id, self.whole(id))
     }
 
+    /// `dst = src` ahead of an arm that then updates `dst` in place. A `dst` the
+    /// planner seated over `src` already holds it, and copying a view onto itself
+    /// binds it twice writable, which WebGPU refuses.
+    pub fn copy_into(&self, src: Tensor, dst: Tensor) -> Result<(), crate::kernels_slang::Error> {
+        if src.dtype == dst.dtype && self.handles.same_place(src.buf, dst.buf) {
+            return Ok(());
+        }
+        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+    }
+
     /// The row `grid` addresses `rows`' row 0 at: the fire's grids hold fire-wide rows, so the
     /// window's first row; a grid an op derived counts from the window's first clip, so 0.
     pub fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {

@@ -119,6 +119,11 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
             }
         }
     }
+    // The last run no part of which is held: `held` is a function of the
+    // part alone, so no part of a run within it is held either (a run one
+    // op on from a run of width-one rows none serves, ninety ops long,
+    // would try each of its parts again).
+    let mut missed: Vec<u32> = Vec::new();
     let mut at = 0u32;
     while at < count {
         if taken[at as usize] {
@@ -169,7 +174,20 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
             }
             next += 1;
         }
-        if let Some(chain) = held(trace, &run, &escapes, serves) {
+        let within_missed = missed
+            .iter()
+            .position(|&n| n == run[0])
+            .is_some_and(|from| missed[from..].starts_with(&run));
+        let chain = if within_missed {
+            None
+        } else {
+            let chain = held(trace, &run, &escapes, serves);
+            if chain.is_none() {
+                missed.clone_from(&run);
+            }
+            chain
+        };
+        if let Some(chain) = chain {
             for &n in &chain.nodes {
                 taken[n as usize] = true;
             }
@@ -1210,11 +1228,17 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
     // order.
     let mut computed: Vec<ValueId> = Vec::new();
     let mut ins: Vec<In> = Vec::new();
+    // What an op of the run reads as a part of a wider row (a modulation's
+    // half, a lane's gate), read off the same pass.
+    let mut parted: Vec<ValueId> = Vec::new();
     let mut ids = Vec::new();
     for &node in run {
         let op = &trace.nodes[node as usize].op;
         for read in reads_with(op, width, explicit) {
             let v = read.value;
+            if (read.half || read.elem) && !parted.contains(&v) {
+                parted.push(v);
+            }
             let held = ins
                 .iter()
                 .any(|held| held.value == v && held.by == read.by && held.from == read.from);
@@ -1279,7 +1303,7 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
 
     let mut b = Builder::new(u32::try_from(ins.len()).ok()?, width);
     for (k, input) in (0u32..).zip(&ins) {
-        if input.by.is_some() || input.from > 0 || reads_parted(trace, run, input.value, explicit) {
+        if input.by.is_some() || input.from > 0 || parted.contains(&input.value) {
             b.parts.insert((input.value, input.from), k);
         } else {
             b.of.insert(input.value, k);
@@ -1400,16 +1424,6 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
         }
     }
     part.filter(|&head| head > 0 && head < width && width.is_multiple_of(head))
-}
-
-/// Whether an op of `run` reads `v` as a part of a wider row (a
-/// modulation's half, a lane's gate).
-fn reads_parted(trace: &Trace, run: &[u32], v: ValueId, explicit: bool) -> bool {
-    run.iter().any(|&node| {
-        reads_with(&trace.nodes[node as usize].op, 0, explicit)
-            .iter()
-            .any(|read| read.value == v && (read.half || read.elem))
-    })
 }
 
 /// A region's ops for a run, one trace op at a time.

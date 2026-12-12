@@ -406,13 +406,13 @@ impl Layout {
         }
         ChunkFacts {
             span_backed_on_demand: false,
-            // The span is the pool's last segment, backed from the load on
-            // and laid once: the largest rung's carve at its end and, under
-            // any rung's, what a fire takes beside it. What no rung's carve
-            // takes is state's until a fire's term needs it.
-            act_span_chunks: act_chunks
-                .last()
-                .map(|_| self.total_chunks - (segments.max(1) - 1) * self.segment_chunks),
+            // The span lies at the pool's end, backed from the load on and
+            // laid once: a fire's carve, its slots within it, takes at most the
+            // widest rung's chunks (`Span::widen`), and the seats lie below
+            // them (`Layout::seats_within`). The rest of the last segment is
+            // state's: stating the whole segment left a pool of one segment
+            // (the tab's) no state room at all.
+            act_span_chunks: act_chunks.last().map(|&(_, chunks)| chunks),
             chunk_bytes: self.chunk_bytes,
             total_chunks: self.total_chunks,
             segment_chunks: self.segment_chunks,

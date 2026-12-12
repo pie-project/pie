@@ -156,6 +156,10 @@ pub use window::{Cursor, Window, WindowShape, Windows};
 
 #[cfg(test)]
 mod tests {
+    // The catalog sweeps here check the compiler's covers for this backend,
+    // the same with or without a device runtime: they run in a device build
+    // (`cuda` or `rocm`) alone, so the featureless test run does not repeat
+    // them.
     use poem_ir::Operation;
 
     /// Every table this backend keys by op name names an op, and every fusion
@@ -200,7 +204,7 @@ mod tests {
     /// row skeleton carries and the rule ran apart past one row. A retired
     /// rule's op may be another rule's too (`norm_rope`'s two turns), so its
     /// sites are what it forms past the backend's.
-    #[cfg(not(feature = "rocm"))]
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
         use poem_ir::{Def, Dim, Dtype, Linear, Operation, Trace, Ty, ValueId};
@@ -313,6 +317,7 @@ mod tests {
     /// call at every fire, and the laminar walk below it would read the cut
     /// values (Z-Image's f32 caption and latents pad clamps against the bf16
     /// `fused.clamp`).
+    #[cfg(feature = "device")]
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
@@ -392,6 +397,7 @@ mod tests {
 
     /// Every cover symbol this backend's rules form on a catalog deployment is
     /// one its dispatch fires.
+    #[cfg(feature = "device")]
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
@@ -595,7 +601,7 @@ mod tests {
     /// `fused.residual_add_rmsnorm`, `fused.norm_rope_pair`, `fused.hc_pre`,
     /// `fused.res_blend_rmsnorm`, etc.) — zero uncovered rmsnorm sites slip
     /// through to primitive ops.
-    #[cfg(not(feature = "rocm"))]
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn every_catalog_rmsnorm_site_is_covered_on_cuda() {
         let platform = poem_ir::Platform::Cuda;
@@ -673,7 +679,7 @@ mod tests {
 
     /// No `SynthRegion` / `SynthAnchored` / `SynthEpilogue` cover of a catalog
     /// deployment, annotated and planned, lands an output over one of its inputs.
-    #[cfg(not(feature = "rocm"))]
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
         let (mut wrong, mut held, mut planned, mut unplanned) =

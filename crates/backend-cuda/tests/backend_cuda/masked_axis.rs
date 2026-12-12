@@ -25,8 +25,33 @@ fn masked_arms(trace: &Trace) -> usize {
         .count()
 }
 
+/// Masked arms the CUDA kernel refuses: its relative-bias arm is causal and
+/// reads no custom mask (`kernels_cuda::attn`).
+fn unmaskable_arms(trace: &Trace) -> usize {
+    trace
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.op,
+                Operation::Attn(Attn::Paged {
+                    mask: Some(_),
+                    rel: Some(_),
+                    ..
+                })
+            )
+        })
+        .count()
+}
+
+/// The masked axis is model text, not a family list: since #1755 any
+/// decoder states `attend(.., mask = True)`, and the CUDA kernels apply a
+/// lane's mask on every causal or wide paged arm, windowed or sunk, that
+/// carries no selection and no relative bias. What stays fixed is the
+/// families that must keep declaring it, the ones a kernel gap keeps from
+/// it, and that no row asks for a mask on an arm the kernel refuses one on.
 #[test]
-fn the_masked_axis_is_declared_by_gemma_and_qwen_and_by_nobody_else() {
+fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     const DECLARE: [&str; 22] = [
         "gemma4-",
         "diffusiongemma-",
@@ -56,24 +81,25 @@ fn the_masked_axis_is_declared_by_gemma_and_qwen_and_by_nobody_else() {
 
     let mut declaring: Vec<(String, usize)> = Vec::new();
     let mut maskless: Vec<String> = Vec::new();
+    let mut unmaskable: Vec<String> = Vec::new();
     for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
         let deployment = row.name.as_str();
-        let arms = masked_arms(&row.trace(Platform::Cuda));
+        let trace = row.trace(Platform::Cuda);
+        let arms = masked_arms(&trace);
         if arms > 0 {
             declaring.push((deployment.to_string(), arms));
         } else {
             maskless.push(deployment.to_string());
         }
+        if unmaskable_arms(&trace) > 0 {
+            unmaskable.push(deployment.to_string());
+        }
     }
 
     assert!(
-        declaring.iter().all(|(deployment, _)| {
-            DECLARE.iter().any(|family| deployment.starts_with(family))
-                || carries_a_head(deployment)
-        }),
-        "a family beyond gemma and qwen declares `attn.masked` from its \
-         own text — not from an overlaid drafter head — and the device gates \
-         in this file were written against gemma: {declaring:?}"
+        unmaskable.is_empty(),
+        "these rows declare `attn.masked` on a relative-bias arm, which the \
+         CUDA kernel refuses at the first masked fire: {unmaskable:?}"
     );
     assert!(
         !declaring.is_empty(),
