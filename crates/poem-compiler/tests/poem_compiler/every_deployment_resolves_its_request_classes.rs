@@ -20,19 +20,25 @@ fn every_deployment_resolves_its_request_classes_every_split() {
 fn every_deployment_resolves_its_request_classes_over(
     rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
 ) {
+    let rows: Vec<_> = rows.collect();
     let mut faults = Vec::new();
-    for deployment in rows {
-        for platform in [Platform::Cuda, Platform::Metal] {
-            let trace = deployment.trace(platform);
-            if let Err(found) = poem_ir::check::classes::resolve_classes(&trace) {
-                faults.push(format!(
-                    "`{}` on {platform:?}: {} fault(s), first: {}",
-                    deployment.name,
-                    found.len(),
-                    found[0].say(&trace)
-                ));
-            }
-        }
+    for platform in [Platform::Cuda, Platform::Metal] {
+        faults.extend(
+            crate::common::sweep_each(&rows, platform, |deployment, trace| {
+                poem_ir::check::classes::resolve_classes(&trace)
+                    .err()
+                    .map(|found| {
+                        format!(
+                            "`{}` on {platform:?}: {} fault(s), first: {}",
+                            deployment.name,
+                            found.len(),
+                            found[0].say(&trace)
+                        )
+                    })
+            })
+            .into_iter()
+            .flatten(),
+        );
     }
     assert!(faults.is_empty(), "\n{}\n", faults.join("\n"));
 }

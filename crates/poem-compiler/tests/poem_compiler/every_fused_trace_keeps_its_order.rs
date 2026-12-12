@@ -23,37 +23,40 @@ fn every_fused_trace_keeps_its_order_over(
     rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
 ) {
     let catalog = poem_compiler::kernels::all_catalog();
+    let rows: Vec<_> = rows.collect();
     let mut broken = Vec::new();
-    for deployment in rows {
-        for platform in [Platform::Cuda, Platform::Metal] {
-            let fused = poem_compiler::fuse::select::annotate_specs(
-                deployment.trace(platform),
-                &catalog,
-                &BTreeMap::new(),
-            );
-            if let Err(e) = poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()) {
-                broken.push(format!("{} on {platform:?}: laminar {e}", deployment.name));
-            }
-            let Err(faults) = poem_ir::check(&fused) else {
-                continue;
-            };
-            broken.extend(
-                faults
-                    .into_iter()
-                    .filter(|fault| {
-                        matches!(
-                            fault,
-                            Fault::UseBeforeDef { .. }
-                                | Fault::PhantomDef { .. }
-                                | Fault::DoubleOutput { .. }
-                                | Fault::ForeignOutput { .. }
-                                | Fault::DefNodeOutOfRange { .. }
-                                | Fault::OutOfRange { .. }
-                        )
-                    })
-                    .map(|fault| format!("{} on {platform:?}: {fault}", deployment.name)),
-            );
-        }
+    for platform in [Platform::Cuda, Platform::Metal] {
+        broken.extend(
+            crate::common::sweep_each(&rows, platform, |deployment, trace| {
+                let mut broken = Vec::new();
+                let fused =
+                    poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
+                if let Err(e) = poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()) {
+                    broken.push(format!("{} on {platform:?}: laminar {e}", deployment.name));
+                }
+                if let Err(faults) = poem_ir::check(&fused) {
+                    broken.extend(
+                        faults
+                            .into_iter()
+                            .filter(|fault| {
+                                matches!(
+                                    fault,
+                                    Fault::UseBeforeDef { .. }
+                                        | Fault::PhantomDef { .. }
+                                        | Fault::DoubleOutput { .. }
+                                        | Fault::ForeignOutput { .. }
+                                        | Fault::DefNodeOutOfRange { .. }
+                                        | Fault::OutOfRange { .. }
+                                )
+                            })
+                            .map(|fault| format!("{} on {platform:?}: {fault}", deployment.name)),
+                    );
+                }
+                broken
+            })
+            .into_iter()
+            .flatten(),
+        );
     }
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
