@@ -13,7 +13,6 @@
 
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -174,21 +173,31 @@ export class Server {
    */
   static async start(options) {
     let config = options;
-    let home = process.env.PIE_HOME?.trim() || join(homedir(), '.pie');
     if (options && typeof options === 'object' && typeof options.model === 'string') {
-      const { model, config: rest = {}, packages = {} } = options;
+      const { model, config: rest = {}, packages = {}, cacheDir } = options;
       if (Object.keys(packages).length > 0) {
-        throw new Error('Server.start: `packages` is for the browser; under Node, edit `<home>/models/`');
+        throw new Error('Server.start: `packages` is for the browser; under Node, set `config.runtime.models_dir`');
       }
-      if (typeof rest !== 'object') throw new Error('Server.start: with `model`, `config` is an object');
-      config = { ...rest, model: { name: 'default', ...(rest.model ?? {}), source: model } };
-      home = options.home ?? home;
+      if (rest === null || typeof rest !== 'object' || Array.isArray(rest)) {
+        throw new Error('Server.start: with `model`, `config` must be a plain object');
+      }
+      const runtime = cacheDir ? { ...(rest.runtime ?? {}), cache_dir: cacheDir } : rest.runtime;
+      config = {
+        ...rest,
+        ...(runtime ? { runtime } : {}),
+        model: { name: 'default', ...(rest.model ?? {}), source: model },
+      };
     }
     const api = load();
-    const handle = typeof config === 'string' ? await api.startToml(config, home) : await api.start(config, home);
+    const handle = typeof config === 'string' ? await api.startToml(config) : await api.start(config);
     const server = new Server(handle);
-    await importInstalledLanguages();
-    server.#detach = await attachLanguages(server);
+    try {
+      await importInstalledLanguages();
+      server.#detach = await attachLanguages(server);
+    } catch (err) {
+      await server.shutdown();
+      throw err;
+    }
     return server;
   }
 

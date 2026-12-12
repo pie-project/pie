@@ -261,13 +261,24 @@ impl TurnRouter for RouteBackend {
     }
 }
 
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 pub struct Gateway {
     pub listen_addr: SocketAddr,
     pub worker_addr: SocketAddr,
     pub state: GatewayState,
     listener: TcpListener,
     app: Router,
-    _worker_task: tokio::task::JoinHandle<()>,
+    worker_task: tokio::task::JoinHandle<()>,
+    aux: AbortOnDrop,
 }
 
 fn no_nagle(listener: TcpListener) -> impl axum::serve::Listener<Addr = std::net::SocketAddr> {
@@ -280,7 +291,19 @@ fn no_nagle(listener: TcpListener) -> impl axum::serve::Listener<Addr = std::net
 }
 
 impl Gateway {
+    #[must_use]
+    pub const fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    #[must_use]
+    pub const fn worker_addr(&self) -> SocketAddr {
+        self.worker_addr
+    }
+
     pub async fn serve(self) -> Result<()> {
+        let _aux = self.aux;
+        let _worker_task = self.worker_task;
         axum::serve(no_nagle(self.listener), self.app)
             .await
             .context("gateway client-facing serve")?;
@@ -291,7 +314,8 @@ impl Gateway {
         let shutdown = Arc::new(Notify::new());
         let listen_addr = self.listen_addr;
         let worker_addr = self.worker_addr;
-        let worker_task = self._worker_task;
+        let worker_task = self.worker_task;
+        let aux = self.aux;
         let listener = self.listener;
         let app = self.app;
         let serve_shutdown = shutdown.clone();
@@ -310,6 +334,7 @@ impl Gateway {
             shutdown,
             serve_task,
             worker_task,
+            aux,
         }
     }
 }
@@ -320,12 +345,23 @@ pub struct GatewayHandle {
     shutdown: Arc<Notify>,
     serve_task: tokio::task::JoinHandle<()>,
     worker_task: tokio::task::JoinHandle<()>,
+    aux: AbortOnDrop,
 }
 
 /// How long a shutting-down gateway lets open client streams run on.
 pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl GatewayHandle {
+    #[must_use]
+    pub const fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    #[must_use]
+    pub const fn worker_addr(&self) -> SocketAddr {
+        self.worker_addr
+    }
+
     /// Stops taking connections and lets open streams finish, for up to
     /// [`SHUTDOWN_GRACE`]: a stream that does not end in that time is cut.
     pub async fn shutdown(self) {
@@ -343,6 +379,7 @@ impl GatewayHandle {
             tracing::warn!("client streams still open after the shutdown grace; cutting them");
             self.serve_task.abort();
         }
+        drop(self.aux);
         self.worker_task.abort();
         let _ = self.worker_task.await;
     }
@@ -370,25 +407,47 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         located: Mutex::default(),
         router: router.clone(),
     }));
+    let mut aux = AbortOnDrop(Vec::new());
     let cancelling = sessions.clone();
-    tokio::spawn(async move {
-        while let Some(req) = cancelled.recv().await {
-            cancelling.terminate(req).await;
-        }
-    });
+    aux.0.push(
+        tokio::spawn(async move {
+            while let Some(req) = cancelled.recv().await {
+                cancelling.terminate(req).await;
+            }
+        })
+        .abort_handle(),
+    );
     let moving = sessions.clone();
-    tokio::spawn(async move {
-        while let Some((req, target)) = moves.recv().await {
-            let moving = moving.clone();
-            tokio::spawn(async move {
-                if !moving.migrate(req, target).await {
-                    tracing::debug!(%req, %target, "a turn did not move: it ended, has sent output, or is already there");
-                }
-            });
+    aux.0.push(
+        tokio::spawn(async move {
+            while let Some((req, target)) = moves.recv().await {
+                let moving = moving.clone();
+                tokio::spawn(async move {
+                    if !moving.migrate(req, target).await {
+                        tracing::debug!(%req, %target, "a turn did not move: it ended, has sent output, or is already there");
+                    }
+                });
+            }
+        })
+        .abort_handle(),
+    );
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("bind client-facing listener on {}", config.listen))?;
+    let listen_addr = listener
+        .local_addr()
+        .context("client listener local_addr")?;
+    let origin_addr = match listen_addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), v4.port())
         }
-    });
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), v6.port())
+        }
+        other => other,
+    };
     let blobs: Arc<dyn BlobStore> =
-        Arc::new(GatewayOriginStore::new(format!("http://{}", config.listen)));
+        Arc::new(GatewayOriginStore::new(format!("http://{origin_addr}")));
     let state = GatewayState {
         sessions: sessions.clone(),
         workers: workers.clone(),
@@ -398,6 +457,7 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
     let worker_server = worker::serve(config.worker_listen, sessions, workers)
         .await
         .context("start worker-facing data-plane server")?;
+    aux.0.push(worker_server.task.abort_handle());
     let worker_addr = worker_server.bound;
     tracing::info!(%worker_addr, "gateway worker-facing listener up (workers dial in)");
 
@@ -410,17 +470,13 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         .await
         .context("register gateway with controller")?;
     tracing::info!(%gateway_id, %worker_addr, "gateway registered with controller");
-    tokio::spawn(controller::heartbeat_loop(control, gateway_id, info, me));
+    aux.0.push(
+        tokio::spawn(controller::heartbeat_loop(control, gateway_id, info, me)).abort_handle(),
+    );
 
     let app = Router::new()
         .merge(ingress::router(state.clone()))
         .merge(blob::router(blobs));
-    let listener = TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("bind client-facing listener on {}", config.listen))?;
-    let listen_addr = listener
-        .local_addr()
-        .context("client listener local_addr")?;
     tracing::info!(%listen_addr, "pie-gateway client-facing edge up");
 
     Ok(Gateway {
@@ -429,7 +485,8 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         state,
         listener,
         app,
-        _worker_task: worker_server.task,
+        worker_task: worker_server.task,
+        aux,
     })
 }
 

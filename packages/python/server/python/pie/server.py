@@ -59,10 +59,10 @@ class _InProcessSocket:
 
 
 class Server:
-    def __init__(self, config: Config, home: str | os.PathLike[str] | None = None):
+    def __init__(self, config: Config, cache_dir: str | os.PathLike[str] | None = None):
         self._config = copy.deepcopy(config)
-        # Where the runtime keeps its files: installed inferlets, languages, caches, models.
-        self._home = Path(home or os.environ.get("PIE_HOME", "").strip() or Path.home() / ".pie")
+        if cache_dir is not None and self._config.runtime.cache_dir is None:
+            self._config.runtime.cache_dir = str(cache_dir)
         self._handle: Any = None
         self._clients: list[Any] = []
 
@@ -88,9 +88,7 @@ class Server:
                 f"pie.server: the embedded engine (pie._engine) did not load: {error}; "
                 "build the wheel with `maturin develop` in packages/python/server"
             ) from error
-        self._handle = await asyncio.to_thread(
-            _engine.bootstrap, self._config.to_toml(), str(self._home)
-        )
+        self._handle = await asyncio.to_thread(_engine.bootstrap, self._config.to_toml())
         # `pip install "pie-server[python,javascript]"`: a language package that
         # is importable is installed, so its inferlets run.
         for language in ("python", "javascript"):

@@ -2,7 +2,7 @@
 
 //! Real L40S GPU End-to-End Drop-In Kernel Tests (`N6.1d`):
 //! 1. Layer-1 `.ptx` drop-in (`by_bucket_rows` + `offset_ptr` + `live_rows`)
-//!    loaded via `$PIE_HOME/kernels/` with 0 Rust rebuilds, running on real L40S
+//!    loaded via an explicit `kernels/` overlay directory with 0 Rust rebuilds, running on real L40S
 //!    with CUDA Graphs armed and internal `cuGraphExecKernelNodeSetParams_v2`
 //!    live-row patching, verified bit-for-bit against the baseline engine.
 //! 2. Layer-2 `.so` (`PieKernelVtable`) compiled from C against
@@ -255,12 +255,13 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
     );
     let budget = Budget::new(1, CEILING);
 
-    // Child process entrypoint: runs under an isolated process-scoped `PIE_HOME`
-    // so the parent test process NEVER mutates `PIE_HOME` across concurrent tests.
+    // Child process entrypoint: runs under an isolated process-scoped kernel overlay
+    // so the parent test process NEVER mutates the global overlay across concurrent tests.
     if std::env::var_os("PIE_TEST_DROPIN_LAYER1_CHILD").is_some() {
         let dir = PathBuf::from(
             std::env::var_os("PIE_TEST_DROPIN_DIR").expect("PIE_TEST_DROPIN_DIR set for child"),
         );
+        poem_compiler::kernels::set_kernel_overlay_dir(Some(dir.join("kernels")));
         let ckpt_path = dir.join("qwen3-micro-text.zt");
         let source = ztensor::Source::open(&ckpt_path).expect("open checkpoint");
         let contract = poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
@@ -331,7 +332,7 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
         .expect("contract");
     drop(source);
 
-    // 1. Baseline run with built-in kernels (no PIE_HOME drop-in).
+    // 1. Baseline run with built-in kernels (no kernel overlay drop-in).
     let baseline_logits = {
         let mut knobs = backend_cuda::Knobs {
             chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
@@ -367,7 +368,7 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
     };
 
     // 2. Drop a Layer-1 PTX kernel (`add_bf16_rows.ptx`) + `by_bucket_rows`
-    //    `optim.poem` into `$PIE_HOME/kernels/cuda/` with ZERO Rust rebuilds!
+    //    `optim.poem` into `<dir>/kernels/cuda/` with ZERO Rust rebuilds!
     let cuda_dir = dir.join("kernels/cuda");
     std::fs::create_dir_all(&cuda_dir).expect("mkdir kernels/cuda");
     std::fs::write(cuda_dir.join("add_bf16_rows.ptx"), ADD_BF16_PTX).expect("write ptx");
@@ -407,9 +408,9 @@ optim(
     )
     .expect("write optim.poem");
 
-    // Load Shell under an isolated child `$PIE_HOME` with CUDA Graphs ARMED so
+    // Load Shell in an isolated child process with explicit `kernels/` overlay and CUDA Graphs ARMED so
     // internal `cuGraphExecKernelNodeSetParams_v2` patching executes cleanly
-    // without mutating the parent process environment!
+    // without mutating the parent process state!
     let out = Command::new(std::env::current_exe().expect("test binary"))
         .args([
             "--exact",
@@ -419,7 +420,6 @@ optim(
         ])
         .env("PIE_TEST_DROPIN_LAYER1_CHILD", "1")
         .env("PIE_TEST_DROPIN_DIR", &dir)
-        .env("PIE_HOME", &dir)
         .output()
         .expect("spawn Layer-1 drop-in child");
     assert!(

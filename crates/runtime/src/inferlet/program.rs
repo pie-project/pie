@@ -21,17 +21,18 @@ pub use repository::{Listed, Reclaimed, Repository};
 
 static SERVICE: LazyLock<Service<Message>> = LazyLock::new(Service::new);
 
-/// Start the program service over `programs_dir`. Language components come
-/// from `languages_dir` (`<language>.wasm`) on first use, or from bytes via
-/// [`add_language`]. The built-ins are the system's, under whatever the
-/// operator installs of the same name.
+/// Start the program service over `programs_dir` (`None` keeps programs and
+/// dynamic uploads purely in memory). Language components come from
+/// `languages_dir` (`<language>.wasm`), executable-relative
+/// `<exe_dir>/../share/pie/languages/<language>.wasm` when `None`, or from
+/// bytes via [`add_language`].
 pub fn spawn(
     wasm_engine: &WasmEngine,
-    programs_dir: PathBuf,
-    languages_dir: PathBuf,
+    programs_dir: Option<PathBuf>,
+    languages_dir: Option<PathBuf>,
     builtins: &[crate::bootstrap::BuiltinProgram],
 ) -> Result<()> {
-    let mut repository = Repository::new(programs_dir);
+    let mut repository = Repository::from_dir(programs_dir);
     for builtin in builtins {
         check_name(builtin.name).context("a built-in inferlet's name")?;
         repository.add_builtin(builtin.name, builtin.component);
@@ -168,7 +169,8 @@ struct ProgramService {
     repository: Repository,
     /// Compiled, by the hash of what was compiled.
     loaded: HashMap<ProgramHash, Loaded>,
-    languages_dir: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
+    languages_dir: Option<PathBuf>,
     /// Handed over as bytes, compiled on first use.
     language_binaries: HashMap<Language, Vec<u8>>,
     /// Handed over already compiled, loaded on first use in place of the
@@ -194,11 +196,18 @@ pub struct InstalledComponent {
 }
 
 impl ProgramService {
-    fn new(wasm_engine: &WasmEngine, repository: Repository, languages_dir: PathBuf) -> Self {
+    fn new(
+        wasm_engine: &WasmEngine,
+        repository: Repository,
+        languages_dir: Option<PathBuf>,
+    ) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = languages_dir;
         ProgramService {
             wasm_engine: wasm_engine.clone(),
             repository,
             loaded: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             languages_dir,
             language_binaries: HashMap::new(),
             language_precompiled: HashMap::new(),
@@ -232,7 +241,8 @@ impl ProgramService {
     }
 
     /// The compiled language component for `language`: compiled once from the
-    /// bytes handed over, else from `<languages_dir>/<language>.wasm`.
+    /// bytes handed over, else from `<languages_dir>/<language>.wasm` or the
+    /// executable-relative `<exe_dir>/../share/pie/languages/<language>.wasm`.
     async fn language_component(&mut self, language: Language) -> Result<Component> {
         if let Some(component) = self.languages.get(&language) {
             return Ok(component.clone());
@@ -249,17 +259,10 @@ impl ProgramService {
                 ),
             }
         }
-        let path = self.languages_dir.join(language.component_file());
-        let binary = match self.language_binaries.remove(&language) {
-            Some(binary) => binary,
+        let (binary, origin) = match self.language_binaries.remove(&language) {
+            Some(binary) => (binary, format!("<in-memory {language}>")),
             #[cfg(not(target_arch = "wasm32"))]
-            None => tokio::fs::read(&path).await.map_err(|e| {
-                anyhow!(
-                    "no {language} language component at {}: {e}; `pie language install \
-                     pie-language-{language}.tar.gz` puts one there",
-                    path.display()
-                )
-            })?,
+            None => read_language_file(self.languages_dir.as_deref(), language).await?,
             #[cfg(target_arch = "wasm32")]
             None => anyhow::bail!(
                 "no {language} language component: this host reads no files, so the page \
@@ -268,12 +271,7 @@ impl ProgramService {
         };
         let component = compile_wasm_component(&self.wasm_engine, binary)
             .await
-            .with_context(|| {
-                format!(
-                    "compiling the {language} language component {}",
-                    path.display()
-                )
-            })?;
+            .with_context(|| format!("compiling the {language} language component {origin}"))?;
         self.languages.insert(language, component.clone());
         Ok(component)
     }
@@ -434,6 +432,61 @@ impl ServiceHandler for ProgramService {
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn exe_language_dirs() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    if let Some(prefix) = exe_dir.parent() {
+        dirs.push(prefix.join("share").join("pie").join("languages"));
+    }
+    dirs.push(exe_dir.join("languages"));
+    dirs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_language_file(
+    languages_dir: Option<&std::path::Path>,
+    language: Language,
+) -> Result<(Vec<u8>, String)> {
+    let file = language.component_file();
+    if let Some(dir) = languages_dir {
+        let path = dir.join(file);
+        let bytes = tokio::fs::read(&path).await.map_err(|e| {
+            anyhow!(
+                "no {language} language component at {} (`[runtime] languages_dir`): {e}",
+                path.display()
+            )
+        })?;
+        return Ok((bytes, path.display().to_string()));
+    }
+    let candidates: Vec<PathBuf> = exe_language_dirs()
+        .into_iter()
+        .map(|d| d.join(&file))
+        .collect();
+    for path in &candidates {
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            return Ok((bytes, path.display().to_string()));
+        }
+    }
+    let searched = if candidates.is_empty() {
+        "<exe_dir>/../share/pie/languages".to_string()
+    } else {
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    anyhow::bail!(
+        "no {language} language component found (searched {searched}); place `{file}` there or set `[runtime] languages_dir` in config.toml"
+    )
 }
 
 /// A component serialized by `precompile_component`, loaded through

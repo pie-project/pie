@@ -70,19 +70,21 @@ impl BlobStore {
         Ok(Self { dir, max_bytes })
     }
 
-    /// Opens the default `$PIE_HOME/cache/blobs` store (falling back to
-    /// `$HOME/.pie/cache/blobs`), bounded to [`DEFAULT_MAX_BYTES`] (or
-    /// `PIE_BLOB_CACHE_MAX_BYTES` if set).
+    /// Opens the default `<os_cache>/pie/blobs` store, bounded to [`DEFAULT_MAX_BYTES`].
     pub fn default_home() -> Result<Self, Error> {
-        let home = std::env::var_os("PIE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pie")))
-            .unwrap_or_else(|| PathBuf::from(".pie"));
-        let max_bytes = std::env::var("PIE_BLOB_CACHE_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_MAX_BYTES);
-        Self::open(home.join("cache").join("blobs"), max_bytes)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cache_root = dirs::cache_dir()
+                .map(|d| d.join("pie"))
+                .unwrap_or_else(|| std::env::temp_dir().join("pie"));
+            Self::open(cache_root.join("blobs"), DEFAULT_MAX_BYTES)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(Error::Checkpoint(
+                "blob disk cache is unavailable on wasm32".into(),
+            ))
+        }
     }
 
     /// Backing directory path.

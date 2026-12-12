@@ -1,0 +1,70 @@
+[package]
+name = "pie-worker"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Cluster model worker daemon (`pie-worker`): serves a model replica or distributed `--rendezvous` / `--join` TP/PP/EP mesh connected to `pie-controller` and `pie-gateway`."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[[bin]]
+name = "pie-worker"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["backend-cuda", "server/cuda"]
+rocm = ["backend-cuda", "server/rocm"]
+backend-cuda = ["server/backend-cuda"]
+metal = ["server/metal"]
+vulkan = ["server/vulkan"]
+wgpu = ["server/wgpu"]
+xla = ["server/xla"]
+cerebras = ["server/cerebras"]
+profile-fire = ["server/profile-fire"]
+test-slot-fill = ["server/test-slot-fill"]
+fault-injection = ["server/fault-injection"]
+nixl = ["server/nixl"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+daemon = { path = "../../crates/daemon" }
+fabric = { path = "../../crates/fabric", features = ["client", "links"] }
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+serde = { version = "1.0", features = ["derive"] }
+server = { path = "../../crates/server" }
+shard = { path = "../../crates/shard" }
+tokio = { version = "1.53", features = ["full"] }
+toml = "1.1"
+tracing = "0.1"
+
+[dev-dependencies]
+backend-cpu = { path = "../../crates/backend-cpu" }
+checkpoint = { path = "../../crates/checkpoint" }
+client = { package = "pie-client", path = "../../crates/client" }
+comm = { path = "../../crates/comm" }
+controller = { path = "../../crates/controller" }
+engine = { path = "../../crates/engine" }
+gateway = { path = "../../crates/gateway" }
+poem = { package = "pie-poem", path = "../../crates/poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
+poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
+pool = { path = "../../crates/pool" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+runtime = { path = "../../crates/runtime" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
+serde_json = "1.0"
+state = { path = "../../crates/state" }
+tempfile = "3"
+tokenizer = { path = "../../crates/tokenizer" }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+transport = { path = "../../crates/transport", features = ["tcp"] }
+ztensor = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

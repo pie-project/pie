@@ -167,8 +167,8 @@ impl fmt::Display for Mismatch {
 #[must_use]
 pub fn rebuild(source: Option<&str>) -> String {
     match source {
-        Some(source) => format!("pie model import --force {source}"),
-        None => "pie model import --force <this deployment's checkpoint>".to_string(),
+        Some(source) => format!("ztensor import --force {source}"),
+        None => "ztensor import --force <this deployment's checkpoint>".to_string(),
     }
 }
 

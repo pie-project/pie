@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Handles on a real engine: resume, fork, eviction, quota, every SDK.
 
-    PIE_HOME=/tmp/pie-test python3 tests/handles/e2e.py --log /tmp/e.log \\
+    python3 tests/handles/e2e.py --config ./config.toml --model ./qwen35.zt --log /tmp/e.log \\
         --ctx 512 --budget-device <weights + fires + 176MiB>
 
-Build first: `pie` for the engine, `working-set-handles` for wasm32-wasip3 in
+Build first: `pie-server` for the engine, `working-set-handles` for wasm32-wasip3 in
 inferlets/, and `--example handles` of pie-client for t_clients. A token here is drawn by position, so a turn split across
 processes must draw exactly what one process does. A working set on the device
 takes its kv pages, an rs list slot and its fixed record from one pool: on
@@ -24,17 +24,20 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages/python/client/src"))
 from pie_client import PieClient
 from pie_client.client import HandleError
-PIE = Path(os.environ.get("PIE_BIN", ROOT / "target/release/pie"))
-HOME = Path(os.environ["PIE_HOME"])  # a home of its own: `pie config init`, then
-                                     # `pie model import`; languages/ for t_script
+PIE_SERVER = Path(os.environ.get("PIE_SERVER_BIN", ROOT / "target/release/pie-server"))
 EX = ROOT / "inferlets/target/wasm32-wasip3/release"
 a = argparse.ArgumentParser()
-a.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
+a.add_argument("--config", required=True)
+a.add_argument("--model", required=True)
+a.add_argument("--snapshot-dir", default="")
 a.add_argument("--ctx", type=int, default=0)
 a.add_argument("--budget-device", default=""); a.add_argument("--log", required=True)
 a.add_argument("--only", default=""); a.add_argument("--policy", default="")
 a.add_argument("--host-budget", default="")
 args = a.parse_args()
+BASE_CFG = Path(args.config)
+SNAP_DIR = Path(args.snapshot_dir) if args.snapshot_dir else Path(args.log).with_suffix(".snapshots")
+SNAP_DIR.mkdir(parents=True, exist_ok=True)
 if "t_snapshot_budget" in args.only.split(",") and args.only != "t_snapshot_budget":
     a.error("t_snapshot_budget must run alone under its tiny budget")
 PROMPT = list(range(1000, 1060))
@@ -305,7 +308,7 @@ async def t_snapshot_bytes(c, prog, whole):
                                   checkpoint=checkpoint)).result()
 
     def saved_bytes(snapshot):
-        root = next((HOME / "snapshots").glob(f"t*/s{snapshot.encode().hex()}"))
+        root = next(SNAP_DIR.glob(f"t*/s{snapshot.encode().hex()}"))
         manifest = json.loads((root / "manifest.json").read_text())
         if manifest.get("shards"):
             # The shards keep the bytes: each share's units, in the order kept.
@@ -542,8 +545,8 @@ def stop_server(srv):
 
 async def start_server(cfg, log_path):
     with open(log_path, "w") as log:
-        srv = subprocess.Popen([str(PIE), "--config", str(cfg), "serve"], stdout=log, stderr=subprocess.STDOUT,
-                               env=dict(os.environ, PIE_HOME=str(HOME), RUST_BACKTRACE="1"), start_new_session=True)
+        srv = subprocess.Popen([str(PIE_SERVER), "--config", str(cfg)], stdout=log, stderr=subprocess.STDOUT,
+                               env=dict(os.environ, RUST_BACKTRACE="1"), start_new_session=True)
     try:
         for _ in range(300):
             if srv.poll() is not None: raise RuntimeError(f"server exited; see {log_path}")
@@ -570,7 +573,7 @@ async def t_restart_snapshot(c, prog, srv, cfg):
     # What a crash leaves where the shards keep the bytes: a save's share
     # whose manifest never landed (owed), one that never landed itself, a
     # unit half written and a unit nothing links.
-    root = next((HOME / "snapshots").glob(f"t*/s{'restart/one'.encode().hex()}"))
+    root = next(SNAP_DIR.glob(f"t*/s{'restart/one'.encode().hex()}"))
     manifest = json.loads((root / "manifest.json").read_text())
     left = []
     if manifest.get("shards"):
@@ -602,16 +605,18 @@ async def main():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
     URI[0] = f"ws://127.0.0.1:{port}"
     cfg = Path(args.log).with_suffix(".toml")
-    t = (HOME / "config.toml").read_text()
+    t = BASE_CFG.read_text()
     t = re.sub(r'^source = "[^"]*"', f'source = "{args.model}"', t, flags=re.M)
     t = re.sub(r'^listen = "[^"]*"', f'listen = "127.0.0.1:{port}"', t, flags=re.M)
     if args.budget_device: t = t.replace('# budget_device         = "20GiB"', f'budget_device = "{args.budget_device}"')
     if args.host_budget: t = t.replace('# budget_host           = "32GiB"', f'budget_host = "{args.host_budget}"')
     if args.policy: t = t.replace('# worker_policy            = "default"', f'worker_policy = "{args.policy}"')
     if args.ctx: t = t.replace("# max_context     = 32768", f"max_context = {args.ctx}\n#")
+    snap_line = f'snapshot_dir = "{SNAP_DIR}"'
+    t = re.sub(r"^\[runtime\]$", f'[runtime]\n{snap_line}', t, count=1, flags=re.M) \
+        if re.search(r"^\[runtime\]$", t, flags=re.M) else t + f'\n[runtime]\n{snap_line}\n'
     if args.only == "t_snapshot_budget":
-        t = re.sub(r"^\[runtime\]$", '[runtime]\nsnapshot_budget = "4KiB"', t, count=1, flags=re.M) \
-            if re.search(r"^\[runtime\]$", t, flags=re.M) else t + '\n[runtime]\nsnapshot_budget = "4KiB"\n'
+        t = re.sub(r"^\[runtime\]$", '[runtime]\nsnapshot_budget = "4KiB"', t, count=1, flags=re.M)
     cfg.write_text(t)
     srv, c, prog = await start_server(cfg, args.log)
     try:

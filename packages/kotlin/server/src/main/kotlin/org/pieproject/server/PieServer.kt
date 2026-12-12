@@ -53,6 +53,8 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          * lets a chain of dependent passes run while the host readies the next.
          */
         @SerialName("frame_dispatch_depth") public var frameDispatchDepth: Int? = null
+        /** Optional derived-cache directory override (such as `File(context.cacheDir, "pie").path` on Android). */
+        @SerialName("cache_dir") public var cacheDir: String? = null
     }
 
     /**
@@ -74,20 +76,31 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         }
 
         /**
-         * Boots [model] (a `.vulkan.zt` from `pie model import`) with [languages]
-         * installed; [home] (such as `File(context.cacheDir, "pie")`) holds the
-         * inferlet cache. One server per process.
+         * Boots [model] (a `.vulkan.zt` from `ztensor import`) with [languages]
+         * installed; [cacheDir] (such as `File(context.cacheDir, "pie")` on Android)
+         * optionally overrides the OS derived-cache directory. One server per process.
          */
         public suspend fun start(
             model: File,
-            home: File,
+            cacheDir: File? = null,
             languages: List<Language> = emptyList(),
             configure: Configuration.() -> Unit = {},
         ): PieServer = withContext(Dispatchers.IO) {
-            home.mkdirs()
-            val config = json.encodeToString(Configuration.serializer(), Configuration().apply(configure))
-            val server = PieServer(NativeCore.start(model.path, config, home.path))
-            languages.forEach { server.install(it) }
+            val cfg = Configuration().apply {
+                if (cacheDir != null) {
+                    cacheDir.mkdirs()
+                    this.cacheDir = cacheDir.path
+                }
+                configure()
+            }
+            val config = json.encodeToString(Configuration.serializer(), cfg)
+            val server = PieServer(NativeCore.start(model.path, config))
+            try {
+                languages.forEach { server.install(it) }
+            } catch (t: Throwable) {
+                server.close()
+                throw t
+            }
             server
         }
     }

@@ -24,7 +24,7 @@ class ServerTest {
         val quickstart = File("../../../inferlets/quickstart-py/main.py")
         val server = PieServer.start(
             model = File(model),
-            home = Files.createTempDirectory("pie").toFile(),
+            cacheDir = Files.createTempDirectory("pie").toFile(),
             languages = listOf(PieServer.Language.python),
         )
         try {

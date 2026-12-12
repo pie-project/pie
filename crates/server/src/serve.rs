@@ -1,8 +1,6 @@
 mod banner;
 use banner::StartupBanner;
 
-use std::path::Path;
-
 use anyhow::{Context, Result};
 use fabric::control::{ControllerLink, STARTUP_DIAL_TIMEOUT, WorkerInfo};
 use ids::WorkerId;
@@ -95,16 +93,15 @@ impl WorkerHandle {
     }
 }
 
-/// Boots the worker `cfg` describes, keeping its files under `home`.
-pub async fn run(cfg: config::Config, home: &Path) -> Result<WorkerHandle> {
-    run_mesh(cfg, home, None).await
+/// Boots the worker `cfg` describes.
+pub async fn run(cfg: config::Config) -> Result<WorkerHandle> {
+    run_mesh(cfg, None).await
 }
 
 /// Boots the worker `cfg` describes over an optional pre-collected
 /// [`crate::rendezvous::RendezvousMesh`].
 pub async fn run_mesh(
     mut cfg: config::Config,
-    home: &Path,
     mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<WorkerHandle> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -115,7 +112,7 @@ pub async fn run_mesh(
         cfg.cluster.ep_group = Some(ep);
     }
 
-    let (model, mut booted, kv_agent) = boot_decode(&cfg, home, mesh).await?;
+    let (model, mut booted, kv_agent) = boot_decode(&cfg, mesh).await?;
     let controller = ControllerLink::dial_with_retry(&cfg.cluster.controller, STARTUP_DIAL_TIMEOUT)
         .await
         .with_context(|| format!("dialing controller at {}", cfg.cluster.controller))?;
@@ -161,12 +158,10 @@ pub async fn run_mesh(
 /// before the runtime does.
 async fn boot_decode(
     user_cfg: &config::Config,
-    home: &Path,
     mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<(String, Embedded, Option<kv::KvAgent>)> {
     let mut loaded = Embedded::load_with_mesh(
         user_cfg,
-        home,
         Engine::Configured,
         crate::translate::builtins(),
         mesh,

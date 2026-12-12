@@ -171,6 +171,51 @@ pub fn assert_tp_logits_within_bounds(
     assert_tp_metrics_within_bounds(label, tp, matches, reference.len(), min_argmax, baseline)
 }
 
+pub use profile::id_of as profile_id_of;
+
+/// Probes the local device for `engine` and renders its resolved device profile
+/// TOML (`# <device>\n...`), matching `pie-tune profile dump <engine>` in-process.
+#[must_use]
+pub fn probe_device_profile(
+    engine: &str,
+    profiles_dir: Option<&std::path::Path>,
+) -> Option<(String, String)> {
+    match engine {
+        #[cfg(feature = "backend-cuda")]
+        "cuda" | "rocm" => {
+            let (device, facts) = backend_cuda::chip::probe(0)?;
+            let (prof, _report) = backend_cuda::chip::resolve(&device, &facts, profiles_dir);
+            Some((
+                device.clone(),
+                format!("# {device}\n{}", profile::render::dump(&prof)),
+            ))
+        }
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        "metal" => {
+            let (device, facts) = backend_metal::chip::probe()?;
+            let (prof, _report) = backend_metal::chip::resolve(&device, &facts, profiles_dir);
+            Some((
+                device.clone(),
+                format!("# {device}\n{}", profile::render::dump(&prof)),
+            ))
+        }
+        #[cfg(feature = "vulkan")]
+        "vulkan" => {
+            let (device, facts) = backend_vulkan::chip::probe()?;
+            let (prof, _report) =
+                backend_vulkan::chip::resolve_facts(&device, &facts, profiles_dir);
+            Some((
+                device.clone(),
+                format!("# {device}\n{}", profile::render::dump(&prof)),
+            ))
+        }
+        _ => {
+            let _ = profiles_dir;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

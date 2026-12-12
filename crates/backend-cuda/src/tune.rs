@@ -28,22 +28,20 @@ fn user_file(profiles: Option<&Path>, device: &str) -> Option<String> {
     Some(crate::chip::registry().prune(&text).0)
 }
 
-/// `pie tune cuda --rates`: GPU 0's roofline constants measured at
+/// `pie-tune cuda --rates`: GPU 0's roofline constants measured at
 /// `engine::rates`' shapes ([`crate::rates::measure`]), keyed and saved over
 /// the user's file as a load saves what it measures
 /// (`engine::rates::saved_text`).
 pub fn rates(
     profiles: Option<&Path>,
+    cache: Option<&Path>,
     say: &mut dyn FnMut(&str),
 ) -> Result<engine::rates::Rated, String> {
     let began = Instant::now();
     let (name, facts) = crate::chip::probe(0).ok_or("no CUDA device answers")?;
     let (base, report) = crate::chip::resolve(&name, &facts, profiles);
     say(&format!("{name}: starting from {}", report.used));
-    let cache = profiles
-        .and_then(Path::parent)
-        .map(|home| home.join("cache"));
-    let measured = crate::rates::measure(0, &base, cache.as_deref())?;
+    let measured = crate::rates::measure(0, &base, cache)?;
     let r = crate::stored::Keys::of(0, &name).stamp(measured.rates);
     let curve = |c: &Option<Vec<(u32, f64)>>| {
         c.iter()

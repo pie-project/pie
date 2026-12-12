@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The activation rung by demand (SPEC decision 6).
 
-    PIE_HOME=/tmp/pie-test python3 tests/handles/rung.py --log /tmp/r.log
+    python3 tests/handles/rung.py --config ./config.toml --model ./qwen35.zt --log /tmp/r.log
 
 At rest the pool sits at its smallest rung: the room the larger rungs'
 activation would take is the cache's. A long prompt asks for the rung its
@@ -17,11 +17,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages/python/client/src"))
 from pie_client import PieClient
-PIE = Path(os.environ.get("PIE_BIN", ROOT / "target/release/pie"))
-HOME = Path(os.environ["PIE_HOME"])
+PIE_SERVER = Path(os.environ.get("PIE_SERVER_BIN", ROOT / "target/release/pie-server"))
 EX = ROOT / "inferlets/target/wasm32-wasip3/release"
 a = argparse.ArgumentParser()
-a.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
+a.add_argument("--config", required=True)
+a.add_argument("--model", required=True)
 a.add_argument("--log", required=True)
 a.add_argument("--budget-device", default="", help="[engine.memory] budget_device: weights and fires come off it before kv")
 a.add_argument("--len", type=int, default=3000)
@@ -71,16 +71,16 @@ def lowered_to(rung):
 async def main():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
     cfg = Path(args.log).with_suffix(".toml")
-    t = (HOME / "config.toml").read_text()
+    t = Path(args.config).read_text()
     t = re.sub(r'^source = "[^"]*"', f'source = "{args.model}"', t, flags=re.M)
     t = re.sub(r'^listen = "[^"]*"', f'listen = "127.0.0.1:{port}"', t, flags=re.M)
     if args.ctx: t = t.replace("# max_context     = 32768", f"max_context = {args.ctx}\n#")
     if args.budget_device: t = t.replace('# budget_device         = "20GiB"', f'budget_device = "{args.budget_device}"')
     cfg.write_text(t)
     log = open(args.log, "w")
-    env = dict(os.environ, PIE_HOME=str(HOME),
+    env = dict(os.environ,
                RUST_LOG=os.environ.get("RUST_LOG", "info,runtime::store::shared=debug"))
-    srv = subprocess.Popen([str(PIE), "--config", str(cfg), "serve"], stdout=log, stderr=subprocess.STDOUT,
+    srv = subprocess.Popen([str(PIE_SERVER), "--config", str(cfg)], stdout=log, stderr=subprocess.STDOUT,
                            env=env, start_new_session=True)
     try:
         c = None

@@ -64,10 +64,14 @@ TIERS = {
     "tune": 5,
     # Tier 6: top-level pure binary crates (no library reverse-edges permitted)
     "pie": 6,
+    "pie-server": 6,
+    "pie-worker": 6,
     "pie-controller": 6,
     "pie-gateway": 6,
     "pie-pool": 6,
-    "pie-dev": 6,
+    "ztensor-cli": 6,
+    "pie-tune": 6,
+    "pie-doctor": 6,
     "pie-wafer": 6,
 }
 
@@ -214,16 +218,32 @@ def check_tiers_and_seams(graph, pkgs):
             "tune",
         }
     )
-    for daemon_bin in ("pie-controller", "pie-gateway", "pie-pool"):
+    for daemon_bin in ("pie", "pie-controller", "pie-gateway", "pie-pool"):
         if daemon_bin in graph:
             deps = reachable(graph, daemon_bin)
-            forbidden = daemon_forbidden | (
-                {"engine", "pool"} if daemon_bin != "pie-pool" else set()
-            )
+            if daemon_bin == "pie":
+                extra = {"engine", "pool", "controller", "gateway", "fabric"}
+            elif daemon_bin != "pie-pool":
+                extra = {"engine", "pool"}
+            else:
+                extra = set()
+            forbidden = daemon_forbidden | extra
             for bad in sorted(deps & forbidden):
                 problems.append(
                     f"clean-seam violation: `{daemon_bin}` transitively depends on `{bad}`"
                 )
+
+    if "ztensor-cli" in graph:
+        zt_deps = reachable(graph, "ztensor-cli")
+        zt_forbidden = (
+            backend_crates
+            | kernel_crates
+            | {"server", "tune", "controller", "gateway", "pool"}
+        )
+        for bad in sorted(zt_deps & zt_forbidden):
+            problems.append(
+                f"clean-seam violation: `ztensor-cli` transitively depends on `{bad}`"
+            )
 
     return problems
 

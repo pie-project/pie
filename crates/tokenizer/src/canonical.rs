@@ -340,7 +340,7 @@ impl Tokenizer {
         ensure!(
             descriptor.version == VERSION,
             "this artifact's tokenizer is {:?}, and this build reads {VERSION}; \
-             regenerate it with `pie model import --force`",
+             regenerate it with `ztensor import --force`",
             descriptor.version
         );
 
@@ -430,7 +430,9 @@ fn rebuild_pipeline(
             unk_id,
         } => {
             let raw = scores.context(
-                "this artifact's tokenizer is a Unigram and carries no                  `tokenizer/unigram_scores` object; re-import it with                  `pie model import --force`",
+                "this artifact's tokenizer is a Unigram and carries no \
+                 `tokenizer/unigram_scores` object; re-import it with \
+                 `ztensor import --force`",
             )?;
             ensure!(
                 raw.len() == vocab.len() * 4,

@@ -4,421 +4,437 @@
 
 pub mod args;
 pub mod paths;
+#[cfg(feature = "process")]
 pub mod stop;
+pub mod ui;
 
-use std::future::Future;
-use std::net::SocketAddr;
-use std::process::ExitCode;
-use std::time::{Duration, Instant};
+pub use args::{GlobalArgs, config_path, read_config};
 
-use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+#[cfg(feature = "process")]
+mod process {
+    use std::borrow::Borrow;
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::process::ExitCode;
+    use std::sync::Once;
+    use std::time::{Duration, Instant};
 
-pub use args::{GlobalArgs, Origin, config_path};
+    use anyhow::{Context, Result};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
-/// Who a process boots as: its name, version, `/metrics` address, and optional
-/// role-specific Prometheus metrics callback.
-pub struct BootSpec {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub default_metrics_listen: Option<&'static str>,
-    pub extra_metrics: Option<fn() -> String>,
-}
+    use crate::{GlobalArgs, read_config, stop};
 
-impl BootSpec {
-    #[must_use]
-    pub fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            version: "0.0.0",
-            default_metrics_listen: None,
-            extra_metrics: None,
+    /// Who a process boots as: its name, version, `/metrics` address, and optional
+    /// role-specific Prometheus metrics callback.
+    pub struct BootSpec {
+        pub name: &'static str,
+        pub version: &'static str,
+        pub default_metrics_listen: Option<&'static str>,
+        pub extra_metrics: Option<fn() -> String>,
+    }
+
+    impl BootSpec {
+        #[must_use]
+        pub fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                version: "0.0.0",
+                default_metrics_listen: None,
+                extra_metrics: None,
+            }
+        }
+
+        #[must_use]
+        pub fn version(mut self, version: &'static str) -> Self {
+            self.version = version;
+            self
+        }
+
+        #[must_use]
+        pub fn extra_metrics(mut self, f: fn() -> String) -> Self {
+            self.extra_metrics = Some(f);
+            self
+        }
+
+        #[must_use]
+        pub fn default_metrics_listen(mut self, addr: &'static str) -> Self {
+            self.default_metrics_listen = Some(addr);
+            self
         }
     }
 
-    #[must_use]
-    pub fn version(mut self, version: &'static str) -> Self {
-        self.version = version;
-        self
+    pub struct Ctx {
+        config: String,
+        /// Explicit config file, read again on SIGHUP (when provided).
+        path: Option<std::path::PathBuf>,
+        name: &'static str,
     }
 
-    #[must_use]
-    pub fn extra_metrics(mut self, f: fn() -> String) -> Self {
-        self.extra_metrics = Some(f);
-        self
-    }
+    impl Ctx {
+        #[must_use]
+        pub fn config_str(&self) -> &str {
+            &self.config
+        }
 
-    #[must_use]
-    pub fn default_metrics_listen(mut self, addr: &'static str) -> Self {
-        self.default_metrics_listen = Some(addr);
-        self
-    }
-}
+        /// The explicit config file the role read, if any.
+        #[must_use]
+        pub fn config_path(&self) -> Option<&std::path::Path> {
+            self.path.as_deref()
+        }
 
-pub struct Ctx {
-    config: String,
-    /// Explicit config file, read again on SIGHUP (when provided).
-    path: Option<std::path::PathBuf>,
-    name: &'static str,
-}
-
-impl Ctx {
-    #[must_use]
-    pub fn config_str(&self) -> &str {
-        &self.config
-    }
-
-    /// The explicit config file the role read, if any.
-    #[must_use]
-    pub fn config_path(&self) -> Option<&std::path::Path> {
-        self.path.as_deref()
-    }
-
-    /// Calls `reload` with the config file read anew on every SIGHUP, for
-    /// as long as the process runs (no-op if booted purely from CLI flags).
-    pub fn on_hangup<F, Fut>(&self, reload: F)
-    where
-        F: Fn(String) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send,
-    {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        #[cfg(unix)]
+        /// Calls `reload` with the config file read anew on every SIGHUP, for
+        /// as long as the process runs (no-op if booted purely from CLI flags).
+        pub fn on_hangup<F, Fut>(&self, reload: F)
+        where
+            F: Fn(String) -> Fut + Send + 'static,
+            Fut: Future<Output = ()> + Send,
         {
-            use tokio::signal::unix::{SignalKind, signal};
-            let name = self.name;
-            let mut hangups = match signal(SignalKind::hangup()) {
-                Ok(hangups) => hangups,
-                Err(e) => {
-                    tracing::error!("install SIGHUP handler: {e}");
-                    return;
-                }
+            let Some(path) = self.path.clone() else {
+                return;
             };
-            tokio::spawn(async move {
-                while hangups.recv().await.is_some() {
-                    tracing::info!(path = %path.display(), "{name}: SIGHUP, reading the config again");
-                    match std::fs::read_to_string(&path) {
-                        Ok(config) => reload(config).await,
-                        Err(e) => tracing::error!(path = %path.display(), "{name}: SIGHUP: {e}"),
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let name = self.name;
+                let mut hangups = match signal(SignalKind::hangup()) {
+                    Ok(hangups) => hangups,
+                    Err(e) => {
+                        tracing::error!("install SIGHUP handler: {e}");
+                        return;
+                    }
+                };
+                tokio::spawn(async move {
+                    while hangups.recv().await.is_some() {
+                        tracing::info!(path = %path.display(), "{name}: SIGHUP, reading the config again");
+                        match std::fs::read_to_string(&path) {
+                            Ok(config) => reload(config).await,
+                            Err(e) => {
+                                tracing::error!(path = %path.display(), "{name}: SIGHUP: {e}")
+                            }
+                        }
+                    }
+                });
+            }
+            #[cfg(not(unix))]
+            let _ = (path, reload);
+        }
+
+        pub async fn run_until_signal(self, shutdown: impl Future<Output = ()>) -> ExitCode {
+            wait_for_signal().await;
+            tracing::info!("{}: shutdown signal received, draining", self.name);
+            shutdown.await;
+            tracing::info!("{}: stopped cleanly", self.name);
+            ExitCode::SUCCESS
+        }
+
+        /// Runs until either an OS shutdown signal arrives (clean exit 0) or a fatal
+        /// shard fault fires (flushes client error frames within `grace` and exits
+        /// non-zero so a supervisor warm-restarts the replica, Rev 7 §3.4.3).
+        pub async fn run_until_signal_or_fault(
+            self,
+            mut fault_rx: tokio::sync::oneshot::Receiver<String>,
+            grace: Duration,
+            on_signal: impl Future<Output = ()>,
+            on_fault: impl Future<Output = ()>,
+        ) -> ExitCode {
+            tokio::select! {
+                () = wait_for_signal() => {
+                    tracing::info!("{}: shutdown signal received, draining", self.name);
+                    tokio::select! {
+                        () = on_signal => {
+                            tracing::info!("{}: stopped cleanly", self.name);
+                            ExitCode::SUCCESS
+                        }
+                        Ok(reason) = &mut fault_rx => {
+                            stop::exit_after_fatal_fault(self.name, &reason, grace, async {}).await
+                        }
                     }
                 }
-            });
-        }
-        #[cfg(not(unix))]
-        let _ = (path, reload);
-    }
-
-    pub async fn run_until_signal(self, shutdown: impl Future<Output = ()>) -> ExitCode {
-        wait_for_signal().await;
-        tracing::info!("{}: shutdown signal received, draining", self.name);
-        shutdown.await;
-        tracing::info!("{}: stopped cleanly", self.name);
-        ExitCode::SUCCESS
-    }
-
-    /// Runs until either an OS shutdown signal arrives (clean exit 0) or a fatal
-    /// shard fault fires (flushes client error frames within `grace` and exits
-    /// non-zero so a supervisor warm-restarts the replica, Rev 7 §3.4.3).
-    pub async fn run_until_signal_or_fault(
-        self,
-        mut fault_rx: tokio::sync::oneshot::Receiver<String>,
-        grace: Duration,
-        on_signal: impl Future<Output = ()>,
-        on_fault: impl Future<Output = ()>,
-    ) -> ExitCode {
-        tokio::select! {
-            () = wait_for_signal() => {
-                tracing::info!("{}: shutdown signal received, draining", self.name);
-                on_signal.await;
-                tracing::info!("{}: stopped cleanly", self.name);
-                ExitCode::SUCCESS
-            }
-            res = &mut fault_rx => {
-                let reason = res.unwrap_or_else(|_| "fatal shard fault".into());
-                stop::exit_after_fatal_fault(self.name, &reason, grace, on_fault).await
-            }
-        }
-    }
-}
-
-/// Initializes tracing and the panic hook for a one-shot CLI subcommand or daemon.
-pub fn init_observability(log_level: &str) {
-    init_tracing(log_level);
-    install_panic_hook();
-}
-
-pub fn init(spec: BootSpec, global: GlobalArgs) -> Result<Ctx> {
-    init_observability(&global.log_level);
-
-    let (config, path) = read_config(&global)?;
-
-    let metrics_addr: Option<SocketAddr> = match global
-        .metrics_listen
-        .as_deref()
-        .or(spec.default_metrics_listen)
-    {
-        Some(s) => Some(
-            s.parse()
-                .with_context(|| format!("parsing metrics address {s:?}"))?,
-        ),
-        None => None,
-    };
-
-    if let Some(addr) = metrics_addr {
-        spawn_metrics(
-            addr,
-            Instant::now(),
-            spec.name,
-            spec.version,
-            spec.extra_metrics,
-        )?;
-    }
-
-    banner(spec.name, spec.version, metrics_addr);
-
-    Ok(Ctx {
-        config,
-        path,
-        name: spec.name,
-    })
-}
-
-/// Reads an explicitly named config file (`--config` or `$PIE_CONFIG`), or
-/// returns empty text when booting purely from CLI flags.
-fn read_config(global: &GlobalArgs) -> Result<(String, Option<std::path::PathBuf>)> {
-    let Some((path, origin)) = config_path(global) else {
-        return Ok((String::new(), None));
-    };
-    let text = std::fs::read_to_string(&path).with_context(|| match origin {
-        Origin::Flag => format!("reading --config {}", path.display()),
-        Origin::Env => format!("reading $PIE_CONFIG {}", path.display()),
-    })?;
-    Ok((text, Some(path)))
-}
-
-const QUIET: [(&str, tracing_subscriber::filter::LevelFilter); 2] = [
-    ("naga", tracing_subscriber::filter::LevelFilter::WARN),
-    ("tarpc", tracing_subscriber::filter::LevelFilter::INFO),
-];
-
-/// The tracing filter for `level`: `RUST_LOG` when it is set, as it says;
-/// otherwise `level` with [`QUIET`]'s targets held down.
-#[must_use]
-pub fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(quieted(level)))
-}
-
-fn quieted(filter: &str) -> String {
-    use tracing_subscriber::filter::LevelFilter;
-
-    let directives: Vec<&str> = filter
-        .split(',')
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .collect();
-    let target_of = |directive: &str| -> Option<String> {
-        let head = directive.split(['[', '=']).next().unwrap_or("");
-        let names_a_target = directive.contains('=') || directive.contains('[');
-        (names_a_target || head.parse::<LevelFilter>().is_err()).then(|| head.trim().to_owned())
-    };
-    let base = directives
-        .iter()
-        .rev()
-        .filter(|d| target_of(d).is_none())
-        .find_map(|d| d.parse::<LevelFilter>().ok())
-        .unwrap_or(LevelFilter::OFF);
-    let named = |target: &str| {
-        directives.iter().filter_map(|d| target_of(d)).any(|t| {
-            t == target
-                || t.starts_with(&format!("{target}::"))
-                || target.starts_with(&format!("{t}::"))
-        })
-    };
-    QUIET
-        .iter()
-        .filter(|(target, at)| *at < base && !named(target))
-        .fold(filter.to_owned(), |filter, (target, at)| {
-            format!("{filter},{target}={}", at.to_string().to_lowercase())
-        })
-}
-
-fn init_tracing(log_level: &str) {
-    let filter = log_filter(log_level);
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
-}
-
-fn spawn_metrics(
-    addr: SocketAddr,
-    start: Instant,
-    component: &'static str,
-    version: &'static str,
-    extra: Option<fn() -> String>,
-) -> Result<()> {
-    let std_listener =
-        std::net::TcpListener::bind(addr).with_context(|| format!("bind /metrics on {addr}"))?;
-    std_listener
-        .set_nonblocking(true)
-        .context("set /metrics listener non-blocking")?;
-    let listener = TcpListener::from_std(std_listener).context("adopt /metrics listener")?;
-    tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((sock, _)) => {
-                    tokio::spawn(handle_scrape(sock, start, component, version, extra));
+                res = &mut fault_rx => {
+                    let reason = res.unwrap_or_else(|_| "fatal shard fault".into());
+                    stop::exit_after_fatal_fault(self.name, &reason, grace, on_fault).await
                 }
-                Err(e) => tracing::warn!("/metrics accept error: {e}"),
             }
         }
-    });
-    Ok(())
-}
+    }
 
-async fn handle_scrape(
-    mut sock: TcpStream,
-    start: Instant,
-    component: &str,
-    version: &str,
-    extra: Option<fn() -> String>,
-) {
-    let mut buf = [0u8; 1024];
-    let n = sock.read(&mut buf).await.unwrap_or(0);
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let resp = if req.starts_with("GET /metrics") {
-        let body = render(start, component, version, extra);
+    /// Initializes tracing and the panic hook for a one-shot CLI subcommand or daemon.
+    pub fn init_observability(log_level: &str) {
+        init_tracing(log_level);
+        install_panic_hook();
+    }
+
+    pub fn init(spec: BootSpec, global: impl Borrow<GlobalArgs>) -> Result<Ctx> {
+        let global = global.borrow();
+        init_observability(&global.log_level);
+
+        let (config, path) = read_config(global)?;
+
+        let metrics_addr: Option<SocketAddr> = match global
+            .metrics_listen
+            .as_deref()
+            .or(spec.default_metrics_listen)
+        {
+            Some(s) => Some(
+                s.parse()
+                    .with_context(|| format!("parsing metrics address {s:?}"))?,
+            ),
+            None => None,
+        };
+
+        if let Some(addr) = metrics_addr {
+            spawn_metrics(
+                addr,
+                Instant::now(),
+                spec.name,
+                spec.version,
+                spec.extra_metrics,
+            )?;
+        }
+
+        banner(spec.name, spec.version, metrics_addr);
+
+        Ok(Ctx {
+            config,
+            path,
+            name: spec.name,
+        })
+    }
+
+    const QUIET: [(&str, tracing_subscriber::filter::LevelFilter); 2] = [
+        ("naga", tracing_subscriber::filter::LevelFilter::WARN),
+        ("tarpc", tracing_subscriber::filter::LevelFilter::INFO),
+    ];
+
+    /// The tracing filter for `level`: `RUST_LOG` when it is set, as it says;
+    /// otherwise `level` with [`QUIET`]'s targets held down.
+    #[must_use]
+    pub fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(quieted(level)))
+    }
+
+    fn quieted(filter: &str) -> String {
+        use tracing_subscriber::filter::LevelFilter;
+
+        let directives: Vec<&str> = filter
+            .split(',')
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .collect();
+        let target_of = |directive: &str| -> Option<String> {
+            let head = directive.split(['[', '=']).next().unwrap_or("");
+            let names_a_target = directive.contains('=') || directive.contains('[');
+            (names_a_target || head.parse::<LevelFilter>().is_err()).then(|| head.trim().to_owned())
+        };
+        let base = directives
+            .iter()
+            .rev()
+            .filter(|d| target_of(d).is_none())
+            .find_map(|d| d.parse::<LevelFilter>().ok())
+            .unwrap_or(LevelFilter::OFF);
+        let named = |target: &str| {
+            directives.iter().filter_map(|d| target_of(d)).any(|t| {
+                t == target
+                    || t.starts_with(&format!("{target}::"))
+                    || target.starts_with(&format!("{t}::"))
+            })
+        };
+        QUIET
+            .iter()
+            .filter(|(target, at)| *at < base && !named(target))
+            .fold(filter.to_owned(), |filter, (target, at)| {
+                format!("{filter},{target}={}", at.to_string().to_lowercase())
+            })
+    }
+
+    fn init_tracing(log_level: &str) {
+        let filter = log_filter(log_level);
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
+
+    fn spawn_metrics(
+        addr: SocketAddr,
+        start: Instant,
+        component: &'static str,
+        version: &'static str,
+        extra: Option<fn() -> String>,
+    ) -> Result<()> {
+        let std_listener = std::net::TcpListener::bind(addr)
+            .with_context(|| format!("bind /metrics on {addr}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .context("set /metrics listener non-blocking")?;
+        let listener = TcpListener::from_std(std_listener).context("adopt /metrics listener")?;
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((sock, _)) => {
+                        tokio::spawn(handle_scrape(sock, start, component, version, extra));
+                    }
+                    Err(e) => tracing::warn!("/metrics accept error: {e}"),
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn handle_scrape(
+        mut sock: TcpStream,
+        start: Instant,
+        component: &str,
+        version: &str,
+        extra: Option<fn() -> String>,
+    ) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("GET /metrics") {
+                let body = render(start, component, version, extra);
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+    }
+
+    fn render(
+        start: Instant,
+        component: &str,
+        version: &str,
+        extra: Option<fn() -> String>,
+    ) -> String {
+        let uptime = start.elapsed().as_secs_f64();
+        let tail = extra.map_or_else(String::new, |f| f());
         format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-    } else {
-        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
-    };
-    let _ = sock.write_all(resp.as_bytes()).await;
-}
-
-fn render(start: Instant, component: &str, version: &str, extra: Option<fn() -> String>) -> String {
-    let uptime = start.elapsed().as_secs_f64();
-    let tail = extra.map_or_else(String::new, |f| f());
-    format!(
-        "# HELP pie_build_info Build/identity info (always 1).\n\
+            "# HELP pie_build_info Build/identity info (always 1).\n\
          # TYPE pie_build_info gauge\n\
          pie_build_info{{component=\"{component}\",version=\"{version}\"}} 1\n\
          # HELP pie_uptime_seconds Seconds since process start.\n\
          # TYPE pie_uptime_seconds gauge\n\
          pie_uptime_seconds {uptime}\n{tail}"
-    )
-}
+        )
+    }
 
-fn install_panic_hook() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("panic: {info}");
-        default(info);
-    }));
-}
+    fn install_panic_hook() {
+        static HOOK_ONCE: Once = Once::new();
+        HOOK_ONCE.call_once(|| {
+            let default = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                tracing::error!("panic: {info}");
+                default(info);
+            }));
+        });
+    }
 
-fn banner(name: &str, version: &str, metrics: Option<SocketAddr>) {
-    if name == "pie" {
-        eprintln!("pie {version}");
-    } else {
+    fn banner(name: &str, version: &str, metrics: Option<SocketAddr>) {
         eprintln!("pie-{name} {version}");
-    }
-    if let Some(addr) = metrics {
-        tracing::info!("/metrics serving on http://{addr}/metrics");
-    }
-}
-
-async fn wait_for_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint = match signal(SignalKind::interrupt()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("install SIGINT handler: {e}");
-                return;
-            }
-        };
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("install SIGTERM handler: {e}");
-                return;
-            }
-        };
-        tokio::select! {
-            _ = sigint.recv() => tracing::info!("received SIGINT"),
-            _ = sigterm.recv() => tracing::info!("received SIGTERM"),
+        if let Some(addr) = metrics {
+            tracing::info!("/metrics serving on http://{addr}/metrics");
         }
     }
-    #[cfg(not(unix))]
-    {
-        #[cfg(windows)]
-        let ctrl_break = async {
-            match tokio::signal::windows::ctrl_break() {
-                Ok(mut s) => {
-                    s.recv().await;
+
+    async fn wait_for_signal() {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let recv_int = async {
+                match sigint.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending().await,
                 }
-                Err(_) => std::future::pending().await,
+            };
+            let recv_term = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = recv_int => tracing::info!("received SIGINT"),
+                () = recv_term => tracing::info!("received SIGTERM"),
             }
-        };
-        #[cfg(not(windows))]
-        let ctrl_break = std::future::pending::<()>();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => tracing::info!("received Ctrl-C"),
-            () = ctrl_break => tracing::info!("received Ctrl-Break"),
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            let ctrl_break = async {
+                match tokio::signal::windows::ctrl_break() {
+                    Ok(mut s) => {
+                        s.recv().await;
+                    }
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            #[cfg(not(windows))]
+            let ctrl_break = std::future::pending::<()>();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => tracing::info!("received Ctrl-C"),
+                () = ctrl_break => tracing::info!("received Ctrl-Break"),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn boot_spec_builder_sets_name_version_and_default_metrics() {
+            let bare = BootSpec::new("server");
+            assert_eq!(bare.name, "server");
+            assert!(bare.default_metrics_listen.is_none());
+
+            let configured = BootSpec::new("gateway")
+                .default_metrics_listen("127.0.0.1:9101")
+                .version("1.2.3");
+            assert_eq!(configured.name, "gateway");
+            assert_eq!(configured.default_metrics_listen, Some("127.0.0.1:9101"));
+            assert_eq!(configured.version, "1.2.3");
+        }
+
+        #[test]
+        fn a_named_config_is_read_and_a_missing_one_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("daemon.toml");
+            std::fs::write(&path, "key = 1\n").unwrap();
+            let present = GlobalArgs {
+                config: Some(path),
+                log_level: "info".into(),
+                metrics_listen: None,
+            };
+            assert_eq!(read_config(&present).unwrap().0, "key = 1\n");
+
+            let missing = GlobalArgs {
+                config: Some(tmp.path().join("missing.toml")),
+                log_level: "info".into(),
+                metrics_listen: None,
+            };
+            assert!(read_config(&missing).is_err());
+
+            let cli_only = GlobalArgs::default();
+            assert_eq!(read_config(&cli_only).unwrap(), (String::new(), None));
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn boot_spec_builder_sets_name_version_and_default_metrics() {
-        let bare = BootSpec::new("pie");
-        assert_eq!(bare.name, "pie");
-        assert!(bare.default_metrics_listen.is_none());
-
-        let configured = BootSpec::new("gateway")
-            .default_metrics_listen("127.0.0.1:9101")
-            .version("1.2.3");
-        assert_eq!(configured.name, "gateway");
-        assert_eq!(configured.default_metrics_listen, Some("127.0.0.1:9101"));
-        assert_eq!(configured.version, "1.2.3");
-    }
-
-    #[test]
-    fn a_named_config_is_read_and_a_missing_one_refused() {
-        let path = std::env::temp_dir().join(format!("pie-daemon-{}.toml", std::process::id()));
-        std::fs::write(&path, "key = 1\n").unwrap();
-        let present = GlobalArgs {
-            config: Some(path.to_string_lossy().into_owned()),
-            log_level: "info".into(),
-            metrics_listen: None,
-        };
-        assert_eq!(read_config(&present).unwrap().0, "key = 1\n");
-        std::fs::remove_file(&path).ok();
-
-        let missing = GlobalArgs {
-            config: Some("/nonexistent/pie-daemon-missing.toml".into()),
-            log_level: "info".into(),
-            metrics_listen: None,
-        };
-        assert!(read_config(&missing).is_err());
-
-        let cli_only = GlobalArgs {
-            config: None,
-            log_level: "info".into(),
-            metrics_listen: None,
-        };
-        assert_eq!(read_config(&cli_only).unwrap(), (String::new(), None));
-    }
-}
+#[cfg(feature = "process")]
+pub use process::{BootSpec, Ctx, init, init_observability, log_filter};

@@ -7,5 +7,5 @@ The python language component of pie, as a wheel: one wasm that
 pip install "pie-server[python]"
 ```
 
-The wasm is what `pie language install` puts under `$PIE_HOME/languages`;
+The wasm is also what `install.sh` places under `<prefix>/share/pie/languages/python.wasm`;
 `scripts/build-languages.sh` builds it here.

@@ -475,7 +475,7 @@ fn a_serving_target_refuses_the_encode_a_conversion_target_runs() {
         .expect_err("a serving plan does not convert");
         let said = refused.to_string();
         assert!(
-            said.contains("pie model import"),
+            said.contains("ztensor import"),
             "{backend:?} refuses the encode without naming the command that \
              runs it: {said}"
         );

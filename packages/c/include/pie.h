@@ -53,12 +53,12 @@ const char *pie_version(void);
 
      {"budget_device": "2GiB", "max_context": 4096, "yield": null,
       "sandbox_memory_mb": 512, "max_concurrent_processes": null, "engine": true,
-      "frame_size": 4, "frame_dispatch_depth": 2, "verbose": false}
+      "frame_size": 4, "frame_dispatch_depth": 2, "verbose": false,
+      "cache_dir": null}
 
-   `home` is a writable directory the runtime keeps its files under. One
-   server at a time per process: the next, of any model, starts once this
+   One server at a time per process: the next, of any model, starts once this
    one is shut down. */
-pie_status pie_server_start(const char *artifact, const char *config, const char *home,
+pie_status pie_server_start(const char *artifact, const char *config,
                             pie_server **out, char **error);
 
 /* The boot summary as JSON; valid until pie_server_free. */

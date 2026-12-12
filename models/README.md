@@ -31,10 +31,10 @@ No Rust code names a model family:
 
 ## Runtime catalog
 
-All packages are embedded at build time and seeded into `$PIE_HOME/models/` on
-startup. Unmodified files update automatically when the binary changes;
-hand-edited or newly added `.poem` files are preserved and served without
-rebuilding Pie.
+All packages are embedded at build time and served directly from memory on
+startup with zero disk seeding. When `[runtime] models_dir` is configured (or
+`--models-dir` is passed to offline tools), `.poem` packages in that overlay
+directory override or extend the embedded catalog without rebuilding Pie.
 
 ## Package naming
 
@@ -45,7 +45,7 @@ rebuilding Pie.
 2. **Topology over marketing**: A package name identifies a shared
    architecture lineage (`model`/`checkpoints`), not a model size or release
    edition (which live in `SPECS` `id`s). Treat package names as stable keys
-   used by `.zt` artifact stamps and `$PIE_HOME/models/` seeding.
+   used by `.zt` artifact stamps and `[runtime] models_dir` overlays.
 3. **Grammar — `{family}{gen}[_{qualifier}].poem`** (lowercase `a-z`, `0-9`,
    `_` only):
    - **Tight binding (family + generation)**: Attach generation digits directly

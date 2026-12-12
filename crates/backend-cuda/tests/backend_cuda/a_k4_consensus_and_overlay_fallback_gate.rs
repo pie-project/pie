@@ -1,7 +1,7 @@
 #![cfg(all(feature = "device", feature = "cuda"))]
 
 //! Phase K4 Hard Exit Gate on L40S GPU:
-//! 1. Broken `$PIE_HOME/kernels/` `.poem` overlay atomically rolls back to the
+//! 1. Broken `kernels/` `.poem` overlay atomically rolls back to the
 //!    clean built-in catalog so `Shell::load` + `fire` succeeds on L40S GPU
 //!    matching baseline logits (`cos >= 0.999999`).
 //! 2. Non-compiling `.cu` overlay overriding `fused.rmsnorm` fails cleanly at
@@ -151,12 +151,17 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
             .map_err(|e| e.to_string())
     };
 
-    // Child process entrypoints: run under an isolated process-scoped `PIE_HOME`
-    // so the parent test process NEVER mutates `PIE_HOME` across concurrent tests.
+    // Child process entrypoints: run under an isolated process-scoped kernel overlay
+    // so the parent test process NEVER mutates the global overlay across concurrent tests.
     if let Ok(mode) = std::env::var("PIE_TEST_K4_OVERLAY_CHILD") {
         let dir = PathBuf::from(
             std::env::var_os("PIE_TEST_K4_DIR").expect("PIE_TEST_K4_DIR set for child"),
         );
+        let kernels_dir = PathBuf::from(
+            std::env::var_os("PIE_TEST_K4_KERNELS_DIR")
+                .expect("PIE_TEST_K4_KERNELS_DIR set for child"),
+        );
+        poem_compiler::kernels::set_kernel_overlay_dir(Some(kernels_dir));
         let ckpt = dir.join("qwen3-micro-text.zt");
         match mode.as_str() {
             "broken_poem" => {
@@ -188,7 +193,7 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
     // Baseline clean built-in run.
     let baseline = fire_with(&dir, &ckpt, false).expect("baseline fire");
 
-    let run_child = |mode: &str, pie_home: &Path| {
+    let run_child = |mode: &str, overlay_root: &Path| {
         let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
@@ -198,7 +203,7 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
             ])
             .env("PIE_TEST_K4_OVERLAY_CHILD", mode)
             .env("PIE_TEST_K4_DIR", &dir)
-            .env("PIE_HOME", pie_home)
+            .env("PIE_TEST_K4_KERNELS_DIR", overlay_root.join("kernels"))
             .output()
             .expect("spawn K4 overlay child");
         assert!(
@@ -209,7 +214,7 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
         );
     };
 
-    // 1. Broken `.poem` syntax in `$PIE_HOME/kernels/` -> atomic rollback to built-in!
+    // 1. Broken `.poem` syntax in `kernels/` overlay -> atomic rollback to built-in!
     let bad_poem_home = dir.join("bad_poem_home");
     std::fs::create_dir_all(bad_poem_home.join("kernels/cuda/elemwise")).unwrap();
     std::fs::write(

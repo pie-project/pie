@@ -112,7 +112,7 @@ unsafe fn server<'a>(ptr: *const pie_server) -> Result<&'a Server, Failure> {
         .ok_or_else(|| Failure::invalid("server is NULL"))
 }
 
-fn boot(artifact: &Path, settings: Option<&str>, home: &Path) -> Result<pie_server, Failure> {
+fn boot(artifact: &Path, settings: Option<&str>) -> Result<pie_server, Failure> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
@@ -125,7 +125,7 @@ fn boot(artifact: &Path, settings: Option<&str>, home: &Path) -> Result<pie_serv
         .map_or_else(|| Ok(Settings::default()), Settings::parse)
         .map_err(|e| Failure::invalid(format!("config: {e:#}")))?;
     let failed = |e: anyhow::Error| Failure(pie_status::PIE_ERR_FAILED, format!("{e:#}"));
-    let server = Server::embed(artifact, &settings, home).map_err(failed)?;
+    let server = Server::embed(artifact, &settings).map_err(failed)?;
     let summary = serde_json::to_string(server.summary()).map_err(|e| failed(e.into()))?;
     Ok(pie_server {
         summary: CString::new(summary).map_err(|e| failed(e.into()))?,
@@ -142,7 +142,6 @@ pub extern "C" fn pie_version() -> *const c_char {
 pub unsafe extern "C" fn pie_server_start(
     artifact: *const c_char,
     config: *const c_char,
-    home: *const c_char,
     out: *mut *mut pie_server,
     error: *mut *mut c_char,
 ) -> pie_status {
@@ -151,8 +150,7 @@ pub unsafe extern "C" fn pie_server_start(
             let out = out_arg(out, "out")?;
             let artifact = Path::new(str_arg(artifact, "artifact")?);
             let config = opt_str_arg(config, "config")?;
-            let home = Path::new(str_arg(home, "home")?);
-            *out = Box::into_raw(Box::new(boot(artifact, config, home)?));
+            *out = Box::into_raw(Box::new(boot(artifact, config)?));
             Ok(())
         })
     }

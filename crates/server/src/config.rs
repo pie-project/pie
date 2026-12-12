@@ -137,6 +137,41 @@ impl Config {
         self.offload.validate()?;
         Ok(())
     }
+
+    /// Default OS-standard cache directory (`~/Library/Caches/pie` on macOS,
+    /// `~/.cache/pie` on Linux, `%LOCALAPPDATA%\pie` on Windows).
+    #[must_use]
+    pub fn default_os_cache_dir() -> PathBuf {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            dirs::cache_dir()
+                .map(|dir| dir.join("pie"))
+                .unwrap_or_else(|| std::env::temp_dir().join("pie"))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            PathBuf::from("/tmp/pie")
+        }
+    }
+
+    /// Effective derived-cache directory (`[runtime] cache_dir` or OS cache).
+    #[must_use]
+    pub fn effective_cache_dir(&self) -> PathBuf {
+        self.runtime
+            .cache_dir
+            .clone()
+            .unwrap_or_else(Self::default_os_cache_dir)
+    }
+
+    /// Effective profile file or profiles shelf directory (`[engine] profile`
+    /// or `<effective_cache_dir>/profiles`).
+    #[must_use]
+    pub fn effective_profiles_path(&self) -> PathBuf {
+        self.engine
+            .profile
+            .clone()
+            .unwrap_or_else(|| self.effective_cache_dir().join("profiles"))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -582,8 +617,8 @@ pub struct ModelConfig {
     /// What clients ask for this model by. Required, and free-form: it names
     /// the deployment, not the checkpoint.
     pub name: String,
-    /// What to serve: a store name (`Qwen--Qwen3-0.6B`, as `pie model list`
-    /// prints it) or a path to a `.zt` artifact. See `weights::resolve`.
+    /// Path to a `.zt` serving artifact (packed with `ztensor import`) or a
+    /// local checkpoint directory. See `weights::resolve`.
     pub source: String,
     /// The weight precision to serve (`bf16`, `u4g64`, or a mixed recipe's
     /// banks joined with `+`, as `u4g64+u2g64`). The checkpoint stores its own
@@ -600,7 +635,7 @@ pub struct ModelConfig {
     pub skip_parts: Vec<String>,
     /// The drafter to serve with (`mtp`, `dflash`, `dflash2`, `dspark`,
     /// `eagle`), or `none` to serve without the checkpoint's. The artifact
-    /// must carry it — `pie model import <target-dir> --aux <head-dir> --deployment <name>`
+    /// must carry it — `ztensor import <target-dir> --aux <head-dir> --deployment <name>`
     /// overlays an auxiliary head. Omit to serve with whatever the checkpoint
     /// carries.
     #[serde(default)]
@@ -613,11 +648,6 @@ pub struct ModelConfig {
     /// the model's package does not turn one on its own.
     #[serde(default)]
     pub rope_scaling: Option<RopeScalingConfig>,
-    /// Where this model's materialized-weight artifacts are kept between runs.
-    /// Empty derives `$PIE_HOME/cache/weights` (distinct from the `.zt`
-    /// artifact store at `$PIE_HOME/artifacts`).
-    #[serde(default)]
-    pub weight_cache_dir: String,
     /// Dtype weights are materialized in.
     #[serde(default = "default_weight_dtype")]
     pub weight_dtype: String,
@@ -697,16 +727,9 @@ impl ModelConfig {
         );
         ensure!(
             !self.source.trim().is_empty(),
-            "model.source must name a stored artifact or a path to one \
-             (`pie model list` shows what is available)"
+            "model.source must be a path to a `.zt` artifact or checkpoint directory"
         );
         self.overrides()?;
-        ensure!(
-            self.weight_cache_dir.is_empty() || Path::new(&self.weight_cache_dir).is_absolute(),
-            "model.weight_cache_dir must be an absolute path (got {:?}); \
-             leave it empty for $PIE_HOME/cache/weights",
-            self.weight_cache_dir
-        );
         Ok(())
     }
 }
@@ -750,6 +773,21 @@ pub struct RuntimeConfig {
     /// `--no-enable-prefix-caching`). Default `true`.
     #[serde(default = "default_true")]
     pub prefix_caching: bool,
+    /// Derived cache directory override; unset uses the OS cache directory (`~/.cache/pie` or `~/Library/Caches/pie`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
+    /// Optional `.poem` model catalog overlay directory; unset uses built-in in-memory packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<PathBuf>,
+    /// Optional `<language>.wasm` directory; unset searches `<exe_dir>/../share/pie/languages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub languages_dir: Option<PathBuf>,
+    /// Optional persistent directory for installed inferlets; unset keeps uploads purely in memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferlets_dir: Option<PathBuf>,
+    /// Optional directory enabling persistent KV handle snapshots; unset keeps snapshots disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 /// The worker policy a worker runs when its configuration names none:
@@ -774,6 +812,11 @@ impl Default for RuntimeConfig {
             worker_policy: default_worker_policy(),
             snapshot_budget: default_snapshot_budget(),
             prefix_caching: true,
+            cache_dir: None,
+            models_dir: None,
+            languages_dir: None,
+            inferlets_dir: None,
+            snapshot_dir: None,
         }
     }
 }
@@ -874,6 +917,12 @@ pub struct EngineConfig {
     /// `[engine.memory]`: the optional caps for sharing a machine.
     #[serde(default)]
     pub memory: MemoryConfig,
+    /// Optional explicit device tuning profile `.toml` file or profiles directory; unset uses `<cache_dir>/profiles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
+    /// Optional `.poem` kernel manifest overlay directory; unset uses built-in kernels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernels_dir: Option<PathBuf>,
     /// Engine-specific knobs, written beside the common keys. Embedded
     /// engines parse this into typed option structs.
     #[serde(flatten)]
@@ -916,7 +965,7 @@ pub struct MemoryConfig {
     /// tier restarts processes.
     pub budget_disk: Option<ByteSize>,
     /// Where the disk tier's slot files go. Omit for
-    /// `$PIE_HOME/cache/kv/<checkpoint digest>`.
+    /// `<cache_dir>/kv/<checkpoint digest>`.
     pub disk_path: Option<PathBuf>,
     /// Keeps the disk tier for the next run: its slot files stay under
     /// `disk_path` with a journal of the sealed pages they hold, and a

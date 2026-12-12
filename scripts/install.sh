@@ -8,8 +8,7 @@
 # Environment overrides:
 #   PIE_VERSION       Release tag (default: the latest release).
 #   PIE_FLAVOR        metal|wgpu (macOS arm64) | cuda13.0|vulkan|wgpu (Linux, WSL included). Auto-detected when unset.
-#   PIE_INSTALL_DIR   Install location for the `pie` binary (default: ~/.local/bin).
-#   PIE_HOME          Where the Python and JavaScript support goes (default: ~/.pie).
+#   PIE_INSTALL_DIR   Install location for Pie binaries (default: ~/.local/bin).
 #   PIE_REPO          GitHub owner/name (default: pie-project/pie).
 #   PIE_DOWNLOAD_BASE Override the asset base URL (default: GitHub releases).
 
@@ -20,7 +19,6 @@ PIE_REPO="${PIE_REPO:-pie-project/pie}"
 # it, so no tag is written here to go stale ahead of a release.
 PIE_VERSION="${PIE_VERSION:-latest}"
 PIE_INSTALL_DIR="${PIE_INSTALL_DIR:-${HOME}/.local/bin}"
-PIE_HOME="${PIE_HOME:-${HOME}/.pie}"
 if [ "$PIE_VERSION" = latest ]; then
   PIE_DOWNLOAD_BASE="${PIE_DOWNLOAD_BASE:-https://github.com/${PIE_REPO}/releases/latest/download}"
 else
@@ -223,7 +221,7 @@ if ! mkdir -p "${PIE_INSTALL_DIR}"; then
   err "could not create install directory: ${PIE_INSTALL_DIR}"
 fi
 installed_bins=()
-for bin_name in pie pie-controller pie-gateway pie-pool; do
+for bin_name in pie pie-server pie-worker pie-controller pie-gateway pie-pool ztensor pie-tune pie-doctor; do
   if [ -f "${tmp}/${bin_name}" ]; then
     if ! install -m 0755 "${tmp}/${bin_name}" "${PIE_INSTALL_DIR}/${bin_name}"; then
       err "could not install ${bin_name} to ${PIE_INSTALL_DIR}/${bin_name}. Try a user-writable PIE_INSTALL_DIR, for example: PIE_INSTALL_DIR=\"\$HOME/.local/bin\""
@@ -235,18 +233,21 @@ done
 ok "Installed ${installed_bins[*]} to ${PIE_INSTALL_DIR}"
 
 # Python and JavaScript inferlets run under a language component per
-# language. Each is its own archive, laid out like PIE_HOME so it extracts
-# straight into it; the built-in inferlets are in the binary itself.
+# language. Each archive extracts into `<prefix>/share/pie/languages/`
+# adjacent to `<prefix>/bin/` (`<exe_dir>/../share/pie/languages/`), so
+# Pie remains 100% stateless with no `~/.pie` directory.
+PIE_PREFIX_DIR="$(cd "${PIE_INSTALL_DIR}/.." && pwd)"
+PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
 step "Installing Python and JavaScript support"
 for language in python javascript; do
   lang_url="${PIE_DOWNLOAD_BASE}/pie-language-${language}.tar.gz"
   debug "Trying:   ${lang_url}"
   if fetch "$lang_url" "${tmp}/pie-language-${language}.tar.gz" && tar -tzf "${tmp}/pie-language-${language}.tar.gz" >/dev/null 2>&1; then
-    mkdir -p "${PIE_HOME}" || err "could not create ${PIE_HOME}"
-    tar -C "${PIE_HOME}" -xzf "${tmp}/pie-language-${language}.tar.gz"
-    ok "${language} support was installed to ${PIE_HOME}/languages"
+    mkdir -p "${PIE_SHARE_DIR}" || err "could not create ${PIE_SHARE_DIR}"
+    tar -C "${PIE_SHARE_DIR}" -xzf "${tmp}/pie-language-${language}.tar.gz"
+    ok "${language} support was installed to ${PIE_SHARE_DIR}/languages"
   else
-    warn "no pie-language-${language}.tar.gz for ${PIE_VERSION}; ${language} inferlets need it (\`pie language install <that file>\` adds it later)"
+    warn "no pie-language-${language}.tar.gz for ${PIE_VERSION}; ${language} inferlets need ${language}.wasm in ${PIE_SHARE_DIR}/languages (or [runtime] languages_dir in config.toml)"
   fi
 done
 
@@ -297,6 +298,6 @@ case ":${PATH}:" in
 esac
 
 heading "Next steps"
-detail "pie --version"
-detail "pie config init"
-detail "pie doctor"
+detail "pie --version && pie-server --version"
+detail "pie-doctor"
+detail "ztensor import ./checkpoint -o ./model.zt && pie-server ./model.zt"

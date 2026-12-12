@@ -198,7 +198,10 @@ pub struct FollowerBackendConfig {
     pub auth_token: Option<String>,
     pub seed: Option<u64>,
     pub checkpoint_override: Option<PathBuf>,
-    pub home: PathBuf,
+    pub cache_dir: PathBuf,
+    pub profile: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+    pub kernels_dir: Option<PathBuf>,
     pub diagnostics: Option<String>,
     pub budget_device: Option<u64>,
     pub snapshot_dir: Option<PathBuf>,
@@ -234,17 +237,21 @@ pub fn validate_engine_compiled(engine_kind: &str) -> Result<()> {
 pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Backend>> {
     let engine_kind = cfg.engine.to_ascii_lowercase();
     validate_engine_compiled(&engine_kind)?;
-    let snapshot_dir = cfg
-        .snapshot_dir
+    runtime::catalog::set_overlay_dir(cfg.models_dir.as_deref()).map_err(|e| anyhow!("{}", e.0))?;
+    poem_compiler::kernels::set_kernel_overlay_dir(cfg.kernels_dir.clone());
+    let profiles_path = cfg
+        .profile
         .clone()
-        .unwrap_or_else(|| crate::disk::shard_snapshot_dir(&cfg.home));
+        .unwrap_or_else(|| cfg.cache_dir.join("profiles"));
+    let shard_snapshot_dir = cfg.snapshot_dir.as_ref().map(|d| d.join("shards"));
 
     let _ = (
         &cfg.device,
         &cfg.checkpoint_override,
         &cfg.diagnostics,
         cfg.budget_device,
-        &snapshot_dir,
+        &profiles_path,
+        &shard_snapshot_dir,
     );
 
     #[cfg(any(
@@ -254,9 +261,10 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         all(feature = "metal", target_vendor = "apple")
     ))]
     let wrap = |eng: crate::backend::DriverBox| -> Box<dyn Backend> {
-        let mut core = shard::ShardCore::new(eng)
-            .with_blob_cache_dir(cfg.home.join("cache").join("blobs"))
-            .with_snapshot_dir(snapshot_dir.clone());
+        let mut core = shard::ShardCore::new(eng).with_blob_cache_dir(cfg.cache_dir.join("blobs"));
+        if let Some(snap) = &shard_snapshot_dir {
+            core = core.with_snapshot_dir(snap.clone());
+        }
         if let Some(tok) = &cfg.auth_token {
             core = core.with_auth_token(tok.clone());
         }
@@ -296,11 +304,11 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
                 world: backend_cuda::World::default(),
                 comm: None,
                 knobs: backend_cuda::Knobs {
-                    profiles: Some(cfg.home.join("profiles")),
+                    profiles: Some(profiles_path.clone()),
                     measuring: engine::rates::Measuring::of(false),
                     ..backend_cuda::Knobs::default()
                 },
-                cache_dir: Some(crate::disk::engine_cache_dir(&cfg.home)),
+                cache_dir: Some(cfg.cache_dir.clone()),
             };
             let eng = backend_cuda::open(boot, runtime::engine::load::contract_for)
                 .map_err(|e| anyhow!("open cuda shard backend: {e}"))?;
@@ -308,11 +316,10 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         "metal" => {
-            let cache_dir = crate::disk::engine_cache_dir(&cfg.home);
             let boot_doc = crate::backend::metal_boot_doc(
                 cfg.diagnostics.as_deref(),
-                &cfg.home,
-                &cache_dir,
+                &profiles_path,
+                &cfg.cache_dir,
                 false,
             );
             let eng = backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
@@ -321,13 +328,12 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         }
         #[cfg(feature = "vulkan")]
         "vulkan" => {
-            let cache_dir = crate::disk::engine_cache_dir(&cfg.home);
             let boot_doc = crate::backend::vulkan_boot_doc(
                 dev_idx(),
                 false,
                 None,
-                &cfg.home,
-                &cache_dir,
+                &profiles_path,
+                &cfg.cache_dir,
                 false,
             );
             let eng =
@@ -341,7 +347,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
                 dev_idx(),
                 "high-performance",
                 None,
-                &cfg.home,
+                &profiles_path,
                 false,
             );
             let eng = backend_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
@@ -1210,7 +1216,10 @@ impl Default for FollowerBackendConfig {
             auth_token: None,
             seed: None,
             checkpoint_override: None,
-            home: std::env::temp_dir().join("pie-follower"),
+            cache_dir: crate::Config::default_os_cache_dir(),
+            profile: None,
+            models_dir: None,
+            kernels_dir: None,
             diagnostics: None,
             budget_device: None,
             snapshot_dir: None,

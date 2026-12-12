@@ -9,7 +9,7 @@ The weights are small random bf16 values, so the model serves any prompt and say
 nothing in particular; the tokenizer beside it is the real Qwen3.5 one, fetched from
 Hugging Face when no `--tokenizer` directory is given. Then:
 
-    pie model import <out-dir> --deployment qwen35-tiny
+    ztensor import <out-dir> --deployment qwen35-tiny-bf16-kv-bf16
 """
 import argparse
 import json

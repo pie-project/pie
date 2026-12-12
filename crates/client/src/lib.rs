@@ -5,7 +5,7 @@ pub mod props;
 pub use edge::{GatewayFrame, WorkerFrame};
 pub use message::{
     ClientMessage, Files, GrammarSource, HandleErrorCode, HandleKind, HandleName, HandleOp,
-    Handles, MAX_WAITING_HANDLE_FRAMES, ServerMessage,
+    Handles, MAX_WAITING_HANDLE_FRAMES, ProcessInfo, ServerMessage,
 };
 pub use props::Props;
 

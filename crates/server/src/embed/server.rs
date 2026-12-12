@@ -22,18 +22,16 @@ struct Live {
 }
 
 impl Server {
-    /// Boots `config` on `engine`, with the built-in inferlets and its files
-    /// under `home`. One at a time per process: the next starts once this one
-    /// is shut down.
-    pub fn start(config: Config, home: &Path, engine: Engine) -> Result<Server> {
+    /// Boots `config` on `engine`, with the built-in inferlets. One at a time
+    /// per process: the next starts once this one is shut down.
+    pub fn start(config: Config, engine: Engine) -> Result<Server> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(config.server.worker_threads)
             .thread_stack_size(8 << 20)
             .enable_all()
             .build()?;
-        let embedded = runtime.block_on(
-            Embedded::load(&config, home, engine, crate::translate::builtins())?.start(),
-        )?;
+        let embedded = runtime
+            .block_on(Embedded::load(&config, engine, crate::translate::builtins())?.start())?;
         let summary = embedded.summary.clone();
         Ok(Server {
             summary,
@@ -42,15 +40,14 @@ impl Server {
         })
     }
 
-    /// Boots `artifact` for an app: `settings` laid onto a worker config
-    /// that keeps its files under `home`.
-    pub fn embed(artifact: &Path, settings: &Settings, home: &Path) -> Result<Server> {
+    /// Boots `artifact` for an app: `settings` laid onto a stateless worker config.
+    pub fn embed(artifact: &Path, settings: &Settings) -> Result<Server> {
         let engine = if settings.engine {
             Engine::Configured
         } else {
             Engine::None
         };
-        Server::start(settings.config(artifact, home)?, home, engine)
+        Server::start(settings.config(artifact)?, engine)
     }
 
     /// True until [`Server::shutdown`].
@@ -139,6 +136,7 @@ impl Server {
         // The boot's tasks end with its runtime; then what it set goes, and
         // the next boot in this process may start.
         drop(runtime);
+        poem_compiler::kernels::set_kernel_overlay_dir(None);
         runtime::bootstrap::reset();
     }
 

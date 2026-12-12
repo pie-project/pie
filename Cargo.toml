@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "bin/pie",
+    "bin/pie-server",
+    "bin/pie-worker",
     "bin/pie-controller",
     "bin/pie-gateway",
     "bin/pie-pool",
@@ -71,11 +73,15 @@ members = [
     "packages/python/server",
     "packages/javascript/server",
 
-    "tools/pie-dev",
+    "tools/ztensor",
+    "tools/pie-tune",
+    "tools/pie-doctor",
     "tools/wafer",
 ]
 default-members = [
     "bin/pie",
+    "bin/pie-server",
+    "bin/pie-worker",
     "bin/pie-controller",
     "bin/pie-gateway",
     "bin/pie-pool",
@@ -124,6 +130,9 @@ default-members = [
     "crates/inferlet-macros",
     "packages/python/server",
     "packages/javascript/server",
+    "tools/ztensor",
+    "tools/pie-tune",
+    "tools/pie-doctor",
 ]
 exclude = [
     "inferlets",

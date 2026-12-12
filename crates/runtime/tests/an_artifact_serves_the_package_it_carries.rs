@@ -54,7 +54,7 @@ fn an_artifact_is_served_by_the_package_its_stamp_names() {
     std::fs::create_dir_all(&models).unwrap();
     std::fs::write(models.join("stranger.poem"), STRANGER).unwrap();
     assert!(runtime::catalog::embedded().package("stranger").is_none());
-    runtime::catalog::install(&models);
+    runtime::catalog::overlay_dir(&models).expect("overlay custom models dir");
     a_package_under_models_serves_its_artifact();
     an_artifact_without_a_package_is_refused();
 }
