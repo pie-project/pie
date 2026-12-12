@@ -37,6 +37,14 @@ use engine::{
     TapGroups, TapSink,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use snapshot_store::{drop_local_snapshot, lock_store};
+
+/// The local shards' store beside their runtime's named snapshots.
+pub fn local_snapshot_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("shards")
+}
+
 pub use core::ShardCore;
 pub use group::{DRAIN_GRACE, DrainReport};
 

@@ -65,6 +65,8 @@ pub struct ShardCore<D: DeviceDriver> {
     /// Where this machine keeps its shards' shares of snapshots
     /// ([`crate::snapshot_store`]); `None` keeps none.
     snapshot_dir: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    _snapshot_lock: Option<std::fs::File>,
     multi_shard: bool,
     stated_steps: engine::StatedSteps,
     shard_layout: Option<state::ShardLayout>,
@@ -102,6 +104,8 @@ impl<D: DeviceDriver> ShardCore<D> {
             device_budget: None,
             blob_cache_dir: None,
             snapshot_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            _snapshot_lock: None,
             multi_shard: false,
             warm: false,
             stated_steps: engine::StatedSteps::default(),
@@ -143,14 +147,18 @@ impl<D: DeviceDriver> ShardCore<D> {
 
     /// This shard keeps its snapshot shares under `dir`, and first takes
     /// back what a crash left there.
-    #[must_use]
-    pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Self {
+    pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(error) = crate::snapshot_store::sweep(&dir) {
-            tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
+        {
+            let lock = crate::lock_store(&dir, true)
+                .map_err(|e| Error::Device(format!("locking the snapshot store: {e}")))?;
+            if let Err(error) = crate::snapshot_store::sweep(&dir) {
+                tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
+            }
+            self._snapshot_lock = Some(lock);
         }
         self.snapshot_dir = Some(dir);
-        self
+        Ok(self)
     }
 
     /// Space `space` of this shard's snapshot store: one path component, in
