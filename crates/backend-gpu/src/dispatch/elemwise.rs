@@ -194,9 +194,7 @@ impl<B: GpuApi> Run<'_, B> {
                     && yt.dtype == poem_ir::Dtype::Bf16
                     && zt.dtype == poem_ir::Dtype::Bf16
                 {
-                    if !self.handles().same_place(xt.buf, zt.buf) {
-                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[xt], zt)?;
-                    }
+                    self.copy_into(xt, zt)?;
                     return crate::kernels_slang::elemwise::pointwise::scale(self.ctx, yt, zt);
                 }
                 let (name, code) = match binary {
@@ -265,6 +263,12 @@ impl<B: GpuApi> Run<'_, B> {
                 )
             }
             Elemwise::Cast { x, y } => {
+                let (src, dst) = (self.tensor(*x), self.tensor(*y));
+                // A same-element cast the planner seated over its input is already
+                // done (see `copy_into`).
+                if src.dtype == dst.dtype && self.handles().same_place(src.buf, dst.buf) {
+                    return Ok(());
+                }
                 if self.try_elemwise_primitive(
                     "elemwise.cast",
                     vec![Some(*x)],
@@ -273,12 +277,8 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                let src = self.tensor(*x);
-                let dst = self.tensor(*y);
                 match (src.dtype, dst.dtype) {
-                    (a, b) if a == b => {
-                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
-                    }
+                    (a, b) if a == b => self.copy_into(src, dst),
                     (poem_ir::Dtype::F32, poem_ir::Dtype::Bf16) => {
                         crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(
                             self.ctx, src, dst,
