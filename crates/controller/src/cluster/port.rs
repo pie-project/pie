@@ -26,9 +26,10 @@ use ::policy::tables::{self, Refusal, Subject, Value};
 use client::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
 use fabric::control::{
     BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget, DirectoryView, GatewayDecisions,
-    Health, PlacementView, ProcessEvent, ReplicateOrder, Role, RoutingTable, ShareGrants,
+    Health, PlacementView, PoolOrders, ProcessEvent, ReplicateOrder, Role, RoutingTable,
+    ShareGrants,
 };
-use ids::{GatewayId, WorkerId};
+use ids::{GatewayId, PoolId, WorkerId};
 use tokio::sync::watch;
 
 /// The columns a cluster of pie gateways enacts. Every worker that links to
@@ -148,6 +149,7 @@ struct Shared {
     /// Each gateway's live processes: a default row reaches them.
     live: Mutex<HashMap<GatewayId, HashSet<u64>>>,
     views: Mutex<HashMap<GatewayId, watch::Sender<GatewayDecisions>>>,
+    pool_views: Mutex<HashMap<PoolId, watch::Sender<PoolOrders>>>,
     /// The directory as last heard: the copies replication asks for are
     /// the ones it does not show.
     directory: RwLock<Arc<DirectoryView>>,
@@ -227,6 +229,7 @@ impl Host {
             terminated: Mutex::default(),
             live: Mutex::default(),
             views: Mutex::default(),
+            pool_views: Mutex::default(),
             directory: RwLock::default(),
         });
         let (events, rx) = channel();
@@ -247,19 +250,31 @@ impl Host {
         let mut state = move || {
             let view = Arc::new(directory.borrow_and_update().clone());
             let table = Arc::new(routing.borrow_and_update().clone());
-            (Event::State(view, table), routing.clone())
+            (
+                Event::State(view, table),
+                routing.clone(),
+                directory.clone(),
+            )
         };
-        let (first, mut changes) = state();
+        let (first, mut changes, mut dir_changes) = state();
         let _ = events.send(first);
         let ticks = events.clone();
         tokio::spawn(async move {
+            let mut dir_open = true;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(STATE_TICK) => {}
                     changed = changes.changed() => if changed.is_err() { return },
+                    changed = dir_changes.changed(), if dir_open => {
+                        if changed.is_err() {
+                            dir_open = false;
+                            continue;
+                        }
+                    }
                 }
-                let (now, next) = state();
+                let (now, next, next_dir) = state();
                 changes = next;
+                dir_changes = next_dir;
                 if ticks.send(now).is_err() {
                     return;
                 }
@@ -287,6 +302,20 @@ impl Host {
         view.epoch = 1;
         let (tx, rx) = watch::channel(view);
         views.insert(gateway, tx);
+        rx
+    }
+
+    /// Replication orders targeting `pool`, delivered directly over the
+    /// controller link without hopping through a gateway.
+    pub fn pool_orders(&self, pool: PoolId) -> watch::Receiver<PoolOrders> {
+        let mut views = self.shared.pool_views.lock().unwrap();
+        if let Some(view) = views.get(&pool) {
+            return view.subscribe();
+        }
+        let mut view = pool_orders_of(&self.shared, pool);
+        view.epoch = 1;
+        let (tx, rx) = watch::channel(view);
+        views.insert(pool, tx);
         rx
     }
 
@@ -415,9 +444,40 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
         heard,
         placements: placements.into_iter().collect(),
         terminated,
-        replicate: if courier { orders(shared) } else { Vec::new() },
+        replicate: if courier {
+            worker_orders(shared)
+        } else {
+            Vec::new()
+        },
         share,
         budgets,
+    }
+}
+
+fn worker_orders(shared: &Shared) -> Vec<ReplicateOrder> {
+    let pools: HashSet<WorkerId> = shared
+        .directory
+        .read()
+        .unwrap()
+        .pools
+        .iter()
+        .copied()
+        .collect();
+    orders(shared)
+        .into_iter()
+        .filter(|o| !pools.contains(&o.worker))
+        .collect()
+}
+
+fn pool_orders_of(shared: &Shared, pool: PoolId) -> PoolOrders {
+    let target = WorkerId(pool.0);
+    let replicate = orders(shared)
+        .into_iter()
+        .filter(|o| o.worker == target)
+        .collect();
+    PoolOrders {
+        epoch: 0,
+        replicate,
     }
 }
 
@@ -515,6 +575,23 @@ fn publish(shared: &Shared) {
                 current.epoch = 0;
                 let changed = *current != view;
                 *current = GatewayDecisions {
+                    epoch: if changed { epoch + 1 } else { epoch },
+                    ..view
+                };
+                changed
+            });
+        }
+    }
+
+    let pools: Vec<PoolId> = shared.pool_views.lock().unwrap().keys().copied().collect();
+    for pool in pools {
+        let view = pool_orders_of(shared, pool);
+        if let Some(tx) = shared.pool_views.lock().unwrap().get(&pool) {
+            tx.send_if_modified(|current| {
+                let epoch = current.epoch;
+                current.epoch = 0;
+                let changed = *current != view;
+                *current = PoolOrders {
                     epoch: if changed { epoch + 1 } else { epoch },
                     ..view
                 };
@@ -1048,6 +1125,7 @@ mod tests {
             terminated: Mutex::default(),
             live: Mutex::default(),
             views: Mutex::default(),
+            pool_views: Mutex::default(),
             directory: RwLock::new(Arc::new(directory)),
         }
     }

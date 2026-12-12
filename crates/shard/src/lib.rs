@@ -1,5 +1,5 @@
 //! `crates/shard`: Value-stream `Shard` protocol endpoints (`Shard::local`,
-//! `Shard::loopback`, and `Shard::connect`) and [`ShardCore`] wrapping any
+//! `Shard::loopback`, and `Shard::from_remote_client`) and [`ShardCore`] wrapping any
 //! [`engine::driver::DeviceDriver`] behind [`engine::wire::Backend`].
 
 pub mod core;
@@ -259,19 +259,12 @@ impl Shard {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn connect(addr: &str, cfg: remote::RemoteConnectConfig) -> Result<Self> {
-        let mut client = remote::RemoteClient::connect(addr, cfg)?;
+    pub fn from_remote_client(mut client: remote::RemoteClient) -> Self {
         let kind_static = intern_kind(client.backend_kind());
         let bridge = Arc::new(Mutex::new(EventBridge::default()));
         let cb = Arc::clone(&bridge);
         client.set_event_sink(Arc::new(move |ev| dispatch_event(&cb, ev)));
-        Ok(Self::new_with_transport(
-            Transport::Remote(client),
-            kind_static,
-            &[],
-            bridge,
-            true,
-        ))
+        Self::new_with_transport(Transport::Remote(client), kind_static, &[], bridge, true)
     }
 
     pub fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {

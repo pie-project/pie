@@ -162,6 +162,46 @@ int32_t pie_rdma_available(void) {
     return n > 0 ? 1 : 0;
 }
 
+int32_t pie_rdma_list_active_devices(char *out_buf, size_t cap) {
+    if (!out_buf || cap == 0) {
+        return 0;
+    }
+    out_buf[0] = '\0';
+    pthread_once(&g_api_once, init_rdma_api);
+    if (!g_api.loaded) {
+        return 0;
+    }
+    int n = 0;
+    struct ibv_device **list = g_api.get_device_list(&n);
+    if (!list) {
+        return 0;
+    }
+    size_t pos = 0;
+    int32_t count = 0;
+    for (int i = 0; i < n; i++) {
+        const char *name = g_api.get_device_name(list[i]);
+        if (!name) continue;
+        struct ibv_context *ctx = g_api.open_device(list[i]);
+        if (!ctx) continue;
+        struct ibv_port_attr pattr;
+        memset(&pattr, 0, sizeof(pattr));
+        int ok = (g_api.query_port(ctx, 1, &pattr) == 0 && pattr.state == IBV_PORT_ACTIVE);
+        g_api.close_device(ctx);
+        if (!ok) continue;
+        size_t len = strlen(name);
+        if (pos + len + 2 > cap) break;
+        if (pos > 0) {
+            out_buf[pos++] = '\n';
+        }
+        memcpy(out_buf + pos, name, len);
+        pos += len;
+        out_buf[pos] = '\0';
+        count++;
+    }
+    g_api.free_device_list(list);
+    return count;
+}
+
 void pie_rdma_close_endpoint(void *raw_handle) {
     if (!raw_handle) {
         return;
@@ -510,6 +550,10 @@ int32_t pie_rdma_write_send_buf(void *raw_handle, uint64_t offset, const uint8_t
 int32_t pie_rdma_read_recv_buf(void *raw_handle, uint64_t offset, uint8_t *dst, uint64_t len) {
     (void)raw_handle; (void)offset; (void)dst; (void)len;
     return PIE_RDMA_ERR_UNAVAILABLE;
+}
+int32_t pie_rdma_list_active_devices(char *out_buf, size_t cap) {
+    if (out_buf && cap > 0) out_buf[0] = '\0';
+    return 0;
 }
 
 #endif

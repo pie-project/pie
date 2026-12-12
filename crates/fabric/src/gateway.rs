@@ -12,9 +12,8 @@ pub use crate::control::StateReport;
 pub use data::{Accepted, BlobRef, Control, Priority, Request, Tokens};
 #[cfg(feature = "links")]
 pub use link::{
-    ChannelOrIoError, GatewayInboundServerChannel, LINK_MAX_FRAME_BYTES, TwoWayMessage,
-    WorkerControlServerChannel, accept_gateway_link, connect_gateway_link, dispatch_codec,
-    inproc_gateway_link, spawn_twoway, until_link_lost,
+    ChannelOrIoError, LINK_MAX_FRAME_BYTES, TwoWayMessage, accept_gateway_link,
+    connect_gateway_link, dispatch_codec, spawn_twoway, until_link_lost,
 };
 
 #[tarpc::service]
@@ -32,11 +31,6 @@ pub trait GatewayInbound {
     /// The process the request launched started on this worker: its
     /// execution was admitted.
     async fn started(req_id: ReqId);
-
-    /// What a worker that links to no controller (a pool) holds, since its
-    /// last report: passed on to the controller's directory. A worker with
-    /// a controller reports there itself.
-    async fn state(worker_id: WorkerId, report: StateReport);
 }
 
 #[tarpc::service]

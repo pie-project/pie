@@ -17,7 +17,7 @@ mod common;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{ProcessGuard, free_loopback_addr, pie_bin, post_chat_raw, resolve_cuda_zt};
+use common::{ProcessGuard, TestCluster, pie_bin, post_chat_raw, resolve_cuda_zt};
 
 #[test]
 fn a_device_fault_mid_serve_ends_in_the_fatal_exit() {
@@ -26,15 +26,16 @@ fn a_device_fault_mid_serve_ends_in_the_fatal_exit() {
         return;
     };
     let home = tempfile::tempdir().expect("a home");
-    let addr = free_loopback_addr();
+    let cluster = TestCluster::start();
     // `measure = false`: boot runs no warm frame of its own, so the first
     // frame the engine enqueues is the request's.
     let config = home.path().join("serve.toml");
     std::fs::write(
         &config,
         format!(
-            r#"[server]
-listen = "{addr}"
+            r#"[cluster]
+controller = "{ctrl}"
+role = "decode"
 [model]
 name = "default"
 source = '{zt}'
@@ -44,6 +45,7 @@ device = ["cuda:0"]
 max_context = 2048
 measure = false
 "#,
+            ctrl = cluster.controller_addr,
             zt = zt.display()
         ),
     )
@@ -56,13 +58,18 @@ measure = false
         .env("PIE_TEST_DEVICE_FAULT_AT", "1");
     let mut serve = ProcessGuard::spawn_and_wait(
         &mut cmd,
-        "Server ready",
+        "Cluster runtime ready",
         "pie serve (fault injected)",
         Duration::from_secs(600),
     );
 
     let t0 = Instant::now();
-    let answer = post_chat_raw(addr, "Count to twenty.", 64, Duration::from_secs(60));
+    let answer = post_chat_raw(
+        cluster.gateway_http_addr,
+        "Count to twenty.",
+        64,
+        Duration::from_secs(60),
+    );
     let answered = t0.elapsed();
     let status = serve.wait_exit(Duration::from_secs(30));
     let exited = t0.elapsed();

@@ -33,7 +33,6 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    daemon::watchdog::install_parent_death_watchdog_from_env();
     run_main()
 }
 

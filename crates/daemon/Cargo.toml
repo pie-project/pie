@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "Lightweight process-lifecycle, signal, config, metrics, and parent-death watchdog bootstrap shared across Pie daemons (pie, pie-controller, pie-gateway, pie-pool)."
+description = "Lightweight process-lifecycle, signal, config, and metrics bootstrap shared across Pie daemons (pie, pie-controller, pie-gateway, pie-pool)."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -21,9 +21,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
 

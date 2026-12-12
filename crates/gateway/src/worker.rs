@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{Context, Result};
 use fabric::control::WorkerStatus;
 use fabric::gateway::{
-    Accepted, Control, GatewayInbound, GatewayInboundServerChannel, LINK_MAX_FRAME_BYTES, Request,
-    Tokens, WorkerControlClient, accept_gateway_link, dispatch_codec,
+    Accepted, Control, GatewayInbound, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControlClient,
+    accept_gateway_link, dispatch_codec,
 };
 use futures::StreamExt;
 use ids::{ReqId, WorkerId};
@@ -53,13 +53,9 @@ pub struct WorkerRegistry {
 struct RegistryInner {
     clients: RwLock<HashMap<WorkerId, WorkerControlClient>>,
     connected_tx: watch::Sender<Arc<HashSet<WorkerId>>>,
-    /// Where reports from the workers that link only here (pools) go: the
-    /// controller's directory. None: no controller, and they go nowhere.
     sink: Option<Arc<dyn crate::controller::DirectorySink>>,
     directory: watch::Receiver<fabric::control::DirectoryView>,
     routing: watch::Receiver<fabric::control::RoutingTable>,
-    /// The workers whose reports came through this gateway.
-    relayed: std::sync::Mutex<HashSet<WorkerId>>,
 }
 
 impl WorkerRegistry {
@@ -92,7 +88,6 @@ impl WorkerRegistry {
                 sink,
                 directory,
                 routing,
-                relayed: Default::default(),
             }),
         }
     }
@@ -142,17 +137,6 @@ impl WorkerRegistry {
     }
 
     fn remove(&self, id: WorkerId) {
-        // A worker that reports to the controller itself is the controller's
-        // to forget; one whose reports came through here goes with its link.
-        if self.inner.relayed.lock().unwrap().remove(&id)
-            && let Some(sink) = self.inner.sink.clone()
-        {
-            tokio::spawn(async move {
-                if let Err(error) = sink.forget_state(id).await {
-                    tracing::warn!(worker = %id, error = %format!("{error:#}"), "the controller did not hear a pool go");
-                }
-            });
-        }
         // If the disconnected worker belongs to a coupled `--ep` group, notify
         // the controller immediately so the entire `EpGroup` is withdrawn
         // atomically without waiting for heartbeat timeout.
@@ -257,38 +241,6 @@ pub async fn serve(
     Ok(WorkerServer { bound, task })
 }
 
-/// Attaches an in-process worker link to this gateway's sessions and worker
-/// registry using the exact same `InboundServer` + `BaseChannel` lifecycle as
-/// TCP dial-in links.
-pub fn attach_inproc(
-    sessions: Sessions,
-    registry: WorkerRegistry,
-    server_half: GatewayInboundServerChannel,
-    wc_client: WorkerControlClient,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let conn_state = Arc::new(ConnState {
-            client: wc_client,
-            worker_id: Mutex::new(None),
-        });
-        let server = InboundServer {
-            sessions,
-            registry: registry.clone(),
-            conn: conn_state.clone(),
-        };
-        BaseChannel::with_defaults(server_half)
-            .execute(server.serve())
-            .for_each_concurrent(None, |req| async move {
-                tokio::spawn(req);
-            })
-            .await;
-        if let Some(id) = *conn_state.worker_id.lock().unwrap() {
-            registry.remove(id);
-            tracing::info!(worker = %id, "in-proc worker link closed; evicted from registry");
-        }
-    })
-}
-
 struct ConnState {
     client: WorkerControlClient,
     worker_id: Mutex<Option<WorkerId>>,
@@ -343,26 +295,5 @@ impl GatewayInbound for InboundServer {
 
     async fn started(self, _: tarpc::context::Context, req_id: ReqId) {
         self.sessions.started(req_id);
-    }
-
-    async fn state(
-        self,
-        _: tarpc::context::Context,
-        worker_id: WorkerId,
-        report: fabric::gateway::StateReport,
-    ) {
-        // Only a worker that links to no controller (a pool) reports here.
-        self.registry
-            .inner
-            .relayed
-            .lock()
-            .unwrap()
-            .insert(worker_id);
-        let Some(sink) = self.registry.inner.sink.clone() else {
-            return;
-        };
-        if let Err(error) = sink.report_state(worker_id, report).await {
-            tracing::debug!(worker = %worker_id, error = %format!("{error:#}"), "a pool's report not passed on");
-        }
     }
 }

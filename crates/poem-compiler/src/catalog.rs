@@ -199,12 +199,26 @@ pub fn lowered(trace: Trace, deploy: &Deploy) -> Result<Trace, String> {
 /// [`lowered`], each expert rank holding `replicas` slots past its share of
 /// a layer's experts.
 pub fn lowered_with(mut trace: Trace, deploy: &Deploy, replicas: u32) -> Result<Trace, String> {
-    let shape = crate::pack::shape(&trace);
-    crate::shard::infer::resolve(&mut trace, deploy.tp);
+    let (shape, _) = resolved(&mut trace, deploy.tp);
     let trace = crate::pack::pack_as(trace, &shape);
     let trace = crate::shard::shard(trace, deploy.tp).map_err(|why| why.to_string())?;
     let trace = crate::tile::tile(trace);
     crate::expert::lower(trace, deploy.ep, replicas).map_err(|why| why.to_string())
+}
+
+/// `trace` with the cuts it leaves to the compiler resolved across `tp`
+/// ranks ([`crate::shard::infer::resolve`]), the cuts an import reads it by,
+/// and the shape [`crate::pack`] joins its products by: its params as one
+/// rank cuts them. One rank's cuts ARE that shape, so they are inferred
+/// once, not once for each.
+fn resolved(trace: &mut Trace, tp: u32) -> (Vec<poem_ir::Param>, Vec<(String, poem_ir::Split)>) {
+    if tp == 1 {
+        let cuts = crate::shard::infer::resolve(trace, tp);
+        (crate::pack::shape(trace), cuts)
+    } else {
+        let shape = crate::pack::shape(trace);
+        (shape, crate::shard::infer::resolve(trace, tp))
+    }
 }
 
 /// What [`lowered`] decides of `trace`'s weights that an import across `tp`
@@ -212,8 +226,7 @@ pub fn lowered_with(mut trace: Trace, deploy: &Deploy, replicas: u32) -> Result<
 #[must_use]
 pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
     let mut trace = trace.clone();
-    let shape = crate::pack::shape(&trace);
-    let cuts = crate::shard::infer::resolve(&mut trace, tp);
+    let (shape, cuts) = resolved(&mut trace, tp);
     let joins = crate::pack::joins_as(&trace, &shape);
     let packed = crate::pack::pack_as(trace, &shape);
     // Resolve tiling orthogonally AFTER sharding (Axiom 2.2) so only weights
@@ -377,20 +390,12 @@ impl Catalog {
     pub fn splits(&self) -> impl Iterator<Item = &Deployment> {
         let splits = self.split_rows();
         if splits.iter().any(|split| split.builds.get().is_none()) {
-            let threads = std::thread::available_parallelism()
-                .map_or(1, std::num::NonZero::get)
-                .clamp(1, 32)
-                .min(splits.len().max(1));
             let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..threads {
-                    scope.spawn(|| {
-                        while let Some(split) =
-                            splits.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                        {
-                            split.builds();
-                        }
-                    });
+            on_threads(splits.len(), || {
+                while let Some(split) =
+                    splits.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    split.builds();
                 }
             });
         }
@@ -423,23 +428,15 @@ impl Catalog {
         }
         let picked: Vec<std::sync::Mutex<Option<usize>>> =
             groups.iter().map(|_| std::sync::Mutex::new(None)).collect();
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .clamp(1, 32)
-            .min(groups.len().max(1));
         let next = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((_, ats)) = groups.get(idx) else {
-                            break;
-                        };
-                        let first = ats.iter().copied().find(|&at| splits[at].builds());
-                        *picked[idx].lock().expect("sample slot") = first;
-                    }
-                });
+        on_threads(groups.len(), || {
+            loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((_, ats)) = groups.get(idx) else {
+                    break;
+                };
+                let first = ats.iter().copied().find(|&at| splits[at].builds());
+                *picked[idx].lock().expect("sample slot") = first;
             }
         });
         let mut ats: Vec<usize> = picked
@@ -1024,6 +1021,29 @@ pub fn splits() -> impl Iterator<Item = &'static Deployment> {
     repository().splits()
 }
 
+/// `work` on as many threads as `items` and the machine allow, up to 32, each
+/// taking items until none are left. On wasm32, which spawns no thread, the
+/// caller's thread takes them all.
+fn on_threads(items: usize, work: impl Fn() + Sync) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = items;
+        work();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, 32)
+            .min(items.max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(&work);
+            }
+        });
+    }
+}
+
 /// `f` over each of `rows` with its trace on `platform`, where that builds:
 /// tracing each once, on up to 32 threads. The results come back in the
 /// order `rows` lists.
@@ -1036,23 +1056,15 @@ pub fn sweep_over<'a, T: Send>(
     let slots: Vec<std::sync::Mutex<Option<T>>> =
         items.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .clamp(1, 32)
-        .min(items.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        break;
-                    };
-                    if let Ok(trace) = item.try_trace(platform) {
-                        *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
-                    }
-                }
-            });
+    on_threads(items.len(), || {
+        loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            if let Ok(trace) = item.try_trace(platform) {
+                *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
+            }
         }
     });
     slots
@@ -1221,6 +1233,9 @@ mod lb1_tests {
             ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("ergo", "ergo-mini-bf16-kv-bf16"),
             ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
+            ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
+            ("lfm2_moe", "lfm25-24b-a2b-mini-bf16-kv-bf16"),
+            ("nanbeige4", "nanbeige43-3b-mini-bf16-kv-bf16"),
             ("infix", "infix-v1-mini-bf16-kv-bf16"),
             ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
             ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
@@ -1377,8 +1392,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            111,
-            "expected 111 single-file model packages in models/"
+            114,
+            "expected 114 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

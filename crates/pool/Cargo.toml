@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@yale.edu>"]
-description = "First-class compute-less KV page Pool: pinned host-DRAM LRU cache backed by local directory or NIXL object store, served over the bulk transport link."
+description = "First-class compute-less KV page Pool: pinned host-DRAM LRU cache backed by local directory or NIXL object store, registered directly with pie-controller and served over the bulk transport link."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -15,10 +15,8 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1.0"
-fabric = { path = "../fabric", features = ["links"] }
-futures = "0.3.33"
+fabric = { path = "../fabric", features = ["client"] }
 ids = { path = "../ids" }
-tarpc = { version = "0.38", features = ["serde-transport", "serde-transport-bincode", "tcp"] }
 transport = { path = "../transport", features = ["tcp"] }
 tokio = { version = "1.53", features = ["net", "sync", "rt", "rt-multi-thread", "time"] }
 tracing = "0.1"
@@ -28,7 +26,8 @@ tracing = "0.1"
 nixl = ["transport/nixl"]
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["sync", "rt", "macros", "rt-multi-thread"] }
+controller = { path = "../controller" }
+tokio = { version = "1.53", features = ["sync", "rt", "macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

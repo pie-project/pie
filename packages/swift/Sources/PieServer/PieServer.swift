@@ -59,9 +59,6 @@ public final class PieServer: Sendable {
     }
 
     public let summary: Summary
-    /// `host:port` the gateway listens on with `listen` (the OS's port for
-    /// port 0), else nil.
-    public let listenAddress: String?
     let handle: Handle
 
     /// The C handle; every call on it is safe from any thread.
@@ -72,7 +69,6 @@ public final class PieServer: Sendable {
     private init(handle: Handle) throws {
         self.handle = handle
         summary = try JSONDecoder.snakeCase.decode(Summary.self, from: Data(String(cString: pie_server_summary(handle.pointer)).utf8))
-        listenAddress = pie_server_listen_addr(handle.pointer).map { String(cString: $0) }
     }
 
     deinit {
@@ -82,21 +78,18 @@ public final class PieServer: Sendable {
 
     /// Boots `model` (a `.metal.zt` from `pie model import`) with `languages`
     /// installed; `home` holds the inferlet cache and defaults to
-    /// `<Caches>/pie`. With `listen` (`"127.0.0.1:8080"`) pie's gateway also
-    /// serves it there: its WebSocket and the OpenAI-compatible HTTP routes.
-    /// One server at a time per process.
+    /// `<Caches>/pie`. One server at a time per process.
     public static func start(
         model: URL,
         configuration: Configuration = Configuration(),
         languages: [Language] = [],
-        listen: String? = nil,
         home: URL = .cachesDirectory.appending(path: "pie", directoryHint: .isDirectory)
     ) async throws -> PieServer {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let config = try String(decoding: JSONEncoder().encode(configuration), as: UTF8.self)
         let handle = try await blocking {
             var pointer: OpaquePointer?
-            try check { error in pie_server_start(model.path(percentEncoded: false), config, home.path(percentEncoded: false), listen, &pointer, error) }
+            try check { error in pie_server_start(model.path(percentEncoded: false), config, home.path(percentEncoded: false), &pointer, error) }
             return Handle(pointer: pointer!)
         }
         let server: PieServer

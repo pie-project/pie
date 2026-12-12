@@ -40,8 +40,7 @@
   ],
   "dependencies": {
     "@pie-project/client": "^0.6.0",
-    "@pie-project/server-web": "0.6.4",
-    "ws": "^8.23.1"
+    "@pie-project/server-web": "0.6.4"
   },
   "license": "Apache-2.0",
   "repository": {

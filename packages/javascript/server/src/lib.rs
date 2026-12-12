@@ -1,11 +1,11 @@
-//! `@pie-project/server`: what `pie serve` boots, inside a Node process.
+//! `@pie-project/server`: embedded Pie runtime inside a Node process.
 //!
-//! [`worker::Server::serve`] brings up the worker and, beside it, the
-//! controller and the gateway with its HTTP routes, from the same config file
-//! the CLI reads. Its calls block, so each runs as a napi async task on the
-//! libuv thread pool and reaches JavaScript as a promise. A handle
-//! garbage-collected without `shutdown()` still tears the engine down, on a
-//! thread of its own so the collector is not held.
+//! [`server::Server::start`] brings up the embedded runtime and engine from the
+//! same config schema the CLI reads, speaking in-process sessions with zero
+//! network sockets. Blocking calls run as napi async tasks on the libuv thread
+//! pool and reach JavaScript as promises. A handle garbage-collected without
+//! `shutdown()` still tears the engine down, on a thread of its own so the
+//! collector is not held.
 
 use std::sync::{Arc, Mutex};
 
@@ -16,17 +16,15 @@ type Live = Arc<server::Server>;
 
 #[napi]
 pub struct Server {
-    url: String,
     live: Mutex<Option<Live>>,
 }
 
 #[napi]
 impl Server {
-    /// `ws://host:port` the gateway listens on; its HTTP routes share the
-    /// port. With `server.listen` at port 0 this is the port the OS handed out.
+    /// In-process engine URI (`pie://local`).
     #[napi(getter)]
     pub fn url(&self) -> String {
-        self.url.clone()
+        "pie://local".to_string()
     }
 
     /// True until `shutdown()` resolves.
@@ -59,6 +57,42 @@ impl Server {
         }))
     }
 
+    #[napi]
+    pub fn open_session(&self) -> Result<u32> {
+        self.live("open session")?
+            .open_session()
+            .map_err(|e| failed("open session", format!("{e:#}")))
+    }
+
+    #[napi]
+    pub fn close_session(&self, session: u32) {
+        if let Ok(server) = self.live("close session") {
+            server.close_session(session);
+        }
+    }
+
+    #[napi]
+    pub fn send_frame(&self, session: u32, frame: Buffer) -> Result<()> {
+        self.live("send frame")?
+            .send_frame(session, &frame)
+            .map_err(|e| failed("send frame", format!("{e:#}")))
+    }
+
+    #[napi(ts_return_type = "Promise<Buffer[]>")]
+    pub fn recv_frames(
+        &self,
+        session: u32,
+        max_wait_ms: u32,
+        max: u32,
+    ) -> Result<AsyncTask<RecvFrames>> {
+        Ok(AsyncTask::new(RecvFrames {
+            server: self.live("recv frames")?,
+            session,
+            max_wait_ms: u64::from(max_wait_ms),
+            max: max as usize,
+        }))
+    }
+
     /// Stop every engine, join them, and release the runtime. Idempotent.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn shutdown(&self) -> AsyncTask<Shutdown> {
@@ -81,6 +115,29 @@ impl Drop for Server {
         if let Some(server) = self.live.lock().unwrap().take() {
             std::thread::spawn(move || server.shutdown());
         }
+    }
+}
+
+pub struct RecvFrames {
+    server: Live,
+    session: u32,
+    max_wait_ms: u64,
+    max: usize,
+}
+
+#[napi]
+impl Task for RecvFrames {
+    type Output = Vec<Vec<u8>>;
+    type JsValue = Vec<Buffer>;
+
+    fn compute(&mut self) -> Result<Vec<Vec<u8>>> {
+        self.server
+            .recv_frames(self.session, self.max_wait_ms, self.max)
+            .map_err(|e| failed("recv frames", format!("{e:#}")))
+    }
+
+    fn resolve(&mut self, _env: Env, frames: Vec<Vec<u8>>) -> Result<Vec<Buffer>> {
+        Ok(frames.into_iter().map(Buffer::from).collect())
     }
 }
 
@@ -193,19 +250,19 @@ fn boot(toml_str: &str, home: &str) -> Result<Server> {
     init_tracing();
     let config =
         server::Config::parse(toml_str).map_err(|e| invalid("config", format!("{e:#}")))?;
-    let server = server::Server::serve(config, std::path::Path::new(home))
-        .map_err(|e| failed("start", format!("{e:#}")))?;
-    let addr = server.listen_addr().expect("a served worker listens");
+    let server = server::Server::start(
+        config,
+        std::path::Path::new(home),
+        server::Engine::Configured,
+    )
+    .map_err(|e| failed("start", format!("{e:#}")))?;
     Ok(Server {
-        url: format!("ws://{addr}"),
         live: Mutex::new(Some(Arc::new(server))),
     })
 }
 
-/// Boot from a config in the shape of `pie serve`'s config file
-/// (`{server: {port: 0}, model: {...}}`), keeping the runtime's files under
-/// `home`. Resolves once engines are up, weights are loaded and the listener
-/// is bound.
+/// Boot from a config in the shape of `pie serve`'s config file, keeping the
+/// runtime's files under `home`. Resolves once engines are up and weights are loaded.
 #[napi(ts_return_type = "Promise<Server>")]
 pub fn start(config: serde_json::Value, home: String) -> Result<AsyncTask<Boot>> {
     if !config.is_object() {

@@ -31,8 +31,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{
-    ProcessGuard, assert_live_tallies, free_loopback_addr, pie_bin, post_chat_completion,
-    post_chat_raw, probe_profile_dump, spawn_shard, write_user_profile_override,
+    ProcessGuard, TestCluster, assert_live_tallies, free_loopback_addr, pie_bin,
+    post_chat_completion, post_chat_raw, probe_profile_dump, spawn_join_follower,
+    write_user_profile_override,
 };
 use server::tp_gate::{RelRmseStats, assert_tp_metrics_within_bounds};
 
@@ -155,7 +156,7 @@ fn decode_tok_s(addr: SocketAddr) -> f64 {
     toks as f64 / t.elapsed().as_secs_f64()
 }
 
-fn serve_cmd(zt: &Path, home: &Path, listen: SocketAddr) -> Command {
+fn serve_cmd(zt: &Path, home: &Path, controller: SocketAddr) -> Command {
     let mut cmd = Command::new(pie_bin());
     cmd.args([
         "serve",
@@ -163,39 +164,45 @@ fn serve_cmd(zt: &Path, home: &Path, listen: SocketAddr) -> Command {
         "--engine",
         "metal",
         "--no-measure",
-        "--listen",
-        &listen.to_string(),
+        "--controller",
+        &controller.to_string(),
     ])
     .env("PIE_HOME", home);
     cmd
 }
 
-fn spawn_tp2(zt: &Path, tmp: &Path) -> (ProcessGuard, ProcessGuard, SocketAddr) {
+fn spawn_tp2(zt: &Path, tmp: &Path) -> (TestCluster, ProcessGuard, ProcessGuard, SocketAddr) {
+    let cluster = TestCluster::start();
+    let rdv_addr = free_loopback_addr();
     let token_file = tmp.join("tp2.token");
     std::fs::write(&token_file, "single-mac-metal-tp2-secret").expect("write token");
-    let (shard, shard_addr) = spawn_shard(
+    let shard = spawn_join_follower(
         &tmp.join("shard-home"),
-        &token_file,
+        &rdv_addr.to_string(),
+        Some(&token_file),
         "metal",
         None,
         Some(zt),
-        "Metal TP rank 1 pie shard",
+        None,
+        "Metal TP rank 1 pie serve --join",
     );
-    let addr = free_loopback_addr();
-    let mut cmd = serve_cmd(zt, &tmp.join("tp-home"), addr);
+    let mut cmd = serve_cmd(zt, &tmp.join("tp-home"), cluster.controller_addr);
     cmd.args([
-        "--tp-shards",
-        &format!("local,{shard_addr}"),
+        "--tp",
+        "2",
+        "--rendezvous",
+        &rdv_addr.to_string(),
         "--auth-token-file",
         &token_file.display().to_string(),
     ]);
     let serve = ProcessGuard::spawn_and_wait(
         &mut cmd,
-        "Server ready",
+        "Cluster runtime ready",
         "Metal TP=2 pie serve",
         Duration::from_secs(600),
     );
-    (serve, shard, addr)
+    let addr = cluster.gateway_http_addr;
+    (cluster, serve, shard, addr)
 }
 
 fn compare_prompt_logprobs(
@@ -241,37 +248,43 @@ fn gate_model(label: &str, zt: &Path) {
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // 1-rank reference.
-    let one_addr = free_loopback_addr();
+    let one_cluster = TestCluster::start();
     let mut one = ProcessGuard::spawn_and_wait(
-        &mut serve_cmd(zt, &tmp.path().join("one-home"), one_addr),
-        "Server ready",
+        &mut serve_cmd(
+            zt,
+            &tmp.path().join("one-home"),
+            one_cluster.controller_addr,
+        ),
+        "Cluster runtime ready",
         format!("{label} 1-rank pie serve"),
         Duration::from_secs(600),
     );
-    let reference = prompt_logprobs(one_addr);
-    let one_tok_s = decode_tok_s(one_addr);
+    let reference = prompt_logprobs(one_cluster.gateway_http_addr);
+    let one_tok_s = decode_tok_s(one_cluster.gateway_http_addr);
     one.stop_graceful(Duration::from_secs(10));
+    drop(one_cluster);
 
     // 1-rank benign perturbation baseline on the same Apple GPU.
     let baseline =
         probe_profile_dump(&tmp.path().join("probe-home"), "metal").map(|(device, _)| {
             let nudged_home = tmp.path().join("one-nudged-home");
             write_user_profile_override(&nudged_home, "metal", &device, METAL_BENIGN_NUDGE);
-            let nudged_addr = free_loopback_addr();
+            let nudged_cluster = TestCluster::start();
             let mut nudged = ProcessGuard::spawn_and_wait(
-                &mut serve_cmd(zt, &nudged_home, nudged_addr),
-                "Server ready",
+                &mut serve_cmd(zt, &nudged_home, nudged_cluster.controller_addr),
+                "Cluster runtime ready",
                 format!("{label} 1-rank nudged pie serve"),
                 Duration::from_secs(600),
             );
-            let nudged_lp = prompt_logprobs(nudged_addr);
+            let nudged_lp = prompt_logprobs(nudged_cluster.gateway_http_addr);
             nudged.stop_graceful(Duration::from_secs(10));
+            drop(nudged_cluster);
             let (stats, _, _, _, _) = compare_prompt_logprobs(label, &reference, &nudged_lp);
             stats
         });
 
     // TP=2.
-    let (mut serve, mut shard, addr) = spawn_tp2(zt, tmp.path());
+    let (_tp_cluster, mut serve, mut shard, addr) = spawn_tp2(zt, tmp.path());
     let tp = prompt_logprobs(addr);
     let (toks, text) =
         post_chat_completion(addr, "Explain tensor parallelism in two sentences.", 64)
@@ -337,7 +350,7 @@ fn metal_tp2_rank1_sigkill_mid_decode_answers_with_an_error() {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (serve, mut shard, addr) = spawn_tp2(&zt, tmp.path());
+    let (_cluster, serve, mut shard, addr) = spawn_tp2(&zt, tmp.path());
     let bound = Duration::from_secs(120);
     let started = Instant::now();
     let request = std::thread::spawn(move || {

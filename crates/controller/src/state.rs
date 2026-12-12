@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use fabric::control::{EpGroupId, EpGroupMember, Health, Role, WorkerStatus};
-use ids::{GatewayId, MemberId, WorkerId};
+use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
 #[derive(Debug, Clone)]
 pub struct Worker {
@@ -26,12 +26,21 @@ pub struct Gateway {
     pub last_hb: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct Pool {
+    pub addr: String,
+    pub last_hb: Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct Cluster {
     pub worker_epoch: u64,
     pub gateway_epoch: u64,
     pub workers: HashMap<WorkerId, Worker>,
     pub gateways: HashMap<GatewayId, Gateway>,
+    pub pools: HashMap<PoolId, Pool>,
+    /// Shared monotonic counter across runtime [`WorkerId`]s and [`PoolId`]s so
+    /// `Directory` / PLEX site ids (`WorkerId(pool_id.0)`) never collide.
     next_worker_id: u64,
     next_gateway_id: u64,
 }
@@ -64,7 +73,10 @@ impl Cluster {
         now: Instant,
     ) -> WorkerId {
         let id = match prior {
-            Some(id) if self.workers.get(&id).is_none_or(|w| w.addr == addr) => {
+            Some(id)
+                if self.workers.get(&id).is_none_or(|w| w.addr == addr)
+                    && !self.pools.contains_key(&PoolId(id.0)) =>
+            {
                 self.next_worker_id = self.next_worker_id.max(id.0 + 1);
                 id
             }
@@ -115,6 +127,31 @@ impl Cluster {
         };
         self.gateways.insert(id, Gateway { addr, last_hb: now });
         id
+    }
+
+    /// A pool registering, sharing the worker id namespace so `Directory` and
+    /// PLEX tables can address both runtimes and pools without collisions.
+    pub fn insert_pool_as(&mut self, prior: Option<PoolId>, addr: String, now: Instant) -> PoolId {
+        let id = match prior {
+            Some(id)
+                if self.pools.get(&id).is_none_or(|p| p.addr == addr)
+                    && !self.workers.contains_key(&WorkerId(id.0)) =>
+            {
+                self.next_worker_id = self.next_worker_id.max(id.0 + 1);
+                id
+            }
+            _ => {
+                let id = PoolId(self.next_worker_id);
+                self.next_worker_id += 1;
+                id
+            }
+        };
+        self.pools.insert(id, Pool { addr, last_hb: now });
+        id
+    }
+
+    pub fn remove_pool(&mut self, id: PoolId) -> bool {
+        self.pools.remove(&id).is_some()
     }
 
     /// The gateway that authors the cluster-wide tables: the live one with
@@ -185,7 +222,13 @@ impl Cluster {
                 }
                 None => false,
             },
-            MemberId::Pool(_) => true,
+            MemberId::Pool(id) => match self.pools.get_mut(&id) {
+                Some(p) => {
+                    p.last_hb = now;
+                    true
+                }
+                None => false,
+            },
         }
     }
 
@@ -305,8 +348,9 @@ impl Cluster {
         changed
     }
 
-    pub fn evict_expired(&mut self, now: Instant, timeout: Duration) -> (usize, usize) {
-        let (before_w, before_g) = (self.workers.len(), self.gateways.len());
+    pub fn evict_expired(&mut self, now: Instant, timeout: Duration) -> (usize, usize, usize) {
+        let (before_w, before_g, before_p) =
+            (self.workers.len(), self.gateways.len(), self.pools.len());
         let expired_ep_groups: HashSet<EpGroupId> = self
             .workers
             .values()
@@ -322,9 +366,12 @@ impl Cluster {
         });
         self.gateways
             .retain(|_, g| now.duration_since(g.last_hb) <= timeout);
+        self.pools
+            .retain(|_, p| now.duration_since(p.last_hb) <= timeout);
         (
             before_w - self.workers.len(),
             before_g - self.gateways.len(),
+            before_p - self.pools.len(),
         )
     }
 }
@@ -416,7 +463,7 @@ mod health {
         cluster.touch(MemberId::Runtime(ep0), t2);
         cluster.touch(MemberId::Runtime(dp0), t2);
         cluster.touch(MemberId::Runtime(dp1), t2);
-        let (removed_w, _) = cluster.evict_expired(t2, timeout);
+        let (removed_w, _, _) = cluster.evict_expired(t2, timeout);
         assert_eq!(removed_w, 2);
         assert!(!cluster.workers.contains_key(&ep0));
         assert!(!cluster.workers.contains_key(&ep1));

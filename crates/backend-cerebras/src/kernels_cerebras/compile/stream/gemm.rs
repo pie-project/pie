@@ -2119,7 +2119,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let lo =
             crate::kernels_cerebras::compile::check::lo_dsds(&files, "gpe.csl", &BTreeMap::new());
-        assert_eq!(lo, 127);
+        assert_eq!(lo, 125);
         assert!(lo <= crate::kernels_cerebras::compile::check::LO_DSDS);
         let (narrow, why) = at(16).unwrap_or_else(|e| panic!("{e}"));
         assert!(narrow.is_empty(), "16 x 128 refused");
