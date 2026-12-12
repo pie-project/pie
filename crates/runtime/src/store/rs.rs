@@ -634,6 +634,15 @@ impl RsStore {
         RsSlotId(slot + self.wpages.base())
     }
 
+    pub fn window_credit(&self, slot: u32) -> Option<u32> {
+        let pages = if self.hybrid() {
+            &self.wpages
+        } else {
+            &self.pages
+        };
+        pages.credit_ref(RsSlotId(slot.checked_add(pages.base())?))
+    }
+
     /// The window buffer's table of `ws` (engine numbering) and the row its
     /// entry 0 holds, where the store buffers windowed layers' rows: a
     /// hybrid's window buffer, or the pages of a store of windowed layers

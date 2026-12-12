@@ -543,3 +543,34 @@ fn a_fold_s_freed_slots_stay_held_until_its_fire_settles() {
     assert!(rs.free().pages >= free_before - theirs.len() as u32 + freed.len() as u32);
     settle(&mut rs, out.txn);
 }
+
+/// Under the VM layer a window-buffer table names logical ids, not the slot
+/// refs their credits hold, on a store of windowed layers alone and on a
+/// hybrid: the stale-ref check passes a live id and refuses one given back.
+#[test]
+fn the_stale_ref_check_reads_window_ids_through_their_credits() {
+    for (facts, apart) in [(windowed_facts(), 0), (hybrid_facts(), 1)] {
+        let (_shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let units = |n| RsUnits {
+            slots: 0,
+            pages: n,
+            wbuf: n * apart,
+        };
+        let first = |grant: &crate::store::rs::RsGrant| {
+            *grant.pages.iter().chain(&grant.wpages).next().unwrap()
+        };
+        let given = rs.reserve(units(64)).unwrap();
+        let kept = rs.reserve(units(1)).unwrap();
+        let live = rs.engine_id(first(&kept));
+        assert!(rs.window_credit(live).is_some_and(|slot| slot != live));
+        let gone = rs.engine_id(first(&given));
+        rs.release_reservation(given);
+        drop(rs);
+        let check =
+            |refs| crate::scheduler::lane::unassigned_ref_of(&stores, &one_lane_fire(WB, refs));
+        assert_eq!(check(vec![live]), None);
+        assert!(check(vec![gone]).is_some_and(|why| why.contains(&format!("slot ref {gone}"))));
+    }
+}
