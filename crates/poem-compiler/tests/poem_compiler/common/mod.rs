@@ -81,3 +81,24 @@ pub fn bake(trace: &Trace) -> Result<CompiledModel, Error> {
 pub fn bake_with(trace: &Trace, profile: &DeviceProfile) -> Result<CompiledModel, Error> {
     compile_axes(trace, &budgets_of(trace), profile)
 }
+
+/// `f` of each of `rows` traced on `platform`, on the catalog's sweep
+/// threads, in `rows`' order. A row that does not trace panics by name, as
+/// [`poem_compiler::catalog::Deployment::trace`] does.
+pub fn sweep_each<T: Send>(
+    rows: &[&'static poem_compiler::catalog::Deployment],
+    platform: Platform,
+    f: impl Fn(&poem_compiler::catalog::Deployment, Trace) -> T + Sync,
+) -> Vec<T> {
+    let found = poem_compiler::catalog::sweep_over(rows.iter().copied(), platform, |row, trace| {
+        (row.name.clone(), f(row, trace))
+    });
+    if found.len() < rows.len() {
+        for row in rows {
+            if !found.iter().any(|(name, _)| *name == row.name) {
+                drop(row.trace(platform));
+            }
+        }
+    }
+    found.into_iter().map(|(_, each)| each).collect()
+}
