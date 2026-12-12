@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::bpe::BpeTable;
+use crate::loader::{QWEN_SPLIT_REGEX, QWEN2_SPLIT_REGEX};
 use crate::{AddedToken, BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
 
 pub const VERSION: &str = "pie.tokenizer/1";
@@ -34,6 +35,10 @@ pub fn descriptor_for_model(config: &[u8], descriptor: &[u8]) -> Result<Option<V
         return Ok(None);
     }
     let mut descriptor: Descriptor = serde_json::from_slice(descriptor)?;
+    ensure!(
+        descriptor.version == VERSION,
+        "unsupported tokenizer descriptor version"
+    );
     let PipelineDescriptor::ByteLevelRegex {
         nfc: true,
         collapse_whitespace: false,
@@ -48,11 +53,10 @@ pub fn descriptor_for_model(config: &[u8], descriptor: &[u8]) -> Result<Option<V
     let [SplitterDescriptor::Isolated(pattern)] = splitters.as_mut_slice() else {
         return Ok(None);
     };
-    const LETTERS_ONLY: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-    if pattern != LETTERS_ONLY {
+    if pattern != QWEN2_SPLIT_REGEX {
         return Ok(None);
     }
-    crate::loader::QWEN_SPLIT_REGEX.clone_into(pattern);
+    QWEN_SPLIT_REGEX.clone_into(pattern);
     Ok(Some(serde_json::to_vec(&descriptor)?))
 }
 
