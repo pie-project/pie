@@ -1582,7 +1582,7 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
             .await
             .map_err(|error| failed("giving back the snapshot's shares", error))?;
     }
-    blocking(move || maintenance::delete(&root, &dir, manifest)).await?;
+    blocking(move || maintenance::delete(&root, &dir, manifest.as_ref())).await?;
     Ok(json!({ "ok": true }))
 }
 
