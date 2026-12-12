@@ -339,6 +339,7 @@ pub(crate) fn unassigned_ref_of(
                 .collect()
         })
         .collect();
+    let rs = stores.rs.lock().unwrap();
     let pool = shared.lock().unwrap();
     frame.steps.iter().enumerate().find_map(|(at, step)| {
         // The fire a lane is of: its logical id and how long ago its
@@ -362,19 +363,19 @@ pub(crate) fn unassigned_ref_of(
                 .iter()
                 .map(|(shape, pairs)| (*shape, pairs.iter().flatten().copied().collect()))
                 .collect();
-            let tables: Vec<(::engine::chunk::ShapeId, Vec<u32>)> =
-                lane.tables.iter().filter(|(shape, _)| Some(*shape) != list).cloned().collect();
-            let unlent = list.and_then(|shape| {
-                kv_refs(lane, list)
-                    .find(|page| {
-                        credits[page].is_none_or(|credit| pool.unassigned(&[(shape, vec![credit])]).is_some())
-                    })
-                    .map(|page| (shape, page))
+            let credit = |shape, id| match Some(shape) {
+                at if at == list => credits[&id],
+                at if at == pool.window_buffer().map(|shape| shape.id) => rs.window_credit(id),
+                _ => Some(id),
+            };
+            let tables = lane.tables.iter().flat_map(|(shape, refs)| refs.iter().map(move |&id| (*shape, id)));
+            let reserve = list.into_iter().flat_map(|list| lane.reserve.iter().map(move |&page| (list, page)));
+            let unlent = tables.chain(reserve).find(|&(shape, id)| {
+                credit(shape, id).is_none_or(|credit| pool.unassigned(&[(shape, vec![credit])]).is_some())
             });
             let held = [
-                ("its tables", pool.unassigned(&tables)),
+                ("its tables or reserve", unlent),
                 ("its record", pool.unassigned(&fixed)),
-                ("its kv list or reserve", unlent),
             ]
             .into_iter()
             .find_map(|(what, found)| found.map(|found| (what, found, "which the pool has not handed out to its shape")));

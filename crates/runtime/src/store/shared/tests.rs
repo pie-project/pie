@@ -1029,11 +1029,19 @@ fn the_stale_ref_check_reads_kv_page_ids_through_their_credits() {
     let gone = rest.pop().unwrap();
     kv.release_device_reservation(vec![gone]);
     drop(kv);
-    let fire = |pages: Vec<u32>| crate::engine::FrameFire {
+    let check =
+        |pages| crate::scheduler::lane::unassigned_ref_of(&stores, &one_lane_fire(LIST, pages));
+    assert_eq!(check(moved.iter().map(|page| page.0).collect()), None);
+    assert!(check(vec![gone.0]).is_some_and(|why| why.contains(&format!("slot ref {}", gone.0))));
+}
+
+/// A fire of one lane naming `refs` in its table of `shape`.
+fn one_lane_fire(shape: EngineShape, refs: Vec<u32>) -> crate::engine::FrameFire {
+    crate::engine::FrameFire {
         steps: vec![crate::engine::StepFire {
             submission: ::engine::Step {
                 lanes: vec![Lane {
-                    tables: vec![(LIST, pages)],
+                    tables: vec![(shape, refs)],
                     ..Lane::default()
                 }],
                 ..::engine::Step::default()
@@ -1047,8 +1055,5 @@ fn the_stale_ref_check_reads_kv_page_ids_through_their_credits() {
             shapes: None,
         }],
         wave_slot: 0,
-    };
-    let check = |pages| crate::scheduler::lane::unassigned_ref_of(&stores, &fire(pages));
-    assert_eq!(check(moved.iter().map(|page| page.0).collect()), None);
-    assert!(check(vec![gone.0]).is_some_and(|why| why.contains(&format!("slot ref {}", gone.0))));
+    }
 }
