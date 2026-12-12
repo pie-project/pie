@@ -1575,14 +1575,14 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
     if !dir.exists() {
         return Err(no_snapshot(name));
     }
-    let d = dir.clone();
-    let manifest = blocking(move || Ok(maintenance::read_manifest(&d).ok())).await?;
-    if let Some(shares) = manifest.as_ref().and_then(|m| m.shards.as_ref()) {
-        scheduler::drop_slots(0, space(&root), shares.id.clone())
+    let shard_space = space(&root);
+    let owed = blocking(move || maintenance::retire(&root, &dir)).await?;
+    if let Some((id, owed)) = owed {
+        scheduler::drop_slots(0, shard_space, id)
             .await
-            .map_err(|error| failed("giving back the snapshot's shares", error))?;
+            .map_err(|error| failed("the snapshot name was removed; shares remain owed", error))?;
+        let _ = std::fs::remove_file(owed);
     }
-    blocking(move || maintenance::delete(&root, &dir, manifest)).await?;
     Ok(json!({ "ok": true }))
 }
 
