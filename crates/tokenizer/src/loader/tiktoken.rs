@@ -345,7 +345,7 @@ mod tests {
         .unwrap();
 
         let tokenizer = from_file(&model_path).unwrap();
-        assert_eq!(tokenizer.split_regex(), Some(QWEN4_TIKTOKEN_REGEX));
+        assert_eq!(tokenizer.split_regex(), Some(QWEN_SPLIT_REGEX));
         assert_eq!(
             tokenizer.vocab_size(),
             (base_vocab_size + QWEN4_RESERVED_SPECIAL_TOKENS) as usize
