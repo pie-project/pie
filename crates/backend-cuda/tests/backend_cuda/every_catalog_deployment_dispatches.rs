@@ -44,7 +44,7 @@ const CANNOT_SERVE: &[(&str, &[&str])] = &[
     ("gemma4-e4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
 ];
 
-/// Each catalog row and split, traced once: its name, the ops it names (the
+/// Each row, traced once: its name, the ops it names (the
 /// split M-RoPE under its own name) and whether it traced to nothing on
 /// [`PLATFORM`]. A row that does not trace panics by name.
 struct Traced {
@@ -54,10 +54,8 @@ struct Traced {
     platform: Platform,
 }
 
-fn traced() -> Vec<Traced> {
-    let rows: Vec<_> = poem_compiler::catalog::deployments()
-        .chain(poem_compiler::catalog::splits())
-        .collect();
+fn traced(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) -> Vec<Traced> {
+    let rows: Vec<_> = rows.collect();
     let traced =
         poem_compiler::catalog::sweep_over(rows.iter().copied(), PLATFORM, |row, trace| Traced {
             name: row.name.clone(),
@@ -118,9 +116,33 @@ fn stopped(traced: &[Traced]) -> BTreeMap<String, BTreeSet<String>> {
     stopped
 }
 
+/// Over the catalog's sample, and the rows [`CANNOT_SERVE`] exempts, which
+/// the exemptions are checked against.
 #[test]
 fn every_catalog_deployment_dispatches_every_case() {
-    let traced = traced();
+    let mut names = BTreeSet::new();
+    let exempted = CANNOT_SERVE
+        .iter()
+        .filter_map(|(name, _)| poem_compiler::catalog::deployment(name));
+    every_catalog_deployment_dispatches_over(
+        poem_compiler::catalog::sample()
+            .chain(exempted)
+            .filter(|row| names.insert(row.name.clone())),
+    );
+}
+
+/// [`every_catalog_deployment_dispatches_every_case`] over every row and split
+/// the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn every_catalog_deployment_dispatches_every_row() {
+    every_catalog_deployment_dispatches_over(poem_compiler::catalog::every());
+}
+
+fn every_catalog_deployment_dispatches_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
+    let traced = traced(rows);
     let stopped = stopped(&traced);
     every_catalog_deployment_dispatches(&stopped);
     no_exemption_outlives_its_reason(&stopped);

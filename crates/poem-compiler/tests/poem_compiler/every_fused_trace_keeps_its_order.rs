@@ -7,16 +7,14 @@ use poem_ir::{Fault, Platform};
 /// whose laminar cover tree verifies cleanly.
 #[test]
 fn every_fused_trace_keeps_its_order() {
-    every_fused_trace_keeps_its_order_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::sample());
 }
 
-/// [`every_fused_trace_keeps_its_order`] over every split the catalog builds, not a sample of them.
+/// [`every_fused_trace_keeps_its_order`] over every row and split the catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn every_fused_trace_keeps_its_order_every_split() {
-    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn every_fused_trace_keeps_its_order_every_row() {
+    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::every());
 }
 
 fn every_fused_trace_keeps_its_order_over(
