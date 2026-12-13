@@ -249,6 +249,7 @@ SPECS = [
         template = TEMPLATE_CHATML,
         tokenizer = TOKENIZER,
         arch = "qwen3_5",
+        parts = ["vision"],
         layers = 24,
         vocab = 248320,
         hidden = 2048,
@@ -267,10 +268,13 @@ SPECS = [
         tied = True,
         routed = False,
         inter = 6144,
-        vision = None,
-        vision_with_mtp = False,
+        vision = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096),
+        vision_with_mtp = True,
         dflash = {},
-        schema = [schema(weights = dtype.u4g64, kv = dtype.bf16)],
+        schema = [
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+        ],
     ),
     spec(
         "qwen35-d3b",
@@ -329,6 +333,7 @@ SPECS = [
         dflash = {},
         schema = [
             schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
             schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
             schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
             schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
@@ -412,6 +417,7 @@ SPECS = [
         schema = [
             schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dflash"),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
             schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
             schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
             schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
@@ -423,6 +429,7 @@ SPECS = [
         template = TEMPLATE_CHATML,
         tokenizer = TOKENIZER,
         arch = "qwen3_5",
+        parts = ["vision"],
         drafters = ["mtp", "dflash", "dflash2"],
         layers = 40,
         vocab = 248320,
@@ -445,7 +452,7 @@ SPECS = [
         top_k = 8,
         inter = 512,
         shared_inter = 512,
-        vision = None,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
         vision_with_mtp = False,
         dflash = {
             "dflash": struct(
@@ -494,6 +501,8 @@ SPECS = [
             schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.e4m3),
             schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.bf16),
             schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.e4m3tile128a8], kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
         ],
     ),
     spec(
@@ -538,6 +547,7 @@ SPECS = [
         template = TEMPLATE_CHATML,
         tokenizer = TOKENIZER,
         arch = "qwen3_5",
+        parts = ["vision"],
         layers = 48,
         vocab = 248320,
         hidden = 3072,
@@ -559,13 +569,15 @@ SPECS = [
         top_k = 8,
         inter = 1024,
         shared_inter = 1024,
-        vision = None,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
         vision_with_mtp = False,
         dflash = {},
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
         ],
     ),
     spec(
