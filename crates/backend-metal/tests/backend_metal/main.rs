@@ -69,6 +69,7 @@ mod mpp_attention_over_a_bf16_pool_matches_fp64;
 mod norm_plane;
 mod the_block_dyn_conv_matches_its_reference;
 mod the_conditioning_ops_answer_their_host_reference;
+mod the_dense_routed_matmul_matches_its_dots;
 mod the_folded_qmv_answers_the_reference;
 mod the_gated_delta_scans_agree;
 mod the_hadamard_transform_agrees;

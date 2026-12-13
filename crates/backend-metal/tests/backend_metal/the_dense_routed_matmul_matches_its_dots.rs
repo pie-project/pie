@@ -1,0 +1,134 @@
+#![cfg(target_vendor = "apple")]
+
+use crate::common::{bf16, noise};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::linear::moe::{self, RoutedScratch};
+use poem_ir::Dtype;
+
+/// A bf16 bank's routed rows, sorted and batched a row tile an expert, land
+/// each route's dot with its expert's rows, at every tile the sort takes.
+#[test]
+fn every_routed_row_answers_its_experts_dense_dots() {
+    let _device = crate::device_alone();
+    let Ok(device) = Context::bind() else {
+        return;
+    };
+    let handles = Handles::new();
+    let pipelines = Pipelines::new();
+    let tuning = backend_metal::chip::tuning(
+        r#"
+[kernel]
+moe.tile_rows = [
+  { when = "per_expert >= 32", value = 32 },
+  { when = "per_expert >= 8", value = 16 },
+  { value = 8 },
+]
+"#,
+        false,
+    );
+    // (experts, tokens, fan-out, K, N): tiles of 32, 16 and 8; a K with a
+    // tail past the 64-wide step.
+    let cases = [
+        (4u32, 200u32, 2u32, 256u32, 128u32),
+        (6, 40, 2, 160, 64),
+        (16, 12, 1, 128, 96),
+    ];
+    for &(experts, tokens, top_k, k, n) in &cases {
+        let pairs = tokens * top_k;
+        let stored = |value: f32| f32::from_bits(value.to_bits() & 0xffff0000);
+        let weight = |at: u64| stored((f32::from(noise(at)) - 127.0) * 0.0041);
+        let activation = |row: u32, at: u32| {
+            stored((f32::from(noise(u64::from(row * k + at) ^ 0xabcd)) - 127.0) * 0.0197)
+        };
+        let route = |token: u32, slot: u32| (token * 3 + slot * 5 + token / 7) % experts;
+        let upload = |bytes: &[u8]| {
+            let mut buffer = Buffer::zeroed(&device, bytes.len() as u64).expect("a plane");
+            buffer.write(0, bytes).expect("upload");
+            buffer
+        };
+        let bank: Vec<u8> = (0..u64::from(experts) * u64::from(n) * u64::from(k))
+            .flat_map(|at| bf16(weight(at)))
+            .collect();
+        let inputs: Vec<u8> = (0..tokens)
+            .flat_map(|row| (0..k).flat_map(move |at| bf16(activation(row, at))))
+            .collect();
+        let routes: Vec<u8> = (0..tokens)
+            .flat_map(|token| (0..top_k).flat_map(move |slot| route(token, slot).to_le_bytes()))
+            .collect();
+        let sorted = moe::sorted_rows(pairs, experts, &tuning);
+        let output_bytes = u64::from(pairs) * u64::from(n) * 2;
+        let planes = [
+            upload(&bank),
+            upload(&inputs),
+            upload(&routes),
+            upload(&vec![0xa5; output_bytes as usize + 64]),
+            Buffer::zeroed(&device, u64::from(sorted) * 4).expect("perm"),
+            Buffer::zeroed(&device, u64::from(sorted) * 4).expect("row experts"),
+            Buffer::zeroed(&device, u64::from(sorted) * 4).expect("tile experts"),
+            Buffer::zeroed(&device, u64::from(pairs) * 4).expect("inverse"),
+            Buffer::zeroed(&device, u64::from(sorted) * u64::from(k) * 2).expect("sorted x"),
+            Buffer::zeroed(&device, u64::from(sorted) * u64::from(n) * 2).expect("sorted y"),
+            Buffer::zeroed(&device, 4).expect("sums"),
+        ];
+        let at = |plane: usize, rows: u32, width: u32, dtype: Dtype| {
+            let buffer = &planes[plane];
+            let handle = handles.bind(buffer, 0, buffer.bytes()).expect("bind");
+            Tensor::new(handle, rows, width, dtype)
+        };
+        let y = at(3, pairs, n, Dtype::Bf16);
+        let frame = device.frame().expect("frame");
+        let batched = moe::matmul_select_dense_batched(
+            &Sink::new(&device, &frame, &pipelines, &handles),
+            at(1, tokens, k, Dtype::Bf16),
+            at(0, experts * n, k, Dtype::Bf16),
+            None,
+            at(2, tokens, top_k, Dtype::I32),
+            experts,
+            RoutedScratch {
+                perm: at(4, 1, sorted, Dtype::I32),
+                row_expert: at(5, 1, sorted, Dtype::I32),
+                tile_expert: at(6, 1, sorted, Dtype::I32),
+                inv: at(7, 1, pairs, Dtype::I32),
+                x: at(8, sorted, k, Dtype::Bf16),
+                y: at(9, sorted, n, Dtype::Bf16),
+                sums: at(10, 1, 1, Dtype::F32),
+            },
+            y,
+            &tuning,
+        )
+        .expect("the routed matmul fires");
+        assert!(batched, "these routes are wide enough to batch");
+        frame.commit().expect("commit");
+        let got = handles.read(y.buf, output_bytes + 64).expect("read");
+        assert!(
+            got[output_bytes as usize..].iter().all(|&b| b == 0xa5),
+            "write beyond the routed rows at K={k}, N={n}"
+        );
+        for token in 0..tokens {
+            for slot in 0..top_k {
+                let expert = route(token, slot);
+                for col in 0..n {
+                    let row = u64::from(expert * n + col) * u64::from(k);
+                    let (mut want, mut absolute) = (0.0f64, 0.0f64);
+                    for at in 0..k {
+                        let product = f64::from(activation(token, at))
+                            * f64::from(weight(row + u64::from(at)));
+                        want += product;
+                        absolute += product.abs();
+                    }
+                    let offset = (((token * top_k + slot) * n + col) * 2) as usize;
+                    let actual = f32::from_bits(
+                        u32::from(u16::from_le_bytes([got[offset], got[offset + 1]])) << 16,
+                    );
+                    assert!(
+                        (f64::from(actual) - want).abs()
+                            <= 0.008 * want.abs() + 1e-5 + 1e-6 * absolute,
+                        "experts={experts} token={token} slot={slot} col={col}: {actual} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+}
