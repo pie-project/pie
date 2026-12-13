@@ -1342,8 +1342,11 @@ pub fn resolve_source(source: &str) -> Result<Source> {
             .unwrap_or("model")
             .to_string()
     };
+    // Absolute: the plan's shard paths already carry a relative source's
+    // directory, and the walk joins them onto `base()` again
+    // (`src/m/src/m/model.safetensors`).
     Ok(Source {
-        path: path.to_path_buf(),
+        path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
         name,
         origin: canonical.display().to_string(),
     })
