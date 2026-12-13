@@ -14,6 +14,9 @@ load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "attention", "rmsnorm")
 
 TEMPLATE_CHATML = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
+# The 2507 Instruct releases: no thinking block, not even the empty one the
+# hybrid template writes for `enable_thinking: false`.
+TEMPLATE_2507 = template("chatml", tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 # Qwen3-Coder: no thinking block, its calls XML.
 TEMPLATE_CODER = template("qwen3_coder")
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
@@ -47,7 +50,7 @@ SPECS = [
     ),
     spec(
         "qwen3-30b-a3b-2507",
-        template = TEMPLATE_CHATML,
+        template = TEMPLATE_2507,
         tokenizer = TOKENIZER,
         arch = "qwen3_moe",
         layers = 48,
@@ -125,7 +128,7 @@ SPECS = [
     ),
     spec(
         "qwen3-235b-a22b-2507",
-        template = TEMPLATE_CHATML,
+        template = TEMPLATE_2507,
         tokenizer = TOKENIZER,
         arch = "qwen3_moe",
         layers = 94,
@@ -152,7 +155,7 @@ SPECS = [
     spec(
         "qwen3-235b-a22b-2507-mini",
         mini = True,
-        template = TEMPLATE_CHATML,
+        template = TEMPLATE_2507,
         tokenizer = TOKENIZER,
         arch = "qwen3_moe",
         layers = 4,
