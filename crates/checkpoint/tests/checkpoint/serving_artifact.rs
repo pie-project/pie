@@ -308,7 +308,7 @@ fn the_stamp_comes_back_whole_and_a_mismatch_names_the_field() {
         assert!(sentence.contains(&mismatch.artifact), "{sentence}");
         assert!(sentence.contains(&mismatch.deployment), "{sentence}");
         assert!(sentence.contains("nothing here deletes it"), "{sentence}");
-        assert!(sentence.contains("pie model import --force"), "{sentence}");
+        assert!(sentence.contains("ztensor import --force"), "{sentence}");
     }
     assert!(fixture.path.exists(), "a refusal deleted the artifact");
 }
@@ -327,7 +327,7 @@ fn a_profile_version_this_build_does_not_implement_is_not_a_broken_file() {
     assert!(why.contains("nothing here deletes it"), "{why}");
     assert!(
         why.contains(&format!(
-            "pie model import --force {}",
+            "ztensor import --force {}",
             future.to_string_lossy()
         )),
         "{why}",
@@ -474,12 +474,7 @@ fn an_artifact_for_another_shell_is_refused_naming_the_field() {
         .expect_err("a cuda artifact is not servable on metal");
     assert_eq!(why.field, serving::Field::Backend);
     let said = why.refuse("/srv/pie/q3.zt");
-    for wanted in [
-        "backend",
-        "\"cuda\"",
-        "\"metal\"",
-        "pie model import --force",
-    ] {
+    for wanted in ["backend", "\"cuda\"", "\"metal\"", "ztensor import --force"] {
         assert!(
             said.contains(wanted),
             "the refusal does not say {wanted:?}: {said}"

@@ -347,3 +347,19 @@ pub enum ServerMessage {
         name: Option<String>,
     },
 }
+
+/// Summary of a running inferlet process returned by [`ClientMessage::ListProcesses`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub id: String,
+    #[serde(default)]
+    pub tenant: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub program: String,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub elapsed_secs: u64,
+}

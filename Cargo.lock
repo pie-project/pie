@@ -842,6 +842,7 @@ dependencies = [
 name = "checkpoint"
 version = "0.6.0"
 dependencies = [
+ "dirs",
  "half",
  "libc",
  "pie-dtype",
@@ -1554,6 +1555,8 @@ dependencies = [
  "clap",
  "dirs",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -2235,16 +2238,6 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
-
-[[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
 
 [[package]]
 name = "find-msvc-tools"
@@ -4165,46 +4158,18 @@ name = "pie"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "backend-cpu",
- "builtins",
- "checkpoint",
  "clap",
- "comm",
- "controller",
  "daemon",
- "engine",
- "fabric",
- "flate2",
- "gateway",
- "libc",
- "mimalloc",
+ "futures",
  "pie-client",
- "pie-kernel-abi",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "pool",
- "reqwest",
- "runtime",
- "rustls",
+ "rmp-serde",
  "serde",
  "serde_bytes",
  "serde_json",
- "server",
- "shard",
- "state",
- "tar",
  "tempfile",
- "tokenizer",
  "tokio",
- "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
  "toml",
- "tracing",
- "transport",
- "tune",
- "ztensor",
 ]
 
 [[package]]
@@ -4283,20 +4248,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "pie-dev"
+name = "pie-doctor"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "builtins",
  "checkpoint",
  "clap",
  "daemon",
  "mimalloc",
  "pie-client",
+ "pie-poem-compiler",
+ "pie-profile",
  "runtime",
  "serde",
  "serde_json",
  "server",
  "tokio",
+ "toml",
  "tune",
 ]
 
@@ -4457,6 +4426,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-server"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "controller",
+ "daemon",
+ "fabric",
+ "gateway",
+ "mimalloc",
+ "server",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pie-server-node"
 version = "0.6.0"
 dependencies = [
@@ -4480,6 +4465,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-tune"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "daemon",
+ "engine",
+ "mimalloc",
+ "pie-client",
+ "pie-kernel-abi",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tune",
+]
+
+[[package]]
 name = "pie-wafer"
 version = "0.6.0"
 dependencies = [
@@ -4494,6 +4503,45 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "pie-worker"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "backend-cpu",
+ "checkpoint",
+ "clap",
+ "comm",
+ "controller",
+ "daemon",
+ "engine",
+ "fabric",
+ "gateway",
+ "libc",
+ "mimalloc",
+ "pie-client",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-ir",
+ "pool",
+ "reqwest",
+ "runtime",
+ "rustls",
+ "serde",
+ "serde_json",
+ "server",
+ "shard",
+ "state",
+ "tempfile",
+ "tokenizer",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "transport",
+ "ztensor",
 ]
 
 [[package]]
@@ -5739,6 +5787,7 @@ dependencies = [
  "builtins",
  "checkpoint",
  "comm",
+ "dirs",
  "engine",
  "fabric",
  "futures",
@@ -5750,6 +5799,7 @@ dependencies = [
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
+ "pie-profile",
  "pool",
  "reqwest",
  "rmp-serde",
@@ -6262,17 +6312,6 @@ name = "take_mut"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f764005d11ee5f36500a149ace24e00e3da98b0158b3e2d53a7495660d3f4d60"
-
-[[package]]
-name = "tar"
-version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
-dependencies = [
- "filetime",
- "libc",
- "xattr",
-]
 
 [[package]]
 name = "target-lexicon"
@@ -6888,7 +6927,6 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "tune"
 version = "0.6.0"
 dependencies = [
- "anyhow",
  "backend-cerebras",
  "backend-cuda",
  "backend-metal",
@@ -6896,9 +6934,8 @@ dependencies = [
  "backend-wgpu",
  "backend-xla",
  "checkpoint",
+ "dirs",
  "engine",
- "pie-poem",
- "pie-poem-ir",
  "pie-profile",
  "runtime",
  "serde",
@@ -8462,16 +8499,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
-name = "xattr"
-version = "1.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
-dependencies = [
- "libc",
- "rustix",
-]
-
-[[package]]
 name = "xxhash-rust"
 version = "0.8.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8674,6 +8701,26 @@ dependencies = [
  "unicode-normalization",
  "xxhash-rust",
  "zstd 0.14.3",
+]
+
+[[package]]
+name = "ztensor-cli"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "checkpoint",
+ "clap",
+ "daemon",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-ir",
+ "runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokenizer",
+ "toml",
+ "ztensor",
 ]
 
 [[package]]

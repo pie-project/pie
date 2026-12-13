@@ -7,16 +7,16 @@ export function addonPath(): string | null;
 export type Config = string | Record<string, unknown>;
 
 export interface StartOptions {
-  /** What to serve: a Hugging Face repo, a path, an imported artifact's name. In the browser: the artifact's URL. */
+  /** Path to a `.zt` artifact or checkpoint directory. In the browser: the artifact's URL. */
   model: string;
-  /** The rest of the config (server, engine, sandbox, …), as an object; TOML text is accepted for a bare `start(config)`. */
-  config?: Record<string, unknown> | string;
-  /** Node: where the runtime keeps its files (installed inferlets, languages, caches, models); `$PIE_HOME`, else `~/.pie`. */
-  home?: string;
+  /** The rest of the config (server, engine, runtime, sandbox, …), as an object. */
+  config?: Record<string, unknown>;
+  /** Node: optional derived-cache directory override (`[runtime] cache_dir`). */
+  cacheDir?: string;
   /**
    * Browser only: poem files over the ones this build embeds, each a path under
-   * a models directory to its text or a URL. Node reads `<home>/models/`, and
-   * refuses this option rather than ignore it.
+   * a models directory to its text or a URL. Node uses `config.runtime.models_dir`,
+   * and refuses this option rather than ignore it.
    */
   packages?: Record<string, string | URL>;
   /** Browser only: download progress of a lazy boot. */

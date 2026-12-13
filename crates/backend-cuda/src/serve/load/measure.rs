@@ -270,7 +270,7 @@ pub(super) fn say_stale_banks(
         .collect();
     eprintln!(
         "backend-cuda: rates: `[rates] product_ns`: {} decode product bank(s) served by their \
-         figures stored under a stale key (`pie tune` or a re-export refreshes them): {}",
+         figures stored under a stale key (`pie-tune` or a re-export refreshes them): {}",
         banks.len(),
         banks.join(", ")
     );

@@ -8,6 +8,8 @@ pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
 
 pub const RUNTIME_QUANT_KEY: &str = "pie_runtime_quant";
 
+pub const CONFIG_OBJECT: &str = "model/config";
+
 pub fn is_meta(name: &str) -> bool {
     name.starts_with(META_PREFIX)
 }

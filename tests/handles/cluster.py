@@ -4,10 +4,9 @@ device. The worker holding a session's handles is killed, and the session must
 hear so: never a run again elsewhere, never an empty handle in the lost one's
 place.
 
-    PIE_HOME=/tmp/pie-test python3 tests/handles/cluster.py --log-dir /tmp/c
+    python3 tests/handles/cluster.py --config ./config.toml --model ./qwen35.zt --log-dir /tmp/c
 
-Build `pie`, `pie-controller`, `pie-gateway` and `working-set-handles` first;
-PIE_HOME needs config.toml and the model imported.
+Build `pie-worker`, `pie-controller`, `pie-gateway` and `working-set-handles` first.
 """
 import argparse, asyncio, os, re, signal, socket, subprocess, sys, time
 from pathlib import Path
@@ -18,13 +17,14 @@ from pie_client import PieClient
 from pie_client.client import HandleError
 
 BIN = ROOT / "target/release"
-HOME = Path(os.environ["PIE_HOME"])
 EX = ROOT / "inferlets/target/wasm32-wasip3/release"
 PROMPT = list(range(1000, 1060))
 a = argparse.ArgumentParser()
+a.add_argument("--config", required=True)
 a.add_argument("--log-dir", required=True)
-a.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
+a.add_argument("--model", required=True)
 args = a.parse_args()
+BASE_CFG = Path(args.config)
 LOGS = Path(args.log_dir); LOGS.mkdir(parents=True, exist_ok=True)
 results = []
 
@@ -42,11 +42,11 @@ def spawn(name, argv, config=None):
     cmd = [str(argv[0])] + (["--config", str(config)] if config else []) + argv[1:]
     log = open(LOGS / f"{name}.log", "w")
     return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                            env=dict(os.environ, PIE_HOME=str(HOME), RUST_BACKTRACE="1"))
+                            env=dict(os.environ, RUST_BACKTRACE="1"))
 
 
 def worker_config(i, controller, gateway, listen):
-    t = (HOME / "config.toml").read_text()
+    t = BASE_CFG.read_text()
     t = re.sub(r'^source = "[^"]*"', f'source = "{args.model}"', t, flags=re.M)
     t = re.sub(r'^listen = "[^"]*"', f'listen = "{listen}"', t, flags=re.M)
     t = t.replace("# max_context     = 32768", "max_context = 4096\n#")
@@ -85,7 +85,7 @@ async def main():
     workers = {}
     for i in range(2):
         cfg = worker_config(i, f"127.0.0.1:{ctl}", f"127.0.0.1:{gw_w}", f"127.0.0.1:{port()}")
-        workers[i] = spawn(f"worker{i}", [BIN / "pie", "--metrics-listen", f"127.0.0.1:{port()}", "serve"], cfg)
+        workers[i] = spawn(f"worker{i}", [BIN / "pie-worker", "--metrics-listen", f"127.0.0.1:{port()}"], cfg)
         await asyncio.sleep(25)  # one at a time: each sizes itself by what the device has free
     try:
         uri = f"ws://127.0.0.1:{gw}"

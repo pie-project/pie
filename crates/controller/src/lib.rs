@@ -129,6 +129,7 @@ pub struct ControllerHandle {
     directory_rx: watch::Receiver<DirectoryView>,
     /// The cluster policies, when any run.
     cluster: Arc<Mutex<Option<Arc<cluster::Host>>>>,
+    listen_addr: Option<String>,
     shutdown: CancellationToken,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -136,6 +137,10 @@ pub struct ControllerHandle {
 pub type Handle = ControllerHandle;
 
 impl ControllerHandle {
+    #[must_use]
+    pub fn listen_addr(&self) -> Option<&str> {
+        self.listen_addr.as_deref()
+    }
     pub async fn register_worker(&self, info: WorkerInfo) -> WorkerId {
         let (reply, rx) = oneshot::channel();
         let _ = self.cmd.send(Command::RegisterWorker { info, reply }).await;
@@ -459,6 +464,7 @@ pub fn embed(config: Config) -> ControllerHandle {
         directory_dirty,
         directory_rx,
         cluster: Arc::new(Mutex::new(cluster)),
+        listen_addr: None,
         shutdown,
         tasks: Arc::new(Mutex::new(vec![actor_task, reaper_task, directory_task])),
     }
@@ -540,10 +546,11 @@ async fn publish_directory(
 }
 
 pub async fn run(config: Config) -> Result<ControllerHandle> {
-    let handle = embed(config.clone());
-    let serve = service::serve(&config.listen, handle.clone(), handle.shutdown.clone())
+    let mut handle = embed(config.clone());
+    let (bound, serve) = service::serve(&config.listen, handle.clone(), handle.shutdown.clone())
         .await
         .with_context(|| format!("bind controller Control endpoint on {}", config.listen))?;
+    handle.listen_addr = Some(bound);
     handle
         .tasks
         .lock()

@@ -12,8 +12,7 @@ cd "$(dirname "$0")/../.."
 
 engine=${PIE_ENGINE:-wgpu}
 work=${PIE_LAVAPIPE_WORK:-$(mktemp -d)}
-export PIE_HOME="$work/home"
-mkdir -p "$PIE_HOME"
+mkdir -p "$work/cache"
 port=${PIE_LAVAPIPE_PORT:-28419}
 ctrl_port=$((port + 1))
 worker_port=$((port + 2))
@@ -25,17 +24,29 @@ tok=()
 if [ -n "${PIE_TOKENIZER_DIR:-}" ]; then tok=(--tokenizer "$PIE_TOKENIZER_DIR"); fi
 python3 scripts/tiny_qwen35.py "$work/snapshot" "${tok[@]}"
 
-echo "== pie with the $engine engine"
-cargo build --release -p pie-controller -p pie-gateway
-cargo build --release -p pie --features "$engine"
+echo "== pie daemons + thin client + ztensor ($engine engine)"
+cargo build --release -p pie -p pie-controller -p pie-gateway -p ztensor-cli
+cargo build --release -p pie-worker --features "$engine"
 controller=./target/release/pie-controller
 gateway=./target/release/pie-gateway
+worker=./target/release/pie-worker
 pie=./target/release/pie
+ztensor=./target/release/ztensor
 echo "== inferlets (wasm32-wasip3)"
 (cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
 
-echo "== import"
-"$pie" model import "$work/snapshot" --deployment qwen35-tiny-u4g64-kv-bf16 --keep-source
+echo "== ztensor import"
+artifact="$work/tiny.$engine.zt"
+"$ztensor" import "$work/snapshot" --platform "$engine" --deployment qwen35-tiny-u4g64-kv-bf16 --out "$artifact"
+
+lang_toml=""
+if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
+  mkdir -p "$work/lang-root"
+  for language in python javascript; do
+    tar -C "$work/lang-root" -xzf "$PIE_LANGUAGES_DIR/pie-language-$language.tar.gz"
+  done
+  lang_toml="languages_dir = \"$work/lang-root/languages\""
+fi
 
 # llvmpipe is too slow to time the roofline rates on (a measuring boot ran
 # past seven minutes and its fences timed out): the load measures nothing
@@ -47,12 +58,15 @@ case "$engine" in
   vulkan) engine_toml=$'type = "vulkan"\ndevice = ["vulkan:0"]' ;;
   *) echo "PIE_ENGINE must be wgpu or vulkan"; exit 2 ;;
 esac
-cat > "$PIE_HOME/config.toml" <<TOML
+cat > "$work/config.toml" <<TOML
 [server]
 listen = "127.0.0.1:$port"
 [model]
 name = "default"
-source = "snapshot"
+source = "$artifact"
+[runtime]
+cache_dir = "$work/cache"
+$lang_toml
 [engine]
 $engine_toml
 measure = false
@@ -71,7 +85,7 @@ if [ -z "$icd" ]; then echo "no lavapipe ICD under /usr/share/vulkan/icd.d (inst
 ctrl_pid=$!
 "$gateway" --listen "127.0.0.1:$port" --worker-listen "127.0.0.1:$worker_port" --controller "127.0.0.1:$ctrl_port" > "$work/gateway.log" 2>&1 &
 gw_pid=$!
-VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" "$pie" -c "$PIE_HOME/config.toml" serve --controller "127.0.0.1:$ctrl_port" > "$work/serve.log" 2>&1 &
+VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" "$worker" -c "$work/config.toml" --controller "127.0.0.1:$ctrl_port" > "$work/serve.log" 2>&1 &
 server=$!
 trap 'kill $server $gw_pid $ctrl_pid 2>/dev/null || true' EXIT
 for _ in $(seq 1 300); do
@@ -94,10 +108,9 @@ curl -fsS -X POST "$http/v1/chat/completions" -H 'content-type: application/json
   | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["choices"][0]["message"]["role"]=="assistant", r; print("chat completion:", json.dumps(r["choices"][0]["message"])[:120])'
 
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
-  echo "== a Python and a JavaScript inferlet, under their language components"
-  for language in python javascript; do "$pie" language install "$PIE_LANGUAGES_DIR/pie-language-$language.tar.gz"; done
-  "$pie" inferlet install inferlets/text-completion-py/main.py
-  "$pie" inferlet install inferlets/text-completion-js/index.js
+  echo "== a Python and a JavaScript inferlet, uploaded live over WebSocket"
+  "$pie" -c "$work/config.toml" install inferlets/text-completion-py/main.py
+  "$pie" -c "$work/config.toml" install inferlets/text-completion-js/index.js
   for name in text-completion-py text-completion-js; do
     uv run --project packages/python/client python scripts/ci/launch.py "$ws" "$name" | tee /dev/stderr | grep -q '^ok' || exit 1
   done

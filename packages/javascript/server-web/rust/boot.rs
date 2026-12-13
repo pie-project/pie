@@ -23,7 +23,7 @@ pub async fn boot(
     device: Option<crate::engine::Device>,
 ) -> Result<Summary> {
     let artifact = PathBuf::from(MODELS_DIR).join(model_name);
-    let mut config = settings.config(&artifact, &PathBuf::from("/"))?;
+    let mut config = settings.config(&artifact)?;
     config.server.worker_threads = 1;
     config.engine.memory.disk_path = Some(PathBuf::from(KV_DIR));
     let Mount { len, fetch } = mount;
@@ -40,7 +40,7 @@ pub async fn boot(
             Some(device) => Engine::Opened(crate::engine::open(device)?),
             None => Engine::None,
         };
-        Embedded::load(&config, std::path::Path::new("/"), engine, Vec::new())
+        Embedded::load(&config, engine, Vec::new())
     })
     .await?;
     if let Some(stats) = ztensor::memfs::lazy_stats(&artifact) {

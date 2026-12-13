@@ -22,7 +22,7 @@ test('a server installs language components and inferlets from bytes', () => {
 
 test('under Node, `packages` is refused rather than ignored', async () => {
   const packages = { 'qwen_3.poem': '# edited\n' };
-  await assert.rejects(Server.start({ model: 'Qwen/Qwen3.5-0.8B', packages }), /<home>\/models/);
+  await assert.rejects(Server.start({ model: '/tmp/qwen.zt', packages }), /models_dir/);
 });
 
 test('with `model`, the config must be an object', async () => {

@@ -1,0 +1,49 @@
+[package]
+name = "pie-tune"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Hardware profile measurement, kernel manifest tuning, and fleet runahead sweep tool (`pie-tune`)."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[[bin]]
+name = "pie-tune"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["backend-cuda", "tune/cuda"]
+rocm = ["backend-cuda", "tune/rocm"]
+backend-cuda = ["tune/backend-cuda"]
+metal = ["tune/metal"]
+vulkan = ["tune/vulkan"]
+wgpu = ["tune/wgpu"]
+xla = ["tune/xla"]
+cerebras = ["tune/cerebras"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+client = { package = "pie-client", path = "../../crates/client" }
+daemon = { path = "../../crates/daemon" }
+engine = { path = "../../crates/engine" }
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+pie-kernel-abi = { path = "../../crates/kernel-abi" }
+poem = { package = "pie-poem", path = "../../crates/poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
+poem-exec = { package = "pie-poem-exec", path = "../../crates/poem-exec" }
+poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
+profile = { package = "pie-profile", path = "../../crates/profile" }
+runtime = { path = "../../crates/runtime" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.53", features = ["full"] }
+tune = { path = "../../crates/tune" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

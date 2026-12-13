@@ -936,7 +936,7 @@ pub(crate) fn at_load(
             for &(n, k) in &served {
                 tracing::info!(
                     "kernel.dense: {n}x{k}: served by the curves stored under their stale key, \
-                     until the next export round or `pie tune` times them again"
+                     until the next export round or `pie-tune` times them again"
                 );
             }
             curves = with;

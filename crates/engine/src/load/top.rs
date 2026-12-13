@@ -427,7 +427,7 @@ impl fmt::Display for Refused {
             Refused::NoRates { device, key } => write!(
                 f,
                 "device {device} has no rates in its profile for this model: `[rates] {key}` is \
-                 unstated (or stated at nothing), so nothing weighs its top rung; `pie tune <backend> --rates` measures \
+                 unstated (or stated at nothing), so nothing weighs its top rung; `pie-tune <backend> --rates` measures \
                  it"
             ),
             Refused::NoRung(no) => no.fmt(f),

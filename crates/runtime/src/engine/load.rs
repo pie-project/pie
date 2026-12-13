@@ -226,8 +226,8 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
             "{path:?} was imported with the package `{}`, which this build's catalog does not \
              hold{}",
             stamp.package,
-            match crate::catalog::installed() {
-                Some(models) => format!(" (it reads {models:?} and what it embeds)"),
+            match crate::catalog::overlay_path() {
+                Some(models) => format!(" (it reads {models:?} over what it embeds)"),
                 None => String::new(),
             }
         )
@@ -259,7 +259,7 @@ fn packaged_inner(
             ?artifact,
             package = stamp.package,
             "the package differs from the one the artifact was imported with; it serves if its \
-             layout is the same, and `pie model import` writes the artifact again if not"
+             layout is the same, and `ztensor import` writes the artifact again if not"
         );
     }
     let (model, base) = package.manifest().parse(&stamp.deployment).ok_or_else(|| {
@@ -312,7 +312,8 @@ pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
     }
     let source = open_source(checkpoint)?;
     let metadata = checkpoint_metadata(checkpoint)?;
-    first_fit(&metadata, platform, catalog().fits(&source, platform)).map_err(|misses| {
+    let cat = catalog();
+    first_fit(&metadata, platform, cat.fits(&source, platform)).map_err(|misses| {
         anyhow!(
             "{checkpoint:?} matches no deployment this build ships:\n  {}",
             misses.join("\n  ")
@@ -371,7 +372,7 @@ pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
                     .ok()
                     .flatten()
                     .and_then(|stamp| {
-                        let pkg = catalog().package(&stamp.package)?;
+                        let pkg = crate::catalog::package(&stamp.package)?;
                         Some(
                             !stamp.package_digest.is_empty()
                                 && stamp.package_digest != pkg.digest(),
@@ -381,7 +382,7 @@ pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
                 if stale_digest || poem::import::is_older_layout_plane(&source, missing) {
                     return anyhow!(
                         "this package was imported with an older layout; re-import with \
-                         `pie model import --force {name}` ({artifact:?} misses `{missing}`)"
+                         `ztensor import --force -d {name}` ({artifact:?} misses `{missing}`)"
                     );
                 }
             }
@@ -411,7 +412,8 @@ pub fn conversion_contract(
     platform: Platform,
 ) -> Option<(String, ModelContract)> {
     let target = convert_target();
-    for deployment in catalog().candidates_of(source, platform) {
+    let cat = catalog();
+    for deployment in cat.candidates_of(source, platform) {
         let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
             Err(why) => {
@@ -652,7 +654,8 @@ mod tests {
             why.contains("gemma4-vision"),
             "the refusal names what was asked for: {why}"
         );
-        let ships = catalog()
+        let cat = catalog();
+        let ships = cat
             .deployments()
             .next()
             .expect("a catalog of at least one row");
@@ -669,7 +672,8 @@ mod tests {
         let source = ztensor::Source::open(&path).expect("open the checkpoint");
         let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
 
-        let row = catalog().deployments().next().expect("a one-rank row");
+        let cat = catalog();
+        let row = cat.deployments().next().expect("a one-rank row");
         let why = conversion_contract_named(&source, &metadata, Platform::Cuda, &row.name)
             .expect_err("no row reads a checkpoint of one stranger")
             .to_string();

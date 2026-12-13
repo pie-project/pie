@@ -29,7 +29,7 @@ impl Spill {
          its objects are this trace's plane names, so a hole in it is a name this build \
          declares and that file does not hold. The stamp was checked at open, so this \
          is not a foreign recipe — it is a trace that has gained a plane since the \
-         artifact was written. Run `pie model import --force` on the source it names."
+         artifact was written. Run `ztensor import --force` on the source it names."
     }
 }
 

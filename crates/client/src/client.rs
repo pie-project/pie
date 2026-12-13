@@ -410,11 +410,8 @@ impl Client {
             path: path.to_path_buf(),
             source,
         })?;
-        let file = path
-            .file_name()
-            .and_then(|f| f.to_str())
-            .ok_or_else(|| Error::InvalidInput(format!("{path:?} has no file name")))?;
-        self.add_program_bytes(&blob, file).await
+        let file = program_file(path)?;
+        self.add_program_bytes(&blob, &file).await
     }
 
     /// [`Client::add_program`] for bytes, which came as `file`.
@@ -712,25 +709,57 @@ impl Client {
         }
     }
 
-    pub async fn list_processes(&self) -> Result<Vec<String>> {
+    pub async fn list_process_infos(&self) -> Result<Vec<crate::message::ProcessInfo>> {
         let msg = ClientMessage::ListProcesses { corr_id: 0 };
         let (ok, result) = self.send_msg_and_wait(msg).await?;
-        if ok {
-            let ids: Vec<String> = result
-                .split(',')
-                .map(|s| {
-                    s.trim()
-                        .trim_matches('"')
-                        .trim_matches('[')
-                        .trim_matches(']')
-                        .to_string()
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-            Ok(ids)
-        } else {
-            Err(Error::request("List processes", result))
+        if !ok {
+            return Err(Error::request("List processes", result));
         }
+        if let Ok(infos) = serde_json::from_str::<Vec<crate::message::ProcessInfo>>(&result) {
+            return Ok(infos);
+        }
+        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&result) {
+            return Ok(ids
+                .into_iter()
+                .map(|id| crate::message::ProcessInfo {
+                    id,
+                    tenant: String::new(),
+                    username: String::new(),
+                    program: String::new(),
+                    input: String::new(),
+                    elapsed_secs: 0,
+                })
+                .collect());
+        }
+        let ids: Vec<crate::message::ProcessInfo> = result
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .trim_matches('"')
+                    .trim_matches('[')
+                    .trim_matches(']')
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .map(|id| crate::message::ProcessInfo {
+                id,
+                tenant: String::new(),
+                username: String::new(),
+                program: String::new(),
+                input: String::new(),
+                elapsed_secs: 0,
+            })
+            .collect();
+        Ok(ids)
+    }
+
+    pub async fn list_processes(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_process_infos()
+            .await?
+            .into_iter()
+            .map(|info| info.id)
+            .collect())
     }
 
     pub async fn terminate_process(&self, process_id: &str) -> Result<()> {
@@ -745,6 +774,34 @@ impl Client {
             Err(Error::request("Terminate process", result))
         }
     }
+}
+
+/// Canonical upload filename for an inferlet source/component at `path`:
+/// entry scripts (`main.py`, `index.js`, `index.mjs`) inherit their parent
+/// directory's name, `_` normalizes to `-`, and `.mjs` normalizes to `.js`.
+pub fn program_file(path: &Path) -> Result<String> {
+    let raw_ext = path.extension().and_then(|e| e.to_str()).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{} has no extension; a program is a `.wasm`, `.py` or `.js` file",
+            path.display()
+        ))
+    })?;
+    let extension = if raw_ext == "mjs" { "js" } else { raw_ext };
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::InvalidInput(format!("{} has no file name", path.display())))?;
+    let name = if matches!(stem, "main" | "index") && extension != "wasm" {
+        std::fs::canonicalize(path)
+            .ok()
+            .and_then(|p| p.parent()?.file_name()?.to_str().map(str::to_string))
+            .filter(|dir| !dir.is_empty())
+            .unwrap_or_else(|| stem.to_string())
+    } else {
+        stem.to_string()
+    };
+    Ok(format!("{}.{extension}", name.replace('_', "-")))
 }
 
 impl ClientInner {

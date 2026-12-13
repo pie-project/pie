@@ -181,12 +181,12 @@ fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budg
 #[cfg(feature = "backend-cuda")]
 fn device_boot(
     opts: &CudaEngineOptions,
-    home: &Path,
+    profiles_path: &Path,
     cache_dir: &Path,
     measure: bool,
 ) -> Result<DeviceBoot> {
     let mut knobs = Knobs {
-        profiles: Some(home.join("profiles")),
+        profiles: Some(profiles_path.to_path_buf()),
         measuring: engine::rates::Measuring::of(measure),
         ..Knobs::default()
     };
@@ -227,8 +227,8 @@ fn device_boot(
 }
 
 #[cfg(feature = "backend-cuda")]
-fn dump_device_boot(home: &Path, boot: &DeviceBoot, group_id: usize, rank: Option<usize>) {
-    let dir = home.join("logs");
+fn dump_device_boot(cache_dir: &Path, boot: &DeviceBoot, group_id: usize, rank: Option<usize>) {
+    let dir = cache_dir.join("logs");
     let name = match rank {
         Some(rank) => format!("engine-boot-g{group_id}-r{rank}.txt"),
         None => format!("engine-boot-g{group_id}.txt"),
@@ -382,14 +382,14 @@ fn validate_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
     }
     Err(anyhow!(
         "model {snapshot_dir:?} is neither a .zt artifact nor a snapshot directory; \
-         `pie model import` writes the former"
+         `ztensor import` writes the former"
     ))
 }
 
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub(crate) fn metal_boot_doc(
     diagnostics: Option<&str>,
-    home: &Path,
+    profiles_path: &Path,
     cache_dir: &Path,
     measure: bool,
 ) -> String {
@@ -402,7 +402,7 @@ pub(crate) fn metal_boot_doc(
     }
     boot_doc.push_str(&format!(
         "profiles = {}\ncache = {}\nmeasure = {measure}\n",
-        toml::Value::String(home.join("profiles").display().to_string()),
+        toml::Value::String(profiles_path.display().to_string()),
         toml::Value::String(cache_dir.display().to_string()),
     ));
     boot_doc
@@ -413,7 +413,7 @@ pub(crate) fn vulkan_boot_doc(
     device_index: u32,
     validation: bool,
     pipeline_cache: Option<&Path>,
-    home: &Path,
+    profiles_path: &Path,
     cache_dir: &Path,
     measure: bool,
 ) -> String {
@@ -423,7 +423,7 @@ pub(crate) fn vulkan_boot_doc(
     format!(
         "[vulkan]\ndevice_index = {device_index}\nvalidation = {validation}\npipeline_cache = {}\nprofiles = {}\nmeasure = {measure}\n",
         toml::Value::String(cache.display().to_string()),
-        toml::Value::String(home.join("profiles").display().to_string()),
+        toml::Value::String(profiles_path.display().to_string()),
     )
 }
 
@@ -432,7 +432,7 @@ pub(crate) fn wgpu_boot_doc(
     adapter_index: u32,
     power_preference: &str,
     backends: Option<&str>,
-    home: &Path,
+    profiles_path: &Path,
     measure: bool,
 ) -> String {
     let mut boot_doc = format!(
@@ -447,7 +447,7 @@ pub(crate) fn wgpu_boot_doc(
     }
     boot_doc.push_str(&format!(
         "profiles = {}\nmeasure = {measure}\n",
-        toml::Value::String(home.join("profiles").display().to_string()),
+        toml::Value::String(profiles_path.display().to_string()),
     ));
     boot_doc
 }
@@ -466,7 +466,7 @@ pub(crate) fn wgpu_boot_doc(
 fn open_local_engine(
     options: &EngineOptions,
     snapshot_dir: &Path,
-    home: &Path,
+    profiles_path: &Path,
     cache_dir: &Path,
     group_id: usize,
     max_context: Option<u32>,
@@ -478,7 +478,7 @@ fn open_local_engine(
         group_id,
         &opened,
         snapshot_dir,
-        home,
+        profiles_path,
         cache_dir,
         max_context,
         measure,
@@ -499,9 +499,9 @@ fn open_local_engine(
         EngineOptions::Cuda(opts) => {
             #[cfg(feature = "cuda")]
             ensure_nvenc_registered();
-            let boot = device_boot(opts, home, cache_dir, measure)?;
+            let boot = device_boot(opts, profiles_path, cache_dir, measure)?;
             if opts.verbose {
-                dump_device_boot(home, &boot, group_id, None);
+                dump_device_boot(cache_dir, &boot, group_id, None);
             }
             let backend = backend_cuda::open(boot, runtime::engine::load::contract_for)
                 .map(|engine| Box::new(engine) as DriverBox)
@@ -515,7 +515,12 @@ fn open_local_engine(
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         EngineOptions::Metal(opts) => {
-            let boot_doc = metal_boot_doc(opts.diagnostics.as_deref(), home, cache_dir, measure);
+            let boot_doc = metal_boot_doc(
+                opts.diagnostics.as_deref(),
+                profiles_path,
+                cache_dir,
+                measure,
+            );
             let backend = opened.map_or_else(
                 || {
                     backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
@@ -539,7 +544,7 @@ fn open_local_engine(
                 opts.device_index,
                 opts.validation,
                 opts.pipeline_cache.as_deref(),
-                home,
+                profiles_path,
                 cache_dir,
                 measure,
             );
@@ -564,7 +569,7 @@ fn open_local_engine(
                 opts.adapter_index,
                 &opts.power_preference,
                 opts.backends.as_deref(),
-                home,
+                profiles_path,
                 measure,
             );
             let backend = opened.map_or_else(
@@ -587,7 +592,7 @@ fn open_local_engine(
             let mut boot_doc = format!(
                 "[xla]\ndevice = {}\nprofiles = {}\nmeasure = {measure}\n",
                 opts.device_index,
-                toml::Value::String(home.join("profiles").display().to_string()),
+                toml::Value::String(profiles_path.display().to_string()),
             );
             if let Some(plugin) = &opts.plugin {
                 boot_doc.push_str(&format!(
@@ -678,7 +683,9 @@ fn open_local_engine(
 pub(crate) fn create_engine_backend(
     options: &EngineOptions,
     snapshot_dir: &Path,
-    home: &Path,
+    cache_dir: &Path,
+    profiles_path: &Path,
+    shard_snapshot_dir: Option<&Path>,
     group_id: usize,
     frames_in_flight: u8,
     residency: engine::Residency,
@@ -687,7 +694,6 @@ pub(crate) fn create_engine_backend(
     overrides: &runtime::engine::load::Overrides,
     opened: Option<DriverBox>,
 ) -> Result<GroupEngine> {
-    let cache_dir = &crate::disk::engine_cache_dir(home);
     validate_snapshot_dir(snapshot_dir)?;
 
     #[cfg(feature = "net")]
@@ -699,7 +705,9 @@ pub(crate) fn create_engine_backend(
             1,
             ShardGroupContext {
                 snapshot_dir,
-                home,
+                cache_dir,
+                profiles_path,
+                shard_snapshot_dir,
                 group_id,
                 auth_token_file: None,
                 frames_in_flight,
@@ -715,7 +723,7 @@ pub(crate) fn create_engine_backend(
     let (raw_backend, budgets, platform, _kind) = open_local_engine(
         options,
         snapshot_dir,
-        home,
+        profiles_path,
         cache_dir,
         group_id,
         max_context,
@@ -741,11 +749,12 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
+    let mut core = shard::ShardCore::new(raw_backend).with_blob_cache_dir(cache_dir.join("blobs"));
+    if let Some(snap) = shard_snapshot_dir {
+        core = core.with_snapshot_dir(snap.to_path_buf());
+    }
     let mut backend: runtime::engine::EngineBox = Box::new(shard::group::ShardGroup::solo(
-        shard::Shard::local(Box::new(
-            shard::ShardCore::new(raw_backend)
-                .with_snapshot_dir(crate::disk::shard_snapshot_dir(home)),
-        )),
+        shard::Shard::local(Box::new(core)),
     ));
     let (loaded, deployment, disk_kv_dir) = land(
         &mut backend,
@@ -923,7 +932,9 @@ impl PreparedMesh {
 #[cfg(feature = "net")]
 pub(crate) struct ShardGroupContext<'a> {
     pub snapshot_dir: &'a Path,
-    pub home: &'a Path,
+    pub cache_dir: &'a Path,
+    pub profiles_path: &'a Path,
+    pub shard_snapshot_dir: Option<&'a Path>,
     pub group_id: usize,
     pub auth_token_file: Option<&'a Path>,
     pub frames_in_flight: u8,
@@ -1365,7 +1376,7 @@ fn open_gpu_endpoints(
     pp_stages: u32,
     prejoined: &mut PrejoinedMap,
 ) -> Result<OpenedEndpoints> {
-    let cache_dir = &crate::disk::engine_cache_dir(ctx.home);
+    let cache_dir = ctx.cache_dir;
     let tp_local = pp_stages == 1 && endpoints.len() > 1;
     let mut shards = std::collections::BTreeMap::new();
     let mut kinds = Vec::with_capacity(endpoints.len());
@@ -1377,7 +1388,7 @@ fn open_gpu_endpoints(
             let (eng, b, platform, kind) = open_local_engine(
                 options,
                 ctx.snapshot_dir,
-                ctx.home,
+                ctx.profiles_path,
                 cache_dir,
                 ctx.group_id,
                 ctx.max_context,
@@ -1395,8 +1406,11 @@ fn open_gpu_endpoints(
                     }
                 );
             }
-            let mut core = shard::ShardCore::new(eng)
-                .with_snapshot_dir(crate::disk::shard_snapshot_dir(ctx.home));
+            let mut core =
+                shard::ShardCore::new(eng).with_blob_cache_dir(ctx.cache_dir.join("blobs"));
+            if let Some(snap) = ctx.shard_snapshot_dir {
+                core = core.with_snapshot_dir(snap.to_path_buf());
+            }
             if let Some(tok) = auth_token {
                 core = core.with_auth_token(tok.clone());
             }
@@ -1539,6 +1553,7 @@ fn open_group_engine(
     deployment: String,
     whole_facts: Option<poem_ir::Facts>,
     snapshot_dir: &Path,
+    disk_kv_dir: Option<PathBuf>,
     clamp_stages: bool,
     customize: impl FnOnce(&mut engine::Loaded),
 ) -> Result<GroupEngine> {
@@ -1600,7 +1615,7 @@ fn open_group_engine(
         caps: loaded.caps,
         facts: loaded.facts,
         snapshot_dir: snapshot_dir.to_path_buf(),
-        disk_kv_dir: None,
+        disk_kv_dir,
         backend: Box::new(group),
     })
 }
@@ -1622,7 +1637,7 @@ pub(crate) fn create_cpu_shard_group(
     use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
     use poem_compiler::project::{MeshPlan, project_all_stages};
 
-    let cache_dir = &crate::disk::engine_cache_dir(ctx.home);
+    let cache_dir = ctx.cache_dir;
     validate_snapshot_dir(ctx.snapshot_dir)?;
 
     let (stage_endpoints_in, stage_cut) = match &mesh.topo {
@@ -1944,6 +1959,7 @@ pub(crate) fn create_cpu_shard_group(
         deployment,
         Some(whole_facts),
         ctx.snapshot_dir,
+        None,
         false,
         move |loaded| {
             loaded.caps.classes = whole_classes;
@@ -2156,7 +2172,7 @@ pub(crate) fn create_gpu_shard_group(
     use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
     use poem_compiler::project::{MeshPlan, project_all_stages};
 
-    let cache_dir = &crate::disk::engine_cache_dir(ctx.home);
+    let cache_dir = ctx.cache_dir;
     validate_snapshot_dir(ctx.snapshot_dir)?;
 
     let ep_wire = std::mem::take(&mut mesh.ep_wire);
@@ -2437,6 +2453,14 @@ pub(crate) fn create_gpu_shard_group(
             if platform == poem_ir::Platform::Metal {
                 stage_res.host_kv_budget = None;
             }
+        } else {
+            let persistent = stage_res.disk_kv_persistent;
+            default_disk_kv_dir(
+                &mut stage_res,
+                shards.get(&0).is_some_and(shard::Shard::disk_kv_tier),
+                (ep_size > 1).then_some(ep_rank),
+                || crate::disk::kv_dir(cache_dir, ctx.snapshot_dir, persistent),
+            )?;
         }
         let mut stage_overrides = ctx.overrides.clone();
         if max_tp > 1 {
@@ -2632,6 +2656,14 @@ pub(crate) fn create_gpu_shard_group(
         }
     }
 
+    let group_disk_kv_dir = (pp == 1 && max_tp == 1)
+        .then(|| {
+            stage_reqs
+                .first()
+                .and_then(|(req, _)| req.residency.disk_kv_dir.clone())
+        })
+        .flatten();
+
     open_group_engine(
         &format!("gpu ep={ep_size} pp={pp} tp={tp_per_stage:?}"),
         ep_size,
@@ -2644,6 +2676,7 @@ pub(crate) fn create_gpu_shard_group(
         deployment,
         whole_facts,
         ctx.snapshot_dir,
+        group_disk_kv_dir,
         pp > 1,
         |_| {},
     )
@@ -2752,7 +2785,7 @@ mod tests {
         let gguf = tmp.path().join("model.gguf");
         std::fs::write(&gguf, b"GGUF").unwrap();
         let error = validate_snapshot_dir(&gguf).unwrap_err().to_string();
-        assert!(error.contains("pie model import"), "{error}");
+        assert!(error.contains("ztensor import"), "{error}");
 
         let error = validate_snapshot_dir(&tmp.path().join("nope"))
             .unwrap_err()

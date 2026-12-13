@@ -5,7 +5,7 @@ use runtime::model::ModelMetadata;
 
 use checkpoint::file::read::{parse_metadata, read_meta};
 
-pub const CONFIG_OBJECT: &str = "model/config";
+pub use checkpoint::file::meta::CONFIG_OBJECT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Model {
@@ -34,7 +34,7 @@ impl Model {
             anyhow!(
                 "artifact {} carries no {}; it was written when an artifact \
                      carried a resolved `pie.model/1` document instead of the \
-                     checkpoint's own config. Re-import it with `pie model import`",
+                     checkpoint's own config. Re-import it with `ztensor import`",
                 path.display(),
                 CONFIG_OBJECT,
             )
@@ -200,7 +200,7 @@ fn lift_snapshot_config(path: &Path) -> Result<Vec<u8>> {
     let raw = std::fs::read_to_string(&config).map_err(|err| {
         anyhow!(
             "cannot read {}: {err}; a snapshot must carry the config.json its \
-             encoding is read from (`pie model import` writes an artifact \
+             encoding is read from (`ztensor import` writes an artifact \
              that carries it already)",
             config.display(),
         )
@@ -210,15 +210,11 @@ fn lift_snapshot_config(path: &Path) -> Result<Vec<u8>> {
     Ok(raw.into_bytes())
 }
 
-fn store_dir(home: &Path) -> PathBuf {
-    home.join("artifacts")
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Want<'a> {
     pub backend: Option<&'a str>,
     /// The config's precision and drafter pick between artifacts of one
-    /// model and backend.
+    /// model and backend when `model.source` points at a directory of `.zt` files.
     pub overrides: Option<&'a runtime::engine::load::Overrides>,
 }
 
@@ -241,42 +237,6 @@ impl Want<'_> {
                 _ => true,
             }
     }
-}
-
-fn archive_in(store: &Path, name: &str, want: Want<'_>) -> Result<Option<PathBuf>> {
-    let model_dir = store.join(name);
-    if model_dir.is_dir()
-        && let Some(found) = pick(
-            &model_dir,
-            checkpoint::file::read::discover_zt_files(&model_dir),
-            want,
-        )?
-    {
-        return Ok(Some(found));
-    }
-    if let Ok(parsed) = checkpoint::serving::Name::parse(&format!("{name}.zt")) {
-        let file = store.join(&parsed.slug).join(parsed.render());
-        if file.is_file() {
-            return Ok(Some(file));
-        }
-        if let Some(file) = std::fs::read_dir(store).ok().and_then(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
-                .find(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| checkpoint::serving::slugify(name) == parsed.slug)
-                })
-                .map(|dir| dir.join(parsed.render()))
-                .filter(|file| file.is_file())
-        }) {
-            return Ok(Some(file));
-        }
-    }
-    let flat = store.join(format!("{name}.zt"));
-    Ok(flat.is_file().then_some(flat))
 }
 
 fn pick(dir: &Path, found: Vec<PathBuf>, want: Want<'_>) -> Result<Option<PathBuf>> {
@@ -311,8 +271,8 @@ fn pick(dir: &Path, found: Vec<PathBuf>, want: Want<'_>) -> Result<Option<PathBu
 
     let candidates = named
         .iter()
-        .filter_map(|(path, _)| path.file_stem())
-        .map(|stem| format!("`{}`", stem.to_string_lossy()))
+        .filter_map(|(path, _)| path.file_name())
+        .map(|name| format!("`{}`", name.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(", ");
     let picks = want
@@ -326,7 +286,7 @@ fn pick(dir: &Path, found: Vec<PathBuf>, want: Want<'_>) -> Result<Option<PathBu
         None => String::new(),
     };
     bail!(
-        "{} holds {} artifacts of one model{asked}. Name the one to serve in \
+        "{} holds {} `.zt` artifacts{asked}. Name the file to serve in \
          `[model] source` — {candidates} — or state `[model] weight_precision` or \
          `[model] drafter` to pick between artifacts of one backend.",
         dir.display(),
@@ -334,36 +294,42 @@ fn pick(dir: &Path, found: Vec<PathBuf>, want: Want<'_>) -> Result<Option<PathBu
     )
 }
 
-pub fn resolve(model: &str, want: Want<'_>, home: &Path) -> Result<Model> {
-    if model.trim().is_empty() {
-        bail!("[model].model is empty; set it to a store name or a path to a .zt artifact");
+fn expand_tilde(raw: &str) -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
     }
-    if looks_like_path(model) {
-        let path = PathBuf::from(model);
-        if is_file(&path) {
-            return Ok(if is_artifact_path(&path) {
-                Model::Artifact(path)
-            } else {
-                Model::Snapshot(path)
-            });
-        }
-        if path.is_dir() {
-            return Ok(Model::Snapshot(path));
-        }
-        bail!("model {model:?} does not exist");
-    }
+    PathBuf::from(raw)
+}
 
-    let store = store_dir(home);
-    if let Some(artifact) = archive_in(&store, model, want)? {
-        return Ok(Model::Artifact(artifact));
+pub fn resolve(model: &str, want: Want<'_>) -> Result<Model> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "[model].source is empty; set it to a path to a `.zt` artifact or checkpoint directory"
+        );
     }
-    if let Some(artifact) = archive_in(&store, &model.replace('/', "--"), want)? {
-        return Ok(Model::Artifact(artifact));
+    let path = expand_tilde(trimmed);
+    if is_file(&path) {
+        return Ok(if is_artifact_path(&path) {
+            Model::Artifact(path)
+        } else {
+            Model::Snapshot(path)
+        });
+    }
+    if path.is_dir() {
+        if !path.join("config.json").is_file() {
+            let zts = checkpoint::file::read::discover_zt_files(&path);
+            if let Some(picked) = pick(&path, zts, want)? {
+                return Ok(Model::Artifact(picked));
+            }
+        }
+        return Ok(Model::Snapshot(path));
     }
     bail!(
-        "no model {model:?} in {}; `pie model import <path>` converts a local checkpoint, \
-         and `pie model list` shows what is there",
-        store.display()
+        "model path {trimmed:?} does not exist (pack a local checkpoint into `.zt` with `ztensor import <checkpoint_dir> -o <model.zt>`)"
     )
 }
 
@@ -375,21 +341,6 @@ pub(crate) fn is_file(path: &Path) -> bool {
 pub(crate) fn is_artifact_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zt"))
-}
-
-const CHECKPOINT_EXTENSIONS: [&str; 3] = ["zt", "gguf", "safetensors"];
-
-fn looks_like_path(value: &str) -> bool {
-    value.starts_with('/')
-        || value.starts_with("./")
-        || value.starts_with("../")
-        || value.starts_with('~')
-        || value.contains('\\')
-        || Path::new(value).extension().is_some_and(|ext| {
-            CHECKPOINT_EXTENSIONS
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        })
 }
 
 pub(crate) fn manifest_digest(path: &Path) -> Result<Option<[u8; 32]>> {
@@ -404,11 +355,21 @@ pub(crate) fn model_artifact_digest(snapshot_dir: &Path, memo: &Path) -> Result<
     }
 
     let components = snapshot_dir.components().collect::<Vec<_>>();
-    for pair in components.windows(2) {
+    for (idx, pair) in components.windows(2).enumerate() {
         if pair[0].as_os_str() == "snapshots" {
             let revision = pair[1].as_os_str().to_string_lossy();
-            if !revision.is_empty() {
-                return Ok(*blake3::hash(revision.as_bytes()).as_bytes());
+            let is_git_sha = revision.len() == 40
+                && revision
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if is_git_sha {
+                let mut hasher = blake3::Hasher::new();
+                if idx > 0 {
+                    hasher.update(components[idx - 1].as_os_str().to_string_lossy().as_bytes());
+                    hasher.update(&[0]);
+                }
+                hasher.update(revision.as_bytes());
+                return Ok(*hasher.finalize().as_bytes());
             }
         }
     }
@@ -613,31 +574,26 @@ mod tests {
         let artifact = dir.path().join("model.zt");
         std::fs::write(&artifact, b"stand-in for an artifact").unwrap();
         assert_eq!(
-            resolve(artifact.to_str().unwrap(), Want::default(), dir.path()).unwrap(),
+            resolve(artifact.to_str().unwrap(), Want::default()).unwrap(),
             Model::Artifact(artifact)
         );
     }
 
     fn a_store_name_finds_the_name_a_stamped_import_wrote() {
-        let store = tempfile::tempdir().unwrap();
-        let store = store.path();
-
-        let model = store.join("deepseek");
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("deepseek");
         std::fs::create_dir_all(&model).unwrap();
         let specialized = model.join("deepseek.dsv4-flash-u4g64-u2g64-kv-bf16.metal.zt");
         std::fs::write(&specialized, b"stand-in").unwrap();
         assert_eq!(
-            archive_in(store, "deepseek", Want::default()).unwrap(),
-            Some(specialized),
-            "the name `pie model import` writes under a serving stamp has to \
-             be the name the worker resolves"
+            resolve(model.to_str().unwrap(), Want::default()).unwrap(),
+            Model::Artifact(specialized),
         );
     }
 
     fn a_store_name_naming_two_shells_resolves_to_the_one_this_build_hosts() {
-        let store = tempfile::tempdir().unwrap();
-        let store = store.path();
-        let model = store.join("glm");
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("glm");
         std::fs::create_dir_all(&model).unwrap();
         let cuda = model.join("glm.glm53-flash-u8g64-u2g64-kv-bf16.cuda.zt");
         let vulkan = model.join("glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan.zt");
@@ -646,24 +602,21 @@ mod tests {
 
         for (backend, expected) in [("cuda", &cuda), ("vulkan", &vulkan)] {
             assert_eq!(
-                archive_in(
-                    store,
-                    "glm",
+                resolve(
+                    model.to_str().unwrap(),
                     Want {
                         backend: Some(backend),
                         overrides: None
                     }
                 )
-                .unwrap()
-                .as_ref(),
-                Some(expected),
+                .unwrap(),
+                Model::Artifact(expected.clone()),
                 "a {backend} build serves the {backend} artifact"
             );
         }
 
-        let why = archive_in(
-            store,
-            "glm",
+        let why = resolve(
+            model.to_str().unwrap(),
             Want {
                 backend: Some("metal"),
                 overrides: None,
@@ -672,34 +625,32 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            why.contains("glm.glm53-flash-u8g64-u2g64-kv-bf16.cuda"),
+            why.contains("glm.glm53-flash-u8g64-u2g64-kv-bf16.cuda.zt"),
             "{why}"
         );
         assert!(
-            why.contains("glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan"),
+            why.contains("glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan.zt"),
             "{why}"
         );
 
         assert_eq!(
-            archive_in(
-                store,
-                "glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan",
+            resolve(
+                vulkan.to_str().unwrap(),
                 Want {
                     backend: Some("cuda"),
                     overrides: None
                 }
             )
             .unwrap(),
-            Some(vulkan),
-            "naming the file is how an operator overrides the pick"
+            Model::Artifact(vulkan),
+            "naming the explicit `.zt` file overrides backend filtering"
         );
     }
 
     fn two_artifacts_of_one_backend_are_told_apart_by_the_config() {
         use runtime::engine::load::Overrides;
-        let store = tempfile::tempdir().unwrap();
-        let store = store.path();
-        let model = store.join("glm");
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("glm");
         std::fs::create_dir_all(&model).unwrap();
         let plain = model.join("glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan.zt");
         let mtp = model.join("glm.glm53-flash-mtp-u8g64-u2g64-u4g64-kv-bf16.vulkan.zt");
@@ -722,16 +673,15 @@ mod tests {
             overrides: Some(overrides),
         };
         assert_eq!(
-            archive_in(store, "glm", want(&drafting)).unwrap(),
-            Some(mtp)
+            resolve(model.to_str().unwrap(), want(&drafting)).unwrap(),
+            Model::Artifact(mtp)
         );
         assert_eq!(
-            archive_in(store, "glm", want(&plain_precision)).unwrap(),
-            Some(plain)
+            resolve(model.to_str().unwrap(), want(&plain_precision)).unwrap(),
+            Model::Artifact(plain)
         );
-        let why = archive_in(
-            store,
-            "glm",
+        let why = resolve(
+            model.to_str().unwrap(),
             Want {
                 backend: Some("vulkan"),
                 overrides: None,

@@ -1,33 +1,59 @@
-mod ops;
-mod ui;
+//! Thin Pie CLI client (`pie`).
+//!
+//! Pure network client connecting to a running `pie-server` or `pie-gateway`
+//! over the Pie WebSocket protocol (`/v1/ws`). Carries zero GPU, engine,
+//! runtime, or compiler dependencies.
 
-use std::net::{Ipv4Addr, SocketAddr};
+mod chat;
+mod run;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use fabric::control::Role;
-
-#[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+use client::client::Client;
+use client::crypto::ParsedPrivateKey;
+use daemon::ui;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "pie",
     version,
-    about = "Pie — Programmable Inference Engine",
+    about = "Pie — Thin CLI client for a running `pie-server` or `pie-gateway`",
     disable_help_subcommand = true
 )]
 struct Cli {
-    #[command(flatten)]
-    global: daemon::GlobalArgs,
+    /// Target `pie-server` or `pie-gateway` (`host:port`, `ws://...`, or `http://...`;
+    /// defaults to `[server].listen` in `--config`, else `127.0.0.1:8080`).
+    #[arg(long, short = 's', global = true, value_name = "ADDR_OR_URL")]
+    server: Option<String>,
 
+    /// Explicit config file (`config.toml`) from which `[server].listen` is read when `--server` is omitted.
+    #[arg(long, short = 'c', global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Tenant namespace (`<tenant>/<username>`).
+    #[arg(long, global = true, default_value = "default")]
+    tenant: String,
+
+    /// Client username (`<tenant>/<username>`).
+    #[arg(long, global = true, default_value = "pie-cli")]
+    username: String,
+
+    /// Explicit `x-pie-identity` header override.
+    #[arg(long, global = true, value_name = "IDENTITY")]
+    identity: Option<String>,
+
+    /// Optional PEM or OpenSSH private key file for public-key authentication.
+    #[arg(long, global = true, value_name = "PATH")]
+    key: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
-
-    #[arg(long, global = true, value_name = "WORDS")]
-    diag: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -35,908 +61,624 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Serve a model worker daemon connected to `pie-controller` (`--rendezvous` / `--join` for TP, PP, and EP meshes).
-    Serve(Box<ServeArgs>),
+    /// Run a local `.wasm`/`.py`/`.js` inferlet or a server-installed program.
+    Run(run::RunArgs),
 
-    Run(ops::run::RunArgs),
+    /// Interactive terminal chat or single-turn prompt via `compat-openai`.
+    Chat(chat::ChatArgs),
 
-    Model {
-        #[command(subcommand)]
-        cmd: ops::model::ModelCmd,
+    /// Upload and install a `.wasm`, `.py`, or `.js` inferlet onto the server.
+    Install {
+        /// Local inferlet file (`.wasm`, `.py`, `.js`).
+        path: PathBuf,
     },
 
-    Cache {
-        #[command(subcommand)]
-        cmd: ops::cache::CacheCmd,
+    /// Show served model(s), weights version, and KV cache utilization.
+    Models,
+
+    /// Show server model status and active process count.
+    Status,
+
+    /// Measure round-trip WebSocket ping latency to the server.
+    Ping,
+
+    /// List running inferlet processes on the server.
+    #[command(visible_alias = "list")]
+    Ps,
+
+    /// Attach to a running inferlet process and stream its output.
+    Attach {
+        /// Process UUID (or unambiguous UUID prefix).
+        process_id: String,
+
+        /// Directory to write output files emitted by the process.
+        #[arg(long = "out", short = 'o', value_name = "DIR")]
+        out: Option<PathBuf>,
     },
 
-    Inferlet {
-        #[command(subcommand)]
-        cmd: ops::inferlet::InferletCmd,
+    /// Terminate a running inferlet process.
+    #[command(visible_alias = "kill")]
+    Abort {
+        /// Process UUID (or unambiguous UUID prefix).
+        process_id: String,
     },
 
-    Language {
-        #[command(subcommand)]
-        cmd: ops::language::LanguageCmd,
+    /// Hot-reload weights on the running server from a checkpoint or `.zt` path.
+    Reload {
+        /// Path (on the server host) to the replacement `.zt` artifact or checkpoint directory.
+        path: PathBuf,
+
+        /// Explicit weights version number (defaults to current + 1).
+        #[arg(long)]
+        version: Option<u64>,
     },
 
-    Profile {
+    /// List or delete persistent KV handle snapshots on the server.
+    Snapshot {
         #[command(subcommand)]
-        cmd: ops::profile::ProfileCmd,
+        cmd: SnapshotCmd,
     },
+}
 
-    /// Inspect built-in kernel catalogs or validate drop-in `.star` manifests.
-    Kernel {
-        #[command(subcommand)]
-        cmd: ops::kernel::KernelCmd,
+#[derive(Subcommand, Debug)]
+enum SnapshotCmd {
+    /// List persistent KV snapshots matching an optional prefix.
+    List {
+        #[arg(default_value = "")]
+        prefix: String,
     },
-
-    /// Measure this machine's device and write its profile.
-    Tune(ops::tune::TuneArgs),
-
-    Doctor,
-}
-
-#[derive(clap::Args, Debug)]
-struct ServeArgs {
-    /// Model source (HuggingFace repo, local `.zt`, or catalog deployment).
-    /// Optional when `--config <path>` or `--join <addr>` is provided.
-    model: Option<String>,
-
-    /// Worker address advertised to `pie-controller` (`host:port`, default `127.0.0.1:8080`).
-    #[arg(long, value_name = "ADDR")]
-    listen: Option<SocketAddr>,
-
-    /// Engine kind (`cuda`, `cpu`, `metal`, `vulkan`, ...).
-    #[arg(long, value_name = "ENGINE")]
-    engine: Option<String>,
-
-    /// Device(s) to bind (repeatable, e.g. `--device cuda:0`).
-    #[arg(long = "device", value_name = "DEV")]
-    devices: Vec<String>,
-
-    /// Maximum sequence context length.
-    #[arg(long, value_name = "TOKENS")]
-    max_context: Option<u32>,
-
-    /// Time no device measurement at load (`[engine] measure = false`).
-    #[arg(long)]
-    no_measure: bool,
-
-    /// Disable all custom kernel packs and run purely on the Reference Floor
-    /// (`PIE_NO_KERNELS=1`, N6.2 Day-0 Model Portability verification).
-    #[arg(long)]
-    no_kernels: bool,
-
-    /// Expert-parallel coupled rank count (`E >= 1`, atomic `EpGroup` fault domain).
-    #[arg(long, value_name = "E")]
-    ep: Option<u32>,
-
-    /// Pipeline-parallel stage count (`P >= 1`), overriding `[engine] pipeline_parallel_size`.
-    #[arg(long, value_name = "P")]
-    pp: Option<u32>,
-
-    /// Tensor-parallel rank count (`T >= 1`), overriding `[engine] tensor_parallel_size`.
-    #[arg(long, value_name = "T")]
-    tp: Option<u32>,
-
-    /// Bind a TLS 1.3 pull-rendezvous listener (`host:port`) as the mesh leader and wait for
-    /// `(E * P * T - 1)` followers to `--join`.
-    #[arg(long, value_name = "ADDR", conflicts_with = "join")]
-    rendezvous: Option<SocketAddr>,
-
-    /// Join a mesh leader's `--rendezvous` address (`host:port`) as a shard or EP runtime follower.
-    #[arg(long, value_name = "ADDR", conflicts_with = "rendezvous")]
-    join: Option<String>,
-
-    /// Shared-secret bearer token file authenticating `--rendezvous` / `--join` peers.
-    #[arg(long, value_name = "PATH")]
-    auth_token_file: Option<PathBuf>,
-
-    /// Device memory budget in bytes, overriding `[engine.memory] budget_device`
-    /// (CLI > config) and serving as the static floor when no Tier-1 PLEX lease is active.
-    #[arg(long, value_name = "BYTES")]
-    budget_device: Option<u64>,
-
-    /// Pinned host KV budget in bytes, overriding `[engine.memory] budget_host` (CLI > config).
-    #[arg(long, value_name = "BYTES")]
-    budget_host: Option<u64>,
-
-    /// Yield ratio (`0.0..=1.0`), overriding `[engine.memory] yield` (CLI > config)
-    /// and setting the static floor ratio when no Tier-1 PLEX lease is active.
-    #[arg(long = "yield", value_name = "RATIO")]
-    yield_ratio: Option<f32>,
-
-    /// `pie-controller` RPC address (`host:port` or `unix:/path`; defaults to `[cluster].controller` = `127.0.0.1:7000`).
-    #[arg(long, value_name = "ADDR")]
-    controller: Option<String>,
-
-    /// Pinned gateway worker endpoint(s) to dial in addition to controller-discovered gateways.
-    #[arg(long = "gateway", value_name = "ADDR")]
-    gateways: Vec<String>,
-
-    /// Cluster role (`decode`, `prefill`; defaults to `[cluster].role` = `decode`).
-    #[arg(long, value_name = "ROLE")]
-    role: Option<Role>,
-
-    /// Peer-prefill RPC listen address (`host:port`) for disaggregated P/D workers.
-    #[arg(long, value_name = "ADDR")]
-    offload_listen: Option<String>,
-
-    /// Minimum uncached prompt suffix tokens to offload to a `Role::Prefill` worker.
-    #[arg(long, value_name = "TOKENS")]
-    offload_min_tokens: Option<usize>,
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn die_quietly_on_closed_pipe() {
-    // SAFETY: `signal` sets the process-wide disposition, which is sound
-    // from any thread. This is the documented workaround for
-    // rust-lang/rust#62569, for one-shot commands whose output is piped.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-}
-
-#[cfg(not(unix))]
-fn die_quietly_on_closed_pipe() {}
-
-// Every work queue a CUDA context may have, set before CUDA's first call
-// reads the count and before any thread (the runtime's) runs: an
-// expert-parallel group of four or eight ranks on one device needs more
-// than the default eight, and refuses to wire without them.
-#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
-#[used]
-#[allow(unsafe_code)]
-#[unsafe(link_section = ".init_array")]
-static CUDA_WORK_QUEUES: extern "C" fn() = {
-    extern "C" fn queues() {
-        if std::env::var_os("CUDA_DEVICE_MAX_CONNECTIONS").is_none() {
-            // SAFETY: a constructor, before main and before any thread.
-            unsafe { std::env::set_var("CUDA_DEVICE_MAX_CONNECTIONS", "32") };
-        }
-    }
-    queues
-};
-
-fn report(error: &anyhow::Error) {
-    let palette = ui::Palette::for_stream(ui::Stream::Stderr);
-    eprintln!("{} {error}", ui::Mark::Blocked.render(&palette));
-    for cause in error.chain().skip(1) {
-        for line in cause.to_string().lines() {
-            eprintln!("  {}", palette.dim(line));
-        }
-    }
-}
-
-fn install_pie_process_globals() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    runtime::catalog::install(&daemon::paths::models_dir());
-}
-
-fn worker_metrics() -> String {
-    let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
-    let mut rows = String::from(
-        "# HELP pie_plex_rows_enacted_total Worker policy rows the port enacted (set or cleared), by column.\n\
-         # TYPE pie_plex_rows_enacted_total counter\n",
-    );
-    for (column, count) in runtime::policy::COLUMNS
-        .iter()
-        .zip(&runtime::policy::ROWS_ENACTED)
-    {
-        rows += &format!(
-            "pie_plex_rows_enacted_total{{column=\"{column}\"}} {}\n",
-            load(count)
-        );
-    }
-    rows += "# HELP pie_plex_rows_passed_over_total Worker policy rows whose key named no process this worker could hold, by column.\n\
-            # TYPE pie_plex_rows_passed_over_total counter\n";
-    for (column, count) in runtime::policy::COLUMNS
-        .iter()
-        .zip(&runtime::policy::ROWS_PASSED_OVER)
-    {
-        rows += &format!(
-            "pie_plex_rows_passed_over_total{{column=\"{column}\"}} {}\n",
-            load(count)
-        );
-    }
-    format!(
-        "# HELP pie_kv_cached_from_below_tokens_total Prompt tokens served from cached KV brought back up from the host or disk tier.\n\
-         # TYPE pie_kv_cached_from_below_tokens_total counter\n\
-         pie_kv_cached_from_below_tokens_total {below}\n{rows}{waiting}",
-        below = runtime::store::CACHED_FROM_BELOW_TOKENS.load(std::sync::atomic::Ordering::Relaxed),
-        waiting = runtime::store::waiting::metrics(),
-    )
-}
-
-pub(crate) fn init_pie_daemon(global: daemon::GlobalArgs) -> anyhow::Result<daemon::Ctx> {
-    install_pie_process_globals();
-    daemon::init(
-        daemon::BootSpec::new("pie")
-            .version(env!("CARGO_PKG_VERSION"))
-            .extra_metrics(worker_metrics),
-        global,
-    )
+    /// Delete a saved persistent KV snapshot by name.
+    #[command(visible_alias = "rm")]
+    Delete {
+        /// Snapshot name to delete.
+        name: String,
+    },
 }
 
 fn main() -> ExitCode {
-    #[cfg(feature = "rocm")]
-    {
-        if let Some(code) = server::region_compiler::main_if_asked() {
-            return code;
-        }
-        server::region_compiler::register();
-    }
-    command()
+    ui::die_quietly_on_closed_pipe();
+    run_main()
 }
 
 #[tokio::main]
-async fn command() -> ExitCode {
-    match run().await {
+async fn run_main() -> ExitCode {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+    match dispatch(cli).await {
         Ok(code) => code,
         Err(error) => {
-            report(&error);
-            exit_status(&error)
-        }
-    }
-}
-
-/// The status a failed command exits with: 3 where the device budget does
-/// not hold the model (a supervisor tells "not enough memory" from other
-/// failures without reading the text), else 1.
-fn exit_status(error: &anyhow::Error) -> ExitCode {
-    let does_not_fit = error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<engine::Error>(),
-            Some(engine::Error::DoesNotFit { .. })
-        )
-    });
-    if does_not_fit {
-        ExitCode::from(3)
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-async fn run() -> anyhow::Result<ExitCode> {
-    let cli = Cli::parse();
-
-    if let Command::Serve(args) = &cli.command {
-        if args.no_kernels {
-            #[allow(unsafe_code)]
-            // SAFETY: called once at CLI startup before spawning any worker threads.
-            unsafe {
-                std::env::set_var("PIE_NO_KERNELS", "1");
-            }
-        }
-        return serve(cli.global, cli.diag.as_deref(), args).await;
-    }
-
-    // A one-shot command piped into a reader that quits (`pie ... | head`)
-    // dies quietly. `pie serve` above keeps SIGPIPE ignored: a write to a
-    // peer's closed socket (a shard that died, which the comm abort then
-    // writes to) must come back as an error to handle, not end the process
-    // before it flushes its clients and exits non-zero.
-    die_quietly_on_closed_pipe();
-    daemon::init_observability(&cli.global.log_level);
-    install_pie_process_globals();
-
-    let answer = match cli.command {
-        Command::Serve(_) => {
-            unreachable!("long-running daemon command returns before one-shot op dispatch")
-        }
-
-        Command::Model { cmd } => {
-            let global = cli.global.clone();
-            tokio::task::spawn_blocking(move || ops::model::run(cmd, &global, cli.json)).await??
-        }
-
-        Command::Cache { cmd } => {
-            tokio::task::spawn_blocking(move || ops::cache::run(cmd)).await??
-        }
-        Command::Doctor => {
-            let global = cli.global.clone();
-            tokio::task::spawn_blocking(move || ops::doctor::run(&global)).await??
-        }
-
-        Command::Run(args) => ops::run::run(&cli.global, args, cli.diag.as_deref()).await?,
-        Command::Inferlet { cmd } => ops::inferlet::run(cmd).await?,
-        Command::Language { cmd } => {
-            tokio::task::spawn_blocking(move || ops::language::run(cmd)).await??
-        }
-        Command::Profile { cmd } => {
-            tokio::task::spawn_blocking(move || ops::profile::run(cmd)).await??
-        }
-        Command::Kernel { cmd } => {
-            tokio::task::spawn_blocking(move || ops::kernel::run(cmd)).await??
-        }
-        Command::Tune(args) => tokio::task::spawn_blocking(move || ops::tune::run(args)).await??,
-    };
-
-    let code = answer.code();
-    ui::present(answer, cli.json)?;
-    Ok(code)
-}
-
-fn default_engine_name() -> &'static str {
-    if cfg!(feature = "cuda") {
-        "cuda"
-    } else if cfg!(feature = "metal") {
-        "metal"
-    } else if cfg!(feature = "vulkan") {
-        "vulkan"
-    } else {
-        "cpu"
-    }
-}
-
-fn synthesize_cli_toml_with_source(args: &ServeArgs, source: &str) -> Result<String> {
-    let engine: &str = args.engine.as_deref().unwrap_or(default_engine_name());
-    let devices: Vec<toml::Value> = if args.devices.is_empty() {
-        vec![toml::Value::String(format!("{engine}:0"))]
-    } else {
-        args.devices
-            .iter()
-            .cloned()
-            .map(toml::Value::String)
-            .collect()
-    };
-    let listen = args
-        .listen
-        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
-
-    let mut server = toml::Table::new();
-    server.insert("listen".into(), toml::Value::String(listen.to_string()));
-
-    let mut model = toml::Table::new();
-    model.insert("name".into(), toml::Value::String(source.to_string()));
-    model.insert("source".into(), toml::Value::String(source.to_string()));
-
-    let mut eng = toml::Table::new();
-    eng.insert("type".into(), toml::Value::String(engine.to_string()));
-    eng.insert("device".into(), toml::Value::Array(devices));
-    if let Some(max_ctx) = args.max_context {
-        eng.insert(
-            "max_context".into(),
-            toml::Value::Integer(i64::from(max_ctx)),
-        );
-    }
-    if args.budget_device.is_some() || args.budget_host.is_some() {
-        let mut mem = toml::Table::new();
-        if let Some(bytes) = args.budget_device {
-            mem.insert(
-                "budget_device".into(),
-                toml::Value::String(format!("{bytes}B")),
-            );
-        }
-        if let Some(bytes) = args.budget_host {
-            mem.insert(
-                "budget_host".into(),
-                toml::Value::String(format!("{bytes}B")),
-            );
-            mem.insert("budget_disk".into(), toml::Value::String("0B".into()));
-        }
-        eng.insert("memory".into(), toml::Value::Table(mem));
-    }
-
-    let mut doc = toml::Table::new();
-    doc.insert("server".into(), toml::Value::Table(server));
-    doc.insert("model".into(), toml::Value::Table(model));
-    doc.insert("engine".into(), toml::Value::Table(eng));
-    toml::to_string(&doc).context("serialize synthesized CLI config")
-}
-
-fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
-    let source = args.model.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "`pie serve` requires `<model>`, `--config <path>`, or `--join <leader_addr>`"
-        )
-    })?;
-    synthesize_cli_toml_with_source(args, source)
-}
-
-async fn serve(
-    global: daemon::GlobalArgs,
-    diag: Option<&str>,
-    args: &ServeArgs,
-) -> anyhow::Result<ExitCode> {
-    if args.ep == Some(0) || args.pp == Some(0) || args.tp == Some(0) {
-        bail!("`--ep`, `--pp`, and `--tp` must be >= 1");
-    }
-
-    // Install fail-closed static CLI memory floor before booting runtime.
-    let floor_yield = args
-        .yield_ratio
-        .unwrap_or(runtime::policy::budgets::DEFAULT_STATIC_YIELD_RATIO);
-    if !floor_yield.is_finite() || !(0.0..=1.0).contains(&floor_yield) {
-        bail!("`--yield` must be a finite value in 0.0..=1.0, got {floor_yield}");
-    }
-    runtime::policy::budgets::set_static_floor(args.budget_device, floor_yield);
-
-    let ctx = init_pie_daemon(global)?;
-
-    if let Some(leader_addr) = args.join.as_deref() {
-        return serve_join(ctx, diag, args, leader_addr).await;
-    }
-
-    let raw_toml = if !ctx.config_str().trim().is_empty() {
-        ctx.config_str().to_string()
-    } else {
-        synthesize_cli_toml(args)?
-    };
-    let mut cfg = server::Config::parse_file(&raw_toml, ctx.config_path())?;
-    apply_serve_overrides(&mut cfg, diag, args)?;
-
-    let mesh = if let Some(bind_addr) = args.rendezvous {
-        let ep = cfg.engine.expert_parallel_size.max(1);
-        let pp = cfg.engine.pipeline_parallel_size.max(1);
-        let tp = if cfg.engine.tensor_parallel_size == 0 {
-            u32::try_from(cfg.engine.device.len().max(1)).unwrap_or(1)
-        } else {
-            cfg.engine.tensor_parallel_size
-        };
-        let total = ep.saturating_mul(pp).saturating_mul(tp);
-        if total <= 1 {
-            bail!(
-                "`--rendezvous` requires a multi-rank mesh (`--ep`, `--pp`, or `--tp` > 1); got ep={ep}, pp={pp}, tp={tp}"
-            );
-        }
-        let auth_token =
-            server::rendezvous::load_optional_token_file(cfg.engine.auth_token_file.as_deref())?;
-        let mut listener =
-            server::rendezvous::RendezvousListener::bind(bind_addr, auth_token.clone())?;
-        tracing::info!(
-            listen = %listener.local_addr(),
-            ep,
-            pp,
-            tp,
-            followers = total - 1,
-            "pull-rendezvous leader waiting for followers"
-        );
-        println!("✓ Rendezvous listening at {}", listener.local_addr());
-        Some(
-            listener
-                .collect_full_mesh(
-                    ep,
-                    pp,
-                    tp,
-                    &cfg,
-                    auth_token.as_deref(),
-                    server::rendezvous::DEFAULT_RENDEZVOUS_TIMEOUT,
-                )
-                .await?,
-        )
-    } else {
-        None
-    };
-
-    run_worker_until_exit(ctx, cfg, mesh).await
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum StringOrVec {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl StringOrVec {
-    fn first(&self) -> Option<&str> {
-        match self {
-            Self::One(s) => Some(s.as_str()),
-            Self::Many(v) => v.first().map(String::as_str),
-        }
-    }
-}
-
-#[derive(Default, serde::Deserialize)]
-struct FollowerConfigFile {
-    #[serde(default)]
-    model: Option<toml::Value>,
-    #[serde(default)]
-    engine: FollowerEngineSection,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct FollowerEngineSection {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    device: Option<StringOrVec>,
-    #[serde(default)]
-    seed: Option<u64>,
-    #[serde(default)]
-    auth_token_file: Option<PathBuf>,
-    #[serde(default)]
-    memory: FollowerMemorySection,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct FollowerMemorySection {
-    #[serde(default)]
-    budget_device: Option<server::ByteSize>,
-}
-
-async fn serve_join(
-    ctx: daemon::Ctx,
-    diag: Option<&str>,
-    args: &ServeArgs,
-    leader_addr: &str,
-) -> Result<ExitCode> {
-    if args.ep.is_some() || args.pp.is_some() || args.tp.is_some() {
-        bail!(
-            "`--join` receives mesh dimensions (`--ep`, `--pp`, `--tp`) from the `--rendezvous` leader"
-        );
-    }
-
-    let follower_doc: FollowerConfigFile = if !ctx.config_str().trim().is_empty() {
-        toml::from_str(ctx.config_str()).context("parse follower `--config` TOML")?
-    } else {
-        FollowerConfigFile::default()
-    };
-
-    let engine = args
-        .engine
-        .clone()
-        .or(follower_doc.engine.kind)
-        .unwrap_or_else(|| default_engine_name().to_string());
-
-    let device = args.devices.first().cloned().or_else(|| {
-        follower_doc
-            .engine
-            .device
-            .as_ref()
-            .and_then(StringOrVec::first)
-            .map(ToOwned::to_owned)
-    });
-
-    let seed = follower_doc.engine.seed;
-    let auth_token_file = args
-        .auth_token_file
-        .clone()
-        .or(follower_doc.engine.auth_token_file);
-    let auth_token = server::rendezvous::load_optional_token_file(auth_token_file.as_deref())?;
-    let budget_device = args.budget_device.or_else(|| {
-        follower_doc
-            .engine
-            .memory
-            .budget_device
-            .map(|b| b.as_bytes())
-    });
-
-    let checkpoint_override = args.model.as_deref().and_then(|m| {
-        let p = Path::new(m);
-        p.exists().then(|| p.to_path_buf())
-    });
-
-    let home = daemon::paths::pie_home();
-    let follower_cfg = server::rendezvous::FollowerBackendConfig {
-        engine,
-        device,
-        auth_token,
-        seed,
-        checkpoint_override,
-        home: home.clone(),
-        diagnostics: diag.map(ToOwned::to_owned),
-        budget_device,
-        snapshot_dir: None,
-        abort_grace: shard::remote::DEFAULT_ABORT_GRACE,
-        exit_on_fatal_disconnect: true,
-    };
-
-    match server::rendezvous::join_cluster(
-        leader_addr,
-        follower_cfg,
-        None,
-        server::rendezvous::DEFAULT_JOIN_TIMEOUT,
-    )
-    .await?
-    {
-        server::rendezvous::JoinOutcome::ShardServed => Ok(ExitCode::SUCCESS),
-        server::rendezvous::JoinOutcome::EpRuntimeBoot {
-            welcome,
-            sub_shards,
-            leader_watch,
-        } => {
-            let mut cfg = if !ctx.config_str().trim().is_empty() && follower_doc.model.is_some() {
-                server::Config::parse_file(ctx.config_str(), ctx.config_path())?
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("{error:#}"),
+                    })
+                );
             } else {
-                let source = args.model.as_deref().unwrap_or(&welcome.model.source);
-                let raw = synthesize_cli_toml_with_source(args, source)?;
-                let mut c = server::Config::parse_file(&raw, ctx.config_path())?;
-                if args.model.is_none() {
-                    c.model = welcome.model;
-                }
-                c
-            };
-            apply_serve_overrides(&mut cfg, diag, args)?;
-            cfg.engine.expert_parallel_size = welcome.ep_group.ep_size;
-            cfg.engine.pipeline_parallel_size = welcome.pp;
-            cfg.engine.tensor_parallel_size = welcome.tp;
-            cfg.engine.expert_replicas = welcome.expert_replicas;
-            if cfg.engine.max_context.is_none() {
-                cfg.engine.max_context = welcome.max_context;
+                ui::report_error(&error);
             }
-            cfg.cluster.ep_group = Some(welcome.ep_group);
-            if args.controller.is_none() {
-                cfg.cluster.controller = welcome.controller_addr;
-            }
-            if args.role.is_none() {
-                cfg.cluster.role = welcome.role;
-            }
-            if args.gateways.is_empty() {
-                cfg.cluster.gateways = welcome.gateways;
-            }
-            cfg.validate()?;
-
-            let mesh = server::rendezvous::RendezvousMesh {
-                joined_shards: sub_shards,
-                ep_group: Some(welcome.ep_group),
-                ep_wire_channel: Some(welcome.ep_wire_channel),
-                ep_coordinators: Vec::new(),
-                ep_watch_guard: Some(leader_watch),
-            };
-            run_worker_until_exit(ctx, cfg, Some(mesh)).await
+            ExitCode::FAILURE
         }
     }
 }
 
-async fn run_worker_until_exit(
-    ctx: daemon::Ctx,
-    cfg: server::Config,
-    mesh: Option<server::rendezvous::RendezvousMesh>,
-) -> Result<ExitCode> {
-    let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<String>();
-    let fault_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(fault_tx)));
-    let _fault_guard = server::on_fatal_shard_fault(std::sync::Arc::new(move |reason| {
-        if let Some(tx) = fault_tx.lock().ok().and_then(|mut g| g.take()) {
-            let _ = tx.send(reason);
+fn normalize_host_port(authority: &str) -> String {
+    if let Ok(sock) = authority.parse::<SocketAddr>() {
+        return sock.to_string();
+    }
+    if let Ok(ip) = authority.parse::<IpAddr>() {
+        return SocketAddr::new(ip, 8080).to_string();
+    }
+    if authority.starts_with('[') {
+        if authority.contains("]:") {
+            return authority.to_string();
         }
-    }));
-    let handle = server::run_mesh(cfg, &daemon::paths::pie_home(), mesh).await?;
-    tracing::info!(url = %handle.url(), "pie cluster runtime serving");
-    println!("✓ Cluster runtime ready at {}", handle.url());
+        return format!("{authority}:8080");
+    }
+    if !authority.contains(':') {
+        return format!("{authority}:8080");
+    }
+    authority.to_string()
+}
 
-    if let Some(path) = ctx.config_path().map(Path::to_path_buf) {
-        ctx.on_hangup(move |raw_config| {
-            let path = path.clone();
-            async move {
-                let parsed = match server::Config::parse_file(&raw_config, Some(&path)) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::error!(
-                            "SIGHUP: the config does not parse, so the worker policy stands: {e:#}"
+fn build_ws_endpoint(scheme: &str, rest: &str) -> (String, String) {
+    let trimmed = rest.trim_end_matches('/');
+    if let Some((authority, path)) = trimmed.split_once('/') {
+        let host = normalize_host_port(authority);
+        (host.clone(), format!("{scheme}://{host}/{path}"))
+    } else {
+        let host = normalize_host_port(trimmed);
+        (host.clone(), format!("{scheme}://{host}/v1/ws"))
+    }
+}
+
+fn resolve_ws_url(
+    server_flag: Option<&str>,
+    config_flag: Option<&Path>,
+) -> Result<(String, String)> {
+    let raw = match server_flag {
+        Some(explicit) => explicit.trim().to_string(),
+        None => listen_from_config(config_flag)?,
+    };
+    if raw.is_empty() {
+        bail!("server address cannot be empty");
+    }
+    if let Some(rest) = raw.strip_prefix("ws://") {
+        return Ok(build_ws_endpoint("ws", rest));
+    }
+    if let Some(rest) = raw.strip_prefix("wss://") {
+        return Ok(build_ws_endpoint("wss", rest));
+    }
+    if let Some(rest) = raw.strip_prefix("http://") {
+        return Ok(build_ws_endpoint("ws", rest));
+    }
+    if let Some(rest) = raw.strip_prefix("https://") {
+        return Ok(build_ws_endpoint("wss", rest));
+    }
+    Ok(build_ws_endpoint("ws", &raw))
+}
+
+fn listen_from_config(config_path: Option<&Path>) -> Result<String> {
+    let Some(path) = config_path else {
+        return Ok("127.0.0.1:8080".to_string());
+    };
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading config file {}", path.display()))?;
+    let table: toml::Table =
+        toml::from_str(&text).with_context(|| format!("parsing TOML in {}", path.display()))?;
+    let listen = table
+        .get("server")
+        .and_then(|s| s.get("listen"))
+        .or_else(|| table.get("listen"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("127.0.0.1:8080");
+    let parsed: SocketAddr = listen
+        .parse()
+        .with_context(|| format!("invalid `listen = {listen:?}` in {}", path.display()))?;
+    if parsed.port() == 0 {
+        bail!(
+            "{} configures ephemeral port 0 (`listen = {listen:?}`); pass `--server <host:port>` explicitly",
+            path.display()
+        );
+    }
+    let host = match parsed.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    Ok(SocketAddr::new(host, parsed.port()).to_string())
+}
+
+async fn connect_authenticated(cli: &Cli) -> Result<(String, Client)> {
+    let (display_addr, ws_url) = resolve_ws_url(cli.server.as_deref(), cli.config.as_deref())?;
+    let identity = cli
+        .identity
+        .clone()
+        .unwrap_or_else(|| format!("{}/{}", cli.tenant, cli.username));
+    let key = match &cli.key {
+        Some(path) => {
+            let pem = std::fs::read_to_string(path)
+                .with_context(|| format!("reading private key {}", path.display()))?;
+            Some(
+                ParsedPrivateKey::parse(&pem)
+                    .with_context(|| format!("parsing private key {}", path.display()))?,
+            )
+        }
+        None => None,
+    };
+    let client = Client::connect_with_identity(&ws_url, &identity)
+        .await
+        .with_context(|| {
+            format!(
+                "cannot connect to Pie server at {display_addr} ({ws_url}); start `pie-server` (single-node) or `pie-gateway` (cluster) first"
+            )
+        })?;
+    client
+        .authenticate(&cli.username, key.as_ref())
+        .await
+        .with_context(|| format!("authenticating as `{}` at {display_addr}", cli.username))?;
+    Ok((display_addr, client))
+}
+
+fn is_full_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| match idx {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+async fn resolve_process_id(client: &Client, prefix: &str) -> Result<String> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        bail!("process ID or prefix cannot be empty");
+    }
+    if is_full_uuid(prefix) {
+        return Ok(prefix.to_string());
+    }
+    let all = client.list_processes().await?;
+    let mut matches: Vec<String> = all
+        .into_iter()
+        .filter(|id| id.starts_with(prefix))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.swap_remove(0)),
+        0 => bail!("no running process matches `{prefix}`"),
+        n => bail!("process prefix `{prefix}` is ambiguous ({n} matches); give more characters"),
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<ExitCode> {
+    let (addr, client) = connect_authenticated(&cli).await?;
+    let json_mode = cli.json;
+    let res = match cli.command {
+        Command::Run(args) => run::execute(&client, args, json_mode).await,
+        Command::Chat(args) => chat::execute(&client, args).await,
+        Command::Install { path } => {
+            let pinned = client
+                .add_program(&path)
+                .await
+                .with_context(|| format!("installing {}", path.display()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "program": pinned,
+                        "path": path.display().to_string(),
+                    })
+                );
+            } else {
+                println!("{pinned}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Models => {
+            let raw = client
+                .query(client::message::QUERY_MODEL_STATUS, String::new())
+                .await?;
+            let status: serde_json::Value = serde_json::from_str(&raw)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print_model_status(&addr, &status);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Status => {
+            let raw = client
+                .query(client::message::QUERY_MODEL_STATUS, String::new())
+                .await?;
+            let model_status: serde_json::Value = serde_json::from_str(&raw)?;
+            let processes = client.list_process_infos().await?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "server": addr,
+                        "models": model_status,
+                        "running_processes": processes.len(),
+                    }))?
+                );
+            } else {
+                print_model_status(&addr, &model_status);
+                println!("active processes: {}", processes.len());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ping => {
+            let t0 = Instant::now();
+            client.ping().await?;
+            let rtt = t0.elapsed();
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "server": addr,
+                        "ok": true,
+                        "rtt_ms": rtt.as_secs_f64() * 1000.0,
+                    })
+                );
+            } else {
+                println!("pong from {addr} ({:.2} ms)", rtt.as_secs_f64() * 1000.0);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ps => {
+            let infos = client.list_process_infos().await?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&infos)?);
+            } else if infos.is_empty() {
+                println!("no running processes on {addr}");
+            } else {
+                let mut table = ui::Table::new(
+                    [
+                        ui::Align::Left,
+                        ui::Align::Left,
+                        ui::Align::Left,
+                        ui::Align::Right,
+                    ],
+                    2,
+                );
+                table.push(ui::Row::new(
+                    ui::Mark::Plain,
+                    [
+                        "PROCESS ID".to_string(),
+                        "PROGRAM".to_string(),
+                        "OWNER".to_string(),
+                        "ELAPSED".to_string(),
+                    ],
+                ));
+                for info in infos {
+                    let owner = if info.tenant.is_empty() && info.username.is_empty() {
+                        "-".to_string()
+                    } else {
+                        format!("{}/{}", info.tenant, info.username)
+                    };
+                    table.push(ui::Row::new(
+                        ui::Mark::Chosen,
+                        [
+                            info.id,
+                            if info.program.is_empty() {
+                                "-".to_string()
+                            } else {
+                                info.program
+                            },
+                            owner,
+                            ui::duration(Duration::from_secs(info.elapsed_secs)),
+                        ],
+                    ));
+                }
+                let palette = ui::Palette::for_stream(ui::Stream::Stdout);
+                table.print(&palette);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Attach { process_id, out } => {
+            let full_id = resolve_process_id(&client, &process_id).await?;
+            let process = client.attach_process(&full_id).await?;
+            run::stream_process(&client, process, out.as_deref()).await
+        }
+        Command::Abort { process_id } => {
+            let full_id = resolve_process_id(&client, &process_id).await?;
+            client.terminate_process(&full_id).await?;
+            if json_mode {
+                println!("{}", serde_json::json!({"terminated": full_id, "ok": true}));
+            } else {
+                println!("terminated {full_id}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Reload { path, version } => {
+            let is_loopback = addr
+                .parse::<SocketAddr>()
+                .is_ok_and(|sa| sa.ip().is_loopback())
+                || addr.starts_with("localhost:");
+            let target_path = if is_loopback && path.exists() {
+                std::fs::canonicalize(&path).unwrap_or(path)
+            } else {
+                path
+            };
+            let answer = client
+                .reload_weights(&target_path.to_string_lossy(), version)
+                .await
+                .with_context(|| format!("reloading weights from {}", target_path.display()))?;
+            let reloaded: serde_json::Value = serde_json::from_str(&answer)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&reloaded)?);
+            } else {
+                let whole = |key: &str| reloaded.get(key).and_then(serde_json::Value::as_u64);
+                let seconds = reloaded
+                    .get("seconds")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                println!(
+                    "{addr} serves {} as weights version {} — {} written in {}",
+                    ui::short_path(&target_path),
+                    whole("version").unwrap_or(0),
+                    ui::bytes(whole("bytes").unwrap_or(0)),
+                    ui::duration(Duration::from_secs_f64(seconds)),
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Snapshot { cmd } => match cmd {
+            SnapshotCmd::List { prefix } => {
+                let raw = client.list_snapshots(&prefix).await?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&parsed)?);
+                } else if let Some(list) = parsed
+                    .get("snapshots")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    if list.is_empty() {
+                        println!("no snapshots matching `{prefix}`");
+                    } else {
+                        let mut table = ui::Table::new(
+                            [ui::Align::Left, ui::Align::Right, ui::Align::Right],
+                            1,
                         );
-                        return;
+                        table.push(ui::Row::new(
+                            ui::Mark::Plain,
+                            [
+                                "NAME".to_string(),
+                                "TOKENS".to_string(),
+                                "BYTES".to_string(),
+                            ],
+                        ));
+                        for item in list {
+                            let name = item
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("-")
+                                .to_string();
+                            let tokens = item
+                                .get("tokens")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0)
+                                .to_string();
+                            let bytes = ui::bytes(
+                                item.get("bytes")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0),
+                            );
+                            table.push(ui::Row::new(ui::Mark::Chosen, [name, tokens, bytes]));
+                        }
+                        let palette = ui::Palette::for_stream(ui::Stream::Stdout);
+                        table.print(&palette);
                     }
-                };
-                if let Err(e) = server::reload_policy(&parsed).await {
-                    tracing::error!("SIGHUP: {e:#}");
+                } else {
+                    println!("{raw}");
                 }
+                Ok(ExitCode::SUCCESS)
             }
-        });
-    }
-
-    let handle = std::sync::Arc::new(tokio::sync::Mutex::new(Some(handle)));
-    let h_sig = std::sync::Arc::clone(&handle);
-    let h_flt = std::sync::Arc::clone(&handle);
-    Ok(ctx
-        .run_until_signal_or_fault(
-            fault_rx,
-            server::DRAIN_GRACE,
-            async move {
-                if let Some(h) = h_sig.lock().await.take() {
-                    h.drain(std::time::Duration::from_secs(15)).await;
-                    h.shutdown().await;
+            SnapshotCmd::Delete { name } => {
+                client.delete_snapshot(&name).await?;
+                if json_mode {
+                    println!("{}", serde_json::json!({"deleted": name, "ok": true}));
+                } else {
+                    println!("deleted snapshot {name}");
                 }
-            },
-            async move {
-                if let Some(mut h) = h_flt.lock().await.take() {
-                    h.disconnect_control_plane().await;
-                    h.shutdown().await;
-                }
-            },
-        )
-        .await)
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+    res
 }
 
-fn apply_serve_overrides(
-    worker: &mut server::Config,
-    diag: Option<&str>,
-    args: &ServeArgs,
-) -> Result<()> {
-    if let Some(listen) = args.listen {
-        worker.server.listen = listen;
-    }
-    if let Some(model) = &args.model {
-        worker.model.source = model.clone();
-        if worker.model.name.is_empty() {
-            worker.model.name = model.clone();
+fn print_model_status(addr: &str, status: &serde_json::Value) {
+    println!("server: {addr}");
+    let Some(map) = status.as_object() else {
+        println!("{status}");
+        return;
+    };
+    let mut models: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for key in map.keys() {
+        if let Some(model) = key.strip_suffix(".weights_version") {
+            models.insert(model.to_string());
         }
     }
-    if let Some(engine) = &args.engine {
-        worker.engine.kind = toml::Value::String(engine.clone())
-            .try_into()
-            .with_context(|| format!("invalid `--engine {engine}`"))?;
+    for model in models {
+        let ver = map
+            .get(&format!("{model}.weights_version"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let used = map
+            .get(&format!("{model}.kv_pages_used"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let total = map
+            .get(&format!("{model}.kv_pages_total"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        println!("model:  {model} (weights v{ver}, kv pages {used}/{total})");
     }
-    if !args.devices.is_empty() {
-        worker.engine.device = args.devices.clone();
-    }
-    if let Some(words) = diag {
-        worker.state_diagnostics(words)?;
-    }
-    if args.no_measure {
-        worker.skip_measuring()?;
-    }
-    if let Some(ep) = args.ep {
-        worker.engine.expert_parallel_size = ep;
-    }
-    if let Some(pp) = args.pp {
-        worker.engine.pipeline_parallel_size = pp;
-    }
-    if let Some(tp) = args.tp {
-        worker.engine.tensor_parallel_size = tp;
-    }
-    if let Some(path) = &args.auth_token_file {
-        worker.engine.auth_token_file = Some(path.clone());
-    }
-    if let Some(max_ctx) = args.max_context {
-        worker.engine.max_context = Some(max_ctx);
-    }
-    if let Some(bytes) = args.budget_device {
-        worker.engine.memory.set_budget_device_bytes(bytes);
-    }
-    if let Some(bytes) = args.budget_host {
-        worker.engine.memory.set_budget_host_bytes(bytes);
-    }
-    if let Some(y) = args.yield_ratio {
-        worker.engine.memory.yield_share = Some(f64::from(y));
-    }
-    if let Some(ctrl) = &args.controller {
-        worker.cluster.controller = ctrl.clone();
-    }
-    if !args.gateways.is_empty() {
-        worker.cluster.gateways = args.gateways.clone();
-    }
-    if let Some(role) = args.role {
-        worker.cluster.role = role;
-    }
-    if let Some(listen) = &args.offload_listen {
-        worker.offload.listen = Some(listen.clone());
-    }
-    if let Some(min_tokens) = args.offload_min_tokens {
-        worker.offload.prefill_min_suffix_tokens = Some(min_tokens);
-    }
-    worker.validate()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn empty_serve_args() -> ServeArgs {
-        ServeArgs {
-            model: Some("org/model-\"quoted\"\\path".into()),
-            listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
-            engine: Some("cpu".into()),
-            devices: vec!["cpu:0".into()],
-            max_context: Some(1024),
-            no_measure: true,
-            no_kernels: false,
-            ep: None,
-            pp: None,
-            tp: None,
-            rendezvous: None,
-            join: None,
-            auth_token_file: None,
-            budget_device: Some(1 << 30),
-            budget_host: None,
-            yield_ratio: None,
-            controller: None,
-            gateways: Vec::new(),
-            role: None,
-            offload_listen: None,
-            offload_min_tokens: None,
-        }
-    }
+    use client::message::{ClientMessage, ProcessInfo, ServerMessage};
+    use futures::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     #[test]
-    fn synthesize_cli_toml_escapes_special_characters_cleanly() {
-        let args = empty_serve_args();
-        let raw = synthesize_cli_toml(&args).expect("synthesize");
-        let parsed: toml::Value = toml::from_str(&raw).expect("valid TOML");
-        assert_eq!(parsed["model"]["source"].as_str(), args.model.as_deref());
+    fn url_and_config_resolution_every_case() {
+        let (_, ws) = resolve_ws_url(Some("127.0.0.1:9090"), None).unwrap();
+        assert_eq!(ws, "ws://127.0.0.1:9090/v1/ws");
+
+        let (_, ws) = resolve_ws_url(Some("http://10.0.0.2:8080/"), None).unwrap();
+        assert_eq!(ws, "ws://10.0.0.2:8080/v1/ws");
+
+        let (_, ws) = resolve_ws_url(Some("https://pie.example.com"), None).unwrap();
+        assert_eq!(ws, "wss://pie.example.com:8080/v1/ws");
+
+        let (_, ws) = resolve_ws_url(Some("ws://127.0.0.1:8080/"), None).unwrap();
+        assert_eq!(ws, "ws://127.0.0.1:8080/v1/ws");
+
+        let (_, ws) = resolve_ws_url(Some("http://127.0.0.1:8080/v1/ws"), None).unwrap();
+        assert_eq!(ws, "ws://127.0.0.1:8080/v1/ws");
+
+        let (_, ws) = resolve_ws_url(Some("::1"), None).unwrap();
+        assert_eq!(ws, "ws://[::1]:8080/v1/ws");
+
+        let (_, ws) = resolve_ws_url(Some("gpu-box"), None).unwrap();
+        assert_eq!(ws, "ws://gpu-box:8080/v1/ws");
+
+        let (_, ws) = resolve_ws_url(None, None).unwrap();
+        assert_eq!(ws, "ws://127.0.0.1:8080/v1/ws");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(&cfg, "[server]\nlisten = \"0.0.0.0:18080\"\n").unwrap();
+        let (disp, ws) = resolve_ws_url(None, Some(&cfg)).unwrap();
+        assert_eq!(disp, "127.0.0.1:18080");
+        assert_eq!(ws, "ws://127.0.0.1:18080/v1/ws");
+
+        let cfg_v6 = tmp.path().join("v6.toml");
+        std::fs::write(&cfg_v6, "[server]\nlisten = \"[::]:18080\"\n").unwrap();
+        let (disp, ws) = resolve_ws_url(None, Some(&cfg_v6)).unwrap();
+        assert_eq!(disp, "[::1]:18080");
+        assert_eq!(ws, "ws://[::1]:18080/v1/ws");
+
+        let cfg_zero = tmp.path().join("zero.toml");
+        std::fs::write(&cfg_zero, "[server]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        assert!(resolve_ws_url(None, Some(&cfg_zero)).is_err());
     }
 
-    #[test]
-    fn cli_rejects_rendezvous_and_join_together() {
-        let res = Cli::try_parse_from([
-            "pie",
-            "serve",
-            "Qwen/Qwen3-0.6B",
-            "--rendezvous",
-            "127.0.0.1:9100",
-            "--join",
-            "127.0.0.1:9100",
-        ]);
-        assert!(res.is_err(), "--rendezvous and --join must conflict");
-    }
+    #[tokio::test]
+    async fn thin_client_speaks_wire_protocol_to_mock_gateway() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
 
-    #[test]
-    fn apply_serve_overrides_sets_mesh_degrees_and_controller_defaults() {
-        let args = empty_serve_args();
-        let raw = synthesize_cli_toml(&args).unwrap();
-        let mut cfg = server::Config::parse_file(&raw, None).unwrap();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Binary(frame))) = ws.next().await {
+                let msg: ClientMessage = rmp_serde::from_slice(&frame).unwrap();
+                let resp = match msg {
+                    ClientMessage::AuthIdentify { corr_id, .. } => ServerMessage::Response {
+                        corr_id,
+                        ok: true,
+                        result: "Authenticated (Engine disabled authentication)".into(),
+                    },
+                    ClientMessage::Ping { corr_id } => ServerMessage::Response {
+                        corr_id,
+                        ok: true,
+                        result: "pong".into(),
+                    },
+                    ClientMessage::ListProcesses { corr_id } => ServerMessage::Response {
+                        corr_id,
+                        ok: true,
+                        result: serde_json::to_string(&vec![ProcessInfo {
+                            id: "11111111-2222-3333-4444-555555555555".into(),
+                            tenant: "default".into(),
+                            username: "pie-cli".into(),
+                            program: "compat-openai".into(),
+                            input: "{}".into(),
+                            elapsed_secs: 7,
+                        }])
+                        .unwrap(),
+                    },
+                    _ => break,
+                };
+                let bytes = rmp_serde::to_vec_named(&resp).unwrap();
+                ws.send(Message::Binary(bytes.into())).await.unwrap();
+            }
+        });
 
-        let mut mesh_args = empty_serve_args();
-        mesh_args.ep = Some(2);
-        mesh_args.pp = Some(3);
-        mesh_args.tp = Some(4);
-        mesh_args.controller = Some("10.0.0.1:7000".into());
-        mesh_args.role = Some(Role::Prefill);
-        apply_serve_overrides(&mut cfg, None, &mesh_args).expect("apply mesh overrides");
-        assert_eq!(cfg.engine.expert_parallel_size, 2);
-        assert_eq!(cfg.engine.pipeline_parallel_size, 3);
-        assert_eq!(cfg.engine.tensor_parallel_size, 4);
-        assert_eq!(cfg.cluster.controller, "10.0.0.1:7000");
-        assert_eq!(cfg.cluster.role, Role::Prefill);
-    }
-
-    #[test]
-    fn apply_serve_overrides_applies_memory_budget_cli_over_config() {
-        let toml_with_cfg_budget = r#"
-[server]
-listen = "127.0.0.1:8080"
-[model]
-name = "default"
-source = "Qwen/Qwen3-0.6B"
-[engine]
-type = "cpu"
-device = ["cpu:0"]
-[engine.memory]
-budget_device = "8GiB"
-budget_host = "4GiB"
-yield = 0.25
-"#;
-        // 1. CLI flags unset -> config values stand.
-        let mut cfg = server::Config::parse_file(toml_with_cfg_budget, None).unwrap();
-        let mut no_cli = empty_serve_args();
-        no_cli.model = None;
-        no_cli.engine = None;
-        no_cli.devices.clear();
-        no_cli.budget_device = None;
-        no_cli.budget_host = None;
-        no_cli.yield_ratio = None;
-        apply_serve_overrides(&mut cfg, None, &no_cli).unwrap();
-        assert_eq!(
-            cfg.engine.memory.residency().device.budget,
-            Some(8u64 << 30)
-        );
-        assert_eq!(
-            cfg.engine.memory.residency().host_kv_budget,
-            Some(4u64 << 30)
-        );
-        assert_eq!(cfg.engine.memory.yield_share, Some(0.25));
-
-        // 2. CLI flags set -> CLI overrides config (`CLI > config`).
-        let mut with_cli = empty_serve_args();
-        with_cli.budget_device = Some(2_300_000_000);
-        with_cli.budget_host = Some(1_500_000_000);
-        with_cli.yield_ratio = Some(0.75);
-        apply_serve_overrides(&mut cfg, None, &with_cli).unwrap();
-        // Passing `<model>` on top of a config file overrides `source` without clobbering
-        // the configured gateway routing key (`[model] name = "default"`).
-        assert_eq!(cfg.model.name, "default");
-        assert_eq!(cfg.model.source, "org/model-\"quoted\"\\path");
-        assert_eq!(
-            cfg.engine.memory.residency().device.budget,
-            Some(2_300_000_000)
-        );
-        assert_eq!(
-            cfg.engine.memory.residency().host_kv_budget,
-            Some(1_500_000_000)
-        );
-        assert_eq!(cfg.engine.memory.yield_share, Some(0.75));
+        let cli = Cli::parse_from(["pie", "--server", &addr.to_string(), "ping"]);
+        let (_, client) = connect_authenticated(&cli).await.unwrap();
+        client.ping().await.unwrap();
+        let resolved = resolve_process_id(&client, "11111111").await.unwrap();
+        assert_eq!(resolved, "11111111-2222-3333-4444-555555555555");
+        let _ = client.close().await;
+        server_task.abort();
     }
 }

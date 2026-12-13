@@ -51,7 +51,7 @@ export interface StartOptions extends LoadOptions {
   /** The boot config: an object, or TOML text. */
   config?: Record<string, unknown> | string;
   /**
-   * Poem files over the ones this build embeds, as editing `$PIE_HOME/models/`
+   * Poem files over the ones this build embeds, as `[runtime] models_dir`
    * does for `pie serve`: a path under that directory (`qwen_3.poem`,
    * `mimo_v2/model.poem`, `lib/nn.poem`) to its text, or a URL to fetch it
    * from. The boot is refused if one does not load.

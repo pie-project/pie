@@ -21,6 +21,8 @@ fn return_freed_heap() {
 
 pub mod backend;
 pub mod boot;
+#[cfg(feature = "net")]
+pub mod cli;
 pub mod config;
 pub mod disk;
 pub mod embed;
@@ -28,7 +30,6 @@ pub mod embed;
 pub mod rendezvous;
 #[cfg(feature = "net")]
 pub mod serve;
-pub mod store;
 pub mod topology;
 pub mod tp_gate;
 pub mod translate;

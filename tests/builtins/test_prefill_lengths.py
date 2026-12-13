@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """One program at every prompt length, on a served model.
 
-    python tests/builtins/test_prefill_lengths.py --engine vulkan
+    python tests/builtins/test_prefill_lengths.py --engine vulkan --model ./qwen3-0.6b.vulkan.zt
 
-Boots `pie serve` (`PIE_BIN`, default target/release/pie) with a fresh
-PIE_HOME and CUDA_CACHE_PATH, then runs the built-in `prefill` program at
-three prompt lengths (`--lengths`, default 37, 300 and 1500 tokens). After
-each it reads the model status: the first request may register its program
-(`programs.registered`), every later length registers none, and no request
-builds anything after ready (`engine.built_at_register`,
+Boots `pie-worker` (`PIE_WORKER_BIN`, default target/release/pie-worker) with an
+isolated `[runtime] cache_dir` and `CUDA_CACHE_PATH`, then runs the built-in
+`prefill` program at three prompt lengths (`--lengths`, default 37, 300 and
+1500 tokens). After each it reads the model status: the first request may
+register its program (`programs.registered`), every later length registers
+none, and no request builds anything after ready (`engine.built_at_register`,
 `engine.built_in_fire`, `engine.compiled`, `engine.unrecorded`: each 0).
 Exits non-zero, naming the counter, otherwise.
 """
@@ -21,11 +21,12 @@ from pie_client import PieClient
 
 a = argparse.ArgumentParser()
 a.add_argument("--engine", default="vulkan", choices=("cuda", "rocm", "vulkan", "wgpu", "metal", "xla"))
-a.add_argument("--model", default="Qwen/Qwen3-0.6B")
+a.add_argument("--model", required=True, help="Path to a `.zt` artifact or local checkpoint snapshot directory")
 a.add_argument("--lengths", default="37,300,1500")
-a.add_argument("--keep-home", action="store_true")
+a.add_argument("--keep-work", action="store_true")
 args = a.parse_args()
-PIE = Path(os.environ.get("PIE_BIN", ROOT / "target/release/pie"))
+WORKER = Path(os.environ.get("PIE_WORKER_BIN", ROOT / "target/release/pie-worker"))
+ZTENSOR = Path(os.environ.get("ZTENSOR_BIN", WORKER.parent / "ztensor"))
 BUILT = ("built_at_register", "built_in_fire", "compiled", "unrecorded")
 
 
@@ -36,34 +37,40 @@ def free_port():
 
 
 async def main():
-    home = Path(tempfile.mkdtemp(prefix="pie-prefill-lengths."))
+    work = Path(tempfile.mkdtemp(prefix="pie-prefill-lengths."))
     cache = Path(tempfile.mkdtemp(prefix="pie-prefill-lengths-cc."))
     port = free_port()
     ctrl_port = free_port()
     worker_port = free_port()
-    cfg = home / "cfg.toml"
+    env = dict(os.environ, CUDA_CACHE_PATH=str(cache))
+    model_path = Path(args.model).resolve()
+    if model_path.suffix != ".zt":
+        artifact = work / f"model.{args.engine}.zt"
+        subprocess.run(
+            [str(ZTENSOR), "import", str(model_path), "--platform", args.engine, "--out", str(artifact)],
+            env=env, check=True, capture_output=True, timeout=1800,
+        )
+        model_path = artifact
+    cfg = work / "cfg.toml"
     cfg.write_text(f'[server]\nlisten = "127.0.0.1:{port}"\nverbose = false\n\n[model]\nname = "default"\n'
-                   f'source = "{args.model}"\n\n[engine]\ntype = "{args.engine}"\ndevice = ["{args.engine}:0"]\n'
-                   '\n[runtime]\n')
-    env = dict(os.environ, PIE_HOME=str(home), CUDA_CACHE_PATH=str(cache))
-    subprocess.run([str(PIE), "--config", str(cfg), "model", "import", args.model], env=env, check=True,
-                   capture_output=True, timeout=1800)
-    log_path = home / "serve.log"
+                   f'source = "{model_path}"\n\n[engine]\ntype = "{args.engine}"\ndevice = ["{args.engine}:0"]\n'
+                   f'\n[runtime]\ncache_dir = "{work / "cache"}"\n')
+    log_path = work / "serve.log"
     ctrl = subprocess.Popen(
-        [str(PIE.parent / "pie-controller"), "--listen", f"127.0.0.1:{ctrl_port}"],
-        stdout=open(home / "controller.log", "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
+        [str(WORKER.parent / "pie-controller"), "--listen", f"127.0.0.1:{ctrl_port}"],
+        stdout=open(work / "controller.log", "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
     )
     gw = subprocess.Popen(
         [
-            str(PIE.parent / "pie-gateway"),
+            str(WORKER.parent / "pie-gateway"),
             "--listen", f"127.0.0.1:{port}",
             "--worker-listen", f"127.0.0.1:{worker_port}",
             "--controller", f"127.0.0.1:{ctrl_port}",
         ],
-        stdout=open(home / "gateway.log", "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
+        stdout=open(work / "gateway.log", "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
     )
     srv = subprocess.Popen(
-        [str(PIE), "--config", str(cfg), "serve", "--controller", f"127.0.0.1:{ctrl_port}"],
+        [str(WORKER), "--config", str(cfg), "--controller", f"127.0.0.1:{ctrl_port}"],
         stdout=open(log_path, "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True,
     )
     failed = []
@@ -112,8 +119,8 @@ async def main():
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
         shutil.rmtree(cache, ignore_errors=True)
-        if not args.keep_home and not failed:
-            shutil.rmtree(home, ignore_errors=True)
+        if not args.keep_work and not failed:
+            shutil.rmtree(work, ignore_errors=True)
     print(json.dumps({"failed": failed, "log": None if not failed else str(log_path)}))
     sys.exit(1 if failed else 0)
 

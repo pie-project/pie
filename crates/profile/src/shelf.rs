@@ -51,10 +51,17 @@ pub fn id_of(device: &str) -> String {
 }
 
 impl Shelf {
-    /// Where a user's profile for `device` lives under `profiles` (the
-    /// `$PIE_HOME/profiles` directory).
+    /// Where a user's profile for `device` lives under `profiles` (either a
+    /// direct `.toml` profile file path or `<profiles_dir>/<backend>/user/<id>.toml`).
     #[must_use]
     pub fn user_path(&self, profiles: &Path, device: &str) -> PathBuf {
+        if profiles.is_file()
+            || profiles
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+        {
+            return profiles.to_path_buf();
+        }
         profiles
             .join(self.backend)
             .join("user")
@@ -199,7 +206,8 @@ impl Shelf {
     }
 
     fn user(&self, device: &str, profiles: Option<&Path>) -> Option<Candidate> {
-        let path = self.user_path(profiles?, device);
+        let profiles = profiles?;
+        let path = self.user_path(profiles, device);
         let text = std::fs::read_to_string(&path).ok()?;
         Some(Candidate {
             source: Source::User(path.display().to_string()),
@@ -449,8 +457,8 @@ pub fn export_rates(
     let text = format!(
         "api = 1\n\n# The stored measurements of {device}, each under its key: what a load of \
          this device\n# takes where the user's own file stores none under a matching key. \
-         Written by\n# `pie tune export`; not edited by hand.\n{}\n[provenance]\nrates = \
-         \"pie tune export: {}'s stored measurements, each under its key\"\n",
+         Written by\n# `pie-tune export`; not edited by hand.\n{}\n[provenance]\nrates = \
+         \"pie-tune export: {}'s stored measurements, each under its key\"\n",
         rates.toml(),
         device.replace('"', "'"),
     );
@@ -540,7 +548,7 @@ pub fn merge_committed(
              code or the measuring method changed), and the home holds no current measurement of \
              them: an export never writes a stale entry. Measure them in this home first (boot \
              each model with `[engine] measure = true` and let it idle until its `behind serving \
-             ... done` lines, or `pie tune --rates` for the rates), then export",
+             ... done` lines, or `pie-tune --rates` for the rates), then export",
             refused.join(", ")
         ));
     }

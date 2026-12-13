@@ -2704,12 +2704,7 @@ mod serving_stamp_tests {
         let why =
             refuse(&foreign, "cuda", "qwen_3").expect_err("a metal artifact is not servable here");
         let said = format!("{why}");
-        for wanted in [
-            "backend",
-            "\"metal\"",
-            "\"cuda\"",
-            "pie model import --force",
-        ] {
+        for wanted in ["backend", "\"metal\"", "\"cuda\"", "ztensor import --force"] {
             assert!(
                 said.contains(wanted),
                 "the refusal does not say {wanted:?}: {said}"

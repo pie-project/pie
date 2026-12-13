@@ -4,17 +4,23 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "Lightweight process-lifecycle, signal, config, and metrics bootstrap shared across Pie daemons (pie, pie-controller, pie-gateway, pie-pool)."
+description = "Lightweight process-lifecycle, signal, config, and metrics bootstrap shared across Pie daemons (pie-server, pie-worker, pie-controller, pie-gateway, pie-pool)."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
+
+[features]
+default = ["process"]
+process = ["dep:tokio", "dep:tracing", "dep:tracing-subscriber"]
 
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 dirs = "7.0"
-tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

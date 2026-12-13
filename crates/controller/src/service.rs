@@ -116,7 +116,7 @@ pub(crate) async fn serve(
     listen_addr: &str,
     handle: Handle,
     cancel: CancellationToken,
-) -> io::Result<JoinHandle<()>> {
+) -> io::Result<(String, JoinHandle<()>)> {
     let server = ControlServer { handle };
     if let Some(path) = listen_addr
         .strip_prefix("unix://")
@@ -125,13 +125,17 @@ pub(crate) async fn serve(
         #[cfg(unix)]
         {
             let incoming = unix::listen(path, Bincode::default).await?;
-            tracing::info!(listen = %listen_addr, "controller serving Control (tarpc/uds)");
-            Ok(tokio::spawn(async move {
-                tokio::select! {
-                    _ = serve_loop(incoming, server) => {}
-                    _ = cancel.cancelled() => {}
-                }
-            }))
+            let bound = listen_addr.to_string();
+            tracing::info!(listen = %bound, "controller serving Control (tarpc/uds)");
+            Ok((
+                bound,
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = serve_loop(incoming, server) => {}
+                        _ = cancel.cancelled() => {}
+                    }
+                }),
+            ))
         }
         #[cfg(not(unix))]
         {
@@ -146,13 +150,17 @@ pub(crate) async fn serve(
     } else {
         let tcp_addr = listen_addr.strip_prefix("tcp://").unwrap_or(listen_addr);
         let incoming = tcp::listen(tcp_addr, Bincode::default).await?;
-        tracing::info!(listen = %listen_addr, "controller serving Control (tarpc/tcp)");
-        Ok(tokio::spawn(async move {
-            tokio::select! {
-                _ = serve_loop(incoming, server) => {}
-                _ = cancel.cancelled() => {}
-            }
-        }))
+        let bound = incoming.local_addr().to_string();
+        tracing::info!(listen = %bound, "controller serving Control (tarpc/tcp)");
+        Ok((
+            bound,
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = serve_loop(incoming, server) => {}
+                    _ = cancel.cancelled() => {}
+                }
+            }),
+        ))
     }
 }
 

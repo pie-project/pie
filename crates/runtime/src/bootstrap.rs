@@ -123,6 +123,7 @@ pub fn reset() {
     crate::planner::reset();
     crate::store::reset();
     model::reset();
+    let _ = crate::catalog::set_overlay_dir(None);
     engine::backend::reset();
     RUNTIME_ACTIVE.store(false, Ordering::Release);
 }
@@ -130,11 +131,13 @@ pub fn reset() {
 pub struct Config {
     pub host: String,
     pub port: u16,
-    pub cache_dir: PathBuf,
+    /// Optional persistent directory for installed inferlets (`[runtime] inferlets_dir`);
+    /// `None` keeps built-ins and dynamic uploads purely in memory.
+    pub inferlets_dir: Option<PathBuf>,
     /// Where snapshots of handles are kept, and how many bytes of them.
     pub snapshots: Option<(PathBuf, u64)>,
     /// The built-in inferlets: the system's programs, each under whatever
-    /// the operator installs of its name in `cache_dir`.
+    /// the operator installs of its name in `inferlets_dir`.
     pub builtin_programs: Vec<BuiltinProgram>,
     pub verbose: bool,
     pub log_dir: Option<PathBuf>,
@@ -182,8 +185,9 @@ pub struct RuntimeConfig {
     /// Whether forward passes keep the prompt checkpoints programs ask for
     /// (`[runtime] prefix_caching`); `false` keeps none.
     pub prefix_caching: bool,
-    /// Where the `<language>.wasm` language components live.
-    pub languages_dir: PathBuf,
+    /// Optional directory where `<language>.wasm` language components live;
+    /// `None` searches `<exe_dir>/../share/pie/languages` and `<exe_dir>/languages`.
+    pub languages_dir: Option<PathBuf>,
     /// Where wasmtime caches compiled code across boots; `None` compiles
     /// every component on every boot.
     pub compile_cache_dir: Option<PathBuf>,
@@ -653,7 +657,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 
     program::spawn(
         &wasm_engine,
-        config.cache_dir.clone(),
+        config.inferlets_dir.clone(),
         config.runtime.languages_dir.clone(),
         &config.builtin_programs,
     )?;
@@ -1469,8 +1473,10 @@ async fn prepare_builtins(names: Vec<&'static str>) -> Result<()> {
 
 fn verify_config(config: &Config) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
-    fs::create_dir_all(&config.cache_dir)
-        .with_context(|| format!("Could not create cache dir: {:?}", config.cache_dir))?;
+    if let Some(dir) = &config.inferlets_dir {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Could not create inferlets dir: {:?}", dir))?;
+    }
 
     let model = &config.model;
     ensure!(

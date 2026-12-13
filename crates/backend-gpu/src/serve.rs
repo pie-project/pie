@@ -2698,7 +2698,7 @@ impl<B: Serve> Shell<B> {
                     return Err(Fault::Residency(format!(
                         "the platform states a bound of {} ms on one GPU submission and device \
                          {}'s profile leaves `[rates]` {:?} unstated, so nothing holds a serving \
-                         step to it; `pie tune <backend> --rates` measures them",
+                         step to it; `pie-tune <backend> --rates` measures them",
                         bound.as_millis(),
                         device.name(),
                         device_profile.rates().missing(&crate::rates::KEYS)
@@ -2726,7 +2726,7 @@ impl<B: Serve> Shell<B> {
                     return Err(Fault::Residency(format!(
                         "the platform states a bound of {} ms on one GPU submission and device \
                          {}'s profile leaves `[rates] {}` unstated, so nothing holds a serving \
-                         step's estimate to it at a measured margin; `pie tune <backend> --rates` \
+                         step's estimate to it at a measured margin; `pie-tune <backend> --rates` \
                          measures it",
                         bound.as_millis(),
                         device.name(),
@@ -2759,7 +2759,7 @@ impl<B: Serve> Shell<B> {
                     return Err(Fault::Residency(format!(
                         "the platform states a bound of {} ms on one GPU submission and device \
                          {}'s profile leaves `[rates] {}` unstated, so nothing estimates a prompt \
-                         step's attention against a longer prefix; `pie tune <backend> --rates` \
+                         step's attention against a longer prefix; `pie-tune <backend> --rates` \
                          measures it",
                         bound.as_millis(),
                         device.name(),
@@ -3807,7 +3807,7 @@ impl<B: Serve> Shell<B> {
     /// The settle left behind serving ends here: its next point runs longer
     /// than one decode step, which behind serving never runs. What it
     /// decided stays stored; its other ranges serve the fallback picks
-    /// until the export round or `pie tune` weighs them.
+    /// until the export round or `pie-tune` weighs them.
     pub fn end_behind_settle(&mut self) {
         if let Some(behind) = self.behind.take() {
             tracing::info!(
@@ -3815,7 +3815,7 @@ impl<B: Serve> Shell<B> {
                 stored = behind.stored,
                 "dense settle behind serving: ends with {} of {} ranges weighed; the rest's points \
                  run longer than one decode step of this load, which behind serving never runs, \
-                 and serve the fallback picks until the export round or `pie tune` weighs them",
+                 and serve the fallback picks until the export round or `pie-tune` weighs them",
                 behind.stored,
                 behind.pending
             );
