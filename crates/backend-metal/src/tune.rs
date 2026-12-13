@@ -1573,7 +1573,7 @@ impl engine::load::check::Loaded for CheckLoad<'_> {
     fn weighed(&self) -> Result<engine::load::check::Weighed, String> {
         let weighed = self.shell.weighed().ok_or_else(|| {
             format!(
-                "{} has no [rates] in its profile to estimate by: run `pie tune --rates`",
+                "{} has no [rates] in its profile to estimate by: run `pie-tune metal --rates`",
                 self.model
             )
         })?;

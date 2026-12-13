@@ -86,8 +86,8 @@ fn rocm_tp2_shard_follower_child() {
     };
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = PathBuf::from(dir);
-    let home = dir.join("child-home");
-    std::fs::create_dir_all(&home).unwrap();
+    let cache_dir = dir.join("child-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
     let leader_addr = std::fs::read_to_string(dir.join("leader_addr")).expect("read leader_addr");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -99,7 +99,7 @@ fn rocm_tp2_shard_follower_child() {
             engine: "cuda".into(),
             device: Some("cuda:0".into()),
             auth_token: Some(TOKEN.into()),
-            home,
+            cache_dir,
             abort_grace: Duration::from_secs(5),
             exit_on_fatal_disconnect: false,
             ..FollowerBackendConfig::default()

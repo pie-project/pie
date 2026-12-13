@@ -29,6 +29,8 @@ public final class PieServer: Sendable {
         /// The cap on each inferlet's linear memory.
         public var sandboxMemoryMB = 256
         public var maxConcurrentProcesses: Int? = 4
+        /// Optional derived-cache directory override; nil uses the OS cache directory.
+        public var cacheDirectory: URL? = nil
 
         public init() {}
 
@@ -37,6 +39,16 @@ public final class PieServer: Sendable {
             case maxContext = "max_context"
             case sandboxMemoryMB = "sandbox_memory_mb"
             case maxConcurrentProcesses = "max_concurrent_processes"
+            case cacheDirectory = "cache_dir"
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(budgetDevice, forKey: .budgetDevice)
+            try c.encode(maxContext, forKey: .maxContext)
+            try c.encode(sandboxMemoryMB, forKey: .sandboxMemoryMB)
+            try c.encodeIfPresent(maxConcurrentProcesses, forKey: .maxConcurrentProcesses)
+            try c.encodeIfPresent(cacheDirectory?.path(percentEncoded: false), forKey: .cacheDirectory)
         }
     }
 
@@ -76,20 +88,20 @@ public final class PieServer: Sendable {
         Thread.detachNewThread { pie_server_free(handle.pointer) }
     }
 
-    /// Boots `model` (a `.metal.zt` from `pie model import`) with `languages`
-    /// installed; `home` holds the inferlet cache and defaults to
-    /// `<Caches>/pie`. One server at a time per process.
+    /// Boots `model` (a `.metal.zt` from `ztensor import`) with `languages`
+    /// installed. One server at a time per process.
     public static func start(
         model: URL,
         configuration: Configuration = Configuration(),
-        languages: [Language] = [],
-        home: URL = .cachesDirectory.appending(path: "pie", directoryHint: .isDirectory)
+        languages: [Language] = []
     ) async throws -> PieServer {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        if let dir = configuration.cacheDirectory {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         let config = try String(decoding: JSONEncoder().encode(configuration), as: UTF8.self)
         let handle = try await blocking {
             var pointer: OpaquePointer?
-            try check { error in pie_server_start(model.path(percentEncoded: false), config, home.path(percentEncoded: false), &pointer, error) }
+            try check { error in pie_server_start(model.path(percentEncoded: false), config, &pointer, error) }
             return Handle(pointer: pointer!)
         }
         let server: PieServer
@@ -99,8 +111,13 @@ public final class PieServer: Sendable {
             pie_server_free(handle.pointer)
             throw error
         }
-        for language in languages {
-            try await server.install(language)
+        do {
+            for language in languages {
+                try await server.install(language)
+            }
+        } catch {
+            await server.shutdown()
+            throw error
         }
         return server
     }

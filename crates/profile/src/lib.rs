@@ -47,21 +47,25 @@ fn untuned_hint(device: &str, backend: &str, id: &str, report: &Report) -> Strin
     for (source, why) in &report.rejected {
         out.push_str(&format!("\n  {source} was not used: {why}"));
     }
-    let how = if TUNABLE.contains(&backend) {
-        format!("To tune it (minutes; --full for a file to contribute):\n    pie tune {backend}\n")
+    if TUNABLE.contains(&backend) {
+        out.push_str(&format!(
+            "\nTo tune it (minutes; --full for a file to contribute):\n    \
+             pie-tune {backend}\n\
+             and consider contributing the result:\n    \
+             pie-tune profile export {id} {backend} > {id}.toml\n\
+             and open a PR at https://github.com/pie-project/pie adding it under \
+             crates/backend-{backend}/profiles/. The file holds device facts and measured \
+             numbers, nothing else."
+        ));
     } else {
-        format!(
-            "To tune it, start from the profile it runs now:\n    \
-             pie profile dump > $PIE_HOME/profiles/{backend}/user/{id}.toml\n\
-             change what you measure, "
-        )
-    };
-    out.push_str(&format!(
-        "\n{how}and consider contributing the result:\n    \
-         pie profile export {id} > {id}.toml\n\
-         and open a PR at https://github.com/pie-project/pie adding it under \
-         crates/engine-{backend}/profiles/. The file holds device facts and measured \
-         numbers, nothing else."
-    ));
+        out.push_str(&format!(
+            "\nTo tune it, start from the profile it runs now:\n    \
+             pie-tune profile dump {backend} > {id}.toml\n\
+             change what you measure, point `[engine] profile` at `{id}.toml`, \
+             and consider contributing `{id}.toml` in a PR at https://github.com/pie-project/pie \
+             under crates/backend-{backend}/profiles/. The file holds device facts and measured \
+             numbers, nothing else."
+        ));
+    }
     out
 }

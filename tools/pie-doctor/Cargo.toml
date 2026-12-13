@@ -1,0 +1,45 @@
+[package]
+name = "pie-doctor"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Hardware, stateless config, catalog, and teacher-forced logit verification tool (`pie-doctor`)."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[[bin]]
+name = "pie-doctor"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["backend-cuda", "server/cuda", "tune/cuda"]
+rocm = ["backend-cuda", "server/rocm", "tune/rocm"]
+backend-cuda = ["server/backend-cuda", "tune/backend-cuda"]
+metal = ["server/metal", "tune/metal"]
+vulkan = ["server/vulkan", "tune/vulkan"]
+wgpu = ["server/wgpu", "tune/wgpu"]
+xla = ["server/xla", "tune/xla"]
+cerebras = ["server/cerebras", "tune/cerebras"]
+
+[dependencies]
+anyhow = "1.0"
+builtins = { path = "../../crates/builtins" }
+checkpoint = { path = "../../crates/checkpoint" }
+clap = { version = "4.6", features = ["derive"] }
+client = { package = "pie-client", path = "../../crates/client" }
+daemon = { path = "../../crates/daemon" }
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
+profile = { package = "pie-profile", path = "../../crates/profile" }
+runtime = { path = "../../crates/runtime" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+server = { path = "../../crates/server" }
+tokio = { version = "1.53", features = ["full"] }
+toml = "1.1"
+tune = { path = "../../crates/tune" }
+
+[lints]
+workspace = true

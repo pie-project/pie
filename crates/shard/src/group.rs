@@ -2436,7 +2436,7 @@ fn verify_kernel_consensus_digest(
         if entries.iter().any(|(_, d)| *d != first) {
             return Err(Error::Invalid(format!(
                 "kernel_consensus_digest mismatch across `{kind}` ranks in ShardGroup::open \
-                 (divergent $PIE_HOME/kernels/ overlay or kernel build): {}",
+                 (divergent kernels_dir overlay or kernel build): {}",
                 format_ranks()
             )));
         }

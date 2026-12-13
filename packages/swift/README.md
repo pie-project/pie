@@ -25,7 +25,7 @@ for try await event in process.events {
 await server.shutdown()
 ```
 
-Pass `listen: "127.0.0.1:8080"` to `PieServer.start` to expose `/v1/ws` and the OpenAI, Anthropic, and Gemini HTTP routes. `PieClient.connect(to:)` connects to a remote `pie serve`.
+`PieClient.connect(to:)` connects to a remote `pie-server` or `pie-gateway`.
 
 ## Handles
 
@@ -62,7 +62,7 @@ A refusal throws `PieError.handleFailed(code, reason)`, whose `code` is a `Handl
 Import a `.metal.zt` artifact on macOS:
 
 ```bash
-pie model import Qwen/Qwen3.5-0.8B --deployment qwen35-d0.8b-u4g64-kv-bf16
+ztensor import /path/to/Qwen3.5-0.8B --deployment qwen35-d0.8b-u4g64-kv-bf16
 ```
 
 ```bash

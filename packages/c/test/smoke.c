@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
 
     pie_server *server = NULL;
     char *error = NULL;
-    pie_status status = pie_server_start("/nonexistent.zt", NULL, "/tmp/pie-c-smoke", &server, &error);
+    pie_status status = pie_server_start("/nonexistent.zt", NULL, &server, &error);
     if (status == PIE_OK || server != NULL || error == NULL) {
         fprintf(stderr, "a missing artifact booted\n");
         return 1;
@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
     pie_string_free(error);
     error = NULL;
 
-    status = pie_server_start(NULL, NULL, "/tmp/pie-c-smoke", &server, &error);
+    status = pie_server_start(NULL, NULL, &server, &error);
     if (status != PIE_ERR_INVALID_ARGUMENT) return fail("a NULL artifact", status, error);
     pie_string_free(error);
     error = NULL;
@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         printf("boot %d: %s\ndevice bytes before boot: %lld\n", i, argv[i], device_bytes());
         double start = now();
-        status = pie_server_start(argv[i], "{\"budget_device\": \"1GiB\"}", "/tmp/pie-c-smoke", &server, &error);
+        status = pie_server_start(argv[i], "{\"budget_device\": \"1GiB\"}", &server, &error);
         if (status != PIE_OK) return fail("boot", status, error);
         printf("booted in %.2f s: %s\n", now() - start, pie_server_summary(server));
         printf("device bytes serving: %lld\n", device_bytes());

@@ -553,7 +553,7 @@ impl Catalog {
             return Err(format!(
                 "{:?} is a {ranks}-rank deployment and {checkpoint:?} is an unconverted \
                  checkpoint: the ranks band their shares out of a stamped artifact, so convert \
-                 it first (`pie model import`) and serve the artifact",
+                 it first (`ztensor import`) and serve the artifact",
                 trace.name
             ));
         }
@@ -747,7 +747,7 @@ pub fn stamped_contract(
             };
             return format!(
                 "this package was imported with an older layout; re-import with \
-                     `pie model import --force {model}` ({checkpoint:?} misses `{missing}`)"
+                     `ztensor import --force {model}` ({checkpoint:?} misses `{missing}`)"
             );
         }
         format!(
@@ -1592,7 +1592,7 @@ mod lb1_tests {
             .contract_for(&norm_only_trace, &pre_rename)
             .expect_err("pre-rename artifact must be refused");
         assert!(
-            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`")
+            err.contains("this package was imported with an older layout; re-import with `ztensor import --force qwen3-0.6b-bf16-kv-bf16`")
                 && err.contains("layers.0.attn_norm.w"),
             "unexpected pre-rename error: {err}"
         );
@@ -1601,7 +1601,7 @@ mod lb1_tests {
             .contract_for(&trace, &pre_rename)
             .expect_err("full trace on pre-rename artifact must be refused");
         assert!(
-            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`"),
+            err.contains("this package was imported with an older layout; re-import with `ztensor import --force qwen3-0.6b-bf16-kv-bf16`"),
             "unexpected full-trace pre-rename error: {err}"
         );
 
@@ -1623,7 +1623,7 @@ mod lb1_tests {
             .contract_for(&trace, &stale_digest)
             .expect_err("stale-digest artifact must be refused");
         assert!(
-            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`"),
+            err.contains("this package was imported with an older layout; re-import with `ztensor import --force qwen3-0.6b-bf16-kv-bf16`"),
             "unexpected stale-digest error: {err}"
         );
 

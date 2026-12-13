@@ -1,0 +1,34 @@
+[package]
+name = "ztensor-cli"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Offline `.zt` serving artifact converter and inspector (`ztensor`): converts Safetensors/GGUF checkpoints into stamped `.zt` artifacts and inspects metadata."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[[bin]]
+name = "ztensor"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+checkpoint = { path = "../../crates/checkpoint" }
+clap = { version = "4.6", features = ["derive"] }
+daemon = { path = "../../crates/daemon", default-features = false }
+poem = { package = "pie-poem", path = "../../crates/poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
+poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
+runtime = { path = "../../crates/runtime" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokenizer = { path = "../../crates/tokenizer" }
+toml = "1.1"
+ztensor = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

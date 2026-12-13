@@ -156,7 +156,7 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                 return Err(Error::Unsupported(format!(
                     "this load would quantize on the way in ({:?}->{:?}), and a serving \
                      plan does not convert: the stored form IS the served form. Run \
-                     `pie model import` on the source checkpoint — the encode runs there, \
+                     `ztensor import` on the source checkpoint — the encode runs there, \
                      once, and the artifact it writes holds the codes this load wants.",
                     transform.from, transform.to
                 )));
@@ -165,7 +165,7 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                 return Err(Error::Unsupported(format!(
                     "this load would apply {:?} on the way in, and a serving plan does \
                      not: the function is of the checkpoint's values, so it is paid once \
-                     per weight rather than once per boot. Run `pie model import` on the \
+                     per weight rather than once per boot. Run `ztensor import` on the \
                      source checkpoint — the function runs there, and the artifact it \
                      writes holds the values this load reads.",
                     transform.unary
@@ -175,7 +175,7 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                 return Err(Error::Unsupported(format!(
                     "this load would relayout a weight plane on the way in ({:?}), and a \
                      serving plan does not: a repack is paid once per weight, not once per \
-                     boot. Run `pie model import` on the source checkpoint — the \
+                     boot. Run `ztensor import` on the source checkpoint — the \
                      relabelling runs there, and the artifact it writes holds the plane in \
                      the order the kernel reads.",
                     transform.repack.map(|repack| repack.layout)

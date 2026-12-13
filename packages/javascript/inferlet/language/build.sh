@@ -6,8 +6,7 @@
 #
 #   packages/javascript/inferlet/language/build.sh [OUT]
 #
-#   OUT   defaults to $PIE_HOME/languages/javascript.wasm
-#         (~/.pie/languages/javascript.wasm), where `pie` looks.
+#   OUT   defaults to target/languages/javascript.wasm in the repo root.
 #
 # Needs Node.js >= 18 and the `packages/javascript/` workspace's devDependencies
 # (`npm ci` runs there when node_modules is absent).
@@ -15,7 +14,8 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 lib="$(cd "$here/.." && pwd)"
-out="${1:-${PIE_HOME:-$HOME/.pie}/languages/javascript.wasm}"
+root="$(cd "$here/../../../.." && pwd)"
+out="${1:-$root/target/languages/javascript.wasm}"
 case "$out" in
   /*) ;;
   *) out="$PWD/$out" ;;

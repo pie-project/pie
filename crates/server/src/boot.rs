@@ -42,7 +42,6 @@ fn advise_cerebras_frames(runtime: &config::RuntimeConfig) {
 
 pub(crate) fn load_model_engines(
     user_cfg: &config::Config,
-    home: &Path,
     mut opened: Option<crate::backend::DriverBox>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<LoadedModelEngines> {
@@ -99,8 +98,8 @@ pub(crate) fn load_model_engines(
             _ if has_synthesized_mesh => {}
             _ => anyhow::bail!(
                 "model {:?}: tensor_parallel_size={tp_degree} requires a multi-process \
-                     pull-rendezvous mesh (`pie serve --tp {tp_degree} --rendezvous <bind_addr>` \
-                     with `pie serve --join <leader_addr>`, or `--engine cpu`)",
+                     pull-rendezvous mesh (`pie-worker --tp {tp_degree} --rendezvous <bind_addr>` \
+                     with `pie-worker --join <leader_addr>`, or `--engine cpu`)",
                 m.name,
             ),
         }
@@ -114,8 +113,8 @@ pub(crate) fn load_model_engines(
             _ if has_synthesized_mesh => {}
             _ => anyhow::bail!(
                 "model {:?}: pipeline_parallel_size={pp_degree} requires a multi-process \
-                     pull-rendezvous mesh (`pie serve --pp {pp_degree} --rendezvous <bind_addr>` \
-                     with `pie serve --join <leader_addr>`, or `--engine cpu`)",
+                     pull-rendezvous mesh (`pie-worker --pp {pp_degree} --rendezvous <bind_addr>` \
+                     with `pie-worker --join <leader_addr>`, or `--engine cpu`)",
                 m.name,
             ),
         }
@@ -125,7 +124,7 @@ pub(crate) fn load_model_engines(
     {
         anyhow::bail!(
             "model {:?}: expert_parallel_size={} requires a pull-rendezvous mesh \
-                 (`pie serve --ep {} --rendezvous <bind_addr>` with `pie serve --join <leader_addr>`)",
+                 (`pie-worker --ep {} --rendezvous <bind_addr>` with `pie-worker --join <leader_addr>`)",
             m.name,
             prepared_mesh.ep_wire.ep_size,
             prepared_mesh.ep_wire.ep_size,
@@ -141,7 +140,6 @@ pub(crate) fn load_model_engines(
             backend: Some(if is_cpu { "cuda" } else { flavor.as_str() }),
             overrides: Some(&base_overrides),
         },
-        home,
     )
     .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let lifted = resolved_model
@@ -162,6 +160,13 @@ pub(crate) fn load_model_engines(
         ov
     };
 
+    let cache_dir = user_cfg.effective_cache_dir();
+    let profiles_path = user_cfg.effective_profiles_path();
+    let shard_snapshot_dir = user_cfg
+        .runtime
+        .snapshot_dir
+        .as_ref()
+        .map(|d| d.join("shards"));
     let mut group_engines: Vec<GroupEngine> = Vec::with_capacity(topology.len());
     let frames_in_flight = u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX);
     for (group_idx, group) in topology.iter().enumerate() {
@@ -177,7 +182,9 @@ pub(crate) fn load_model_engines(
         if let EngineOptions::Cpu(opts) = &embedded_base_opts {
             let ctx = crate::backend::ShardGroupContext {
                 snapshot_dir: &snapshot_dir,
-                home,
+                cache_dir: &cache_dir,
+                profiles_path: &profiles_path,
+                shard_snapshot_dir: shard_snapshot_dir.as_deref(),
                 group_id: group_idx,
                 auth_token_file: e.auth_token_file.as_deref(),
                 frames_in_flight,
@@ -199,7 +206,9 @@ pub(crate) fn load_model_engines(
         if prepared_mesh.has_distributed_gpu_mesh() {
             let ctx = crate::backend::ShardGroupContext {
                 snapshot_dir: &snapshot_dir,
-                home,
+                cache_dir: &cache_dir,
+                profiles_path: &profiles_path,
+                shard_snapshot_dir: shard_snapshot_dir.as_deref(),
                 group_id: group_idx,
                 auth_token_file: e.auth_token_file.as_deref(),
                 frames_in_flight,
@@ -223,7 +232,9 @@ pub(crate) fn load_model_engines(
             flavor,
             &embedded_base_opts,
             &snapshot_dir,
-            home,
+            &cache_dir,
+            &profiles_path,
+            shard_snapshot_dir.as_deref(),
             tp_degree,
             frames_in_flight,
             opened.take(),
@@ -284,19 +295,15 @@ pub struct Embedded {
 }
 
 impl Embedded {
-    /// The model onto `engine`, blocking: the weights land here and the
+    /// Loads the model onto `engine`, blocking: the weights land here and the
     /// runtime is not up yet; [`Loaded::start`] boots it with `builtins`.
-    /// `home` holds the runtime's files: installed inferlets, languages and
-    /// caches, and the model store.
     pub fn load(
         config: &config::Config,
-        home: &Path,
         engine: Engine,
         builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     ) -> Result<Loaded> {
         load(
             config,
-            home,
             engine,
             builtins,
             #[cfg(feature = "net")]
@@ -307,12 +314,11 @@ impl Embedded {
     #[cfg(feature = "net")]
     pub fn load_with_mesh(
         config: &config::Config,
-        home: &Path,
         engine: Engine,
         builtins: Vec<runtime::bootstrap::BuiltinProgram>,
         mesh: Option<crate::rendezvous::RendezvousMesh>,
     ) -> Result<Loaded> {
-        load(config, home, engine, builtins, mesh)
+        load(config, engine, builtins, mesh)
     }
 
     pub async fn shutdown(self) -> Result<()> {
@@ -366,7 +372,6 @@ impl Loaded {
 
 fn load(
     user_cfg: &config::Config,
-    home: &Path,
     engine: Engine,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
@@ -375,9 +380,11 @@ fn load(
     // the process to grow by (what an engine maps does not grow after its
     // load).
     runtime::bootstrap::note_maps_before_engines();
-    runtime::catalog::install(&home.join("models"));
+    runtime::catalog::set_overlay_dir(user_cfg.runtime.models_dir.as_deref())
+        .map_err(|e| anyhow!("{}", e.0))?;
+    poem_compiler::kernels::set_kernel_overlay_dir(user_cfg.engine.kernels_dir.clone());
     let opened = match engine {
-        Engine::None => return load_without_engine(user_cfg, home, builtins),
+        Engine::None => return load_without_engine(user_cfg, builtins),
         Engine::Configured => None,
         Engine::Opened(engine) => Some(engine),
     };
@@ -391,7 +398,6 @@ fn load(
         ep_watch_guard,
     } = load_model_engines(
         user_cfg,
-        home,
         opened,
         #[cfg(feature = "net")]
         mesh,
@@ -407,7 +413,7 @@ fn load(
         max_lanes: caps.limits.max_lanes,
         max_tokens: caps.limits.max_tokens,
     };
-    let config = translate::build(user_cfg, home, builtins, engines, metadata)
+    let config = translate::build(user_cfg, builtins, engines, metadata)
         .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model,
@@ -422,7 +428,6 @@ fn load(
 /// The runtime with no engine: the deployment is the artifact's serving stamp's.
 fn load_without_engine(
     user_cfg: &config::Config,
-    home: &Path,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
@@ -430,7 +435,7 @@ fn load_without_engine(
         backend: None,
         overrides: Some(&m.overrides()?),
     };
-    let resolved = weights::resolve(&m.source, want, home)
+    let resolved = weights::resolve(&m.source, want)
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let artifact = resolved.path().to_path_buf();
     let metadata = resolved
@@ -440,7 +445,7 @@ fn load_without_engine(
         .map(|stamp| stamp.deployment)
         .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?;
     let config =
-        translate::build_without_engine(user_cfg, home, builtins, &artifact, &deployment, metadata)
+        translate::build_without_engine(user_cfg, builtins, &artifact, &deployment, metadata)
             .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model: m.name.clone(),
@@ -489,7 +494,9 @@ fn create_engine_group(
     flavor: Flavor,
     base_opts: &EngineOptions,
     snapshot_dir: &Path,
-    home: &Path,
+    cache_dir: &Path,
+    profiles_path: &Path,
+    shard_snapshot_dir: Option<&Path>,
     tp_degree: usize,
     frames_in_flight: u8,
     opened: Option<crate::backend::DriverBox>,
@@ -509,7 +516,9 @@ fn create_engine_group(
     crate::backend::create_engine_backend(
         &opts,
         snapshot_dir,
-        home,
+        cache_dir,
+        profiles_path,
+        shard_snapshot_dir,
         group_idx,
         frames_in_flight,
         residency,

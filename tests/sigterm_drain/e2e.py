@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """A SIGTERM mid-serving ends with no faulted lanes and every instance
 closed before the scheduler stops: the runtime ends each process as the host
-and waits for its teardown before the schedulers stop. Boots `--pie serve`
-itself on `--config` (a home under PIE_HOME that has the model imported),
-launches `--lanes` processes of the text-completion bench (`--wasm`, built
-for wasm32-wasip3) of long decodes, signals the server `--after` seconds in,
-and reads its log past the signal. Without the fix a desktop Vulkan
-Qwen3-0.6B run logs 16 instance closes refused ("scheduler shutting down")
-and 8 channel closes refused ("has no scheduler"); the phone faulted lanes."""
+and waits for its teardown before the schedulers stop. Boots `--worker`
+(`pie-worker`) on `--config`, launches `--lanes` processes of the
+text-completion bench (`--wasm`, built for wasm32-wasip3) of long decodes,
+signals the worker `--after` seconds in, and reads its log past the signal."""
 import argparse, asyncio, re, signal, socket, subprocess, sys, time, tomllib
 from pathlib import Path
 
@@ -16,7 +13,7 @@ sys.path.insert(0, str(HERE.parents[1] / "packages/python/client/src"))
 from pie_client import PieClient
 
 a = argparse.ArgumentParser()
-a.add_argument("--pie", required=True)
+a.add_argument("--worker", "--pie", dest="worker", required=True)
 a.add_argument("--config", required=True)
 a.add_argument("--wasm", required=True)
 a.add_argument("--log", default="sigterm_drain.log")
@@ -37,7 +34,7 @@ def free_port():
 
 async def main():
     listen = tomllib.loads(Path(args.config).read_text())["server"]["listen"]
-    pie_dir = Path(args.pie).resolve().parent
+    pie_dir = Path(args.worker).resolve().parent
     ctrl_port = free_port()
     worker_port = free_port()
     log = Path(args.log)
@@ -55,7 +52,7 @@ async def main():
         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
     )
     srv = subprocess.Popen(
-        [args.pie, "--config", args.config, "serve", "--no-measure", "--controller", f"127.0.0.1:{ctrl_port}"],
+        [args.worker, "--config", args.config, "--no-measure", "--controller", f"127.0.0.1:{ctrl_port}"],
         stdout=log.open("w"), stderr=subprocess.STDOUT,
     )
     try:

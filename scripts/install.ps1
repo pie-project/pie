@@ -7,8 +7,7 @@
 #   PIE_VERSION       Release tag (default: the latest release).
 #   PIE_FLAVOR        cuda (native CUDA, needs an NVIDIA GPU; default) or vulkan
 #                     (any Vulkan 1.2 device).
-#   PIE_INSTALL_DIR   Install location for pie.exe (default: %LOCALAPPDATA%\Pie\bin).
-#   PIE_HOME          Where the Python and JavaScript support goes (default: %USERPROFILE%\.pie).
+#   PIE_INSTALL_DIR   Install location for Pie binaries (default: %LOCALAPPDATA%\Pie\bin).
 #   PIE_REPO          GitHub owner/name (default: pie-project/pie).
 #   PIE_DOWNLOAD_BASE Override the asset base URL (default: GitHub releases).
 #   PIE_NO_PATH       Do not add PIE_INSTALL_DIR to the user PATH when set.
@@ -187,7 +186,7 @@ try {
     Write-Step "Installing binaries"
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     $installedBins = @()
-    foreach ($binName in @("pie.exe", "pie-controller.exe", "pie-gateway.exe", "pie-pool.exe")) {
+    foreach ($binName in @("pie.exe", "pie-server.exe", "pie-worker.exe", "pie-controller.exe", "pie-gateway.exe", "pie-pool.exe", "ztensor.exe", "pie-tune.exe", "pie-doctor.exe")) {
         $candidate = Get-ChildItem -Path $extractDir -Filter $binName -File -Recurse | Select-Object -First 1
         if ($candidate) {
             Copy-Item -Force -Path $candidate.FullName -Destination (Join-Path $installDir $binName)
@@ -200,28 +199,29 @@ try {
     Write-Ok "Installed $($installedBins -join ', ') to $installDir"
 
     # Python and JavaScript inferlets run under a language component per
-    # language. Each is its own archive, laid out like PIE_HOME and extracted
-    # with the tar Windows 10+ ships; the built-in inferlets are in the binary.
+    # language. Each archive extracts into `<prefix>\share\pie\languages\`
+    # adjacent to `<prefix>\bin\` so Pie remains 100% stateless.
     Write-Step "Installing Python and JavaScript support"
-    $pieHome = Get-EnvOrDefault "PIE_HOME" (Join-Path $env:USERPROFILE ".pie")
+    $prefixDir = Split-Path -Parent $installDir
+    $shareDir = Join-Path $prefixDir "share\pie"
     foreach ($language in @("python", "javascript")) {
         $langArchive = Join-Path $tmp "pie-language-$language.tar.gz"
         $langUrl = "$downloadBase/pie-language-$language.tar.gz"
         try {
             Save-Url $langUrl $langArchive
-            New-Item -ItemType Directory -Force -Path $pieHome | Out-Null
-            & tar -C $pieHome -xzf $langArchive
+            New-Item -ItemType Directory -Force -Path $shareDir | Out-Null
+            & tar -C $shareDir -xzf $langArchive
             if ($LASTEXITCODE -ne 0) { throw "tar exited with $LASTEXITCODE" }
-            Write-Ok "$language support was installed to $(Join-Path $pieHome "languages")"
+            Write-Ok "$language support was installed to $(Join-Path $shareDir "languages")"
         } catch {
-            Write-Warn "no pie-language-$language.tar.gz for this release ($langUrl); $language inferlets need it (pie language install <that file> adds it later)"
+            Write-Warn "no pie-language-$language.tar.gz for this release ($langUrl); $language inferlets need $language.wasm in $(Join-Path $shareDir "languages") (or [runtime] languages_dir in config.toml)"
         }
     }
 
     Write-Heading "Next steps"
     Write-Detail "pie --version"
-    Write-Detail "pie config init"
-    Write-Detail "pie doctor"
+    Write-Detail "pie-doctor"
+    Write-Detail "ztensor import .\checkpoint -o .\model.zt; pie-server .\model.zt"
 } finally {
     if (Test-Path $tmp) {
         Remove-Item -Recurse -Force $tmp

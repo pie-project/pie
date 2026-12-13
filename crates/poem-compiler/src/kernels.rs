@@ -74,8 +74,46 @@ pub fn builtin_kernel_source(rel_path: &str) -> Option<&'static str> {
         .map(|(_, v)| *v)
 }
 
-/// Reads a user-overlaid kernel source file from `$PIE_HOME/kernels/<rel_path>`
-/// on native platforms (returns `None` on `wasm32` or if not present).
+/// Global explicit kernel overlay directory configured by the host process
+/// (`config.toml` `[engine] kernels_dir` or `pie-tune --kernels-dir`).
+///
+/// Pie never reads `PIE_HOME` or any implicit home directory for kernel overlays.
+#[cfg(not(target_arch = "wasm32"))]
+static KERNEL_OVERLAY_DIR: std::sync::RwLock<Option<std::path::PathBuf>> =
+    std::sync::RwLock::new(None);
+
+/// Configures (or clears) the explicit user kernel overlay directory for this process.
+pub fn set_kernel_overlay_dir(dir: Option<std::path::PathBuf>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut slot = KERNEL_OVERLAY_DIR
+            .write()
+            .expect("kernel overlay lock poisoned");
+        *slot = dir;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = dir;
+}
+
+/// Returns the explicit user kernel overlay directory configured for this process, if any.
+#[must_use]
+pub fn kernel_overlay_dir() -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        KERNEL_OVERLAY_DIR
+            .read()
+            .expect("kernel overlay lock poisoned")
+            .clone()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// Reads a user-overlaid kernel source file from `<kernels_dir>/<rel_path>`
+/// when an explicit kernel overlay directory is configured (returns `None` on
+/// `wasm32` or if unconfigured / absent).
 #[must_use]
 pub fn read_user_kernel_source(rel_path: &str) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
@@ -85,11 +123,8 @@ pub fn read_user_kernel_source(rel_path: &str) -> Option<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let pie_home = std::env::var_os("PIE_HOME")?;
-        let candidate = std::path::PathBuf::from(pie_home)
-            .join("kernels")
-            .join(rel_path);
-        std::fs::read_to_string(candidate).ok()
+        let root = kernel_overlay_dir()?;
+        std::fs::read_to_string(root.join(rel_path)).ok()
     }
 }
 
@@ -181,26 +216,37 @@ pub fn empty_catalog() -> CompiledCatalog {
 }
 
 /// Builds a [`CompiledCatalog`] for `target`, overlaying any user drop-ins
-/// found under `$PIE_HOME/kernels/` on native platforms (on `wasm32`, returns
-/// [`builtin_catalog`] with zero Starlark runtime).
+/// found under the explicitly configured `kernels_dir` (or [`kernel_overlay_dir`])
+/// on native platforms (on `wasm32`, returns [`builtin_catalog`] with zero Starlark runtime).
 ///
 /// When `--no-kernels` (`PIE_NO_KERNELS=1`) is set, returns [`empty_catalog`].
 #[must_use]
 pub fn load_catalog(target: &str) -> CompiledCatalog {
+    let configured = kernel_overlay_dir();
+    load_catalog_with_overlay(target, configured.as_deref())
+}
+
+/// Builds a [`CompiledCatalog`] for `target` with an optional explicit `kernels_dir` overlay.
+#[must_use]
+pub fn load_catalog_with_overlay(
+    target: &str,
+    kernels_dir: Option<&std::path::Path>,
+) -> CompiledCatalog {
     if reference_floor_enabled() {
         return empty_catalog();
     }
     #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
     {
+        let _ = kernels_dir;
         builtin_catalog(target)
     }
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     {
         let mut patterns = builtin_patterns(target).to_vec();
-        let mut specs = builtin_specs(target).to_vec();
-        if let Some(pie_home) = std::env::var_os("PIE_HOME") {
-            let root = std::path::PathBuf::from(pie_home).join("kernels");
-            overlay_user_dir(&root, target, &mut patterns, &mut specs);
+        let specs_base = builtin_specs(target).to_vec();
+        let mut specs = specs_base;
+        if let Some(root) = kernels_dir {
+            overlay_user_dir(root, target, &mut patterns, &mut specs);
         }
         CompiledCatalog::compile(patterns, specs)
     }
