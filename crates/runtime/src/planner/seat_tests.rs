@@ -60,6 +60,57 @@ fn one_slot() -> Demand {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn allocation_waits_for_room_for_both_state_buffers() {
+    use crate::store::{registry, shared, slots::RoomSignal, vm};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
+    let shared = Arc::new(std::sync::Mutex::new(
+        shared::SharedPool::new(&shared::tests::windowed::hybrid_facts(), 256).unwrap(),
+    ));
+    let engines = [registry::EngineStores {
+        shared: Some(shared),
+        ..Default::default()
+    }];
+    let model = registry::register_model_with_chunks(16, &engines);
+    let port = Arc::new(RegistryPool::new(model, 0, true));
+    let pages = port.chunks_as_pages(1);
+    let tracker = Arc::new(vm::VmTracker::default());
+    let stores = registry::get(model, 0);
+    stores.rs.lock().unwrap().attach_vm_tracker(tracker.clone());
+    let budget = move |chunks| ::engine::CapacityUpdate {
+        target_capacity_pages: chunks * pages,
+        ..Default::default()
+    };
+    tracker.on_capacity(budget(1));
+    vm::register_tracker(0, tracker.clone());
+    // If an allocation rolls back, raise the limit so a buggy pass still returns.
+    port.set_room_signal(RoomSignal(Arc::new(move |_| {
+        tracker.on_capacity(budget(2))
+    })));
+
+    let planner = Arc::new(ResidencyPlanner::new(port));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let need = Demand {
+        kv_pages: 0,
+        rs: RsUnits {
+            slots: 0,
+            pages: 2,
+            wbuf: 1,
+        },
+    };
+    let mut request = std::pin::pin!(planner.acquire(pid, pid, need));
+    let waited = request.as_mut().now_or_never().is_none();
+    let reclaim_pages = planner.victim_set().map(|victims| victims.rs_pages);
+    let wakes_on_release = planner.wants_met_now();
+    vm::unregister_tracker(0);
+    assert!(waited, "the planner reserved with only one chunk");
+    assert_eq!(reclaim_pages, Some(pages));
+    assert!(wakes_on_release);
+}
+
 /// A fork whose copy the pool can never hold beside what its process holds
 /// is refused by name, not left waiting.
 #[tokio::test(flavor = "current_thread")]
