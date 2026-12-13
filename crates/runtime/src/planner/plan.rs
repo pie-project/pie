@@ -12,6 +12,7 @@ use super::residency_planner::IdleOutcome;
 use super::wait::{EntryKey, WaitKind, Waiter};
 use super::{ProcessId, ResidencyPlanner, exec};
 use crate::store::rs::RsUnits;
+use crate::store::shared::StateShortage;
 
 enum Step {
     Absorb {
@@ -22,7 +23,7 @@ enum Step {
     },
     ShortRs {
         /// What the free slots lack for the head.
-        need: RsUnits,
+        need: StateShortage,
         /// The head's whole ask, the free slots it will take included: what
         /// a shared pool's segment walker grows for. The free slots are no
         /// one's yet, so a shortfall alone would under-count the demand by
@@ -934,7 +935,8 @@ impl ResidencyPlanner {
             // Each step reads the head's need afresh (the cache spans one
             // step's reads: its own, the map's, the eviction's).
             *self.need_cache.lock() = None;
-            let (rs_free, rs_total) = self.port.rs_stats();
+            let (_, rs_total) = self.port.rs_stats();
+            let change = self.returns.device_change();
             let rs_growth = self.rs_growth();
             // What the device has free past the pages the head gathered:
             // room a restore may take.
@@ -952,13 +954,15 @@ impl ResidencyPlanner {
                 if inner.relocating.is_some() {
                     return Step::Done("a list compaction is on its way");
                 }
-                let Some((key, waiter)) = inner.unmet_head() else {
+                let Some((key, _)) = inner.unmet_head() else {
                     if inner.accum.len() > 0 && inner.queue.is_empty() {
                         let stranded = std::mem::take(&mut inner.accum);
                         return Step::Release(stranded);
                     }
                     return Step::Done("no unmet head");
                 };
+                inner.queue.get_mut(&key).expect("head exists").state_change = None;
+                let waiter = &inner.queue[&key];
                 if let WaitKind::BindRoom {
                     run,
                     pieces,
@@ -1014,12 +1018,15 @@ impl ResidencyPlanner {
                 // pool is funded as paged pages are, by suspending holders.
                 let need = waiter.rs_need();
                 let seated = need.add(inner.seating_reserve(pid, rs_growth, need, rs_total));
-                if !rs_free.covers(seated) {
+                let short = self.port.state_shortage(seated, 0);
+                let surplus = (inner.accum.len() as u32).saturating_sub(waiter.kv_need());
+                if let Some(need) = short {
+                    inner.queue.get_mut(&key).expect("head exists").state_change = Some(change);
                     return Step::ShortRs {
-                        need: seated.sub(rs_free),
+                        need,
                         ask: seated,
                         fund_by_eviction: !is_restore || inner.nothing_in_flight(),
-                        surplus: (inner.accum.len() as u32).saturating_sub(waiter.kv_need()),
+                        surplus,
                     };
                 }
                 match demand {
@@ -1573,7 +1580,7 @@ impl ResidencyPlanner {
                     // Kept, they starved every replay of a restarted process
                     // of the state slot its lanes asked for.
                     if surplus > 0
-                        && self.port.rs_as_pages(need) > 0
+                        && (need.chunks > 0 || self.port.rs_as_pages(need.units) > 0)
                         && self.with_inner(|inner| inner.passed.is_empty())
                     {
                         let spare = self.with_inner(|inner| {
@@ -1599,16 +1606,12 @@ impl ResidencyPlanner {
                     // On a shared pool the chunks idle cache holds open for
                     // state too: what its tiers let below the device moves
                     // down a tier before any is dropped.
-                    let as_pages = self.port.rs_as_pages(need);
-                    if as_pages > 0 && self.demote_idle(as_pages) {
+                    let short = self.state_idle_short(need);
+                    let as_pages = short.kv_pages;
+                    if as_pages > 0 && self.demote_idle_for(as_pages, short.chunks) {
                         self.plan_stopped("short of state: idle cache moves down");
                         return false;
                     }
-                    let short = IdleShort {
-                        kv_pages: as_pages,
-                        rs: true,
-                        chunks: 0,
-                    };
                     match self.reclaim_idle_once(short) {
                         IdleOutcome::Freed => {
                             continue;

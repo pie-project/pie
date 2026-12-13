@@ -226,6 +226,7 @@ fn split_independent_reclaim(ops: Vec<ShardMutation>) -> (Vec<ShardMutation>, Ve
 /// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
 /// with `Engine::vm_memory()`.
 pub struct VmTracker {
+    room_signal: OnceLock<super::slots::RoomSignal>,
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
     max_fire_tokens: AtomicU32,
@@ -263,6 +264,7 @@ impl VmTracker {
     #[must_use]
     pub fn new(initial_max_fire_tokens: u32) -> Self {
         Self {
+            room_signal: OnceLock::new(),
             has_pending: AtomicBool::new(false),
             has_idle_unpinned: AtomicBool::new(false),
             max_fire_tokens: AtomicU32::new(initial_max_fire_tokens.max(1)),
@@ -289,6 +291,10 @@ impl VmTracker {
     /// Registers a handler notified when `pinned_pages > target_capacity_pages` (Worker PLEX preemption).
     pub fn set_debt_handler(&self, handler: VmDebtHandler) {
         self.state.lock().unwrap().debt_handler = Some(handler);
+    }
+
+    pub(crate) fn set_room_signal(&self, signal: super::slots::RoomSignal) {
+        let _ = self.room_signal.set(signal);
     }
 
     /// The kv pages the shard last stated it can hand out (`0`: none stated).
@@ -589,13 +595,23 @@ impl VmTracker {
     }
 
     pub fn on_capacity(&self, update: CapacityUpdate) {
-        self.target_capacity_pages
-            .store(update.target_capacity_pages, Ordering::Release);
+        let previous = self
+            .target_capacity_pages
+            .swap(update.target_capacity_pages, Ordering::AcqRel);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
         if update.max_fire_tokens > 0 {
             self.max_fire_tokens
                 .store(update.max_fire_tokens, Ordering::Release);
+        }
+        if previous != update.target_capacity_pages
+            && let Some(signal) = self.room_signal.get()
+        {
+            (signal.0)(super::slots::RoomCount {
+                tier: super::slots::RoomTier::Device,
+                chunks: 0,
+                slots: 0,
+            });
         }
         let debt = if update.target_capacity_pages > 0 {
             update

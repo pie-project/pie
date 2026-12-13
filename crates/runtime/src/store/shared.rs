@@ -926,6 +926,7 @@ impl From<GrowStep> for SegmentMove {
 #[derive(Debug)]
 pub struct SharedPool {
     pool: SlotPool,
+    pub(super) vm: std::sync::Weak<super::vm::VmTracker>,
     growth: SegmentGrowth,
     list: Option<TokenShape>,
     /// The rs buffer's list shape (CONTRACT-BC 18).
@@ -1254,6 +1255,7 @@ impl SharedPool {
         }
         let mut shared = Self {
             pool,
+            vm: std::sync::Weak::new(),
             growth: facts.segments.growth,
             list: lists.first().copied(),
             rs_list: rs_lists.first().copied(),
@@ -1709,6 +1711,10 @@ impl SharedPool {
         out
     }
 
+    pub(crate) fn vm_tracker(&self) -> Option<std::sync::Arc<super::vm::VmTracker>> {
+        self.vm.upgrade()
+    }
+
     /// `n` fresh slots of `shape` for the store, as slot refs; none when
     /// they do not all fit.
     pub fn take_refs(&mut self, shape: ShapeId, n: u64) -> Option<Vec<u32>> {
@@ -1837,13 +1843,12 @@ impl SharedPool {
         if self.fixed.is_empty() {
             return 0;
         }
-        let fits = |n: u64| {
-            let needs: Vec<(ShapeId, u64)> = self
-                .fixed
-                .iter()
-                .map(|shape| (shape.pool, n * u64::from(shape.pieces)))
-                .collect();
-            self.pool.fits(&needs)
+        let chunks = self.state_room();
+        let fits = |n| {
+            self.state_chunks_short(
+                crate::store::rs::RsUnits::of(n as u32, 0),
+                u64::from(chunks),
+            ) == 0
         };
         let capacity = self.records_capacity();
         let (mut low, mut high) = (0u64, u64::from(capacity));
@@ -3119,5 +3124,7 @@ pub enum RungError {
 pub(crate) mod tests;
 
 pub mod programs;
+mod shortage;
 mod target;
+pub use shortage::StateShortage;
 pub use target::SharedGrow;

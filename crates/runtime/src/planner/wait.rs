@@ -71,6 +71,7 @@ pub(super) enum IdleWait {
 pub(super) struct Waiter {
     pub(super) pid: ProcessId,
     pub(super) kind: WaitKind,
+    pub(super) state_change: Option<u64>,
     /// When it was queued: a wait past [`LONG_WAIT`] is said with what
     /// woke the pass that served it.
     pub(super) since: crate::rt::Instant,

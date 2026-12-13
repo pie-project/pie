@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::vm::VmTracker;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ struct RacePool {
     host_total: u32,
     // A registered model whose RS store backs the slot calls.
     rs_model: Option<usize>,
+    return_rs_on_reclaim: parking_lot::Mutex<Option<crate::store::rs::RsGrant>>,
     /// A shared pool's segment walk the planner's grow asks, as
     /// `RegistryPool`'s does: the waiter registered short, then promised a
     /// grow only where the walk's next step maps a segment.
@@ -54,6 +56,7 @@ impl RacePool {
             pulls: parking_lot::Mutex::new(Vec::new()),
             host_total: 0,
             rs_model: None,
+            return_rs_on_reclaim: parking_lot::Mutex::new(None),
             grow: None,
             signal: parking_lot::Mutex::new(None),
         }
@@ -132,7 +135,13 @@ impl PoolPort for RacePool {
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         Default::default()
     }
-    fn reclaim_idle(&self, _: super::pool::IdleShort) -> super::pool::IdleReclaim {
+    fn reclaim_idle(&self, short: super::pool::IdleShort) -> super::pool::IdleReclaim {
+        if short.rs
+            && let Some(grant) = self.return_rs_on_reclaim.lock().take()
+        {
+            self.release_rs(grant);
+            self.free_quietly(0);
+        }
         super::pool::IdleReclaim::default()
     }
     fn reclaimable_idle(&self) -> u32 {
@@ -200,6 +209,120 @@ impl PoolPort for RacePool {
     }
     fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
         None
+    }
+}
+
+#[test]
+fn a_state_slot_returned_during_planning_serves_the_waiter() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.blocking_read();
+    let model = crate::store::registry::register_model(16, &[8], &[1]);
+    let pool = Arc::new(RacePool {
+        rs_model: Some(model),
+        ..RacePool::new(8)
+    });
+    let demand = Demand {
+        kv_pages: 0,
+        rs: RsUnits::of(1, 0),
+    };
+    *pool.return_rs_on_reclaim.lock() = pool.reserve_rs(demand.rs);
+    let planner = Arc::new(ResidencyPlanner::new(pool));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    let key = planner.with_inner(|inner| inner.enqueue(pid, allocation(demand)));
+    planner.plan();
+    assert!(!planner.with_inner(|inner| inner.queue[&key].is_unmet()));
+}
+
+fn state_only_planner(target: u32) -> (Arc<ResidencyPlanner>, Arc<VmTracker>, [ProcessId; 2]) {
+    use crate::store::registry::{self, EngineStores};
+    use crate::store::shared::{SharedPool, Tiers, tests::windowed_facts};
+    use std::sync::Mutex;
+
+    let mut facts = windowed_facts();
+    facts.shapes.remove(0);
+    facts.host_chunks = 4;
+    let engine = EngineStores {
+        shared: Some(Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()))),
+        tiers: Tiers::of(&facts).unwrap(),
+        ..Default::default()
+    };
+    let model = registry::register_model_with_chunks(16, &[engine]);
+    let vm = Arc::new(VmTracker::default());
+    vm.on_capacity(::engine::CapacityUpdate {
+        target_capacity_pages: target,
+        ..Default::default()
+    });
+    let stores = registry::get(model, 0);
+    stores.rs.lock().unwrap().attach_vm_tracker(vm.clone());
+    let port = Arc::new(RegistryPool::new(model, 0, true));
+    let planner = Arc::new(ResidencyPlanner::new(port));
+    let pids = [(); 2].map(|_| ProcessId::new_v4());
+    for pid in pids {
+        planner.register(pid);
+        planner.note_admitted(pid);
+    }
+    (planner, vm, pids)
+}
+
+#[test]
+fn a_record_can_use_its_open_chunk_at_the_vm_limit() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.blocking_read();
+    let (planner, _, _) = state_only_planner(1);
+    let record = RsUnits::of(1, 0);
+    let _held = planner.reserve_rs_slots(record).unwrap();
+    assert!(planner.reserve_rs_slots(record).is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_state_shortage_without_kv_evicts_the_holder_for_allocation_and_restore() {
+    use crate::inferlet::process::residency::{
+        ProcessResidency, register_residency, unregister_residency,
+    };
+    use crate::store::{registry, shared::tests::warm_windowed};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    for restore in [false, true] {
+        let (planner, _, [head, holder]) = state_only_planner(2);
+        let (model, engine) = planner.locus();
+        let stores = registry::get(model, engine);
+        let shared = stores.shared.as_ref().unwrap().lock().unwrap();
+        let records = shared.records_fitting(1);
+        drop(shared);
+        let ws = warm_windowed(&mut stores.rs.lock().unwrap(), 1);
+        let demand = Demand {
+            kv_pages: 0,
+            rs: RsUnits::of(records, 1),
+        };
+        assert!(planner.port.rs_stats().0.covers(demand.rs));
+        let residency = Arc::new(std::sync::Mutex::new(ProcessResidency {
+            rs_working_sets: [(model, engine, ws)].into(),
+            ..Default::default()
+        }));
+        register_residency(holder, Arc::downgrade(&residency));
+        let key = planner.with_inner(|inner| {
+            inner.procs.get_mut(&holder).unwrap().idle = true;
+            let kind = if restore {
+                let proc = inner.procs.get_mut(&head).unwrap();
+                proc.state = Residency::Evicted;
+                proc.roles_short = Some(PendingBind {
+                    run: 1,
+                    pieces: 1,
+                    pages: 0,
+                    singles: 0,
+                });
+                WaitKind::Restore { demand }
+            } else {
+                allocation(demand)
+            };
+            inner.enqueue(head, kind)
+        });
+        if restore {
+            let need = super::pool::RunNeed::one(1, 1);
+            assert!(planner.head_placement(key, &need).unwrap().stands());
+        }
+        planner.plan_eviction();
+        assert!(planner.with_inner(|inner| inner.evicting.contains_key(&holder)));
+        unregister_residency(holder);
     }
 }
 
@@ -5862,6 +5985,38 @@ async fn room_that_comes_free_on_any_path_wakes_the_waiter_it_serves() {
         assert!(matches!(
             task.await.unwrap(),
             Ok(super::acquire::Acquired::Granted(_))
+        ));
+    }
+
+    use futures::FutureExt;
+    for raise_target in [false, true] {
+        let (planner, vm, [head, holder]) = state_only_planner(1);
+        let demand = Demand {
+            kv_pages: 0,
+            rs: RsUnits::of(1, 0),
+        };
+        let held = Demand {
+            rs: RsUnits::of(0, 1),
+            ..demand
+        };
+        let grant = planner.grant_now(holder, held).unwrap();
+        let mut waiting = Box::pin(planner.acquire(head, head, demand));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        planner.tick();
+        let change = planner.returns.device_change();
+        if raise_target {
+            vm.on_capacity(::engine::CapacityUpdate {
+                target_capacity_pages: 2,
+                ..Default::default()
+            });
+            planner.tick();
+        } else {
+            drop(grant);
+        }
+        assert_ne!(planner.returns.device_change(), change);
+        assert!(matches!(
+            waiting.as_mut().now_or_never(),
+            Some(Ok(super::acquire::Acquired::Granted(_)))
         ));
     }
 }

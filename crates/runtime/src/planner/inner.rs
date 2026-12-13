@@ -69,7 +69,7 @@ pub(super) struct Inner {
     pub(super) stall_said: Option<(super::wait::EntryKey, crate::rt::Instant)>,
     /// The room a pass last planned a quiet head on (nothing in flight):
     /// the head and the pool's counts ([`super::ResidencyPlanner::tick`]).
-    pub(super) quiet_planned: Option<(super::wait::EntryKey, [u64; 4])>,
+    pub(super) quiet_planned: Option<(super::wait::EntryKey, [u64; 5])>,
     /// Waits served this pass past [`super::wait::LONG_WAIT`]: the kind and
     /// how long.
     pub(super) long_waits: Vec<super::wait::LongWait>,
@@ -340,6 +340,7 @@ impl Inner {
             Waiter {
                 pid,
                 kind,
+                state_change: None,
                 since: crate::rt::Instant::now(),
                 lacked: "behind the head",
                 wanted: ([u64::MAX; 3], [0; 2]),

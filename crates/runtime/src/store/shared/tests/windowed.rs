@@ -24,7 +24,7 @@ const WB_POOL: ShapeId = 2;
 
 /// The facts' kv list, the one-piece record (`CONV`) holding two windowed
 /// layers' rings (8 rows each), and the window buffer.
-fn windowed_facts() -> ChunkFacts {
+pub(crate) fn windowed_facts() -> ChunkFacts {
     let mut facts = facts();
     facts
         .shapes
@@ -152,7 +152,7 @@ fn one(lanes: Vec<usize>, writes: std::ops::Range<u32>, fold: GroupFold) -> RsPl
 }
 
 /// A set that has folded `rows` from nothing in one fire.
-fn warm(rs: &mut RsStore, rows: u32) -> RsWorkingSetId {
+pub(crate) fn warm(rs: &mut RsStore, rows: u32) -> RsWorkingSetId {
     let ws = rs.create_working_set(geom());
     let out = prepare(rs, ws, rows).unwrap();
     settle(rs, out.txn);
