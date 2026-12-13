@@ -12,8 +12,10 @@ load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/ssm.poem", "gdn_gates")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_fused = "fused", read_weight = "weight")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
+# Its own turns (`role<|role_sep|>\n...<|message_sep|>\n\n`), every assistant
+# turn carrying a thinking block; its calls (GCML) are not read yet.
+TEMPLATE = template("gigachat")
+TOKENIZER = tokenizer(markers = [["</s>", "<|message_sep|>\n\n"], ["<|role_sep|>\n", "<think>", "</think>"]])
 
 SPECS = [
     spec(

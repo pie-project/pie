@@ -13,6 +13,7 @@ pub const FORMATS: &[&str] = &[
     "chatml",
     "harmony",
     "gemma",
+    "gigachat",
     "deepseek",
     "dots",
     "ergo",
@@ -115,7 +116,7 @@ impl Spec {
             "raw" => &["stop"],
             "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi"
             | "kimi3" | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama"
-            | "qwen3_coder" => &[],
+            | "qwen3_coder" | "gigachat" => &[],
             other => {
                 return Err(format!(
                     "`{other}` names no template format; this build ships {}",
@@ -162,6 +163,7 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
         )?),
         "harmony" => Arc::new(crate::harmony::Harmony::try_new(tokenizer)?),
         "gemma" => Arc::new(crate::gemma::Gemma::try_new(tokenizer, spec.thinking)?),
+        "gigachat" => Arc::new(crate::gigachat::GigaChat::try_new(tokenizer)?),
         "deepseek" => Arc::new(crate::deepseek::DeepSeek::try_new(tokenizer)?),
         "dots" => Arc::new(crate::dots::Dots::try_new(tokenizer)?),
         "ergo" => Arc::new(crate::ergo::Ergo::try_new(tokenizer)?),
