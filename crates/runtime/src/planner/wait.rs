@@ -79,6 +79,7 @@ pub(super) struct Waiter {
     /// wait, so a wait served by a poke names the lack the room signal
     /// did not measure. `"behind the head"` where it never headed.
     pub(super) lacked: &'static str,
+    pub(super) rs_wait: std::cell::Cell<bool>, // Kept while another head is tried.
     /// The wants published for it then (the device's free chunks, the kv
     /// list's free slots, the swap tiers' free slots; `u64::MAX` for none)
     /// and the free chunks and pages standing then: set beside the counts

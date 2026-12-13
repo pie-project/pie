@@ -342,6 +342,7 @@ impl Inner {
                 kind,
                 since: crate::rt::Instant::now(),
                 lacked: "behind the head",
+                rs_wait: std::cell::Cell::new(false),
                 wanted: ([u64::MAX; 3], [0; 2]),
             },
         );

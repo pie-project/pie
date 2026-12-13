@@ -71,6 +71,18 @@ fn stores_of(facts: &ChunkFacts) -> (Shared, crate::store::registry::Stores) {
     (shared, stores)
 }
 
+#[test]
+fn record_and_buffer_share_one_vm_budget() {
+    let mut pool = SharedPool::new(&windowed_facts(), 256).unwrap();
+    let pages = pool.pool().shape(WB_POOL).unwrap().slots_per_chunk;
+    let refs = pool.take_refs(WB_POOL, pages.into()).unwrap();
+    let target = pool.list_slots_for_chunks(pool.used_state_chunks() + 1) as u32;
+    let need = RsUnits::of(1, 1);
+    assert_eq!(pool.state_short_chunks(need, target), 1);
+    pool.give_refs(WB_POOL, &refs[..1]);
+    assert_eq!(pool.state_short_chunks(need, target), 0);
+}
+
 /// The window buffer's slots the pool holds now.
 fn wb_live(shared: &Shared) -> u64 {
     shared.lock().unwrap().pool().shape_demand(WB_POOL).live

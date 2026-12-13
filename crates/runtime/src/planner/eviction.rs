@@ -1157,7 +1157,7 @@ impl ResidencyPlanner {
         let (free, _) = self.port.device_stats();
         let (rs_free, rs_total) = self.port.rs_stats();
         let rs_growth = self.rs_growth();
-        let (mut victims, spare) = self.with_inner(|inner| {
+        let (mut victims, spare, state_pages) = self.with_inner(|inner| {
             let (head, waiter) = inner.unmet_head()?;
             // What the device still has free and an eviction in flight
             // returns is supply, not deficit, as `supply_stalled` counts it.
@@ -1177,16 +1177,21 @@ impl ResidencyPlanner {
                 .kv_need()
                 .saturating_sub(inner.accum.len() as u32)
                 .saturating_sub(expected.pages.saturating_add(free));
+            let need = waiter.rs_need();
+            let ask = need.add(inner.seating_reserve(waiter.pid, rs_growth, need, rs_total));
+            let chunks = self.port.rs_short_chunks(ask.sub(expected.rs));
+            let state_pages = self.port.chunks_as_pages(chunks);
+            let mut rs = ask.sub(rs_free.add(expected.rs));
+            if chunks > 0 && state_pages == 0 && rs.is_zero() {
+                rs = ask.sub(expected.rs);
+            }
             let deficit = Reclaim {
                 pages: missing
                     .saturating_sub(expected.pages.saturating_add(free))
                     .saturating_add(room),
-                rs: waiter
-                    .rs_need()
-                    .add(inner.seating_reserve(waiter.pid, rs_growth, waiter.rs_need(), rs_total))
-                    .sub(rs_free.add(expected.rs)),
+                rs,
             };
-            if deficit == Reclaim::default() {
+            if deficit == Reclaim::default() && state_pages == 0 {
                 return None;
             }
             // With nothing in flight, a process waiting in the queue runs
@@ -1305,18 +1310,18 @@ impl ResidencyPlanner {
                     members,
                 },
                 spare,
+                state_pages,
             ))
         })?;
         // State the head lacks on a shared pool is kv to move: the chunks it
         // frees open for the state's shapes. Without this the planner moves
         // nothing for it and it waits on the shortfall instead.
-        let as_pages = self.port.rs_as_pages(victims.deficit.rs);
+        let as_pages = self.port.rs_as_pages(victims.deficit.rs).max(state_pages);
         if as_pages > 0 {
             victims.rs_short = victims.deficit.rs;
-            victims.rs_pages = victims
-                .rs_pages
-                .saturating_add(as_pages.saturating_sub(spare));
-            victims.deficit.pages = victims.deficit.pages.saturating_add(victims.rs_pages);
+            let missing = as_pages.saturating_sub(spare);
+            victims.rs_pages = victims.rs_pages.saturating_add(missing);
+            victims.deficit.pages = victims.deficit.pages.saturating_add(missing);
             victims.deficit.rs = RsUnits::default();
             if victims.deficit == Reclaim::default() {
                 return None;

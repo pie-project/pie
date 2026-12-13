@@ -711,6 +711,12 @@ pub trait PoolPort: Send + Sync + 'static {
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.chunk_stats().rs
     }
+    fn rs_short_chunks(&self, _need: RsUnits) -> u32 {
+        0
+    }
+    fn rs_fits(&self, free: RsUnits, need: RsUnits) -> bool {
+        free.covers(need) && self.rs_short_chunks(need) == 0
+    }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits);
     /// Drops idle cache for what a waiter is `short` of, and no more,
     /// lowest retention key first, then least recently used: the planner
@@ -1399,6 +1405,20 @@ impl PoolPort for RegistryPool {
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
+    }
+
+    fn rs_short_chunks(&self, need: RsUnits) -> u32 {
+        if need.is_zero() {
+            return 0;
+        }
+        let Some(shared) = crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+        else {
+            return 0;
+        };
+        let target = crate::store::vm::tracker(self.engine)
+            .map_or(0, |tracker| tracker.target_capacity_pages());
+        shared.lock().unwrap().state_short_chunks(need, target)
     }
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
@@ -2195,19 +2215,23 @@ impl PoolPort for RegistryPool {
                 };
             }
         }
-        let (pages, returning) = if short.kv_pages > 0 {
+        let (pages, returning, reclaim_rs) = if short.kv_pages > 0 {
             self.with_kv_tagged("planner-reclaim-idle", |kv| {
+                let earlier_returns = kv.reclaim_returning();
                 let pages =
                     kv.reclaim_cache(short.kv_pages as usize, crate::policy::retention::Installed);
-                (pages, kv.reclaim_returning())
+                // The new count already includes the pages freed but still
+                // returning. Only the earlier returns add to that coverage.
+                let reclaim_rs =
+                    kv.page_pool().is_shared() && pages + earlier_returns < short.kv_pages as usize;
+                (pages, kv.reclaim_returning(), reclaim_rs)
             })
         } else {
-            (0, 0)
+            (0, 0, false)
         };
         // On a shared pool state's chunks are kv's too: what kv's cache
         // left short, its checkpoints may give.
-        let covered = pages.max(returning);
-        let slots = if short.rs || (self.shared.is_some() && covered < short.kv_pages as usize) {
+        let slots = if short.rs || reclaim_rs {
             self.with_rs(|rs| rs.reclaim_cache(crate::policy::retention::Installed))
         } else {
             0

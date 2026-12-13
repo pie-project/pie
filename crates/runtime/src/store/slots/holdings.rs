@@ -188,7 +188,7 @@ impl SlotPool {
             .is_some_and(|chunks| chunks <= u64::from(self.growable_chunks()))
     }
 
-    pub(super) fn chunks_for(&self, needs: &[(ShapeId, u64)]) -> Option<u64> {
+    pub(in crate::store) fn chunks_for(&self, needs: &[(ShapeId, u64)]) -> Option<u64> {
         let mut chunks = 0u64;
         for &(shape, slots) in needs {
             let Some(state) = self.shapes.get(shape as usize) else {

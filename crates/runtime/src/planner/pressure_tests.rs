@@ -163,6 +163,88 @@ fn idle_cache_on_the_device_is_headroom() {
 }
 
 #[test]
+fn kv_shortage_reclaims_recurrent_checkpoints_without_a_segment_walker() {
+    use ::engine::chunk::{
+        ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
+        SlotShape,
+    };
+
+    use crate::store::registry::{EngineStores, get, register_model_with_chunks};
+    use crate::store::rs::RsGeometry;
+    use crate::store::shared::SharedPool;
+
+    let shape = |id, kind| SlotShape {
+        id: ShapeId(id),
+        kind,
+        slot_bytes: 4096,
+        slots_per_chunk: 1,
+        sets_per_working_set: 1,
+        rows: Vec::new(),
+        pinned: None,
+        role: SlotRole::State,
+    };
+    let facts = ChunkFacts {
+        chunk_bytes: 4096,
+        total_chunks: 2,
+        segment_chunks: 2,
+        segments: SegmentFacts {
+            committed: 1,
+            max: 1,
+            growth: Growth::Fixed,
+        },
+        reserved: vec![ReservedRun {
+            what: Reserved::Null,
+            first: 0,
+            chunks: 1,
+        }],
+        shapes: vec![
+            shape(
+                0,
+                SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
+            ),
+            shape(1, SlotKind::Fixed { pieces: 1 }),
+        ],
+        ..ChunkFacts::default()
+    };
+    let shared = Arc::new(std::sync::Mutex::new(SharedPool::new(&facts, 16).unwrap()));
+    let model = register_model_with_chunks(
+        16,
+        &[EngineStores {
+            shared: Some(shared),
+            ..EngineStores::default()
+        }],
+    );
+    let stores = get(model, 0);
+    {
+        let mut rs = stores.rs.lock().unwrap();
+        let ws = rs.create_working_set(RsGeometry {
+            state_size: 4096,
+            buffer_page_tokens: 4,
+        });
+        let write = rs
+            .prepare_group(ws, true, true, Some(1), None, None)
+            .unwrap();
+        let published = rs.publish_prepared(write).unwrap();
+        rs.settle(published);
+        assert!(rs.checkpoint(ws, [1; 32], None).unwrap());
+        rs.release_working_set(ws);
+    }
+
+    let port = RegistryPool::new(model, 0, false);
+    assert!(port.reserve_device(1).is_none());
+    let reclaimed = port.reclaim_idle(super::pool::IdleShort {
+        kv_pages: 1,
+        ..Default::default()
+    });
+    assert_eq!(reclaimed.freed, 1);
+    assert!(port.reserve_device(1).is_some());
+}
+
+#[test]
 fn a_parked_process_alone_holds_no_launch() {
     let planner = ResidencyPlanner::new(Arc::new(TierPool {
         device: (1024, 1024),
