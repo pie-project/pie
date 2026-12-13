@@ -182,6 +182,11 @@ pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> 
         platform,
         &source.path,
     )?;
+    let (deployment, contract) = match args.deployment {
+        Some(_) => (deployment, contract),
+        None => pinned_sibling(&deployment, &source, &opened, &metadata, platform)
+            .unwrap_or((deployment, contract)),
+    };
     let deployment = deployment.as_str();
     drop(opened);
 
@@ -1442,6 +1447,51 @@ fn choose_deployment(
             )
         },
     )
+}
+
+/// A sibling of `chosen` (the same deployment of another model) whose
+/// tokenizer contract pins markers this checkpoint's tokenizer holds at their
+/// ids, where `chosen` pins none: two releases whose weights and
+/// configuration match (Qwen3.6-27B and Qwen3.8-27B) are told apart by their
+/// tokenizers alone, and the one that pins its own is the more specific.
+fn pinned_sibling(
+    chosen: &str,
+    source: &Source,
+    opened: &ztensor::Source,
+    metadata: &Metadata,
+    platform: Platform,
+) -> Option<(String, ModelContract)> {
+    let first = runtime::catalog::deployment(chosen)?;
+    if !first.model.tokenizer.pinned.is_empty() {
+        return None;
+    }
+    let suffix = chosen.strip_prefix(first.model.id.as_str())?;
+    let tokenizer = tokenizer::Tokenizer::from_file(&tokenizer_path(source)?).ok()?;
+    runtime::catalog::deployments()
+        .into_iter()
+        .find_map(|other| {
+            let pins = &other.model.tokenizer.pinned;
+            if other.model.id == first.model.id
+                || pins.is_empty()
+                || other.model.arch != first.model.arch
+                || other.name.strip_prefix(other.model.id.as_str()) != Some(suffix)
+            {
+                return None;
+            }
+            let contract = tokenizer::contract::Contract {
+                markers: other.markers(),
+                pinned: pins.clone(),
+            };
+            contract.verify(&tokenizer).ok()?;
+            runtime::engine::load::conversion_contract_named(
+                opened,
+                metadata,
+                platform,
+                &other.name,
+            )
+            .ok()
+            .map(|(name, contract)| (name.to_string(), contract))
+        })
 }
 
 fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyhow::Error {
