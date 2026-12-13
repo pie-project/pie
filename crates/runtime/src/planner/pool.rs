@@ -711,6 +711,12 @@ pub trait PoolPort: Send + Sync + 'static {
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.chunk_stats().rs
     }
+    fn rs_short_chunks(&self, _need: RsUnits) -> u32 {
+        0
+    }
+    fn rs_fits(&self, free: RsUnits, need: RsUnits) -> bool {
+        free.covers(need) && self.rs_short_chunks(need) == 0
+    }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits);
     /// Drops idle cache for what a waiter is `short` of, and no more,
     /// lowest retention key first, then least recently used: the planner
@@ -1399,6 +1405,20 @@ impl PoolPort for RegistryPool {
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
+    }
+
+    fn rs_short_chunks(&self, need: RsUnits) -> u32 {
+        if need.is_zero() {
+            return 0;
+        }
+        let Some(shared) = crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+        else {
+            return 0;
+        };
+        let target = crate::store::vm::tracker(self.engine)
+            .map_or(0, |tracker| tracker.target_capacity_pages());
+        shared.lock().unwrap().state_short_chunks(need, target)
     }
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
