@@ -12,7 +12,7 @@ use super::grant::{
 };
 use super::holdings::{held_page_count, held_rs_units};
 use super::inner::Inner;
-use super::pool::{PoolPort, RunNeed};
+use super::pool::{IdleShort, PoolPort, RunNeed};
 use super::proc::{PendingBind, Proc, Residency};
 use super::rank::Rank;
 use super::reclaim::Reclaim;
@@ -534,6 +534,7 @@ impl ResidencyPlanner {
     fn quiet_unplanned(&self) -> bool {
         let room = [
             self.port.room_gives(),
+            self.returns.device_change(),
             u64::from(self.port.free_chunks()),
             u64::from(self.port.device_stats().0),
             u64::from(self.raw_swap_free()),
@@ -654,8 +655,8 @@ impl ResidencyPlanner {
     /// Publishes what the queue's head lacks for room coming free to be
     /// weighed against without a lock ([`RoomReturns::met`]): the free
     /// chunks its runs take, the kv list slots its pages take, the swap
-    /// slots its victims' moves wait on. A head whose lack none of those
-    /// measures (state slots, a gate) is woken by any chunk coming free.
+    /// slots its victims' moves wait on, and the generation a state take
+    /// was short on.
     pub(super) fn publish_wants(&self) {
         // No one waits: nothing to weigh, nothing read.
         if self.returns.waiters.load(Ordering::Acquire) == 0 {
@@ -671,15 +672,15 @@ impl ResidencyPlanner {
                         .procs
                         .get(&waiter.pid)
                         .is_some_and(|proc| proc.roles_short.is_some()),
-                    waiter.rs_need(),
+                    waiter.state_change,
                 )
             })
         });
-        let Some((key, kv_missing, refused, rs_need)) = head else {
+        let Some((key, kv_missing, refused, state_change)) = head else {
             self.returns.want_nothing();
             return;
         };
-        let rs_short = !rs_need.is_zero() && !self.port.rs_stats().0.covers(rs_need);
+        let rs_short = state_change.is_some();
         // What it lacks, as the pass's step reads it (kv, then state slots,
         // then runs): said with its wait if that runs long.
         self.with_inner(|inner| {
@@ -748,19 +749,10 @@ impl ResidencyPlanner {
         } else {
             u64::MAX
         };
-        // Short of state slots (records, rs list or window slots), never
-        // refused: slots of those shapes given back fill no chunk and move
-        // no kv slot, so no count the signal carries measures them; any
-        // room given back wakes it. Left to the free chunks' count, a
-        // restore short of its state would wait for a fire landing's poke.
-        // Refused before in its unpark or not: its step is state slots
-        // (read ahead of its runs), and the refusal's want of more chunks
-        // than stood was a count state given back inside open chunks never
-        // moves.
-        if rs_short && (!refused || kv_missing == 0) {
-            want_chunks = 0;
-        }
-        if want_chunks == u64::MAX && want_list == u64::MAX && want_swap == u64::MAX {
+        self.returns
+            .want_state_change
+            .store(state_change.unwrap_or(u64::MAX), Ordering::Release);
+        if !rs_short && want_chunks == u64::MAX && want_list == u64::MAX && want_swap == u64::MAX {
             want_chunks = u64::from(self.port.free_chunks()).saturating_add(1);
         }
         let (free_chunks, free_pages) = (self.port.free_chunks(), self.port.device_stats().0);
@@ -782,6 +774,9 @@ impl ResidencyPlanner {
     /// Whether the pool as it stands meets what the head lacks
     /// ([`Self::publish_wants`]).
     pub(super) fn wants_met_now(&self) -> bool {
+        if self.returns.state_changed() {
+            return true;
+        }
         // Only the counts a want is set for are read: each takes a store's
         // lock, and this runs at the end of plan passes on the fire path.
         let want = |field: &AtomicU64| field.load(Ordering::Acquire);
@@ -795,6 +790,17 @@ impl ResidencyPlanner {
         }
         let swap = want(&self.returns.want_swap);
         swap != u64::MAX && u64::from(self.raw_swap_free()) >= swap
+    }
+
+    pub(super) fn state_idle_short(&self, short: crate::store::shared::StateShortage) -> IdleShort {
+        IdleShort {
+            kv_pages: self
+                .port
+                .chunks_as_pages(short.chunks)
+                .max(self.port.rs_as_pages(short.units)),
+            rs: true,
+            chunks: short.chunks,
+        }
     }
 
     /// The host's and the disk's free slots, idle cache's not counted.

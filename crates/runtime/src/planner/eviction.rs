@@ -347,7 +347,15 @@ impl ResidencyPlanner {
             return;
         };
         let (swap_free, _) = self.swap_stats();
-        let deficit = self.bytes_of(victims.deficit);
+        let mut deficit = self.bytes_of(victims.deficit);
+        if victims.rs_chunks > 0 {
+            let chunk_bytes = self
+                .port
+                .shared_state_pool()
+                .map_or(1, |shared| shared.lock().unwrap().pool().chunk_bytes());
+            deficit =
+                deficit.saturating_add(u64::from(victims.rs_chunks).saturating_mul(chunk_bytes));
+        }
         // A new ask leaves one set's state room on the host: a set at rest
         // there comes back by parking another in its place, so what rests
         // still resumes once the host is full.
@@ -531,6 +539,10 @@ impl ResidencyPlanner {
         if let Some(placement) = &placement {
             shape = Some(placement.short.clone());
         }
+        let state_shape = victims.rs_chunks > 0 && shape.iter().all(|need| need.chunks() == 0);
+        if state_shape {
+            shape = Some(RunNeed::one(1, victims.rs_chunks));
+        }
         // Kv the head lacks, with parked state lying on the device (role
         // slots its park found no room below for, as on a home with no host
         // tier): that state moves down a tier first, no one running on it.
@@ -562,7 +574,7 @@ impl ResidencyPlanner {
             if let Some(placement) = &placement {
                 placement.lay(&mut map);
             }
-            if mismatch {
+            if mismatch || state_shape {
                 map.free.clear();
             }
             map
@@ -641,14 +653,22 @@ impl ResidencyPlanner {
             .into_iter()
             .partition(|pid| residents.contains(pid));
         let parking_down = !parked.is_empty() && self.park_down(victims.head_pid, parked);
-        let (mut picks, unhostable) =
+        let (mut picks, mut unhostable) =
             self.quote_and_pick(candidates, wanted, room, victims.rs_pages, model, engine);
-        // An occupant with no kv or state to move (only guest scratch,
-        // given back at its park) quotes nothing and is no pick by pages:
-        // it is one all the same, or its chunk does not empty.
+        // A whole chunk needs every occupant to move. Some quote only
+        // state where no KV list exists, or give guest scratch back on park.
+        let mut state_room = picks
+            .iter()
+            .fold(room.rs, |left, (_, pick)| left.sub(pick.rs));
         for pid in occupants {
             if !picks.iter().any(|&(picked, _)| picked == pid) && !unhostable.contains(&pid) {
-                picks.push((pid, Reclaim::default()));
+                let rs = suspendable_rs_units(pid, model, engine);
+                if state_room.covers(rs) {
+                    state_room = state_room.sub(rs);
+                    picks.push((pid, Reclaim { pages: 0, rs }));
+                } else {
+                    unhostable.push(pid);
+                }
             }
         }
         if let Some(need) = shape.as_ref() {
@@ -1155,9 +1175,9 @@ impl ResidencyPlanner {
     pub(super) fn victim_set(&self) -> Option<VictimSet> {
         self.lapse_blocks();
         let (free, _) = self.port.device_stats();
-        let (rs_free, rs_total) = self.port.rs_stats();
+        let (_, rs_total) = self.port.rs_stats();
         let rs_growth = self.rs_growth();
-        let (mut victims, spare) = self.with_inner(|inner| {
+        self.with_inner(|inner| {
             let (head, waiter) = inner.unmet_head()?;
             // What the device still has free and an eviction in flight
             // returns is supply, not deficit, as `supply_stalled` counts it.
@@ -1172,21 +1192,38 @@ impl ResidencyPlanner {
             // A bind short of room is short the pages that, moved out
             // whole, free its chunks: free pages are no runs of chunks. So
             // is the restore of a process such a bind suspended.
-            let room = inner.room_pages(waiter).saturating_sub(expected.pages);
-            let own_pages = waiter
-                .kv_need()
-                .saturating_sub(inner.accum.len() as u32)
-                .saturating_sub(expected.pages.saturating_add(free));
+            let guest = inner.room_pages(waiter);
+            let room = guest.saturating_sub(spare);
+            let spare = spare.saturating_sub(guest);
+            let own = waiter.kv_need().saturating_sub(inner.accum.len() as u32);
+            let own_pages = own.saturating_sub(expected.pages.saturating_add(free));
+            let need = waiter.rs_need();
+            let seated = need.add(inner.seating_reserve(waiter.pid, rs_growth, need, rs_total));
+            let state = self.port.state_shortage(seated, own).unwrap_or_default();
+            let rs_short = state.units.sub(expected.rs);
+            // Wait for state already moving to show which chunks it opens.
+            let chunks = if expected.rs.is_zero() {
+                state.chunks
+            } else {
+                0
+            };
+            let state_pages = self
+                .port
+                .chunks_as_pages(chunks)
+                .max(self.port.rs_as_pages(rs_short));
+            let rs_pages = room.saturating_add(state_pages.saturating_sub(spare));
+            let rs_chunks = if state_pages == 0 { chunks } else { 0 };
             let deficit = Reclaim {
                 pages: missing
                     .saturating_sub(expected.pages.saturating_add(free))
-                    .saturating_add(room),
-                rs: waiter
-                    .rs_need()
-                    .add(inner.seating_reserve(waiter.pid, rs_growth, waiter.rs_need(), rs_total))
-                    .sub(rs_free.add(expected.rs)),
+                    .saturating_add(rs_pages),
+                rs: if state_pages > 0 {
+                    RsUnits::default()
+                } else {
+                    rs_short
+                },
             };
-            if deficit == Reclaim::default() {
+            if deficit == Reclaim::default() && rs_chunks == 0 {
                 return None;
             }
             // With nothing in flight, a process waiting in the queue runs
@@ -1290,39 +1327,22 @@ impl ResidencyPlanner {
                         || quiet(),
                 })
                 .collect();
-            Some((
-                VictimSet {
-                    head,
-                    head_pid: waiter.pid,
-                    deficit,
-                    // The bind's runs are state the head lacks, not kv to
-                    // wait on the supply for: moved now, as nothing else
-                    // frees their chunks.
-                    rs_pages: room,
-                    own_pages,
-                    rs_short: RsUnits::default(),
-                    restore: matches!(waiter.kind, WaitKind::Restore { .. }),
-                    members,
+            Some(VictimSet {
+                head,
+                head_pid: waiter.pid,
+                deficit,
+                rs_pages,
+                rs_chunks,
+                own_pages,
+                rs_short: if state_pages > 0 {
+                    rs_short
+                } else {
+                    RsUnits::default()
                 },
-                spare,
-            ))
-        })?;
-        // State the head lacks on a shared pool is kv to move: the chunks it
-        // frees open for the state's shapes. Without this the planner moves
-        // nothing for it and it waits on the shortfall instead.
-        let as_pages = self.port.rs_as_pages(victims.deficit.rs);
-        if as_pages > 0 {
-            victims.rs_short = victims.deficit.rs;
-            victims.rs_pages = victims
-                .rs_pages
-                .saturating_add(as_pages.saturating_sub(spare));
-            victims.deficit.pages = victims.deficit.pages.saturating_add(victims.rs_pages);
-            victims.deficit.rs = RsUnits::default();
-            if victims.deficit == Reclaim::default() {
-                return None;
-            }
-        }
-        Some(victims)
+                restore: matches!(waiter.kind, WaitKind::Restore { .. }),
+                members,
+            })
+        })
     }
 
     fn commit_evictions(

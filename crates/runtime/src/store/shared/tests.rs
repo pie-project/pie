@@ -437,6 +437,7 @@ mod programs;
 mod span;
 mod tiers;
 mod windowed;
+pub(crate) use windowed::{warm as warm_windowed, windowed_facts};
 
 /// What a grow waiter is short of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

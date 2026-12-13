@@ -148,17 +148,8 @@ impl SlotPool {
     /// each shape's partly filled chunks first, then free chunks, which the
     /// shapes share.
     pub fn fits(&self, needs: &[(ShapeId, u64)]) -> bool {
-        let room = u64::from(self.free_chunks());
-        let mut chunks = 0u64;
-        for &(shape, slots) in needs {
-            let Some(state) = self.shapes.get(shape as usize) else {
-                return slots == 0;
-            };
-            chunks += slots
-                .saturating_sub(state.partial_free)
-                .div_ceil(u64::from(state.spc()));
-        }
-        chunks <= room
+        self.chunks_for(needs)
+            .is_some_and(|chunks| chunks <= u64::from(self.free_chunks()))
     }
 
     /// Free chunks a shape could open once every segment below the
@@ -188,7 +179,7 @@ impl SlotPool {
             .is_some_and(|chunks| chunks <= u64::from(self.growable_chunks()))
     }
 
-    pub(super) fn chunks_for(&self, needs: &[(ShapeId, u64)]) -> Option<u64> {
+    pub(in crate::store) fn chunks_for(&self, needs: &[(ShapeId, u64)]) -> Option<u64> {
         let mut chunks = 0u64;
         for &(shape, slots) in needs {
             let Some(state) = self.shapes.get(shape as usize) else {

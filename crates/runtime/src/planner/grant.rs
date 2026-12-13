@@ -50,6 +50,7 @@ pub(super) struct RoomReturns {
     /// Device slots come free on any path (the pool's release or a fire's
     /// epoch retiring, `SlotPool::set_room_signal`), counted.
     freed: AtomicU64,
+    device_change: AtomicU64,
     /// The count of [`Self::freed`] the last plan pass began on: moved
     /// since, the drain task's tick plans again (the backstop).
     freed_at_plan: AtomicU64,
@@ -69,6 +70,7 @@ pub(super) struct RoomReturns {
     /// plan nothing (woken on each, the planner admitted what fit at that
     /// instant and split fires into smaller batches).
     pub(super) want_chunks: AtomicU64,
+    pub(super) want_state_change: AtomicU64,
     pub(super) want_list: AtomicU64,
     pub(super) want_swap: AtomicU64,
 }
@@ -96,6 +98,9 @@ impl RoomReturns {
             self.given();
             return;
         }
+        if count.tier == crate::store::slots::RoomTier::Device {
+            self.device_change.fetch_add(1, Ordering::AcqRel);
+        }
         self.freed.fetch_add(1, Ordering::AcqRel);
         if self.planning.load(Ordering::Acquire) || self.waiters.load(Ordering::Acquire) == 0 {
             return;
@@ -117,15 +122,26 @@ impl RoomReturns {
             RoomTier::Device => {
                 count.chunks >= self.want_chunks.load(Ordering::Acquire)
                     || count.slots >= self.want_list.load(Ordering::Acquire)
+                    || self.state_changed()
             }
             RoomTier::Reader => true,
             RoomTier::Swap => count.slots >= self.want_swap.load(Ordering::Acquire),
         }
     }
 
+    pub(super) fn device_change(&self) -> u64 {
+        self.device_change.load(Ordering::Acquire)
+    }
+
+    pub(super) fn state_changed(&self) -> bool {
+        let want = self.want_state_change.load(Ordering::Acquire);
+        want != u64::MAX && self.device_change() != want
+    }
+
     /// The head lacks nothing room coming free can meet.
     pub(super) fn want_nothing(&self) {
         self.want_chunks.store(u64::MAX, Ordering::Release);
+        self.want_state_change.store(u64::MAX, Ordering::Release);
         self.want_list.store(u64::MAX, Ordering::Release);
         self.want_swap.store(u64::MAX, Ordering::Release);
     }

@@ -281,6 +281,9 @@ impl<I: PoolId> ShapePool<I> {
         tracker: Arc<crate::store::vm::VmTracker>,
         kind: ::engine::wire::PageKind,
     ) {
+        if let Some(shared) = self.shared_pool() {
+            shared.lock().unwrap().vm = Arc::downgrade(&tracker);
+        }
         let first_id = match self.slots {
             Backing::Shape(_, _) => 1,
             Backing::Own(_) | Backing::Records(_) => 0,
@@ -699,20 +702,14 @@ impl<I: PoolId> ShapePool<I> {
             (::engine::wire::PageKind::Kv, _) => {
                 raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize)
             }
-            (::engine::wire::PageKind::Record, Backing::Records(shared)) => {
-                let s = shared.lock().unwrap();
-                let rem_chunks = s.vm_combined_free_chunks(target_kv);
-                raw.min(s.records_fitting(rem_chunks) as usize)
-            }
             (
                 ::engine::wire::PageKind::RsBuffer | ::engine::wire::PageKind::WindowBuffer,
                 Backing::Shape(shared, shape),
             ) => {
                 let s = shared.lock().unwrap();
-                let rem_chunks = s.vm_combined_free_chunks(target_kv);
                 let partial = s.pool().partial_free(*shape);
-                let combined =
-                    partial.saturating_add(u64::from(s.shape_slots_fitting(*shape, rem_chunks)));
+                let combined = partial
+                    .saturating_add(u64::from(s.shape_slots_fitting(*shape, s.state_room())));
                 raw.min(usize::try_from(combined).unwrap_or(usize::MAX))
             }
             _ => raw,
