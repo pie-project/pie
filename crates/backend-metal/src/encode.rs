@@ -473,6 +473,18 @@ impl Sink<'_> {
             ArgValue::U32(v) => self.scalar(encoder, &v, at),
             ArgValue::F32(v) => self.scalar(encoder, &v, at),
             ArgValue::Usize(v) => self.scalar(encoder, &v, at),
+            ArgValue::F32s(table) => {
+                // SAFETY: the table is 'static and `setBytes:length:` copies
+                // out of it before returning.
+                unsafe {
+                    encoder.setBytes_length_atIndex(
+                        std::ptr::NonNull::from(table).cast(),
+                        std::mem::size_of_val(table),
+                        at,
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
