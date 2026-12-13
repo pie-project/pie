@@ -179,7 +179,7 @@ fn idle_cache_on_the_device_is_headroom() {
 }
 
 #[test]
-fn kv_shortage_reclaims_idle_recurrent_checkpoint() {
+fn kv_shortage_reclaims_recurrent_checkpoints_without_a_segment_walker() {
     use std::sync::Mutex;
 
     use super::pool::IdleShort;
@@ -209,10 +209,11 @@ fn kv_shortage_reclaims_idle_recurrent_checkpoint() {
     let port = RegistryPool::new(model, 0, false);
     let held = port.reserve_device_up_to(u32::MAX);
     assert!(port.reserve_device(1).is_none());
-    port.reclaim_idle(IdleShort {
+    let reclaimed = port.reclaim_idle(IdleShort {
         kv_pages: 1,
         ..IdleShort::default()
     });
+    assert_eq!(reclaimed.freed, 1);
     port.release_device(port.reserve_device(1).expect("checkpoint frees a KV page"));
     port.release_device(held);
 
