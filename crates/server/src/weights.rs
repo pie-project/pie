@@ -5,7 +5,7 @@ use runtime::model::ModelMetadata;
 
 use checkpoint::file::read::{parse_metadata, read_meta};
 
-pub const CONFIG_OBJECT: &str = "model/config";
+pub use checkpoint::file::meta::CONFIG_OBJECT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Model {
