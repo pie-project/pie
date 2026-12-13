@@ -19,6 +19,7 @@ pub(super) struct VictimSet {
     /// and the runs of chunks a bind short of guest-state room asks
     /// ([`super::PoolPort::chunks_as_pages`]).
     pub(super) rs_pages: u32,
+    pub(super) rs_chunks: u32,
     /// Of `deficit.pages`, the kv the head itself still lacks past what
     /// is free and on its way: its own kv need, never the queue's quantum
     /// (other waiters' one-page asks), and none for a bind. Only this waits

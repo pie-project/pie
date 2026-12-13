@@ -2,6 +2,7 @@ use super::ProcessId;
 use std::collections::HashSet;
 
 use crate::store::rs::RsUnits;
+use crate::store::shared::StateShortage;
 
 /// The device's chunks by slot shape, each free and in all. In the
 /// degenerate mode a chunk is one slot of a pinned shape: a kv page (the list
@@ -711,6 +712,24 @@ pub trait PoolPort: Send + Sync + 'static {
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.chunk_stats().rs
     }
+    fn shared_state_pool(&self) -> Option<crate::store::shared::Shared> {
+        None
+    }
+
+    fn state_shortage(&self, need: RsUnits, kv: u32) -> Option<StateShortage> {
+        if need.is_zero() {
+            return None;
+        }
+        if let Some(shared) = self.shared_state_pool() {
+            return shared.lock().unwrap().state_shortage(need, kv);
+        }
+        let free = self.rs_stats().0;
+        (!free.covers(need)).then(|| StateShortage {
+            units: need.sub(free),
+            chunks: 0,
+        })
+    }
+
     fn rs_host_stats(&self) -> (RsUnits, RsUnits);
     /// Drops idle cache for what a waiter is `short` of, and no more,
     /// lowest retention key first, then least recently used: the planner
@@ -1401,6 +1420,10 @@ impl PoolPort for RegistryPool {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
     }
 
+    fn shared_state_pool(&self) -> Option<crate::store::shared::Shared> {
+        crate::store::registry::try_get(self.model, self.engine)?.shared
+    }
+
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         if self.vm_swap_pages > 0 {
             return self.with_rs(|rs| rs.vm_swap_units(self.vm_swap_pages));
@@ -1701,6 +1724,9 @@ impl PoolPort for RegistryPool {
             shared
                 .pool()
                 .set_room_signal(signal.clone(), RoomTier::Device, list);
+            if let Some(vm) = shared.vm_tracker() {
+                vm.set_room_signal(signal.clone());
+            }
         }
         if let Some(host) = &stores.host {
             let host = host.lock().unwrap();
@@ -1881,9 +1907,7 @@ impl PoolPort for RegistryPool {
         // The kv lock first, then the shared pool's: the order kv takes.
         crate::store::registry::with_kv_lock(&stores.kv, "planner-chunks", |kv| {
             let pool = shared.lock().unwrap();
-            let Some(list) = pool.list() else {
-                return ChunkMap::default();
-            };
+            let list = pool.list();
             let mut by: std::collections::BTreeMap<u32, (u32, Vec<(ProcessId, u32)>)> =
                 std::collections::BTreeMap::new();
             // Every process's movable pages read in one walk of the
@@ -1902,7 +1926,7 @@ impl PoolPort for RegistryPool {
             let mut touched: Vec<u32> = Vec::new();
             for (pid, pages) in named.iter().zip(movable) {
                 for page in pages {
-                    let Some(credit) = kv.credit_ref(page) else {
+                    let Some((list, credit)) = list.zip(kv.credit_ref(page)) else {
                         continue;
                     };
                     let slot = pool.slot(list.pool, credit);

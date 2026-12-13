@@ -73,11 +73,15 @@ impl ResidencyPlanner {
             // first page boundary finds short.
             let _seating = self.seating.lock();
             if !demand.rs.is_zero() {
-                let (rs_free, rs_total) = self.port.rs_stats();
+                let (_, rs_total) = self.port.rs_stats();
                 let reserve =
                     self.lock_inner()
                         .seating_reserve(pid, self.rs_growth(), demand.rs, rs_total);
-                if !rs_free.covers(demand.rs.add(reserve)) {
+                if self
+                    .port
+                    .state_shortage(demand.rs.add(reserve), demand.kv_pages)
+                    .is_some()
+                {
                     return None;
                 }
             }
@@ -243,7 +247,7 @@ impl ResidencyPlanner {
             });
         }
         if !demand.rs.is_zero() {
-            let (rs_free, rs_total) = self.port.rs_stats();
+            let (_, rs_total) = self.port.rs_stats();
             if !rs_total.covers(demand.rs) {
                 let (need, total) = if demand.rs.slots > rs_total.slots {
                     (demand.rs.slots, rs_total.slots)
@@ -262,13 +266,12 @@ impl ResidencyPlanner {
                     proc.state == Residency::Resident && !inner.killing.contains(&pid)
                 })
             });
-            if !rs_free.covers(demand.rs) && resident && !self.port.grow_rs(demand.rs) {
+            if resident
+                && let Some(short) = self.port.state_shortage(demand.rs, demand.kv_pages)
+                && !self.port.grow_rs(demand.rs)
+            {
                 // What this frees may be what an older waiter parked on.
-                let short = super::pool::IdleShort {
-                    kv_pages: self.port.rs_as_pages(demand.rs.sub(rs_free)),
-                    rs: true,
-                    chunks: 0,
-                };
+                let short = self.state_idle_short(short);
                 // A demote on its way is room on its way back, as a
                 // reclaim's returning pages are.
                 let outcome = if short.kv_pages > 0 && self.demote_idle(short.kv_pages) {
