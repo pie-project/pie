@@ -207,6 +207,25 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
+        every_site_a_retired_rule_fused_folds_into_a_region_over(
+            poem_compiler::catalog::deployment_sample(),
+        );
+    }
+
+    /// [`every_site_a_retired_rule_fused_folds_into_a_region`] over every deployment, not a sample of them.
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn every_site_a_retired_rule_fused_folds_into_a_region_every_row() {
+        every_site_a_retired_rule_fused_folds_into_a_region_over(
+            poem_compiler::catalog::deployments(),
+        );
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    fn every_site_a_retired_rule_fused_folds_into_a_region_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         use poem_ir::{Def, Dim, Dtype, Linear, Operation, Trace, Ty, ValueId};
         let mut wrong = Vec::new();
         let mut census = std::collections::BTreeMap::<&str, (usize, usize, usize)>::new();
@@ -240,10 +259,8 @@ mod tests {
                 })
                 .collect();
         let empty = std::collections::BTreeMap::new();
-        let swept = poem_compiler::catalog::sweep_over(
-            poem_compiler::catalog::deployments(),
-            poem_ir::Platform::Cuda,
-            |row, trace| {
+        let swept =
+            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 let mut found = Vec::new();
                 let covered =
                     poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
@@ -310,8 +327,7 @@ mod tests {
                     ));
                 }
                 found
-            },
-        );
+            });
         for (kernel, here, thin, left) in swept.into_iter().flatten() {
             let held = census.entry(kernel).or_default();
             held.0 += here;
@@ -336,10 +352,29 @@ mod tests {
     #[cfg(feature = "device")]
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
+        every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
+            poem_compiler::catalog::sample(),
+        );
+    }
+
+    /// [`every_unconditional_pack_cover_has_a_variant_for_its_dtypes`] over every row and split the catalog builds, not a sample of them.
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_every_row() {
+        every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
+            poem_compiler::catalog::every(),
+        );
+    }
+
+    #[cfg(feature = "device")]
+    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let unfit: Vec<String> =
-            poem_compiler::catalog::sweep(poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -416,10 +451,25 @@ mod tests {
     #[cfg(feature = "device")]
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
+        every_fused_op_its_rules_form_is_one_dispatch_fires_over(poem_compiler::catalog::sample());
+    }
+
+    /// [`every_fused_op_its_rules_form_is_one_dispatch_fires`] over every row and split the catalog builds, not a sample of them.
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn every_fused_op_its_rules_form_is_one_dispatch_fires_every_row() {
+        every_fused_op_its_rules_form_is_one_dispatch_fires_over(poem_compiler::catalog::every());
+    }
+
+    #[cfg(feature = "device")]
+    fn every_fused_op_its_rules_form_is_one_dispatch_fires_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let refused: std::collections::BTreeSet<String> =
-            poem_compiler::catalog::sweep(poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -698,6 +748,25 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
+        no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
+            poem_compiler::catalog::deployment_sample(),
+        );
+    }
+
+    /// [`no_region_of_a_catalog_deployment_lands_over_its_inputs`] over every deployment, not a sample of them.
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn no_region_of_a_catalog_deployment_lands_over_its_inputs_every_row() {
+        no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
+            poem_compiler::catalog::deployments(),
+        );
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    fn no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         let (mut wrong, mut held, mut planned, mut unplanned) =
             (Vec::new(), 0usize, 0usize, Vec::new());
         let profile = poem_compiler::DeviceProfile::default();
@@ -706,7 +775,7 @@ mod tests {
         // Each deployment's region reads the arena holds and those it lands
         // over, or its name where it is not planned; none where no region.
         let swept = poem_compiler::catalog::sweep_over(
-            poem_compiler::catalog::deployments(),
+            rows,
             poem_ir::Platform::Cuda,
             |row, trace| -> Option<Result<(usize, Vec<String>), String>> {
                 let (mut held, mut wrong) = (0usize, Vec::new());

@@ -8,16 +8,14 @@ use poem::{Dim, Platform, Ty};
 /// seam carries exactly one row per readout.
 #[test]
 fn every_out_seam_holds_one_row_per_readout() {
-    every_out_seam_holds_one_row_per_readout_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    every_out_seam_holds_one_row_per_readout_over(poem_compiler::catalog::sample());
 }
 
-/// [`every_out_seam_holds_one_row_per_readout`] over every split the catalog builds, not a sample of them.
+/// [`every_out_seam_holds_one_row_per_readout`] over every row and split the catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn every_out_seam_holds_one_row_per_readout_every_split() {
-    every_out_seam_holds_one_row_per_readout_over(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn every_out_seam_holds_one_row_per_readout_every_row() {
+    every_out_seam_holds_one_row_per_readout_over(poem_compiler::catalog::every());
 }
 
 fn every_out_seam_holds_one_row_per_readout_over(

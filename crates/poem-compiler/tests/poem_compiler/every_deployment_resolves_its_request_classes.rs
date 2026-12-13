@@ -5,16 +5,14 @@ use poem::Platform;
 /// deployment that fails here ships but never boots.
 #[test]
 fn every_deployment_resolves_its_request_classes() {
-    every_deployment_resolves_its_request_classes_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    every_deployment_resolves_its_request_classes_over(poem_compiler::catalog::sample());
 }
 
-/// [`every_deployment_resolves_its_request_classes`] over every split the catalog builds, not a sample of them.
+/// [`every_deployment_resolves_its_request_classes`] over every row and split the catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn every_deployment_resolves_its_request_classes_every_split() {
-    every_deployment_resolves_its_request_classes_over(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn every_deployment_resolves_its_request_classes_every_row() {
+    every_deployment_resolves_its_request_classes_over(poem_compiler::catalog::every());
 }
 
 fn every_deployment_resolves_its_request_classes_over(
