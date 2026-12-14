@@ -414,8 +414,9 @@ pub fn conversion_contract(
     let target = convert_target();
     let cat = catalog();
     // A deployment that lands the checkpoint's own codes is preferred; one
-    // that re-quantizes some plane of it is taken only when none does (a
-    // quantized release at a grouping no deployment ships as stored).
+    // that re-quantizes some plane of it, or widens its codes to a float
+    // plane, is taken only when none does (a quantized release at a grouping
+    // no deployment ships as stored), the one re-coding the fewest first.
     let mut requantizing = None;
     for deployment in cat.candidates_of(source, platform) {
         let contract = match deployment.contract(source, platform) {
@@ -428,7 +429,7 @@ pub fn conversion_contract(
                 continue;
             }
         };
-        let requantized = requantized_planes(&contract);
+        let requantized = requantized_planes(&contract) + widened_planes(source, &contract);
         if requantized > 0 {
             if requantizing
                 .as_ref()
@@ -438,7 +439,7 @@ pub fn conversion_contract(
             }
             tracing::debug!(
                 deployment = %deployment.name,
-                "identify: reads it only by re-quantizing {requantized} plane(s); kept as a fallback"
+                "identify: reads it only by re-coding {requantized} quantized plane(s); kept as a fallback"
             );
         }
         match checkpoint::plan::compile(metadata, &contract, target.clone()) {
@@ -453,6 +454,44 @@ pub fn conversion_contract(
         }
     }
     requantizing.map(|(_, name, contract)| (name, contract))
+}
+
+/// How many of `contract`'s float planes decode MLX affine codes the
+/// checkpoint stores: a bf16 deployment reads a 4-bit release only by
+/// widening it, where a 4-bit one lands its codes.
+fn widened_planes(source: &ztensor::Source, contract: &ModelContract) -> usize {
+    use checkpoint::types::Encoding;
+    use std::collections::{HashMap, HashSet};
+    let by_name: HashMap<&str, &checkpoint::contract::TensorContract> =
+        contract.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+    let codes = |name: &str| {
+        name.strip_suffix(".weight").is_some_and(|stem| {
+            source.get(&format!("{stem}.scales")).is_some()
+                && source.get(&format!("{stem}.biases")).is_some()
+        })
+    };
+    // Whether `t` reads MLX codes, directly or through the planes it reads.
+    let reads_codes = |t: &checkpoint::contract::TensorContract| {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t.name.as_str()) {
+                continue;
+            }
+            if t.expr.sources().iter().any(|name| codes(name)) {
+                return true;
+            }
+            stack.extend(t.expr.outputs().iter().filter_map(|name| by_name.get(name).copied()));
+        }
+        false
+    };
+    contract
+        .tensors
+        .iter()
+        .filter(|t| matches!(t.visibility, checkpoint::contract::Visibility::Public))
+        .filter(|t| matches!(t.encoding, Encoding::Raw(_)))
+        .filter(|t| reads_codes(t))
+        .count()
 }
 
 /// How many of `contract`'s published planes are quantized from codes the
