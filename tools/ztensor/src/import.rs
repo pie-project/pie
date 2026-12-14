@@ -1602,11 +1602,13 @@ fn decodes_a_packed_plane(expr: &Expr, checkpoint: &Metadata, contract: &ModelCo
             } => src,
             _ => return,
         };
-        if !matches!(
-            yields(operand, checkpoint, contract),
-            Some(Encoding::Raw(_))
-        ) {
-            decodes = true;
+        match yields(operand, checkpoint, contract) {
+            Some(Encoding::Raw(_)) => {}
+            // A self-contained block (K-quants, PTQ1_0) carries its own
+            // factors and decodes on its own: Bonsai's ternary token table is
+            // gathered whole, so it lands decoded beside layers kept as stored.
+            Some(Encoding::Quant(spec)) if spec.scheme.is_self_contained() => {}
+            _ => decodes = true,
         }
     });
     decodes

@@ -3191,6 +3191,11 @@ fn agreed(src: &ztensor::Source, name: &str, expr: &Expr) -> Result<Encoding, Er
         read.push((source, stored));
     }
     let Some((whose, first)) = read.first() else {
+        // A table a package spells out itself (Bonsai's sign diagonals,
+        // decoded from GGUF metadata) is stored as its own constant says.
+        if let Expr::Const { ty, .. } = expr {
+            return Ok(ty.encoding.clone());
+        }
         return Err(Error::Illegible {
             name: name.to_string(),
             detail: "it is built from no checkpoint tensor at all".to_string(),

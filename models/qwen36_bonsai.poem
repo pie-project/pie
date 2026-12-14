@@ -73,6 +73,8 @@ SPECS = [
         norm_eps = 1e-6,
         bonsai_block = 1024,
         schema = [
+            # The release's own ternary blocks first: a PTQ1_0 GGUF lands as stored.
+            schema(weights = dtype.ptq1_0, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u2g128, kv = dtype.bf16),
         ],
