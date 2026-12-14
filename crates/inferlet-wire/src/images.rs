@@ -121,6 +121,33 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
     })
 }
 
+/// A 400 for a size whose denoising pass binds more rows than one fire of
+/// this deployment carries (`max`, `model.max-pass-rows()`), or more in one
+/// lane than a lane's seat holds (`seat`, `model.max-sequence-tokens()`; 0:
+/// unbounded), naming the figures: a request too large for the deployment,
+/// not a server fault.
+pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiError> {
+    if total > max {
+        return Err(invalid(
+            format!(
+                "this `size` denoises {total} rows in one pass; this deployment carries at \
+                 most {max}: ask for a smaller `size`"
+            ),
+            "size",
+        ));
+    }
+    if seat > 0 && widest > seat {
+        return Err(invalid(
+            format!(
+                "this `size` denoises {widest} rows in one picture; a sequence of this \
+                 deployment holds at most {seat}: ask for a smaller `size`"
+            ),
+            "size",
+        ));
+    }
+    Ok(())
+}
+
 /// The reply: each PNG as `b64_json`, and the trace where one was asked for.
 pub fn body(created: u64, pngs: &[Vec<u8>], trace: Option<Value>) -> String {
     let data: Vec<Value> = pngs
@@ -161,6 +188,22 @@ mod tests {
         .unwrap();
         assert_eq!((r.n, r.width, r.height, r.seed), (2, 512, 256, 7));
         assert_eq!((r.steps, r.guidance, r.trace), (Some(4), Some(3.5), true));
+    }
+
+    #[test]
+    fn a_pass_wider_than_the_deployment_is_refused_naming_both_figures() {
+        assert_eq!(rows_fit(4118, 4096, 65536, 4096), Ok(()));
+        assert_eq!(rows_fit(16406, 16384, 65536, 0), Ok(()));
+        for (refused, figures) in [
+            (rows_fit(65558, 65536, 65536, 4096), ["65558", "65536"]),
+            (rows_fit(16406, 16384, 65536, 4096), ["16384", "4096"]),
+        ] {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.status, 400);
+            let message = refused.body["error"]["message"].as_str().unwrap();
+            assert!(figures.iter().all(|f| message.contains(f)), "{message}");
+            assert_eq!(refused.body["error"]["param"], "size");
+        }
     }
 
     #[test]

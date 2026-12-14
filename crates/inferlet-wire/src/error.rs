@@ -49,6 +49,14 @@ impl From<ApiError> for String {
     }
 }
 
+/// Whether `text` is already an [`emit_error`] string, which a driver
+/// passes through rather than wrapping as a server error.
+#[must_use]
+pub fn is_emitted(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .is_ok_and(|v| v.get("status").and_then(Value::as_u64).is_some() && v.get("body").is_some())
+}
+
 /// The string a program fails with for `error`.
 pub fn emit_error(error: ApiError) -> String {
     json!({"status": error.status, "body": error.body}).to_string()

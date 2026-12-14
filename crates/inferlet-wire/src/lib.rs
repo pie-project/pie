@@ -36,7 +36,7 @@ pub use chat::{
     sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 pub use envelope::{Continuation, Envelope};
-pub use error::{ApiError, emit_error};
+pub use error::{ApiError, emit_error, is_emitted};
 pub use frame::Frame;
 pub use reply::{Finish, Finished, Host, Logprob, Token, call_id};
 pub use request::{

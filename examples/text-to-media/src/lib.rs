@@ -442,6 +442,26 @@ async fn main(input: Input) -> Result<Output> {
                 }
             }
         }
+        let (rows, most, seat) = (
+            pass.rows()?,
+            model::max_pass_rows(),
+            model::max_sequence_tokens(),
+        );
+        if rows.total > most {
+            return Err(format!(
+                "this size denoises {} rows in one pass; this deployment carries at most {most}",
+                rows.total
+            ));
+        }
+        if let Some(widest) = rows.widest_lane
+            && seat > 0
+            && widest > seat
+        {
+            return Err(format!(
+                "this size denoises {widest} rows in one picture; a sequence of this deployment \
+                 holds at most {seat}"
+            ));
+        }
         if first {
             pass.prologue(prologue.clone());
         }

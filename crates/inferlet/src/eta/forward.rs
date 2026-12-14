@@ -84,6 +84,13 @@ impl ForwardPass {
         Ok(())
     }
 
+    /// The rows one fire of this pass binds, as the host counts them when
+    /// the program attaches: in all (against `model::max_pass_rows()`) and
+    /// in its widest lane (against `model::max_sequence_tokens()`).
+    pub fn rows(&self) -> Result<crate::pie::inferlet::forward::PassRows, String> {
+        self.wit.rows()
+    }
+
     /// Binds `ch` to lane `lane`'s model input `name`, its committed cell read every submit.
     pub fn input(&self, lane: u32, name: &str, ch: &Channel) -> Result<(), String> {
         {

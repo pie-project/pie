@@ -10,7 +10,7 @@
 
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
-use inferlet_wire::{ApiError, Envelope, emit_error, images};
+use inferlet_wire::{ApiError, Envelope, emit_error, images, is_emitted};
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])
@@ -107,7 +107,12 @@ async fn main(input: String) -> Result<String> {
     let req = images::parse(&envelope.body).map_err(emit_error)?;
     let (pngs, trace) = generate(&req)
         .await
-        .map_err(|e| emit_error(ApiError::new(500, serde_json::json!({"error": {"message": e, "type": "server_error", "param": null, "code": null}}))))?;
+        .map_err(|e| {
+            if is_emitted(&e) {
+                return e;
+            }
+            emit_error(ApiError::new(500, serde_json::json!({"error": {"message": e, "type": "server_error", "param": null, "code": null}})))
+        })?;
     let trace = trace
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
@@ -218,6 +223,15 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
                 }
             }
         }
+        // A size wider than one fire carries is the request's to fix: a 400
+        // naming both figures, before the pass is sent.
+        let rows = pass.rows()?;
+        images::rows_fit(
+            rows.total,
+            rows.widest_lane.unwrap_or(0),
+            model::max_pass_rows(),
+            model::max_sequence_tokens(),
+        )?;
         if first {
             pass.prologue(prologue.clone());
         }
