@@ -848,7 +848,14 @@ fn char_map(spec: &TokenizerSpec, config: &Value, key: &str) -> anyhow::Result<T
 }
 
 fn char_spec(unk_id: Option<u32>) -> TokenizerSpec {
-    spec(Kind::CharBpe { split: None, unk_id }, 8, &[])
+    spec(
+        Kind::CharBpe {
+            split: None,
+            unk_id,
+        },
+        8,
+        &[],
+    )
 }
 
 #[test]
@@ -881,12 +888,23 @@ fn a_character_map_read_otherwise_than_its_spec_is_refused() {
     let err = refusal(char_map(&char_spec(None), &long, "vocab"));
     assert!(err.contains("no single character"), "{err}");
     let err = refusal(char_map(
-        &spec(Kind::CharBpe { split: None, unk_id: None }, 8, &[(";", 2)]),
+        &spec(
+            Kind::CharBpe {
+                split: None,
+                unk_id: None,
+            },
+            8,
+            &[(";", 2)],
+        ),
         &char_config(),
         "vocab",
     ));
     assert!(err.contains("\";\" at id 2"), "{err}");
-    let err = refusal(char_map(&spec(byte_bpe(Some(SPLIT)), 8, &[]), &char_config(), "vocab"));
+    let err = refusal(char_map(
+        &spec(byte_bpe(Some(SPLIT)), 8, &[]),
+        &char_config(),
+        "vocab",
+    ));
     assert!(err.contains("character by character"), "{err}");
 }
 
@@ -899,7 +917,12 @@ fn a_character_map_is_one_candidate_of_a_file_and_a_key() {
             key: "vocab"
         }
     );
-    for text in ["config.json#", "#vocab", "a.json#b#c", "../config.json#vocab"] {
+    for text in [
+        "config.json#",
+        "#vocab",
+        "a.json#b#c",
+        "../config.json#vocab",
+    ] {
         refusal(Candidate::parse(text));
     }
     let dir = tempfile::tempdir().unwrap();
@@ -907,4 +930,14 @@ fn a_character_map_is_one_candidate_of_a_file_and_a_key() {
     std::fs::write(&path, serde_json::to_vec(&char_config()).unwrap()).unwrap();
     let tok = Tokenizer::from_spec_char_map(&char_spec(None), &path, "vocab").unwrap();
     assert_eq!(tok.encode("a;"), vec![2, 1]);
+}
+
+#[test]
+fn a_gguf_json_candidate_names_a_metadata_key() {
+    assert_eq!(
+        Candidate::parse("gguf-json:arch.tokenizer.json").unwrap(),
+        Candidate::GgufJson("arch.tokenizer.json")
+    );
+    assert_eq!(tokenizer::GGUF_JSON, "gguf-json:");
+    refusal(Candidate::parse("gguf-json:"));
 }
