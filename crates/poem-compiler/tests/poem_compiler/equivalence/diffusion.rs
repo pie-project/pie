@@ -2292,6 +2292,230 @@ fn wan_resnet(
     stems.push((format!("{a}.shortcut"), format!("{b}.conv_shortcut")));
 }
 
+/// An LTX-2 diffusers pipeline (`dit.`, its connectors under
+/// `connectors.`, Gemma 3 under `te.`, its video VAE under `vae.`) of the
+/// deployment `deployment`'s widths: each modulation table one `[n, dim]`
+/// stack (a block's audio-video one holding the scale-shift rows and the
+/// gate's both), each head's doubled time projection its time embedder's
+/// own `linear_2`, each connector's registers one eighth of the rows.
+pub fn ltx2_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let mut exact: Vec<(String, String)> = [
+        ("dit.video_start", ""),
+        ("dit.video_end", ""),
+        ("dit.audio_start", ""),
+        ("dit.audio_end", ""),
+        ("dit.minus_half_pi", ""),
+        ("dit.hw_bias", ""),
+        ("dit.one", ""),
+        ("vae.zero", ""),
+        ("vae.latents_mean", "vae.latents_mean"),
+        ("vae.latents_std", "vae.latents_std"),
+        ("te.embed", "te.model.language_model.embed_tokens.weight"),
+        ("te.final_norm.w", "te.model.language_model.norm.weight"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    for (x, y) in [
+        ("attn_norm.w", "input_layernorm.weight"),
+        ("post_attn_norm.w", "post_attention_layernorm.weight"),
+        ("pre_ffw_norm.w", "pre_feedforward_layernorm.weight"),
+        ("post_ffw_norm.w", "post_feedforward_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm.w", "self_attn.q_norm.weight"),
+        ("k_norm.w", "self_attn.k_norm.weight"),
+        ("gate", "mlp.gate_proj.weight"),
+        ("up", "mlp.up_proj.weight"),
+        ("down", "mlp.down_proj.weight"),
+        ("scalar", "layer_scalar"),
+    ] {
+        exact.push((
+            format!("te.layers.{{}}.{x}"),
+            format!("te.model.language_model.layers.{{}}.{y}"),
+        ));
+    }
+    let mut stems: Vec<(String, String)> = Vec::new();
+    let attention = |a: &str, b: &str, stems: &mut Vec<(String, String)>| {
+        for (x, y) in [
+            ("q", "to_q"),
+            ("k", "to_k"),
+            ("v", "to_v"),
+            ("q_norm", "norm_q"),
+            ("k_norm", "norm_k"),
+            ("gate", "to_gate_logits"),
+            ("out", "to_out.0"),
+        ] {
+            stems.push((format!("{a}.{x}"), format!("{b}.{y}")));
+        }
+    };
+    let ffn = |a: &str, b: &str, stems: &mut Vec<(String, String)>| {
+        stems.push((format!("{a}.up"), format!("{b}.net.0.proj")));
+        stems.push((format!("{a}.down"), format!("{b}.net.2")));
+    };
+    let adaln = |a: &str, b: &str, stems: &mut Vec<(String, String)>| {
+        stems.push((
+            format!("{a}.embed.linear_1"),
+            format!("{b}.emb.timestep_embedder.linear_1"),
+        ));
+        stems.push((
+            format!("{a}.embed.linear_2"),
+            format!("{b}.emb.timestep_embedder.linear_2"),
+        ));
+        stems.push((format!("{a}.proj"), format!("{b}.linear")));
+    };
+    for (stream, pre, time) in [
+        ("video", "", "time_embed"),
+        ("audio", "audio_", "audio_time_embed"),
+    ] {
+        stems.push((
+            format!("dit.{stream}.patchify"),
+            format!("dit.{pre}proj_in"),
+        ));
+        stems.push((
+            format!("dit.{stream}.proj_out"),
+            format!("dit.{pre}proj_out"),
+        ));
+        adaln(
+            &format!("dit.{stream}.adaln"),
+            &format!("dit.{time}"),
+            &mut stems,
+        );
+        let av = format!("dit.av_cross_attn_{stream}");
+        adaln(
+            &format!("dit.{stream}.av_ss"),
+            &format!("{av}_scale_shift"),
+            &mut stems,
+        );
+        let gate = if stream == "video" { "a2v" } else { "v2a" };
+        adaln(
+            &format!("dit.{stream}.av_gate"),
+            &format!("{av}_{gate}_gate"),
+            &mut stems,
+        );
+        let side = format!("dit.blocks.{{}}.{stream}");
+        let block = format!("dit.transformer_blocks.{{}}.{pre}");
+        attention(
+            &format!("{side}.self_attn"),
+            &format!("{block}attn1"),
+            &mut stems,
+        );
+        attention(
+            &format!("{side}.cross"),
+            &format!("{block}attn2"),
+            &mut stems,
+        );
+        ffn(&format!("{side}.ffn"), &format!("{block}ff"), &mut stems);
+        attention(
+            &format!("dit.{stream}_conn.blocks.{{}}.attn"),
+            &format!("connectors.{stream}_connector.transformer_blocks.{{}}.attn1"),
+            &mut stems,
+        );
+        ffn(
+            &format!("dit.{stream}_conn.blocks.{{}}.ffn"),
+            &format!("connectors.{stream}_connector.transformer_blocks.{{}}.ff"),
+            &mut stems,
+        );
+    }
+    adaln("dit.prompt", "dit.prompt_adaln", &mut stems);
+    adaln("dit.audio_prompt", "dit.audio_prompt_adaln", &mut stems);
+    attention(
+        "dit.blocks.{}.a2v",
+        "dit.transformer_blocks.{}.audio_to_video_attn",
+        &mut stems,
+    );
+    attention(
+        "dit.blocks.{}.v2a",
+        "dit.transformer_blocks.{}.video_to_audio_attn",
+        &mut stems,
+    );
+    stems.push(("te.proj.0".into(), "connectors.video_text_proj_in".into()));
+    stems.push(("te.proj.1".into(), "connectors.audio_text_proj_in".into()));
+    // The VAE's convolutions are each a causal conv holding its `conv`.
+    for (a, b) in [
+        ("vae.conv_in", "vae.decoder.conv_in"),
+        ("vae.conv_out", "vae.decoder.conv_out"),
+        ("vae.mid.{}.conv1", "vae.decoder.mid_block.resnets.{}.conv1"),
+        ("vae.mid.{}.conv2", "vae.decoder.mid_block.resnets.{}.conv2"),
+        (
+            "vae.up.{}.upsampler",
+            "vae.decoder.up_blocks.{}.upsamplers.0.conv",
+        ),
+        (
+            "vae.up.{}.resnets.{}.conv1",
+            "vae.decoder.up_blocks.{}.resnets.{}.conv1",
+        ),
+        (
+            "vae.up.{}.resnets.{}.conv2",
+            "vae.decoder.up_blocks.{}.resnets.{}.conv2",
+        ),
+    ] {
+        stems.push((a.to_string(), format!("{b}.conv")));
+    }
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    let width = |stream: &str| shape(&params, &format!("dit.{stream}.proj_out.w"))[1];
+    let tables = |stream: &str, n: u64| vec![n, width(stream)];
+    release(
+        &params,
+        kernels(
+            |p, path, at| {
+                let segs: Vec<&str> = path.split('.').collect();
+                if segs.len() == 5 && segs[1] == "blocks" {
+                    let (i, stream, leaf) = (segs[2], segs[3], segs[4]);
+                    let pre = if stream == "video" { "" } else { "audio_" };
+                    let block = format!("dit.transformer_blocks.{i}");
+                    match leaf {
+                        "table" => {
+                            return vec![(
+                                format!("{block}.{pre}scale_shift_table"),
+                                tables(stream, 9),
+                            )];
+                        }
+                        "prompt_table" => {
+                            return vec![(
+                                format!("{block}.{pre}prompt_scale_shift_table"),
+                                tables(stream, 2),
+                            )];
+                        }
+                        "av_ss_table" | "av_gate_table" => {
+                            return vec![(
+                                format!("{block}.{stream}_a2v_cross_attn_scale_shift_table"),
+                                tables(stream, 5),
+                            )];
+                        }
+                        _ => {}
+                    }
+                }
+                if segs.len() == 3 && segs[0] == "dit" && segs[2] == "head_table" {
+                    let pre = if segs[1] == "video" { "" } else { "audio_" };
+                    return vec![(format!("dit.{pre}scale_shift_table"), tables(segs[1], 2))];
+                }
+                if let Some(rest) = path.strip_prefix("dit.") {
+                    if let Some((stream, leaf)) = rest.split_once(".head_proj.") {
+                        let pre = if stream == "video" { "" } else { "audio_" };
+                        let name = format!("dit.{pre}time_embed.emb.timestep_embedder.linear_2");
+                        return match leaf {
+                            "w" => vec![(format!("{name}.weight"), vec![at[0] / 2, at[1]])],
+                            _ => vec![(format!("{name}.bias"), vec![at[0] / 2])],
+                        };
+                    }
+                    if let Some(stream) = rest.strip_suffix("_conn.registers") {
+                        let name = format!("connectors.{stream}_connector.learnable_registers");
+                        return vec![(name, vec![at[0] / 8, at[1]])];
+                    }
+                }
+                plain(p, path, at)
+            },
+            3,
+        ),
+    )
+}
+
 /// What a family's minimum faults (the playbook's §8) are set against.
 pub struct Faults {
     /// A deployment storing bf16 alone and the entry serving it, whose

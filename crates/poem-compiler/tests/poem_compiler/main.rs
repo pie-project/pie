@@ -124,3 +124,4 @@ mod the_z_image_family_serves_every_older_deployment;
 mod the_p_image_family_serves_every_older_deployment;
 mod the_hunyuan_video_family_serves_every_older_deployment;
 mod the_wan2_family_serves_every_older_deployment;
+mod the_ltx2_family_serves_every_older_deployment;
