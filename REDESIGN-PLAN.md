@@ -402,3 +402,10 @@ that behavior.
   `an_adapted_lane_beside_a_plain_one_…`. Seven more fail only in a parallel run on a 32GB
   card. Open question: does CI run this suite at all?
 - **Bug: `nan-check` diagnostics segfault the worker** right after arming (FLUX.2-klein).
+- **W6 done** (`48bfc2ac5`, steps 4–6). Serving as stored covers releases. Single-dtype
+  deployments are reproduced from a target plus the family's `precisions` policy (19 old
+  deployments). Mixed-dtype deployments (ModelOpt) are releases served as stored, and no
+  import produces them, so no per-group target knob is added.
+- **W8 (L40S peer):** finish the qwen35 family (every size as an entry, delete the old
+  SPECS, serve the old names through the new path). Then write `PHASE3-PLAYBOOK.md` so
+  family conversions can fan out.
