@@ -45,4 +45,8 @@ interface tokenizer {
 
     // Returns the special tokens recognized by the model
     special-tokens: func() -> list<token>;
+    // The id of the token the model gives `name` (HF's pad, bos, eos...): an
+    // open set of roles the model states and the host gives no meaning to.
+    // None when the model gives that role no token.
+    role: func(name: string) -> option<u32>;
 }

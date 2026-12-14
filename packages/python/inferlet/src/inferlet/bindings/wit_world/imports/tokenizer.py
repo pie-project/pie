@@ -74,3 +74,10 @@ def special_tokens() -> List[Token]:
     Returns the special tokens recognized by the model
     """
     raise NotImplementedError
+def role(name: str) -> Optional[int]:
+    """
+    The id of the token the model gives `name` (HF's pad, bos, eos...): an
+    open set of roles the model states and the host gives no meaning to.
+    None when the model gives that role no token.
+    """
+    raise NotImplementedError

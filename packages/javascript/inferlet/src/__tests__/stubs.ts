@@ -46,6 +46,7 @@ export const tokenizerStub = {
   ],
   splitRegex: () => '\\w+',
   specialTokens: () => [{ id: 2, bytes: new Uint8Array([60, 62]) }],
+  role: (name: string): number | undefined => (name === 'pad' ? 2 : undefined),
   tokenBytes: (tokens: Uint32Array) => Array.from(tokens, (t) => new Uint8Array([t])),
   tokensWithPrefix: (prefix: Uint8Array) => Uint32Array.from(prefix),
 };

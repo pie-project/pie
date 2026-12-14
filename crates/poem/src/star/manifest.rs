@@ -57,6 +57,9 @@ impl<'v> StarlarkValue<'v> for Template {}
 pub struct Tokenizer {
     pub markers: Vec<Vec<String>>,
     pub pinned: Vec<(String, u32)>,
+    /// Roles the model gives single tokens (`"pad"` → `"<|endoftext|>"`),
+    /// resolved to ids at load and answered to a guest by `tokenizer.role`.
+    pub roles: Vec<(String, String)>,
     pub parts: BTreeMap<String, Vec<Vec<String>>>,
 }
 
@@ -667,8 +670,9 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
 /// `tokenizer` global still answers when called.
 #[starlark_module]
 pub(crate) fn legacy_tokenizer(builder: &mut GlobalsBuilder) {
-    /// `markers` the vocabulary must hold, `pinned` at the id given, and the
-    /// marker groups each of `parts` adds when served.
+    /// `markers` the vocabulary must hold, `pinned` at the id given, the
+    /// marker groups each of `parts` adds when served, and the `roles` the
+    /// model gives single tokens (an open set: `{"pad": "<|endoftext|>"}`).
     fn tokenizer<'v>(
         #[starlark(require = named, default = UnpackList::default())] markers: UnpackList<
             UnpackList<String>,
@@ -677,10 +681,13 @@ pub(crate) fn legacy_tokenizer(builder: &mut GlobalsBuilder) {
         pinned: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         parts: UnpackDictEntries<String, UnpackList<UnpackList<String>>>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        roles: UnpackDictEntries<String, String>,
     ) -> anyhow::Result<Tokenizer> {
         Ok(Tokenizer {
             markers: markers.items.into_iter().map(|g| g.items).collect(),
             pinned: pinned.entries,
+            roles: roles.entries,
             parts: parts
                 .entries
                 .into_iter()
