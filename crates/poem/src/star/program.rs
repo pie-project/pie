@@ -710,3 +710,54 @@ fn checkpoints_of(model: Value<'_>) -> Value<'_> {
         .checkpoints
         .to_value()
 }
+
+/// Whether `new` (a program's trace) serves every lane `old` (the older
+/// deployment's) does: for each pick of a value for every switch they
+/// declare, the two pinned to it hash alike ([`poem_ir::lane::lane_hash`]).
+/// The number of lanes compared, or the first lane that differs and how.
+///
+/// # Errors
+///
+/// The two declare other switches, or a lane differs.
+pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
+    use poem_ir::lane::{lane_hash, pinned};
+    let switches = |t: &Recorded| -> Vec<(String, Vec<String>)> {
+        let mut s: Vec<_> = t
+            .facts
+            .switches
+            .iter()
+            .map(|d| (d.name.clone(), d.values.clone()))
+            .collect();
+        s.sort();
+        s
+    };
+    let declared = switches(old);
+    if declared != switches(new) {
+        return Err(format!(
+            "the older deployment declares the switches {declared:?}, the program {:?}",
+            switches(new)
+        ));
+    }
+    let mut picks: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
+    for (name, values) in &declared {
+        picks = picks
+            .into_iter()
+            .flat_map(|pick| {
+                values.iter().map(move |v| {
+                    let mut pick = pick.clone();
+                    pick.push((name.as_str(), v.as_str()));
+                    pick
+                })
+            })
+            .collect();
+    }
+    for pick in &picks {
+        let (a, b) = (pinned(old, pick)?, pinned(new, pick)?);
+        if lane_hash(&a) != lane_hash(&b) {
+            let how = poem_ir::canon::difference(&a, &b)
+                .unwrap_or_else(|| "their normal forms differ".to_string());
+            return Err(format!("the lane {pick:?} differs: {how}"));
+        }
+    }
+    Ok(picks.len())
+}
