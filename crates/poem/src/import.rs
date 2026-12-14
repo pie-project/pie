@@ -259,7 +259,104 @@ impl<'a> Builder<'a> {
             self.tensors.extend(read);
             return Ok(());
         }
-        let read = affine_rows(self.src, w, &from, start, len)?;
+        let read = affine_rows(self.src, w, &from, &Rows::Run(start, len))?;
+        self.tensors.extend(read);
+        Ok(())
+    }
+
+    /// `w` lands the rows `rows` (the first axis, in that order) of the
+    /// checkpoint's tensor `from`. A raw tensor is gathered; MLX affine
+    /// codes are read by naming their planes, each gathered over the same
+    /// rows: the words, the scales and the biases, which a row keeps whole.
+    pub fn read_gathered(
+        &mut self,
+        w: &Weight,
+        from: impl Into<String>,
+        rows: Vec<i64>,
+    ) -> Result<(), Error> {
+        let w = &self.laid(w);
+        let from = from.into();
+        if recorded(|| format!("read_gathered {w:?} {from:?} {rows:?}")) {
+            return Ok(());
+        }
+        self.whole_checkpoint(w)?;
+        if !stored_mlx_codes(self.src, &from)? {
+            let read = computed(self.src, w, Expr::src(from).gather(0, rows))?;
+            self.tensors.extend(read);
+            return Ok(());
+        }
+        let read = affine_rows(self.src, w, &from, &Rows::Listed(rows))?;
+        self.tensors.extend(read);
+        Ok(())
+    }
+
+    /// `w` lands the checkpoint's tensor `from` times `factor`. A raw
+    /// tensor is scaled; MLX affine codes are read as [`Builder::read`]
+    /// reads them, their scales and biases each times `factor` (an affine
+    /// value `q s + b` so scaled is `q (f s) + f b`), the codes as stored.
+    pub fn read_scaled(
+        &mut self,
+        w: &Weight,
+        from: impl Into<String>,
+        factor: f32,
+    ) -> Result<(), Error> {
+        let w = &self.laid(w);
+        let from = from.into();
+        if recorded(|| format!("read_scaled {w:?} {from:?} {factor}")) {
+            return Ok(());
+        }
+        self.whole_checkpoint(w)?;
+        if !stored_mlx_codes(self.src, &from)? {
+            let read = computed(self.src, w, Expr::src(from).scale(factor))?;
+            self.tensors.extend(read);
+            return Ok(());
+        }
+        let stem = from
+            .strip_suffix(".weight")
+            .expect("MLX codes are named `.weight`");
+        let mut folded = Vec::new();
+        let mut renamed = std::collections::BTreeMap::new();
+        for stored in [crate::scales_name(stem), crate::biases_name(stem)] {
+            let name = format!(
+                "{}.folded.{}",
+                w.name,
+                stored.rsplit('.').next().unwrap_or("f")
+            );
+            let expr = Expr::src(stored.clone()).scale(factor);
+            let encoding = agreed(self.src, &name, &Expr::src(stored.clone()))?;
+            let shape = self
+                .src
+                .get(&stored)
+                .ok_or_else(|| Error::Missing(stored.clone()))?
+                .shape()
+                .iter()
+                .map(|&n| i64::try_from(n).expect("an extent inside i64"))
+                .collect();
+            folded.push(TensorContract::new(name.clone(), expr, shape, encoding).internal());
+            renamed.insert(stored, name);
+        }
+        let read = planes(self.src, w, from.clone())?;
+        let mut touched = 0;
+        let read: Vec<TensorContract> = read
+            .into_iter()
+            .map(|mut t| {
+                let (expr, n) = sourced_from_outputs(t.expr, &renamed);
+                t.expr = expr;
+                touched += n;
+                t
+            })
+            .collect();
+        if touched != renamed.len() {
+            return Err(Error::Illegible {
+                name: w.name.clone(),
+                detail: format!(
+                    "`{from}` is read as {:?} without naming its scales and biases once \
+                     each, so they are not what a factor folds into",
+                    w.dtype
+                ),
+            });
+        }
+        self.tensors.extend(folded);
         self.tensors.extend(read);
         Ok(())
     }
@@ -1592,12 +1689,50 @@ fn affine_columns(
     ])
 }
 
+/// The rows of a bank a read keeps: a run of them, or a list in order.
+enum Rows {
+    Run(i64, i64),
+    Listed(Vec<i64>),
+}
+
+impl Rows {
+    fn count(&self) -> i64 {
+        match self {
+            Rows::Run(_, len) => *len,
+            Rows::Listed(rows) => i64::try_from(rows.len()).expect("a count inside i64"),
+        }
+    }
+
+    /// Whether every row kept is one of `held`.
+    fn within(&self, held: i64) -> bool {
+        match self {
+            Rows::Run(start, len) => *start >= 0 && *len > 0 && start + len <= held,
+            Rows::Listed(rows) => !rows.is_empty() && rows.iter().all(|&r| r >= 0 && r < held),
+        }
+    }
+
+    fn of(&self, expr: Expr) -> Expr {
+        match self {
+            Rows::Run(start, len) => expr.slice(0, *start, *len),
+            Rows::Listed(rows) => expr.gather(0, rows.clone()),
+        }
+    }
+}
+
+impl std::fmt::Display for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Rows::Run(start, len) => write!(f, "rows {start}..{}", start + len),
+            Rows::Listed(rows) => write!(f, "rows {rows:?}"),
+        }
+    }
+}
+
 fn affine_rows(
     src: &ztensor::Source,
     w: &Weight,
     from: &str,
-    start: i64,
-    len: i64,
+    rows: &Rows,
 ) -> Result<Vec<TensorContract>, Error> {
     let refuse = |detail: String| Error::Illegible {
         name: w.name.clone(),
@@ -1627,25 +1762,23 @@ fn affine_rows(
              which is not one matrix of one group of {group} per scale"
         )));
     }
-    if start < 0 || len <= 0 || start + len > codes[0] {
+    if !rows.within(codes[0]) {
         return Err(refuse(format!(
-            "rows {start}..{} of `{from}` fall outside its {} rows",
-            start + len,
+            "{rows} of `{from}` fall outside its {} rows",
             codes[0]
         )));
     }
-    let shape = vec![len, columns];
+    let shape = vec![rows.count(), columns];
     if shape != extents(w) {
         return Err(refuse(format!(
-            "rows {start}..{} of `{from}` are {shape:?} and this text declares {:?}",
-            start + len,
+            "{rows} of `{from}` are {shape:?} and this text declares {:?}",
             extents(w)
         )));
     }
     let pairing = scaling(&stored_w);
     let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &w.name);
     let factor = |name: String, of: &str| -> Result<TensorContract, Error> {
-        let expr = Expr::src(of.to_string()).slice(0, start, len);
+        let expr = rows.of(Expr::src(of.to_string()));
         let stored = agreed(src, &name, &expr)?;
         let want = encoding(Dtype::Bf16);
         Ok(TensorContract::new(
@@ -1657,9 +1790,8 @@ fn affine_rows(
     };
     let whole = vec![codes[0], columns];
     let codes_of = || {
-        Expr::src(from.to_string())
-            .transmute(TensorType::new(whole.clone(), grouped(&stored_w)))
-            .slice(0, start, len)
+        rows.of(Expr::src(from.to_string())
+            .transmute(TensorType::new(whole.clone(), grouped(&stored_w))))
     };
     if stored == w.dtype {
         return Ok(vec![
@@ -2777,6 +2909,29 @@ fn factors(
     let want = encoding(Dtype::Bf16);
     let expr = ladder(&name, expr, &stored, &want)?;
     Ok(TensorContract::new(name, expr, shape, want))
+}
+
+/// `expr` with each checkpoint tensor `renamed` names read from the
+/// published tensor it maps to instead, and how many reads were renamed.
+fn sourced_from_outputs(
+    expr: Expr,
+    renamed: &std::collections::BTreeMap<String, String>,
+) -> (Expr, usize) {
+    if let Expr::Src(name) = &expr {
+        return match renamed.get(name) {
+            Some(out) => (Expr::out(out.clone()), 1),
+            None => (expr, 0),
+        };
+    }
+    let mut count = 0;
+    let expr = expr
+        .map_children(|child| {
+            let (child, n) = sourced_from_outputs(child, renamed);
+            count += n;
+            Ok(child)
+        })
+        .expect("renaming a source does not fail");
+    (expr, count)
 }
 
 fn joined(axis: u8, mut legs: Vec<Expr>) -> Expr {

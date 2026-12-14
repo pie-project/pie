@@ -1630,7 +1630,9 @@ impl Walk<'_, '_> {
                     decode_mxfp4_elements(bytes)
                 }
                 Some(QuantScheme::Int4B8) => decode_int4b8_elements(bytes),
-                Some(QuantScheme::Fp8E4M3) => decode_fp8_e4m3_elements(bytes),
+                Some(QuantScheme::Fp8E4M3 | QuantScheme::Fp8E4M3Tensor) => {
+                    decode_fp8_e4m3_elements(bytes)
+                }
                 Some(QuantScheme::MlxAffineU4) => {
                     let total: i64 = self.buffer_shape(output)?.iter().product();
                     let total = usize::try_from(total)
