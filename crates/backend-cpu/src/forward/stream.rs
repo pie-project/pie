@@ -7,8 +7,8 @@
 //! voxels (or patches) in (t, h, w) order.
 
 use poem_ir::{
-    Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, Operands, RaggedMask,
-    RopeForm, RuntimeInput, Ty, ValueId,
+    Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, Operands, Pooling,
+    RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
 };
 
 use super::{Forward, Held, Output, Run, Values, dot, sigmoid};
@@ -1089,6 +1089,37 @@ impl Run<'_> {
                     }
                 }
                 self.put(*y, rows, out)
+            }
+            // (each lane's rows pooled to one; zeros for a lane of none: the CUDA kernel's rule)
+            Gather::SegmentPool { x, csr, pooling, y } => {
+                let xs = self.floats(*x)?;
+                let (w, xr) = (xs.width, xs.rows);
+                let xv = xs.v.to_vec();
+                let c = self.ints(*csr)?.v.to_vec();
+                let lanes = c.len().saturating_sub(1);
+                let at = |i: usize| usize::try_from(c[i]).unwrap_or(0).min(xr);
+                let mut out = vec![0.0f32; lanes * w];
+                for (l, o) in out.chunks_exact_mut(w.max(1)).enumerate().take(lanes) {
+                    let (lo, hi) = (at(l), at(l + 1));
+                    if hi <= lo {
+                        continue;
+                    }
+                    let row = |r: usize| &xv[r * w..(r + 1) * w];
+                    match pooling {
+                        Pooling::First => o.copy_from_slice(row(lo)),
+                        Pooling::Last => o.copy_from_slice(row(hi - 1)),
+                        Pooling::Mean => {
+                            for r in lo..hi {
+                                for (acc, v) in o.iter_mut().zip(row(r)) {
+                                    *acc += v;
+                                }
+                            }
+                            let n = (hi - lo) as f32;
+                            o.iter_mut().for_each(|acc| *acc /= n);
+                        }
+                    }
+                }
+                self.put(*y, lanes, out)
             }
             Gather::GroupRows {
                 csr,

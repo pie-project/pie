@@ -296,6 +296,35 @@ pub fn group_first(x: &Value, csr: &Value, groups: &Value, lanes: &Value) -> Val
     y
 }
 
+/// One row a lane of `x`'s token rows, the segments `csr` (the lanes' row
+/// indptr, `x` packed by its selection) bounds, pooled as `pooling` says:
+/// `[lanes, x.width]` f32, zeros for a lane of no rows.
+pub fn segment_pool(x: &Value, csr: &Value, pooling: Pooling) -> Value {
+    assert!(
+        csr.rows() == Dim::LanesPlus(1) && csr.dtype() == Dtype::I32,
+        "`gather::segment_pool`'s csr is a lanes + 1 i32 indptr, not {:?}",
+        csr.ty()
+    );
+    assert!(
+        x.rows().axis() == Some(poem_ir::RowAxis::Tokens)
+            && matches!(x.ty(), Ty::Tensor { shape, .. } if shape.len() == 2),
+        "`gather::segment_pool` pools token rows, not {:?}",
+        x.ty()
+    );
+    let r = x.rec();
+    let y = r.fresh(tensor(Dim::Lanes, x.width(), Dtype::F32));
+    r.push(
+        Gather::SegmentPool {
+            x: x.id(),
+            csr: csr.id(),
+            pooling,
+            y: y.id(),
+        },
+        &[x, csr],
+    );
+    y
+}
+
 pub fn pool_rows(x: &Value, side: u32) -> Value {
     let r = x.rec();
     let y = r.fresh(x.ty().clone());

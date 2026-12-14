@@ -48,6 +48,7 @@ PARAMS = {
     "RopeForm": ("RopeForm", "{}"),
     "MropeForm": ("MropeForm", "{}"),
     "PixelOrder": ("PixelOrder", "{}"),
+    "Pooling": ("Pooling", "{}"),
     "TapKind": ("TapKind", "{}"),
     "Option<Yarn>": ("Option<Yarn>", "{}"),
     "Option<RopeScaling>": ("Option<RopeScaling>", "{}"),

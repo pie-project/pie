@@ -914,6 +914,24 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
+            Gather::SegmentPool { x, csr, pooling, y } => {
+                if self.try_gather_primitive(
+                    "gather.segment_pool",
+                    vec![Some(*x), Some(*csr)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(pooling.code())],
+                    crate::plugins::PrimitiveMeta {
+                        unwindowed: true,
+                        ..Default::default()
+                    },
+                )? {
+                    return Ok(());
+                }
+                // (ROCm ships no `gather.segment_pool` kernel)
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "gather.segment_pool",
+                })
+            }
             Gather::MergeRows { x, side, y } => {
                 if self.try_gather_primitive(
                     "gather.merge_rows",

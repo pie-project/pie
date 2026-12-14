@@ -1,7 +1,7 @@
 //! What the wafer does not run, refused by name at load or submit: one table, so nothing it
 //! cannot serve is silently dropped.
 
-use poem_ir::{BankKind, Dtype, Trace};
+use poem_ir::{BankKind, Dtype, Gather, Operands, Operation, Trace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -17,6 +17,8 @@ pub enum Refusal {
     },
     /// A weight encoding no tile unpacks.
     Encoding { param: String, dtype: Dtype },
+    /// An op no tile runs.
+    Op(&'static str),
 }
 
 impl std::fmt::Display for Refusal {
@@ -38,6 +40,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Encoding { param, dtype } => {
                 write!(f, "cerebras unpacks no {dtype:?} weights: {param}")
             }
+            Refusal::Op(op) => write!(f, "cerebras runs no `{op}`"),
         }
     }
 }
@@ -83,6 +86,15 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
         .find(|b| matches!(b.kind, BankKind::Experts))
     {
         return Err(Refusal::StreamedBank(bank.name.clone()));
+    }
+    // (a lane's rows pooled to one: no tile does it, and an alias of another row would read the
+    // wrong one)
+    if let Some(node) = trace
+        .nodes
+        .iter()
+        .find(|n| matches!(n.op, Operation::Gather(Gather::SegmentPool { .. })))
+    {
+        return Err(Refusal::Op(node.op.name()));
     }
     match trace
         .params

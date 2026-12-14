@@ -105,6 +105,18 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
+    /// One row a lane of `x`'s rows, the segments `csr` (`[lanes + 1]`)
+    /// bounds: its first, its last, or the f32 mean of them all, as
+    /// `pooling` says; `[lanes, x.width]` f32, zeros for a lane of no rows.
+    SegmentPool {
+        #[input]
+        x: ValueId,
+        #[input(I32)]
+        csr: ValueId,
+        pooling: Pooling,
+        #[output]
+        y: ValueId,
+    },
     /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
     /// Folds into `SynthRegion` when aligned; emits `CompileReport::MaterializedView` otherwise.
     Slice {
@@ -232,6 +244,29 @@ pub enum Gather {
 pub enum PixelOrder {
     Chw,
     Hwc,
+}
+
+/// The row [`Gather::SegmentPool`] makes of a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Pooling {
+    /// Its first row (a `[CLS]` token's).
+    First,
+    /// Its last row.
+    Last,
+    /// The mean of its rows.
+    Mean,
+}
+
+impl Pooling {
+    /// The kernels' code for it: 0 first, 1 last, 2 mean.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Pooling::First => 0,
+            Pooling::Last => 1,
+            Pooling::Mean => 2,
+        }
+    }
 }
 
 /// Which taps [`Gather::GridTaps`] takes into a position table.

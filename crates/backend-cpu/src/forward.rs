@@ -31,8 +31,9 @@ use std::sync::Arc;
 
 use engine::placement::Placement;
 use poem_ir::{
-    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
-    Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty, ValueId,
+    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
+    Operands, Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
+    ValueId,
 };
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
@@ -867,6 +868,19 @@ impl Forward {
                     } else {
                         Vec::new()
                     },
+                },
+                // one lane: its rows in order, packed whole where it is selected
+                Def::Input(RuntimeInput::RowPermutation { .. }) => Held::Ints {
+                    rows: n,
+                    width: 1,
+                    v: (0..n as i32).collect(),
+                },
+                Def::Input(RuntimeInput::Geometry {
+                    kind: GeomKind::LaneIndptr { select },
+                }) => Held::Ints {
+                    rows: 2,
+                    width: 1,
+                    v: vec![0, if select.holds(word) { n as i32 } else { 0 }],
                 },
                 Def::Input(RuntimeInput::Mask | RuntimeInput::Geometry { .. }) | Def::Cache(_) => {
                     Held::Opaque

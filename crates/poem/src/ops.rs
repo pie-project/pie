@@ -2,7 +2,8 @@ use crate::declare::{AdapterWeight, Weight};
 use crate::record::{Recorder, Value};
 use poem_ir::{
     ActQuant, Attn, Collective, ConvOut, Dim, Dtype, Elemwise, Gather, IndexScore, Linear,
-    MropeForm, PixelOrder, RaggedMask, RopeForm, Sampling, Ssm, StructKind, TapKind, Ty, ValueId,
+    MropeForm, PixelOrder, Pooling, RaggedMask, RopeForm, Sampling, Ssm, StructKind, TapKind, Ty,
+    ValueId,
 };
 
 pub mod attn;

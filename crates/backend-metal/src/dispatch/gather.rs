@@ -664,6 +664,11 @@ impl Run<'_> {
             }
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            // No Metal kernel pools a lane's rows yet: refused by name, not
+            // read as some other row.
+            Gather::SegmentPool { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Gather::PackRows { x, perm, y } => {
                 if self.try_gather_primitive(
                     "gather.pack_rows",

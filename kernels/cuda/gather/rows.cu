@@ -398,6 +398,45 @@ __global__ void pool_rows(
 }
 
 
+// One f32 row a lane of `x`'s rows, the segments `csr` bounds: the first
+// (pooling 0), the last (1) or the mean (2); zeros for a lane of none.
+// Block = lane, threads stride the columns.
+template <class T>
+__global__ void segment_pool(
+    const T* __restrict__ x,
+    const int* __restrict__ csr,
+    float* __restrict__ y,
+    int width,
+    int x_rows,
+    int csr_rows,
+    int pooling)
+{
+    const int lane = static_cast<int>(blockIdx.x);
+    float* o = y + static_cast<long long>(lane) * width;
+    int lo = 0;
+    int hi = 0;
+    if (lane + 1 < csr_rows) {
+        lo = min(max(csr[lane], 0), x_rows);
+        hi = min(max(csr[lane + 1], 0), x_rows);
+    }
+    for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
+        float v = 0.f;
+        if (hi > lo) {
+            if (pooling == 0) {
+                v = Elem<T>::to_f32(x[static_cast<long long>(lo) * width + c]);
+            } else if (pooling == 1) {
+                v = Elem<T>::to_f32(x[static_cast<long long>(hi - 1) * width + c]);
+            } else {
+                for (int r = lo; r < hi; ++r) {
+                    v += Elem<T>::to_f32(x[static_cast<long long>(r) * width + c]);
+                }
+                v /= static_cast<float>(hi - lo);
+            }
+        }
+        o[c] = v;
+    }
+}
+
 template <class T>
 __global__ void merge_rows(
     const T* __restrict__ x,

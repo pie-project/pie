@@ -642,6 +642,11 @@ impl<B: GpuApi> Run<'_, B> {
 
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            // No Slang kernel pools a lane's rows yet: refused by name, not
+            // read as some other row.
+            Gather::SegmentPool { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
 
             Gather::PackRows { x, perm, y } => {
                 if self.try_gather_primitive(

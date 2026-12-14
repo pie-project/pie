@@ -406,6 +406,11 @@ impl Run<'_> {
             Gather::SplitQkvPadded { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
+            // No lowering pools a lane's rows yet: refused by name, not read
+            // as some other row.
+            Gather::SegmentPool { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Gather::GridTaps {
                 positions,
                 grids,

@@ -1741,6 +1741,22 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
+        name: "segment_pool",
+        params: &["x", "csr", "pooling"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let csr: Value = a.next()?;
+            let pooling: Pooling = a.next()?;
+            result(
+                heap,
+                dsl("gather.segment_pool", || {
+                    ops::gather::segment_pool(&x, &csr, pooling)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
         name: "pool_rows",
         params: &["x", "side"],
         call: |a, heap| {

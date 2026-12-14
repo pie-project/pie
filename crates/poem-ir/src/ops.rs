@@ -21,7 +21,7 @@ pub use elemwise::{
     RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
 };
 pub use extern_op::{Extern, ExternOp};
-pub use gather::{Gather, PixelOrder, TapKind};
+pub use gather::{Gather, PixelOrder, Pooling, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteScore};
 pub use sampling::Sampling;
 pub use ssm::{ConvOut, Ssm};

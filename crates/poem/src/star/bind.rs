@@ -30,8 +30,8 @@ pub(crate) mod spelled {
     pub(crate) use crate::ops::conv::ConvShape;
     pub(crate) use crate::ops::elemwise::{RopeScaling, Yarn};
     pub(crate) use crate::{
-        Dtype, IndexScore, Input, MropeForm, PixelOrder, RaggedMask, RopeForm, TapKind, Value,
-        ValueId, VoxelSegment, Weight,
+        Dtype, IndexScore, Input, MropeForm, PixelOrder, Pooling, RaggedMask, RopeForm, TapKind,
+        Value, ValueId, VoxelSegment, Weight,
     };
     pub(crate) use poem_ir::{RouteScore, Turn};
 }
@@ -413,6 +413,17 @@ impl<'v> Arg<'v> for PixelOrder {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         use PixelOrder::*;
         spelled(v, "a pixel order", &[("chw", Chw), ("hwc", Hwc)])
+    }
+}
+
+impl<'v> Arg<'v> for Pooling {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        use Pooling::*;
+        spelled(
+            v,
+            "a pooling",
+            &[("first", First), ("last", Last), ("mean", Mean)],
+        )
     }
 }
 
