@@ -145,9 +145,21 @@ pub fn route(tuning: &Tuning, rows: u32, columns: u32, contraction: u32, f32_out
     }
 }
 
-/// The fire that builds `entry`, or `None` for an MPP tile.
+/// The fire that builds `entry` (a [`route`] result), or `None` for no
+/// dense entry of this file.
 #[must_use]
 pub fn kernel(entry: &str) -> Option<Fire> {
+    if let Some(tile) = entry.strip_prefix("dense_gemm_mpp_m") {
+        // `{bm}_n{bn}_s{simdgroups}`, as `mpp` names its pipeline.
+        let (bm, rest) = tile.split_once("_n")?;
+        let (bn, simdgroups) = rest.split_once("_s")?;
+        let (bm, bn, simdgroups) = (
+            bm.parse::<u32>().ok()?,
+            bn.parse::<u32>().ok()?,
+            simdgroups.parse::<u32>().ok()?,
+        );
+        return Some(mpp_fire(bm, bn, simdgroups));
+    }
     [
         TILE_ENTRY,
         NARROW_ENTRY,
@@ -337,6 +349,18 @@ fn mpp_fit(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> Option
     (rows > 1 && tuning.dense(rows, columns, contraction) == Dense::Mpp).then_some((MPP_M, bn))
 }
 
+/// The tensor-op tile's pipeline for a `bm` x `bn` tile over `simdgroups`
+/// simdgroups: what [`mpp`] fires and a load's walk builds.
+fn mpp_fire(bm: u32, bn: u32, simdgroups: u32) -> Fire {
+    let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "dense_gemm_mpp_m{bm}_n{bn}_s{simdgroups}"
+    ));
+    let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "PIE_DENSE_MPP_POINT(\"{entry}\",{bm},{bn},{simdgroups})"
+    ));
+    Fire::at(MPP_FILE, entry).stamp(stamp)
+}
+
 fn mpp(
     ctx: &Ctx<'_>,
     op: &'static str,
@@ -345,14 +369,8 @@ fn mpp(
     (bm, bn): (u32, u32),
 ) -> Result<(), Error> {
     let simdgroups = 4;
-    let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
-        "dense_gemm_mpp_m{bm}_n{bn}_s{simdgroups}"
-    ));
-    let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
-        "PIE_DENSE_MPP_POINT(\"{entry}\",{bm},{bn},{simdgroups})"
-    ));
     ctx.fire(
-        Fire::at(MPP_FILE, entry).stamp(stamp).apply(Grid::of(
+        mpp_fire(bm, bn, simdgroups).apply(Grid::of(
             [32 * simdgroups * (columns / bn), rows.div_ceil(bm), 1],
             [32 * simdgroups, 1, 1],
         )),
@@ -429,7 +447,7 @@ fn vector_grid(op: &'static str, rows: u32, columns: u32) -> Result<Grid, Error>
 
 #[cfg(test)]
 mod walk_tests {
-    use super::{route, row_bands};
+    use super::{kernel, route, row_bands};
     use crate::kernels_metal::Tuning;
 
     /// Today's default and a measured-looking `kernel.dense` whose picks
@@ -493,6 +511,28 @@ mod walk_tests {
                                 tuning.tensor_ops()
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every kernel a row count routes to names a fire that builds it: the
+    /// image fires' shapes are built by row count through [`kernel`], and a
+    /// tensor-op tile it could not name was left unbuilt, refusing the load
+    /// (Qwen3-VL's 1152-wide tower once its head no longer set the ladder).
+    #[test]
+    fn every_routed_kernel_names_a_fire_that_builds_it() {
+        let shapes = [(1152u32, 1152u32), (1152, 4304), (4096, 4096), (512, 192)];
+        for tuning in tunings() {
+            for &(k, n) in &shapes {
+                for f32_out in [false, true] {
+                    for rows in 1..=600 {
+                        let entry = route(&tuning, rows, n, k, f32_out);
+                        let fire = kernel(&entry).unwrap_or_else(|| {
+                            panic!("rows {rows} at K={k} N={n} route to {entry}, which names no fire")
+                        });
+                        assert_eq!(fire.entrypoint, entry);
                     }
                 }
             }
