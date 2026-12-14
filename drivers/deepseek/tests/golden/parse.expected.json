@@ -1,0 +1,2453 @@
+[
+  {
+    "name": "plain",
+    "tokens": [
+      51119,
+      344,
+      270,
+      6102,
+      294,
+      8760,
+      16
+    ],
+    "per_token": [
+      {
+        "token": 51119,
+        "bytes": "5061726973",
+        "events": [
+          {
+            "text": "Paris"
+          }
+        ]
+      },
+      {
+        "token": 344,
+        "bytes": "206973",
+        "events": [
+          {
+            "text": " is"
+          }
+        ]
+      },
+      {
+        "token": 270,
+        "bytes": "20746865",
+        "events": [
+          {
+            "text": " the"
+          }
+        ]
+      },
+      {
+        "token": 6102,
+        "bytes": "206361706974616c",
+        "events": [
+          {
+            "text": " capital"
+          }
+        ]
+      },
+      {
+        "token": 294,
+        "bytes": "206f66",
+        "events": [
+          {
+            "text": " of"
+          }
+        ]
+      },
+      {
+        "token": 8760,
+        "bytes": "204672616e6365",
+        "events": [
+          {
+            "text": " France"
+          }
+        ]
+      },
+      {
+        "token": 16,
+        "bytes": "2e",
+        "events": [
+          {
+            "text": "."
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "",
+    "tool_calls": []
+  },
+  {
+    "name": "think_then_answer",
+    "tokens": [
+      128798,
+      201,
+      671,
+      3967,
+      20407,
+      260,
+      6102,
+      339,
+      2107,
+      344,
+      11111,
+      603,
+      128799,
+      271,
+      51119,
+      16
+    ],
+    "per_token": [
+      {
+        "token": 128798,
+        "bytes": "3c7468696e6b3e",
+        "events": [
+          {
+            "text": "<think>"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": []
+      },
+      {
+        "token": 671,
+        "bytes": "546865",
+        "events": [
+          {
+            "reasoning": "The"
+          }
+        ]
+      },
+      {
+        "token": 3967,
+        "bytes": "2075736572",
+        "events": [
+          {
+            "reasoning": " user"
+          }
+        ]
+      },
+      {
+        "token": 20407,
+        "bytes": "2061736b73",
+        "events": [
+          {
+            "reasoning": " asks"
+          }
+        ]
+      },
+      {
+        "token": 260,
+        "bytes": "2061",
+        "events": [
+          {
+            "reasoning": " a"
+          }
+        ]
+      },
+      {
+        "token": 6102,
+        "bytes": "206361706974616c",
+        "events": [
+          {
+            "reasoning": " capital"
+          }
+        ]
+      },
+      {
+        "token": 339,
+        "bytes": "2e0a0a",
+        "events": [
+          {
+            "reasoning": "."
+          }
+        ]
+      },
+      {
+        "token": 2107,
+        "bytes": "4974",
+        "events": [
+          {
+            "reasoning": "\n\nIt"
+          }
+        ]
+      },
+      {
+        "token": 344,
+        "bytes": "206973",
+        "events": [
+          {
+            "reasoning": " is"
+          }
+        ]
+      },
+      {
+        "token": 11111,
+        "bytes": "205061726973",
+        "events": [
+          {
+            "reasoning": " Paris"
+          }
+        ]
+      },
+      {
+        "token": 603,
+        "bytes": "2e0a",
+        "events": [
+          {
+            "reasoning": "."
+          }
+        ]
+      },
+      {
+        "token": 128799,
+        "bytes": "3c2f7468696e6b3e",
+        "events": [
+          "reasoning_end"
+        ]
+      },
+      {
+        "token": 271,
+        "bytes": "0a0a",
+        "events": []
+      },
+      {
+        "token": 51119,
+        "bytes": "5061726973",
+        "events": [
+          {
+            "text": "Paris"
+          }
+        ]
+      },
+      {
+        "token": 16,
+        "bytes": "2e",
+        "events": [
+          {
+            "text": "."
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "The user asks a capital.\n\nIt is Paris.",
+    "tool_calls": []
+  },
+  {
+    "name": "one_call",
+    "tokens": [
+      128806,
+      128808,
+      8701,
+      128814,
+      1133,
+      65,
+      50219,
+      201,
+      9854,
+      14479,
+      201,
+      24313,
+      37399,
+      3362,
+      582,
+      51119,
+      60676,
+      9854,
+      128809,
+      128807
+    ],
+    "per_token": [
+      {
+        "token": 128806,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 1133,
+        "bytes": "676574",
+        "events": [
+          {
+            "text": "get"
+          }
+        ]
+      },
+      {
+        "token": 65,
+        "bytes": "5f",
+        "events": [
+          {
+            "text": "_"
+          }
+        ]
+      },
+      {
+        "token": 50219,
+        "bytes": "77656174686572",
+        "events": [
+          {
+            "text": "weather"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 14479,
+        "bytes": "6a736f6e",
+        "events": [
+          {
+            "text": "json"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 24313,
+        "bytes": "7b22",
+        "events": [
+          {
+            "text": "{\""
+          }
+        ]
+      },
+      {
+        "token": 37399,
+        "bytes": "63697479",
+        "events": [
+          {
+            "text": "city"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 51119,
+        "bytes": "5061726973",
+        "events": [
+          {
+            "text": "Paris"
+          }
+        ]
+      },
+      {
+        "token": 60676,
+        "bytes": "227d0a",
+        "events": [
+          {
+            "text": "\"}\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 128809,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681656e64efbd9c3e",
+        "events": [
+          {
+            "tool_call": {
+              "id": "call_SHORTID00000_0",
+              "name": "get_weather",
+              "arguments": "{\"city\": \"Paris\"}"
+            }
+          }
+        ]
+      },
+      {
+        "token": 128807,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681656e64efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁end｜>"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "",
+    "tool_calls": [
+      {
+        "id": "call_SHORTID00000_0",
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+      }
+    ]
+  },
+  {
+    "name": "two_calls",
+    "tokens": [
+      128806,
+      128808,
+      8701,
+      128814,
+      1133,
+      65,
+      50219,
+      201,
+      9854,
+      14479,
+      201,
+      24313,
+      37399,
+      3362,
+      582,
+      24743,
+      4979,
+      1760,
+      582,
+      15165,
+      3362,
+      582,
+      69,
+      60676,
+      9854,
+      128809,
+      128808,
+      8701,
+      128814,
+      1133,
+      20035,
+      201,
+      9854,
+      14479,
+      201,
+      24313,
+      37399,
+      3362,
+      582,
+      24743,
+      4979,
+      60676,
+      9854,
+      128809,
+      128807
+    ],
+    "per_token": [
+      {
+        "token": 128806,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 1133,
+        "bytes": "676574",
+        "events": [
+          {
+            "text": "get"
+          }
+        ]
+      },
+      {
+        "token": 65,
+        "bytes": "5f",
+        "events": [
+          {
+            "text": "_"
+          }
+        ]
+      },
+      {
+        "token": 50219,
+        "bytes": "77656174686572",
+        "events": [
+          {
+            "text": "weather"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 14479,
+        "bytes": "6a736f6e",
+        "events": [
+          {
+            "text": "json"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 24313,
+        "bytes": "7b22",
+        "events": [
+          {
+            "text": "{\""
+          }
+        ]
+      },
+      {
+        "token": 37399,
+        "bytes": "63697479",
+        "events": [
+          {
+            "text": "city"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 24743,
+        "bytes": "4f73",
+        "events": [
+          {
+            "text": "Os"
+          }
+        ]
+      },
+      {
+        "token": 4979,
+        "bytes": "6c6f",
+        "events": [
+          {
+            "text": "lo"
+          }
+        ]
+      },
+      {
+        "token": 1760,
+        "bytes": "222c",
+        "events": [
+          {
+            "text": "\","
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 15165,
+        "bytes": "756e6974",
+        "events": [
+          {
+            "text": "unit"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 69,
+        "bytes": "63",
+        "events": [
+          {
+            "text": "c"
+          }
+        ]
+      },
+      {
+        "token": 60676,
+        "bytes": "227d0a",
+        "events": [
+          {
+            "text": "\"}\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 128809,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681656e64efbd9c3e",
+        "events": [
+          {
+            "tool_call": {
+              "id": "call_SHORTID00000_0",
+              "name": "get_weather",
+              "arguments": "{\"city\": \"Oslo\", \"unit\": \"c\"}"
+            }
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 1133,
+        "bytes": "676574",
+        "events": [
+          {
+            "text": "get"
+          }
+        ]
+      },
+      {
+        "token": 20035,
+        "bytes": "5f74696d65",
+        "events": [
+          {
+            "text": "_time"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 14479,
+        "bytes": "6a736f6e",
+        "events": [
+          {
+            "text": "json"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 24313,
+        "bytes": "7b22",
+        "events": [
+          {
+            "text": "{\""
+          }
+        ]
+      },
+      {
+        "token": 37399,
+        "bytes": "63697479",
+        "events": [
+          {
+            "text": "city"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 24743,
+        "bytes": "4f73",
+        "events": [
+          {
+            "text": "Os"
+          }
+        ]
+      },
+      {
+        "token": 4979,
+        "bytes": "6c6f",
+        "events": [
+          {
+            "text": "lo"
+          }
+        ]
+      },
+      {
+        "token": 60676,
+        "bytes": "227d0a",
+        "events": [
+          {
+            "text": "\"}\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 128809,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681656e64efbd9c3e",
+        "events": [
+          {
+            "tool_call": {
+              "id": "call_SHORTID00000_1",
+              "name": "get_time",
+              "arguments": "{\"city\": \"Oslo\"}"
+            }
+          }
+        ]
+      },
+      {
+        "token": 128807,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681656e64efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁end｜>"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "",
+    "tool_calls": [
+      {
+        "id": "call_SHORTID00000_0",
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"unit\": \"c\"}"
+      },
+      {
+        "id": "call_SHORTID00000_1",
+        "name": "get_time",
+        "arguments": "{\"city\": \"Oslo\"}"
+      }
+    ]
+  },
+  {
+    "name": "think_then_call",
+    "tokens": [
+      128798,
+      201,
+      50249,
+      270,
+      9670,
+      4105,
+      603,
+      128799,
+      271,
+      128806,
+      128808,
+      8701,
+      128814,
+      1133,
+      65,
+      50219,
+      201,
+      9854,
+      14479,
+      201,
+      24313,
+      37399,
+      3362,
+      582,
+      98455,
+      60676,
+      9854,
+      128809,
+      128807
+    ],
+    "per_token": [
+      {
+        "token": 128798,
+        "bytes": "3c7468696e6b3e",
+        "events": [
+          {
+            "text": "<think>"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": []
+      },
+      {
+        "token": 50249,
+        "bytes": "4e656564",
+        "events": [
+          {
+            "reasoning": "Need"
+          }
+        ]
+      },
+      {
+        "token": 270,
+        "bytes": "20746865",
+        "events": [
+          {
+            "reasoning": " the"
+          }
+        ]
+      },
+      {
+        "token": 9670,
+        "bytes": "2077656174686572",
+        "events": [
+          {
+            "reasoning": " weather"
+          }
+        ]
+      },
+      {
+        "token": 4105,
+        "bytes": "20746f6f6c",
+        "events": [
+          {
+            "reasoning": " tool"
+          }
+        ]
+      },
+      {
+        "token": 603,
+        "bytes": "2e0a",
+        "events": [
+          {
+            "reasoning": "."
+          }
+        ]
+      },
+      {
+        "token": 128799,
+        "bytes": "3c2f7468696e6b3e",
+        "events": [
+          "reasoning_end"
+        ]
+      },
+      {
+        "token": 271,
+        "bytes": "0a0a",
+        "events": []
+      },
+      {
+        "token": 128806,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 1133,
+        "bytes": "676574",
+        "events": [
+          {
+            "text": "get"
+          }
+        ]
+      },
+      {
+        "token": 65,
+        "bytes": "5f",
+        "events": [
+          {
+            "text": "_"
+          }
+        ]
+      },
+      {
+        "token": 50219,
+        "bytes": "77656174686572",
+        "events": [
+          {
+            "text": "weather"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 14479,
+        "bytes": "6a736f6e",
+        "events": [
+          {
+            "text": "json"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 24313,
+        "bytes": "7b22",
+        "events": [
+          {
+            "text": "{\""
+          }
+        ]
+      },
+      {
+        "token": 37399,
+        "bytes": "63697479",
+        "events": [
+          {
+            "text": "city"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 98455,
+        "bytes": "526f6d65",
+        "events": [
+          {
+            "text": "Rome"
+          }
+        ]
+      },
+      {
+        "token": 60676,
+        "bytes": "227d0a",
+        "events": [
+          {
+            "text": "\"}\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 128809,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681656e64efbd9c3e",
+        "events": [
+          {
+            "tool_call": {
+              "id": "call_SHORTID00000_0",
+              "name": "get_weather",
+              "arguments": "{\"city\": \"Rome\"}"
+            }
+          }
+        ]
+      },
+      {
+        "token": 128807,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681656e64efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁end｜>"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "Need the weather tool.",
+    "tool_calls": [
+      {
+        "id": "call_SHORTID00000_0",
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+      }
+    ]
+  },
+  {
+    "name": "text_then_call",
+    "tokens": [
+      5718,
+      678,
+      4085,
+      339,
+      128806,
+      128808,
+      8701,
+      128814,
+      1133,
+      20035,
+      201,
+      9854,
+      14479,
+      201,
+      24313,
+      37399,
+      3362,
+      582,
+      106239,
+      60676,
+      9854,
+      128809,
+      128807
+    ],
+    "per_token": [
+      {
+        "token": 5718,
+        "bytes": "4c6574",
+        "events": [
+          {
+            "text": "Let"
+          }
+        ]
+      },
+      {
+        "token": 678,
+        "bytes": "206d65",
+        "events": [
+          {
+            "text": " me"
+          }
+        ]
+      },
+      {
+        "token": 4085,
+        "bytes": "20636865636b",
+        "events": [
+          {
+            "text": " check"
+          }
+        ]
+      },
+      {
+        "token": 339,
+        "bytes": "2e0a0a",
+        "events": [
+          {
+            "text": ".\n\n"
+          }
+        ]
+      },
+      {
+        "token": 128806,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 1133,
+        "bytes": "676574",
+        "events": [
+          {
+            "text": "get"
+          }
+        ]
+      },
+      {
+        "token": 20035,
+        "bytes": "5f74696d65",
+        "events": [
+          {
+            "text": "_time"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 14479,
+        "bytes": "6a736f6e",
+        "events": [
+          {
+            "text": "json"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 24313,
+        "bytes": "7b22",
+        "events": [
+          {
+            "text": "{\""
+          }
+        ]
+      },
+      {
+        "token": 37399,
+        "bytes": "63697479",
+        "events": [
+          {
+            "text": "city"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 106239,
+        "bytes": "546f6b796f",
+        "events": [
+          {
+            "text": "Tokyo"
+          }
+        ]
+      },
+      {
+        "token": 60676,
+        "bytes": "227d0a",
+        "events": [
+          {
+            "text": "\"}\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 128809,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681656e64efbd9c3e",
+        "events": [
+          {
+            "tool_call": {
+              "id": "call_SHORTID00000_0",
+              "name": "get_time",
+              "arguments": "{\"city\": \"Tokyo\"}"
+            }
+          }
+        ]
+      },
+      {
+        "token": 128807,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681656e64efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁end｜>"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "",
+    "tool_calls": [
+      {
+        "id": "call_SHORTID00000_0",
+        "name": "get_time",
+        "arguments": "{\"city\": \"Tokyo\"}"
+      }
+    ]
+  },
+  {
+    "name": "cut_mid_call",
+    "tokens": [
+      128806,
+      128808,
+      8701,
+      128814,
+      73
+    ],
+    "per_token": [
+      {
+        "token": 128806,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 73,
+        "bytes": "67",
+        "events": [
+          {
+            "text": "g"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "",
+    "tool_calls": []
+  },
+  {
+    "name": "call_without_tools",
+    "tokens": [
+      128806,
+      128808,
+      8701,
+      128814,
+      1133,
+      65,
+      50219,
+      201,
+      9854,
+      14479,
+      201,
+      24313,
+      37399,
+      3362,
+      582,
+      51119,
+      60676,
+      9854,
+      128809,
+      128807
+    ],
+    "per_token": [
+      {
+        "token": 128806,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 1133,
+        "bytes": "676574",
+        "events": [
+          {
+            "text": "get"
+          }
+        ]
+      },
+      {
+        "token": 65,
+        "bytes": "5f",
+        "events": [
+          {
+            "text": "_"
+          }
+        ]
+      },
+      {
+        "token": 50219,
+        "bytes": "77656174686572",
+        "events": [
+          {
+            "text": "weather"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 14479,
+        "bytes": "6a736f6e",
+        "events": [
+          {
+            "text": "json"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 24313,
+        "bytes": "7b22",
+        "events": [
+          {
+            "text": "{\""
+          }
+        ]
+      },
+      {
+        "token": 37399,
+        "bytes": "63697479",
+        "events": [
+          {
+            "text": "city"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 51119,
+        "bytes": "5061726973",
+        "events": [
+          {
+            "text": "Paris"
+          }
+        ]
+      },
+      {
+        "token": 60676,
+        "bytes": "227d0a",
+        "events": [
+          {
+            "text": "\"}\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 128809,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681656e64efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁end｜>"
+          }
+        ]
+      },
+      {
+        "token": 128807,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681656e64efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁end｜>"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "",
+    "tool_calls": []
+  },
+  {
+    "name": "nested_json",
+    "tokens": [
+      128806,
+      128808,
+      8701,
+      128814,
+      1133,
+      65,
+      50219,
+      201,
+      9854,
+      14479,
+      201,
+      24313,
+      37399,
+      3362,
+      582,
+      51119,
+      1760,
+      582,
+      476,
+      1648,
+      3362,
+      28612,
+      28026,
+      3362,
+      764,
+      19,
+      14,
+      223,
+      20,
+      3031,
+      582,
+      9595,
+      3362,
+      582,
+      67,
+      36952,
+      403,
+      12284,
+      28609,
+      2004,
+      4,
+      30316,
+      9854,
+      128809,
+      128807
+    ],
+    "per_token": [
+      {
+        "token": 128806,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 128808,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681626567696eefbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁call▁begin｜>"
+          }
+        ]
+      },
+      {
+        "token": 8701,
+        "bytes": "66756e6374696f6e",
+        "events": [
+          {
+            "text": "function"
+          }
+        ]
+      },
+      {
+        "token": 128814,
+        "bytes": "3cefbd9c746f6f6ce29681736570efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁sep｜>"
+          }
+        ]
+      },
+      {
+        "token": 1133,
+        "bytes": "676574",
+        "events": [
+          {
+            "text": "get"
+          }
+        ]
+      },
+      {
+        "token": 65,
+        "bytes": "5f",
+        "events": [
+          {
+            "text": "_"
+          }
+        ]
+      },
+      {
+        "token": 50219,
+        "bytes": "77656174686572",
+        "events": [
+          {
+            "text": "weather"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 14479,
+        "bytes": "6a736f6e",
+        "events": [
+          {
+            "text": "json"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": [
+          {
+            "text": "\n"
+          }
+        ]
+      },
+      {
+        "token": 24313,
+        "bytes": "7b22",
+        "events": [
+          {
+            "text": "{\""
+          }
+        ]
+      },
+      {
+        "token": 37399,
+        "bytes": "63697479",
+        "events": [
+          {
+            "text": "city"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 51119,
+        "bytes": "5061726973",
+        "events": [
+          {
+            "text": "Paris"
+          }
+        ]
+      },
+      {
+        "token": 1760,
+        "bytes": "222c",
+        "events": [
+          {
+            "text": "\","
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 476,
+        "bytes": "6f70",
+        "events": [
+          {
+            "text": "op"
+          }
+        ]
+      },
+      {
+        "token": 1648,
+        "bytes": "7473",
+        "events": [
+          {
+            "text": "ts"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 28612,
+        "bytes": "207b22",
+        "events": [
+          {
+            "text": " {\""
+          }
+        ]
+      },
+      {
+        "token": 28026,
+        "bytes": "64617973",
+        "events": [
+          {
+            "text": "days"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 764,
+        "bytes": "205b",
+        "events": [
+          {
+            "text": " ["
+          }
+        ]
+      },
+      {
+        "token": 19,
+        "bytes": "31",
+        "events": [
+          {
+            "text": "1"
+          }
+        ]
+      },
+      {
+        "token": 14,
+        "bytes": "2c",
+        "events": [
+          {
+            "text": ","
+          }
+        ]
+      },
+      {
+        "token": 223,
+        "bytes": "20",
+        "events": [
+          {
+            "text": " "
+          }
+        ]
+      },
+      {
+        "token": 20,
+        "bytes": "32",
+        "events": [
+          {
+            "text": "2"
+          }
+        ]
+      },
+      {
+        "token": 3031,
+        "bytes": "5d2c",
+        "events": [
+          {
+            "text": "],"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 9595,
+        "bytes": "6e6f7465",
+        "events": [
+          {
+            "text": "note"
+          }
+        ]
+      },
+      {
+        "token": 3362,
+        "bytes": "223a",
+        "events": [
+          {
+            "text": "\":"
+          }
+        ]
+      },
+      {
+        "token": 582,
+        "bytes": "2022",
+        "events": [
+          {
+            "text": " \""
+          }
+        ]
+      },
+      {
+        "token": 67,
+        "bytes": "61",
+        "events": [
+          {
+            "text": "a"
+          }
+        ]
+      },
+      {
+        "token": 36952,
+        "bytes": "205c22",
+        "events": [
+          {
+            "text": " \\\""
+          }
+        ]
+      },
+      {
+        "token": 403,
+        "bytes": "7175",
+        "events": [
+          {
+            "text": "qu"
+          }
+        ]
+      },
+      {
+        "token": 12284,
+        "bytes": "6f746564",
+        "events": [
+          {
+            "text": "oted"
+          }
+        ]
+      },
+      {
+        "token": 28609,
+        "bytes": "5c22",
+        "events": [
+          {
+            "text": "\\\""
+          }
+        ]
+      },
+      {
+        "token": 2004,
+        "bytes": "20776f7264",
+        "events": [
+          {
+            "text": " word"
+          }
+        ]
+      },
+      {
+        "token": 4,
+        "bytes": "22",
+        "events": [
+          {
+            "text": "\""
+          }
+        ]
+      },
+      {
+        "token": 30316,
+        "bytes": "7d7d0a",
+        "events": [
+          {
+            "text": "}}\n"
+          }
+        ]
+      },
+      {
+        "token": 9854,
+        "bytes": "606060",
+        "events": [
+          {
+            "text": "```"
+          }
+        ]
+      },
+      {
+        "token": 128809,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6ce29681656e64efbd9c3e",
+        "events": [
+          {
+            "tool_call": {
+              "id": "call_SHORTID00000_0",
+              "name": "get_weather",
+              "arguments": "{\"city\": \"Paris\", \"opts\": {\"days\": [1, 2], \"note\": \"a \\\"quoted\\\" word\"}}"
+            }
+          }
+        ]
+      },
+      {
+        "token": 128807,
+        "bytes": "3cefbd9c746f6f6ce2968163616c6c73e29681656e64efbd9c3e",
+        "events": [
+          {
+            "text": "<｜tool▁calls▁end｜>"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "",
+    "tool_calls": [
+      {
+        "id": "call_SHORTID00000_0",
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\", \"opts\": {\"days\": [1, 2], \"note\": \"a \\\"quoted\\\" word\"}}"
+      }
+    ]
+  },
+  {
+    "name": "unicode",
+    "tokens": [
+      128798,
+      201,
+      23818,
+      32318,
+      20831,
+      1248,
+      112838,
+      245,
+      201,
+      128799,
+      271,
+      92548,
+      28,
+      39335,
+      8221,
+      77579,
+      107,
+      43754,
+      118
+    ],
+    "per_token": [
+      {
+        "token": 128798,
+        "bytes": "3c7468696e6b3e",
+        "events": [
+          {
+            "text": "<think>"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": []
+      },
+      {
+        "token": 23818,
+        "bytes": "ec839d",
+        "events": [
+          {
+            "reasoning": "생"
+          }
+        ]
+      },
+      {
+        "token": 32318,
+        "bytes": "eab081",
+        "events": [
+          {
+            "reasoning": "각"
+          }
+        ]
+      },
+      {
+        "token": 20831,
+        "bytes": "20eca491",
+        "events": [
+          {
+            "reasoning": " 중"
+          }
+        ]
+      },
+      {
+        "token": 1248,
+        "bytes": "e280a6",
+        "events": [
+          {
+            "reasoning": "…"
+          }
+        ]
+      },
+      {
+        "token": 112838,
+        "bytes": "20f09fa4",
+        "events": []
+      },
+      {
+        "token": 245,
+        "bytes": "94",
+        "events": [
+          {
+            "reasoning": " 🤔"
+          }
+        ]
+      },
+      {
+        "token": 201,
+        "bytes": "0a",
+        "events": []
+      },
+      {
+        "token": 128799,
+        "bytes": "3c2f7468696e6b3e",
+        "events": [
+          "reasoning_end"
+        ]
+      },
+      {
+        "token": 271,
+        "bytes": "0a0a",
+        "events": []
+      },
+      {
+        "token": 92548,
+        "bytes": "eb8bb5",
+        "events": [
+          {
+            "text": "답"
+          }
+        ]
+      },
+      {
+        "token": 28,
+        "bytes": "3a",
+        "events": [
+          {
+            "text": ":"
+          }
+        ]
+      },
+      {
+        "token": 39335,
+        "bytes": "20ed8c8c",
+        "events": [
+          {
+            "text": " 파"
+          }
+        ]
+      },
+      {
+        "token": 8221,
+        "bytes": "eba6ac",
+        "events": [
+          {
+            "text": "리"
+          }
+        ]
+      },
+      {
+        "token": 77579,
+        "bytes": "20f09f87",
+        "events": [
+          {
+            "text": " "
+          }
+        ]
+      },
+      {
+        "token": 107,
+        "bytes": "ab",
+        "events": [
+          {
+            "text": "🇫"
+          }
+        ]
+      },
+      {
+        "token": 43754,
+        "bytes": "f09f87",
+        "events": [
+          {
+            "text": ""
+          }
+        ]
+      },
+      {
+        "token": 118,
+        "bytes": "b7",
+        "events": [
+          {
+            "text": "🇷"
+          }
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "text": ""
+      }
+    ],
+    "reasoning_text": "생각 중… 🤔",
+    "tool_calls": []
+  }
+]

@@ -1,0 +1,110 @@
+//! The sampled tokens classified into what an API returns
+//! ([`inferlet::demux`]), over DeepSeek's markers: a `<think>` block opened
+//! by `<think>` and a newline, and calls between `<｜tool▁call▁begin｜>` and
+//! `<｜tool▁call▁end｜>`. Each call made is named here, by the response's
+//! short id.
+//!
+//! The content held back where tools can be called is `<tool_call>`, the
+//! generic marker the host's demux held for every template: DeepSeek's own
+//! call markup streams out as content, as it did.
+
+pub use inferlet::demux::Text;
+use inferlet::demux::{self, Protocol};
+use inferlet_wire::{ToolCall, call_id};
+
+use crate::template::{TOOL_CALL_BEGIN, TOOL_CALL_END, parse_call};
+
+const HOLD: &str = "<tool_call>";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A chunk of the model's reasoning.
+    Reasoning(String),
+    /// The reasoning block closed.
+    ReasoningEnd,
+    /// A chunk of content.
+    Text(String),
+    /// A complete tool call.
+    ToolCall(ToolCall),
+}
+
+pub struct Demux {
+    inner: demux::Demux,
+    /// The response's short id and the request's choice, which the
+    /// tool-call ids name.
+    short_id: String,
+    choice: u32,
+    pub reasoning_text: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl Demux {
+    /// `think` is the block's opening tokens and its closing one; `tools`
+    /// whether the request's tools can be called, and `calls` whether the
+    /// model calls any (where it does not, no call is read, but the content
+    /// is held back as the host's demux held it).
+    pub fn new(
+        text: fn() -> Text,
+        think: (Vec<u32>, u32),
+        short_id: String,
+        choice: u32,
+        tools: bool,
+        calls: bool,
+    ) -> Self {
+        let protocol = Protocol {
+            think_open: think.0,
+            think_close: think.1,
+            // The cue opens no block: the model does.
+            starts_inside: false,
+            call_open: TOOL_CALL_BEGIN.into(),
+            call_close: TOOL_CALL_END.into(),
+            parse: if calls { parse_call } else { |_| None },
+            hold: vec![HOLD.into()],
+        };
+        Self {
+            inner: demux::Demux::new(text, protocol, tools),
+            short_id,
+            choice,
+            reasoning_text: String::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// A raw prompt's continuation: every token is text.
+    pub fn verbatim(&mut self) {
+        self.inner.verbatim();
+    }
+
+    /// Classify one token. Stop tokens must not be fed.
+    pub fn feed(&mut self, token: u32) -> Vec<Event> {
+        let events = self.inner.feed(token);
+        self.name(events)
+    }
+
+    /// The stream ended: release held content.
+    pub fn finish(&mut self) -> Vec<Event> {
+        let events = self.inner.finish();
+        self.name(events)
+    }
+
+    fn name(&mut self, events: Vec<demux::Event>) -> Vec<Event> {
+        self.reasoning_text.clone_from(&self.inner.reasoning_text);
+        events
+            .into_iter()
+            .map(|e| match e {
+                demux::Event::Reasoning(s) => Event::Reasoning(s),
+                demux::Event::ReasoningEnd => Event::ReasoningEnd,
+                demux::Event::Text(s) => Event::Text(s),
+                demux::Event::ToolCall { name, arguments } => {
+                    let call = ToolCall {
+                        id: call_id(&self.short_id, self.choice, self.tool_calls.len()),
+                        name,
+                        arguments,
+                    };
+                    self.tool_calls.push(call.clone());
+                    Event::ToolCall(call)
+                }
+            })
+            .collect()
+    }
+}

@@ -1,0 +1,62 @@
+[
+ {
+  "name": "plain",
+  "text": "Paris is the capital of France.",
+  "think": true,
+  "tools": false
+ },
+ {
+  "name": "think_then_answer",
+  "text": "<think>\nThe user asks a capital.\n\nIt is Paris.\n</think>\n\nParis.",
+  "think": true,
+  "tools": false
+ },
+ {
+  "name": "one_call",
+  "text": "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+  "think": true,
+  "tools": true
+ },
+ {
+  "name": "two_calls",
+  "text": "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Oslo\", \"unit\": \"c\"}\n```<｜tool▁call▁end｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_time\n```json\n{\"city\": \"Oslo\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+  "think": true,
+  "tools": true
+ },
+ {
+  "name": "think_then_call",
+  "text": "<think>\nNeed the weather tool.\n</think>\n\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Rome\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+  "think": true,
+  "tools": true
+ },
+ {
+  "name": "text_then_call",
+  "text": "Let me check.\n\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_time\n```json\n{\"city\": \"Tokyo\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+  "think": true,
+  "tools": true
+ },
+ {
+  "name": "cut_mid_call",
+  "text": "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>g",
+  "think": true,
+  "tools": true
+ },
+ {
+  "name": "call_without_tools",
+  "text": "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+  "think": true,
+  "tools": false
+ },
+ {
+  "name": "nested_json",
+  "text": "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\", \"opts\": {\"days\": [1, 2], \"note\": \"a \\\"quoted\\\" word\"}}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+  "think": true,
+  "tools": true
+ },
+ {
+  "name": "unicode",
+  "text": "<think>\n생각 중… 🤔\n</think>\n\n답: 파리 🇫🇷",
+  "think": true,
+  "tools": false
+ }
+]
