@@ -26,7 +26,7 @@ fn masked_arms(trace: &Trace) -> usize {
 }
 
 #[test]
-fn the_masked_axis_is_declared_by_gemma_and_qwen_and_by_nobody_else() {
+fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     const DECLARE: [&str; 22] = [
         "gemma4-",
         "diffusiongemma-",
@@ -58,7 +58,16 @@ fn the_masked_axis_is_declared_by_gemma_and_qwen_and_by_nobody_else() {
     let mut maskless: Vec<String> = Vec::new();
     for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
         let deployment = row.name.as_str();
-        let arms = masked_arms(&row.trace(Platform::Cuda));
+        let trace = row.trace(Platform::Cuda);
+        for node in &trace.nodes {
+            if let Operation::Attn(Attn::Paged { mask, rel, .. }) = &node.op {
+                assert!(
+                    mask.is_none() || rel.is_none(),
+                    "{deployment} declares `attn.masked` on a relative-bias arm CUDA refuses"
+                );
+            }
+        }
+        let arms = masked_arms(&trace);
         if arms > 0 {
             declaring.push((deployment.to_string(), arms));
         } else {
@@ -66,15 +75,6 @@ fn the_masked_axis_is_declared_by_gemma_and_qwen_and_by_nobody_else() {
         }
     }
 
-    assert!(
-        declaring.iter().all(|(deployment, _)| {
-            DECLARE.iter().any(|family| deployment.starts_with(family))
-                || carries_a_head(deployment)
-        }),
-        "a family beyond gemma and qwen declares `attn.masked` from its \
-         own text — not from an overlaid drafter head — and the device gates \
-         in this file were written against gemma: {declaring:?}"
-    );
     assert!(
         !declaring.is_empty(),
         "no deployment declares `attn.masked` at all, and then the axis has no \
