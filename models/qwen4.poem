@@ -922,7 +922,8 @@ def media(c, deploy):
 # n-gram table e4m3 under one scale), or mlx_lm's, with the hyper-connections,
 # the n-gram embedding and the draft head beside the trunk; or mlx_vlm's, the
 # same names but `shards.{i}` n-gram parts and its norms as released, without
-# the `+ 1` mlx_lm folds in.
+# the `+ 1` mlx_lm folds in; or mlx-community's later conversions, which keep
+# transformers' `model.` trunk.
 
 def checkpoints(m):
     c = m.spec
@@ -975,6 +976,20 @@ def checkpoints(m):
             folded = False,
             vlm = True,
         ),
+        # mlx-community's Qwen4-35B-A3B-4bit: transformers' `model.` trunk with
+        # the tower beside it, `ngram_embedding.{i}` parts, norms folded as
+        # mlx_lm folds them, and no draft head.
+        struct(
+            kind = "mlx",
+            trunk = "model.",
+            head = "lm_head.weight",
+            tower = "model.vision_tower.",
+            mlx = True,
+            nvfp4 = False,
+            shard = "{}",
+            folded = True,
+            vlm = False,
+        ),
     ]
 
     def recognizes(layout):
@@ -1007,7 +1022,9 @@ def checkpoints(m):
     def read_tower(reads, t, prefix, channels_last):
         v = lambda s: prefix + s
         flat = flattened(v("patch_embed.proj.weight"), t.patch_embed.w.shape, broadcast = True)
-        if channels_last:
+        # mlx_vlm's convolution is stored channels-last; a release that
+        # stores it already flat keeps transformers' order.
+        if channels_last and len(shape(v("patch_embed.proj.weight"))) > 2:
             per = t.patch_embed.w.shape[1] // channels
             flat = flat.gather(1, [j * channels + ch for ch in range(channels) for j in range(per)])
         reads.read_expr(t.patch_embed.w, flat)
@@ -1084,10 +1101,20 @@ def checkpoints(m):
     def read_mixer(reads, res, norm, site):
         """A hyper-connection's mix-in, and its injection if it has one."""
         reads.read_expr(res.norm.w, norm(site + ".hc_norm.weight"))
-        reads.read(res.down, site + ".input_mix_weight_down.weight")
+        down = site + ".input_mix_weight_down.weight"
+        inject = site + ".block_inject_weight.weight"
+        rows = res.down.shape[0]
         reads.read(res.up, site + ".input_mix_weight_up.weight")
+        if has(inject) or shape(down)[0] == rows:
+            reads.read(res.down, down)
+            if res.inject != None:
+                reads.read(res.inject, inject)
+            return
+        # mlx-community's conversions fold the injection into the mix-in:
+        # its rows follow the low-rank rows in one quantized projection.
+        reads.read_rows(res.down, down, 0, rows)
         if res.inject != None:
-            reads.read(res.inject, site + ".block_inject_weight.weight")
+            reads.read_rows(res.inject, down, rows, res.inject.shape[0])
 
     def read_layer(reads, w, layout, norm, n):
         if w.attn != None:
@@ -1170,6 +1197,12 @@ def checkpoints(m):
         shards = [n("ple_embedding.ngram_embedding.{}.weight".format(layout.shard.format(i))) for i in range(c.ple_split_parts)]
         if layout.nvfp4:
             read_e4m3_table(reads, p.table, shards, n("ple_embedding.ngram_embedding.weight_scale"))
+        elif layout.shard == "{}":
+            # One table a head, each its prime's rows, the model's padding
+            # to a round count left off.
+            heads = (c.ple_ngram - 1) * c.ple_heads_per_ngram
+            tables = [n("ple_embedding.ngram_embedding.{}.weight".format(i)) for i in range(heads)]
+            reads.read_concat_padded(p.table, tables)
         else:
             reads.read_concat(p.table, shards)
         reads.read(p.key_proj, n("key_proj.weight"))
