@@ -640,6 +640,26 @@ kernel(
     ],
 )
 
+# The simdgroups `affine_qmv_split` splits each 4-row stripe's contraction
+# over, or 0 for `affine_qmv_fast`: `qmv::qmv_split` in the backend, which
+# says why. Doubles while the stripes leave the cores short of 12 simdgroups
+# each and the contraction has a 32-pack block for each; a contraction
+# narrower than the plain kernel's block, and any 2-bit bank, takes the
+# split kernel unsplit.
+def _qmv_split(m, n, k, bits, cores):
+    if cores <= 0 or bits <= 0 or m <= 0 or n <= 0:
+        return 0
+    block = 32 * (32 // bits)
+    blocks = (k + block - 1) // block
+    stripes = m * ((n + 3) // 4)
+    split = 1
+    for _ in range(3):
+        if split < 8 and stripes * split < cores * 12 and split * 2 <= blocks:
+            split = split * 2
+    if split > 1 or k < 2 * block or bits == 2:
+        return split
+    return 0
+
 # P6. linear.matmul (dense hc_project / lane_gemm / gemv / gemm + quantized PTQ1_0 & affine QMV fast)
 def _metal_linear_matmul(call, dev):
     m = call.rows("y")
@@ -700,6 +720,24 @@ def _metal_linear_matmul(call, dev):
             return None
         if k % group != 0 or ld < k or ld % group != 0:
             return None
+        split = _qmv_split(m, n, k, bank_bits, call.tuning("gpu_cores", 0))
+        if split > 0:
+            return launch(
+                source = "qmv.metal",
+                entry = "affine_qmv_split_bfloat16_gs_{}_b_{}".format(group, bank_bits),
+                grid = [m, (n + 3) // 4, 1],
+                block = [32, split, 1],
+                args = [
+                    IN("w", offset = False),
+                    IN_AUX("w", 0),
+                    IN_AUX("w", 1),
+                    IN("act"),
+                    OUT("y"),
+                    i32_val(k),
+                    i32_val(n),
+                    i32_val(ld),
+                ],
+            )
         return launch(
             source = "qmv.metal",
             entry = "affine_qmv_fast_bfloat16_gs_{}_b_{}".format(group, bank_bits),

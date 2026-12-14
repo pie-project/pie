@@ -848,6 +848,12 @@ fn build_call_snapshot_from_run(
                 .insert("bank_affine".into(), BoundAttr::Bool(bank.affine()));
             snap.tuning
                 .insert("bank_ld".into(), BoundAttr::U32(bank.ld));
+            // The vector kernels split a contraction by how full its
+            // outputs keep the GPU's cores (`qmv::qmv_split`).
+            if let Some(cores) = run.tuning().cores() {
+                snap.tuning
+                    .insert("gpu_cores".into(), BoundAttr::U32(cores));
+            }
             snap.tuning.insert(
                 "bank_has_mpp".into(),
                 BoundAttr::Bool(bank.mpp_codes.is_some()),
@@ -2311,6 +2317,42 @@ mod tests {
             first_pass(&eval("linear.matmul", &c)).entry,
             "affine_qmv_fast_bfloat16_gs_64_b_4"
         );
+
+        // On a GPU that says its cores, the poem splits as `qmv_split` does.
+        c.tuning.insert("gpu_cores".into(), BoundAttr::U32(40));
+        for (rows, n, k, bits) in [
+            (1, 512, 256, 4),
+            (1, 256, 8192, 4),
+            (1, 1024, 2048, 4),
+            (1, 2048, 4096, 4),
+            (3, 7, 4096, 2),
+            (1, 64, 2048, 8),
+            (1, 4096, 256, 8),
+        ] {
+            set_slot(&mut c, "act", Dtype::Bf16, rows, k);
+            set_slot(&mut c, "y", Dtype::Bf16, rows, n);
+            c.tuning.insert("bank_bits".into(), BoundAttr::U32(bits));
+            c.tuning.insert("bank_ld".into(), BoundAttr::U32(k));
+            let pass = first_pass(&eval("linear.matmul", &c));
+            match crate::kernels_metal::linear::qmv::qmv_split(rows, n, k, bits, 40) {
+                Some(split) => {
+                    assert_eq!(pass.entry, format!("affine_qmv_split_bfloat16_gs_64_b_{bits}"));
+                    assert_eq!(pass.block, [32, split, 1], "{rows}x{n}x{k} b{bits}");
+                    assert_eq!(pass.grid, [rows, n.div_ceil(4), 1]);
+                }
+                None => assert_eq!(pass.entry, format!("affine_qmv_fast_bfloat16_gs_64_b_{bits}")),
+            }
+        }
+        assert_eq!(
+            crate::kernels_metal::linear::qmv::qmv_split(1, 256, 8192, 4, 40),
+            Some(8)
+        );
+        assert_eq!(crate::kernels_metal::linear::qmv::qmv_split(1, 2048, 4096, 4, 40), None);
+        c.tuning.remove("gpu_cores");
+        set_slot(&mut c, "act", Dtype::Bf16, 1, 256);
+        set_slot(&mut c, "y", Dtype::Bf16, 1, 512);
+        c.tuning.insert("bank_bits".into(), BoundAttr::U32(4));
+        c.tuning.insert("bank_ld".into(), BoundAttr::U32(256));
 
         c.tuning
             .insert("bank_codes_dtype".into(), BoundAttr::Str("ptq1_0".into()));
