@@ -15,6 +15,7 @@ mod dino2;
 mod dino3;
 mod siglip2;
 mod vit;
+mod vjepa2;
 
 /// How many of a family's older deployments each gate passed: `gate`
 /// (weight by weight), `gate_by_target` (one dtype as the import's target)

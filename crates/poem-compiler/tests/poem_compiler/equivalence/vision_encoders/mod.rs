@@ -14,6 +14,7 @@ pub mod dino2;
 pub mod dino3;
 pub mod siglip2;
 pub mod vit;
+pub mod vjepa2;
 
 /// The dtype a fixture stores its tensors at: a release's own (these
 /// families release f32), or a bf16 repack of it.

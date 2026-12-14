@@ -1,0 +1,31 @@
+# vjepa2-mini: a miniature of the family at test widths.
+
+load("./lib/vjepa2.poem", "vjepa2")
+
+SIZE = struct(
+    layers = 2,
+    vocab = 10,
+    hidden = 256,
+    heads = 4,
+    head_dim = 64,
+    inter = 512,
+    in_chans = 3,
+    patch_size = 16,
+    tubelet_size = 2,
+    image_size = 64,
+    frames_per_clip = 4,
+    rope_dims = [20, 20, 20, 0],
+    rotary_dim = 60,
+    rope_theta = 10000.0,
+    pred_hidden = 128,
+    pred_layers = 2,
+    pred_heads = 4,
+    pred_head_dim = 32,
+    pred_inter = 256,
+    pred_mask_tokens = 10,
+    pred_rope_dims = [10, 10, 10, 0],
+    pred_rotary_dim = 30,
+    eps = 1e-6,
+)
+
+MODEL = vjepa2(SIZE)
