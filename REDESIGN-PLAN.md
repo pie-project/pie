@@ -94,12 +94,12 @@ workspace target dir), following `crates/daemon/src/paths.rs`.
 
 | Id | Branch | Owner | State |
 |---|---|---|---|
-| W1 | `redesign/w1-poem-loader` | L40S peer | steps 1-4 and 6 under A40 e2e verification; step 5 (tokenizer resources) in progress; W1b (new-style trace + `checkpoints(b, s)`) next |
+| W1 | merged `0eb469ce8` (steps 1-4, 6) | L40S peer | step 5 + W1b (trace, import, parts, poem-ir lane, gate) verified locally, rebasing |
 | W2 | merged `e51528f19` | RTX PRO 4500 peer | done |
 | W3a | merged `b2f13dd5b` | coordinator | done |
 | W3b | merged `655a6173c` | coordinator | done; CUDA e2e green on A40 |
 | W4 | merged `bf7024af8` | RTX PRO 4500 peer | done; 88 golden scenarios recorded from the real compat code |
-| W5 | `redesign/w5-chatml-driver` | RTX PRO 4500 peer | assigned: `inferlet::step` + `drivers/chatml`, validated by test_compat.py on GPU |
+| W5 | stage A merged `5687277ba` | RTX PRO 4500 peer | chatml 39/40 (A40 and sm120); 20/21 byte-identical to compat; next: structural_tag, MTP, compare.py |
 
 Pre-existing failure on main, not caused by the redesign:
 `checkpoint` `quant_terms::quant_terms_every_case` (`quant_terms.rs:205`).
