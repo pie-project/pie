@@ -20,6 +20,9 @@ use poem::star::{Knobs, Program, Source, same_lanes};
 use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
+pub mod family;
+pub mod qwen25_vl;
+
 /// What the gate found alike: the lanes it compared, whether it read a
 /// checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]
@@ -158,7 +161,7 @@ pub fn gate_with(
 
 /// Where the gate's program takes each weight's precision from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Precisions {
+pub enum Precisions {
     /// The older deployment's, weight by weight.
     Older,
     /// What the checkpoint stores ([`Program::stored_precisions`]).
@@ -216,10 +219,24 @@ fn gated(
     precisions: Precisions,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    let d = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let program = Program::open(&Source::dir(models()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
+    gate_program(deployment, entry, &program, checkpoint, ids, precisions, knob)
+}
+
+/// [`gate`] of a program opened already (one edited in memory, say), named
+/// `entry` in what it reports, its precisions taken as `precisions` says.
+pub fn gate_program(
+    deployment: &str,
+    entry: &str,
+    program: &Program,
+    checkpoint: Option<&ztensor::Source>,
+    ids: Option<&Ids>,
+    precisions: Precisions,
+    knob: impl FnOnce(&mut Knobs),
+) -> Result<Alike, String> {
+    let d = poem_compiler::catalog::deployment(deployment)
+        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let mut knobs = knobs(d)?;
     // A deployment naming no drafter drafts by itself, where it can: the
     // program's part `self`.
@@ -251,7 +268,7 @@ fn gated(
         }
     }
     knob(&mut knobs);
-    let media = media_difference(d, &program, &knobs, ids)
+    let media = media_difference(d, program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let platform = Platform::Cuda;
     let old = d
@@ -383,7 +400,12 @@ fn media_difference(
             let ids = ids.ok_or_else(|| {
                 format!("`{part}`'s markers: the gate is given no ids of the release's tokenizer")
             })?;
-            for marker in [&was.prefix, &was.placeholder, &was.suffix] {
+            // A still framed by no prefix or suffix states the marker empty:
+            // no marker, no id to pin.
+            for marker in [&was.prefix, &was.placeholder, &was.suffix]
+                .into_iter()
+                .filter(|m| !m.is_empty())
+            {
                 let held: Vec<u32> = program
                     .tokenizers()
                     .values()
