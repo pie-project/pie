@@ -384,6 +384,35 @@ mod tests {
         assert!(differ.is_empty(), "{differ:?}");
     }
 
+    /// The Qwen 3.5 program's tokenizer, read through boot's resolution from
+    /// each directory `PIE_QWEN35_TOKENIZERS` names (`:`-separated), each
+    /// holding a released tokenizer.json: the official one spells the spec's
+    /// 248070 ids, a repack may append added tokens past them.
+    #[test]
+    #[ignore = "reads released tokenizer.json files named by PIE_QWEN35_TOKENIZERS"]
+    fn qwen35_reads_its_released_tokenizers_and_their_repacks() {
+        let dirs = std::env::var("PIE_QWEN35_TOKENIZERS").expect("set the variable");
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let program =
+            poem::star::Program::open(&poem::star::Source::dir(models), "qwen35_d0p8b.poem")
+                .unwrap_or_else(|e| panic!("{e:#}"));
+        let (spec, _) = &program.tokenizers()["tokenizer"];
+        assert_eq!(spec.vocab, 248070);
+        let mut read_ones = Vec::new();
+        for dir in dirs.split(':') {
+            let all = read_all(&program, Path::new(dir)).unwrap_or_else(|e| panic!("{dir}: {e:#}"));
+            let t = Arc::clone(&all["tokenizer"]);
+            eprintln!("{dir}: {} ids", t.vocab_size());
+            read_ones.push(t);
+        }
+        let texts = released_texts();
+        for t in &read_ones[1..] {
+            for text in &texts {
+                assert_eq!(t.encode(text), read_ones[0].encode(text), "{text:?}");
+            }
+        }
+    }
+
     /// A few hundred texts: prose in many scripts, code, whitespace runs,
     /// numbers, chat markup, and their combinations.
     fn released_texts() -> Vec<String> {
