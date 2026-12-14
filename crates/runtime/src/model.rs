@@ -1,4 +1,5 @@
 pub mod reload;
+pub mod tokenizers;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
