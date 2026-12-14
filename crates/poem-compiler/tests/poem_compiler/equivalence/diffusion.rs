@@ -1372,6 +1372,137 @@ fn single_proj_out(
     }
 }
 
+/// A Z-Image diffusers pipeline (`dit.`, a Qwen3 encoder under `te.`, an
+/// AutoencoderKL under `vae.`) of the deployment `deployment`'s widths:
+/// each pad token one `[1, dim]` row, the encoder's `conv_out` storing the
+/// mean and log-variance rows both.
+pub fn z_image_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let mut exact: Vec<(String, String)> = [
+        ("dit.one", ""),
+        ("dit.origin", ""),
+        ("dit.t_flip", ""),
+        ("vae.decoder.shift", ""),
+        ("vae.encoder.scale", ""),
+        ("dit.cap_norm.w", "dit.cap_embedder.0.weight"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    exact.extend(QWEN3_TE.iter().map(|(a, b)| {
+        (
+            (*a).to_string(),
+            b.replace("te.model.language_model.", "te.model."),
+        )
+    }));
+    for stem in ["noise_refiner", "context_refiner", "layers"] {
+        for (x, y) in [
+            ("attn_norm1.w", "attention_norm1.weight"),
+            ("attn_norm2.w", "attention_norm2.weight"),
+            ("ffn_norm1.w", "ffn_norm1.weight"),
+            ("ffn_norm2.w", "ffn_norm2.weight"),
+            ("attn.q", "attention.to_q.weight"),
+            ("attn.k", "attention.to_k.weight"),
+            ("attn.v", "attention.to_v.weight"),
+            ("attn.q_norm.w", "attention.norm_q.weight"),
+            ("attn.k_norm.w", "attention.norm_k.weight"),
+            ("attn.out", "attention.to_out.0.weight"),
+            ("mlp.gate", "feed_forward.w1.weight"),
+            ("mlp.up", "feed_forward.w3.weight"),
+            ("mlp.down", "feed_forward.w2.weight"),
+            ("ada.w", "adaLN_modulation.0.weight"),
+            ("ada.bias", "adaLN_modulation.0.bias"),
+        ] {
+            exact.push((
+                format!("dit.{stem}.{{}}.{x}"),
+                format!("dit.{stem}.{{}}.{y}"),
+            ));
+        }
+    }
+    let mut stems: Vec<(String, String)> = [
+        ("dit.x_embed", "dit.all_x_embedder.2-1"),
+        ("dit.cap_embed", "dit.cap_embedder.1"),
+        ("dit.t_mlp0", "dit.t_embedder.mlp.0"),
+        ("dit.t_mlp1", "dit.t_embedder.mlp.2"),
+        (
+            "dit.final_ada",
+            "dit.all_final_layer.2-1.adaLN_modulation.1",
+        ),
+        ("dit.final_linear", "dit.all_final_layer.2-1.linear"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    for (side, list, leg, sampler) in [
+        ("decoder", "up", "up_blocks", "upsample"),
+        ("encoder", "down", "down_blocks", "downsample"),
+    ] {
+        let a = |s: &str| format!("vae.{side}.{s}");
+        let b = |s: &str| format!("vae.{side}.{s}");
+        for s in ["conv_in", "conv_out"] {
+            stems.push((a(s), b(s)));
+        }
+        stems.push((a("norm_out"), b("conv_norm_out")));
+        stems.push((
+            a(&format!("{list}.{{}}.{sampler}")),
+            b(&format!("{leg}.{{}}.{sampler}rs.0.conv")),
+        ));
+        let resnet = |a_: String, b_: String, stems: &mut Vec<(String, String)>| {
+            for (x, y) in [
+                ("norm1", "norm1"),
+                ("norm2", "norm2"),
+                ("conv1", "conv1"),
+                ("conv2", "conv2"),
+                ("shortcut", "conv_shortcut"),
+            ] {
+                stems.push((format!("{a_}.{x}"), format!("{b_}.{y}")));
+            }
+        };
+        resnet(
+            a(&format!("{list}.{{}}.resnets.{{}}")),
+            b(&format!("{leg}.{{}}.resnets.{{}}")),
+            &mut stems,
+        );
+        resnet(a("mid.res0"), b("mid_block.resnets.0"), &mut stems);
+        resnet(a("mid.res1"), b("mid_block.resnets.1"), &mut stems);
+        for (x, y) in [
+            ("norm", "group_norm"),
+            ("q", "to_q"),
+            ("k", "to_k"),
+            ("v", "to_v"),
+            ("out", "to_out.0"),
+        ] {
+            stems.push((
+                a(&format!("mid.attn.{x}")),
+                b(&format!("mid_block.attentions.0.{y}")),
+            ));
+        }
+    }
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    release(
+        &params,
+        kernels(
+            |p, path, at| match path {
+                "dit.cap_pad_mod" => vec![("dit.cap_pad_token".to_string(), vec![1, at[0] / 2])],
+                "dit.x_pad_mod" => vec![("dit.x_pad_token".to_string(), vec![1, at[0] / 2])],
+                "vae.encoder.conv_out.w" => {
+                    vec![(
+                        "vae.encoder.conv_out.weight".to_string(),
+                        vec![2 * at[0], at[1]],
+                    )]
+                }
+                "vae.encoder.conv_out.bias" => {
+                    vec![("vae.encoder.conv_out.bias".to_string(), vec![2 * at[0]])]
+                }
+                _ => plain(p, path, at),
+            },
+            2,
+        ),
+    )
+}
+
 /// A Stable Diffusion UNet's weight at its release's shape: each
 /// convolution's `[out, in, k, k]` (`conv_shortcut`'s, and SD 1.5's
 /// `proj_in`/`proj_out`, 1 wide; `convs` 3 wide), any other as it is.
