@@ -462,8 +462,11 @@ pub fn conversion_contract(
 fn widened_planes(source: &ztensor::Source, contract: &ModelContract) -> usize {
     use checkpoint::types::Encoding;
     use std::collections::{HashMap, HashSet};
-    let by_name: HashMap<&str, &checkpoint::contract::TensorContract> =
-        contract.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+    let by_name: HashMap<&str, &checkpoint::contract::TensorContract> = contract
+        .tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
     let codes = |name: &str| {
         name.strip_suffix(".weight").is_some_and(|stem| {
             source.get(&format!("{stem}.scales")).is_some()
@@ -481,7 +484,12 @@ fn widened_planes(source: &ztensor::Source, contract: &ModelContract) -> usize {
             if t.expr.sources().iter().any(|name| codes(name)) {
                 return true;
             }
-            stack.extend(t.expr.outputs().iter().filter_map(|name| by_name.get(name).copied()));
+            stack.extend(
+                t.expr
+                    .outputs()
+                    .iter()
+                    .filter_map(|name| by_name.get(name).copied()),
+            );
         }
         false
     };

@@ -105,9 +105,7 @@ pub fn declared_context(config: &[u8], stretch: Option<(f64, Option<f64>)>) -> O
     // it, states the context as `<architecture>.context_length`.
     let gguf = || {
         let arch = config.get("general.architecture")?.as_str()?;
-        config
-            .get(format!("{arch}.context_length"))?
-            .as_f64()
+        config.get(format!("{arch}.context_length"))?.as_f64()
     };
     let stated = length(text).or_else(|| length(&config)).or_else(gguf)?;
     if let Some((factor, original)) = stretch {

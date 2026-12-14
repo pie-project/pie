@@ -1399,8 +1399,10 @@ fn planes(
     from: impl Into<String>,
 ) -> Result<Vec<TensorContract>, Error> {
     let from = from.into();
-    if matches!(w.dtype, Dtype::E4m3row | Dtype::E4m3tile128 | Dtype::E4m3g128)
-        && stored_mlx_codes(src, &from)?
+    if matches!(
+        w.dtype,
+        Dtype::E4m3row | Dtype::E4m3tile128 | Dtype::E4m3g128
+    ) && stored_mlx_codes(src, &from)?
     {
         return Err(Error::Illegible {
             name: w.name.clone(),
@@ -1539,10 +1541,10 @@ fn affine_planes(
     parts: Vec<String>,
 ) -> Result<Vec<TensorContract>, Error> {
     let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
-    if parts.len() == 1 {
-        if let Some(group) = mlx_six(src, w, &parts[0])? {
-            return six_decoded(src, w, &parts[0], group);
-        }
+    if parts.len() == 1
+        && let Some(group) = mlx_six(src, w, &parts[0])?
+    {
+        return six_decoded(src, w, &parts[0], group);
     }
     let stored = stored_affine(src, w, &parts[0], axis)?;
     if stored != w.dtype {
@@ -1853,7 +1855,9 @@ fn affine_rows(
 /// over `columns` declared columns: the bits a word packs, the columns a
 /// scale covers.
 fn mlx_stored(src: &ztensor::Source, w: &Weight, part: &str, columns: i64) -> Result<Dtype, Error> {
-    let stem = part.strip_suffix(".weight").expect("MLX codes are named `.weight`");
+    let stem = part
+        .strip_suffix(".weight")
+        .expect("MLX codes are named `.weight`");
     let last = |name: &str| -> Result<i64, Error> {
         let Some(tensor) = src.get(name) else {
             return Err(Error::Missing(name.to_string()));
@@ -1921,7 +1925,8 @@ fn padded_codes(
         }
         let stored = mlx_stored(src, w, part, columns)?;
         let ratio = i64::from(group_of(stored)) / group;
-        if stored.bits() != w.dtype.bits() || ratio < 1 || i64::from(group_of(stored)) % group != 0 {
+        if stored.bits() != w.dtype.bits() || ratio < 1 || i64::from(group_of(stored)) % group != 0
+        {
             return Ok(None);
         }
         let Some(tensor) = src.get(part) else {
@@ -1929,8 +1934,11 @@ fn padded_codes(
         };
         let n = i64::try_from(tensor.shape()[0]).expect("an extent inside i64");
         rows += n;
-        codes.push(Expr::src(part.clone()).transmute(TensorType::new(vec![n, columns], grouped(w))));
-        let stem = part.strip_suffix(".weight").expect("MLX codes are named `.weight`");
+        codes
+            .push(Expr::src(part.clone()).transmute(TensorType::new(vec![n, columns], grouped(w))));
+        let stem = part
+            .strip_suffix(".weight")
+            .expect("MLX codes are named `.weight`");
         let (s_name, b_name) = (crate::scales_name(stem), crate::biases_name(stem));
         let enc = held.get_or_insert(stored_encoding(src, &s_name)?).clone();
         let leg = scales.len();
@@ -1969,22 +1977,36 @@ fn padded_codes(
         published.push(
             TensorContract::new(
                 words.clone(),
-                Expr::fill(0.0, TensorType::new(vec![pad, columns / per_word], Encoding::Raw(DType::U32))),
+                Expr::fill(
+                    0.0,
+                    TensorType::new(vec![pad, columns / per_word], Encoding::Raw(DType::U32)),
+                ),
                 vec![pad, columns / per_word],
                 Encoding::Raw(DType::U32),
             )
             .internal(),
         );
         codes.push(Expr::out(words).transmute(TensorType::new(vec![pad, columns], grouped(w))));
-        scales.push(Expr::fill(0.0, TensorType::new(vec![pad, groups], held.clone())));
-        biases.push(Expr::fill(0.0, TensorType::new(vec![pad, groups], held.clone())));
+        scales.push(Expr::fill(
+            0.0,
+            TensorType::new(vec![pad, groups], held.clone()),
+        ));
+        biases.push(Expr::fill(
+            0.0,
+            TensorType::new(vec![pad, groups], held.clone()),
+        ));
     }
     let pairing = scaling(w);
     let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name);
     let bf16 = encoding(Dtype::Bf16);
     let factor = |name: String, legs: Vec<Expr>| -> Result<TensorContract, Error> {
         let expr = ladder(&name, Expr::concat(0, legs), &held, &bf16)?;
-        Ok(TensorContract::new(name, expr, counted.clone(), bf16.clone()))
+        Ok(TensorContract::new(
+            name,
+            expr,
+            counted.clone(),
+            bf16.clone(),
+        ))
     };
     published.extend([
         TensorContract::inferred(w.name.clone(), Expr::concat(0, codes), grouped(w)),
@@ -2010,26 +2032,46 @@ fn padded_concat(
     for (i, part) in parts.iter().enumerate() {
         let leg = format!("{}.leg{i}", w.name);
         let shape = if stored_mlx_codes(src, part)? {
-            let stem = part.strip_suffix(".weight").expect("MLX codes are named `.weight`");
+            let stem = part
+                .strip_suffix(".weight")
+                .expect("MLX codes are named `.weight`");
             let columns = *declared.last().expect("a table has columns");
             let stored = mlx_stored(src, w, part, columns)?;
-            let stored_w = Weight { dtype: stored, ..w.clone() };
+            let stored_w = Weight {
+                dtype: stored,
+                ..w.clone()
+            };
             let shape = unpacked_extents(src, &stored_w, part)?;
             let pairing = scaling(&stored_w);
             let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &leg);
-            let (codes, scales, biases) =
-                (format!("{leg}.codes"), format!("{leg}.scales"), format!("{leg}.biases"));
+            let (codes, scales, biases) = (
+                format!("{leg}.codes"),
+                format!("{leg}.scales"),
+                format!("{leg}.biases"),
+            );
             let scaled = format!("{leg}.scaled");
             out.push(
                 TensorContract::inferred(
                     codes.clone(),
-                    Expr::src(part.clone()).transmute(TensorType::new(shape.clone(), grouped(&stored_w))),
+                    Expr::src(part.clone())
+                        .transmute(TensorType::new(shape.clone(), grouped(&stored_w))),
                     grouped(&stored_w),
                 )
                 .internal(),
             );
-            out.push(factors(src, scales.clone(), &[crate::scales_name(stem)], counted.clone(), 0)?.internal());
-            out.push(factors(src, biases.clone(), &[crate::biases_name(stem)], counted, 0)?.internal());
+            out.push(
+                factors(
+                    src,
+                    scales.clone(),
+                    &[crate::scales_name(stem)],
+                    counted.clone(),
+                    0,
+                )?
+                .internal(),
+            );
+            out.push(
+                factors(src, biases.clone(), &[crate::biases_name(stem)], counted, 0)?.internal(),
+            );
             out.push(
                 TensorContract::new(
                     scaled.clone(),
@@ -2060,8 +2102,13 @@ fn padded_concat(
                 .collect();
             let stored = stored_encoding(src, part)?;
             out.push(
-                TensorContract::new(leg.clone(), ladder(part, Expr::src(part.clone()), &stored, &bf16)?, shape.clone(), bf16.clone())
-                    .internal(),
+                TensorContract::new(
+                    leg.clone(),
+                    ladder(part, Expr::src(part.clone()), &stored, &bf16)?,
+                    shape.clone(),
+                    bf16.clone(),
+                )
+                .internal(),
             );
             shape
         };
@@ -2078,7 +2125,10 @@ fn padded_concat(
     if pad < 0 {
         return Err(Error::Illegible {
             name: w.name.clone(),
-            detail: format!("{} parts hold {rows} rows and this text declares {declared:?}", parts.len()),
+            detail: format!(
+                "{} parts hold {rows} rows and this text declares {declared:?}",
+                parts.len()
+            ),
         });
     }
     if pad > 0 {
@@ -2087,11 +2137,28 @@ fn padded_concat(
         legs.push(Expr::fill(0.0, TensorType::new(tail, bf16.clone())));
     }
     let values = format!("{}.values", w.name);
-    out.push(TensorContract::new(values.clone(), Expr::concat(0, legs), declared.clone(), bf16.clone()).internal());
+    out.push(
+        TensorContract::new(
+            values.clone(),
+            Expr::concat(0, legs),
+            declared.clone(),
+            bf16.clone(),
+        )
+        .internal(),
+    );
     let want = encoding(w.dtype);
     out.push(match want {
-        Encoding::Quant(_) => TensorContract::inferred(w.name.clone(), Expr::out(values).cast(grouped(w)), grouped(w)),
-        Encoding::Raw(_) => TensorContract::new(w.name.clone(), ladder(&w.name, Expr::out(values), &bf16, &want)?, declared, want),
+        Encoding::Quant(_) => TensorContract::inferred(
+            w.name.clone(),
+            Expr::out(values).cast(grouped(w)),
+            grouped(w),
+        ),
+        Encoding::Raw(_) => TensorContract::new(
+            w.name.clone(),
+            ladder(&w.name, Expr::out(values), &bf16, &want)?,
+            declared,
+            want,
+        ),
     });
     Ok(out)
 }
@@ -2238,7 +2305,9 @@ fn mlx_six(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<u32>,
     if words * 32 != columns * 6 || groups <= 0 || columns % groups != 0 {
         return Ok(None);
     }
-    Ok(Some(u32::try_from(columns / groups).expect("a group inside u32")))
+    Ok(Some(
+        u32::try_from(columns / groups).expect("a group inside u32"),
+    ))
 }
 
 /// `part`'s six-bit MLX codes decoded to bf16, then brought to `w`'s dtype.
@@ -2248,7 +2317,9 @@ fn six_decoded(
     part: &str,
     group: u32,
 ) -> Result<Vec<TensorContract>, Error> {
-    let stem = part.strip_suffix(".weight").expect("MLX codes are named `.weight`");
+    let stem = part
+        .strip_suffix(".weight")
+        .expect("MLX codes are named `.weight`");
     let shape = extents(w);
     let six = Encoding::Quant(QuantSpec {
         scheme: QuantScheme::MlxAffineU4,
@@ -2283,7 +2354,14 @@ fn six_decoded(
             six,
         )
         .internal(),
-        factors(src, scales.clone(), &[crate::scales_name(stem)], counted.clone(), 0)?.internal(),
+        factors(
+            src,
+            scales.clone(),
+            &[crate::scales_name(stem)],
+            counted.clone(),
+            0,
+        )?
+        .internal(),
         factors(src, biases.clone(), &[crate::biases_name(stem)], counted, 0)?.internal(),
         TensorContract::new(
             scaled.clone(),

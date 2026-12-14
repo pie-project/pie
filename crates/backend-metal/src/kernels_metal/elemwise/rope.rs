@@ -351,7 +351,7 @@ fn interned(table: &[f32]) -> &'static [f32] {
     let mut tables = TABLES
         .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .expect("rope table lock poisoned");
     tables
         .entry(key)
         .or_insert_with(|| Box::leak(table.to_vec().into_boxed_slice()))
