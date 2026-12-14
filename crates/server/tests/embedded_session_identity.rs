@@ -2,7 +2,7 @@ use anyhow::Result;
 use checkpoint::{file::write::Writer, serving::Stamp};
 use client::{ClientMessage, HandleOp, ServerMessage};
 use serde_json::{Value, json};
-use server::{Server, Settings};
+use server::{Engine, Server, Settings};
 
 #[test]
 fn an_embedded_session_reads_only_its_tenants_saved_names() -> Result<()> {
@@ -16,15 +16,16 @@ fn an_embedded_session_reads_only_its_tenants_saved_names() -> Result<()> {
     )?;
     writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
     writer.finish()?;
-    // The test lists state and never runs a forward pass.
-    let server = Server::embed(
-        &artifact,
-        &Settings {
-            engine: false,
-            ..Settings::default()
-        },
-        home.path(),
-    )?;
+    // The test lists state and never runs a forward pass. Snapshots persist
+    // only where `[runtime] snapshot_dir` names a directory.
+    let mut config = Settings {
+        engine: false,
+        cache_dir: Some(home.path().join("cache")),
+        ..Settings::default()
+    }
+    .config(&artifact)?;
+    config.runtime.snapshot_dir = Some(home.path().join("snapshots"));
+    let server = Server::start(config, Engine::None)?;
 
     let saved = home.path().join("snapshots/t61636d65/s7361766564"); // acme/saved
     std::fs::create_dir_all(&saved)?;

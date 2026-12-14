@@ -223,6 +223,15 @@ impl Scratch {
                     quantized: true,
                     quant: None,
                     ..
+                }
+                | Linear::IndexedMatmul {
+                    x,
+                    routes,
+                    y,
+                    bias: None,
+                    quantized: false,
+                    quant: None,
+                    ..
                 } => {
                     let (Some(x), Some(y)) = (of(*x), of(*y)) else {
                         continue;

@@ -1329,6 +1329,146 @@ pub fn matmul_select_batched(
     Ok(true)
 }
 
+/// [`matmul_select_tabled`] as one sorted, batched matmul a row tile: the
+/// routed rows sorted by expert into `scratch.x`, each tile of
+/// `tile_rows` rows multiplied by its expert's dense (bf16) plane, the rows
+/// scattered back. `false` where the batch does not apply (too few rows a
+/// tile, an output not a whole number of column tiles); the caller then takes
+/// the per-route path. A prefill's routed MLP reads each expert's plane once
+/// a tile rather than once a routed row.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_select_dense_batched(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    bank: Tensor,
+    experts_at: Option<ExpertTable>,
+    routes: Tensor,
+    experts: u32,
+    scratch: RoutedScratch,
+    y: Tensor,
+    tuning: &crate::kernels_metal::Tuning,
+) -> Result<bool, Error> {
+    const OP: &str = "linear.indexed_matmul";
+    const FILE: &str = "linear/gemm.metal";
+    const BN: u32 = 32;
+    if x.dtype != Dtype::Bf16 || bank.dtype != Dtype::Bf16 || experts == 0 {
+        return Ok(false);
+    }
+    let fan = selected(OP, x, routes, y)?;
+    let pairs = y.rows;
+    let tile = tile_rows(pairs, experts, tuning).min(MOE_TILE_ROWS[2]);
+    if tile <= 1 || !y.width.is_multiple_of(BN) {
+        return Ok(false);
+    }
+    // A column tile reads its expert's rows through its first row's piece,
+    // so a cut table's pieces must hold whole tiles.
+    if experts_at.is_some_and(|table| {
+        table.pieces > 1 && table.piece_rows < y.width && !table.piece_rows.is_multiple_of(BN)
+    }) {
+        return Ok(false);
+    }
+    let (entry, group) = match tile {
+        8 => ("dense_gemm_t_routed_bfloat16_bm_8_bk_64_bn_32", [32, 1, 2]),
+        16 => ("dense_gemm_t_routed_bfloat16_bm_16_bk_32_bn_32", [32, 1, 2]),
+        32 => ("dense_gemm_t_routed_bfloat16_bm_32_bk_32_bn_32", [32, 2, 2]),
+        _ => return Ok(false),
+    };
+    let padded = stack_rows(pairs, experts, tile);
+    if scratch.x.rows < padded
+        || scratch.y.rows < padded
+        || u64::from(scratch.x.rows) * u64::from(scratch.x.width)
+            < u64::from(padded) * u64::from(x.width)
+        || u64::from(scratch.y.rows) * u64::from(scratch.y.width)
+            < u64::from(padded) * u64::from(y.width)
+    {
+        return Ok(false);
+    }
+    if let Some(hits) = experts_at.and_then(|table| table.hits) {
+        count_routes(ctx, routes, hits)?;
+    }
+    let gather_fan = if fan.x_slot_stride == 0 { fan.top_k } else { 1 };
+    let lanes = router_lanes(OP, experts)?;
+    ctx.fire(
+        Fire::at(ROUTE_FILE, "route_sort").apply(Grid::of([lanes, 1, 1], [lanes, 1, 1])),
+        &[
+            routes.arg(),
+            scratch.perm.arg_mut(),
+            scratch.row_expert.arg_mut(),
+            scratch.tile_expert.arg_mut(),
+            scratch.inv.arg_mut(),
+            pairs.arg(),
+            experts.arg(),
+            fan.top_k.arg(),
+            tile.arg(),
+            padded.arg(),
+            x.width.arg(),
+            0u32.arg(),
+        ],
+    )?;
+    ctx.fire(
+        Fire::at(ROUTE_FILE, "route_gather").apply(route_rows(OP, x.width, padded)?),
+        &[
+            x.arg(),
+            scratch.x.arg_mut(),
+            scratch.perm.arg(),
+            pairs.arg(),
+            experts.arg(),
+            gather_fan.arg(),
+            tile.arg(),
+            padded.arg(),
+            x.width.arg(),
+            0u32.arg(),
+        ],
+    )?;
+    let (w, codes_at, pieces, piece_rows) = match experts_at {
+        None => (bank.arg(), ctx.absent()?, 0i32, 0i32),
+        Some(table) => (
+            ctx.absent()?,
+            table.at.arg(),
+            stated(OP, nonzero(OP, "pieces an expert", table.pieces)?)?,
+            stated(OP, nonzero(OP, "rows a piece", table.piece_rows)?)?,
+        ),
+    };
+    let mut args = vec![
+        w,
+        scratch.x.arg(),
+        scratch.y.arg_mut(),
+        stated(OP, x.width)?.arg(),
+        stated(OP, y.width)?.arg(),
+    ];
+    for _ in 5..12 {
+        args.push(ctx.absent()?);
+    }
+    args.extend([
+        scratch.tile_expert.arg(),
+        codes_at,
+        ctx.absent()?,
+        ctx.absent()?,
+        ctx.absent()?,
+        pieces.arg(),
+        piece_rows.arg(),
+    ]);
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(
+            [(y.width / BN) * 32, (padded / tile) * group[1], group[2]],
+            group,
+        )),
+        &args,
+    )?;
+    ctx.fire(
+        Fire::at(ROUTE_FILE, "route_scatter").apply(route_rows(OP, y.width, pairs)?),
+        &[
+            scratch.y.arg(),
+            y.arg_mut(),
+            scratch.inv.arg(),
+            pairs.arg(),
+            y.width.arg(),
+            0u32.arg(),
+        ],
+    )?;
+    Ok(true)
+}
+
 /// A pass whose input a chain left sorted cannot fall back to the per-route
 /// path, which reads the unsorted rows the chain never wrote.
 fn unsorted(op: &'static str, sorted: Sorted) -> Result<bool, Error> {

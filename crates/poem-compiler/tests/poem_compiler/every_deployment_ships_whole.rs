@@ -5,17 +5,15 @@ use poem::import::Error;
 
 #[test]
 fn every_deployment_ships_whole_every_case() {
-    every_import_row_reads_the_checkpoint_it_is_handed(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    every_import_row_reads_the_checkpoint_it_is_handed(poem_compiler::catalog::sample());
 }
 
 /// [`every_deployment_ships_whole_every_case`] over every split the catalog
 /// builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn every_deployment_ships_whole_every_split() {
-    every_import_row_reads_the_checkpoint_it_is_handed(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn every_deployment_ships_whole_every_row() {
+    every_import_row_reads_the_checkpoint_it_is_handed(poem_compiler::catalog::every());
 }
 
 fn every_import_row_reads_the_checkpoint_it_is_handed(

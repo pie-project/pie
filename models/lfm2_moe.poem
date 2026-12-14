@@ -32,6 +32,7 @@ SPECS = [
         vocab = 128000,
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
         hidden = 2048,
         q_heads = 32,
@@ -112,7 +113,8 @@ def short_conv(c, dt):
     h = c.hidden
     s = struct(
         in_proj = linear(h, 3 * h, dt),
-        w = weight([h, c.conv_width], dt),
+        # A few taps a channel: read as stored, whatever the projections are.
+        w = weight([h, c.conv_width], dtype.bf16),
         out_proj = linear(h, h, dt),
         state = state([c.conv_width, h], dtype.bf16),
     )
@@ -223,7 +225,7 @@ def checkpoints(m):
             dims[w.cut_axis] = -1
         reads.read_expr(w, concat(0, [src(n) for n in names]).transmute(dims, stored(names[0])))
 
-    def read(reads, m):
+    def read(reads, m, mlx = False):
         reads.read(m.embed, "model.embed_tokens.weight")
         reads.read(m.final_norm.w, "model.embedding_norm.weight")
         for l, w in enumerate(m.layers):
@@ -246,9 +248,17 @@ def checkpoints(m):
                 reads.read(v.out_proj, n("conv.out_proj.weight"))
             f = w.mlp
             if not hasattr(f, "router"):
-                reads.read(f.gate, n("feed_forward.w1.weight"))
-                reads.read(f.up, n("feed_forward.w3.weight"))
-                reads.read(f.down, n("feed_forward.w2.weight"))
+                # mlx_lm names the dense legs as transformers' MLPs do.
+                legs = ["gate_proj", "up_proj", "down_proj"] if mlx else ["w1", "w3", "w2"]
+                reads.read(f.gate, n("feed_forward.{}.weight".format(legs[0])))
+                reads.read(f.up, n("feed_forward.{}.weight".format(legs[1])))
+                reads.read(f.down, n("feed_forward.{}.weight".format(legs[2])))
+            elif mlx:
+                reads.read(f.router, n("feed_forward.gate.weight"))
+                reads.read(f.bias, n("feed_forward.expert_bias"))
+                reads.read(f.gate, n("feed_forward.switch_mlp.gate_proj.weight"))
+                reads.read(f.up, n("feed_forward.switch_mlp.up_proj.weight"))
+                reads.read(f.down, n("feed_forward.switch_mlp.down_proj.weight"))
             else:
                 reads.read(f.router, n("feed_forward.gate.weight"))
                 reads.read(f.bias, n("feed_forward.expert_bias"))
@@ -260,8 +270,17 @@ def checkpoints(m):
         checkpoint(
             "hf",
             map = [],
-            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.layers.0.conv.in_proj.weight") and has("model.layers.{}.feed_forward.expert_bias".format(c.dense_layers)),
+            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.layers.0.conv.in_proj.weight") and has("model.layers.{}.feed_forward.expert_bias".format(c.dense_layers)) and not has("model.layers.{}.feed_forward.switch_mlp.down_proj.weight".format(c.dense_layers)),
             states = states,
             extra = read,
+        ),
+        # mlx_lm's conversion: the experts stacked under `switch_mlp`,
+        # quantized with their scales and biases beside them.
+        checkpoint(
+            "mlx",
+            map = [],
+            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.layers.0.conv.in_proj.weight") and has("model.layers.{}.feed_forward.switch_mlp.down_proj.weight".format(c.dense_layers)),
+            states = states,
+            extra = lambda reads, m: read(reads, m, mlx = True),
         ),
     ]

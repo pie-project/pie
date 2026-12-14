@@ -38,22 +38,49 @@ const CANNOT_SERVE: &[(&str, &[&str])] = &[];
 const CANNOT_SERVE: &[(&str, &[&str])] = &[
     ("gemma4-26b-a4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
     ("gemma4-31b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4-e2b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4-e2b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
     ("gemma4-e4b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4-e4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
 ];
 
-fn ops_of(deployment: &str) -> BTreeSet<String> {
-    let row = poem_compiler::catalog::deployment(deployment).expect("the row is in the catalog");
-    row.trace(PLATFORM)
-        .nodes
-        .iter()
-        .map(|node| {
-            if refuses_split_mrope(&node.op) {
-                SPLIT_MROPE.to_string()
-            } else {
-                node.op.name().to_string()
+/// Each row, traced once: its name, the ops it names (the
+/// split M-RoPE under its own name) and whether it traced to nothing on
+/// [`PLATFORM`]. A row that does not trace panics by name.
+struct Traced {
+    name: String,
+    ops: BTreeSet<String>,
+    empty: bool,
+    platform: Platform,
+}
+
+fn traced(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) -> Vec<Traced> {
+    let rows: Vec<_> = rows.collect();
+    let traced =
+        poem_compiler::catalog::sweep_over(rows.iter().copied(), PLATFORM, |row, trace| Traced {
+            name: row.name.clone(),
+            ops: trace
+                .nodes
+                .iter()
+                .map(|node| {
+                    if refuses_split_mrope(&node.op) {
+                        SPLIT_MROPE.to_string()
+                    } else {
+                        node.op.name().to_string()
+                    }
+                })
+                .collect(),
+            empty: trace.nodes.is_empty(),
+            platform: trace.platform,
+        });
+    if traced.len() < rows.len() {
+        for row in &rows {
+            if !traced.iter().any(|t| t.name == row.name) {
+                drop(row.trace(PLATFORM));
             }
-        })
-        .collect()
+        }
+    }
+    traced
 }
 
 const SPLIT_MROPE: &str = "elemwise.rope(turn=Mrope, form=Split)";
@@ -72,13 +99,15 @@ static SPLIT_MROPE_REFUSAL: Refusal = Refusal {
     needle: "",
 };
 
-fn stopped() -> BTreeMap<String, BTreeSet<String>> {
+fn stopped(traced: &[Traced]) -> BTreeMap<String, BTreeSet<String>> {
     let refused = refused();
     let mut stopped = BTreeMap::new();
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
-        let blocked: BTreeSet<String> = ops_of(&row.name)
-            .into_iter()
+    for row in traced {
+        let blocked: BTreeSet<String> = row
+            .ops
+            .iter()
             .filter(|op| refused.contains_key(op.as_str()))
+            .cloned()
             .collect();
         if !blocked.is_empty() {
             stopped.insert(row.name.clone(), blocked);
@@ -87,20 +116,46 @@ fn stopped() -> BTreeMap<String, BTreeSet<String>> {
     stopped
 }
 
+/// Over the catalog's sample, and the rows [`CANNOT_SERVE`] exempts, which
+/// the exemptions are checked against.
 #[test]
 fn every_catalog_deployment_dispatches_every_case() {
-    every_catalog_deployment_dispatches();
-    no_exemption_outlives_its_reason();
-    every_refusal_is_still_carried();
-    every_catalog_deployment_traces();
+    let mut names = BTreeSet::new();
+    let exempted = CANNOT_SERVE
+        .iter()
+        .filter_map(|(name, _)| poem_compiler::catalog::deployment(name));
+    every_catalog_deployment_dispatches_over(
+        poem_compiler::catalog::sample()
+            .chain(exempted)
+            .filter(|row| names.insert(row.name.clone())),
+    );
 }
 
-fn every_catalog_deployment_dispatches() {
+/// [`every_catalog_deployment_dispatches_every_case`] over every row and split
+/// the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn every_catalog_deployment_dispatches_every_row() {
+    every_catalog_deployment_dispatches_over(poem_compiler::catalog::every());
+}
+
+fn every_catalog_deployment_dispatches_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
+    let traced = traced(rows);
+    let stopped = stopped(&traced);
+    every_catalog_deployment_dispatches(&stopped);
+    no_exemption_outlives_its_reason(&stopped);
+    every_refusal_is_still_carried();
+    every_catalog_deployment_traces(&traced);
+}
+
+fn every_catalog_deployment_dispatches(stopped: &BTreeMap<String, BTreeSet<String>>) {
     let refused = refused();
     let exempt: BTreeMap<&str, &[&str]> = CANNOT_SERVE.iter().copied().collect();
 
-    let unlisted: Vec<String> = stopped()
-        .into_iter()
+    let unlisted: Vec<String> = stopped
+        .iter()
         .filter(|(deployment, _)| !exempt.contains_key(one_rank(deployment)))
         .map(|(deployment, ops)| {
             let ops: Vec<&str> = ops.iter().map(String::as_str).collect();
@@ -133,8 +188,7 @@ fn one_rank(deployment: &str) -> &str {
         .map_or(deployment, |(whole, _)| whole)
 }
 
-fn no_exemption_outlives_its_reason() {
-    let stopped = stopped();
+fn no_exemption_outlives_its_reason(stopped: &BTreeMap<String, BTreeSet<String>>) {
     let mut stale = Vec::new();
 
     for (deployment, stoppers) in CANNOT_SERVE {
@@ -191,17 +245,16 @@ fn every_refusal_is_still_carried() {
     assert!(gone.is_empty(), "{}", gone.join("\n  "));
 }
 
-fn every_catalog_deployment_traces() {
+fn every_catalog_deployment_traces(traced: &[Traced]) {
     let mut empty = Vec::new();
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
-        let trace = row.trace(PLATFORM);
-        if trace.nodes.is_empty() {
+    for row in traced {
+        if row.empty {
             empty.push(row.name.clone());
         }
         assert_eq!(
-            trace.platform, PLATFORM,
+            row.platform, PLATFORM,
             "{} traced for {:?}, not {PLATFORM:?}",
-            row.name, trace.platform
+            row.name, row.platform
         );
     }
     assert!(empty.is_empty(), "rows that trace to nothing: {empty:?}");

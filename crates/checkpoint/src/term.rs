@@ -107,7 +107,7 @@ impl QuantSpec {
             }
 
             QuantScheme::MlxAffineU4 => match bits {
-                2 | 4 | 8 => post_affine_bf16(group, Elem::U(bits)),
+                2 | 4 | 6 | 8 => post_affine_bf16(group, Elem::U(bits)),
                 _ => return None,
             },
 

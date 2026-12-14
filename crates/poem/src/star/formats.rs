@@ -30,10 +30,14 @@ use checkpoint::types::{Encoding, RepackLayout};
 pub(crate) enum Read {
     One(Weight, String),
     Concat(Weight, Vec<String>),
+    ConcatPadded(Weight, Vec<String>),
     Stack(Weight, Vec<Vec<String>>),
     Over(Weight, String, Expr),
     Expr(Weight, Expr),
     Columns(Weight, String, i64, i64),
+    Rows(Weight, String, i64, i64),
+    Gathered(Weight, String, Vec<i64>),
+    Scaled(Weight, String, f32),
     Own(Weight),
     Push(TensorContract),
     Extend(Vec<TensorContract>),
@@ -48,10 +52,14 @@ impl Read {
         match self {
             Read::One(w, from) => b.read(&w, from),
             Read::Concat(w, from) => b.read_concat(&w, from),
+            Read::ConcatPadded(w, from) => b.read_concat_padded(&w, from),
             Read::Stack(w, rows) => b.read_stack(&w, rows),
             Read::Over(w, from, over) => b.read_over(&w, from, |_| over),
             Read::Expr(w, expr) => b.read_expr(&w, expr),
             Read::Columns(w, from, start, len) => b.read_columns(&w, from, start, len),
+            Read::Rows(w, from, start, len) => b.read_rows(&w, from, start, len),
+            Read::Gathered(w, from, rows) => b.read_gathered(&w, from, rows),
+            Read::Scaled(w, from, factor) => b.read_scaled(&w, from, factor),
             Read::Own(w) => b.read_own(&w),
             Read::Push(t) => b.push(t),
             Read::Extend(ts) => b.extend(ts),
@@ -581,6 +589,47 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         Ok(NoneType)
     }
 
+    /// `w` lands rows `start .. start + len` (the first axis) of the
+    /// checkpoint's tensor `name`, packed codes included.
+    fn read_rows<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] name: String,
+        #[starlark(require = pos)] start: i64,
+        #[starlark(require = pos)] len: i64,
+    ) -> anyhow::Result<NoneType> {
+        let w = weight(w)?;
+        READS.with(|r| r.borrow_mut().push(Read::Rows(w, name, start, len)));
+        Ok(NoneType)
+    }
+
+    /// `w` lands the rows `rows` (the first axis, in that order) of the
+    /// checkpoint's tensor `name`, packed codes included.
+    fn read_gathered<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] name: String,
+        #[starlark(require = pos)] rows: UnpackList<i64>,
+    ) -> anyhow::Result<NoneType> {
+        let w = weight(w)?;
+        READS.with(|r| r.borrow_mut().push(Read::Gathered(w, name, rows.items)));
+        Ok(NoneType)
+    }
+
+    /// `w` lands the checkpoint's tensor `name` times `factor`: packed
+    /// codes as stored, their scales and biases times it.
+    fn read_scaled<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] name: String,
+        #[starlark(require = pos)] factor: UnpackFloat,
+    ) -> anyhow::Result<NoneType> {
+        let w = weight(w)?;
+        let factor = factor.0 as f32;
+        READS.with(|r| r.borrow_mut().push(Read::Scaled(w, name, factor)));
+        Ok(NoneType)
+    }
+
     /// `w` lands what `expr` computes.
     fn read_expr<'v>(
         #[starlark(this)] _this: &ReadsHandle,
@@ -666,6 +715,18 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
         READS.with(|r| r.borrow_mut().push(Read::Concat(w, names.items)));
+        Ok(NoneType)
+    }
+
+    /// `w` lands the checkpoint's tensors `names`, joined along its first
+    /// axis, its rows past theirs zero: a table its release stores unpadded.
+    fn read_concat_padded<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] names: UnpackList<String>,
+    ) -> anyhow::Result<NoneType> {
+        let w = weight(w)?;
+        READS.with(|r| r.borrow_mut().push(Read::ConcatPadded(w, names.items)));
         Ok(NoneType)
     }
 }

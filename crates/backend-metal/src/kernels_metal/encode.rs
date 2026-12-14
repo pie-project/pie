@@ -8,6 +8,9 @@ pub enum ArgValue {
     U32(u32),
     F32(f32),
     Usize(u64),
+    /// A small table of f32s the shader reads as a `constant float*`
+    /// (copied in with `setBytes`, so at most 4 KiB).
+    F32s(&'static [f32]),
 }
 
 impl ArgValue {
@@ -20,6 +23,7 @@ impl ArgValue {
             Self::U32(_) => "a u32",
             Self::F32(_) => "an f32",
             Self::Usize(_) => "a usize",
+            Self::F32s(_) => "an f32 table",
         }
     }
 }

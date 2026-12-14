@@ -339,3 +339,76 @@ pub fn yarn(
     rotate_ramped(ctx, OP, q, positions, base, head_dim, ramp, interleaved)?;
     rotate_ramped(ctx, OP, k, positions, base, head_dim, ramp, interleaved)
 }
+
+/// The tables a rotation at stated frequencies reads, one copy for each
+/// distinct table: a model states one (or one a layer kind), so this stays as
+/// small as the models served.
+fn interned(table: &[f32]) -> &'static [f32] {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static TABLES: OnceLock<Mutex<HashMap<Vec<u32>, &'static [f32]>>> = OnceLock::new();
+    let key: Vec<u32> = table.iter().map(|f| f.to_bits()).collect();
+    let mut tables = TABLES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tables
+        .entry(key)
+        .or_insert_with(|| Box::leak(table.to_vec().into_boxed_slice()))
+}
+
+/// Turns the first `pairs` pairs of each head at the frequencies a
+/// checkpoint states: pair `i` at `inv_freq[i]`, cos and sin scaled by
+/// `mscale`; pair `i` is `(i, i + span)`, or `(2i, 2i + 1)` interleaved.
+#[allow(clippy::too_many_arguments)]
+pub fn table(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    positions: Tensor,
+    head_dim: u32,
+    pairs: u32,
+    span: u32,
+    interleaved: bool,
+    inv_freq: &[f32],
+    mscale: f32,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.rope";
+    if inv_freq.len() < pairs as usize {
+        return Err(refuse(
+            OP,
+            format!(
+                "the stated table turns {} pairs, fewer than the {pairs} this rotation turns",
+                inv_freq.len()
+            ),
+        ));
+    }
+    let reach = if interleaved { 2 * pairs } else { span + pairs };
+    if reach > head_dim || (!interleaved && span < pairs) {
+        return Err(refuse(
+            OP,
+            format!("{pairs} pairs {span} apart do not fit a {head_dim}-wide head"),
+        ));
+    }
+    let table = interned(&inv_freq[..pairs as usize]);
+    if std::mem::size_of_val(table) > 4096 {
+        return Err(refuse(
+            OP,
+            format!("a {pairs}-pair table is past 4 KiB of constants"),
+        ));
+    }
+    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "neox_table_mb_bfloat16" });
+    positions_stream(OP, positions, x);
+    let lanes = rope_grid(OP, 2 * pairs, x.width, head_dim, x.rows)?;
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(lanes, head_group(lanes))),
+        &[
+            x.arg_mut(),
+            positions.arg(),
+            crate::kernels_metal::encode::ArgValue::F32s(table),
+            stated(OP, head_dim)?.arg(),
+            stated(OP, span)?.arg(),
+            i32::from(interleaved).arg(),
+            mscale.arg(),
+        ],
+    )
+}

@@ -211,7 +211,7 @@ fn act_x_wt_over(
         if rows == 0 {
             return Ok(());
         }
-        return qmv::ptq1_0::fire(ctx, op, act, w, y, rows, stride, contraction);
+        return qmv::ptq1_0::fire(ctx, tuning, op, act, w, y, rows, stride, contraction);
     }
     let Some(biases) = w.biases else {
         return Err(refuse(

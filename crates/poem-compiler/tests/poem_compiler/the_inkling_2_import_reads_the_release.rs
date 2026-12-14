@@ -5,7 +5,11 @@
 //! its operand) and widens the MXFP8 experts of its last layers as well as
 //! the NVFP4 ones of the rest; the miniature of every layer, which widens
 //! both kinds for a prefix of the experts; and the 12-layer miniature, which
-//! reads NVFP4 alone. Each contract types and lowers to a load plan.
+//! reads NVFP4 alone. Each contract types and lowers to a load plan. The
+//! release identifies as the bf16 deployment; mlx-community's 4-bit
+//! conversion of it (mlx_lm's names, its projections, embedding and head
+//! 4-bit in 64-wide groups, its experts the release's codes as words) as
+//! the deployment that lands those 4-bit planes as stored.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +23,7 @@ use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 const FULL: &str = "inkling2-mini-bf16-kv-bf16";
 const MINI: &str = "inkling2-mini-l12-e16-bf16-kv-bf16";
 const MINI_WHOLE: &str = "inkling2-mini-l24-e16-bf16-kv-bf16";
+const MLX: &str = "inkling2-mini-u4g64-kv-bf16";
 
 const LAYERS: u64 = 24;
 const HIDDEN: u64 = 2304;
@@ -146,6 +151,7 @@ fn bytes_of(leaf: Leaf) -> u64 {
         Leaf::F32 => 4,
         Leaf::BF16 => 2,
         Leaf::E4M3 => 1,
+        Leaf::U32 => 4,
         l if l == Leaf::U8 => 1,
         other => panic!("no synthetic tensor here is {other:?}"),
     }
@@ -284,5 +290,176 @@ fn the_inkling_2_import_reads_the_release() {
             "`{deployment}` widens MXFP8 experts only where it reads the release's last layers"
         );
     }
+    let identified = poem_compiler::catalog::identify(&src, Platform::Metal)
+        .unwrap_or_else(|unmatched| panic!("no deployment claims the release: {unmatched}"));
+    assert_eq!(identified, FULL);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// mlx-community's Inkling-2-Mini-4bit: mlx_lm's renaming of the release,
+/// its quantized linears as MLX affine words, scales and biases.
+fn mlx_release() -> Vec<Named> {
+    let mut out: Vec<Named> = Vec::new();
+    let t = |leaf: &str| format!("model.language_model.{leaf}");
+    let full = |l: u64| (l + 1).is_multiple_of(6);
+    let affine = |out: &mut Vec<Named>, name: &str, rows: u64, cols: u64| {
+        let stem = name.strip_suffix(".weight").expect("a `.weight`");
+        out.push((name.to_string(), vec![rows, cols / 8], Leaf::U32));
+        out.push((format!("{stem}.scales"), vec![rows, cols / 64], Leaf::BF16));
+        out.push((format!("{stem}.biases"), vec![rows, cols / 64], Leaf::BF16));
+    };
+    affine(&mut out, &t("embed_tokens.weight"), VOCAB, HIDDEN);
+    affine(&mut out, "lm_head.weight", VOCAB, HIDDEN);
+    let mut push = |name: String, shape: Vec<u64>, leaf: Leaf| out.push((name, shape, leaf));
+    push(t("embed_norm.weight"), vec![HIDDEN], Leaf::BF16);
+    push(t("norm.weight"), vec![HIDDEN], Leaf::BF16);
+    push(t("final_input.query"), vec![HIDDEN], Leaf::F32);
+    push(t("message_input.query"), vec![12, 4, HIDDEN], Leaf::F32);
+    for l in 0..LAYERS {
+        let n = |leaf: &str| t(&format!("layers.{l}.{leaf}"));
+        if l > 0 {
+            let shape = if full(l) {
+                vec![3, HIDDEN]
+            } else {
+                vec![HIDDEN]
+            };
+            push(n("attention_input.query"), shape, Leaf::F32);
+        }
+        push(n("mlp_input.query"), vec![HIDDEN], Leaf::F32);
+        push(n("self_attn.q_l2_clip.scale"), vec![24, 128], Leaf::BF16);
+        push(n("self_attn.rel_l2_clip.scale"), vec![24, 16], Leaf::BF16);
+        push(
+            n("self_attn.rel_logits_proj.proj"),
+            vec![16, 1024],
+            Leaf::BF16,
+        );
+        for conv in ["post_attention_convolution", "post_mlp_convolution"] {
+            push(
+                n(&format!("{conv}.conv1d.weight")),
+                vec![HIDDEN, 4, 1],
+                Leaf::BF16,
+            );
+        }
+        push(
+            n("post_attention_layernorm.weight"),
+            vec![HIDDEN],
+            Leaf::BF16,
+        );
+        push(n("mlp.gate.weight"), vec![EXPERTS, HIDDEN], Leaf::F32);
+        push(
+            n("mlp.gate.e_score_correction_bias"),
+            vec![EXPERTS],
+            Leaf::F32,
+        );
+        if full(l) {
+            for kv in ["k", "v"] {
+                push(
+                    n(&format!("self_attn.{kv}_sconv.static_weight")),
+                    vec![4, 1024],
+                    Leaf::BF16,
+                );
+            }
+            for x in ["q", "k", "v"] {
+                push(
+                    n(&format!("{x}_input_layernorm.weight")),
+                    vec![HIDDEN],
+                    Leaf::BF16,
+                );
+            }
+        } else {
+            for kv in ["k", "v"] {
+                push(
+                    n(&format!("self_attn.{kv}_sconv.conv1d.weight")),
+                    vec![1024, 4, 1],
+                    Leaf::BF16,
+                );
+            }
+            push(n("input_layernorm.weight"), vec![HIDDEN], Leaf::BF16);
+        }
+        if (6..18).contains(&l) {
+            for g in ["q", "k", "v", "mlp"] {
+                let gate = |leaf: &str| n(&format!("{g}_message_gate.{leaf}.weight"));
+                push(gate("down_proj"), vec![64, 2 * HIDDEN], Leaf::BF16);
+                push(gate("forget_gate_proj"), vec![HIDDEN, 64], Leaf::F32);
+                push(gate("message_gate_proj"), vec![HIDDEN, 64], Leaf::F32);
+            }
+        }
+        for (proj, rows, cols) in [
+            ("gate_up_proj", 2 * INTER, HIDDEN),
+            ("down_proj", HIDDEN, INTER),
+        ] {
+            let e = |leaf: &str| n(&format!("mlp.experts.{proj}.{leaf}"));
+            if l < MX_FROM {
+                push(e("weight"), vec![EXPERTS, rows, cols / 8], Leaf::U32);
+                push(e("scales"), vec![EXPERTS, rows, cols / 16], Leaf::U8);
+                push(e("global_scale"), vec![EXPERTS], Leaf::F32);
+            } else {
+                push(e("weight"), vec![EXPERTS, rows, cols / 4], Leaf::U32);
+                push(e("scales"), vec![EXPERTS, rows, cols / 32], Leaf::U8);
+            }
+        }
+    }
+    for l in 0..LAYERS {
+        let n = |leaf: &str| t(&format!("layers.{l}.self_attn.{leaf}"));
+        for (proj, rows, cols) in [
+            ("q_proj", 3072, HIDDEN),
+            ("k_proj", 1024, HIDDEN),
+            ("v_proj", 1024, HIDDEN),
+            ("r_proj", 384, HIDDEN),
+            ("gate_proj", 3072, HIDDEN),
+            ("sink_proj", 24, HIDDEN),
+            ("o_proj", HIDDEN, 3072),
+        ] {
+            affine(&mut out, &n(&format!("{proj}.weight")), rows, cols);
+        }
+        if full(l) {
+            for kv in ["k", "v"] {
+                affine(
+                    &mut out,
+                    &n(&format!("{kv}_sconv.weight_proj.weight")),
+                    32,
+                    HIDDEN,
+                );
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn mlx_communitys_4bit_inkling_2_lands_its_4bit_planes_as_stored() {
+    let dir = std::env::temp_dir().join(format!("inkling_2_mlx_import_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
+    let src = synthetic(&dir, &mlx_release());
+    let identified = poem_compiler::catalog::identify(&src, Platform::Metal)
+        .unwrap_or_else(|unmatched| panic!("no deployment claims the mlx release: {unmatched}"));
+    assert_eq!(identified, MLX);
+    let contract = poem_compiler::catalog::deployment(MLX)
+        .unwrap_or_else(|| panic!("the catalog ships `{MLX}`"))
+        .contract(&src, Platform::Metal)
+        .unwrap_or_else(|why| panic!("`{MLX}` does not read the mlx release: {why}"));
+    type_checks(MLX, &contract, &src);
+    // A conv's residual scale rides on each 4-bit projection feeding it as
+    // its scales and biases times the scale, its codes as stored.
+    for proj in ["k_proj", "v_proj", "o_proj"] {
+        let folded = contract
+            .tensors
+            .iter()
+            .filter(|t| t.name.contains(&format!("{proj}.folded.")))
+            .count();
+        assert_eq!(
+            folded,
+            2 * LAYERS as usize,
+            "`{proj}`'s scales and biases are folded at every layer"
+        );
+    }
+    assert!(
+        contract
+            .tensors
+            .iter()
+            .any(|t| t.name.ends_with(".exps_f32")),
+        "the last layers' MXFP8 experts are widened"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

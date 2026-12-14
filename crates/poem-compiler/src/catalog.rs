@@ -386,6 +386,41 @@ impl Catalog {
         self.deployments.iter()
     }
 
+    /// A few of [`Catalog::deployments`], in listed order: the first of each
+    /// model's, and each that brings a setting no row before it did (a
+    /// weight precision, the KV dtype, a rank count, a part, a drafter, a
+    /// YaRN stretch, a tap, a cut). What a test checks of the deployments
+    /// short of every one: each forward, and each setting on some forward;
+    /// a model at each of its settings is what the whole catalog adds.
+    pub fn deployment_sample(&self) -> impl Iterator<Item = &Deployment> {
+        let mut models: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        self.deployments.iter().filter(move |row| {
+            let deploy = &row.deploy;
+            let mut settings: Vec<String> = deploy
+                .weights
+                .iter()
+                .map(|precision| format!("weights={precision:?}"))
+                .collect();
+            settings.push(format!("kv={:?}", deploy.kv));
+            settings.push(format!("tp={}", deploy.tp));
+            settings.push(format!("ep={}", deploy.ep));
+            settings.extend(deploy.parts.iter().map(|part| format!("part={part}")));
+            settings.push(format!("drafter={}", deploy.drafter.is_some()));
+            settings.push(format!("yarn={}", deploy.yarn.is_some()));
+            settings.push(format!("tap={}", deploy.tap.is_some()));
+            settings.push(format!(
+                "cut={}",
+                deploy.layers.is_some() || deploy.experts.is_some()
+            ));
+            let mut brings = models.insert(row.model.id.as_str());
+            for setting in settings {
+                brings |= seen.insert(setting);
+            }
+            brings
+        })
+    }
+
     /// The listed deployments at every count of [`RANKS`] they shard across.
     pub fn splits(&self) -> impl Iterator<Item = &Deployment> {
         let splits = self.split_rows();
@@ -1019,6 +1054,24 @@ pub fn deployments() -> impl Iterator<Item = &'static Deployment> {
 
 pub fn splits() -> impl Iterator<Item = &'static Deployment> {
     repository().splits()
+}
+
+/// [`Catalog::deployment_sample`] of the repository's catalog.
+pub fn deployment_sample() -> impl Iterator<Item = &'static Deployment> {
+    repository().deployment_sample()
+}
+
+/// What a catalog sweep checks on every run: [`deployment_sample`] and
+/// [`split_sample`]. Its `#[ignore]`d twin sweeps [`deployments`] and
+/// [`splits`] whole, nightly.
+pub fn sample() -> impl Iterator<Item = &'static Deployment> {
+    deployment_sample().chain(split_sample())
+}
+
+/// Every row a catalog sweep's nightly twin checks: [`deployments`] and
+/// [`splits`].
+pub fn every() -> impl Iterator<Item = &'static Deployment> {
+    deployments().chain(splits())
 }
 
 /// `work` on as many threads as `items` and the machine allow, up to 32, each

@@ -35,10 +35,19 @@ pub fn discover_safetensors_files(snapshot_dir: &Path) -> Result<Vec<PathBuf>, E
             })?;
             shard_names.insert(shard.to_string());
         }
-        let shards = shard_names
+        let shards: Vec<PathBuf> = shard_names
             .into_iter()
             .map(|s| snapshot_dir.join(s))
             .collect();
+        // An index a converter copied over unchanged names the original's
+        // shards (mlx-community's Qwen3-VL ships `-of-00004` names beside
+        // two `-of-00002` files); the files present are the checkpoint then.
+        if shards.iter().any(|s| !s.is_file()) {
+            let named = named_safetensors_files(snapshot_dir);
+            if !named.is_empty() {
+                return Ok(named);
+            }
+        }
         return Ok(with_sidecars(snapshot_dir, shards));
     }
 

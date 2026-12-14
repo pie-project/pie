@@ -72,21 +72,23 @@ fn find_hadamards(trace: &Trace) -> Vec<(u32, Option<ValueId>, ValueId)> {
                     continue;
                 }
             };
-            // Count consecutive 11-node butterfly stages (`Fill, Fill, Mod, Ge, Sub, Add, Select, Peer, Sub, Add, Select`).
+            // Count consecutive 13-node butterfly stages (`Fill, Mod, Fill, Ge, Fill, Sub,
+            // Fill, Add, Select, Peer, Sub, Add, Select`: `models/lib`'s spelling, which
+            // the `fused.hadamard` cover matches).
             let mut cur = iota_idx + 1;
             let mut stages = 0u32;
-            while cur + 11 <= n
+            while cur + 13 <= n
                 && matches!(
-                    trace.nodes[cur + 7].op,
+                    trace.nodes[cur + 9].op,
                     Operation::Elemwise(Elemwise::Peer { .. })
                 )
                 && matches!(
-                    trace.nodes[cur + 10].op,
+                    trace.nodes[cur + 12].op,
                     Operation::Elemwise(Elemwise::Select { .. })
                 )
             {
                 stages += 1;
-                cur += 11;
+                cur += 13;
             }
             if (6..=10).contains(&stages)
                 && let Some(Operation::Elemwise(Elemwise::Cast { y: x_out, .. })) =
@@ -125,11 +127,44 @@ fn tally(trace: &Trace) -> (usize, usize, (usize, usize, usize)) {
 #[test]
 fn the_bonsai_forward_wires_the_hadamard_rotation_every_case() {
     the_bonsai_flag_declares_three_width_keyed_sign_banks();
-    a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(poem_compiler::catalog::sample());
     the_bonsai_forward_rotates_every_site_by_input_width();
     the_attention_q_k_v_share_the_one_rotated_input();
+    every_metal_rotation_lands_on_the_butterfly_kernel();
+}
+
+/// Every rotation the Bonsai forward spells is covered whole by Metal's
+/// `fused.hadamard` (one FWHT launch), not left as its ~130 elementwise ops:
+/// the linear's turn and the embedding's inverse are spelled op for op as
+/// the cover's `models/lib` pattern. Left uncovered, a 27B token paid ~29000
+/// tiny launches for its 260 turns.
+fn every_metal_rotation_lands_on_the_butterfly_kernel() {
+    use poem_compiler::fuse::select::annotate_specs;
+    let trace = trace_of(
+        "qwen36-27b-bonsai-mini",
+        Dtype::U2g128,
+        Dtype::Bf16,
+        Platform::Metal,
+    );
+    let turns = find_hadamards(&trace).len();
+    let catalog = poem_compiler::kernels::builtin_catalog("metal");
+    let covered = annotate_specs(trace, &catalog, &BTreeMap::new());
+    let fused = covered
+        .covers
+        .iter()
+        .filter(|c| {
+            c.candidates
+                .first()
+                .and_then(|cand| cand.call.as_ref())
+                .is_some_and(|call| call.symbol == "fused.hadamard")
+        })
+        .count();
+    assert_eq!(
+        (turns, fused),
+        (20, 20),
+        "the 4-layer Bonsai trunk's 20 turns (4 a layer, the head's, the embedding's 3) \
+         are each one `fused.hadamard`"
+    );
 }
 
 /// The exact guard that would have caught the V-bug: in every full-attention
@@ -259,11 +294,11 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
 }
 
 /// The non-Bonsai half of [`the_bonsai_forward_wires_the_hadamard_rotation_every_case`]
-/// over every split the catalog builds, not a sample of them.
+/// over every row and split the catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn no_non_bonsai_row_wires_a_hadamard_every_split() {
-    a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn no_non_bonsai_row_wires_a_hadamard_every_row() {
+    a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(poem_compiler::catalog::every());
 }
 
 fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(

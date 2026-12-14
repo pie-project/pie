@@ -259,10 +259,38 @@ impl Run<'_> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::kernels_metal::Error> {
         match op {
-            // A rotation at its own frequencies (a checkpoint's rope scaling) is
-            // served on CUDA.
-            Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            // A rotation at its own frequencies (a checkpoint's rope scaling).
+            Elemwise::Rope {
+                q,
+                k,
+                positions,
+                head_dim,
+                freqs: Some(freqs),
+                turn,
+                ..
+            } => {
+                let (pairs, span, interleaved) = match turn {
+                    poem_ir::Turn::Full { interleaved, .. } => {
+                        (*head_dim / 2, *head_dim / 2, *interleaved)
+                    }
+                    poem_ir::Turn::Partial { rotary_dim, span } => (*rotary_dim / 2, *span, false),
+                    _ => return Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+                };
+                let positions = self.tensor(*positions)?;
+                for x in std::iter::once(*q).chain(*k) {
+                    elemwise::rope::table(
+                        self.ctx(),
+                        self.tensor(x)?,
+                        positions,
+                        *head_dim,
+                        pairs,
+                        span,
+                        interleaved,
+                        &freqs.inv_freq,
+                        freqs.mscale,
+                    )?;
+                }
+                Ok(())
             }
             Elemwise::Unary { x, op: uop, y } => {
                 let (name, op_code) = unary_op_meta(*uop);

@@ -210,17 +210,15 @@ fn by_load(row: &poem_compiler::catalog::Deployment) -> bool {
 
 #[test]
 fn the_zt_contract_states_the_cut_every_case() {
-    the_zt_contract_states_the_cut(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    the_zt_contract_states_the_cut(poem_compiler::catalog::sample());
 }
 
 /// [`the_zt_contract_states_the_cut_every_case`] over every split the
 /// catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn the_zt_contract_states_the_cut_every_split() {
-    the_zt_contract_states_the_cut(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn the_zt_contract_states_the_cut_every_row() {
+    the_zt_contract_states_the_cut(poem_compiler::catalog::every());
 }
 
 fn the_zt_contract_states_the_cut(

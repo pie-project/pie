@@ -45,6 +45,7 @@ inline float mxfp4_block_scale(uint8_t code) {
 #include "../prim/gemm_transforms.h"
 #include "../prim/gemm_mma.h"
 #include "../prim/gemm_loader.h"
+#include "moe/expert_at.h"
 
 template <typename T, int BM, int BK, int BN, int WM = 2, int WN = 2>
 [[kernel]] void dense_gemm_t(
@@ -125,6 +126,79 @@ template <typename T, int BM, int BK, int BN, int WM = 2, int WN = 2>
 instantiate_dense_gemm_t(bfloat16, bfloat, 32, 32, 32, 2, 2)
 
 instantiate_dense_gemm_t(bfloat16, bfloat, 8, 64, 32, 1, 2)
+
+// A routed bank's dense (bf16) experts over a sorted stack of routed rows:
+// row tile tid.y belongs to expert tile_expert[tid.y] (none past the stack's
+// end), whose [N][K] plane sits in the contiguous bank or where its table
+// says; every row tile is whole and N a whole number of column tiles.
+template <typename T, int BM, int BK, int BN, int WM, int WN>
+[[kernel]] void dense_gemm_t_routed(
+    const device T* w          [[buffer(0)]],
+    const device T* act        [[buffer(1)]],
+    device T* y                [[buffer(2)]],
+    const constant int& K      [[buffer(3)]],
+    const constant int& N      [[buffer(4)]],
+    const device int* tile_expert [[buffer(12)]],
+    PIE_EXPERT_TABLE_ARGS,
+    uint3 tid     [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int e = tile_expert[tid.y];
+  if (e < 0) return;
+  constexpr int BK_padded = BK + 16 / sizeof(T);
+  constexpr int tgp_size = WM * WN * SIMD_SIZE;
+  using loader_a_t = pie::gemm::BlockLoader<T, BM, BK, BK_padded, 1, tgp_size>;
+  using loader_b_t = pie::gemm::BlockLoader<T, BN, BK, BK_padded, 1, tgp_size>;
+  using mma_t = pie::gemm::
+      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+
+  threadgroup T As[BM * BK_padded];
+  threadgroup T Bs[BN * BK_padded];
+
+  const int y_row = int(tid.y) * BM;
+  const int y_col = int(tid.x) * BN;
+  const ulong row_bytes = ulong(K) * sizeof(T);
+  const device T* we = (const device T*)expert_plane(
+      (const device char*)w, codes_at, pieces, piece_rows, ulong(N) * row_bytes, row_bytes,
+      uint(e), uint(y_col));
+
+  loader_a_t loader_a(act + size_t(y_row) * size_t(K), K, As, simd_gid, simd_lid);
+  loader_b_t loader_b(we + size_t(y_col) * size_t(K), K, Bs, simd_gid, simd_lid);
+  mma_t mma_op(simd_gid, simd_lid);
+
+  int k = 0;
+  for (; k + BK <= K; k += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    loader_a.load_unsafe();
+    loader_b.load_unsafe();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mma_op.mma(As, Bs);
+    loader_a.next();
+    loader_b.next();
+  }
+  if (k < K) {
+    const short tail = short(K - k);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    loader_a.load_safe(short2(tail, short(BM)));
+    loader_b.load_safe(short2(tail, short(BN)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mma_op.mma(As, Bs);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mma_op.store_result(y + size_t(y_row) * size_t(N) + size_t(y_col), N);
+}
+
+#define instantiate_dense_gemm_t_routed(name, itype, bm, bk, bn, wm, wn)     \
+  template [[host_name(                                                      \
+      "dense_gemm_t_routed_" #name "_bm_" #bm "_bk_" #bk "_bn_" #bn)]]       \
+  [[kernel]] void dense_gemm_t_routed<itype, bm, bk, bn, wm, wn>(            \
+      const device itype*, const device itype*, device itype*,               \
+      const constant int&, const constant int&, const device int*,           \
+      PIE_EXPERT_TABLE_TYPES, uint3, uint, uint);
+
+instantiate_dense_gemm_t_routed(bfloat16, bfloat, 8, 64, 32, 1, 2)
+instantiate_dense_gemm_t_routed(bfloat16, bfloat, 16, 32, 32, 1, 2)
+instantiate_dense_gemm_t_routed(bfloat16, bfloat, 32, 32, 32, 2, 2)
 
 inline float bf16x2_dot(uint a, uint b) {
   const float a_lo = as_type<float>(a << 16);

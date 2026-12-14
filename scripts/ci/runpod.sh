@@ -5,14 +5,16 @@
 #
 #   runpod.sh start | stop | status
 set -euo pipefail
-api="https://rest.runpod.io/v1/pods/${RUNPOD_POD_ID:?}"
-call() { curl -sS --fail-with-body -X "$1" -H "Authorization: Bearer ${RUNPOD_API_KEY:?}" -H "Content-Type: application/json" "$api$2"; }
-status() { call GET "" | jq -r '"\(.desiredStatus) gpu=\(.machine.gpuTypeId // .gpu // "-") uptime=\(.runtime.uptimeInSeconds // 0)s"'; }
+# RunPod's REST API v2 (v1, rest.runpod.io, was retired in November 2026).
+api="https://api.runpod.io/v2/pods/${RUNPOD_POD_ID:?}"
+call() { curl -sS --fail-with-body -X "$1" -H "Authorization: Bearer ${RUNPOD_API_KEY:?}" -H "Content-Type: application/json" "$api$2" ${3:+-d "$3"}; }
+act() { call POST /action "{\"action\":\"$1\"}"; }
+status() { call GET "" | jq -r '"\(.status) gpu=\(.gpu.id // "-") uptime=\(.runtime.uptime // 0)s"'; }
 case "${1:?start|stop|status}" in
   status) status ;;
   start)
-    # A stopped pod resumes only when its host has the GPU free. RunPod answers
-    # 500 while it does not: keep asking for a while, then say so and leave
+    # A stopped pod resumes only when its host has the GPU free. RunPod refuses
+    # the start while it does not: keep asking for a while, then say so and leave
     # `up=false` for the workflow, which skips the CUDA job instead of failing.
     up() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "up=$1" >> "$GITHUB_OUTPUT"; return 0; }
     if ! s=$(status 2>&1); then
@@ -22,7 +24,7 @@ case "${1:?start|stop|status}" in
     echo "$s"
     case "$s" in RUNNING*) up true; exit 0 ;; esac
     for attempt in $(seq 1 20); do
-      if out=$(call POST /start 2>&1); then
+      if out=$(act start 2>&1); then
         for _ in $(seq 1 30); do
           s=$(status); echo "$s"
           case "$s" in RUNNING*) up true; exit 0 ;; esac
@@ -34,7 +36,7 @@ case "${1:?start|stop|status}" in
       sleep 45
     done
     # a start RunPod accepted late must not keep billing after the run gave up on it
-    call POST /stop >/dev/null 2>&1 || true
+    act stop >/dev/null 2>&1 || true
     echo "::warning::RunPod could not resume pod ${RUNPOD_POD_ID} (no free GPU on its host); the CUDA job is skipped"
     up false ;;
   stop)
@@ -49,6 +51,10 @@ case "${1:?start|stop|status}" in
         fi
       done
     fi
-    call POST /stop >/dev/null; echo "pod ${RUNPOD_POD_ID} stopped" ;;
+    # v2 refuses (409) a stop of a pod not running, starting or provisioning
+    case "$(status)" in
+      RUNNING* | STARTING* | PROVISIONING*) act stop >/dev/null; echo "pod ${RUNPOD_POD_ID} stopped" ;;
+      *) echo "pod ${RUNPOD_POD_ID} is not running" ;;
+    esac ;;
   *) echo "usage: $0 start|stop|status" >&2; exit 2 ;;
 esac

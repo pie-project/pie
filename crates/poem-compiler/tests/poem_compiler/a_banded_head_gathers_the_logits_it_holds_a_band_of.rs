@@ -19,15 +19,15 @@ fn readouts(trace: &Trace, v: ValueId) -> bool {
 /// a single rank owes none.
 #[test]
 fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case() {
-    gathers(poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()));
+    gathers(poem_compiler::catalog::sample());
 }
 
 /// [`a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case`] over
 /// every split the catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_split() {
-    gathers(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_row() {
+    gathers(poem_compiler::catalog::every());
 }
 
 fn gathers(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {

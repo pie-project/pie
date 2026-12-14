@@ -116,8 +116,45 @@ fn json_file(path: &Path) -> Result<Value, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|why| Error::Checkpoint(format!("cannot read {}: {why}", path.display())))?;
     let json: serde_json::Value = serde_json::from_str(&text)
+        .or_else(|why| serde_json::from_str(&python_literals(&text)).map_err(|_| why))
         .map_err(|why| Error::Checkpoint(format!("{} is not valid JSON: {why}", path.display())))?;
     Ok(cbor(&json))
+}
+
+/// `text` with the literals Python's `json` writes and JSON lacks, outside
+/// strings, spelled as JSON: `Infinity` as the largest finite f64 (a limit
+/// such as a time step's reads the same), `NaN` as null.
+pub fn python_literals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut in_string = false;
+    while let Some(c) = rest.chars().next() {
+        if in_string {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            if c == '\\' {
+                if let Some(e) = rest.chars().next() {
+                    out.push(e);
+                    rest = &rest[e.len_utf8()..];
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix("Infinity") {
+            out.push_str("1.7976931348623157e308");
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("NaN") {
+            out.push_str("null");
+            rest = tail;
+        } else {
+            in_string = c == '"';
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// A JSON value as the attribute value a source carries.
