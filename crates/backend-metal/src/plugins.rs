@@ -238,6 +238,16 @@ impl LoadedMetalPacks {
         if spec.symbol == "fused.gdn_gates" && run.rs_seat().is_some() {
             return Ok(false);
         }
+        // A routed MLP's activation between a chained gate-up and down is the
+        // chain's (`DispatchFused`'s arm): the gate-up left its rows sorted in
+        // the routed scratch, or the register tiles landed the activation, so
+        // a launch over the gate-up's own output would read rows never written.
+        if spec.symbol == "fused.glu"
+            && let (Some(packed), Some(y)) = (call.opt_in(0), call.opt_out(0))
+            && run.glu_in_chain(packed, y)
+        {
+            return Ok(false);
+        }
         // When a routed MLP's shared expert rides along on the register tiles,
         // `DispatchFused`'s arm lands the combined sum from the tile rooms.
         if spec.symbol == "fused.moe_sigmoid_gate_add"
