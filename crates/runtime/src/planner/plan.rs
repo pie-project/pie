@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use tokio::sync::Notify;
 
-use super::grant::{AllocationGrant, Demand, DevicePageReservation, RsSlotReservation};
+use super::grant::{Demand, DevicePageReservation, RsSlotReservation};
 use super::holdings::{swapped_page_count, swapped_rs_units};
 use super::inner::RestoreGate;
 use super::pool::{IdleShort, RunNeed};
@@ -12,7 +12,7 @@ use super::residency_planner::IdleOutcome;
 use super::wait::{EntryKey, WaitKind, Waiter};
 use super::{ProcessId, ResidencyPlanner, exec};
 use crate::store::rs::RsUnits;
-use crate::store::shared::StateShortage;
+use crate::store::shared::{ReserveShortage, StateShortage};
 
 enum Step {
     Absorb {
@@ -52,6 +52,7 @@ enum Step {
     /// Room is made for it only where `fund` (the fleet stalled or
     /// waiting at binds); free runs of its need send it again either way.
     EvictForRoles {
+        key: EntryKey,
         need: (u32, u32),
         fund: bool,
     },
@@ -82,7 +83,7 @@ pub(super) enum ServeOutcome {
 }
 
 enum Board {
-    Go(DevicePageReservation),
+    Go,
     Replan,
 }
 
@@ -926,6 +927,7 @@ impl ResidencyPlanner {
             self.pause_held();
         }
         self.reseat_released();
+        let shared = self.port.shared_state_pool().is_some();
         // Taken once a pass: every grow step of this pass goes on past it.
         let no_grow = self.no_grow.swap(false, Ordering::AcqRel);
         // The head restore whose pending bind's room was seen free this
@@ -1007,26 +1009,15 @@ impl ResidencyPlanner {
                     WaitKind::Restore { .. } | WaitKind::BindRoom { .. } => None,
                 };
                 let missing = waiter.kv_need().saturating_sub(inner.accum.len() as u32);
-                if missing > 0 {
+                let waits_on_roles = is_restore && inner.procs.get(&pid).is_some_and(|proc| {
+                    proc.bind_room.is_some() || proc.roles_short.is_some()
+                });
+                if missing > 0 && (!shared || waiter.rs_need().is_zero() || waits_on_roles)
+                {
                     return Step::Absorb {
                         count: missing,
                         queued: inner.burst_shortfall(),
                         fund_by_eviction: !is_restore || inner.nothing_in_flight(),
-                    };
-                }
-                // rs slots are taken whole when the head is served; a short
-                // pool is funded as paged pages are, by suspending holders.
-                let need = waiter.rs_need();
-                let seated = need.add(inner.seating_reserve(pid, rs_growth, need, rs_total));
-                let short = self.port.state_shortage(seated, 0);
-                let surplus = (inner.accum.len() as u32).saturating_sub(waiter.kv_need());
-                if let Some(need) = short {
-                    inner.queue.get_mut(&key).expect("head exists").state_change = Some(change);
-                    return Step::ShortRs {
-                        need,
-                        ask: seated,
-                        fund_by_eviction: !is_restore || inner.nothing_in_flight(),
-                        surplus,
                     };
                 }
                 match demand {
@@ -1103,12 +1094,92 @@ impl ResidencyPlanner {
                         _ => match inner.restore_gate(pid) {
                             RestoreGate::Serve => Step::ServeRestore { key, pid },
                             RestoreGate::Evict { need, fund } => {
-                                Step::EvictForRoles { need, fund }
+                                Step::EvictForRoles { key, need, fund }
                             }
                         },
                     },
                 }
             });
+            let mut grant = None;
+            let step = match step {
+                Step::ServeAllocation { key, .. }
+                | Step::ServeRestore { key, .. }
+                | Step::EvictForRoles { key, .. }
+                | Step::RestoreBindRoom { key, .. } => {
+                    let restore = if let Step::ServeRestore { pid, .. } = step {
+                        let (model, engine) = self.port.locus();
+                        Some(Demand {
+                            kv_pages: swapped_page_count(pid, model, engine),
+                            rs: swapped_rs_units(pid, model, engine),
+                        })
+                    } else {
+                        None
+                    };
+                    let Some((need, keep, spare, queued, fund)) = self.with_inner(|inner| {
+                        if let Some(fresh) = restore {
+                            let WaitKind::Restore { demand } = &mut inner.queue.get_mut(&key)?.kind
+                            else {
+                                return None;
+                            };
+                            if std::mem::replace(demand, fresh) != fresh {
+                                return None;
+                            }
+                        }
+                        let head = inner.queue.get(&key)?;
+                        let gathered = inner.accum.len() as u32;
+                        let rs = head.rs_need();
+                        let need = Demand {
+                            kv_pages: head.kv_need().saturating_sub(gathered),
+                            rs,
+                        };
+                        let keep = inner.seating_reserve(head.pid, rs_growth, rs, rs_total);
+                        let fund = !matches!(head.kind, WaitKind::Restore { .. })
+                            || inner.nothing_in_flight();
+                        Some((
+                            need,
+                            keep,
+                            gathered.saturating_sub(head.kv_need()),
+                            inner.burst_shortfall(),
+                            fund,
+                        ))
+                    }) else {
+                        continue;
+                    };
+                    let ask = need.rs.add(keep);
+                    let reserved = match step {
+                        Step::EvictForRoles { .. } | Step::RestoreBindRoom { .. } => self
+                            .port
+                            .state_shortage(ask, 0)
+                            .map_or(Ok(None), |short| Err(ReserveShortage::State(short))),
+                        _ => self.reserve(need, keep).map(Some),
+                    };
+                    match reserved {
+                        Ok(taken) => {
+                            grant = taken;
+                            step
+                        }
+                        Err(ReserveShortage::Kv) => Step::Absorb {
+                            count: need.kv_pages,
+                            queued,
+                            fund_by_eviction: fund,
+                        },
+                        Err(ReserveShortage::State(short)) => {
+                            self.with_inner(|inner| {
+                                if let Some(waiter) = inner.queue.get_mut(&key) {
+                                    waiter.state_change = Some(change);
+                                }
+                            });
+                            Step::ShortRs {
+                                need: short,
+                                ask,
+                                fund_by_eviction: fund,
+                                surplus: spare,
+                            }
+                        }
+                    }
+                }
+                _ => step,
+            };
             let fund_by_eviction = match step {
                 // Every pass that stops says where, for the stall line.
                 Step::Done(ended) => {
@@ -1360,6 +1431,7 @@ impl ResidencyPlanner {
                 Step::EvictForRoles {
                     need: (run, pieces),
                     fund,
+                    ..
                 } => {
                     // What the restore's step takes, as the map and the
                     // census read it ([`Self::head_room`]).
@@ -1637,50 +1709,32 @@ impl ResidencyPlanner {
                     fund_by_eviction
                 }
                 Step::ServeAllocation { key, demand } => {
-                    let Some(rs) = self.reserve_rs_slots(demand.rs) else {
-                        if self.wait_on_grow(
-                            no_grow,
-                            Demand {
-                                kv_pages: 0,
-                                rs: demand.rs,
-                            },
-                        ) {
-                            self.plan_stopped("allocation: waits on a grow for its state");
-                            return true;
+                    let wake = self.with_inner(|inner| {
+                        let gathered = demand
+                            .kv_pages
+                            .saturating_sub(grant.as_ref()?.remaining_kv() as u32);
+                        if !inner.unmet_head().is_some_and(|(head, _)| head == key)
+                            || (inner.accum.len() as u32) < gathered
+                        {
+                            return None;
                         }
-                        continue;
-                    };
-                    let outcome = self.with_inner(|inner| {
-                        match inner.unmet_head() {
-                            Some((head, _)) if head == key => {}
-                            _ => return ServeOutcome::Stale(rs),
-                        }
-                        if (inner.accum.len() as u32) < demand.kv_pages {
-                            return ServeOutcome::Stale(rs);
-                        }
-                        let kv = inner.accum.donate(demand.kv_pages);
+                        let mut grant = grant.take().expect("allocation holds a grant");
+                        grant.include_gathered(inner.accum.donate(gathered));
                         let waiter = inner.queue.get_mut(&key).expect("head exists");
                         let WaitKind::Allocation {
                             outcome, notify, ..
                         } = &mut waiter.kind
                         else {
-                            unreachable!("ServeAllocation only targets allocation entries");
+                            unreachable!("allocation targets allocation entries");
                         };
-                        debug_assert!(outcome.is_none(), "unserved head carries no outcome");
-                        *outcome = Some(Ok(AllocationGrant::new(kv, rs)));
-                        ServeOutcome::Served(notify.clone())
+                        *outcome = Some(Ok(grant));
+                        Some(notify.clone())
                     });
-                    match outcome {
-                        ServeOutcome::Served(notify) => {
-                            self.stats.serves.fetch_add(1, Ordering::Relaxed);
-                            notify.notify_waiters();
-                            continue;
-                        }
-                        ServeOutcome::Stale(rs) => {
-                            drop(rs);
-                            continue;
-                        }
+                    if let Some(wake) = wake {
+                        self.stats.serves.fetch_add(1, Ordering::Relaxed);
+                        wake.notify_waiters();
                     }
+                    continue;
                 }
                 Step::ServeAllocationBurst { extra } => {
                     if extra > 0 {
@@ -1699,43 +1753,15 @@ impl ResidencyPlanner {
                     continue;
                 }
                 Step::ServeRestore { key, pid } => {
-                    let (model, engine) = self.port.locus();
-                    let need = Demand {
-                        kv_pages: swapped_page_count(pid, model, engine),
-                        rs: swapped_rs_units(pid, model, engine),
-                    };
-                    let stale = self.with_inner(|inner| match inner.queue.get_mut(&key) {
-                        Some(Waiter {
-                            kind: WaitKind::Restore { demand },
-                            ..
-                        }) if *demand != need => {
-                            *demand = need;
-                            true
-                        }
-                        _ => false,
-                    });
-                    if stale {
-                        continue;
-                    }
-                    let Some(slots) = self.reserve_rs_slots(need.rs) else {
-                        if self.wait_on_grow(
-                            no_grow,
-                            Demand {
-                                kv_pages: 0,
-                                rs: need.rs,
-                            },
-                        ) {
-                            self.plan_stopped("restore: waits on a grow for its state");
-                            return true;
-                        }
-                        continue;
-                    };
+                    let mut grant = grant.expect("restore holds a grant");
                     let boarded = self.with_inner(|inner| {
-                        match inner.unmet_head() {
-                            Some((head, _)) if head == key => {}
+                        let gathered = match inner.unmet_head() {
+                            Some((head, waiter)) if head == key => {
+                                waiter.kv_need().saturating_sub(grant.remaining_kv() as u32)
+                            }
                             _ => return Board::Replan,
-                        }
-                        if (inner.accum.len() as u32) < need.kv_pages {
+                        };
+                        if (inner.accum.len() as u32) < gathered {
                             return Board::Replan;
                         }
                         // Suspended for a bind: the one restored at a time.
@@ -1786,10 +1812,11 @@ impl ResidencyPlanner {
                                 });
                             }
                         }
-                        Board::Go(inner.accum.donate(need.kv_pages))
+                        grant.include_gathered(inner.accum.donate(gathered));
+                        Board::Go
                     });
                     match boarded {
-                        Board::Go(pages) => {
+                        Board::Go => {
                             // What its placement chose (its unpark's pieces,
                             // then its pending bind's runs) is held for it
                             // until its unpark and bind land: no head served
@@ -1835,13 +1862,11 @@ impl ResidencyPlanner {
                             // Said as the pass's end for this head: a restore
                             // refused and queued again showed "ended=none".
                             self.plan_ended(key, "restore sent", false, &[]);
+                            let (pages, slots) = grant.into_parts();
                             exec::spawn_restore(self.clone(), pid, pages, slots);
                             continue;
                         }
-                        Board::Replan => {
-                            drop(slots);
-                            continue;
-                        }
+                        Board::Replan => continue,
                     }
                 }
             };

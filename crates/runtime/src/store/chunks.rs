@@ -283,6 +283,7 @@ impl<I: PoolId> ShapePool<I> {
     ) {
         if let Some(shared) = self.shared_pool() {
             shared.lock().unwrap().vm = Arc::downgrade(&tracker);
+            let _ = tracker.device_pool.set(Arc::downgrade(shared));
         }
         let first_id = match self.slots {
             Backing::Shape(_, _) => 1,
@@ -485,19 +486,7 @@ impl<I: PoolId> ShapePool<I> {
             .lock()
             .unwrap()
             .take_refs_outside(shape, n as u64, outside)?;
-        let refs: Vec<u32> = if let Some(vm_ids) = &mut self.vm_ids {
-            credits.into_iter().map(|c| vm_ids.mint(c)).collect()
-        } else {
-            credits
-        };
-        if let Some((tracker, kind)) = &self.vm {
-            tracker.note_alloc(*kind, &refs);
-        }
-        Some(
-            refs.into_iter()
-                .map(|r| I::from_index(self.base + r))
-                .collect(),
-        )
+        Some(self.adopt_credits(credits))
     }
 
     /// Whether the ids are an engine's shared pool's.
@@ -549,7 +538,7 @@ impl<I: PoolId> ShapePool<I> {
     /// The `n` lowest free ids, ascending, or none when fewer than `n`
     /// stand free.
     pub fn try_alloc_n(&mut self, n: usize) -> Option<Vec<I>> {
-        if self.vm_target_capacity().is_some() && n > self.available() {
+        if !self.is_shared() && n > self.available() {
             return None;
         }
         let credits: Vec<u32> = match &mut self.slots {
@@ -562,6 +551,10 @@ impl<I: PoolId> ShapePool<I> {
             Backing::Shape(shared, shape) => shared.lock().unwrap().take_refs(*shape, n as u64)?,
             Backing::Records(shared) => shared.lock().unwrap().take_records(n)?,
         };
+        Some(self.adopt_credits(credits))
+    }
+
+    pub(super) fn adopt_credits(&mut self, credits: Vec<u32>) -> Vec<I> {
         let refs: Vec<u32> = if let Some(vm_ids) = &mut self.vm_ids {
             credits.into_iter().map(|c| vm_ids.mint(c)).collect()
         } else {
@@ -570,11 +563,9 @@ impl<I: PoolId> ShapePool<I> {
         if let Some((tracker, kind)) = &self.vm {
             tracker.note_alloc(*kind, &refs);
         }
-        Some(
-            refs.into_iter()
-                .map(|r| I::from_index(self.base + r))
-                .collect(),
-        )
+        refs.into_iter()
+            .map(|r| I::from_index(self.base + r))
+            .collect()
     }
 
     /// `ids` go back once the fire at `epoch` retires.
@@ -682,38 +673,12 @@ impl<I: PoolId> ShapePool<I> {
     /// stated `target_capacity_pages`, so KV and RS cannot overcommit together.
     pub fn available(&self) -> usize {
         let raw = self.raw_available();
-        let Some((tracker, kind)) = self.vm.as_ref() else {
-            return raw;
-        };
-        let target_kv = tracker.target_capacity_pages();
-        if target_kv == 0 {
+        if self.is_shared() {
             return raw;
         }
-        match (kind, &self.slots) {
-            (::engine::wire::PageKind::Kv, Backing::Shape(shared, shape)) => {
-                let combined_kv = shared
-                    .lock()
-                    .unwrap()
-                    .vm_kv_available_pages(*shape, target_kv);
-                let by_kv_target =
-                    raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize);
-                raw.min(by_kv_target).min(combined_kv)
-            }
-            (::engine::wire::PageKind::Kv, _) => {
-                raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize)
-            }
-            (
-                ::engine::wire::PageKind::RsBuffer | ::engine::wire::PageKind::WindowBuffer,
-                Backing::Shape(shared, shape),
-            ) => {
-                let s = shared.lock().unwrap();
-                let partial = s.pool().partial_free(*shape);
-                let combined = partial
-                    .saturating_add(u64::from(s.shape_slots_fitting(*shape, s.state_room())));
-                raw.min(usize::try_from(combined).unwrap_or(usize::MAX))
-            }
-            _ => raw,
-        }
+        self.vm_target_capacity().map_or(raw, |target| {
+            raw.saturating_sub(self.capacity.saturating_sub(target) as usize)
+        })
     }
 
     /// The slots this VM-backed pool can hand out under the shard's last stated
@@ -747,9 +712,7 @@ impl<I: PoolId> ShapePool<I> {
     fn raw_available(&self) -> usize {
         match &self.slots {
             Backing::Own(pool) => pool.available(0) as usize,
-            Backing::Shape(shared, shape) => {
-                shared.lock().unwrap().pool().available(*shape) as usize
-            }
+            Backing::Shape(shared, shape) => shared.lock().unwrap().available_refs(*shape) as usize,
             Backing::Records(shared) => shared.lock().unwrap().records_available() as usize,
         }
     }

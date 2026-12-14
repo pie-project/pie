@@ -71,6 +71,58 @@ fn stores_of(facts: &ChunkFacts) -> (Shared, crate::store::registry::Stores) {
     (shared, stores)
 }
 
+#[test]
+fn concurrent_kv_and_record_takes_share_the_vm_target() {
+    let (shared, stores) = stores_of(&windowed_facts());
+    let vm = Arc::new(crate::store::vm::VmTracker::default());
+    stores.kv.lock().attach_vm_tracker(vm.clone());
+    let list = shared.lock().unwrap().list().unwrap();
+    vm.on_capacity(::engine::CapacityUpdate {
+        target_capacity_pages: list.slots_per_chunk,
+        ..Default::default()
+    });
+
+    let ready = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let page = scope.spawn(|| {
+            assert!(
+                shared
+                    .lock()
+                    .unwrap()
+                    .vm_kv_available_pages(list.pool, list.slots_per_chunk)
+                    > 0
+            );
+            ready.wait();
+            shared.lock().unwrap().take_refs(list.pool, 1)
+        });
+        assert!(shared.lock().unwrap().records_available() > 0);
+        ready.wait();
+        let record = shared.lock().unwrap().take_records(1);
+        assert_ne!(page.join().unwrap().is_some(), record.is_some());
+    });
+}
+
+#[test]
+fn queued_kv_fits_the_vm_target_after_a_record_returns() {
+    let (shared, stores) = stores_of(&windowed_facts());
+    let vm = Arc::new(crate::store::vm::VmTracker::default());
+    let mut kv = stores.kv.lock();
+    kv.attach_vm_tracker(vm.clone());
+    let cap = shared.lock().unwrap().list().unwrap().slots_per_chunk;
+    vm.on_capacity(::engine::CapacityUpdate {
+        target_capacity_pages: cap,
+        ..Default::default()
+    });
+
+    let record = shared.lock().unwrap().take_records(1).unwrap();
+    assert!(kv.reserve_device_pages(cap as usize).is_none());
+    kv.note_short(cap);
+    shared.lock().unwrap().give_records(&record);
+    assert_eq!(kv.available_pages(), cap as usize);
+    let pages = kv.reserve_device_pages(cap as usize).unwrap();
+    kv.release_device_reservation(pages);
+}
+
 /// The window buffer's slots the pool holds now.
 fn wb_live(shared: &Shared) -> u64 {
     shared.lock().unwrap().pool().shape_demand(WB_POOL).live

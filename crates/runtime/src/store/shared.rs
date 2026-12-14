@@ -1654,7 +1654,7 @@ impl SharedPool {
             .shape(kv_shape)
             .map_or(1, |s| s.slots_per_chunk.max(1));
         let demand = self.pool.shape_demand(kv_shape);
-        let kv_out = demand.live.saturating_add(demand.cached);
+        let kv_out = demand.live + demand.cached;
         let kv_chunks = self.pool.shape_chunks(kv_shape);
         let non_kv_chunks = self.pool.state_chunks().saturating_sub(kv_chunks);
         let non_kv_as_pages = u64::from(non_kv_chunks).saturating_mul(u64::from(spc));
@@ -1718,6 +1718,13 @@ impl SharedPool {
     /// `n` fresh slots of `shape` for the store, as slot refs; none when
     /// they do not all fit.
     pub fn take_refs(&mut self, shape: ShapeId, n: u64) -> Option<Vec<u32>> {
+        if n > self.available_refs(shape) {
+            return None;
+        }
+        self.take_fitting_refs(shape, n)
+    }
+
+    fn take_fitting_refs(&mut self, shape: ShapeId, n: u64) -> Option<Vec<u32>> {
         let slots = self.pool.acquire(STORE, shape, n).ok()?;
         Some(slots.iter().map(|&slot| self.pool.slot_ref(slot)).collect())
     }
@@ -1870,20 +1877,14 @@ impl SharedPool {
 
     /// `n` fresh records, ids lowest first; none when they do not all fit.
     pub fn take_records(&mut self, n: usize) -> Option<Vec<u32>> {
-        if n == 0 {
-            return Some(Vec::new());
-        }
-        if self.live_records() + n > self.records_capacity() as usize {
-            return None;
-        }
-        let needs: Vec<(ShapeId, u64)> = self
-            .fixed
-            .iter()
-            .map(|shape| (shape.pool, n as u64 * u64::from(shape.pieces)))
-            .collect();
-        if !self.pool.fits(&needs) {
-            return None;
-        }
+        let need = crate::store::rs::RsUnits::of(u32::try_from(n).ok()?, 0);
+        self.state_shortage(need, 0)
+            .is_none()
+            .then(|| self.take_fitting_records(n))
+    }
+
+    fn take_fitting_records(&mut self, n: usize) -> Vec<u32> {
+        let needs = self.state_takes(crate::store::rs::RsUnits::of(n as u32, 0));
         let mut taken: Vec<Vec<Slot>> = Vec::with_capacity(self.fixed.len());
         for &(shape, slots) in &needs {
             taken.push(
@@ -1915,7 +1916,7 @@ impl SharedPool {
             };
             ids.push(id);
         }
-        Some(ids)
+        ids
     }
 
     /// The store lets records `ids` go; no fire reads them any more.
@@ -3126,5 +3127,6 @@ pub(crate) mod tests;
 pub mod programs;
 mod shortage;
 mod target;
+pub use shortage::ReserveShortage;
 pub use shortage::StateShortage;
 pub use target::SharedGrow;

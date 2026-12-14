@@ -3117,6 +3117,26 @@ impl RsStore {
     /// `need`'s state slots, rs pages and (a hybrid's) window-buffer
     /// slots; none unless all fit.
     fn alloc(&mut self, need: RsUnits) -> Option<(Vec<RsSlotId>, Vec<RsSlotId>, Vec<RsSlotId>)> {
+        if let Some(shared) = self
+            .slots
+            .shared_pool()
+            .or(self.pages.shared_pool())
+            .cloned()
+        {
+            let [_, slots, pages, windows] = shared
+                .lock()
+                .unwrap()
+                .reserve(
+                    crate::planner::Demand {
+                        rs: need,
+                        ..Default::default()
+                    },
+                    RsUnits::default(),
+                )
+                .ok()?;
+            let grant = self.adopt_reserved(slots, pages, windows);
+            return Some((grant.slots, grant.pages, grant.wpages));
+        }
         let slots = self.slots.try_alloc_n(need.slots as usize)?;
         let Some(pages) = self
             .pages
@@ -3139,6 +3159,19 @@ impl RsStore {
             pages,
             wpages,
         })
+    }
+
+    pub(crate) fn adopt_reserved(
+        &mut self,
+        slots: Vec<u32>,
+        pages: Vec<u32>,
+        wpages: Vec<u32>,
+    ) -> RsGrant {
+        RsGrant {
+            slots: self.slots.adopt_credits(slots),
+            pages: self.pages.adopt_credits(pages),
+            wpages: self.wpages.adopt_credits(wpages),
+        }
     }
 
     pub fn release_reservation(&mut self, grant: RsGrant) {
