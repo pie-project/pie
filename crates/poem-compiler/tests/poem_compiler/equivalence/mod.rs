@@ -16,6 +16,7 @@ pub mod audio;
 pub mod f5_tts;
 pub mod kokoro;
 pub mod omnivoice;
+pub mod voxcpm2;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
