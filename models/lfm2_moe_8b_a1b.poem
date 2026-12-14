@@ -1,0 +1,25 @@
+# LiquidAI LFM2 8B-A1B (LiquidAI/LFM2-8B-A1B).
+
+load("./lib/lfm2_moe.poem", "LFM2_TOKENIZER", "lfm2_moe")
+
+SIZE = struct(
+    layers = 24,
+    vocab = 65536,
+    hidden = 2048,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 64,
+    attn_layers = [2, 6, 10, 14, 18, 21],
+    conv_width = 3,
+    dense_layers = 2,
+    dense_inter = 7168,
+    experts = 32,
+    top_k = 4,
+    moe_inter = 1792,
+    scaling = 1.0,
+    theta = 1000000.0,
+    eps = 1e-5,
+    tokenizer = LFM2_TOKENIZER,
+)
+
+MODEL = lfm2_moe(SIZE)

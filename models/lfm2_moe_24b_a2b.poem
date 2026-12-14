@@ -1,0 +1,25 @@
+# LiquidAI LFM2.5 24B-A2B (LiquidAI/LFM2.5-24B-A2B).
+
+load("./lib/lfm2_moe.poem", "lfm2_moe")
+
+SIZE = struct(
+    layers = 40,
+    vocab = 128000,
+    hidden = 2048,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 64,
+    # Every fourth layer from layer 2 attends.
+    attn_layers = [l for l in range(40) if l % 4 == 2],
+    conv_width = 3,
+    dense_layers = 2,
+    dense_inter = 11776,
+    experts = 64,
+    top_k = 4,
+    moe_inter = 1536,
+    scaling = 1.0,
+    theta = 10000000.0,
+    eps = 1e-5,
+)
+
+MODEL = lfm2_moe(SIZE)

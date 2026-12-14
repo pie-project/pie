@@ -14,6 +14,7 @@
 
 pub mod gpt2;
 pub mod gpt_neox;
+pub mod lfm2_moe;
 pub mod lfm3;
 
 use std::collections::{BTreeMap, BTreeSet};
