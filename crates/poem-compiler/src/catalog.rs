@@ -320,7 +320,7 @@ impl Catalog {
     pub fn of_tree(tree: &Tree) -> (Catalog, Vec<Refused>) {
         let mut catalog = Catalog::empty();
         let mut refused = Vec::new();
-        for (name, files) in &tree.packages {
+        for (name, files) in tree.packages.iter().filter(|(_, files)| !is_program(files)) {
             let added = loaded(name, files, &tree.library)
                 .and_then(|package| catalog.add(Arc::new(package)));
             if let Err(why) = added {
@@ -335,7 +335,10 @@ impl Catalog {
     /// holds no package of that name. Unlike [`Catalog::of_tree`] it does not
     /// see the other packages, so it cannot refuse a model two packages hold.
     pub fn one_of_tree(tree: &Tree, name: &str) -> Option<Result<Package, Refused>> {
-        let (_, files) = tree.packages.iter().find(|(n, _)| n == name)?;
+        let (_, files) = tree
+            .packages
+            .iter()
+            .find(|(n, files)| n == name && !is_program(files))?;
         Some(loaded(name, files, &tree.library))
     }
 
@@ -815,6 +818,14 @@ fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
     (name, None)
 }
 
+/// Whether `files`, a package of a tree, are a program's entry instead
+/// (`MODEL = model(...)`, one file at the top of the models directory): one
+/// `Program::open` reads alone, never a package of the catalog. A tree holds
+/// it as it holds the packages, so one written over a package replaces it.
+fn is_program(files: &[(String, String)]) -> bool {
+    matches!(files, [(_, text)] if poem::star::is_entry(text))
+}
+
 /// The package `name` of `files` and the `library` it may load.
 fn loaded(
     name: &str,
@@ -860,11 +871,6 @@ impl Tree {
             if let Some(name) = one_file(&dir) {
                 let text = std::fs::read_to_string(&dir)
                     .map_err(|why| io(&format!("read {dir:?}"), why))?;
-                // A program's entry (`MODEL = model(...)`) is opened alone,
-                // by `Program::open`, never as a package of the catalog.
-                if poem::star::is_entry(&text) {
-                    continue;
-                }
                 let file = format!("{name}.poem");
                 packages.push((name, vec![(file, text)]));
                 continue;
@@ -899,9 +905,6 @@ impl Tree {
             if dir == "lib" || dir.starts_with("lib/") {
                 let name = format!("{LIBRARY}{}", &path["lib/".len()..]);
                 put(&mut self.library, name, text);
-            } else if dir.is_empty() && poem::star::is_entry(&text) {
-                // A program's entry is no package: one it replaces goes.
-                self.packages.retain(|(name, _)| name != stem);
             } else if dir.is_empty() {
                 let at = package_at(&mut self.packages, stem);
                 *at = vec![(file.to_string(), text)];

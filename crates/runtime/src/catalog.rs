@@ -234,6 +234,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_embedded_catalog_loads_its_program_entries_left_out() {
+        // `build.rs` embeds every top-level `.poem` of `models/`, a program's
+        // entry (`qwen35_tiny.poem`) among them: the catalog leaves it out.
+        let tree = embedded_tree();
+        assert!(tree.packages.iter().any(|(n, _)| n == "qwen35_tiny"));
+        let catalog = embedded();
+        assert!(catalog.package("qwen35").is_some());
+        assert!(catalog.package("qwen35_tiny").is_none());
+    }
+
+    #[test]
+    fn an_overlay_of_a_program_entry_replaces_the_package_it_names() {
+        let entry = "MODEL = model(struct(), lambda s, inputs: None)\n";
+        let catalog = overlaid([("glm5.poem".to_string(), entry.to_string())]).unwrap();
+        assert!(catalog.package("glm5").is_none());
+        assert!(catalog.package("qwen35").is_some());
+    }
+
+    #[test]
     fn an_overlay_replaces_and_adds_packages() {
         let embedded = embedded_tree();
         let tree = embedded
