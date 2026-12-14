@@ -258,3 +258,9 @@ Pre-existing failure on main, not caused by the redesign:
   transition only. Entries are top-level `models/qwen35_<size>.poem`, which the catalog
   ignores. After the last spec moves, the old file is deleted and the family becomes
   `models/qwen35.poem`.
+- **Parts are declared.** A model that reads any weight with `part=` declares
+  `model(…, parts = […])`, and an undeclared part is an open-time error. There is no fallback
+  to inferring parts by probing, because real `extra` functions need the checkpoint. Part
+  weights are read only through `read_*(part=)` wrappers. `live_parts(src)` probes the
+  recognized format: a declared part that format reads nothing for is cut, and a probed part
+  that was not declared is an error.
