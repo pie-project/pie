@@ -13,7 +13,7 @@ load("//lib/mlp.poem", "relu2")
 load("//lib/nn.poem", "causal_conv", "rmsnorm")
 load("//pie/codec.poem", released = "bank", read_weight = "weight")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, generation_suffix = "<think>\n", stop = ["<|im_end|>"])
+TEMPLATE = template("chatml", thinking = True, tools = True, generation_suffix = "<think>\n", quiet_suffix = "<think></think>", stop = ["<|im_end|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>"]])
 
 SPECS = [

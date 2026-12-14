@@ -24,6 +24,10 @@ pub struct ChatML {
     /// and later write them; otherwise in Hermes JSON.
     pub xml_tools: bool,
     pub generation_suffix: String,
+    /// What follows the assistant header when thinking is off, where the
+    /// reference template writes other than `<think>\n\n</think>\n\n`
+    /// (Nemotron 3: `<think></think>`).
+    pub quiet_suffix: String,
     pub stop_tokens: Vec<String>,
 }
 
@@ -79,7 +83,9 @@ impl ChatMLInstruct {
         // An empty thinking block, as the reference template writes for
         // `enable_thinking: false`.
         let mut quiet_header = header("assistant");
-        if config.thinking {
+        if config.thinking && !config.quiet_suffix.is_empty() {
+            quiet_header.extend(tokenizer.encode(&config.quiet_suffix));
+        } else if config.thinking {
             let gap = tokenizer.encode("\n\n");
             quiet_header.push(special(&tokenizer, THINK_OPEN)?);
             quiet_header.extend(&gap);
@@ -613,6 +619,7 @@ mod tests {
             tools: true,
             xml_tools: false,
             generation_suffix: String::new(),
+            quiet_suffix: String::new(),
             stop_tokens: vec!["<|im_end|>".to_string()],
         }
     }
