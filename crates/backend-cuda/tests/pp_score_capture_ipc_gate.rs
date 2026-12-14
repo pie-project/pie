@@ -299,6 +299,7 @@ fn bind_score_reader(shell: &mut Shell, rows: u32) -> engine::InstanceId {
             let first = chan_next;
             chan_next += r.footprint.slots;
             RingSlots {
+                chunks: None,
                 channel: r.channel,
                 slots: (first..chan_next).collect(),
             }
@@ -346,6 +347,7 @@ fn bind_score_reader(shell: &mut Shell, rows: u32) -> engine::InstanceId {
             &[None],
             &[engine::ChannelId(1)],
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: inst_slots,
                 rings,
                 scratch,

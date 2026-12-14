@@ -540,6 +540,7 @@ impl Rig {
             .bind(
                 &mut self.engine,
                 InstanceBinding {
+                    instance_chunks: None,
                     program,
                     channels,
                     seeds: Vec::new(),

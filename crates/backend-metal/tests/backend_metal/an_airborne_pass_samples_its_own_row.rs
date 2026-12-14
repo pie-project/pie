@@ -134,6 +134,7 @@ fn bind_envelope(shell: &mut Shell, vocab: u32, slot: u32) -> engine::InstanceId
             let slots = (next..next + ring.footprint.slots).collect();
             next += ring.footprint.slots;
             engine::RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots,
             }

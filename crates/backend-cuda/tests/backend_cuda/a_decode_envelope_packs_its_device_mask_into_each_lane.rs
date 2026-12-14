@@ -268,6 +268,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
             &adopted,
             &ids,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: slots.0,
                 rings: slots.1,
                 scratch,

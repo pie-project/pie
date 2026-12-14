@@ -639,6 +639,7 @@ pub(super) fn own_rings(rings: &[u32], parts: &[Part]) -> Vec<RingSlots> {
         .iter()
         .zip(parts.iter().skip(1))
         .map(|(&channel, part)| RingSlots {
+            chunks: None,
             channel,
             slots: part.refs.clone(),
         })

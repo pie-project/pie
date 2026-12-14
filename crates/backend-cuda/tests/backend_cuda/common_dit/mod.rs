@@ -579,6 +579,7 @@ impl Rig {
         let bound = self.guest.bind(
             &mut self.engine,
             InstanceBinding {
+                instance_chunks: None,
                 program,
                 channels: vec![latent, timestep, positions, out],
                 seeds: Vec::new(),

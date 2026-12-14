@@ -155,6 +155,7 @@ impl Slots {
             .iter()
             .filter(|ring| !registered.contains(&binding.channels[ring.channel as usize]))
             .map(|ring| RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots: self
                     .channel

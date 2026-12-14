@@ -100,6 +100,7 @@ fn bind(shell: &mut Shell, program: engine::ProgramId, rows: u32) -> engine::Ins
             let slots = (next..next + ring.footprint.slots).collect();
             next += ring.footprint.slots;
             engine::RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots,
             }
