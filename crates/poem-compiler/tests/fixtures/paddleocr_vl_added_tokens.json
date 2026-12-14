@@ -1,0 +1,15 @@
+{
+ "source": "PaddlePaddle/PaddleOCR-VL tokenizer.json, the added tokens its markers and ends are",
+ "added": {
+  "<unk>": 0,
+  "<s>": 1,
+  "</s>": 2,
+  "<|end_of_sentence|>": 100272,
+  "<|IMAGE_PLACEHOLDER|>": 100295,
+  "<|IMAGE_SEP|>": 101303,
+  "<|image_pad|>": 101304,
+  "<|IMAGE_START|>": 101305,
+  "<|IMAGE_END|>": 101306,
+  "<|video_pad|>": 101307
+ }
+}
