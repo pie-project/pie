@@ -3324,7 +3324,16 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             mlx_stored(src, w, name, columns)
         }
         DType::E4m3 => {
-            if has(&format!("{name}_scale_inv")) {
+            let inv = format!("{name}_scale_inv");
+            if has(&inv) {
+                // MXFP8 releases (MiniMax-M3's) name their e8m0 exponents
+                // `_scale_inv` too; block FP8's factors are f32 or bf16.
+                if matches!(
+                    stored_encoding(src, &inv)?,
+                    Encoding::Raw(DType::U8 | DType::E8m0)
+                ) {
+                    return Ok(Dtype::Mxfp8);
+                }
                 return Ok(Dtype::E4m3tile128);
             }
             let scale = beside("weight_scale").filter(|n| has(n));
@@ -3354,6 +3363,15 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             )))
         }
         DType::U8 if beside("weight_scale_2").is_some_and(|n| has(&n)) => Ok(Dtype::Nvfp4),
+        // compressed-tensors' NVFP4: e2m1 pairs (`.weight_packed`) beside a
+        // `.weight_global_scale`.
+        DType::U8
+            if name
+                .strip_suffix(".weight_packed")
+                .is_some_and(|stem| has(&format!("{stem}.weight_global_scale"))) =>
+        {
+            Ok(Dtype::Nvfp4)
+        }
         other => Ok(other),
     }
 }
