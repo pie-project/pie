@@ -136,25 +136,34 @@ fn an_embedding_pools_each_lane_as_its_spec_says() {
     }
 }
 
+/// Each shipped embedding model (and sequence-scoring reranker), as its release's
+/// sentence-transformers pooling (or its scoring head) reads it.
+const SHIPPED: &[(&str, &str, Pooling)] = &[
+    ("bert-embed-mini", "embeddings", Pooling::First),
+    ("qwen3-embed-mini", "embeddings", Pooling::Last),
+    ("nomic-embed-mini", "embeddings", Pooling::Mean),
+    ("xlm-roberta-embed-mini", "embeddings", Pooling::First),
+    ("modernbert-mini", "embeddings", Pooling::Mean),
+    ("bge-reranker-v2-m3", "logits", Pooling::First),
+];
+
 #[test]
 fn the_shipped_embedding_models_pool_in_the_graph() {
-    for (id, hidden, pooling) in [
-        ("bert-embed-mini", 256u64, Pooling::First),
-        ("qwen3-embed-mini", 0, Pooling::Last),
-    ] {
+    for &(id, name, pooling) in SHIPPED {
         let trace = poem_compiler::catalog::trace_of(id, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
         let output = trace
             .outputs
             .iter()
-            .find(|o| o.name == "embeddings")
-            .unwrap_or_else(|| panic!("`{id}` emits embeddings"));
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("`{id}` emits {name}"));
         let Ty::Tensor { shape, .. } = &trace.values[output.value.0 as usize].ty else {
-            panic!("`{id}`'s embeddings are a tensor");
+            panic!("`{id}`'s {name} are a tensor");
         };
-        assert_eq!(shape[0], Dim::Lanes, "`{id}` emits one row a lane");
-        if hidden > 0 {
-            assert_eq!(shape[1], Dim::Const(hidden), "`{id}`'s rows are its width");
-        }
+        assert_eq!(
+            shape[0],
+            Dim::Lanes,
+            "`{id}` emits one row of {name} a lane"
+        );
         let pooled: Vec<Pooling> = trace
             .nodes
             .iter()

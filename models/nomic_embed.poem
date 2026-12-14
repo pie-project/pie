@@ -3,10 +3,13 @@
 # post-LayerNorm bidirectional Transformer with unmasked paged self-attention,
 # NeoX RoPE (Nomic theta=1000 SwiGLU; GTE theta=160000 linear-scaled GeGLU) or
 # learned XLM-RoBERTa positions (Arctic-Embed-L v2.0 GELU), emitting
-# L2-normalized `"embeddings"` at `readout_rows()`.
+# `"embeddings"`: each lane's rows pooled as its spec's `pooling` states (the
+# release's sentence-transformers pooling: the mean for Nomic, `[CLS]` for
+# Arctic-Embed and GTE), then L2-normalized, one row a lane.
 
 load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/nn.poem", "layernorm", "swiglu")
+load("//lib/pool.poem", "pooled_embedding")
 
 TEMPLATE = template("raw", stop = ["[SEP]", "</s>"])
 TOKENIZER_BERT = tokenizer(markers = [["[CLS]", "[SEP]"]])
@@ -34,6 +37,7 @@ SPECS = [
         mlp_kind = "swiglu",
         down_bias = False,
         eps = 1e-12,
+        pooling = "mean",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u8g64, kv = dtype.bf16),
@@ -60,6 +64,7 @@ SPECS = [
         mlp_kind = "gelu",
         down_bias = True,
         eps = 1e-5,
+        pooling = "cls",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u8g64, kv = dtype.bf16),
@@ -86,6 +91,7 @@ SPECS = [
         mlp_kind = "geglu_packed",
         down_bias = True,
         eps = 1e-12,
+        pooling = "cls",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u8g64, kv = dtype.bf16),
@@ -113,6 +119,7 @@ SPECS = [
         mlp_kind = "swiglu",
         down_bias = False,
         eps = 1e-12,
+        pooling = "mean",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u8g64, kv = dtype.bf16),
@@ -120,14 +127,8 @@ SPECS = [
     ),
 ]
 
-# Submodules: L2 row normalization, packed-up-gate GeGLU / exact GELU FFN,
-# bidirectional paged self-attention with optional RoPE, and post-LN encoder layer.
-
-def l2_normalize(x):
-    """Row-wise L2 normalization in F32 with epsilon guard."""
-    xf = x.cast(dtype.f32)
-    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
-    return (xf * inv).cast(x.dtype)
+# Submodules: packed-up-gate GeGLU / exact GELU FFN, bidirectional paged
+# self-attention with optional RoPE, and post-LN encoder layer.
 
 def geglu_packed_mlp(hidden, inter, proj, down_bias):
     """GTE packed `[up | gate]` GeGLU MLP with exact erf GELU."""
@@ -238,8 +239,7 @@ def model(c, deploy):
         y = s.emb_norm(add_bias(s.tok_type_bias, y))
         for layer in s.layers:
             y = layer(y, inputs, positions, scaling)
-        x = ops.gather.rows(y, inputs.readout_rows())
-        output("embeddings", l2_normalize(x))
+        output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
     return module(s, forward)
 

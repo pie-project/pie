@@ -3,10 +3,13 @@
 # bidirectional post-LayerNorm XLM-RoBERTa encoder with unmasked paged
 # self-attention, exact GELU FFN, RoBERTa position offset (`padding_idx + 1 = 2`),
 # optional BGE-M3 `colbert` / `sparse` projection parts, and sequence-classification
-# reranker head (`dense -> tanh -> out_proj`).
+# reranker head (`dense -> tanh -> out_proj`). `"embeddings"` and the reranker's
+# `"logits"` are one row a lane, its rows pooled as the spec's `pooling` states
+# (`[CLS]` for BGE-M3 and the reranker, the mean for E5).
 
 load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/nn.poem", "layernorm")
+load("//lib/pool.poem", "pooled", "pooled_embedding")
 
 TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(markers = [["<s>"], ["</s>"]])
@@ -28,6 +31,7 @@ SPECS = [
         pos_offset = 2,
         eps = 1e-5,
         reranker = False,
+        pooling = "cls",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["colbert", "sparse"]),
@@ -49,6 +53,7 @@ SPECS = [
         pos_offset = 2,
         eps = 1e-5,
         reranker = False,
+        pooling = "mean",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u8g64, kv = dtype.bf16),
@@ -69,6 +74,7 @@ SPECS = [
         pos_offset = 2,
         eps = 1e-5,
         reranker = True,
+        pooling = "cls",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u8g64, kv = dtype.bf16),
@@ -90,6 +96,7 @@ SPECS = [
         pos_offset = 2,
         eps = 1e-5,
         reranker = False,
+        pooling = "cls",
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u8g64, kv = dtype.bf16),
@@ -185,16 +192,16 @@ def model(c, deploy):
         y = s.emb_norm(add_bias(s.tok_type_bias, y))
         for layer in s.layers:
             y = layer(y, inputs)
-        x = ops.gather.rows(y, inputs.readout_rows())
         if s.classifier != None:
-            output("logits", s.classifier(x))
+            # (XLMRobertaForSequenceClassification's head reads the `<s>` row)
+            output("logits", s.classifier(pooled(y, inputs, c.pooling)))
         else:
             if s.colbert != None:
                 output("colbert", l2_normalize(s.colbert(y)))
             if s.sparse != None:
                 sp = s.sparse(y)
                 output("lexical_weights", sp.cast(dtype.f32).max(fill_like(sp, 0.0)).cast(sp.dtype))
-            output("embeddings", l2_normalize(x))
+            output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
     return module(s, forward)
 

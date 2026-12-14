@@ -1,6 +1,6 @@
-# Sentence-embedding pooling: each lane's rows pooled to one vector, then
-# L2-normalized, so an embedding model's graph emits exactly one row a lane.
-# A spec states its pooling as its release's sentence-transformers
+# Sentence-embedding pooling: each lane's rows pooled to one vector, so an
+# embedding model's graph (or a reranker's head) emits exactly one row a
+# lane. A spec states its pooling as its release's sentence-transformers
 # `1_Pooling/config.json` does: `"cls"` (the first token's row), `"last"`
 # (the last token's) or `"mean"` (the mean over the lane's tokens, taken
 # before the normalization, as sentence-transformers' `Normalize` follows its
@@ -9,6 +9,13 @@
 load("./norm.poem", "l2_normalize")
 
 POOLINGS = {"cls": "first", "last": "last", "mean": "mean"}
+
+def pooled(y, inputs, pooling):
+    """`y`'s token rows pooled to one row a lane, `[lanes, width]` in `y`'s dtype."""
+    if pooling not in POOLINGS:
+        fail("pooling is one of {}, not {}".format(sorted(POOLINGS.keys()), repr(pooling)))
+    rows = ops.gather.pack_rows(y, inputs.row_permutation())
+    return ops.gather.segment_pool(rows, inputs.lane_indptr(), POOLINGS[pooling]).cast(y.dtype)
 
 def pooled_embedding(y, inputs, pooling):
     """`y`'s token rows pooled to one L2-normalized row a lane, `[lanes, width]` in `y`'s dtype."""
