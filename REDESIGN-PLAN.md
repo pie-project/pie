@@ -452,3 +452,16 @@ that behavior.
   specials match the spec exactly, and its extra ids are added tokens at or above the spec's
   vocab and below the embedding rows. Extras get no role. Deleting the old `qwen35.poem` waits
   on this and on the GGUF tokenizer source.
+- **Merged at c6792e45b:**
+  - embed pooling: `gather.segment_pool` (CPU and CUDA, other backends refuse), the
+    remaining embedders, rerankers, no cutting of whole-lane pools, and the ztensor
+    deepest-fit recognition;
+  - unlimited-ocr: tower and `raw` template;
+  - W6 steps 4–6;
+  - the lane-table kernel fix.
+- **backend_cuda failures on the A40, each test run alone, base vs stack (identical):**
+  - Fail alone: `a_piepack_hot_swaps…`, `an_adapted_lane…` (stale against #1755) and
+    `a_paged_epilogue…`.
+  - Fail only in the full suite: `a_drop_in_layer1_ptx…`, `a_k4_broken_user_overlay…`,
+    `a_synthesized_region…`, `an_anchored_region…` and `two_models_served_at_once…`. This is
+    a test-isolation issue.
