@@ -55,9 +55,13 @@ fn program(entry: &str) -> Program {
 }
 
 fn old(kv: Dtype) -> poem::Trace {
+    old_at(kv, Dtype::Bf16)
+}
+
+fn old_at(kv: Dtype, weights: Dtype) -> poem::Trace {
     let package = Package::new("old", &[("old.poem", OLD)]).unwrap_or_else(|e| panic!("{e:#}"));
     let deploy = Deploy {
-        weights: vec![Precision::of(Dtype::Bf16)],
+        weights: vec![Precision::of(weights)],
         kv,
         tp: 1,
         ep: 1,
@@ -121,4 +125,26 @@ fn its_kv_is_the_knob_s_then_the_model_s_then_bf16() {
         poem_ir::canon::difference(&old(Dtype::Bf16), &overridden),
         None
     );
+}
+
+#[test]
+fn its_weights_take_the_precisions_a_deployment_states_by_name() {
+    let old = old_at(Dtype::Bf16, Dtype::F32);
+    let precisions = old
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), Precision::of(p.dtype)))
+        .collect();
+    let knobs = Knobs {
+        precisions,
+        ..Knobs::default()
+    };
+    let new = program(ENTRY)
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(poem_ir::canon::difference(&old, &new), None);
+    let plain = program(ENTRY)
+        .trace("m", Platform::Cuda, &Knobs::default())
+        .unwrap();
+    assert!(poem_ir::canon::difference(&old, &plain).is_some());
 }

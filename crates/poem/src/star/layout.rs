@@ -24,6 +24,10 @@ thread_local! {
     /// The dtype the deployment whose layout runs keeps its kv in: a
     /// `state` that states none is kept at it.
     pub(crate) static KV: Cell<Option<Dtype>> = const { Cell::new(None) };
+    /// The precision each leaf weight that states none is held at, by its
+    /// name: a program's, as its deployment states it.
+    pub(crate) static PRECISIONS: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 #[starlark_module]

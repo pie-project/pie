@@ -276,6 +276,14 @@ impl<'v> StarlarkValue<'v> for Reads {
 
 #[starlark_module]
 fn reads_methods(builder: &mut MethodsBuilder) {
+    /// Whether this builder reads weights: not while only a model's
+    /// tokenizers are named.
+    #[starlark(attribute)]
+    fn reads_weights<'v>(this: Value<'v>) -> anyhow::Result<bool> {
+        let _ = this;
+        Ok(false)
+    }
+
     /// Read the tokenizer `field` (a field of the state) from the first of
     /// `paths` the checkpoint holds.
     fn read_tokenizer<'v>(
@@ -286,34 +294,57 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         let reads = this
             .downcast_ref::<Reads>()
             .expect("`read_tokenizer` is a method of the builder");
-        if field.downcast_ref::<SpecValue>().is_none() {
-            anyhow::bail!(
-                "`b.read_tokenizer(field, paths)`: `field` is a tokenizer of the state, not {}",
-                field.get_type()
-            );
-        }
-        let name = reads
-            .fields
-            .iter()
-            .find(|(_, held)| held.to_value().ptr_eq(field))
-            .map(|(name, _)| name.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`b.read_tokenizer`: the tokenizer is no field of the model's state; a model's \
-                     tokenizers are the fields of `s` that hold one"
-                )
-            })?;
-        if paths.items.is_empty() {
-            anyhow::bail!("`b.read_tokenizer(s.{name}, paths)`: name at least one path");
-        }
         let mut read = reads
             .read
             .lock()
             .expect("the tokenizer reads are not poisoned");
-        if read.contains_key(&name) {
-            anyhow::bail!("`b.read_tokenizer`: `s.{name}` is read twice");
-        }
-        read.insert(name, paths.items);
+        record(&reads.fields, &mut read, field, paths.items)?;
         Ok(starlark::values::none::NoneType)
     }
+}
+
+/// The read of the tokenizer `field` from `paths`, `field` one of `fields`,
+/// recorded in `read`.
+pub(crate) fn record(
+    fields: &[(String, FrozenValue)],
+    read: &mut BTreeMap<String, Vec<String>>,
+    field: Value<'_>,
+    paths: Vec<String>,
+) -> anyhow::Result<()> {
+    if field.downcast_ref::<SpecValue>().is_none() {
+        anyhow::bail!(
+            "`b.read_tokenizer(field, paths)`: `field` is a tokenizer of the state, not {}",
+            field.get_type()
+        );
+    }
+    let name = fields
+        .iter()
+        .find(|(_, held)| held.to_value().ptr_eq(field))
+        .map(|(name, _)| name.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "`b.read_tokenizer`: the tokenizer is no field of the model's state; a model's \
+                 tokenizers are the fields of `s` that hold one"
+            )
+        })?;
+    if paths.is_empty() {
+        anyhow::bail!("`b.read_tokenizer(s.{name}, paths)`: name at least one path");
+    }
+    if read.contains_key(&name) {
+        anyhow::bail!("`b.read_tokenizer`: `s.{name}` is read twice");
+    }
+    read.insert(name, paths);
+    Ok(())
+}
+
+/// The tokenizers of the program being imported, and where each is read
+/// from: what a checkpoint's reads (`b`) record while `checkpoints(b, s)` runs.
+pub(crate) struct Importing {
+    pub(crate) fields: Vec<(String, FrozenValue)>,
+    pub(crate) read: BTreeMap<String, Vec<String>>,
+}
+
+thread_local! {
+    pub(crate) static IMPORTING: std::cell::RefCell<Option<Importing>> =
+        const { std::cell::RefCell::new(None) };
 }

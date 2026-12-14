@@ -564,6 +564,38 @@ impl<'v> StarlarkValue<'v> for ReadsHandle {
 
 #[starlark_module]
 fn reads_methods(builder: &mut MethodsBuilder) {
+    /// Whether these reads read weights: they do, where a program's
+    /// `checkpoints(b, s)` is read into a contract.
+    #[starlark(attribute)]
+    fn reads_weights(this: &ReadsHandle) -> anyhow::Result<bool> {
+        let _ = this;
+        Ok(true)
+    }
+
+    /// Read a program's tokenizer `field` from the first of `paths` the
+    /// checkpoint holds.
+    fn read_tokenizer<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] field: Value<'v>,
+        #[starlark(require = pos)] paths: UnpackList<String>,
+    ) -> anyhow::Result<NoneType> {
+        crate::star::tokenizers::IMPORTING.with(|i| {
+            let mut i = i.borrow_mut();
+            let importing = i.as_mut().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`read_tokenizer` reads a program's tokenizer, and none is imported"
+                )
+            })?;
+            crate::star::tokenizers::record(
+                &importing.fields,
+                &mut importing.read,
+                field,
+                paths.items,
+            )
+        })?;
+        Ok(NoneType)
+    }
+
     /// `w` lands the checkpoint's tensor `name`.
     fn read<'v>(
         #[starlark(this)] _this: &ReadsHandle,

@@ -1,0 +1,34 @@
+# How a program's `checkpoints(b, s)` reads a checkpoint onto its state: thin
+# wrappers over the codecs of `./codec.poem`, each a no-op while only the
+# model's tokenizers are named (`b.reads_weights` is False then). A program
+# reads its weights through these, not through `b`'s own methods.
+#
+# They sit apart from `codec.poem` so that file, which every older package's
+# digest follows, stays as it is.
+
+load("./codec.poem", "bank", "stack", "stacked_bank", "weight")
+
+def read_weight(b, w, names, rows = None, quantized = "refuse"):
+    """The weight `w` from its legs `names` (one name, or several joined
+    along its rows): `codec.weight`."""
+    if not b.reads_weights:
+        return
+    weight(b, w, names, rows = rows, quantized = quantized)
+
+def read_stack(b, w, legs):
+    """The routed bank `w` from each expert's bf16 legs `legs[e]`: `codec.stack`."""
+    if not b.reads_weights:
+        return
+    stack(b, w, legs)
+
+def read_bank(b, w, experts):
+    """The routed bank `w` from each expert's legs `experts[e]`: `codec.bank`."""
+    if not b.reads_weights:
+        return
+    bank(b, w, experts)
+
+def read_stacked_bank(b, w, stem, legs = None):
+    """The routed bank `w` stored stacked under `stem`: `codec.stacked_bank`."""
+    if not b.reads_weights:
+        return
+    stacked_bank(b, w, stem, legs)
