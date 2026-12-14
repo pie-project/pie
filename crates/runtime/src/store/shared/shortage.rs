@@ -1,10 +1,12 @@
-use super::{ShapeId, SharedPool};
+use super::{ShapeId, SharedPool, TokenShape};
 use crate::planner::Demand;
 use crate::store::rs::RsUnits;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StateShortage {
+    /// Slots missing when each shape can use the free chunks on its own.
     pub units: RsUnits,
+    /// Whole chunks missing when all shapes share the remaining room.
     pub chunks: u32,
 }
 
@@ -54,8 +56,7 @@ impl SharedPool {
             if self.rs_list.is_some_and(|list| list.pool == shape)
                 || self.window_buffer.is_some_and(|list| list.pool == shape)
             {
-                return self.pool.partial_free(shape)
-                    + u64::from(self.shape_slots_fitting(shape, self.state_room()));
+                return self.state_refs_available(shape, self.state_room());
             }
         }
         self.pool.available(shape)
@@ -86,12 +87,39 @@ impl SharedPool {
             .kv_takes(kv)
             .and_then(|take| self.pool.chunks_for(&[take]))
             .unwrap_or(0);
-        let room = u64::from(self.state_room()).saturating_sub(kv_chunks);
+        let state_room = self.state_room();
+        let room = u64::from(state_room).saturating_sub(kv_chunks);
         let chunks = self.state_chunks_short(need, room);
-        (chunks > 0).then_some(StateShortage {
-            chunks,
-            ..StateShortage::default()
+        (chunks > 0).then(|| {
+            let available = |shape: Option<TokenShape>| {
+                shape.map_or(0, |list| {
+                    self.state_refs_available(list.pool, state_room)
+                        .try_into()
+                        .unwrap_or(u32::MAX)
+                })
+            };
+            let wbuf = need
+                .wbuf
+                .saturating_sub(available(self.rs_list.and(self.window_buffer)));
+            let pages = need
+                .pages
+                .saturating_sub(need.wbuf)
+                .saturating_sub(available(self.buffer_list()));
+            StateShortage {
+                units: RsUnits {
+                    slots: need
+                        .slots
+                        .saturating_sub(self.records_available_in(state_room, need.slots)),
+                    pages: pages.saturating_add(wbuf),
+                    wbuf,
+                },
+                chunks,
+            }
         })
+    }
+
+    fn state_refs_available(&self, shape: ShapeId, room: u32) -> u64 {
+        self.pool.partial_free(shape) + u64::from(self.shape_slots_fitting(shape, room))
     }
 
     pub(super) fn state_room(&self) -> u32 {

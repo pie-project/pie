@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use crate::store::kv::page_table::ReclaimQuote;
 use crate::store::rs::RsUnits;
+use crate::store::shared::StateShortage;
 
 use super::error::StarveCause;
 use super::grant::AllocationGrant;
@@ -1199,18 +1200,20 @@ impl ResidencyPlanner {
             let own_pages = own.saturating_sub(expected.pages.saturating_add(free));
             let need = waiter.rs_need();
             let seated = need.add(inner.seating_reserve(waiter.pid, rs_growth, need, rs_total));
-            let state = self.port.state_shortage(seated, own).unwrap_or_default();
-            let rs_short = state.units.sub(expected.rs);
             // Wait for state already moving to show which chunks it opens.
-            let chunks = if expected.rs.is_zero() {
-                state.chunks
-            } else {
-                0
-            };
-            let state_pages = self
+            let state = self
                 .port
-                .chunks_as_pages(chunks)
-                .max(self.port.rs_as_pages(rs_short));
+                .state_shortage(seated, own)
+                .filter(|short| short.chunks == 0 || expected.rs.is_zero())
+                .unwrap_or_default();
+            let rs_short = state.units.sub(expected.rs);
+            let chunks = state.chunks;
+            let state_pages = self
+                .state_idle_short(StateShortage {
+                    units: rs_short,
+                    chunks,
+                })
+                .kv_pages;
             let rs_pages = room.saturating_add(state_pages.saturating_sub(spare));
             let rs_chunks = if state_pages == 0 { chunks } else { 0 };
             let deficit = Reclaim {
