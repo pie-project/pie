@@ -350,3 +350,13 @@ that behavior.
 - **Bug: FLUX.2-klein-4B produces noise, not images**, even with the carve zeroed. The latent
   gate (driver ≡ text-to-media) holds, but image correctness is unverified until this is fixed
   against an HF diffusers reference, compared stage by stage.
+- **unlimited-ocr fixed, vision not yet working.**
+  - Fixed: the tower now follows the HF `deepencoder.py` (SAM-ViT-B, neck, CLIP-L,
+    projector) and matches a PyTorch reference to 4.3e-4 in f32. The template is `raw`, and
+    import succeeds.
+  - Still broken: OCR ignores the image. The model was trained on 273 rows per image: 16×16
+    rows, an `image_newline` vector after each row, and a `view_seperator` at the end. The
+    host fixes the count at `bh*bw`.
+  - Fix: the declarative `media.image` gets token layout fields (`row_end`, `end`), and the
+    host counts `rows × (cols + row_end) + end`. No lambda. The model gets this when it
+    converts to new style.
