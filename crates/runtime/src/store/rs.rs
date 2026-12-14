@@ -151,12 +151,10 @@ impl RsUnits {
 
     #[must_use]
     pub fn sub(self, other: RsUnits) -> RsUnits {
-        let wbuf = self.wbuf.saturating_sub(other.wbuf);
-        let pages = |units: RsUnits| units.pages.saturating_sub(units.wbuf);
         RsUnits {
             slots: self.slots.saturating_sub(other.slots),
-            pages: pages(self).saturating_sub(pages(other)) + wbuf,
-            wbuf,
+            pages: self.pages.saturating_sub(other.pages),
+            wbuf: self.wbuf.saturating_sub(other.wbuf),
         }
     }
 }

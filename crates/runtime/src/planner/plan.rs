@@ -21,7 +21,8 @@ enum Step {
         fund_by_eviction: bool,
     },
     ShortRs {
-        pages: u32,
+        /// What the free slots lack for the head.
+        need: RsUnits,
         /// The head's whole ask, the free slots it will take included: what
         /// a shared pool's segment walker grows for. The free slots are no
         /// one's yet, so a shortfall alone would under-count the demand by
@@ -958,7 +959,6 @@ impl ResidencyPlanner {
                     }
                     return Step::Done("no unmet head");
                 };
-                waiter.rs_wait.set(false);
                 if let WaitKind::BindRoom {
                     run,
                     pieces,
@@ -1014,12 +1014,9 @@ impl ResidencyPlanner {
                 // pool is funded as paged pages are, by suspending holders.
                 let need = waiter.rs_need();
                 let seated = need.add(inner.seating_reserve(pid, rs_growth, need, rs_total));
-                let chunks = self.port.rs_short_chunks(seated);
-                if !rs_free.covers(seated) || chunks > 0 {
-                    waiter.rs_wait.set(true);
+                if !rs_free.covers(seated) {
                     return Step::ShortRs {
-                        pages: self.port.rs_as_pages(seated.sub(rs_free))
-                            .max(self.port.chunks_as_pages(chunks)),
+                        need: seated.sub(rs_free),
                         ask: seated,
                         fund_by_eviction: !is_restore || inner.nothing_in_flight(),
                         surplus: (inner.accum.len() as u32).saturating_sub(waiter.kv_need()),
@@ -1565,7 +1562,7 @@ impl ResidencyPlanner {
                     fund_by_eviction
                 }
                 Step::ShortRs {
-                    pages: as_pages,
+                    need,
                     ask,
                     fund_by_eviction,
                     surplus,
@@ -1576,7 +1573,7 @@ impl ResidencyPlanner {
                     // Kept, they starved every replay of a restarted process
                     // of the state slot its lanes asked for.
                     if surplus > 0
-                        && as_pages > 0
+                        && self.port.rs_as_pages(need) > 0
                         && self.with_inner(|inner| inner.passed.is_empty())
                     {
                         let spare = self.with_inner(|inner| {
@@ -1602,6 +1599,7 @@ impl ResidencyPlanner {
                     // On a shared pool the chunks idle cache holds open for
                     // state too: what its tiers let below the device moves
                     // down a tier before any is dropped.
+                    let as_pages = self.port.rs_as_pages(need);
                     if as_pages > 0 && self.demote_idle(as_pages) {
                         self.plan_stopped("short of state: idle cache moves down");
                         return false;
