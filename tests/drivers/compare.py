@@ -106,25 +106,52 @@ BENCH = [
 ]
 
 
+def timed(base: str, prompt: str, tokens: int, speculative: bool, tenant: str, stream: bool = False) -> dict:
+    """One greedy generation of exactly `tokens`: its wall time, and with
+    `stream` the time to its first token."""
+    body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": tokens, "temperature": 0,
+            "ignore_eos": True, "speculative": speculative, "stream": stream}
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    headers = {"content-type": "application/json", "x-plex-tenant": tenant}
+    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
+    start = time.monotonic()
+    first = None
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        if stream:
+            usage = None
+            for line in resp:
+                if not line.startswith(b"data: {"):
+                    continue
+                chunk = json.loads(line[6:])
+                if first is None and chunk.get("choices"):
+                    first = time.monotonic() - start
+                usage = chunk.get("usage") or usage
+        else:
+            usage = json.loads(resp.read())["usage"]
+    seconds = time.monotonic() - start
+    return {"tokens": usage["completion_tokens"], "seconds": seconds, "first": first}
+
+
 def bench(base: str, out: str, tokens: int = 512) -> None:
-    """Greedy generations one at a time, drafted and not: tokens a second."""
+    """Greedy generations one at a time, drafted and not, after one warm-up:
+    tokens a second, and (streamed) the time to the first token."""
+    timed(base, "Warm up.", tokens, False, "bench-warm")
     results = {}
     for speculative in (True, False):
-        total_tokens, total_seconds = 0, 0.0
-        for i, prompt in enumerate(BENCH):
-            body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": tokens, "temperature": 0,
-                    "ignore_eos": True, "speculative": speculative}
-            headers = {"content-type": "application/json", "x-plex-tenant": f"bench-{int(speculative)}-{i}"}
-            req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
-            start = time.monotonic()
-            with urllib.request.urlopen(req, timeout=600) as resp:
-                reply = json.loads(resp.read())
-            total_seconds += time.monotonic() - start
-            total_tokens += reply["usage"]["completion_tokens"]
+        runs = [timed(base, p, tokens, speculative, f"bench-{int(speculative)}-{i}") for i, p in enumerate(BENCH)]
+        total_tokens = sum(r["tokens"] for r in runs)
+        total_seconds = sum(r["seconds"] for r in runs)
         key = "drafted" if speculative else "plain"
         results[key] = {"tokens": total_tokens, "seconds": round(total_seconds, 3),
                         "tokens_per_second": round(total_tokens / total_seconds, 1)}
         print(key, results[key])
+    first = [timed(base, p, tokens, False, f"bench-ttft-{i}", stream=True) for i, p in enumerate(BENCH)]
+    results["streamed"] = {
+        "first_token_ms": round(1000 * sum(r["first"] for r in first) / len(first), 1),
+        "tokens_per_second": round(sum(r["tokens"] for r in first) / sum(r["seconds"] for r in first), 1),
+    }
+    print("streamed", results["streamed"])
     with open(out, "w") as f:
         json.dump(results, f, indent=1)
 

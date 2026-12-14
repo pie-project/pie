@@ -19,6 +19,8 @@
 #   PIE_E2E_RECORD=out.jsonl ...             # also record tests/drivers/compare.py's replies
 #   PIE_E2E_BENCH=out.json ...               # also time greedy generation (compare.py bench)
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
+#   PIE_E2E_SUITE=0 ...                      # skip the compat API suite
+#   PIE_E2E_RELEASE=1 ...                    # the daemons built --release (for timing)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 driver="${PIE_DRIVER:-chatml}"
@@ -28,14 +30,17 @@ mkdir -p "$cache_root" "$work/cache" "$work/inferlets"
 port=${PIE_E2E_PORT:-18527}
 ctrl_port=$((port + 1))
 worker_port=$((port + 2))
-target_dir=${CARGO_TARGET_DIR:-target}/debug
+profile=debug
+cargo_profile=()
+if [ "${PIE_E2E_RELEASE:-0}" = 1 ]; then profile=release; cargo_profile=(--release); fi
+target_dir=${CARGO_TARGET_DIR:-target}/$profile
 controller=$target_dir/pie-controller
 gateway=$target_dir/pie-gateway
 worker=$target_dir/pie-worker
 ztensor=$target_dir/ztensor
 
-cargo build -p pie-controller -p pie-gateway -p ztensor-cli
-cargo build -p pie-worker --features cuda
+cargo build "${cargo_profile[@]}" -p pie-controller -p pie-gateway -p ztensor-cli
+cargo build "${cargo_profile[@]}" -p pie-worker --features cuda
 bash scripts/build-policies.sh  # the daemons load them from policies/target/components
 
 # The driver, installed under the built-in names it stands in for.
@@ -94,8 +99,10 @@ for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$port/v1/models" 2>/dev/nul
 
 base="http://127.0.0.1:$port"
 status=0
-echo "== compat API suite against $driver"
-uv run --with openai --with anthropic --with google-genai python tests/builtins/test_compat.py --base-url "$base" || status=$?
+if [ "${PIE_E2E_SUITE:-1}" != 0 ]; then
+    echo "== compat API suite against $driver"
+    uv run --with openai --with anthropic --with google-genai python tests/builtins/test_compat.py --base-url "$base" || status=$?
+fi
 if [ -n "${PIE_E2E_RECORD:-}" ]; then
     echo "== recording replies to $PIE_E2E_RECORD"
     python3 tests/drivers/compare.py record "$base" "$PIE_E2E_RECORD" || status=$?
