@@ -2420,7 +2420,7 @@ def _metal_hadamard(call, dev):
         entry = entry,
         grid = [nblocks, 1, 1],
         block = [threads, 1, 1],
-        args = [OUT("y"), IN("signs", offset = False), signs_width],
+        args = [OUT("y"), IN("signs", offset = False), signs_width, IN("x")],
     )
 
 kernel(
@@ -2430,7 +2430,6 @@ kernel(
     ins = ["x", "signs"],
     outs = ["y"],
     attrs = ["block"],
-    inplace = {"y": "x"},
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_hadamard),
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_hadamard),

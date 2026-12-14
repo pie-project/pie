@@ -203,8 +203,28 @@ fn fwht_point(
 /// multiply the activation on load, before the butterfly (the Randomized
 /// Hadamard `H·S`); the sign vector repeats block-wise if wider than `block`.
 pub fn hadamard(ctx: &Ctx<'_>, x: Tensor, block: u32, signs: Option<Tensor>) -> Result<(), Error> {
+    hadamard_into(ctx, x, x, block, signs)
+}
+
+/// [`hadamard`] read from `src` and landed in `x`, which has `src`'s shape.
+pub fn hadamard_into(
+    ctx: &Ctx<'_>,
+    src: Tensor,
+    x: Tensor,
+    block: u32,
+    signs: Option<Tensor>,
+) -> Result<(), Error> {
     const OP: &str = "elemwise.hadamard";
     let (entry, threads) = fwht_point(OP, block, x.dtype)?;
+    if src.dtype != x.dtype || src.rows != x.rows || src.width != x.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "the source is {} x {} {:?} and the output {} x {} {:?}; the turn keeps the shape",
+                src.rows, src.width, src.dtype, x.rows, x.width, x.dtype
+            ),
+        ));
+    }
     if !x.width.is_multiple_of(block) {
         return Err(refuse(
             OP,
@@ -250,7 +270,7 @@ pub fn hadamard(ctx: &Ctx<'_>, x: Tensor, block: u32, signs: Option<Tensor>) -> 
     };
     ctx.fire(
         Fire::at(FILE, entry).apply(Grid::of([lanes, 1, 1], [threads, 1, 1])),
-        &[x.arg_mut(), signs_arg, signs_width.arg()],
+        &[x.arg_mut(), signs_arg, signs_width.arg(), src.arg()],
     )
 }
 
