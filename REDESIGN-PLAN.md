@@ -90,6 +90,19 @@ scripts, tests, `bin/pie/src/run.rs:116`, README). Moves `crates/builtins/polici
 `policies/`, loaded from `<exe_dir>/../share/pie/policies` (dev fallback to the
 workspace target dir), following `crates/daemon/src/paths.rs`.
 
+## Status
+
+| Id | Branch | Owner | State |
+|---|---|---|---|
+| W1 | `redesign/w1-poem-loader` | L40S peer | in progress; W1b (new-style trace + `checkpoints(b, s)`) follows |
+| W2 | merged `e51528f19` | RTX PRO 4500 peer | done |
+| W3a | merged `b2f13dd5b` | coordinator | done |
+| W3b | merged `655a6173c` | coordinator | done; CUDA e2e green on A40 |
+| W4 | `redesign/w4-inferlet-wire` | RTX PRO 4500 peer | assigned: guest wire leaf crate |
+
+Pre-existing failure on main, not caused by the redesign:
+`checkpoint` `quant_terms::quant_terms_every_case` (`quant_terms.rs:205`).
+
 ## Wave 2 (after Wave 1 merges; planned, not assigned)
 - Phase 3 test-fixture strategy: replace slug literals and `catalog::repository()` in
   backend/compiler tests with micro `.poem` fixtures plus explicit runtime knobs.
