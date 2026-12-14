@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use tokenizer::loader::gguf::Tables;
-use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Tokenizer, TokenizerSpec};
+use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Split, Tokenizer, TokenizerSpec};
 
 use crate::common::{MergeFormat, TEXTS, byte_level_json, gemma_json, mapped, unigram_json};
 
@@ -10,7 +10,7 @@ const SPLIT: &str = r"\p{N}{1,3}| ?\p{L}+|\s+";
 
 fn byte_bpe(split: Option<&str>) -> Kind {
     Kind::ByteBpe {
-        split: split.map(str::to_string),
+        split: split.map(Into::into),
         prefer_whole_token: false,
         nfc: false,
         collapse_whitespace: false,
@@ -58,6 +58,40 @@ fn a_tokenizer_json_reads_as_the_spec_states_it() {
     assert_eq!(tokenizer.encode("1234"), vec![257, u32::from(b'4')]);
     // `None` takes the file's own split.
     read(&spec(byte_bpe(None), 261, &[]), &byte_level()).unwrap();
+}
+
+/// A file splitting in two steps reads where the spec states both, in its
+/// order; a spec stating one of them, or both in the other order, is
+/// refused.
+#[test]
+fn a_split_in_steps_is_checked_step_by_step() {
+    const DIGITS: &str = r"\p{N}{1,3}";
+    const WORDS: &str = r" ?\p{L}+|\s+|\p{N}+";
+    let file = byte_level_json(Value::Null, &[DIGITS, WORDS], false, MergeFormat::Tuple, false);
+    let steps = |steps: &[&str]| Kind::ByteBpe {
+        split: Some(Split::from(steps.iter().map(|s| s.to_string()).collect::<Vec<_>>())),
+        prefer_whole_token: false,
+        nfc: false,
+        collapse_whitespace: false,
+        lowercase: false,
+        end_of_word: None,
+    };
+    read(&spec(steps(&[DIGITS, WORDS]), 261, &[]), &file).unwrap();
+    let why = refusal(read(&spec(byte_bpe(Some(DIGITS)), 261, &[]), &file));
+    assert!(why.contains("1 steps and the tokenizer file in 2"), "{why}");
+    let why = refusal(read(&spec(steps(&[WORDS, DIGITS]), 261, &[]), &file));
+    assert!(why.contains("split step 0"), "{why}");
+    // One regex stated as a list of one is that regex.
+    assert_eq!(Split::from(vec![SPLIT.to_string()]), Split::from(SPLIT));
+}
+
+/// One regex serializes as the plain string it always did; steps as a list.
+#[test]
+fn a_split_serializes_as_a_string_or_a_list() {
+    assert_eq!(serde_json::to_value(Split::from(SPLIT)).unwrap(), json!(SPLIT));
+    let steps = Split::from(vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(serde_json::to_value(&steps).unwrap(), json!(["a", "b"]));
+    assert_eq!(serde_json::from_value::<Split>(json!(["a", "b"])).unwrap(), steps);
 }
 
 #[test]

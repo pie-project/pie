@@ -370,7 +370,7 @@ mod tests {
         // where the file normalizes.
         let spec_of = |nfc| TokenizerSpec {
             kind: Kind::ByteBpe {
-                split: from_json.split_regex().map(str::to_string),
+                split: from_json.split_regex().map(Into::into),
                 prefer_whole_token: false,
                 nfc,
                 collapse_whitespace: false,

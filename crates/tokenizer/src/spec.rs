@@ -40,11 +40,11 @@ pub struct TokenizerSpec {
 pub enum Kind {
     /// Byte-level BPE.
     ByteBpe {
-        /// The pre-tokenizer's split regex. Required for sources that do not
+        /// The pre-tokenizer's split. Required for sources that do not
         /// state one (rank files, GGUF); for a `tokenizer.json`, `None` takes
-        /// the file's and `Some` must equal its single splitter.
+        /// the file's and `Some` must equal its splitters, step by step.
         #[serde(default)]
-        split: Option<String>,
+        split: Option<Split>,
         /// Match whole vocabulary entries before merging (tiktoken-style).
         #[serde(default)]
         prefer_whole_token: bool,
@@ -63,7 +63,7 @@ pub enum Kind {
     /// BPE over characters (not bytes), split on whitespace.
     CharBpe {
         #[serde(default)]
-        split: Option<String>,
+        split: Option<Split>,
         #[serde(default)]
         unk_id: Option<u32>,
     },
@@ -88,6 +88,58 @@ pub enum Kind {
         prepend: Prepend,
         unk_id: u32,
     },
+}
+
+/// How a pre-tokenizer splits text: one regex, or several applied in turn
+/// (each to the pieces the one before it left), as a `tokenizer.json` whose
+/// pre-tokenizer is a sequence of splits states them. One regex is written
+/// as a plain string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Split {
+    One(String),
+    Steps(Vec<String>),
+}
+
+impl Split {
+    /// Its regexes, in the order they are applied.
+    #[must_use]
+    pub fn steps(&self) -> Vec<&str> {
+        match self {
+            Self::One(one) => vec![one.as_str()],
+            Self::Steps(steps) => steps.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// Its regex, where it is one.
+    #[must_use]
+    pub fn one(&self) -> Option<&str> {
+        match self.steps()[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+}
+
+impl From<&str> for Split {
+    fn from(one: &str) -> Self {
+        Self::One(one.to_string())
+    }
+}
+
+impl From<String> for Split {
+    fn from(one: String) -> Self {
+        Self::One(one)
+    }
+}
+
+impl From<Vec<String>> for Split {
+    fn from(steps: Vec<String>) -> Self {
+        match <[String; 1]>::try_from(steps) {
+            Ok([one]) => Self::One(one),
+            Err(steps) => Self::Steps(steps),
+        }
+    }
 }
 
 /// Where a SentencePiece BPE puts the marker before the text.
@@ -268,22 +320,29 @@ impl Kind {
                 self.name()
             );
         };
-        let split = split.as_deref().with_context(|| {
+        let split = split.as_ref().with_context(|| {
             format!("a {source} does not state its split regex, so the spec must")
         })?;
         ensure!(
             end_of_word.is_none(),
             "a {source} has no end-of-word suffix; the spec states one"
         );
+        let splitters = split
+            .steps()
+            .into_iter()
+            .map(|step| {
+                Ok(Splitter {
+                    regex: fancy_regex::Regex::new(step)
+                        .with_context(|| format!("compiling the spec's split regex {step:?}"))?,
+                    keep_gaps: true,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Pipeline::ByteLevelRegex {
             nfc: *nfc,
             collapse_whitespace: *collapse_whitespace,
             lowercase: *lowercase,
-            splitters: vec![Splitter {
-                regex: fancy_regex::Regex::new(split)
-                    .with_context(|| format!("compiling the spec's split regex {split:?}"))?,
-                keep_gaps: true,
-            }],
+            splitters,
             bpe_mode: if *prefer_whole_token {
                 BpeMode::PreferWholeToken
             } else {
@@ -360,12 +419,6 @@ impl Kind {
 
     /// Whether a pipeline a source stated is the one this kind describes.
     fn check(&self, pipeline: &Pipeline) -> Result<()> {
-        fn single_split(splitters: &[Splitter]) -> Option<&str> {
-            match splitters {
-                [only] => Some(only.regex.as_str()),
-                _ => None,
-            }
-        }
         fn same<T: PartialEq + std::fmt::Debug>(field: &str, spec: &T, file: &T) -> Result<()> {
             ensure!(
                 spec == file,
@@ -373,16 +426,23 @@ impl Kind {
             );
             Ok(())
         }
-        fn same_split(spec: &Option<String>, splitters: &[Splitter]) -> Result<()> {
-            if let Some(want) = spec {
-                match single_split(splitters) {
-                    Some(found) => same("split", &want.as_str(), &found)?,
-                    None => bail!(
-                        "the spec states one split regex and the tokenizer file \
-                         splits in {} steps",
-                        splitters.len()
-                    ),
-                }
+        fn same_split(spec: Option<&Split>, splitters: &[Splitter]) -> Result<()> {
+            let Some(want) = spec else {
+                return Ok(());
+            };
+            let want = want.steps();
+            let found: Vec<&str> = splitters.iter().map(|s| s.regex.as_str()).collect();
+            ensure!(
+                want.len() == found.len(),
+                "the spec splits in {} steps and the tokenizer file in {}",
+                want.len(),
+                found.len()
+            );
+            for (step, (want, found)) in want.iter().zip(&found).enumerate() {
+                ensure!(
+                    want == found,
+                    "the spec's split step {step} is {want:?} and the tokenizer file's {found:?}"
+                );
             }
             Ok(())
         }
@@ -406,7 +466,7 @@ impl Kind {
                     end_of_word_suffix,
                 },
             ) => {
-                same_split(split, splitters)?;
+                same_split(split.as_ref(), splitters)?;
                 same(
                     "prefer_whole_token",
                     prefer_whole_token,
@@ -425,7 +485,7 @@ impl Kind {
                     ..
                 },
             ) => {
-                same_split(split, splitters)?;
+                same_split(split.as_ref(), splitters)?;
                 same("unk_id", unk_id, unk_token_id)
             }
             (
