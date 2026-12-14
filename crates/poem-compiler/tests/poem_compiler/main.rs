@@ -76,6 +76,7 @@ mod the_deepseek4_family_serves_every_older_deployment;
 mod the_dsv41_plan_is_the_published_one;
 mod the_esm2_family_serves_every_older_deployment;
 mod the_esm_c_family_serves_every_older_deployment;
+mod the_falcon_family_serves_every_older_deployment;
 mod the_flux_2_import_reads_the_klein_snapshot;
 mod the_flux_2_rows_bake;
 mod the_flux_2_vae_bakes;

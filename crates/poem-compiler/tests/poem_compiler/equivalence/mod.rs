@@ -25,6 +25,7 @@ pub mod altered;
 pub mod closure;
 pub mod deepseek4;
 pub mod encoders;
+pub mod falcon;
 pub mod llama;
 pub mod phi;
 pub mod qwen;

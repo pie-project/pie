@@ -1,0 +1,21 @@
+# Falcon 40B (`tiiuae/falcon-40b`): 128 query heads over 8 kv heads, their
+# QKV stored grouped, two norms a block, its head the embedding table.
+
+load("./lib/falcon.poem", "falcon")
+
+D40B = struct(
+    layers = 60,
+    vocab = 65024,
+    hidden = 8192,
+    q_heads = 128,
+    kv_heads = 8,
+    head_dim = 64,
+    inter = 32768,
+    new_decoder_architecture = True,
+    single_ln = False,
+    tied = True,
+    theta = 10000.0,
+    eps = 1e-5,
+)
+
+MODEL = falcon(D40B)
