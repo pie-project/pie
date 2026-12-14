@@ -224,15 +224,27 @@ fn declare(builder: &mut GlobalsBuilder) {
     /// dims a row of the format encodes, is stored as the format's rows.
     fn state<'v>(
         #[starlark(require = pos)] shape: UnpackList<Star<'v>>,
-        #[starlark(require = pos)] dtype: Star<'v>,
+        #[starlark(require = pos)] dtype: Option<Star<'v>>,
     ) -> anyhow::Result<StateValue> {
         crate::star::module::require_declare("state")?;
-        let (dtype, rows) = if let Some(d) = dtype.downcast_ref::<DtypeValue>() {
-            (d.0, None)
-        } else if let Some(r) = dtype.downcast_ref::<RowFormat>() {
-            (Dtype::U8, Some(*r))
+        let (dtype, rows) = if let Some(dtype) = dtype.filter(|d| !d.is_none()) {
+            if let Some(d) = dtype.downcast_ref::<DtypeValue>() {
+                (d.0, None)
+            } else if let Some(r) = dtype.downcast_ref::<RowFormat>() {
+                (Dtype::U8, Some(*r))
+            } else {
+                anyhow::bail!("a state's dtype is a dtype or a `kv_rows` format, not {dtype}");
+            }
         } else {
-            anyhow::bail!("a state's dtype is a dtype or a `kv_rows` format, not {dtype}");
+            // Stating none, a state is kept at the deployment's kv dtype.
+            let kv = crate::star::layout::KV
+                .with(std::cell::Cell::get)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "a state states no dtype and its deployment keeps its kv in none"
+                    )
+                })?;
+            (kv, None)
         };
         let mut axes = shape.items.into_iter();
         let per_token = match axes.clone().next() {
