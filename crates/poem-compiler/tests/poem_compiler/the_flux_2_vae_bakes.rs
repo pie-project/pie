@@ -35,7 +35,7 @@ fn the_flux_2_vae_bakes_every_case() {
 fn the_flagship_and_the_miniature_declare_the_two_vae_readings() {
     assert_eq!(
         readings(KLEIN),
-        ["text", "denoise", "vae.decode", "vae.encode"].map(String::from)
+        ["text", "denoise", "vae.decode", "vae.encode", "schedule"].map(String::from)
     );
     let facts = row(KLEIN).generative().expect("facts");
     let latent = facts.latent.as_ref().expect("a latent space");
@@ -53,7 +53,7 @@ fn the_flagship_and_the_miniature_declare_the_two_vae_readings() {
     // the miniature is a whole pipeline too: its text encoder, its DiT and a VAE of its own
     assert_eq!(
         readings(MINI),
-        ["text", "denoise", "vae.decode", "vae.encode"],
+        ["text", "denoise", "vae.decode", "vae.encode", "schedule"],
         "the miniature runs the flagship's readings"
     );
     let mini = trace(MINI);

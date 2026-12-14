@@ -133,7 +133,7 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
         None => return Err("`steps` is required for this model".into()),
         Some(steps) => steps,
     };
-    let sched = FlowMatchEuler::from_schedule(&fact, steps, None)?;
+    let sched = FlowMatchEuler::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
     ts.push(0.0);
 

@@ -88,6 +88,23 @@ impl FlowMatchEuler {
         })
     }
 
+    /// The model's own schedule for `steps` steps over a latent of `cells`
+    /// cells, fired from its `schedule` reading (the model computes it: a
+    /// row of `sigmas` as wide as the lane's output states); the stated
+    /// schedule fact where the model has no such reading.
+    pub async fn of_model(steps: u32, cells: u32) -> Result<FlowMatchEuler, String> {
+        let Some(fact) = crate::model::schedule() else {
+            return Err("this model states no schedule; nothing here denoises".to_string());
+        };
+        match schedule_sigmas(steps, cells).await? {
+            Some(sigmas) => Ok(FlowMatchEuler {
+                sigmas,
+                train_steps: fact.train_steps.max(1),
+            }),
+            None => FlowMatchEuler::from_schedule(&fact, steps, None),
+        }
+    }
+
     #[must_use]
     pub fn from_sigmas(mut sigmas: Vec<f32>, train_steps: u32) -> FlowMatchEuler {
         if sigmas.last().is_none_or(|&last| last != 0.0) {
@@ -135,6 +152,46 @@ impl FlowMatchEuler {
             .position(|&sigma| sigma <= boundary)
             .map_or(self.steps(), |i| i as u32)
     }
+}
+
+/// The `steps + 1` sigmas the model's `schedule` reading computes for a
+/// latent of `cells` cells, or `None` when the model has no such reading.
+/// One row of `sigmas`, as wide as the lane's output states, holds them; a
+/// count of steps it cannot hold is refused, naming that width.
+pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<Vec<f32>>, String> {
+    let Ok(lane) = crate::model::lane_of(&[("reading", "schedule")]) else {
+        return Ok(None);
+    };
+    let width = lane
+        .outputs
+        .iter()
+        .find(|o| o.name == "sigmas")
+        .map(|o| o.width)
+        .ok_or("the `schedule` reading reads out no `sigmas`")?;
+    let steps = steps.max(1);
+    if steps >= width {
+        return Err(format!(
+            "{steps} steps: this model's schedule holds at most {} (`sigmas` is {width} wide)",
+            width - 1
+        ));
+    }
+    let row = |x: f32| {
+        let ch = Channel::new([1, 1], crate::eta::dtype::f32);
+        ch.put([x]);
+        ch
+    };
+    let pass = ForwardPass::new();
+    pass.release_on_drop();
+    pass.switch(0, "reading", "schedule")?;
+    pass.input(0, "steps", &row(steps as f32))?;
+    pass.input(0, "latent_cells", &row(cells as f32))?;
+    let out = Channel::new([1, width], crate::eta::dtype::f32);
+    pass.epilogue(move || out.put(crate::eta::intrinsics::output_rows(0, "sigmas", 1)));
+    let pipe = Pipeline::new();
+    pass.submit(&pipe)?;
+    let sigmas: Vec<f32> = out.take_host().await?;
+    out.release();
+    Ok(Some(sigmas[..=steps as usize].to_vec()))
 }
 
 fn shift_sigma(sigma: f32, shift: f32) -> f32 {

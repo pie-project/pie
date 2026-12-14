@@ -704,6 +704,33 @@ def vae(c):
 
     return module(s, forward)
 
+def flow_sigmas(arm, width, patch):
+    """BFL's FLUX.2 schedule (`sampling.get_schedule`) as one row of `width`.
+
+    A lane binds one row: `steps`, the step count `n`, and `latent_cells`,
+    the latent's cell count, which this model packs `patch` cells a token.
+    Column `i` holds `e^mu / (e^mu + 1/t_i - 1)` on `t_i = 1 - i/n`
+    (`linspace(1, 1/n, n)`), and 0 from `i = n` on, so a schedule of up to
+    `width - 1` steps reads whole from the first `n + 1` columns. `mu` is
+    the empirical shift of the token count and the step count: the line
+    between the 10- and 200-step fits, the 200-step fit alone past 4300
+    tokens.
+    """
+    a1, b1 = 8.73809524e-5, 1.89833333
+    a2, b2 = 0.00016927, 0.45666666
+    n = arm.input("steps", dtype.f32, "row", 1)
+    seq = arm.input("latent_cells", dtype.f32, "row", 1) * (1.0 / float(patch))
+    m_200 = seq * a2 + b2
+    m_10 = seq * a1 + b1
+    a = (m_200 - m_10) * (1.0 / 190.0)
+    b = m_200 - a * 200.0
+    mu = seq.gt(4300.0).select(m_200, a * n + b)
+    shift = mu.exp()
+    i = iota_like(n, width)
+    t = (i / n) * -1.0 + 1.0
+    sigma = shift / (shift + t.recip() - 1.0)
+    output("sigmas", i.lt(n).select(sigma, 0.0 * i))
+
 # Root model: FLUX.2 denoiser, Qwen3 text encoder, and 2D VAE.
 
 def model(c, deploy):
@@ -717,10 +744,13 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers: stated after the VAE, its nodes split the
+        # text tower's capture unit and the plan refused to compile.
+        flow_sigmas(reading("schedule"), 64, 4)  # 64 wide; the denoiser's 2×2 patch
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))

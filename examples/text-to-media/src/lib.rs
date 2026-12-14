@@ -267,7 +267,7 @@ async fn main(input: Input) -> Result<Output> {
         None if !fact.pinned_sigmas.is_empty() => fact.pinned_sigmas.len() as u32,
         steps => need(steps, "steps")?,
     };
-    let mut sched = FlowMatchEuler::from_schedule(&fact, steps, None)?;
+    let mut sched = FlowMatchEuler::of_model(steps, n).await?;
     if init.is_some() {
         let strength = input.strength.unwrap_or(0.6);
         if !(0.0 < strength && strength <= 1.0) {
