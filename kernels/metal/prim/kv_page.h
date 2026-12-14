@@ -97,10 +97,13 @@ inline P pie_page_plane(P plane, uint page) {
   if (!pie_pool_split) {
     return plane;
   }
-  const uint part = page >> pie_fc_part_shift;
-  if (part == 0u) {
+  // The first buffer's test masks the part's bits rather than comparing the
+  // shifted part with 0: on M5 the shifted form costs d256 sdpa ~13% at a
+  // part shift of 30 (a two-buffer pool), in pages of the first buffer too.
+  if ((page & ~((1u << pie_fc_part_shift) - 1u)) == 0u) {
     return plane;
   }
+  const uint part = page >> pie_fc_part_shift;
   return reinterpret_cast<P>(pie_part_address(part) +
                              (reinterpret_cast<ulong>(plane) - pie_fc_part_base));
 }
