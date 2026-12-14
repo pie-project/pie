@@ -700,7 +700,8 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Read a program's tokenizer `field` from the first of `paths` the
-    /// checkpoint holds.
+    /// checkpoint holds: each a path relative to its directory, or
+    /// `"gguf:tokenizer.ggml"` for the tables in a GGUF checkpoint's metadata.
     fn read_tokenizer<'v>(
         #[starlark(this)] _this: &ReadsHandle,
         #[starlark(require = pos)] field: Value<'v>,

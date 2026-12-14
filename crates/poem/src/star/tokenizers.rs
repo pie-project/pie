@@ -2,7 +2,9 @@
 //! siblings build a [`tokenizer::TokenizerSpec`], each field of a program's
 //! state that holds one is a tokenizer the model names, and
 //! `b.read_tokenizer(s.tok, [paths])` in `checkpoints(b, s)` states where its
-//! vocabulary is read from.
+//! vocabulary is read from: candidates tried in order, each a path relative to
+//! the checkpoint's directory or `"gguf:tokenizer.ggml"`, the tokenizer tables
+//! of the checkpoint's own GGUF metadata.
 //!
 //! The `tokenizer` global is still callable as the older
 //! `tokenizer(markers = ..., pinned = ..., parts = ...)` of a package's specs.
@@ -253,6 +255,10 @@ pub(crate) fn record(
         })?;
     if paths.is_empty() {
         anyhow::bail!("`b.read_tokenizer(s.{name}, paths)`: name at least one path");
+    }
+    for path in &paths {
+        tokenizer::Candidate::parse(path)
+            .map_err(|why| anyhow::anyhow!("`b.read_tokenizer(s.{name}, paths)`: {why}"))?;
     }
     if read.contains_key(&name) {
         anyhow::bail!("`b.read_tokenizer`: `s.{name}` is read twice");
