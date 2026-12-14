@@ -38,7 +38,10 @@ const CANNOT_SERVE: &[(&str, &[&str])] = &[];
 const CANNOT_SERVE: &[(&str, &[&str])] = &[
     ("gemma4-26b-a4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
     ("gemma4-31b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4-e2b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4-e2b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
     ("gemma4-e4b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4-e4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
 ];
 
 fn ops_of(deployment: &str) -> BTreeSet<String> {
