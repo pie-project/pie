@@ -4,6 +4,9 @@
 # and `pie-gateway`; the compat API suite runs against it; inferlets are
 # uploaded and replaced live via thin client `pie`; and `pie run` resolves an
 # installed bare name over WebSocket.
+#
+# PIE_E2E_BOOT_SECS (default 240) bounds the wait for the server to come up;
+# raise it on a loaded machine, where the kernel JIT is slow.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cache_root="${PIE_E2E_CACHE:-${HOME}/.cache/pie-e2e}"
@@ -62,7 +65,7 @@ gw_pid=$!
 "$worker" -c "$work/config.toml" --controller "127.0.0.1:$ctrl_port" > "$log" 2>&1 &
 serve=$!
 trap 'kill $serve $gw_pid $ctrl_pid 2>/dev/null || true; rm -rf "$work"' EXIT
-for _ in $(seq 1 120); do grep -q "Cluster runtime ready\|✗" "$log" && break; sleep 2; done
+for _ in $(seq 1 $(( ${PIE_E2E_BOOT_SECS:-240} / 2 ))); do grep -q "Cluster runtime ready\|✗" "$log" && break; sleep 2; done
 grep -q "Cluster runtime ready" "$log" || { echo "the server did not come up"; tail -30 "$log"; tail -20 "$gw_log"; tail -20 "$ctrl_log"; exit 1; }
 for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$port/v1/models" 2>/dev/null | grep -q '"id"' && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$port/v1/models" | grep -q '"id"' || { echo "gateway did not see the worker"; tail -20 "$gw_log"; tail -20 "$ctrl_log"; exit 1; }
