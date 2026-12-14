@@ -19,6 +19,7 @@ fn the_relative_attention_answers_its_host_reference() {
     };
     let handles = Handles::new();
     let pipes = Pipelines::new();
+    let tuning = backend_metal::chip::tuning("", false);
     // (head dim, rows, query heads, kv heads, requests, pages a request, first
     // position, tokens a page, extent).
     for (d, m, qh, kh, requests, np, base, page, extent) in [
@@ -180,6 +181,8 @@ fn the_relative_attention_answers_its_host_reference() {
                 rel,
                 tensor(&y, m, qh * d, Dtype::Bf16),
                 Some(tensor(&lse_plane, m, qh, Dtype::F32)),
+                requests as u32,
+                &tuning,
             )
             .unwrap();
             frame.commit().unwrap();
@@ -227,6 +230,8 @@ fn the_relative_attention_answers_its_host_reference() {
                 rel,
                 tensor(&bare, m, qh * d, Dtype::Bf16),
                 None,
+                requests as u32,
+                &tuning,
             )
             .unwrap();
             frame.commit().unwrap();
