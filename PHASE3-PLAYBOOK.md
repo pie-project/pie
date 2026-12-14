@@ -26,6 +26,9 @@ This document is meant to be handed to one agent per family. The agent needs thi
 - Do not edit `models/lib/codec.poem` or other shared libs casually: it changes the digest of
   every old package that loads them (see Pitfalls). If a codec fix is needed, make it its own
   commit and report it.
+- When the family is done, report its gate table to the leader: every old deployment × gate
+  kind (`gate`, `gate_by_target`, `gate_as_stored`) × result (pass, fail with reason, or not
+  applicable with reason).
 
 ## 1. Layout
 
@@ -179,7 +182,8 @@ reads over the checkpoint.
 
 Old slugs (`qwen35-d0.8b-vision-mtp-bf16-kv-bf16`) must keep resolving, now to (entry, knobs).
 The runtime and catalog wiring for that is W8 scope; check its status before planning it per
-family. Until it lands, a family is "converted, not served".
+family. Until it lands, a family is "converted, not served". It is not done for the
+integration PR until the serving switch has landed for it.
 
 ## 10. Pitfalls (all real, all from qwen35)
 
