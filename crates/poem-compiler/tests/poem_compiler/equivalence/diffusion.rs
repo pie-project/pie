@@ -1089,6 +1089,111 @@ pub fn krea2_release(deployment: &str) -> Tensors {
     )
 }
 
+/// Stems of a diffusers AutoencoderKL whose state nests each stage
+/// (`dec_up.{i}.resnets.{r}`, `.upsample`; `enc_down.{i}...`) and names
+/// its mid block's attention `attn`, under `vae.`.
+pub fn vae_kl_nested() -> Vec<(String, String)> {
+    VAE_KL
+        .iter()
+        .map(|(a, b)| {
+            let a = a
+                .replace("vae.dec_up_res.{}.{}.", "vae.dec_up.{}.resnets.{}.")
+                .replace("vae.enc_dn_res.{}.{}.", "vae.enc_down.{}.resnets.{}.")
+                .replace("vae.dec_up_conv.{}", "vae.dec_up.{}.upsample")
+                .replace("vae.enc_dn_conv.{}", "vae.enc_down.{}.downsample");
+            let a = ["norm", "q", "k", "v", "out"].iter().fold(a, |a, leg| {
+                a.replace(&format!("_mid.{leg}"), &format!("_mid.attn.{leg}"))
+            });
+            (a, (*b).to_string())
+        })
+        .collect()
+}
+
+/// A FLUX.3 Klein diffusers pipeline (`dit.`, a Qwen3-VL text encoder under
+/// `te.`, its batch-normed AutoencoderKL under `vae.`) of the deployment
+/// `deployment`'s widths: the VAE's `quant_conv` storing the mean and
+/// log-variance rows both, its batch norm its running statistics.
+pub fn flux3_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let mut exact: Vec<(String, String)> = [
+        ("dit.reference_shift", ""),
+        ("vae.bn_mean", "vae.bn.running_mean"),
+        ("vae.bn_scale", "vae.bn.running_var"),
+        ("vae.bn_rscale", "vae.bn.running_var"),
+        ("vae.bn_zero", ""),
+    ]
+    .iter()
+    .chain(QWEN3_TE)
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    for (field, name) in [("img", "image"), ("cond", "image_cond"), ("txt", "txt")] {
+        for side in ["early", "single"] {
+            exact.push((
+                format!("dit.{side}_mod_{field}"),
+                format!("dit.{side}_stream_modulations.{name}.linear.weight"),
+            ));
+        }
+    }
+    let stream = |a: &str, b: &str| -> Vec<(String, String)> {
+        [
+            ("q", "attn.to_q.weight"),
+            ("k", "attn.to_k.weight"),
+            ("v", "attn.to_v.weight"),
+            ("q_norm.w", "attn.norm_q.weight"),
+            ("k_norm.w", "attn.norm_k.weight"),
+            ("out", "attn.to_out.0.weight"),
+            ("ff_in", "ff.linear_in.weight"),
+            ("ff_out", "ff.linear_out.weight"),
+        ]
+        .iter()
+        .map(|(x, y)| (format!("{a}.{x}"), format!("{b}.{y}")))
+        .collect()
+    };
+    exact.extend(stream("dit.early.{}.img", "dit.mode_blocks.image.{}"));
+    exact.extend(stream("dit.early.{}.cond", "dit.mode_blocks.image_cond.{}"));
+    exact.extend(stream("dit.early.{}.txt", "dit.txt_mode_blocks.{}"));
+    exact.extend(stream("dit.single.{}", "dit.single_transformer_blocks.{}"));
+    let mut stems: Vec<(String, String)> = [
+        ("dit.x_embed_img", "dit.x_embedders.image"),
+        ("dit.x_embed_cond", "dit.x_embedders.image_cond"),
+        ("dit.context_embed", "dit.context_embedder"),
+        ("dit.t_embed.linear_1", "dit.timestep_embedder.linear_1"),
+        ("dit.t_embed.linear_2", "dit.timestep_embedder.linear_2"),
+        (
+            "dit.t_target_embed.linear_1",
+            "dit.target_timestep_embedder.linear_1",
+        ),
+        (
+            "dit.t_target_embed.linear_2",
+            "dit.target_timestep_embedder.linear_2",
+        ),
+        ("dit.norm_out", "dit.norm_out.linear"),
+        ("dit.proj_out", "dit.proj_out"),
+        ("vae.post_quant_conv", "vae.post_quant_conv"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    stems.extend(vae_kl_nested());
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    release(
+        &params,
+        kernels(
+            |p, path, at| match path {
+                "vae.quant_conv.w" => vec![(
+                    "vae.quant_conv.weight".to_string(),
+                    [&[2 * at[0]][..], &at[1..]].concat(),
+                )],
+                "vae.quant_conv.bias" => vec![("vae.quant_conv.bias".to_string(), vec![2 * at[0]])],
+                _ => plain(p, path, at),
+            },
+            2,
+        ),
+    )
+}
+
 /// An SD3.5 diffusers pipeline (`dit.`, CLIP-L under `te.`, CLIP-G under
 /// `te2.`, T5 under `text_encoder_3.`, `vae.`) of the deployment
 /// `deployment`'s widths.
