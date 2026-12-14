@@ -4,7 +4,7 @@ use tokenizer::Specials;
 use tokenizer::{Tokenizer, TokenizerDecoder};
 
 use crate::chatml::{JSON_GRAMMAR, tool_names};
-use crate::decode::{GenericChatDecoder, ThinkingDecoder};
+use crate::decode::{GenericChatDecoder, NoopToolDecoder, ThinkingDecoder};
 use crate::{
     ChatDecoder, Effort, Instruct, ReasoningDecoder, ToolDecoder, ToolEvent, ToolGrammar, special,
     specials,
@@ -31,12 +31,34 @@ pub struct DeepSeek {
     stop_ids: Vec<u32>,
     think_open: Vec<u32>,
     think_close: u32,
-
-    tool_outputs_begin: u32,
-    tool_outputs_end: u32,
-    tool_output_begin: u32,
-    tool_output_end: u32,
+    /// The result markers, `None` where the tokenizer lacks the tool
+    /// tokens: R1's distills, whose tokenizers are their base model's with
+    /// the turn markers added. Such a template calls no tools, as a template
+    /// without a tool syntax: it describes none, writes no results and
+    /// reads no calls.
+    tools: Option<ToolMarkers>,
 }
+
+struct ToolMarkers {
+    outputs_begin: u32,
+    outputs_end: u32,
+    output_begin: u32,
+    output_end: u32,
+}
+
+/// Every tool token the protocol writes or the model calls with: a
+/// tokenizer without all of them cannot hold a tool turn.
+const TOOL_TOKENS: &[&str] = &[
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁calls▁end｜>",
+    TOOL_CALL_BEGIN,
+    TOOL_CALL_END,
+    TOOL_SEP,
+    "<｜tool▁outputs▁begin｜>",
+    "<｜tool▁outputs▁end｜>",
+    "<｜tool▁output▁begin｜>",
+    "<｜tool▁output▁end｜>",
+];
 
 impl DeepSeek {
     pub fn try_new(tokenizer: Arc<Tokenizer>) -> Result<Self, String> {
@@ -52,12 +74,28 @@ impl DeepSeek {
             stop_ids: specials(&tokenizer, STOP_TOKENS)?,
             think_open,
             think_close: special(&tokenizer, "</think>")?,
-            tool_outputs_begin: special(&tokenizer, "<｜tool▁outputs▁begin｜>")?,
-            tool_outputs_end: special(&tokenizer, "<｜tool▁outputs▁end｜>")?,
-            tool_output_begin: special(&tokenizer, "<｜tool▁output▁begin｜>")?,
-            tool_output_end: special(&tokenizer, "<｜tool▁output▁end｜>")?,
+            tools: Self::tool_markers(&tokenizer),
             tokenizer,
         })
+    }
+
+    fn tool_markers(tokenizer: &Tokenizer) -> Option<ToolMarkers> {
+        let ids: Vec<u32> = TOOL_TOKENS
+            .iter()
+            .map(|marker| tokenizer.token_to_id(marker))
+            .collect::<Option<_>>()?;
+        Some(ToolMarkers {
+            outputs_begin: ids[5],
+            outputs_end: ids[6],
+            output_begin: ids[7],
+            output_end: ids[8],
+        })
+    }
+
+    /// Whether this tokenizer holds the protocol's tool tokens.
+    #[must_use]
+    pub fn calls_tools(&self) -> bool {
+        self.tools.is_some()
     }
 
     fn without_thinking(msg: &str) -> &str {
@@ -107,9 +145,7 @@ impl Instruct for DeepSeek {
         }
         let mut tokens = self.prefix();
         tokens.extend(system.map(|msg| self.system(msg)).unwrap_or_default());
-        if !tools.is_empty() {
-            tokens.extend(self.equip(tools));
-        }
+        tokens.extend(self.equip(tools));
         tokens
     }
 
@@ -141,14 +177,20 @@ impl Instruct for DeepSeek {
     }
 
     fn equip(&self, tools: &[String]) -> Vec<u32> {
+        if tools.is_empty() || self.tools.is_none() {
+            return Vec::new();
+        }
         self.system(&Self::tool_system_prompt(tools))
     }
 
     fn answer(&self, _name: &str, value: &str) -> Vec<u32> {
-        let mut tokens = vec![self.tool_outputs_begin, self.tool_output_begin];
+        let Some(m) = &self.tools else {
+            return Vec::new();
+        };
+        let mut tokens = vec![m.outputs_begin, m.output_begin];
         tokens.extend(self.tokenizer.encode(value));
-        tokens.push(self.tool_output_end);
-        tokens.push(self.tool_outputs_end);
+        tokens.push(m.output_end);
+        tokens.push(m.outputs_end);
         tokens
     }
 
@@ -168,6 +210,9 @@ impl Instruct for DeepSeek {
     }
 
     fn tool_decoder(&self) -> Box<dyn ToolDecoder> {
+        if self.tools.is_none() {
+            return Box::new(NoopToolDecoder);
+        }
         Box::new(DeepSeekToolDecoder {
             decoder: self.tokenizer.decoder(Specials::Keep),
             accumulated: String::new(),
@@ -176,6 +221,7 @@ impl Instruct for DeepSeek {
     }
 
     fn tool_call_grammar(&self, tools: &[String]) -> Option<ToolGrammar> {
+        self.tools.as_ref()?;
         let alternatives = tool_names(tools)?;
         let source = format!(
             r#"root ::= "<｜tool▁calls▁begin｜>" tool-call+ "<｜tool▁calls▁end｜>"
@@ -238,5 +284,55 @@ impl ToolDecoder for DeepSeekToolDecoder {
         self.decoder.reset();
         self.accumulated.clear();
         self.inside = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &[&str] = &[
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<|EOT|>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<think>",
+        "</think>",
+    ];
+
+    fn template(with_tools: bool) -> DeepSeek {
+        let mut vocab: Vec<String> = BASE.iter().map(|s| (*s).to_string()).collect();
+        if with_tools {
+            vocab.extend(TOOL_TOKENS.iter().map(|s| (*s).to_string()));
+        }
+        vocab.extend(["\n", "x"].map(String::from));
+        DeepSeek::try_new(Arc::new(Tokenizer::from_vocab(&vocab))).unwrap()
+    }
+
+    #[test]
+    fn a_tokenizer_without_the_tool_tokens_calls_no_tools() {
+        let tools = ["{\"name\": \"f\"}".to_string()];
+        let without = template(false);
+        assert!(!without.calls_tools());
+        assert_eq!(without.equip(&tools), Vec::<u32>::new());
+        assert_eq!(without.answer("f", "x"), Vec::<u32>::new());
+        assert!(without.tool_call_grammar(&tools).is_none());
+        // The opening is the system message alone, as with no tools.
+        assert_eq!(
+            without.open(Some("x"), &tools, None),
+            without.open(Some("x"), &[], None)
+        );
+
+        let with = template(true);
+        assert!(with.calls_tools());
+        assert!(!with.answer("f", "x").is_empty());
+        assert!(with.tool_call_grammar(&tools).is_some());
+    }
+
+    #[test]
+    fn a_tokenizer_without_the_turn_tokens_is_refused() {
+        let vocab: Vec<String> = BASE[..4].iter().map(|s| (*s).to_string()).collect();
+        assert!(DeepSeek::try_new(Arc::new(Tokenizer::from_vocab(&vocab))).is_err());
     }
 }
