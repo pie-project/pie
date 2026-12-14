@@ -24,6 +24,8 @@ use serde_json::Value;
 pub mod altered;
 pub mod deepseek4;
 pub mod encoders;
+pub mod glm4;
+pub mod quant;
 pub mod qwen;
 
 /// What the gate found alike: the lanes it compared, whether it read a
