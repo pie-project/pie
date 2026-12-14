@@ -116,3 +116,8 @@ workspace target dir), following `crates/daemon/src/paths.rs`.
 - **Accepted interim regression until Phase 2b:** ztensor cannot compile tiktoken (Kimi, Qwen4)
   or GGUF qwen tokenizers without a spec. It errors or warns clearly. Phase 2b deletes
   ztensor's tokenizer compilation outright.
+- **W3b follow-ups (open).** The `pie-server-py` and `pie-server-node` packages ship no
+  `share/pie/policies`, so an installed embedded server cannot find `default` (Phase 6).
+  The resolver's dev fallback bakes the checkout path in at compile time; a release binary
+  finds `share/` first. The policy build still runs through `crates/builtins/build.rs`
+  and must move when `crates/builtins` is deleted (Phase 5).
