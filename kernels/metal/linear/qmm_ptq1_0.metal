@@ -4,6 +4,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 #include "../prim/mpp.h"
+#include "../prim/nax_frag.h"
 
 // `act . w^T` over a PTQ1_0 (ternary, `g128_t3_f16_n`) bank on the Metal 4
 // tensor-op matmul: the prompt (many-row) form of `qmv_ptq1_0.metal`.
@@ -236,3 +237,200 @@ template <int M>
 
 instantiate_ptq1_0_qmm_split(16)
 instantiate_ptq1_0_qmm_split(32)
+
+// The prompt tile on register-fed tensor ops, laid out as the affine 4-bit
+// `affine_qmm_nax` (`qmm_nax.metal`): a threadgroup of four simdgroups lands a
+// 64x64 tile, each simdgroup 16 rows of it, the activations going device to
+// registers a step ahead. Each 64-wide contraction step (half a ternary
+// block) the threadgroup decodes the tile's 64 bank rows' half blocks into
+// one of two `[64][72]` threadgroup buffers of halves while the simdgroups
+// multiply the other; one barrier a step. Simdgroup `sg` decodes bank rows
+// `32 (sg / 2) + lane`, quarter `2 (step % 2) + sg % 2` of the block, so a
+// simdgroup's lanes take the same quarter (no divergence) and each writes 32
+// consecutive halves of its own row:
+//   quarter 0: elements   0..31, trits 0-1 of qs bytes 0..15
+//   quarter 1: elements  32..63, trits 2-3 of qs bytes 0..15
+//   quarter 2: elements  64..95, trit 4 of qs bytes 0..15, trits 0-1 of 16..23
+//   quarter 3: elements 96..127, trits 2-4 of qs bytes 16..23, the qh tail
+constexpr constant int TN_BM = 64, TN_BN = 64, TN_BK = 64, TN_LD = TN_BK + 8;
+
+// `COUNT` trits from trit `n0` of a word's four bytes (`pow3` = 3^n0): trit
+// `n0 + n` of byte `c` lands at `out[at + n_step * n + c]`, as `(t - 1) d`.
+template <int COUNT>
+inline void ptq1_0_word_trits(uint word, uint pow3, half d, thread half *out, int at, int n_step) {
+  uint even = ((word & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+  uint odd = (((word >> 8) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+#pragma unroll
+  for (int n = 0; n < COUNT; n++) {
+    const uint pe = even + (even << 1), po = odd + (odd << 1);
+    even = pe & 0x00FF00FFu;
+    odd = po & 0x00FF00FFu;
+    const half4 t =
+        half4(half((pe >> 8) & 3u), half((po >> 8) & 3u), half(pe >> 24), half(po >> 24));
+    const half4 v = fma(t, half4(d), half4(-d));
+#pragma unroll
+    for (int c = 0; c < 4; c++)
+      out[at + n_step * n + c] = v[c];
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+ptq1_0_qmm_nax(const device uint8_t *w [[buffer(0)]], const device bfloat *x [[buffer(1)]],
+               device bfloat *y [[buffer(2)]], constant int &M [[buffer(3)]],
+               constant int &N [[buffer(4)]], constant int &K [[buffer(5)]],
+               uint2 tile [[threadgroup_position_in_grid]],
+               ushort lane [[thread_index_in_simdgroup]],
+               ushort sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half staged[2 * TN_BN * TN_LD];
+  const int y_row = int(tile.y) * TN_BM, y_col = int(tile.x) * TN_BN;
+  const int blocks = K / PTQ1_0_BLOCK;
+  const ulong row_bytes = ulong(blocks) * PTQ1_0_BLOCK_BYTES;
+
+  // The decode: bank row `bi` of the tile, quarter `2 (step % 2) + hh`.
+  const short bi = 32 * (sg >> 1) + lane, hh = sg & 1;
+  const device uint *src =
+      reinterpret_cast<const device uint *>(w + ulong(y_col + bi) * row_bytes);
+  uint raw[6];
+  half d;
+
+  // This simdgroup's 16 rows: a lane's two, clamped into the matrix.
+  const int tile_rows = min(TN_BM, M - y_row);
+  const int sm = 16 * int(sg);
+  const int rows = min(16, tile_rows - sm);
+  const short2 sc = nax_coord(lane);
+  const int r0 = min(sm + int(sc.y), tile_rows - 1);
+  const int r1 = min(sm + int(sc.y) + 8, tile_rows - 1);
+  const device bfloat *x0 = x + (y_row + r0) * static_cast<int64_t>(K) + sc.x;
+  const device bfloat *x1 = x + (y_row + r1) * static_cast<int64_t>(K) + sc.x;
+
+  nax_frag<float> acc[4];
+#pragma unroll
+  for (short j = 0; j < 4; ++j)
+    acc[j] = 0;
+  vec<bfloat, 4> a_cur[4][2];
+  vec<bfloat, 4> a_next[4][2];
+
+  // Step `it`'s quarter of the bank row's block into `raw`: the qs words 0..3
+  // (and 4..5 for quarter 2), or for quarter 3 words 4..5 and the qh word.
+#define TN_FETCH(it)                                                                               \
+  {                                                                                                \
+    const device uint *b = src + ((it) >> 1) * (PTQ1_0_BLOCK_BYTES / 4);                           \
+    const uint tail = b[6];                                                                        \
+    d = as_type<half>(ushort(tail >> 16));                                                         \
+    if (((it) & 1) == 0 || hh == 0) {                                                              \
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++) raw[i] = b[i];             \
+      if (((it) & 1) == 1) {                                                                       \
+        raw[4] = b[4];                                                                             \
+        raw[5] = b[5];                                                                             \
+      }                                                                                            \
+    } else {                                                                                       \
+      raw[0] = b[4];                                                                               \
+      raw[1] = b[5];                                                                               \
+      raw[2] = tail;                                                                               \
+    }                                                                                              \
+  }
+#define TN_STORE(dst0, it)                                                                         \
+  {                                                                                                \
+    threadgroup half *dst = (dst0) + bi * TN_LD + 32 * hh;                                         \
+    half v[32];                                                                                    \
+    const int quarter = 2 * ((it) & 1) + hh;                                                       \
+    if (quarter < 2) {                                                                             \
+      const uint pow3 = quarter == 0 ? 1u : 9u;                                                    \
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++)                             \
+          ptq1_0_word_trits<2>(raw[i], pow3, d, v, 4 * i, 16);                                     \
+    } else if (quarter == 2) {                                                                     \
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++)                             \
+          ptq1_0_word_trits<1>(raw[i], 81u, d, v, 4 * i, 16);                                      \
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; i++)                             \
+          ptq1_0_word_trits<2>(raw[4 + i], 1u, d, v, 16 + 4 * i, 8);                               \
+    } else {                                                                                       \
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; i++)                             \
+          ptq1_0_word_trits<3>(raw[i], 9u, d, v, 4 * i, 8);                                        \
+      uint pair = (raw[2] & 0xFFu) | ((raw[2] & 0xFF00u) << 8);                                    \
+      _Pragma("clang loop unroll(full)") for (short n = 0; n < 4; n++) {                           \
+        const uint p = pair + (pair << 1);                                                         \
+        pair = p & 0x00FF00FFu;                                                                    \
+        v[24 + 2 * n] = fma(half((p >> 8) & 3u), d, -d);                                           \
+        v[25 + 2 * n] = fma(half(p >> 24), d, -d);                                                 \
+      }                                                                                            \
+    }                                                                                              \
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++) {                             \
+      vec<half, 8> o;                                                                              \
+      _Pragma("clang loop unroll(full)") for (short c = 0; c < 8; c++) o[c] = v[8 * i + c];       \
+      *(threadgroup vec<half, 8> *)(dst + 8 * i) = o;                                              \
+    }                                                                                              \
+  }
+
+  TN_FETCH(0);
+  TN_STORE(staged, 0);
+  if (rows > 0) {
+    _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+      a_cur[s][0] = *(const device vec<bfloat, 4> *)(x0 + s * 16);
+      a_cur[s][1] = *(const device vec<bfloat, 4> *)(x1 + s * 16);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int steps = K / TN_BK;
+  for (int it = 0; it < steps; it++) {
+    const bool more = it + 1 < steps;
+    if (more) {
+      TN_FETCH(it + 1);
+    }
+    if (rows > 0) {
+      const int kn = (more ? it + 1 : it) * TN_BK;
+      _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+        a_next[s][0] = *(const device vec<bfloat, 4> *)(x0 + kn + s * 16);
+        a_next[s][1] = *(const device vec<bfloat, 4> *)(x1 + kn + s * 16);
+      }
+      const threadgroup half *ws = staged + (it & 1) * (TN_BN * TN_LD) + sc.y * TN_LD + sc.x;
+      _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+        _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; j += 2) {
+          const threadgroup half *p0 = ws + (j * 16) * TN_LD + s * 16;
+          const threadgroup half *p1 = p0 + 16 * TN_LD;
+          nax_frag<half> b0, b1;
+          _Pragma("clang loop unroll(full)") for (short h = 0; h < 2; h++) {
+            const vec<half, 4> u0 = *(const threadgroup vec<half, 4> *)(p0 + h * 8 * TN_LD);
+            const vec<half, 4> u1 = *(const threadgroup vec<half, 4> *)(p1 + h * 8 * TN_LD);
+            _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) {
+              b0[h * 4 + c] = u0[c];
+              b1[h * 4 + c] = u1[c];
+            }
+          }
+          nax_frag<bfloat> a;
+          _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) {
+            a[c] = a_cur[s][0][c];
+            a[4 + c] = a_cur[s][1][c];
+          }
+          nax_mma<true>(acc[j], acc[j + 1], a, b0, b1);
+        }
+      }
+      _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+        a_cur[s][0] = a_next[s][0];
+        a_cur[s][1] = a_next[s][1];
+      }
+    }
+    if (more) {
+      TN_STORE(staged + ((it + 1) & 1) * (TN_BN * TN_LD), it + 1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // A row past the matrix multiplied the last row (its clamp) and lands that
+  // row's own value there again: no row guard in the multiply's code.
+  if (rows <= 0)
+    return;
+#pragma unroll
+  for (short i = 0; i < 2; ++i) {
+    device bfloat *to = y + ulong(y_row + (i == 0 ? r0 : r1)) * N + y_col + sc.x;
+#pragma unroll
+    for (short j = 0; j < 4; ++j) {
+      vec<bfloat, 4> v;
+#pragma unroll
+      for (short c = 0; c < 4; ++c)
+        v[c] = bfloat(acc[j][i * 4 + c]);
+      *reinterpret_cast<device vec<bfloat, 4> *>(to + j * 16) = v;
+    }
+  }
+}
+
+#undef TN_FETCH
+#undef TN_STORE
