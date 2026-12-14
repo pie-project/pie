@@ -461,13 +461,13 @@ def checkpoints(m):
                 reads.read_expr(f.up, concat(0, ups))
                 reads.read_expr(f.down, concat(0, downs))
 
-    def read(reads, m):
-        reads.read(m.embed, "model.language_model.embed_tokens.weight")
-        reads.read(m.final_norm.w, "model.language_model.norm.weight")
+    def read(reads, m, lm = "model.language_model.", head = "lm_head.weight", visual = "model.visual.", channels_last = False):
+        reads.read(m.embed, lm + "embed_tokens.weight")
+        reads.read(m.final_norm.w, lm + "norm.weight")
         if m.head != None:
-            reads.read(m.head, "lm_head.weight")
+            reads.read(m.head, head)
         for l, w in enumerate(m.layers):
-            n = lambda leaf: "model.language_model.layers.{}.{}".format(l, leaf)
+            n = lambda leaf: "{}layers.{}.{}".format(lm, l, leaf)
             reads.read(w.attn_norm.w, n("input_layernorm.weight"))
             reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
             read_weight(reads, w.attn.q_proj, n("self_attn.q_proj.weight"), quantized = "read")
@@ -484,8 +484,15 @@ def checkpoints(m):
                 read_weight(reads, w.mlp.down, n("mlp.down_proj.weight"), quantized = "read")
         if m.tower != None:
             t = m.tower
-            v = lambda leaf: "model.visual." + leaf
-            reads.read_expr(t.patch_embed.w, flattened(v("patch_embed.proj.weight"), t.patch_embed.w.shape))
+            v = lambda leaf: visual + leaf
+            flat = flattened(v("patch_embed.proj.weight"), t.patch_embed.w.shape)
+            if channels_last:
+                # mlx_vlm stores the convolution [out, t, h, w, channels];
+                # the tower reads transformers' [out, channels, t, h, w].
+                channels = shape(v("patch_embed.proj.weight"))[-1]
+                per = t.patch_embed.w.shape[1] // channels
+                flat = flat.gather(1, [j * channels + ch for ch in range(channels) for j in range(per)])
+            reads.read_expr(t.patch_embed.w, flat)
             reads.read(t.patch_embed.bias, v("patch_embed.proj.bias"))
             reads.read(t.pos_embed, v("pos_embed.weight"))
             for i, b in enumerate(t.blocks):
@@ -500,11 +507,27 @@ def checkpoints(m):
                 read_merger(reads, dm, v("deepstack_merger_list.{}".format(i)))
             read_merger(reads, t.merger, v("merger"))
 
+    def read_mlx(reads, m):
+        # A quantized release lands as the deployment that keeps its codes,
+        # not widened into a bf16 one.
+        q = "language_model.model.layers.0.self_attn.q_proj"
+        if has(q + ".scales") and m.layers[0].attn.q_proj.dtype == dtype.bf16:
+            fail("`{}` is stored quantized; this deployment would widen it to bf16".format(q + ".weight"))
+        read(reads, m, "language_model.model.", "language_model.lm_head.weight", "vision_tower.", True)
+
     return [
         checkpoint(
             "hf",
             recognizes = lambda chk: has("model.language_model.embed_tokens.weight") and has("model.visual.deepstack_merger_list.0.linear_fc1.weight"),
             states = states,
             extra = read,
+        ),
+        # mlx_vlm's conversion: `language_model.model.` and `vision_tower.`
+        # names, the patch convolution channels-last.
+        checkpoint(
+            "mlx",
+            recognizes = lambda chk: has("language_model.model.embed_tokens.weight") and has("vision_tower.deepstack_merger_list.0.linear_fc1.weight"),
+            states = states,
+            extra = read_mlx,
         ),
     ]
