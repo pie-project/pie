@@ -342,3 +342,11 @@ that behavior.
 - **Stored-dtype inference is W6 step 6**, after dflash, and must land before SPECS removal.
   Once schemas are gone, the stored dtype can only come from the checkpoint: readers take
   "as stored" and the codec decides. Until then the gate passes the old per-leaf dtypes.
+- **Bug: stale activation read (CUDA, FLUX.2-klein denoise).** The first denoise fire reads
+  activation-arena bytes that fire did not write. Its output depends on the previous
+  launch's contents, which explains the "cold start" drift. Zeroing the carve span before each
+  fire makes runs bit-identical. The text path (Qwen3.5 greedy) does not show it. Narrowing it
+  to the op and slot is the RTX PRO 4500 peer's top priority, and the fix lands here.
+- **Bug: FLUX.2-klein-4B produces noise, not images**, even with the carve zeroed. The latent
+  gate (driver ≡ text-to-media) holds, but image correctness is unverified until this is fixed
+  against an HF diffusers reference, compared stage by stage.
