@@ -86,6 +86,7 @@ jobs:
       # A whole-workspace build needs more disk than the image leaves free.
       - name: free disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build python3-yaml
       # slangc: a workspace build compiles kernels-slang's modules.
       - uses: ./.github/actions/toolchain
@@ -315,12 +316,9 @@ jobs:
       - run: bash scripts/ci/tokenizer.sh ~/qwen35-tokenizer
       - run: npm ci --include=dev --ignore-scripts
         working-directory: packages/javascript
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
-          # Chromium's dependencies come from Ubuntu.
-          if [[ -f /etc/apt/sources.list.d/microsoft-prod.list ]]; then
-            sudo mv /etc/apt/sources.list.d/microsoft-prod.list "$RUNNER_TEMP/"
-          fi
           npx --prefix tests/browser/tools playwright install --with-deps chromium
       - name: wasm32 lint
         run: ./scripts/browser-check.sh
@@ -373,6 +371,7 @@ jobs:
         with:
           node-version: 22
       - uses: astral-sh/setup-uv@v7
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - uses: actions/cache@v6
         with:
@@ -403,6 +402,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - uses: actions/cache@v6
         with:
