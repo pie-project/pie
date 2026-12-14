@@ -46,6 +46,7 @@ fn esm2() -> TokenizerSpec {
         kind: Kind::CharBpe {
             split: Some(r"[^\s]+".to_string()),
             unk_id: Some(3),
+            space_as: None,
         },
         vocab: 33,
         specials: BTreeMap::from(

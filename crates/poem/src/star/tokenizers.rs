@@ -151,6 +151,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = NoneOr::None)] unk_id: NoneOr<u32>,
+        #[starlark(require = named, default = NoneOr::None)] space_as: NoneOr<String>,
     ) -> anyhow::Result<SpecValue> {
         Ok(spec(
             vocab,
@@ -159,6 +160,7 @@ fn kinds(builder: &mut MethodsBuilder) {
             Kind::CharBpe {
                 split: split.into_option(),
                 unk_id: unk_id.into_option(),
+                space_as: space_as.into_option(),
             },
         ))
     }

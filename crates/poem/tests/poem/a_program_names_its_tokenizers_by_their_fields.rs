@@ -159,6 +159,7 @@ MODEL = model(s, forward)
         Kind::CharBpe {
             split: Some(" ".to_string()),
             unk_id: Some(0),
+            space_as: None,
         }
     );
     assert_eq!(

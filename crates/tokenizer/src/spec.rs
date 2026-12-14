@@ -66,6 +66,11 @@ pub enum Kind {
         split: Option<String>,
         #[serde(default)]
         unk_id: Option<u32>,
+        /// The token each space of the text is spelled as (`"[SPACE]"`),
+        /// which decodes to a space: what a release that replaces spaces
+        /// before it encodes states outside its tokenizer file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_as: Option<String>,
     },
     Unigram {
         #[serde(default = "metaspace")]
@@ -260,7 +265,7 @@ impl Kind {
     /// characters looked up one by one (a list states no merges), after the
     /// split the spec states, if any.
     pub(crate) fn char_level_pipeline(&self, source: &str) -> Result<Pipeline> {
-        let Self::CharBpe { split, unk_id } = self else {
+        let Self::CharBpe { split, unk_id, .. } = self else {
             bail!(
                 "a {source} is read character by character, and the spec states a `{}` tokenizer",
                 self.name()
@@ -278,6 +283,7 @@ impl Kind {
             join_with_space: !splitters.is_empty(),
             splitters,
             unk_token_id: *unk_id,
+            space_id: None,
         })
     }
 
@@ -319,6 +325,39 @@ impl Kind {
             },
             end_of_word_suffix: end_of_word.clone(),
         })
+    }
+
+    /// `tokenizer` read from a source, with what the spec states beyond
+    /// it: the token a char BPE spells a space as.
+    fn amend(&self, mut tokenizer: Tokenizer) -> Result<Tokenizer> {
+        if let Self::CharBpe {
+            space_as: Some(space),
+            ..
+        } = self
+        {
+            let id = tokenizer.token_to_id(space).with_context(|| {
+                format!(
+                    "the spec spells a space as {space:?}, and the tokenizer spells no such token"
+                )
+            })?;
+            match &mut tokenizer.pipeline {
+                Pipeline::CharBpe {
+                    space_id,
+                    join_with_space,
+                    ..
+                } => {
+                    *space_id = Some(id);
+                    // The spaces are the release's own tokens, not a join.
+                    *join_with_space = false;
+                }
+                other => bail!(
+                    "the spec spells a space as {space:?}, which a `char_bpe` does, and the \
+                     source is a `{}`",
+                    other.family()
+                ),
+            }
+        }
+        Ok(tokenizer)
     }
 
     /// Whether a pipeline a source stated is the one this kind describes.
@@ -381,7 +420,7 @@ impl Kind {
                 same("end_of_word", end_of_word, end_of_word_suffix)
             }
             (
-                Self::CharBpe { split, unk_id },
+                Self::CharBpe { split, unk_id, .. },
                 Pipeline::CharBpe {
                     splitters,
                     unk_token_id,
@@ -503,7 +542,16 @@ impl Tokenizer {
     /// A tokenizer read from `source` the way `spec` states, and verified
     /// against it.
     pub fn from_spec(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
-        let tokenizer = match source {
+        let tokenizer = Self::from_source(spec, source)?;
+        let tokenizer = spec.kind.amend(tokenizer)?;
+        spec.verify(&tokenizer)?;
+        Ok(tokenizer)
+    }
+
+    /// The tokenizer `source` holds, read with `spec`'s kind and checked
+    /// against the ids it states.
+    fn from_source(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
+        Ok(match source {
             Source::HfJson(json) => {
                 let tokenizer = huggingface::from_slice(json)?;
                 spec.kind.check(&tokenizer.pipeline)?;
@@ -526,9 +574,7 @@ impl Tokenizer {
                 let merges = std::str::from_utf8(merges).context("a merges list is text")?;
                 vocab_merges::from_spec(spec, vocab, merges, config)?
             }
-        };
-        spec.verify(&tokenizer)?;
-        Ok(tokenizer)
+        })
     }
 
     /// [`Tokenizer::from_spec`] over a file: a tiktoken rank file (with the

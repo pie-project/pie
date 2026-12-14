@@ -1008,6 +1008,7 @@ fn compile_char_bpe_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
             splitters,
             unk_token_id,
             join_with_space,
+            space_id: None,
         },
         raw_byte_keys: false,
         normalizes_text: false,

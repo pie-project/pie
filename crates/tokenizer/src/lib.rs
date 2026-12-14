@@ -120,6 +120,10 @@ pub(crate) enum Pipeline {
         splitters: Vec<Splitter>,
         unk_token_id: Option<u32>,
         join_with_space: bool,
+        /// The token a space is spelled as (`[SPACE]`): each space of the
+        /// text encodes to it, and it decodes to a space, the pieces between
+        /// joined as they are.
+        space_id: Option<u32>,
     },
     ByteFallbackReplace {
         normalizer_from: String,
@@ -417,11 +421,28 @@ impl Tokenizer {
                 };
                 self.split_regex_sequence(&text, splitters, ids);
             }
-            Pipeline::CharBpe { splitters, .. } => {
-                if splitters.is_empty() {
-                    self.encode_piece(text, ids);
-                } else {
-                    self.split_regex_sequence(text, splitters, ids);
+            Pipeline::CharBpe {
+                splitters,
+                space_id,
+                ..
+            } => {
+                let words = |text: &str, ids: &mut Vec<u32>| {
+                    if splitters.is_empty() {
+                        self.encode_piece(text, ids);
+                    } else {
+                        self.split_regex_sequence(text, splitters, ids);
+                    }
+                };
+                match space_id {
+                    Some(space) => {
+                        for (i, run) in text.split(' ').enumerate() {
+                            if i > 0 {
+                                ids.push(*space);
+                            }
+                            words(run, ids);
+                        }
+                    }
+                    None => words(text, ids),
                 }
             }
             Pipeline::WordPiece {
@@ -548,6 +569,14 @@ impl Tokenizer {
         }
     }
 
+    /// The token a [`Pipeline::CharBpe`] spells a space as, if any.
+    fn space_id(&self) -> Option<u32> {
+        match self.pipeline {
+            Pipeline::CharBpe { space_id, .. } => space_id,
+            _ => None,
+        }
+    }
+
     fn strips_decoder_marker(&self) -> bool {
         matches!(
             self.pipeline,
@@ -625,7 +654,12 @@ impl Tokenizer {
 
     fn decode_raw(&self, ids: &[u32], skip_special: bool) -> String {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
+        let space = self.space_id();
         for &id in ids {
+            if Some(id) == space {
+                bytes.push(b' ');
+                continue;
+            }
             if skip_special && self.special_token_ids.binary_search(&id).is_ok() {
                 continue;
             }
@@ -733,8 +767,11 @@ impl Tokenizer {
         self.grammar.get_or_init(|| {
             let vocab_size = self.bpe.vocab_size();
             let mut token_bytes = Vec::with_capacity(vocab_size);
+            let space = self.space_id();
             for id in 0..vocab_size as u32 {
-                let bytes = if self.special_token_ids.binary_search(&id).is_ok() {
+                let bytes = if Some(id) == space {
+                    Some(Arc::from(&b" "[..]))
+                } else if self.special_token_ids.binary_search(&id).is_ok() {
                     None
                 } else {
                     self.bpe
@@ -827,7 +864,13 @@ impl TokenizerDecoder {
             | Pipeline::CharBpe { .. }
             | Pipeline::RawChar
             | Pipeline::Unigram { .. } => {
+                let space = self.tokenizer.space_id();
                 for &id in ids {
+                    if Some(id) == space {
+                        self.pending_utf8.push(b' ');
+                        drain_utf8(&mut self.pending_utf8, &mut output, false);
+                        continue;
+                    }
                     if self.skip_special
                         && self.tokenizer.special_token_ids.binary_search(&id).is_ok()
                     {

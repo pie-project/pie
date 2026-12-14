@@ -120,6 +120,61 @@ fn a_sentencepiece_bpe_reads_as_the_spec_states_it() {
     assert!(err.contains("prepend"), "{err}");
 }
 
+/// A char BPE split at word and punctuation runs, as Chatterbox's is: its
+/// spaces the token `[SPACE]`.
+fn spaced_char_bpe() -> Value {
+    let added = |id: u32, content: &str| {
+        json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+               "rstrip": false, "normalized": false, "special": true})
+    };
+    json!({
+        "version": "1.0",
+        "added_tokens": [added(0, "[STOP]"), added(1, "[UNK]"), added(2, "[SPACE]")],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": "[UNK]",
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+            "vocab": {"[STOP]": 0, "[UNK]": 1, "[SPACE]": 2, "h": 3, "i": 4, ".": 5, "hi": 6},
+            "merges": ["h i"]
+        }
+    })
+}
+
+#[test]
+fn a_char_bpe_spells_each_space_as_the_spec_states() {
+    let kind = |space_as: Option<&str>| Kind::CharBpe {
+        split: Some(r"\w+|[^\w\s]+".into()),
+        unk_id: Some(1),
+        space_as: space_as.map(str::to_string),
+    };
+    let spaced = read(
+        &spec(kind(Some("[SPACE]")), 7, &[("[SPACE]", 2)]),
+        &spaced_char_bpe(),
+    )
+    .unwrap();
+    // As the release encodes `" "` replaced by `"[SPACE]"` first.
+    assert_eq!(spaced.encode("hi  hi."), vec![6, 2, 2, 6, 5]);
+    assert_eq!(spaced.encode("[STOP]hi hi"), vec![0, 6, 2, 6]);
+    assert_eq!(spaced.decode(&[6, 2, 2, 6, 5], Specials::Skip), "hi  hi.");
+    let mut stream = std::sync::Arc::new(spaced).decoder(Specials::Skip);
+    assert_eq!(stream.feed(&[6, 2]) + &stream.feed(&[6, 5]), "hi hi.");
+    // Kept through the canonical form.
+    let rebuilt = read(&spec(kind(Some("[SPACE]")), 7, &[]), &spaced_char_bpe())
+        .and_then(|t| Tokenizer::from_canonical(&t.to_canonical()?))
+        .unwrap();
+    assert_eq!(rebuilt.encode("hi hi"), vec![6, 2, 6]);
+    // Without it, a space is a gap between words, and decodes as a join.
+    let plain = read(&spec(kind(None), 7, &[]), &spaced_char_bpe()).unwrap();
+    assert_eq!(plain.encode("hi  hi."), vec![6, 6, 5]);
+    let err = refusal(read(&spec(kind(Some("[GAP]")), 7, &[]), &spaced_char_bpe()));
+    assert!(err.contains("spells no such token"), "{err}");
+}
+
+
 #[test]
 fn a_unigram_reads_as_the_spec_states_it() {
     let kind = |unk_id| Kind::Unigram {
@@ -540,6 +595,7 @@ fn list_spec(split: Option<&str>) -> TokenizerSpec {
         Kind::CharBpe {
             split: split.map(str::to_string),
             unk_id: Some(3),
+            space_as: None,
         },
         10,
         &[
