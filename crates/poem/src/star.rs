@@ -10,6 +10,7 @@ mod forward;
 mod generative;
 mod layout;
 mod manifest;
+mod media;
 mod module;
 mod ops;
 mod ops_by_hand;
@@ -25,6 +26,7 @@ mod tokenizers;
 mod values;
 
 pub use manifest::{Manifest, Model, Published, Template, Tokenizer, dtype_of, precision_of};
+pub use media::{Image, Media, Resize};
 pub use package::{Package, is_entry};
 pub use paths::{AliasOf, aliases, renamed};
 pub use program::{Knobs, Program, same_lanes};

@@ -21,7 +21,9 @@ use starlark::values::{
 };
 use starlark_derive::{starlark_module, starlark_value};
 
-use starlark::values::list::UnpackList;
+use starlark::values::dict::AllocDict;
+
+use crate::star::media::Media;
 
 use crate::star::formats::PartReads;
 use crate::star::module::Stage;
@@ -45,9 +47,11 @@ pub(crate) struct ModelGen<V> {
     pub(crate) checkpoints: V,
     /// The kv dtype the model prefers where its deployment states none.
     pub(crate) kv: V,
-    /// The model's parts, by name: fields of its state a deployment may
-    /// serve without.
+    /// The model's parts: each part's name and the field of its state it
+    /// is, which a deployment may serve without.
     pub(crate) parts: V,
+    /// Each part's media, by the part's name.
+    pub(crate) media: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -65,6 +69,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             checkpoints: self.checkpoints.freeze(freezer)?,
             kv: self.kv.freeze(freezer)?,
             parts: self.parts.freeze(freezer)?,
+            media: self.media.freeze(freezer)?,
         })
     }
 }
@@ -83,6 +88,7 @@ where
             "checkpoints" => Some(self.checkpoints.to_value()),
             "kv" => Some(self.kv.to_value()),
             "parts" => Some(self.parts.to_value()),
+            "media" => Some(self.media.to_value()),
             _ => None,
         }
     }
@@ -92,6 +98,7 @@ where
             "checkpoints".into(),
             "forward".into(),
             "kv".into(),
+            "media".into(),
             "parts".into(),
             "state".into(),
         ]
@@ -102,24 +109,70 @@ where
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// A program's model: declared state `state`, the `forward(s, inputs)` it
     /// runs over it, and `checkpoints(b, s)`, how a checkpoint is read onto
-    /// it; `parts`, the fields of its state a deployment may serve without
-    /// (each read by `read_*(..., part = ...)`). A program's entry binds one
-    /// as `MODEL`.
+    /// it; `parts`, each part's name and the field of its state it is
+    /// (`{"vision": "tower"}`), which a deployment may serve without, its
+    /// weights read by `read_*(..., part = "vision")`; `media`, each part's
+    /// media by the part's name (`{"vision": media.image(...)}`). A
+    /// program's entry binds one as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
         #[starlark(require = named, default = NoneOr::None)] checkpoints: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] kv: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = UnpackList::default())] parts: UnpackList<String>,
+        #[starlark(require = named, default = NoneOr::None)] parts: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
-        if let Some((at, part)) = parts
-            .items
-            .iter()
-            .enumerate()
-            .find(|(at, part)| parts.items[..*at].contains(part))
-        {
-            anyhow::bail!("`model(..., parts = ...)` names the part `{part}` twice, again at {at}");
+        let parts = parts
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
+        let named = dict_entries(parts).ok_or_else(|| {
+            anyhow::anyhow!(
+                "`model(..., parts = ...)` maps each part's name to the field of the state it is \
+                 (`{{\"vision\": \"tower\"}}`), not {}",
+                parts.get_type()
+            )
+        })?;
+        let mut fields = BTreeSet::new();
+        for (part, field) in &named {
+            let (Some(_), Some(field)) = (part.unpack_str(), field.unpack_str()) else {
+                anyhow::bail!(
+                    "`model(..., parts = ...)` maps a part's name to a field's, both strings: \
+                     not {part}: {field}"
+                );
+            };
+            if !fields.insert(field.to_string()) {
+                anyhow::bail!("`model(..., parts = ...)` names the field `{field}` for two parts");
+            }
+        }
+        let media = media
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
+        let stated = dict_entries(media).ok_or_else(|| {
+            anyhow::anyhow!(
+                "`model(..., media = ...)` maps a part's name to its media, not {}",
+                media.get_type()
+            )
+        })?;
+        for (part, value) in &stated {
+            let declared = part
+                .unpack_str()
+                .is_some_and(|p| named.iter().any(|(n, _)| n.unpack_str() == Some(p)));
+            if !declared {
+                anyhow::bail!(
+                    "`model(..., media = ...)`: {part} is no part `parts` names; a media is a part's"
+                );
+            }
+            if value
+                .downcast_ref::<crate::star::media::MediaValue>()
+                .is_none()
+            {
+                anyhow::bail!(
+                    "`model(..., media = ...)`: the part {part}'s media is a `media.image(...)`, \
+                     not {}",
+                    value.get_type()
+                );
+            }
         }
         let kv = kv.into_option().unwrap_or_else(Value::new_none);
         if !kv.is_none() && kv.downcast_ref::<DtypeValue>().is_none() {
@@ -148,7 +201,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             forward,
             checkpoints,
             kv,
-            parts: heap.alloc(parts.items),
+            parts,
+            media,
         }))
     }
 }
@@ -163,6 +217,9 @@ pub struct Program {
     model: OwnedFrozenValue,
     tokenizers: BTreeMap<String, (TokenizerSpec, Vec<String>)>,
     parts: PartReads,
+    /// Each part's field of the state, by the part's name.
+    fields: BTreeMap<String, String>,
+    media: BTreeMap<String, Media>,
 }
 
 impl std::fmt::Debug for Program {
@@ -213,16 +270,18 @@ impl Program {
         let (tokenizers, read) = stated_of(&key, &model, None)?;
         let fields = state_fields_of(&model);
         let mut parts = PartReads::new();
-        for part in declared_parts(&model) {
-            if !fields.contains(&part) {
+        let declared = declared_parts(&model);
+        for (part, field) in &declared {
+            if !fields.contains(field) {
                 anyhow::bail!(
-                    "`{key}`: the part `{part}` is no field of the model's state; a part is the \
-                     field `s.{part}` its weights hang under"
+                    "`{key}`: the part `{part}` is the field `{field}`, which the model's state \
+                     has not; a part is the field of the state its weights hang under"
                 );
             }
-            let names = read.get(&part).cloned().unwrap_or_default();
-            parts.insert(part, names);
+            let names = read.get(part).cloned().unwrap_or_default();
+            parts.insert(part.clone(), names);
         }
+        let media = declared_media(&model);
         Ok(Program {
             source: source.clone(),
             entry: key,
@@ -231,6 +290,8 @@ impl Program {
             model,
             tokenizers,
             parts,
+            fields: declared,
+            media,
         })
     }
 
@@ -490,10 +551,25 @@ impl Program {
         Ok(contract)
     }
 
-    /// The model's parts: the fields of its state a `read_*(..., part = ...)`
-    /// reads under.
+    /// The model's parts, by name: what a `read_*(..., part = ...)` reads
+    /// under, each a field of its state.
     pub fn parts(&self) -> impl Iterator<Item = &str> {
         self.parts.keys().map(String::as_str)
+    }
+
+    /// The media of each part `knobs` serves (every part, where it names
+    /// none), by the part's name: a cut part's media goes with it.
+    pub fn media(&self, knobs: &Knobs) -> BTreeMap<String, Media> {
+        self.media
+            .iter()
+            .filter(|(part, _)| {
+                knobs
+                    .parts
+                    .as_ref()
+                    .is_none_or(|served| served.contains(*part))
+            })
+            .map(|(part, media)| (part.clone(), media.clone()))
+            .collect()
     }
 
     /// The parts `src` holds: each whose every weight it holds. One holding
@@ -562,7 +638,8 @@ impl Program {
         Ok(wanted.iter().cloned().collect())
     }
 
-    /// The parts `knobs` cuts: those the model has and it does not serve.
+    /// The fields of the state `knobs` cuts: those of the parts the model
+    /// has and it does not serve.
     fn dead(&self, knobs: &Knobs) -> anyhow::Result<BTreeSet<String>> {
         let Some(served) = &knobs.parts else {
             return Ok(BTreeSet::new());
@@ -571,10 +648,10 @@ impl Program {
             anyhow::bail!("`{}` has no part `{stray}` to serve", self.entry);
         }
         Ok(self
-            .parts
-            .keys()
-            .filter(|p| !served.contains(*p))
-            .cloned()
+            .fields
+            .iter()
+            .filter(|(p, _)| !served.contains(*p))
+            .map(|(_, field)| field.clone())
             .collect())
     }
 
@@ -833,7 +910,7 @@ fn stated_of(
         .map(|i| i.read)
         .unwrap_or_default();
     let declared = declared_parts(model);
-    if let Some(part) = parts.keys().find(|p| !declared.contains(p)) {
+    if let Some(part) = parts.keys().find(|p| !declared.contains_key(*p)) {
         anyhow::bail!(
             "`{entry}`: part `{part}` is read but not declared in model(parts=): a model names \
              the parts a deployment may serve without"
@@ -854,19 +931,40 @@ fn frozen_kv(model: &FrozenModel) -> Option<Dtype> {
     model.kv.downcast_ref::<DtypeValue>().map(|d| d.0)
 }
 
-/// The parts `model` declares (`model(..., parts = [...])`), in order.
-fn declared_parts(model: &OwnedFrozenValue) -> Vec<String> {
+/// The entries of `dict`, if it is one.
+fn dict_entries<'v>(dict: Value<'v>) -> Option<Vec<(Value<'v>, Value<'v>)>> {
+    starlark::values::dict::DictRef::from_value(dict).map(|d| d.iter().collect())
+}
+
+/// The parts `model` declares (`model(..., parts = {...})`): each part's
+/// name and the field of its state it is.
+fn declared_parts(model: &OwnedFrozenValue) -> BTreeMap<String, String> {
     let frozen = model
         .value()
         .downcast_ref::<FrozenModel>()
         .expect("a program's `MODEL` is a model");
-    starlark::values::list::ListRef::from_frozen_value(frozen.parts)
-        .map(|l| {
-            l.iter()
-                .filter_map(|v| v.unpack_str().map(str::to_string))
-                .collect()
-        })
+    let text = |v: Value<'_>| v.unpack_str().map(str::to_string);
+    dict_entries(frozen.parts.to_value())
         .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| Some((text(k)?, text(v)?)))
+        .collect()
+}
+
+/// The media `model` states for each of its parts, by the part's name.
+fn declared_media(model: &OwnedFrozenValue) -> BTreeMap<String, Media> {
+    let frozen = model
+        .value()
+        .downcast_ref::<FrozenModel>()
+        .expect("a program's `MODEL` is a model");
+    dict_entries(frozen.media.to_value())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let media = v.downcast_ref::<crate::star::media::MediaValue>()?;
+            Some((k.unpack_str()?.to_string(), media.0.clone()))
+        })
+        .collect()
 }
 
 /// The names of the fields of `model`'s state, when it is a struct.

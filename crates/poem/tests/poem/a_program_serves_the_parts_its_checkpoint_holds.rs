@@ -32,7 +32,7 @@ MODEL = model(
     ),
     forward,
     checkpoints = checkpoints,
-    parts = ["vision"],
+    parts = {"vision": "vision"},
 )
 "#;
 
@@ -159,14 +159,63 @@ fn a_part_is_declared_and_a_field_of_the_state() {
         "{why}"
     );
     // Declared, and no field of the state.
-    let stray = ENTRY.replace("parts = [\"vision\"]", "parts = [\"vision\", \"eyes\"]");
+    let stray = ENTRY.replace(
+        "parts = {\"vision\": \"vision\"}",
+        "parts = {\"vision\": \"vision\", \"eyes\": \"eyes\"}",
+    );
     let why = format!("{:#}", program(&stray).unwrap_err());
-    assert!(why.contains("the part `eyes` is no field"), "{why}");
+    assert!(
+        why.contains("the part `eyes` is the field `eyes`, which the model's state has not"),
+        "{why}"
+    );
     // Read as a part with no part declared at all.
-    let undeclared = ENTRY.replace("    parts = [\"vision\"],\n", "");
+    let undeclared = ENTRY.replace("    parts = {\"vision\": \"vision\"},\n", "");
     let why = format!("{:#}", program(&undeclared).unwrap_err());
     assert!(
         why.contains("part `vision` is read but not declared in model(parts=)"),
         "{why}"
     );
+}
+
+#[test]
+fn a_part_named_apart_from_its_field_is_cut_by_its_field() {
+    // The part `vision` is the field `tower`: its weights keep that name.
+    let towered = ENTRY
+        .replace("s.vision", "s.tower")
+        .replace("        vision = struct(", "        tower = struct(")
+        .replace(
+            "parts = {\"vision\": \"vision\"}",
+            "parts = {\"vision\": \"tower\"}",
+        );
+    let p = program(&towered).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(p.parts().collect::<Vec<_>>(), ["vision"]);
+    let served = params(&p, &serving(&["vision"]));
+    assert!(served.contains(&"tower.proj".to_string()), "{served:?}");
+    let cut = params(&p, &serving(&[]));
+    assert!(!cut.iter().any(|n| n.starts_with("tower")), "{cut:?}");
+}
+
+#[test]
+fn a_part_s_media_goes_where_the_part_is_cut() {
+    let image = "media.image(patch = 16, block = 2, mrope = True, \
+                 resize = resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216), \
+                 mean = [0.5, 0.5, 0.5], std = [0.5, 0.5, 0.5])";
+    let with_media = ENTRY.replace(
+        "    parts = {\"vision\": \"vision\"},\n",
+        &format!("    parts = {{\"vision\": \"vision\"}},\n    media = {{\"vision\": {image}}},\n"),
+    );
+    let p = program(&with_media).unwrap_or_else(|e| panic!("{e:#}"));
+    let served = p.media(&serving(&["vision"]));
+    let Some(poem::star::Media::Image(i)) = served.get("vision") else {
+        panic!("{served:?}");
+    };
+    assert_eq!((i.patch, i.block, i.mrope), (16, 2, true));
+    assert_eq!(i.resize.frame(500, 333).unwrap(), (512, 320));
+    assert!(p.media(&serving(&[])).is_empty());
+    assert_eq!(p.media(&Knobs::default()).len(), 1);
+
+    // A media is a declared part's.
+    let stray = with_media.replace("media = {\"vision\"", "media = {\"audio\"");
+    let why = format!("{:#}", program(&stray).unwrap_err());
+    assert!(why.contains("\"audio\" is no part `parts` names"), "{why}");
 }

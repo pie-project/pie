@@ -40,7 +40,7 @@ MODEL = model(
     struct(embed = embed(64, 16), head = linear(16, 64), vision = linear(16, 16)),
     forward,
     checkpoints = checkpoints,
-    parts = ["vision"],
+    parts = {"vision": "vision"},
 )
 "#;
 
