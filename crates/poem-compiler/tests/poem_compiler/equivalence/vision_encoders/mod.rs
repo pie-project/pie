@@ -11,6 +11,7 @@ pub mod clip;
 pub mod convnext;
 pub mod dino2;
 pub mod dino3;
+pub mod siglip2;
 pub mod vit;
 
 /// The dtype a fixture stores its tensors at: a release's own (these

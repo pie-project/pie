@@ -12,6 +12,7 @@ mod clip;
 mod convnext;
 mod dino2;
 mod dino3;
+mod siglip2;
 mod vit;
 
 /// How many of a family's older deployments each gate passed: `gate`
