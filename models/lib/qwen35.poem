@@ -919,7 +919,7 @@ def read_gguf(b, s, c):
 def checkpoints(b, s, c, variants = []):
     """The formats a checkpoint of the family is read in; `variants` the
     block drafters of which it may hold one."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     eagle = "eagle" in getattr(c, "drafters", [])
     return [
         checkpoint(

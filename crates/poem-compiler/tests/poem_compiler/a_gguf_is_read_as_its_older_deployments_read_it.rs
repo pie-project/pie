@@ -147,3 +147,24 @@ fn a_tower_or_mtp_head_asked_of_a_gguf_is_refused() {
         );
     }
 }
+
+#[test]
+fn the_family_reads_its_tokenizer_from_a_release_s_json_else_a_gguf_s_tables() {
+    let program = poem::star::Program::open(
+        &poem::star::Source::dir(crate::equivalence::models()),
+        "qwen35_d2b.poem",
+    )
+    .unwrap();
+    let candidates: Vec<&Vec<String>> = program
+        .tokenizers()
+        .values()
+        .map(|(_, read)| read)
+        .collect();
+    assert_eq!(
+        candidates,
+        [&vec![
+            "tokenizer.json".to_string(),
+            "gguf:tokenizer.ggml".to_string()
+        ]]
+    );
+}
