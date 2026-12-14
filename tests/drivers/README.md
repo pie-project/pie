@@ -64,3 +64,30 @@ ran before it.
 The comparison is meaningful on one machine, one model, one build of the
 host: the same seeds on another GPU or kernel build may draw other tokens
 on both sides alike.
+
+## The latent driver
+
+`latent.py` holds `drivers/latent` (OpenAI `/v1/images/generations`) to
+`examples/text-to-media` on a server that has both installed, each launched
+raw:
+
+    PIE_DRIVER=none PIE_E2E_SUITE=0 PIE_E2E_RELEASE=1 \
+    PIE_E2E_ARTIFACT=~/.cache/pie-e2e/bfl--FLUX.2-klein-4B.cuda.zt \
+    PIE_E2E_INSTALL="latent=drivers/target/wasm32-wasip3/release/latent.wasm text-to-media=examples/target/wasm32-wasip3/release/text_to_media.wasm" \
+    PIE_E2E_PROBE='uv run -q --with pillow --with numpy python3 tests/drivers/latent.py' \
+    bash scripts/ci/driver-e2e.sh
+
+A picture is not byte-reproducible, so the gate's tolerance comes from
+text-to-media itself: five runs, each its own tenant, and their worst pair
+(mean |Δ|, PSNR) is the bound; every driver/text-to-media pair must keep
+mean |Δ| ≤ worst × 1.5 and PSNR ≥ worst − 1 dB, and text-to-media at seed + 1
+must fall outside it. What is exact is checked exactly: with `trace: true`
+both return what they handed the host (the latent's shape, each picture's
+seed, timesteps and sigmas as f32 bits, guidance, prompt tokens, what the
+denoiser reads, every pass in order), which must be the same bytes. Then the
+reply's shape and refusals, and timing alternated (ABAB).
+
+A fresh server's first launches compute differently from later ones (on
+FLUX.2-klein-4B, an RTX PRO 4500: mean |Δ| 6–11 between the first two runs
+and the rest, 0.7 between the fourth and fifth, the same numbers on every
+fresh server), so the bound is drawn over runs that include a cold one.
