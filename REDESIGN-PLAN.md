@@ -94,15 +94,17 @@ workspace target dir), following `crates/daemon/src/paths.rs`.
 
 | Id | Branch | Owner | State |
 |---|---|---|---|
-| W1 | merged `0eb469ce8` (steps 1-4, 6) | L40S peer | step 5 + W1b (trace, import, parts, poem-ir lane, gate) verified locally, rebasing |
+| W1 + W1b | merged `2711c6d5d` | L40S peer | done: relative loads, trace, import, parts, lane gate |
 | W2 | merged `e51528f19` | RTX PRO 4500 peer | done |
-| W3a | merged `b2f13dd5b` | coordinator | done |
-| W3b | merged `655a6173c` | coordinator | done; CUDA e2e green on A40 |
-| W4 | merged `bf7024af8` | RTX PRO 4500 peer | done; 88 golden scenarios recorded from the real compat code |
-| W5 | stage A merged `5687277ba` | RTX PRO 4500 peer | chatml 39/40 (A40 and sm120); 20/21 byte-identical to compat; next: structural_tag, MTP, compare.py |
+| W3a, W3b | merged `b2f13dd5b`, `655a6173c` | coordinator | done |
+| W4 | merged `bf7024af8` | RTX PRO 4500 peer | done: 88 golden scenarios |
+| W5 | merged `c87b51bf0` (+ `fdfdafbb3` in verification) | RTX PRO 4500 peer | chatml byte-identical to compat on all stable cases, including structural_tag, images and continuation; performance at parity; `step::dflash` device-unverified |
+| W6 | step 1 merged `94400a1cc` | L40S peer | step 2 (vision) in progress; then mtp, MoE mixed precision, dflash |
+| W7 | `redesign/w7-drivers` | RTX PRO 4500 peer | embed, deepseek, latent drivers, then the rest of the roster |
+| fixes | `redesign/cpu-weights` | coordinator | pre-existing bugs, in verification |
 
-Pre-existing failure on main, not caused by the redesign:
-`checkpoint` `quant_terms::quant_terms_every_case` (`quant_terms.rs:205`).
+**Feature gap, out of scope:** compat-gemini rejects images with a 400, and the driver keeps
+that behavior.
 
 ## Wave 2 (after Wave 1 merges; planned, not assigned)
 - Phase 3 test-fixture strategy: replace slug literals and `catalog::repository()` in
