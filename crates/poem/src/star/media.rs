@@ -72,6 +72,15 @@ pub enum Resize {
         min_pixels: u64,
         max_pixels: u64,
     },
+    /// Stretched to exactly `height` by `width`, aspect not kept: the
+    /// processors that read one fixed square (SigLIP, DaViT, SAM). An empty
+    /// still is refused.
+    Fixed { height: u32, width: u32 },
+    /// Scaled down, aspect kept, so its longer side is at most `longest`
+    /// (never up), each side then rounded to a multiple of `step`, at least
+    /// `step` and at most `longest` (Pixtral's processor). An empty still is
+    /// refused.
+    Fit { longest: u32, step: u32 },
 }
 
 impl Resize {
@@ -83,6 +92,24 @@ impl Resize {
                 min_pixels,
                 max_pixels,
             } => smart(h, w, factor, min_pixels, max_pixels),
+            Resize::Fixed { height, width } => {
+                if h == 0 || w == 0 {
+                    anyhow::bail!("a {h} x {w} image is empty");
+                }
+                Ok((height, width))
+            }
+            Resize::Fit { longest, step } => {
+                if h == 0 || w == 0 {
+                    anyhow::bail!("a {h} x {w} image is empty");
+                }
+                let (l, st) = (f64::from(longest), f64::from(step));
+                let scale = (l / f64::from(h.max(w))).min(1.0);
+                let side = |x: u32| {
+                    let rounded = (f64::from(x) * scale / st + 0.5).trunc() * st;
+                    rounded.max(st).min(l) as u32
+                };
+                Ok((side(h), side(w)))
+            }
         }
     }
 }
@@ -149,6 +176,8 @@ impl fmt::Display for ResizeValue {
                 min_pixels,
                 max_pixels,
             } => write!(f, "resize.smart({factor}, {min_pixels}, {max_pixels})"),
+            Resize::Fixed { height, width } => write!(f, "resize.fixed({height}, {width})"),
+            Resize::Fit { longest, step } => write!(f, "resize.fit({longest}, {step})"),
         }
     }
 }
@@ -212,6 +241,31 @@ fn resize_namespace(builder: &mut GlobalsBuilder) {
             max_pixels,
         }))
     }
+
+    /// Stretched to exactly `height` by `width`, aspect not kept; an empty
+    /// still refused.
+    fn fixed(
+        #[starlark(require = named)] height: u32,
+        #[starlark(require = named)] width: u32,
+    ) -> anyhow::Result<ResizeValue> {
+        if height == 0 || width == 0 {
+            anyhow::bail!("`resize.fixed`: `height` and `width` are above zero");
+        }
+        Ok(ResizeValue(Resize::Fixed { height, width }))
+    }
+
+    /// Scaled down, aspect kept, so its longer side is at most `longest`,
+    /// each side then rounded to a multiple of `step` within
+    /// `step..=longest`; an empty still refused.
+    fn fit(
+        #[starlark(require = named)] longest: u32,
+        #[starlark(require = named)] step: u32,
+    ) -> anyhow::Result<ResizeValue> {
+        if step == 0 || longest < step {
+            anyhow::bail!("`resize.fit`: `step` is above zero and `longest` at least `step`");
+        }
+        Ok(ResizeValue(Resize::Fit { longest, step }))
+    }
 }
 
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
@@ -241,6 +295,39 @@ mod tests {
         assert!(u64::from(h) * u64::from(w) <= 16_777_216 && h % 32 == 0 && w % 32 == 0);
         assert!(QWEN.frame(1, 201).is_err());
         assert!(QWEN.frame(0, 10).is_err());
+    }
+
+    #[test]
+    fn a_still_is_stretched_to_a_fixed_frame_and_an_empty_one_refused() {
+        let fixed = Resize::Fixed {
+            height: 1024,
+            width: 1024,
+        };
+        assert_eq!(fixed.frame(480, 640).unwrap(), (1024, 1024));
+        assert_eq!(fixed.frame(1, 1).unwrap(), (1024, 1024));
+        assert_eq!(fixed.frame(20000, 100).unwrap(), (1024, 1024));
+        assert!(fixed.frame(0, 10).is_err());
+        assert!(fixed.frame(10, 0).is_err());
+        let wide = Resize::Fixed {
+            height: 224,
+            width: 448,
+        };
+        assert_eq!(wide.frame(100, 100).unwrap(), (224, 448));
+    }
+
+    #[test]
+    fn a_still_is_fit_within_its_longest_side_as_pixtral_s_processor_fits_it() {
+        let fit = |longest, step| Resize::Fit { longest, step };
+        // In bounds: each side rounded to the step, at most the longest.
+        assert_eq!(fit(1024, 16).frame(1024, 768).unwrap(), (1024, 768));
+        assert_eq!(fit(1024, 28).frame(1024, 768).unwrap(), (1024, 756));
+        // Too long: scaled down by its longer side, aspect kept.
+        assert_eq!(fit(1024, 16).frame(300, 2000).unwrap(), (160, 1024));
+        assert_eq!(fit(1024, 28).frame(300, 2000).unwrap(), (140, 1024));
+        // Too small: never scaled up, each side at least one step.
+        assert_eq!(fit(1024, 28).frame(10, 10).unwrap(), (28, 28));
+        assert_eq!(fit(1024, 28).frame(1, 1).unwrap(), (28, 28));
+        assert!(fit(1024, 28).frame(0, 10).is_err());
     }
 
     #[test]
