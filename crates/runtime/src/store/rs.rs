@@ -151,10 +151,13 @@ impl RsUnits {
 
     #[must_use]
     pub fn sub(self, other: RsUnits) -> RsUnits {
+        let wbuf = self.wbuf.saturating_sub(other.wbuf);
+        let list_pages = self.pages.saturating_sub(self.wbuf);
+        let other_list_pages = other.pages.saturating_sub(other.wbuf);
         RsUnits {
             slots: self.slots.saturating_sub(other.slots),
-            pages: self.pages.saturating_sub(other.pages),
-            wbuf: self.wbuf.saturating_sub(other.wbuf),
+            pages: list_pages.saturating_sub(other_list_pages) + wbuf,
+            wbuf,
         }
     }
 }
@@ -2858,11 +2861,7 @@ impl RsStore {
             }
         };
         let used = self.vm_suspended_units();
-        let free = RsUnits {
-            slots: total.slots.saturating_sub(used.slots),
-            pages: total.pages.saturating_sub(used.pages),
-            wbuf: total.wbuf.saturating_sub(used.wbuf),
-        };
+        let free = total.sub(used);
         (free, total)
     }
 
