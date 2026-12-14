@@ -178,12 +178,16 @@ instantiate_snake(float32, float)
 // width up to the threadgroup size) through threadgroup memory; the top stages
 // live entirely within a thread's own registers.
 
+// The block is read from `src` and written to `x`; a thread writes only the
+// elements it read, so `src` may be `x` itself (the turn in place).
+//
 // N <= 256: one simdgroup (32 lanes) owns one block, no threadgroup memory.
 template <typename T, int N>
 [[kernel]] void fwht_simd(
     device T* x                       [[buffer(0)]],
     const device T* signs             [[buffer(1)]],
     const constant uint& signs_width  [[buffer(2)]],
+    const device T* src               [[buffer(3)]],
     uint tgid                         [[threadgroup_position_in_grid]],
     uint lane                         [[thread_position_in_threadgroup]]) {
   constexpr int NW = 32;
@@ -199,7 +203,7 @@ template <typename T, int N>
     if (signs_width != 0u) {
       s = float(signs[uint(p % size_t(signs_width))]);
     }
-    reg[i] = float(x[p]) * s * scale;
+    reg[i] = float(src[p]) * s * scale;
   }
 
   for (uint b = 1u; b < uint(NW); b <<= 1) {
@@ -233,6 +237,7 @@ template <typename T, int N, int THREADS>
     device T* x                       [[buffer(0)]],
     const device T* signs             [[buffer(1)]],
     const constant uint& signs_width  [[buffer(2)]],
+    const device T* src               [[buffer(3)]],
     uint tgid                         [[threadgroup_position_in_grid]],
     uint tid                          [[thread_position_in_threadgroup]]) {
   constexpr int NW = 32;
@@ -249,7 +254,7 @@ template <typename T, int N, int THREADS>
     if (signs_width != 0u) {
       s = float(signs[uint(p % size_t(signs_width))]);
     }
-    reg[i] = float(x[p]) * s * scale;
+    reg[i] = float(src[p]) * s * scale;
   }
 
   for (uint b = 1u; b < uint(NW); b <<= 1) {
@@ -293,7 +298,7 @@ template <typename T, int N, int THREADS>
   template [[host_name("fwht_simd_" #name "_n_" #n)]]                \
   [[kernel]] void fwht_simd<itype, n>(                               \
       device itype*, const device itype*, const constant uint&,      \
-      uint, uint);
+      const device itype*, uint, uint);
 
 instantiate_fwht_simd(bfloat16, bfloat, 64)
 instantiate_fwht_simd(bfloat16, bfloat, 128)
@@ -306,7 +311,7 @@ instantiate_fwht_simd(float32, float, 256)
   template [[host_name("fwht_tg_" #name "_n_" #n)]]                   \
   [[kernel]] void fwht_tg<itype, n, threads>(                        \
       device itype*, const device itype*, const constant uint&,      \
-      uint, uint);
+      const device itype*, uint, uint);
 
 instantiate_fwht_tg(bfloat16, bfloat, 512, 256)
 instantiate_fwht_tg(bfloat16, bfloat, 1024, 256)
