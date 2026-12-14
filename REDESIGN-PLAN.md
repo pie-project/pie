@@ -326,3 +326,12 @@ that behavior.
   weightless part, one that no format or body reads any weight for, is live regardless of the
   checkpoint, and a knob can still cut it. A family declares `self` only when its trunk ends
   in attention.
+- **latent passes.** On FLUX.2-klein-4B, the driver's input trace is byte-identical to
+  `text-to-media`. All 15 driver × t2m pixel pairs are within t2m's own spread. The seed+1
+  control is clearly separated (mean |Δ| 37.5, PSNR 14.7 dB). The driver is about 8% faster.
+- **Watch item, likely cause: cold start.** A fresh server's first launches differ
+  deterministically from later ones and converge with run order. This reproduces across fresh
+  sessions to 4 decimals. Suspected: kernel selection or autotune on the cold path. Under
+  investigation (RTX PRO 4500 peer).
+- **Remaining driver order:** raw, prefill, llama, gemma, harmony, glm, kimi, minimax,
+  discrete, qwen3_asr, qwen3_tts. embed waits for pooling in `.poem`.
