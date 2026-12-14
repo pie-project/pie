@@ -9,6 +9,7 @@ use super::{Held, sparse_safetensors};
 
 pub mod clip;
 pub mod convnext;
+pub mod depth_anything2;
 pub mod dino2;
 pub mod dino3;
 pub mod siglip2;

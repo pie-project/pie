@@ -1,0 +1,21 @@
+# depth-anything-v2-large: the release's dimensions.
+
+load("./lib/depth_anything2.poem", "depth_anything2")
+
+SIZE = struct(
+    layers = 24,
+    hidden = 1024,
+    heads = 16,
+    head_dim = 64,
+    inter = 4096,
+    patch = 14,
+    image_size = 518,
+    grid_side = 37,
+    out_indices = [5, 12, 18, 24],
+    neck_hidden = [256, 512, 1024, 1024],
+    fusion_hidden = 256,
+    head_hidden = 32,
+    eps = 1e-6,
+)
+
+MODEL = depth_anything2(SIZE)

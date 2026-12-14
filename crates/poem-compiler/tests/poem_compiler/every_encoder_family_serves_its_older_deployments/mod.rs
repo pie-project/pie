@@ -10,6 +10,7 @@ use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, models};
 
 mod clip;
 mod convnext;
+mod depth_anything2;
 mod dino2;
 mod dino3;
 mod siglip2;
