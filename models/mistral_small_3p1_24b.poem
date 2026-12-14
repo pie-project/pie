@@ -1,0 +1,30 @@
+# Mistral Small 3.1 24B (`mistralai/Mistral-Small-3.1-24B-Instruct-2503`):
+# full attention in every layer, and Pixtral's tower, the part `vision`.
+
+load("./lib/mistral3.poem", "mistral3")
+
+SMALL_3P1 = struct(
+    layers = 40,
+    vocab = 131072,
+    hidden = 5120,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 32768,
+    theta = 1000000000.0,
+    norm_eps = 1e-5,
+    vision = struct(
+        depth = 24,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 14,
+        merge = 2,
+        image_size = 1540,
+        theta = 10000.0,
+        norm_eps = 1e-5,
+    ),
+)
+
+MODEL = mistral3(SMALL_3P1)

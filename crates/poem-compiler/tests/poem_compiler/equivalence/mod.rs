@@ -27,6 +27,7 @@ pub mod deepseek4;
 pub mod encoders;
 pub mod falcon;
 pub mod llama;
+pub mod mistral3;
 pub mod phi;
 pub mod qwen;
 

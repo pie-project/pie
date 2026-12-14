@@ -1,0 +1,18 @@
+# Devstral Small 24B (`mistralai/Devstral-Small-2505`): Mistral Small 3.1's
+# trunk, text only.
+
+load("./lib/mistral3.poem", "mistral3")
+
+DEVSTRAL = struct(
+    layers = 40,
+    vocab = 131072,
+    hidden = 5120,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 32768,
+    theta = 1000000000.0,
+    norm_eps = 1e-5,
+)
+
+MODEL = mistral3(DEVSTRAL)

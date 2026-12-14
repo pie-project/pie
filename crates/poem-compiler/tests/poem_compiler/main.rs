@@ -91,6 +91,7 @@ mod the_ltx_2_rows_bake;
 mod the_ltx_2_vae_bakes;
 mod the_minimax_h3_import_reads_the_fl2va_index;
 mod the_minimax_h3_rows_bake;
+mod the_mistral3_family_serves_every_older_deployment;
 mod the_modernbert_family_serves_every_older_deployment;
 mod the_muse_spark_rows_bake;
 mod the_nomic_embed_family_serves_every_older_deployment;
