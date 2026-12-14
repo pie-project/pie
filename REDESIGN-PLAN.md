@@ -179,3 +179,10 @@ Pre-existing failure on main, not caused by the redesign:
   `models/lib/checkpoints.poem`, which loads `./codec.poem`. Editing `codec.poem` would
   change every existing `.zt`'s package digest and force reimports, so it stays byte-identical
   until Phase 2b removes stamps. Merging the two files can be reconsidered then.
+- **Lane specialization.** `poem_ir::lane::pinned(trace, switches)` is a general IR transform.
+  It substitutes the pinned switch bits, drops nodes whose guard became false, collapses
+  `Merge`, and renumbers ops, fact bits and lane guards. `lane_hash` is the canonical hash.
+  Both live in poem-ir so the compiler can reuse them later. The Phase 3 equivalence gate
+  is built on them.
+- **Phase 4 item.** The runtime boot log and `model.wit` `lane`/`switches` should expose the
+  live parts that `Program::live_parts`/`serving_parts` compute.
