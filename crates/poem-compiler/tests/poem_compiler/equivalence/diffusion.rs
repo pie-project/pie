@@ -633,6 +633,61 @@ pub fn flux_release(deployment: &str) -> Tensors {
     )
 }
 
+/// A Kandinsky ImageSR 2.0 diffusers pipeline (`dit.`, `vae.`, FLUX.1's
+/// AutoencoderKL) of the deployment `deployment`'s widths.
+pub fn kandinsky_sr_release(deployment: &str) -> Tensors {
+    let exact = [
+        ("dit.time_table", "dit.time_embed_table"),
+        (
+            "dit.blocks.{}.mod_table",
+            "dit.visual_transformer_blocks.{}.visual_modulation_table",
+        ),
+        (
+            "dit.blocks.{}.xattn_bias",
+            "dit.visual_transformer_blocks.{}.xattn_bias_table",
+        ),
+    ];
+    let mut stems: Vec<(&str, &str)> = vec![
+        ("dit.vis_in", "dit.visual_embeddings.in_layer"),
+        (
+            "dit.blocks.{}.q",
+            "dit.visual_transformer_blocks.{}.self_attention.to_query",
+        ),
+        (
+            "dit.blocks.{}.k",
+            "dit.visual_transformer_blocks.{}.self_attention.to_key",
+        ),
+        (
+            "dit.blocks.{}.v",
+            "dit.visual_transformer_blocks.{}.self_attention.to_value",
+        ),
+        (
+            "dit.blocks.{}.q_norm",
+            "dit.visual_transformer_blocks.{}.self_attention.query_norm",
+        ),
+        (
+            "dit.blocks.{}.k_norm",
+            "dit.visual_transformer_blocks.{}.self_attention.key_norm",
+        ),
+        (
+            "dit.blocks.{}.out",
+            "dit.visual_transformer_blocks.{}.self_attention.out_layer",
+        ),
+        (
+            "dit.blocks.{}.ff_in",
+            "dit.visual_transformer_blocks.{}.feed_forward.in_layer",
+        ),
+        (
+            "dit.blocks.{}.ff_out",
+            "dit.visual_transformer_blocks.{}.feed_forward.out_layer",
+        ),
+        ("dit.out_mod", "dit.out_layer.modulation.out_layer"),
+        ("dit.out_proj", "dit.out_layer.out_layer"),
+    ];
+    stems.extend_from_slice(VAE_KL);
+    release(&params_of(deployment), kernels(by_names(&exact, &stems), 2))
+}
+
 /// A VAE weight's shape as its release stores it, from the flattened shape
 /// the state holds it at: a convolution's kernel `[out, in, k..]` (`dims`
 /// spatial axes, `3` wide but for a shortcut's, a quant conv's, a Wan
