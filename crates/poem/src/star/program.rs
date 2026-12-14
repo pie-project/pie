@@ -354,6 +354,9 @@ pub struct Program {
     /// The group each weight declared in one (`linear(..., group = ...)`)
     /// is in, by the weight's path: what a deployment's `act` knob names.
     groups: BTreeMap<String, String>,
+    /// The leaf weights stating no dtype, by path: those a deployment's
+    /// precisions hold.
+    unstated: BTreeSet<String>,
     media: BTreeMap<String, Media>,
 }
 
@@ -440,8 +443,17 @@ impl Program {
             .filter(|(_, place)| below(state, &[place.field.as_str()]).is_some_and(weightless))
             .map(|(part, _)| part.clone())
             .collect();
-        let mut groups = BTreeMap::new();
-        grouped(state, "", &mut groups);
+        let mut declared_leaves = Vec::new();
+        leaves(state, "", &mut declared_leaves);
+        let groups = declared_leaves
+            .iter()
+            .filter_map(|(path, leaf)| leaf.group.clone().map(|g| (path.clone(), g)))
+            .collect();
+        let unstated = declared_leaves
+            .iter()
+            .filter(|(_, leaf)| leaf.dtype.is_none())
+            .map(|(path, _)| path.clone())
+            .collect();
         let media = declared_media(&model);
         Ok(Program {
             source: source.clone(),
@@ -454,6 +466,7 @@ impl Program {
             declared,
             weightless,
             groups,
+            unstated,
             media,
         })
     }
@@ -736,6 +749,67 @@ impl Program {
             })
             .map(|(part, media)| (part.clone(), media.clone()))
             .collect()
+    }
+
+    /// The precision each weight `src` stores is held at, served as it is
+    /// stored, by the weight's name: the dtype its legs are stored at (an
+    /// artifact's encoding, a release's own quantization, or a plain
+    /// tensor's dtype), its activations read as they are, as the format
+    /// reading `src` reads it. A weight reading
+    /// none of the tensors `src` holds is left out; one whose legs are
+    /// stored at two dtypes is refused, and one stating its own dtype, which
+    /// it holds whatever is stored, is left out. What [`Knobs::precisions`] states
+    /// for a deployment serving the checkpoint as it is stored.
+    pub fn stored_precisions(
+        &self,
+        src: &ztensor::Source,
+    ) -> anyhow::Result<BTreeMap<String, crate::Precision>> {
+        use crate::star::formats::LEAVES;
+        struct Surveyed;
+        impl Drop for Surveyed {
+            fn drop(&mut self) {
+                LEAVES.with(|l| *l.borrow_mut() = None);
+            }
+        }
+        LEAVES.with(|l| *l.borrow_mut() = Some(BTreeMap::new()));
+        let surveyed = Surveyed;
+        stated_of(&self.entry, &self.model, Some(src))?;
+        let leaves = LEAVES.with(|l| l.borrow_mut().take()).unwrap_or_default();
+        drop(surveyed);
+        if leaves.is_empty() {
+            anyhow::bail!(
+                "`{}`: no format the model lists reads this checkpoint, so it tells no weight's \
+                 dtype; a compiled artifact is served by its older deployment, and a pure `.zt` \
+                 (its tensors as the release names them) is read as safetensors are from Phase \
+                 2b",
+                self.entry
+            );
+        }
+        let mut held = BTreeMap::new();
+        for (name, (w, names)) in leaves {
+            // A weight stating its dtype holds it, whatever is stored.
+            if !self.unstated.contains(&name) {
+                continue;
+            }
+            let mut first: Option<(String, Dtype)> = None;
+            for leg in names.iter().filter(|n| src.get(n).is_some()) {
+                let dtype = crate::import::stored_dtype(src, &w, leg)
+                    .map_err(|e| anyhow::anyhow!("`{}`: `{name}`: {e}", self.entry))?;
+                match &first {
+                    None => first = Some((leg.clone(), dtype)),
+                    Some((was_leg, was)) if *was != dtype => anyhow::bail!(
+                        "`{}`: `{name}` reads `{was_leg}` stored {was:?} and `{leg}` stored \
+                         {dtype:?}; a weight served as stored holds one dtype",
+                        self.entry
+                    ),
+                    Some(_) => {}
+                }
+            }
+            if let Some((_, dtype)) = first {
+                held.insert(name, crate::Precision::of(dtype));
+            }
+        }
+        Ok(held)
     }
 
     /// The parts `src` holds: each whose every weight it holds, and each
@@ -1080,6 +1154,15 @@ fn stated_of(
     struct Probing;
     impl Drop for Probing {
         fn drop(&mut self) {
+            // The weights read by `b`'s own methods while probed, where the
+            // dtypes they are stored at are surveyed.
+            formats::READS.with(|r| {
+                for read in r.borrow().iter() {
+                    if let Some((w, names)) = read.sources() {
+                        formats::note_leaf(w, names);
+                    }
+                }
+            });
             formats::PROBING.with(|p| *p.borrow_mut() = None);
             formats::SOURCE.with(|s| *s.borrow_mut() = None);
             formats::READS.with(|r| r.borrow_mut().clear());
@@ -1276,9 +1359,12 @@ fn weightless(value: Value<'_>) -> bool {
     false
 }
 
-/// The group of each weight below `value` (at `path`) declared in one, by
-/// the weight's path, into `out`.
-fn grouped(value: Value<'_>, path: &str, out: &mut BTreeMap<String, String>) {
+/// Each leaf weight declared below `value` (at `path`), by its path.
+fn leaves<'v>(
+    value: Value<'v>,
+    path: &str,
+    out: &mut Vec<(String, &'v crate::star::module::DeferredLeaf)>,
+) {
     let at = |key: &str| {
         if path.is_empty() {
             key.to_string()
@@ -1287,17 +1373,15 @@ fn grouped(value: Value<'_>, path: &str, out: &mut BTreeMap<String, String>) {
         }
     };
     if let Some(leaf) = value.downcast_ref::<crate::star::module::DeferredLeaf>() {
-        if let Some(group) = &leaf.group {
-            out.insert(path.to_string(), group.clone());
-        }
+        out.push((path.to_string(), leaf));
     } else if let Some(m) = crate::star::module::Module::from_value(value) {
-        grouped(m.state, path, out);
+        leaves(m.state, path, out);
     } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
-        s.iter().for_each(|(k, v)| grouped(v, &at(k.as_str()), out));
+        s.iter().for_each(|(k, v)| leaves(v, &at(k.as_str()), out));
     } else if let Some(l) = ListRef::from_value(value) {
         l.iter()
             .enumerate()
-            .for_each(|(i, v)| grouped(v, &at(&i.to_string()), out));
+            .for_each(|(i, v)| leaves(v, &at(&i.to_string()), out));
     }
 }
 

@@ -132,6 +132,46 @@ pub fn gate_with(
     ids: Option<&Ids>,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
+    gated(deployment, entry, checkpoint, ids, Precisions::Older, knob)
+}
+
+/// Where the gate's program takes each weight's precision from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Precisions {
+    /// The older deployment's, weight by weight.
+    Older,
+    /// What the checkpoint stores ([`Program::stored_precisions`]).
+    Stored,
+}
+
+/// [`gate`], the program serving `checkpoint` as it is stored: each
+/// weight's precision what [`Program::stored_precisions`] tells of it, not
+/// what the older deployment states, its activations' quantization still
+/// the deployment's.
+pub fn gate_as_stored(
+    deployment: &str,
+    entry: &str,
+    checkpoint: &ztensor::Source,
+    ids: Option<&Ids>,
+) -> Result<Alike, String> {
+    gated(
+        deployment,
+        entry,
+        Some(checkpoint),
+        ids,
+        Precisions::Stored,
+        |_| {},
+    )
+}
+
+fn gated(
+    deployment: &str,
+    entry: &str,
+    checkpoint: Option<&ztensor::Source>,
+    ids: Option<&Ids>,
+    precisions: Precisions,
+    knob: impl FnOnce(&mut Knobs),
+) -> Result<Alike, String> {
     let d = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let program = Program::open(&Source::dir(models()), entry)
@@ -147,6 +187,15 @@ pub fn gate_with(
     }
     acts_by_group(&mut knobs, program.groups())
         .map_err(|why| format!("`{entry}` against `{deployment}`: {why}"))?;
+    match precisions {
+        Precisions::Older => {}
+        Precisions::Stored => {
+            let src = checkpoint.expect("a program serves a checkpoint as stored");
+            knobs.precisions = program
+                .stored_precisions(src)
+                .map_err(|e| format!("`{entry}` tells no precisions of the checkpoint: {e:#}"))?;
+        }
+    }
     knob(&mut knobs);
     let media = media_difference(d, &program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
@@ -426,6 +475,11 @@ pub enum Layout {
     /// embedding channels last and each depthwise convolution `[channels,
     /// kernel, 1]`.
     Mlx,
+    /// MLX's, as mlx-community's 4-bit releases store it: each projection,
+    /// the table and the head affine 4-bit codes in groups of 64 (`.weight`
+    /// u32 words beside bf16 `.scales` and `.biases`), the router and the
+    /// shared expert's gate 8-bit; the rest as [`Layout::Mlx`] stores it.
+    MlxU4,
     /// Transformers' names as NVIDIA ModelOpt quantizes a release: each
     /// expert and the shared expert NVFP4 (`.weight` e2m1 pairs,
     /// `.weight_scale` e4m3 per 16, scalar `.weight_scale_2` and
@@ -459,7 +513,7 @@ pub fn qwen35_checkpoint_with(
     layout: Layout,
     edit: impl FnOnce(&mut Vec<Held>),
 ) -> ztensor::Source {
-    let mlx = layout == Layout::Mlx;
+    let mlx = matches!(layout, Layout::Mlx | Layout::MlxU4);
     let modelopt = layout == Layout::ModelOpt;
     let p = if mlx {
         "language_model.model."
@@ -678,8 +732,46 @@ pub fn qwen35_checkpoint_with(
     if modelopt {
         tensors = modelopt_quantized(tensors);
     }
+    if layout == Layout::MlxU4 {
+        tensors = mlx_quantized(tensors);
+    }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
+}
+
+/// `tensors` as mlx-community's 4-bit recipe stores them: each matrix of the
+/// trunk and its head (not a norm, not a convolution) affine codes in groups
+/// of 64, 8-bit for the router and the shared expert's gate, 4-bit else.
+fn mlx_quantized(tensors: Vec<Held>) -> Vec<Held> {
+    let mut out = Vec::new();
+    for (name, shape, dtype) in tensors {
+        let matrix = name.ends_with(".weight")
+            && shape.len() >= 2
+            && !name.contains("norm")
+            && !name.contains("conv1d")
+            && !name.starts_with("vision_tower.");
+        if !matrix {
+            out.push((name, shape, dtype));
+            continue;
+        }
+        let bits =
+            if name.ends_with("mlp.gate.weight") || name.ends_with("shared_expert_gate.weight") {
+                8
+            } else {
+                4
+            };
+        let stem = name
+            .strip_suffix(".weight")
+            .expect("a matrix is named `.weight`")
+            .to_string();
+        let (lead, cols) = shape.split_at(shape.len() - 1);
+        let words: Vec<u64> = lead.iter().copied().chain([cols[0] * bits / 32]).collect();
+        let groups: Vec<u64> = lead.iter().copied().chain([cols[0] / 64]).collect();
+        out.push((name, words, "U32"));
+        out.push((format!("{stem}.scales"), groups.clone(), "BF16"));
+        out.push((format!("{stem}.biases"), groups, "BF16"));
+    }
+    out
 }
 
 /// `tensors` as NVIDIA ModelOpt's NVFP4 recipe stores them: each expert, the
@@ -736,7 +828,7 @@ fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
     let mut at = 0u64;
     for (name, shape, dtype) in &tensors {
         let width = match *dtype {
-            "F32" => 4,
+            "F32" | "U32" => 4,
             "U8" | "F8_E4M3" => 1,
             _ => 2,
         };

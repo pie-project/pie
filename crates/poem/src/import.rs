@@ -3293,6 +3293,71 @@ fn agreed(src: &ztensor::Source, name: &str, expr: &Expr) -> Result<Encoding, Er
     Ok(first.clone())
 }
 
+/// The dtype a weight `w` served as its checkpoint stores it is held at,
+/// by its leg `name`: an artifact's encoding; MLX's affine codes at their
+/// width and grouping; e4m3 codes by the scales beside them (block factors
+/// or ModelOpt's one scale, 128-square tiles; one a row, per-channel; e8m0
+/// exponents, MXFP8); ModelOpt's NVFP4 pairs beside their tensor scale; and
+/// a plain tensor at its own dtype.
+pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Result<Dtype, Error> {
+    let illegible = |detail: String| Error::Illegible {
+        name: w.name.clone(),
+        detail,
+    };
+    let stored = stored_encoding(src, name)?;
+    if let Encoding::Quant(_) = stored {
+        return Dtype::ALL
+            .into_iter()
+            .find(|d| encoding(*d) == stored)
+            .ok_or_else(|| illegible(format!("`{name}` is stored {stored:?}, which no dtype is")));
+    }
+    let Encoding::Raw(raw) = stored else {
+        unreachable!("an encoding is raw or quantized")
+    };
+    let stem = name.strip_suffix(".weight");
+    let has = |n: &str| src.get(n).is_some();
+    let beside = |leaf: &str| stem.map(|s| format!("{s}.{leaf}"));
+    match raw {
+        DType::U32 if stored_mlx_codes(src, name)? => {
+            let columns = w.shape.last().copied().unwrap_or(0);
+            let columns = i64::try_from(columns).expect("an extent inside i64");
+            mlx_stored(src, w, name, columns)
+        }
+        DType::E4m3 => {
+            if has(&format!("{name}_scale_inv")) {
+                return Ok(Dtype::E4m3tile128);
+            }
+            let scale = beside("weight_scale").filter(|n| has(n));
+            if let Some(scale) = &scale {
+                let shape = stored_shape(src, scale).unwrap_or_default();
+                let rows = stored_shape(src, name).and_then(|s| s.first().copied());
+                if matches!(
+                    stored_encoding(src, scale)?,
+                    Encoding::Raw(DType::U8 | DType::E8m0)
+                ) {
+                    return Ok(Dtype::Mxfp8);
+                }
+                if shape.iter().product::<i64>() == 1 {
+                    // ModelOpt's one scale a projection, read as 128-square
+                    // tiles every one of which it scales.
+                    return Ok(Dtype::E4m3tile128);
+                }
+                if shape.len() == 2 && Some(shape[0]) == rows && shape[1] == 1 {
+                    return Ok(Dtype::E4m3g128);
+                }
+            }
+            if has(&format!("{name}_scale")) {
+                return Ok(Dtype::Mxfp8);
+            }
+            Err(illegible(format!(
+                "`{name}` holds e4m3 codes beside no scales a reader here names"
+            )))
+        }
+        DType::U8 if beside("weight_scale_2").is_some_and(|n| has(&n)) => Ok(Dtype::Nvfp4),
+        other => Ok(other),
+    }
+}
+
 pub(crate) fn stored_encoding(src: &ztensor::Source, name: &str) -> Result<Encoding, Error> {
     let Some(tensor) = src.get(name) else {
         return Err(Error::Missing(name.to_string()));
