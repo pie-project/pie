@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::holdback::HoldBack;
 use inferlet::step;
+use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
     Logprob, LogprobsMode, ResponseFormat, Token, emit_error, emit_json, parse_chat, sse_content,
@@ -116,8 +117,44 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
     }
 }
 
-/// The grammar a request holds the output to, as a live matcher.
-fn guide(req: &ChatRequest) -> Result<Option<Matcher>, String> {
+/// What holds the output, fire by fire: a grammar's matcher, or a grammar
+/// that holds only after a trigger (a structural tag), free stretches and
+/// all, so it goes a fire at a time throughout.
+enum Guide {
+    Matcher(Matcher),
+    Trigger(Trigger),
+}
+
+impl Guide {
+    /// The tokens allowed next as a packed bitmask, empty for any.
+    fn mask(&self) -> Vec<u32> {
+        match self {
+            Self::Matcher(m) => m.mask(),
+            Self::Trigger(t) => trigger::mask(t),
+        }
+    }
+
+    fn accept(&mut self, token: u32) -> Result<(), String> {
+        match self {
+            Self::Matcher(m) => m
+                .accept_tokens(&[token])
+                .map_err(|e| format!("token {token} rejected: {e:?}")),
+            Self::Trigger(t) => trigger::accept(t, token),
+        }
+        .map_err(|e| format!("advance grammar: {e}"))
+    }
+
+    /// The grammar ended the turn (a trigger's never does).
+    fn is_terminated(&self) -> bool {
+        match self {
+            Self::Matcher(m) => m.is_terminated(),
+            Self::Trigger(_) => false,
+        }
+    }
+}
+
+/// The grammar a request holds the output to, live.
+fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
     let forced = req.forces_tool_call();
     let formatted = req.response_format != ResponseFormat::Text;
     if forced && formatted {
@@ -133,18 +170,33 @@ fn guide(req: &ChatRequest) -> Result<Option<Matcher>, String> {
         let source = tool_call_grammar(&callable)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Matcher::new(&grammar)));
+        return Ok(Some(Guide::Matcher(Matcher::new(&grammar))));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
-        ResponseFormat::StructuralTag(_) => {
-            return Err("the chatml driver does not hold output to a structural_tag yet".into());
+        ResponseFormat::StructuralTag(tag) => {
+            tag.validate()?;
+            let structures = tag
+                .structures
+                .iter()
+                .map(|s| trigger::Structure {
+                    begin: s.begin.clone(),
+                    schema: s.schema.clone(),
+                    end: s.end.clone(),
+                })
+                .collect();
+            // A grammar could end where the turn could: at a stop token
+            // (the host's list named each stop twice, as its stops and its seal).
+            let mut ends = stops.to_vec();
+            ends.extend(stops);
+            let tag = Trigger::new(structures, tag.triggers.clone(), ends);
+            return Ok(Some(Guide::Trigger(tag)));
         }
         ResponseFormat::JsonObject => Grammar::json(),
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Matcher::new(&grammar)))
+    Ok(Some(Guide::Matcher(Matcher::new(&grammar))))
 }
 
 /// Content on its way out passes the stop-sequence filter; what the filter
@@ -263,8 +315,8 @@ async fn generate(
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
-    let mut matcher = guide(&req)?;
     let stops = t.specials.stops();
+    let mut matcher = guide(&req, stops)?;
     let thinking = prompt::thinks(&req);
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
@@ -311,7 +363,7 @@ async fn generate(
         if budget == 0 {
             return Ok(());
         }
-        let mask = matcher.as_ref().map(Matcher::mask);
+        let mask = matcher.as_ref().map(Guide::mask);
         let mut run = step::prefill(
             step::Prompt {
                 tokens: &prompt.tokens,
@@ -338,7 +390,7 @@ async fn generate(
         }
         loop {
             while step::wants_fire(&run) {
-                let mask = matcher.as_ref().map(Matcher::mask);
+                let mask = matcher.as_ref().map(Guide::mask);
                 step::fire(&mut run, mask.as_deref())?;
             }
             let Some((id, lp)) = step::take(&mut run).await? else {
@@ -346,8 +398,7 @@ async fn generate(
             };
             sampled += 1;
             if let Some(m) = matcher.as_mut() {
-                m.accept_tokens(&[id])
-                    .map_err(|e| format!("advance grammar: token {id} rejected: {e:?}"))?;
+                m.accept(id)?;
             }
             // One token's turn: named, counted, ended on a stop, classified.
             relay.borrow_mut().note(id);
@@ -388,7 +439,7 @@ async fn generate(
                 }
                 hit
             };
-            if ended || matcher.as_ref().is_some_and(Matcher::is_terminated) {
+            if ended || matcher.as_ref().is_some_and(Guide::is_terminated) {
                 step::stop(&mut run);
                 break;
             }
@@ -411,7 +462,7 @@ async fn generate(
     let mut finish = match out.finish {
         _ if stop_reason.is_some() => Finish::Abort,
         Some(f) => f,
-        None if matcher.as_ref().is_some_and(Matcher::is_terminated) => Finish::Stop,
+        None if matcher.as_ref().is_some_and(Guide::is_terminated) => Finish::Stop,
         None => Finish::Length,
     };
     if finish == Finish::Stop && !demux.tool_calls.is_empty() {

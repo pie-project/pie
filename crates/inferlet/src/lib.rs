@@ -51,6 +51,7 @@ pub mod mask;
 pub mod speculative;
 pub mod step;
 pub mod tokenizer;
+pub mod trigger;
 
 pub mod chat;
 
