@@ -321,3 +321,8 @@ that behavior.
   `parts = {"mtp": "mtp", "eagle": part("mtp", without = ["pre_fc", "norm"])}`. `without`
   only sets real subfields to None when that part is live. Sharing a field outside one
   exclusive group is an open error.
+- **Self-drafting is a drafter part.** `parts = {"self": "draft_kv", …}` sits first in the
+  drafter `exclusive` group, so with no `drafter=` the old default (no draft head) holds. A
+  weightless part, one that no format or body reads any weight for, is live regardless of the
+  checkpoint, and a knob can still cut it. A family declares `self` only when its trunk ends
+  in attention.
