@@ -261,6 +261,18 @@ fn media_difference(
                 if old.is_ok() != new.is_ok() || (old.is_ok() && old != new) {
                     return Err(format!("`{part}` frames {h} x {w} as {new:?}, not {old:?}"));
                 }
+                // The host counts a still's tokens; an older deployment
+                // spends one a block.
+                if let Ok((fh, fw)) = old {
+                    let side = was.patch * was.block;
+                    let spent = u64::from(fh / side) * u64::from(fw / side);
+                    let counted = is.tokens(h, w).map_err(|e| format!("`{part}`: {e:#}"))?;
+                    if counted != spent {
+                        return Err(format!(
+                            "`{part}` counts {counted} tokens for a {h} x {w} still, not {spent}"
+                        ));
+                    }
+                }
             }
             let ids = ids.ok_or_else(|| {
                 format!("`{part}`'s markers: the gate is given no ids of the release's tokenizer")
