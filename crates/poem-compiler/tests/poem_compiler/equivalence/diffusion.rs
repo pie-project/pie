@@ -2033,6 +2033,265 @@ pub fn unet_release(deployment: &str, xl: bool) -> Tensors {
     })
 }
 
+/// A Wan diffusers pipeline (`dit.`, UMT5 under `te.`, its Wan VAE under
+/// `vae.`) of the deployment `deployment`'s widths: each block's and the
+/// head's `scale_shift_table` one `[1, n, dim]` batch, the head's doubled
+/// time projection the time embedder's own `linear_2`, the encoder's
+/// `quant_conv` storing the mean and log-variance rows both; the Wan 2.2
+/// VAE's stages nested (`upsampler`, `downsampler`), the Wan 2.1 VAE's
+/// encoder numbered on flat.
+pub fn wan_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let dim = shape(&params, "dit.patch_embed.w")[0];
+    let mut exact: Vec<(String, String)> = [
+        ("te.embed", "te.shared.weight"),
+        ("te.final_norm.w", "te.encoder.final_layer_norm.weight"),
+        ("vae.dec.denorm_bias", ""),
+        ("vae.dec.denorm_scale", ""),
+        ("vae.enc.norm_bias", ""),
+        ("vae.enc.norm_scale", ""),
+        ("vae.dec.norm_out.w", "vae.decoder.norm_out.gamma"),
+        ("vae.enc.norm_out.w", "vae.encoder.norm_out.gamma"),
+        (
+            "dit.blocks.{}.self_attn.norm_q.w",
+            "dit.blocks.{}.attn1.norm_q.weight",
+        ),
+        (
+            "dit.blocks.{}.self_attn.norm_k.w",
+            "dit.blocks.{}.attn1.norm_k.weight",
+        ),
+        (
+            "dit.blocks.{}.cross.norm_q.w",
+            "dit.blocks.{}.attn2.norm_q.weight",
+        ),
+        (
+            "dit.blocks.{}.cross.norm_k.w",
+            "dit.blocks.{}.attn2.norm_k.weight",
+        ),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    for (x, y) in [
+        ("attn_norm.w", "layer.0.layer_norm.weight"),
+        ("q", "layer.0.SelfAttention.q.weight"),
+        ("k", "layer.0.SelfAttention.k.weight"),
+        ("v", "layer.0.SelfAttention.v.weight"),
+        ("o", "layer.0.SelfAttention.o.weight"),
+        (
+            "rel_bias",
+            "layer.0.SelfAttention.relative_attention_bias.weight",
+        ),
+        ("ffn_norm.w", "layer.1.layer_norm.weight"),
+        ("wi_0", "layer.1.DenseReluDense.wi_0.weight"),
+        ("wi_1", "layer.1.DenseReluDense.wi_1.weight"),
+        ("wo", "layer.1.DenseReluDense.wo.weight"),
+    ] {
+        exact.push((
+            format!("te.layers.{{}}.{x}"),
+            format!("te.encoder.block.{{}}.{y}"),
+        ));
+    }
+    let mut stems: Vec<(String, String)> = [
+        ("dit.patch_embed", "dit.patch_embedding"),
+        (
+            "dit.text_embed.linear_1",
+            "dit.condition_embedder.text_embedder.linear_1",
+        ),
+        (
+            "dit.text_embed.linear_2",
+            "dit.condition_embedder.text_embedder.linear_2",
+        ),
+        (
+            "dit.time_embed.linear_1",
+            "dit.condition_embedder.time_embedder.linear_1",
+        ),
+        (
+            "dit.time_embed.linear_2",
+            "dit.condition_embedder.time_embedder.linear_2",
+        ),
+        ("dit.time_proj", "dit.condition_embedder.time_proj"),
+        ("dit.proj_out", "dit.proj_out"),
+        ("dit.blocks.{}.self_attn.q", "dit.blocks.{}.attn1.to_q"),
+        ("dit.blocks.{}.self_attn.k", "dit.blocks.{}.attn1.to_k"),
+        ("dit.blocks.{}.self_attn.v", "dit.blocks.{}.attn1.to_v"),
+        (
+            "dit.blocks.{}.self_attn.out",
+            "dit.blocks.{}.attn1.to_out.0",
+        ),
+        ("dit.blocks.{}.cross.q", "dit.blocks.{}.attn2.to_q"),
+        ("dit.blocks.{}.cross.k", "dit.blocks.{}.attn2.to_k"),
+        ("dit.blocks.{}.cross.v", "dit.blocks.{}.attn2.to_v"),
+        ("dit.blocks.{}.cross.out", "dit.blocks.{}.attn2.to_out.0"),
+        ("dit.blocks.{}.norm2", "dit.blocks.{}.norm2"),
+        ("dit.blocks.{}.ffn.up", "dit.blocks.{}.ffn.net.0.proj"),
+        ("dit.blocks.{}.ffn.down", "dit.blocks.{}.ffn.net.2"),
+        ("vae.dec.post_quant", "vae.post_quant_conv"),
+        ("vae.dec.conv_in", "vae.decoder.conv_in"),
+        ("vae.dec.conv_out", "vae.decoder.conv_out"),
+        ("vae.enc.conv_in", "vae.encoder.conv_in"),
+        ("vae.enc.conv_out", "vae.encoder.conv_out"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    for (side, name) in [("dec", "decoder"), ("enc", "encoder")] {
+        exact.push((
+            format!("vae.{side}.mid_attn.norm.w"),
+            format!("vae.{name}.mid_block.attentions.0.norm.gamma"),
+        ));
+        stems.push((
+            format!("vae.{side}.mid_attn.qkv"),
+            format!("vae.{name}.mid_block.attentions.0.to_qkv"),
+        ));
+        stems.push((
+            format!("vae.{side}.mid_attn.proj"),
+            format!("vae.{name}.mid_block.attentions.0.proj"),
+        ));
+        for r in ["0", "1"] {
+            wan_resnet(
+                &mut exact,
+                &mut stems,
+                &format!("vae.{side}.mid_res{r}"),
+                &format!("vae.{name}.mid_block.resnets.{r}"),
+            );
+        }
+    }
+    let residual = params
+        .get("vae.dec.conv_out.w")
+        .is_some_and(|(at, _)| at[0] == 12);
+    wan_resnet(
+        &mut exact,
+        &mut stems,
+        "vae.dec.up.{}.resnets.{}",
+        "vae.decoder.up_blocks.{}.resnets.{}",
+    );
+    let sampler = if residual {
+        "upsampler"
+    } else {
+        "upsamplers.0"
+    };
+    stems.push((
+        "vae.dec.up.{}.resample".into(),
+        format!("vae.decoder.up_blocks.{{}}.{sampler}.resample.1"),
+    ));
+    stems.push((
+        "vae.dec.up.{}.time_conv".into(),
+        format!("vae.decoder.up_blocks.{{}}.{sampler}.time_conv"),
+    ));
+    if residual {
+        wan_resnet(
+            &mut exact,
+            &mut stems,
+            "vae.enc.down.{}.resnets.{}",
+            "vae.encoder.down_blocks.{}.resnets.{}",
+        );
+        stems.push((
+            "vae.enc.down.{}.resample".into(),
+            "vae.encoder.down_blocks.{}.downsampler.resample.1".into(),
+        ));
+        stems.push((
+            "vae.enc.down.{}.time_conv".into(),
+            "vae.encoder.down_blocks.{}.downsampler.time_conv".into(),
+        ));
+    }
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    // The Wan 2.1 encoder's stages numbered on flat: each one's resnets, then
+    // its resampler (and its time conv) under the next index.
+    let flat = |p: &Params, s: usize, block: Option<usize>| -> usize {
+        let blocks = |s: usize| {
+            (0..)
+                .take_while(|b| p.contains_key(&format!("vae.enc.down.{s}.resnets.{b}.conv1.w")))
+                .count()
+        };
+        let resampled = |s: usize| p.contains_key(&format!("vae.enc.down.{s}.resample.w"));
+        let before: usize = (0..s).map(|s| blocks(s) + usize::from(resampled(s))).sum();
+        before + block.unwrap_or_else(|| blocks(s))
+    };
+    release(
+        &params,
+        kernels(
+            |p, path, at| {
+                let segs: Vec<&str> = path.split('.').collect();
+                if !residual && segs.len() > 4 && segs[..3] == ["vae", "enc", "down"] {
+                    let s: usize = segs[3].parse().unwrap();
+                    let (i, leaf) = if segs[4] == "resnets" {
+                        let b: usize = segs[5].parse().unwrap();
+                        (flat(p, s, Some(b)), segs[6..].join("."))
+                    } else {
+                        (flat(p, s, None), segs[4..].join("."))
+                    };
+                    let leaf = match leaf.as_str() {
+                        "norm1.w" => "norm1.gamma",
+                        "norm2.w" => "norm2.gamma",
+                        "conv1.w" => "conv1.weight",
+                        "conv1.bias" => "conv1.bias",
+                        "conv2.w" => "conv2.weight",
+                        "conv2.bias" => "conv2.bias",
+                        "shortcut.w" => "conv_shortcut.weight",
+                        "shortcut.bias" => "conv_shortcut.bias",
+                        "resample.w" => "resample.1.weight",
+                        "resample.bias" => "resample.1.bias",
+                        "time_conv.w" => "time_conv.weight",
+                        "time_conv.bias" => "time_conv.bias",
+                        other => panic!("no rule names `{path}` ({other})"),
+                    };
+                    return vec![(format!("vae.encoder.down_blocks.{i}.{leaf}"), at.to_vec())];
+                }
+                match path {
+                    "dit.head_proj.w" => vec![(
+                        "dit.condition_embedder.time_embedder.linear_2.weight".to_string(),
+                        vec![at[0] / 2, at[1]],
+                    )],
+                    "dit.head_proj.bias" => vec![(
+                        "dit.condition_embedder.time_embedder.linear_2.bias".to_string(),
+                        vec![at[0] / 2],
+                    )],
+                    "dit.head_table" => {
+                        vec![("dit.scale_shift_table".to_string(), vec![1, 2, dim])]
+                    }
+                    "vae.enc.quant.w" => {
+                        vec![("vae.quant_conv.weight".to_string(), vec![2 * at[0], at[1]])]
+                    }
+                    "vae.enc.quant.bias" => {
+                        vec![("vae.quant_conv.bias".to_string(), vec![2 * at[0]])]
+                    }
+                    // A 16- or 48-channel latent's `[1, 2, 2]` patches.
+                    "dit.patch_embed.w" => vec![(
+                        "dit.patch_embedding.weight".to_string(),
+                        vec![at[0], at[1] / 4, 1, 2, 2],
+                    )],
+                    _ if segs.len() == 4 && segs[1] == "blocks" && segs[3] == "table" => {
+                        vec![(
+                            format!("dit.blocks.{}.scale_shift_table", segs[2]),
+                            vec![1, 6, dim],
+                        )]
+                    }
+                    _ => plain(p, path, at),
+                }
+            },
+            3,
+        ),
+    )
+}
+
+/// A Wan VAE resnet's weights under `a`, the diffusers release's under `b`
+/// (`gamma` norms, `conv_shortcut`).
+fn wan_resnet(
+    exact: &mut Vec<(String, String)>,
+    stems: &mut Vec<(String, String)>,
+    a: &str,
+    b: &str,
+) {
+    exact.push((format!("{a}.norm1.w"), format!("{b}.norm1.gamma")));
+    exact.push((format!("{a}.norm2.w"), format!("{b}.norm2.gamma")));
+    stems.push((format!("{a}.conv1"), format!("{b}.conv1")));
+    stems.push((format!("{a}.conv2"), format!("{b}.conv2")));
+    stems.push((format!("{a}.shortcut"), format!("{b}.conv_shortcut")));
+}
+
 /// What a family's minimum faults (the playbook's §8) are set against.
 pub struct Faults {
     /// A deployment storing bf16 alone and the entry serving it, whose
