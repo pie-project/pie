@@ -272,6 +272,24 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         }
         Ok(alloc_by_part(heap, named))
     }
+
+    /// A value that is `value` where the part `part` is not served and
+    /// `None` where it is: what a model holds only without that part (a
+    /// layer's adapter, say, that its audio part does without). Anywhere
+    /// in the state; decided where the parts are cut.
+    fn unless_part<'v>(
+        #[starlark(require = pos)] part: String,
+        #[starlark(require = pos)] value: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        if unless_part_of(value).is_some() {
+            anyhow::bail!("`unless_part({part:?}, ...)`: its value is no `unless_part`");
+        }
+        Ok(heap.alloc(UnlessPart {
+            part: heap.alloc(part),
+            value,
+        }))
+    }
 }
 
 /// A field of the state that one of several parts is, each part its own
@@ -323,6 +341,112 @@ pub(crate) fn alloc_by_part<'v>(heap: Heap<'v>, members: Vec<(String, Value<'v>)
         members.into_iter().map(|(k, v)| (heap.alloc(k), v)),
     ));
     heap.alloc(ByPart { members })
+}
+
+/// A value the state holds only where the part `part` is not served
+/// (`unless_part("audio", ...)`): `None` where it is.
+#[derive(Debug, Clone, ProvidesStaticType, Trace, NoSerialize, Allocative, Coerce)]
+#[repr(C)]
+pub(crate) struct UnlessPartGen<V> {
+    /// The part's name: a string.
+    pub(crate) part: V,
+    pub(crate) value: V,
+}
+
+impl<V: fmt::Display> fmt::Display for UnlessPartGen<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unless_part({}, {})", self.part, self.value)
+    }
+}
+
+impl<'v> Freeze for UnlessPartGen<Value<'v>> {
+    type Frozen = UnlessPartGen<FrozenValue>;
+    fn freeze(self, freezer: &Freezer) -> FreezeResult<Self::Frozen> {
+        Ok(UnlessPartGen {
+            part: self.part.freeze(freezer)?,
+            value: self.value.freeze(freezer)?,
+        })
+    }
+}
+
+starlark_complex_value!(pub(crate) UnlessPart);
+
+#[starlark_value(type = "unless_part")]
+impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for UnlessPartGen<V> where Self: ProvidesStaticType<'v> {}
+
+/// The part `v` is held without, and its value, if `v` is an `unless_part`.
+pub(crate) fn unless_part_of<'v>(v: Value<'v>) -> Option<(String, Value<'v>)> {
+    let u = UnlessPart::from_value(v)?;
+    Some((u.part.unpack_str().unwrap_or_default().to_string(), u.value))
+}
+
+/// The parts the `unless_part`s below `value` name.
+fn unless_parts(value: Value<'_>, out: &mut BTreeSet<String>) {
+    if let Some((part, v)) = unless_part_of(value) {
+        out.insert(part);
+        unless_parts(v, out);
+    } else if let Some(m) = crate::star::module::Module::from_value(value) {
+        unless_parts(m.state, out);
+    } else if let Some(members) = by_part_members(value) {
+        members.into_iter().for_each(|(_, v)| unless_parts(v, out));
+    } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        s.iter().for_each(|(_, v)| unless_parts(v, out));
+    } else if let Some(l) = ListRef::from_value(value) {
+        l.iter().for_each(|v| unless_parts(v, out));
+    }
+}
+
+/// `value` with each `unless_part` below it decided: its value where
+/// `served` does not name its part, `None` where it does; with no `served`
+/// (the reads probed, every part's names noted), its value.
+fn unless_decided<'v>(
+    value: Value<'v>,
+    served: Option<&BTreeSet<String>>,
+    heap: Heap<'v>,
+) -> Value<'v> {
+    let mut found = BTreeSet::new();
+    unless_parts(value, &mut found);
+    if found.is_empty() {
+        return value;
+    }
+    decide(value, served, heap)
+}
+
+fn decide<'v>(value: Value<'v>, served: Option<&BTreeSet<String>>, heap: Heap<'v>) -> Value<'v> {
+    if let Some((part, v)) = unless_part_of(value) {
+        return if served.is_some_and(|s| s.contains(&part)) {
+            Value::new_none()
+        } else {
+            decide(v, served, heap)
+        };
+    }
+    if let Some(m) = crate::star::module::Module::from_value(value) {
+        return heap.alloc(crate::star::module::Module {
+            state: decide(m.state, served, heap),
+            forward: m.forward,
+            spec: m.spec,
+            primary: m.primary,
+        });
+    }
+    if let Some(members) = by_part_members(value) {
+        let members = members
+            .into_iter()
+            .map(|(part, v)| (part, decide(v, served, heap)))
+            .collect();
+        return alloc_by_part(heap, members);
+    }
+    if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        let fields: Vec<(String, Value<'v>)> = s
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), decide(v, served, heap)))
+            .collect();
+        return heap.alloc(starlark::values::structs::AllocStruct(fields));
+    }
+    if let Some(l) = ListRef::from_value(value) {
+        let items: Vec<Value<'v>> = l.iter().map(|v| decide(v, served, heap)).collect();
+        return heap.alloc(items);
+    }
+    value
 }
 
 /// A part's place in the state: its fields (one, but for a part whose
@@ -686,6 +810,14 @@ impl Program {
             let names = read.get(part).cloned().unwrap_or_default();
             parts.insert(part.clone(), names);
         }
+        let mut unless = BTreeSet::new();
+        unless_parts(state, &mut unless);
+        if let Some(stray) = unless.iter().find(|p| !declared.parts.contains_key(*p)) {
+            anyhow::bail!(
+                "`{key}`: an `unless_part` names the part `{stray}`, which the model declares \
+                 not; its `parts` name each part a value is held without"
+            );
+        }
         let weightless = declared
             .parts
             .iter()
@@ -825,6 +957,7 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
+            let state = unless_decided(state, Some(&served), heap);
             let state = without(picked(state, &served, heap)?, &dead, heap)?;
             let root = heap.alloc(crate::star::module::Module {
                 state,
@@ -913,6 +1046,7 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
+            let state = unless_decided(state, Some(&served), heap);
             let state = picked(state, &served, heap)
                 .and_then(|state| without(state, &dead, heap))
                 .map_err(|e| illegible(format!("{e:#}")))?;
@@ -1591,6 +1725,7 @@ fn stated_of(
         let heap = module.heap();
         let model = heap.access_owned_frozen_value(model);
         let (state, forward) = parts_of(model);
+        let state = unless_decided(state, None, heap);
         let checkpoints = checkpoints_of(model);
         let root = heap.alloc(crate::star::module::Module {
             state,
@@ -1722,11 +1857,13 @@ fn declared_media(model: &OwnedFrozenValue) -> BTreeMap<String, Media> {
 }
 
 /// The value below `value` at `path`: a field of a struct, or of a
-/// module's state, at each step.
+/// module's state, at each step; through an `unless_part`, the value it
+/// holds where its part is cut.
 fn below<'v>(value: Value<'v>, path: &[&str]) -> Option<Value<'v>> {
     let Some((first, rest)) = path.split_first() else {
         return Some(value);
     };
+    let value = unless_part_of(value).map_or(value, |(_, v)| v);
     let value = crate::star::module::Module::from_value(value).map_or(value, |m| m.state);
     let s = starlark::values::structs::StructRef::from_value(value)?;
     let (_, child) = s.iter().find(|(k, _)| k.as_str() == *first)?;
@@ -1744,6 +1881,9 @@ fn weightless(value: Value<'_>) -> bool {
     }
     if let Some(members) = by_part_members(value) {
         return members.into_iter().all(|(_, v)| weightless(v));
+    }
+    if let Some((_, v)) = unless_part_of(value) {
+        return weightless(v);
     }
     if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
         return s.iter().all(|(_, v)| weightless(v));
@@ -1793,6 +1933,8 @@ fn leaves<'v>(
     } else if let Some(members) = by_part_members(value) {
         // Each part's value under the one name.
         members.into_iter().for_each(|(_, v)| leaves(v, path, out));
+    } else if let Some((_, v)) = unless_part_of(value) {
+        leaves(v, path, out);
     } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
         s.iter().for_each(|(k, v)| leaves(v, &at(k.as_str()), out));
     } else if let Some(l) = ListRef::from_value(value) {
