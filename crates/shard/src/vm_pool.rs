@@ -1402,21 +1402,38 @@ impl VmPool {
         {
             return Ok(());
         }
+        let max_segs = self
+            .state_phys_limit()
+            .div_ceil(self.segment_chunks)
+            .min(self.max_segments);
+        if self.committed_segments >= max_segs {
+            return Ok(());
+        }
+        // Each tally stops once it covers what the batch takes: a batch
+        // that fits, as most do, pays a few chunks' look, not a walk of a
+        // pool of thousands (it runs on every batch that allocates).
         let limit = self.committed_phys_limit();
         let below = |l: u32| self.table.physical(l).is_some_and(|p| p < limit);
-        let open_free = |shape: ShapeMeta| -> u64 {
-            self.non_full_chunks.get(&shape.id).map_or(0, |set| {
-                set.iter()
+        let open_free = |shape: ShapeMeta, wanted: u64| -> u64 {
+            let mut free = 0u64;
+            if let Some(set) = self.non_full_chunks.get(&shape.id) {
+                for chunk in set
+                    .iter()
                     .filter(|&&l| below(l))
                     .filter_map(|l| self.open_chunks.get(l))
                     .filter(|c| c.pinned_run.is_none())
-                    .map(|c| c.free_indices.len() as u64)
-                    .sum()
-            })
+                {
+                    free += chunk.free_indices.len() as u64;
+                    if free >= wanted {
+                        break;
+                    }
+                }
+            }
+            free
         };
         let mut chunks = 0u64;
         let mut want = |shape: ShapeMeta, slots: u64| {
-            let lacking = slots.saturating_sub(open_free(shape));
+            let lacking = slots.saturating_sub(open_free(shape, slots));
             chunks += lacking.div_ceil(u64::from(shape.slots_per_chunk.max(1)));
         };
         if records > 0 {
@@ -1432,24 +1449,25 @@ impl VmPool {
         {
             want(kv, u64::from(kv_pages));
         }
-        let free = self.free_logical.iter().filter(|&&l| below(l)).count() as u64;
+        if chunks == 0 {
+            return Ok(());
+        }
+        let free = self
+            .free_logical
+            .iter()
+            .filter(|&&l| below(l))
+            .take(usize::try_from(chunks).unwrap_or(usize::MAX))
+            .count() as u64;
         let short = chunks.saturating_sub(free);
         if short == 0 {
             return Ok(());
         }
-        let max_segs = self
-            .state_phys_limit()
-            .div_ceil(self.segment_chunks)
-            .min(self.max_segments);
         let segments = u32::try_from(short.div_ceil(u64::from(self.segment_chunks.max(1))))
             .unwrap_or(u32::MAX);
         let target = self
             .committed_segments
             .saturating_add(segments)
             .min(max_segs);
-        if target <= self.committed_segments {
-            return Ok(());
-        }
         engine.commit_segments(target)?;
         self.committed_segments = target;
         Ok(())
