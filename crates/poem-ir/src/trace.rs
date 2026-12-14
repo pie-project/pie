@@ -393,7 +393,9 @@ impl InputDecl {
 /// An output as a lane reads it: `width` values of `dtype` per `axis` entry,
 /// stacked `layers` deep when it is written per layer (0 when it is not).
 /// `readout`: its rows are the lane's readout rows. `tail`: the last rows of
-/// a lane it is computed over, which a lane's last fire must hold. `planes`:
+/// a lane it is computed over, which a lane's last fire must hold (`u32::MAX`:
+/// every row, as a pool of each lane's first row or mean is, so a pass reading
+/// it is never cut). `planes`:
 /// how one entry's `width` factors, outermost first ([`Output::planes`]);
 /// empty when flat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

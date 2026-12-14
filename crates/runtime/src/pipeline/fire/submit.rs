@@ -1473,6 +1473,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             if switched.rows_read {
                 why.push("it reads out an output of rows a cut fire would not hold");
             }
+            if switched.tails.contains(&u32::MAX) {
+                why.push("it reads out an output pooled over each lane's every row");
+            }
             if !folds_all && !window_only {
                 why.push("it states where its recurrent state folds");
             }

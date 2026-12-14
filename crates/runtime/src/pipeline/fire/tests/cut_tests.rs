@@ -14,6 +14,20 @@ fn cut_every_case() {
     a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope();
     admission_refuses_indivisible_spans_and_media_limits_by_name();
     the_rest_of_a_pass_is_cut_again_wider();
+    a_pass_pooling_its_lanes_whole_is_not_cut();
+}
+
+/// An output pooled over each lane's every row (`tail` `u32::MAX`: a lane's
+/// first row or mean) is not cut, at any share, checkpoint row or lane count.
+fn a_pass_pooling_its_lanes_whole_is_not_cut() {
+    let req = prefill_lane(5, 200, 16);
+    assert_eq!(host_cuts(&req, true, 32, 16, &[123], u32::MAX), [(0, 200)]);
+    let mut two = req.clone();
+    two.lanes.push(req.lanes[0].clone());
+    assert_eq!(
+        pass_pieces(&two, true, true, 64, 16, &[], &[u32::MAX, u32::MAX]),
+        [vec![Some((0, 200)), Some((0, 200))]]
+    );
 }
 
 /// A raise landing mid-pass: what is left from the last cut is cut at
