@@ -15,6 +15,7 @@ pub mod template;
 
 use std::cell::RefCell;
 
+use inferlet::eta::Pipeline;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::holdback::HoldBack;
 use inferlet::step;
@@ -199,6 +200,18 @@ fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
     Ok(Some(Guide::Matcher(Matcher::new(&grammar))))
 }
 
+/// A choice's generation: plain fires, or a block drafter's rounds.
+enum Generation {
+    Plain(Box<step::Run>),
+    Drafted {
+        m: step::Dflash,
+        /// The last token: the next round drafts after it.
+        anchor: u32,
+        /// The prefill's token is not yet handed out.
+        first: bool,
+    },
+}
+
 /// Content on its way out passes the stop-sequence filter; what the filter
 /// lets through is the content.
 struct Output {
@@ -363,19 +376,52 @@ async fn generate(
         if budget == 0 {
             return Ok(());
         }
-        let mask = matcher.as_ref().map(Guide::mask);
-        let mut run = step::prefill(
-            step::Prompt {
-                tokens: &prompt.tokens,
-                images: &prompt.images,
-                ends: &prompt.ends,
-            },
-            sampling(&req),
-            budget,
-            mask.as_deref(),
-        )
-        .await?;
-        if req.sampling.prompt_logprobs.is_some() {
+        let s = sampling(&req);
+        let pipe = Pipeline::new();
+        // Drafting where it pays: greedy (or sampled under
+        // `speculative_sampled`, by temperature alone), with nothing a
+        // draft cannot carry (penalties, a grammar, logprobs, pictures).
+        let sampled_at = (s.temperature > 0.0).then_some((s.temperature, s.seed));
+        let draft = (req.sampling.speculative
+            && (sampled_at.is_none() || (req.sampling.speculative_sampled && s.untruncated()))
+            && !s.penalized()
+            && matcher.is_none()
+            && s.logprobs.is_none()
+            && s.prompt_logprobs.is_none()
+            && prompt.images.is_empty())
+        .then(|| step::drafter(&pipe))
+        .flatten();
+        let mut generation = match draft {
+            Some(draft) => {
+                let (m, anchor) =
+                    step::dflash_prefill(pipe, &prompt.tokens, &prompt.ends, draft, sampled_at)
+                        .await?;
+                Generation::Drafted {
+                    m,
+                    anchor,
+                    first: true,
+                }
+            }
+            None => {
+                let mask = matcher.as_ref().map(Guide::mask);
+                let run = step::prefill(
+                    pipe,
+                    step::Prompt {
+                        tokens: &prompt.tokens,
+                        images: &prompt.images,
+                        ends: &prompt.ends,
+                    },
+                    s,
+                    budget,
+                    mask.as_deref(),
+                )
+                .await?;
+                Generation::Plain(Box::new(run))
+            }
+        };
+        if let Generation::Plain(run) = &mut generation
+            && req.sampling.prompt_logprobs.is_some()
+        {
             // The first prompt token has no score; each after it the row before its.
             let scored = std::mem::take(&mut run.prompt_logprobs);
             prompt_logprobs = prompt.tokens[..prompt_len]
@@ -388,60 +434,86 @@ async fn generate(
                 sink.send(frames);
             }
         }
-        loop {
-            while step::wants_fire(&run) {
-                let mask = matcher.as_ref().map(Guide::mask);
-                step::fire(&mut run, mask.as_deref())?;
-            }
-            let Some((id, lp)) = step::take(&mut run).await? else {
-                break;
-            };
-            sampled += 1;
-            if let Some(m) = matcher.as_mut() {
-                m.accept(id)?;
-            }
-            // One token's turn: named, counted, ended on a stop, classified.
-            relay.borrow_mut().note(id);
-            if ids {
-                token_ids.push(id);
-                if let Some(s) = sink.stream.as_mut() {
-                    sse_tokens(s, &[id]);
-                }
-            }
-            if let Some(lp) = lp {
-                let step = (token(id), logprob(lp));
-                if let Some(s) = sink.stream.as_mut() {
-                    sse_logprobs(s, std::slice::from_ref(&step));
-                }
-                logprobs.push(step);
-            }
-            generated += 1;
-            let ended = 'token: {
-                if stops.contains(&id) {
-                    if req.ignore_eos || generated <= req.min_tokens {
-                        break 'token false;
+        'generation: loop {
+            // The next tokens: a fire's one, or a drafted round's kept
+            // proposals and the target's own.
+            let batch: Vec<(u32, Option<step::Logprob>)> = match &mut generation {
+                Generation::Plain(run) => {
+                    while step::wants_fire(run) {
+                        let mask = matcher.as_ref().map(Guide::mask);
+                        step::fire(run, mask.as_deref())?;
                     }
-                    out.finish = Some(Finish::Stop);
-                    break 'token true;
+                    match step::take(run).await? {
+                        Some(next) => vec![next],
+                        None => break,
+                    }
                 }
-                let stop_token = req.stop_token_ids.contains(&id) && generated > req.min_tokens;
-                if stop_token && !req.include_stop_str_in_output {
-                    out.finish = Some(Finish::StopSequence);
-                    out.stop_token = Some(id);
-                    break 'token true;
+                Generation::Drafted { m, anchor, first } => {
+                    let tokens = if std::mem::take(first) {
+                        vec![*anchor]
+                    } else {
+                        match step::dflash_width(m) {
+                            None => vec![step::dflash_plain(m, *anchor).await?],
+                            Some(width) => step::step_dflash(m, *anchor, width).await?,
+                        }
+                    };
+                    *anchor = *tokens.last().unwrap_or(anchor);
+                    tokens.into_iter().map(|t| (t, None)).collect()
                 }
-                let events = demux.feed(id);
-                let hit = out.deliver(events, &mut sink);
-                if stop_token && !hit {
-                    out.finish = Some(Finish::StopSequence);
-                    out.stop_token = Some(id);
-                    break 'token true;
-                }
-                hit
             };
-            if ended || matcher.as_ref().is_some_and(Guide::is_terminated) {
-                step::stop(&mut run);
-                break;
+            for (id, lp) in batch {
+                sampled += 1;
+                if let Some(m) = matcher.as_mut() {
+                    m.accept(id)?;
+                }
+                // One token's turn: named, counted, ended on a stop, classified.
+                relay.borrow_mut().note(id);
+                if ids {
+                    token_ids.push(id);
+                    if let Some(s) = sink.stream.as_mut() {
+                        sse_tokens(s, &[id]);
+                    }
+                }
+                if let Some(lp) = lp {
+                    let step = (token(id), logprob(lp));
+                    if let Some(s) = sink.stream.as_mut() {
+                        sse_logprobs(s, std::slice::from_ref(&step));
+                    }
+                    logprobs.push(step);
+                }
+                generated += 1;
+                let ended = 'token: {
+                    if stops.contains(&id) {
+                        if req.ignore_eos || generated <= req.min_tokens {
+                            break 'token false;
+                        }
+                        out.finish = Some(Finish::Stop);
+                        break 'token true;
+                    }
+                    let stop_token = req.stop_token_ids.contains(&id) && generated > req.min_tokens;
+                    if stop_token && !req.include_stop_str_in_output {
+                        out.finish = Some(Finish::StopSequence);
+                        out.stop_token = Some(id);
+                        break 'token true;
+                    }
+                    let events = demux.feed(id);
+                    let hit = out.deliver(events, &mut sink);
+                    if stop_token && !hit {
+                        out.finish = Some(Finish::StopSequence);
+                        out.stop_token = Some(id);
+                        break 'token true;
+                    }
+                    hit
+                };
+                // A drafted generation keeps its own count of the budget.
+                let spent = matches!(generation, Generation::Drafted { .. }) && sampled == budget;
+                if ended || spent || matcher.as_ref().is_some_and(Guide::is_terminated) {
+                    match &mut generation {
+                        Generation::Plain(run) => step::stop(run),
+                        Generation::Drafted { m, .. } => step::dflash_stop(m),
+                    }
+                    break 'generation;
+                }
             }
         }
         Ok(())

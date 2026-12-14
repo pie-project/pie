@@ -20,7 +20,7 @@
 //! So a driver's loop is the same either way:
 //!
 //! ```ignore
-//! let mut run = step::prefill(&prompt, sampling, max_tokens, mask).await?;
+//! let mut run = step::prefill(Pipeline::new(), &prompt, sampling, max_tokens, mask).await?;
 //! loop {
 //!     while step::wants_fire(&run) {
 //!         step::fire(&mut run, mask_for_next.as_deref())?;
@@ -38,6 +38,12 @@
 //! Every pass here is final, the SDK's default: a stop only ends the
 //! output; what ran past it stays in the request's working set, published
 //! keyed by the tokens it holds, and nothing is taken back.
+
+mod dflash;
+
+pub use dflash::{
+    Dflash, dflash_plain, dflash_prefill, dflash_stop, dflash_width, drafter, step_dflash,
+};
 
 use crate::eta::prelude::*;
 use crate::mask::unpack_mask;
@@ -406,14 +412,15 @@ pub struct Run {
     pub prompt_logprobs: Vec<Logprob>,
 }
 
-/// Prefill `prompt` in one pass with its pictures and sample its token,
-/// for a generation of at most `max_tokens` (at least one). Under a guide,
+/// Prefill `prompt` on `pipe` in one pass with its pictures and sample its
+/// token, for a generation of at most `max_tokens` (at least one). Under a guide,
 /// `mask` (a packed bitmask, as `grammar::Matcher::mask` gives it) is the
 /// first token's; every later token's comes with its [`fire`].
 ///
 /// Each request is a process of its own: a system prompt is reused across
 /// requests only within the tenant.
 pub async fn prefill(
+    pipe: Pipeline,
     prompt: Prompt<'_>,
     sampling: Sampling,
     max_tokens: usize,
@@ -430,7 +437,6 @@ pub async fn prefill(
         return Err("prompt logprobs score a text prompt; this one carries pictures".into());
     }
     let guided = mask.is_some();
-    let pipe = Pipeline::new();
     let vocab = model::output_vocab_size();
     let n = prompt.len() as u32;
     let ws = WorkingSet::shared(ShareScope::Tenant)?;
