@@ -133,12 +133,20 @@ pub fn gate_with(
     ids: Option<&Ids>,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    gated(deployment, entry, checkpoint, ids, Precisions::Older, knob)
+    gated(
+        deployment,
+        entry,
+        checkpoint,
+        ids,
+        Precisions::Older,
+        false,
+        knob,
+    )
 }
 
 /// Where the gate's program takes each weight's precision from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Precisions {
+pub enum Precisions {
     /// The older deployment's, weight by weight.
     Older,
     /// What the checkpoint stores ([`Program::stored_precisions`]).
@@ -164,6 +172,7 @@ pub fn gate_by_target(
         checkpoint,
         ids,
         Precisions::Target,
+        false,
         |_| {},
     )
 }
@@ -184,16 +193,41 @@ pub fn gate_as_stored(
         Some(checkpoint),
         ids,
         Precisions::Stored,
+        false,
         |_| {},
     )
 }
 
+/// [`gate`] (or [`gate_by_target`]) over a checkpoint that names its
+/// tensors without holding them (a sparse GGUF): each import run in
+/// recording mode, the program asking of every builder what the older
+/// deployment asks, which builds the same contract of any checkpoint
+/// holding them ([`poem::import::recording`]).
+pub fn gate_reads(
+    deployment: &str,
+    entry: &str,
+    checkpoint: &ztensor::Source,
+    precisions: Precisions,
+) -> Result<Alike, String> {
+    gated(
+        deployment,
+        entry,
+        Some(checkpoint),
+        None,
+        precisions,
+        true,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gated(
     deployment: &str,
     entry: &str,
     checkpoint: Option<&ztensor::Source>,
     ids: Option<&Ids>,
     precisions: Precisions,
+    recorded: bool,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
     let d = poem_compiler::catalog::deployment(deployment)
@@ -255,6 +289,31 @@ fn gated(
             media,
         });
     };
+    if recorded {
+        let (was, was_log) =
+            poem::import::recording(|| d.package.import(&d.model.id, &d.deploy, src, platform));
+        was.map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
+        if was_log.is_empty() {
+            return Err(format!("`{deployment}` records no read of the checkpoint"));
+        }
+        let (is, is_log) = poem::import::recording(|| program.import(src, platform, &knobs));
+        is.map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
+        if let Some(at) =
+            (0..was_log.len().max(is_log.len())).find(|&i| was_log.get(i) != is_log.get(i))
+        {
+            return Err(format!(
+                "`{entry}` reads the checkpoint otherwise than `{deployment}`: its read {at} is \
+                 {:?}, the older one {:?}",
+                is_log.get(at),
+                was_log.get(at)
+            ));
+        }
+        return Ok(Alike {
+            lanes,
+            contract: true,
+            media,
+        });
+    }
     let was = d
         .package
         .import(&d.model.id, &d.deploy, src, platform)
