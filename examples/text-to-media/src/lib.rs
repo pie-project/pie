@@ -34,6 +34,8 @@ struct Input {
     no_send: bool,
     format: Option<String>,
     out: Option<String>,
+    /// Record what is handed the host (`latent::Trace`) and return it.
+    trace: bool,
 }
 
 /// A list of prompts, or one string of them split by `|` (as `pie run -- --prompts "a|b"`).
@@ -61,6 +63,8 @@ struct Output {
     seed: u32,
     guidance: f32,
     cfg: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<Trace>,
 }
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
@@ -79,6 +83,7 @@ fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
     prompts: &[&str],
+    trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
     let text =
         model::lane_of(&[("reading", "text")]).map_err(|_| "this model has no text reading")?;
@@ -99,6 +104,9 @@ fn encode(
     for (i, prompt) in prompts.iter().enumerate() {
         let mut ids = inferlet::chat::first_user(prompt);
         ids.extend(inferlet::chat::cue());
+        if let Some(trace) = trace {
+            trace.prompts.push(ids.clone());
+        }
         let len = ids.len() as u32;
         let rows = match context.rows {
             None => len,
@@ -142,6 +150,9 @@ fn encode(
         }
     });
     pass.submit(pipe)?;
+    if let Some(trace) = trace {
+        trace.passes.push("text".into());
+    }
     Ok(out)
 }
 
@@ -291,13 +302,14 @@ async fn main(input: Input) -> Result<Output> {
     }
     let cfg = negative.is_some() && guidance > 1.0;
 
+    let mut trace = input.trace.then(Trace::default);
     let pipe = Pipeline::new();
     // each image's prompt rows, and the negative's under guidance: one text pass
     let mut texts: Vec<&str> = prompts.iter().map(String::as_str).collect();
     if let Some(neg) = negative.as_deref().filter(|_| cfg) {
         texts.push(neg);
     }
-    let mut encoded = encode(&pipe, context_in, &texts)?;
+    let mut encoded = encode(&pipe, context_in, &texts, &mut trace)?;
     let uncond = cfg.then(|| encoded.pop()).flatten();
     let conds: Vec<_> = encoded.into_iter().map(|c| (c, uncond)).collect();
 
@@ -350,6 +362,20 @@ async fn main(input: Input) -> Result<Output> {
     let host_step = input.host_step;
     let skip_vae = input.skip_vae;
     let num_steps = sched.steps();
+    if let Some(trace) = &mut trace {
+        trace.latent = lat.to_vec();
+        trace.seeds = (0..images as u32).map(|i| input.seed + i).collect();
+        trace.timesteps.clone_from(&ts);
+        trace.sigmas.clone_from(&sched.sigmas);
+        trace.guidance = guidance;
+        trace.cfg = cfg;
+        trace.denoise_inputs = context
+            .inputs
+            .iter()
+            .chain(&latents.inputs)
+            .map(|i| i.name.clone())
+            .collect();
+    }
     let k = Channel::new([1], dtype::u32).queued();
     let t = Channel::new([1], dtype::f32).queued();
     let ts = Channel::from(ts);
@@ -506,6 +532,9 @@ async fn main(input: Input) -> Result<Output> {
             &tail
         };
         pass.submit(&pipe)?;
+        if let Some(trace) = &mut trace {
+            trace.passes.push("denoise".into());
+        }
         if (host_step || (skip_vae && step + 1 == num_steps))
             && let Some(s) = sync
         {
@@ -523,6 +552,7 @@ async fn main(input: Input) -> Result<Output> {
             seed,
             guidance,
             cfg,
+            trace,
         });
     }
 
@@ -565,6 +595,9 @@ async fn main(input: Input) -> Result<Output> {
         for f in 0..lt {
             let (pass, pixels) = if f == 0 { &head } else { &rest };
             pass.submit(&pipe)?;
+            if let Some(trace) = &mut trace {
+                trace.passes.push("vae.decode".into());
+            }
             clips.push(pixels.take_frames(
                 width,
                 height,
@@ -614,5 +647,6 @@ async fn main(input: Input) -> Result<Output> {
         seed,
         guidance,
         cfg,
+        trace,
     })
 }

@@ -7,10 +7,40 @@ use eta_dsl::Tensor;
 
 pub mod prelude {
     pub use super::{
-        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, apg, at, cfg_combine, dynamic_shift,
-        euler_step, noise, rng_state,
+        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, Trace, apg, at, cfg_combine,
+        dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
+}
+
+/// What a sampler hands the host, recorded on request (`"trace": true`)
+/// so two samplers can be held to the same inputs byte for byte: the
+/// latent's shape, each image's noise seed, the schedule, the guidance,
+/// each prompt's tokens, what the denoiser reads and every pass in order.
+/// Each float is written as its bits (hex), so the record reads the same
+/// however it is serialized.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Trace {
+    pub latent: Vec<u32>,
+    pub seeds: Vec<u32>,
+    #[serde(serialize_with = "bits")]
+    pub timesteps: Vec<f32>,
+    #[serde(serialize_with = "bits")]
+    pub sigmas: Vec<f32>,
+    #[serde(serialize_with = "bit")]
+    pub guidance: f32,
+    pub cfg: bool,
+    pub prompts: Vec<Vec<u32>>,
+    pub denoise_inputs: Vec<String>,
+    pub passes: Vec<String>,
+}
+
+fn bit<S: serde::Serializer>(x: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&format!("{:08x}", x.to_bits()))
+}
+
+fn bits<S: serde::Serializer>(xs: &[f32], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(xs.iter().map(|x| format!("{:08x}", x.to_bits())))
 }
 
 #[derive(Clone, Debug, PartialEq)]
