@@ -6,7 +6,10 @@
 //!   it, at the ids Transformers' `EsmTokenizer` gives;
 //! - a vocabulary and merges pair (`vocab.json+merges.txt`, OWLv2's alone,
 //!   CLIP's beside its `tokenizer.json`), read as CLIP's spec states it, at
-//!   the ids CLIP's `tokenizer.json` gives.
+//!   the ids CLIP's `tokenizer.json` gives;
+//! - such a pair with the `tokenizer_config.json` beside it naming its added
+//!   tokens (Qwen3-TTS's), read as Qwen's byte-level spec states it, at the
+//!   ids Transformers' `Qwen2Tokenizer` (4.46.3) gives.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -140,6 +143,75 @@ fn a_vocabulary_and_merges_pair_spells_as_the_tokenizer_json_beside_it() {
         let tok = pair(release);
         for text in TEXTS {
             assert_eq!(tok.encode(text), json.encode(text), "{release}: {text:?}");
+        }
+    }
+}
+
+/// Texts and the ids Transformers' `Qwen2Tokenizer` (4.46.3) spells them at
+/// (`add_special_tokens = False`), over Qwen3-TTS's `vocab.json`,
+/// `merges.txt` and `tokenizer_config.json`.
+const QWEN3_TTS_IDS: &[(&str, &[u32])] = &[
+    (
+        "Hello, world! How's it going?",
+        &[9707, 11, 1879, 0, 2585, 594, 432, 2087, 30],
+    ),
+    (
+        "<|im_start|>user\nSpeak this.<|im_end|>",
+        &[151644, 872, 198, 95845, 419, 13, 151645],
+    ),
+    (
+        "<tts_text_bos>数字 12345 and café<tts_text_eod>",
+        &[151672, 82587, 220, 16, 17, 18, 19, 20, 323, 51950, 151673],
+    ),
+    (
+        "  spaces\tand\nlines  ",
+        &[220, 12621, 52477, 198, 7969, 256],
+    ),
+    (
+        "emoji 🌍 ok<tts_pad><|audio_pad|>",
+        &[37523, 11162, 234, 235, 5394, 151671, 151675],
+    ),
+];
+
+/// Qwen's byte-level tokenizer as a spec states it, over Qwen3-TTS's ids.
+fn qwen3_tts() -> TokenizerSpec {
+    TokenizerSpec {
+        kind: Kind::ByteBpe {
+            split: Some(
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                    .to_string(),
+            ),
+            prefer_whole_token: false,
+            nfc: true,
+            collapse_whitespace: false,
+            lowercase: false,
+            end_of_word: None,
+        },
+        vocab: 151676,
+        specials: BTreeMap::from(
+            [("<|endoftext|>", 151643), ("<|im_end|>", 151645), ("<tts_pad>", 151671)]
+                .map(|(t, id)| (t.to_string(), id)),
+        ),
+        roles: BTreeMap::new(),
+    }
+}
+
+#[test]
+#[ignore = "reads the releases' tokenizers from the end-to-end suite's sources"]
+fn a_pair_with_its_config_spells_as_its_release_s_reference() {
+    for release in [
+        "Qwen--Qwen3-TTS-12Hz-0.6B-Base",
+        "Qwen--Qwen3-TTS-12Hz-1.7B-Base",
+    ] {
+        let dir = sources().join(release);
+        let tok = Tokenizer::from_spec_pair(
+            &qwen3_tts(),
+            &dir.join("vocab.json"),
+            &dir.join("merges.txt"),
+        )
+        .unwrap_or_else(|e| panic!("{release}: {e:#}"));
+        for (text, ids) in QWEN3_TTS_IDS {
+            assert_eq!(tok.encode(text), *ids, "{release}: {text:?}");
         }
     }
 }
