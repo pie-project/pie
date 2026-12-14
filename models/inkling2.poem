@@ -437,11 +437,6 @@ def experts_widened(reads, name, count, factor, rows = None):
 # place of the release's `amax` and denominator their quotient times
 # `6 * 448` a single f32 an expert.
 
-NVFP4_SPAN = 6.0 * 448.0
-
-# mlx_lm's names of a message gate's down, forget and gain projections.
-MLX_GATE_LEAVES = {"down": "down_proj", "forget": "forget_gate_proj", "gain": "message_gate_proj"}
-
 def mlx_experts_widened(reads, stem, count, factor, rows = None):
     name = stem + ".weight"
     dims = shape(name)
@@ -458,7 +453,7 @@ def mlx_experts_widened(reads, stem, count, factor, rows = None):
     words = out(at + ".words")
     if has(stem + ".global_scale"):
         codes = words.transmute([count, dims[1], 8 * dims[2]], encoding(dtype.nvfp4))
-        gain = kept(src(stem + ".global_scale")).transmute([count, 1, 1], F32).scale(factor / NVFP4_SPAN)
+        gain = kept(src(stem + ".global_scale")).transmute([count, 1, 1], F32).scale(factor / (6.0 * 448.0))
         reads.extend([
             # The block scales land as e4m3 first, so the widen reads them as
             # e4m3 and not as the bytes they are stored as.
@@ -563,7 +558,7 @@ def checkpoints(m):
                         query(w.msg_q[j], rows.slice(0, row, 1).transmute([c.hidden], F32))
                 for g, native, renamed in zip(w.gates, ["attn", "k", "v", "mlp"], ["q", "k", "v", "mlp"]):
                     if mlx:
-                        ctl = lambda x: n("{}_message_gate.{}.weight".format(renamed, MLX_GATE_LEAVES[x]))
+                        ctl = lambda x: n("{}_message_gate.{}.weight".format(renamed, {"down": "down_proj", "forget": "forget_gate_proj", "gain": "message_gate_proj"}[x]))
                     else:
                         ctl = lambda x: n("controllers.{}.{}_weight".format(native, x))
                     reads.read_expr(g.down_h, src(ctl("down")).slice(1, 0, c.hidden))
