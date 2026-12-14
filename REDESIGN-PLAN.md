@@ -316,3 +316,8 @@ that behavior.
   - A pixel check keeps every driver–text-to-media pair within text-to-media's own spread
     over 5 runs: mean |Δ| at most 1.5× its worst, and PSNR at least its worst − 1 dB. A
     seed+1 negative control is reported with it.
+- **Drafters sharing a field.** Old qwen35 puts mtp and eagle in the same `s.mtp`; eagle
+  lacks `pre_fc` and `norm`. Parts in the same `exclusive` group may share a field:
+  `parts = {"mtp": "mtp", "eagle": part("mtp", without = ["pre_fc", "norm"])}`. `without`
+  only sets real subfields to None when that part is live. Sharing a field outside one
+  exclusive group is an open error.
