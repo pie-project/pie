@@ -27,6 +27,7 @@ use crate::star::source::Source;
 use crate::star::tokenizers::{Reads, SpecValue};
 use crate::star::values::DtypeValue;
 use crate::{Dtype, Platform, Trace as Recorded};
+use checkpoint::contract::ModelContract;
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use tokenizer::TokenizerSpec;
@@ -154,6 +155,21 @@ impl std::fmt::Debug for Program {
 impl Program {
     /// The program whose entry is the file at `entry` under `source`.
     pub fn open(source: &Source, entry: &str) -> anyhow::Result<Program> {
+        // An in-memory source without the importer's codecs is read with the
+        // ones embedded, as a package is.
+        let with_codec;
+        let source = match source {
+            Source::Files(files) if !files.contains_key(crate::star::package::CODEC_PATH) => {
+                let mut files = files.clone();
+                files.insert(
+                    crate::star::package::CODEC_PATH.to_string(),
+                    crate::star::package::CODEC.to_string(),
+                );
+                with_codec = Source::Files(files);
+                &with_codec
+            }
+            source => source,
+        };
         let key = source.resolve(None, entry)?;
         let text = source.read(&key)?;
         let ast =
@@ -242,10 +258,7 @@ impl Program {
     /// bf16; its weights that state no dtype at the knob's compute dtype,
     /// else bf16.
     pub fn trace(&self, name: &str, platform: Platform, knobs: &Knobs) -> anyhow::Result<Recorded> {
-        let knobs = Knobs {
-            kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
-            compute: knobs.compute,
-        };
+        let knobs = self.resolved(knobs);
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
         let _held = Held::set(&knobs);
         Module::with_temp_heap(|module| {
@@ -268,6 +281,128 @@ impl Program {
         })
     }
 
+    /// The contract that reads `src` onto the model under `knobs`, by its
+    /// `checkpoints(b, s)`: `b` the checkpoint's reads, `s` its state named.
+    pub fn import(
+        &self,
+        src: &ztensor::Source,
+        platform: Platform,
+        knobs: &Knobs,
+    ) -> Result<ModelContract, crate::import::Error> {
+        self.import_lowered(src, platform, knobs, &crate::Lowering::default())
+    }
+
+    /// [`Program::import`], its weights stored as the compiler lowers them
+    /// (`lowering`), as [`crate::star::Package::import_lowered`] stores a
+    /// package's.
+    pub fn import_lowered(
+        &self,
+        src: &ztensor::Source,
+        platform: Platform,
+        knobs: &Knobs,
+        lowering: &crate::Lowering,
+    ) -> Result<ModelContract, crate::import::Error> {
+        use crate::star::formats;
+        let illegible = |detail: String| crate::import::Error::Illegible {
+            name: self.entry.clone(),
+            detail,
+        };
+        /// What an import reads while it runs, cleared after.
+        struct Reading;
+        impl Drop for Reading {
+            fn drop(&mut self) {
+                formats::JOINS.with(|j| j.borrow_mut().clear());
+                formats::TILED.with(|t| t.borrow_mut().clear());
+                formats::CUTS.with(|c| c.borrow_mut().clear());
+                formats::SOURCE.with(|s| *s.borrow_mut() = None);
+                crate::star::tokenizers::IMPORTING.with(|i| *i.borrow_mut() = None);
+            }
+        }
+        let knobs = self.resolved(knobs);
+        let (_, _, model) =
+            evaluate(&self.source, &self.entry, &knobs).map_err(|e| illegible(format!("{e:#}")))?;
+        let fields = tokenizer_fields(&model)
+            .into_iter()
+            .map(|(name, value, _)| (name, value))
+            .collect();
+        formats::JOINS.with(|j| *j.borrow_mut() = lowering.joins.clone());
+        formats::TILED.with(|t| *t.borrow_mut() = lowering.tiled.clone());
+        formats::CUTS.with(|c| *c.borrow_mut() = lowering.cuts.clone());
+        formats::SOURCE.with(|s| *s.borrow_mut() = Some(formats::Snapshot::of(src)));
+        crate::star::tokenizers::IMPORTING.with(|i| {
+            *i.borrow_mut() = Some(crate::star::tokenizers::Importing {
+                fields,
+                read: BTreeMap::new(),
+            });
+        });
+        let _reading = Reading;
+        let _held = Held::set(&knobs);
+        let mut contract = Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            let heap = module.heap();
+            let model = heap.access_owned_frozen_value(&model);
+            let (state, forward) = parts_of(model);
+            let checkpoints = checkpoints_of(model);
+            if checkpoints.is_none() {
+                return Err(illegible(
+                    "the model states no `checkpoints(b, s)` to read a checkpoint by".to_string(),
+                ));
+            }
+            let root = heap.alloc(crate::star::module::Module {
+                state,
+                forward,
+                spec: Value::new_none(),
+                primary: Value::new_none(),
+            });
+            let m = {
+                let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
+                crate::star::paths::named(heap, root).map_err(|e| illegible(format!("{e:#}")))?
+            };
+            let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
+            let stated = crate::star::paths::stated(m)
+                .iter()
+                .map(crate::import::stated)
+                .collect::<Result<Vec<_>, _>>()?;
+            let named = crate::star::module::Module::from_value(m)
+                .expect("`paths::named` keeps the root a module")
+                .state;
+            formats::READS.with(|r| r.borrow_mut().clear());
+            formats::missed();
+            let b = heap.alloc(formats::ReadsHandle);
+            eval.eval_function(checkpoints, &[b, named], &[]).map_err(
+                |e| match formats::missed() {
+                    Some(name) => crate::import::Error::Missing(name),
+                    None => illegible(format!("{e}")),
+                },
+            )?;
+            let reads = formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+            let tiled = formats::TILED.with(|t| t.borrow().clone());
+            let mut built = crate::import::Builder::new(src, 1, platform).tiling(&tiled);
+            for t in stated {
+                formats::Read::Push(t).onto(&mut built)?;
+            }
+            for read in reads {
+                read.onto(&mut built)?;
+            }
+            Ok(built.build())
+        })?;
+        for join in &lowering.joins {
+            crate::import::join_read(src, &mut contract, join).map_err(&illegible)?;
+        }
+        if let Some(read) = &lowering.read {
+            crate::import::prune(&mut contract, read);
+        }
+        Ok(contract)
+    }
+
+    /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
+    fn resolved(&self, knobs: &Knobs) -> Knobs {
+        Knobs {
+            kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
+            ..knobs.clone()
+        }
+    }
+
     fn frozen_model(&self) -> &FrozenModel {
         self.model
             .value()
@@ -287,14 +422,7 @@ fn tokenizers_of(
         .value()
         .downcast_ref::<FrozenModel>()
         .expect("`open` checked `MODEL` is a model");
-    let mut fields: Vec<(String, FrozenValue, TokenizerSpec)> = Vec::new();
-    if let Some(s) = starlark::values::structs::FrozenStructRef::from_value(frozen.state) {
-        for (name, value) in s.iter() {
-            if let Some(spec) = value.to_value().downcast_ref::<SpecValue>() {
-                fields.push((name.as_str().to_string(), value, spec.0.clone()));
-            }
-        }
-    }
+    let fields = tokenizer_fields(model);
     let mut paths = BTreeMap::new();
     if !frozen.checkpoints.is_none() && !fields.is_empty() {
         let reads = Reads::new(fields.iter().map(|(n, v, _)| (n.clone(), *v)).collect());
@@ -339,10 +467,14 @@ fn tokenizers_of(
 
 /// What a deployment states that a model's declarations read: the dtype its
 /// kv is kept in and the one its weights compute in, where they state none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Knobs {
     pub kv: Option<Dtype>,
     pub compute: Option<Dtype>,
+    /// The precision a leaf weight (`linear`, `embed`, `expert_bank`) that
+    /// states none is held at, by its name; one not named computes at
+    /// `compute`.
+    pub precisions: BTreeMap<String, crate::Precision>,
 }
 
 /// The dtypes a program's declarations read, set while it is evaluated or
@@ -350,6 +482,7 @@ pub struct Knobs {
 struct Held {
     compute: Option<Dtype>,
     kv: Option<Dtype>,
+    precisions: BTreeMap<String, crate::Precision>,
 }
 
 impl Held {
@@ -359,6 +492,8 @@ impl Held {
         Held {
             compute: crate::star::layout::COMPUTE.with(|c| c.replace(Some(compute))),
             kv: crate::star::layout::KV.with(|c| c.replace(Some(kv))),
+            precisions: crate::star::layout::PRECISIONS
+                .with(|p| p.replace(knobs.precisions.clone())),
         }
     }
 }
@@ -367,6 +502,8 @@ impl Drop for Held {
     fn drop(&mut self) {
         crate::star::layout::COMPUTE.with(|c| c.set(self.compute));
         crate::star::layout::KV.with(|c| c.set(self.kv));
+        crate::star::layout::PRECISIONS
+            .with(|p| *p.borrow_mut() = std::mem::take(&mut self.precisions));
     }
 }
 
@@ -406,4 +543,33 @@ fn parts_of(model: Value<'_>) -> (Value<'_>, Value<'_>) {
         .downcast_ref::<FrozenModel>()
         .expect("a program's `MODEL` is a model");
     (m.state.to_value(), m.forward.to_value())
+}
+
+/// The fields of `model`'s state that hold a tokenizer: name, value, spec.
+fn tokenizer_fields(model: &OwnedFrozenValue) -> Vec<(String, FrozenValue, TokenizerSpec)> {
+    let frozen = model
+        .value()
+        .downcast_ref::<FrozenModel>()
+        .expect("a program's `MODEL` is a model");
+    let mut fields = Vec::new();
+    if let Some(s) = starlark::values::structs::FrozenStructRef::from_value(frozen.state) {
+        for (name, value) in s.iter() {
+            if let Some(spec) = value.to_value().downcast_ref::<SpecValue>() {
+                fields.push((name.as_str().to_string(), value, spec.0.clone()));
+            }
+        }
+    }
+    fields
+}
+
+/// The `checkpoints` of `model`, a model value on a heap.
+fn checkpoints_of(model: Value<'_>) -> Value<'_> {
+    if let Some(m) = model.downcast_ref::<Model>() {
+        return m.checkpoints;
+    }
+    model
+        .downcast_ref::<FrozenModel>()
+        .expect("a program's `MODEL` is a model")
+        .checkpoints
+        .to_value()
 }

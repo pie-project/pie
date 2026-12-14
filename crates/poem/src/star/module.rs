@@ -225,9 +225,16 @@ impl DeferredLeaf {
     pub(crate) fn materialize(&self, name: String) -> anyhow::Result<Weight> {
         let stated = match self.dtype {
             Some(p) => p,
-            None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
-                anyhow::anyhow!("`{name}` states no dtype and its deployment computes in none")
-            })?),
+            None => {
+                match crate::star::layout::PRECISIONS.with(|p| p.borrow().get(&name).copied()) {
+                    Some(p) => p,
+                    None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "`{name}` states no dtype and its deployment computes in none"
+                        )
+                    })?),
+                }
+            }
         };
         let shape = self.kind.shape();
         if let Some(values) = &self.values {

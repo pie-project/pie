@@ -12,6 +12,7 @@ mod a_package_runs_each_file_in_its_own_stage;
 mod a_precision_traces_the_product_it_quantizes_for;
 mod a_program_loads_its_files_relative_to_each_other;
 mod a_program_names_its_tokenizers_by_their_fields;
+mod a_program_reads_its_checkpoint_as_its_older_package_does;
 mod a_program_traces_what_its_older_package_does;
 mod a_ragged_attention_joins_two_arms;
 mod a_row_permutation_keeps_the_row_space;
