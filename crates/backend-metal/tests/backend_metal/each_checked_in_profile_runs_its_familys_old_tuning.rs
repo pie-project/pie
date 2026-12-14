@@ -18,13 +18,14 @@ fn old(family: u32) -> (i64, u32, bool, bool, GdnScan) {
     }
 }
 
-/// The family's routed tile choice, the 64-row tile on Apple10.
+/// The family's routed tile choice, the 64-row tile on Apple10 from 32 pairs an expert on
+/// (its tensor-op kernel skips a tile's padding).
 fn old_tile(family: u32, pairs: u32, experts: u32) -> u32 {
     if experts == 0 || pairs < experts * 2 {
         return 1;
     }
     let per = pairs / experts;
-    if per >= 64 && family == 10 {
+    if per >= 32 && family == 10 {
         64
     } else if per >= 32 {
         32

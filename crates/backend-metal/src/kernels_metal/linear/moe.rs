@@ -65,10 +65,38 @@ fn router_lanes(op: &'static str, experts: u32) -> Result<u32, Error> {
     Ok(experts.min(1024).div_ceil(32) * 32)
 }
 
+/// The one threadgroup `route_sort` runs on: its widest, whatever the expert count, since
+/// its passes walk the routes a lane at a time (sized by the expert count, a 32-expert bank
+/// walked a prompt's thousands of routes 32 lanes wide).
+const SORT_LANES: u32 = 1024;
+
 fn route_rows(op: &'static str, width: u32, rows: u32) -> Result<Grid, Error> {
     nonzero(op, "width", width)?;
     nonzero(op, "rows", rows)?;
     Ok(Grid::of([width, rows, 1], [width.min(256), 1, 1]))
+}
+
+/// `route_gather` or `route_scatter` over `rows` rows of `width`: eight a lane where the
+/// width is whole eights.
+fn route_copy(
+    op: &'static str,
+    kernel: &'static str,
+    width: u32,
+    rows: u32,
+) -> Result<Fire, Error> {
+    if width.is_multiple_of(8) {
+        nonzero(op, "rows", rows)?;
+        let lanes = width / 8;
+        let wide = if kernel == "route_gather" {
+            "route_gather8"
+        } else {
+            "route_scatter8"
+        };
+        return Ok(
+            Fire::at(ROUTE_FILE, wide).apply(Grid::of([lanes, rows, 1], [lanes.min(256), 1, 1]))
+        );
+    }
+    Ok(Fire::at(ROUTE_FILE, kernel).apply(route_rows(op, width, rows)?))
 }
 
 fn ranked_planes(op: &'static str, logits: Tensor, top_k: u32, routes: Tensor, weights: Tensor) {
@@ -956,6 +984,35 @@ fn mxfp4_mpp_point(
     fits.then_some((tile, 64, 4))
 }
 
+/// The row tile of a routed matmul the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`)
+/// multiplies: a 64-row sorted tile of a 4-bit affine bank of 64-wide groups or of an MXFP4
+/// bank, either with or without an expert bias.
+fn nax_point(
+    x: Tensor,
+    bank: Bank,
+    y: Tensor,
+    tile: u32,
+    tuning: &crate::kernels_metal::Tuning,
+) -> Option<u32> {
+    // A bank lays an expert's codes out as `y.width` rows of `x.width` or as one row (of
+    // codes, or of their bytes).
+    let plane = u64::from(y.width) * u64::from(x.width);
+    let whole = bank.ld == x.width || [plane, plane / 2].contains(&u64::from(bank.ld));
+    let affine = bank.affine()
+        && bank.bits == 4
+        && bank.group == 64
+        && bank.scales.dtype == Dtype::Bf16
+        && bank.biases.is_some_and(|zeros| zeros.dtype == Dtype::Bf16);
+    let mxfp4 = !bank.affine() && bank.bits == 4 && bank.group == MXFP4_BLOCK;
+    let fits = tuning.moe_nax()
+        && whole
+        && (affine || mxfp4)
+        && tile == MOE_TILE_ROWS[3]
+        && x.width.is_multiple_of(64)
+        && y.width.is_multiple_of(64);
+    fits.then_some(tile)
+}
+
 fn batched_point(
     op: &'static str,
     bank: Bank,
@@ -1033,6 +1090,9 @@ pub fn mpp_sums_tile(
         tile = MOE_TILE_ROWS[1];
     }
     let tile = bank_tile(x, bank, y, tile, tuning);
+    if nax_point(x, bank, y, tile, tuning).is_some() {
+        return None;
+    }
     let padded = stack_rows(y.rows, experts, tile);
     let sums_fit = sums.dtype == Dtype::F32
         && u64::from(sums.rows) * u64::from(sums.width)
@@ -1059,8 +1119,9 @@ pub fn sorted_stack(
     })
 }
 
-/// A 64-row tile only where the MXFP4 MPP kernel multiplies it whole; any other kernel
-/// multiplies at most 32 rows at a time, and the wider tile would only pad more.
+/// A 64-row tile only where the MXFP4 MPP kernel or the simdgroup tensor-op kernel multiplies
+/// it whole; any other kernel multiplies at most 32 rows at a time, and the wider tile would
+/// only pad more.
 fn bank_tile(
     x: Tensor,
     bank: Bank,
@@ -1068,7 +1129,10 @@ fn bank_tile(
     tile: u32,
     tuning: &crate::kernels_metal::Tuning,
 ) -> u32 {
-    if tile == MOE_TILE_ROWS[3] && mxfp4_mpp_point(x, bank, y, tile, tuning).is_none() {
+    if tile == MOE_TILE_ROWS[3]
+        && mxfp4_mpp_point(x, bank, y, tile, tuning).is_none()
+        && nax_point(x, bank, y, tile, tuning).is_none()
+    {
         MOE_TILE_ROWS[2]
     } else {
         tile
@@ -1114,14 +1178,17 @@ pub fn matmul_select_batched(
     let sums_fit = sums.dtype == Dtype::F32
         && u64::from(sums.rows) * u64::from(sums.width)
             >= u64::from(padded) * u64::from(x.width / 64);
-    let mpp = mpp_point(x, bank, bias.is_some(), y, tile, tuning).filter(|_| sums_fit);
-    let mxfp4 = mxfp4_mpp_point(x, bank, y, tile, tuning);
-    let point = match mpp.or(mxfp4) {
-        Some(_) => None,
-        None => match batched_point(op, bank, bias.is_some(), tile, bn, fp16)? {
+    let nax = nax_point(x, bank, y, tile, tuning);
+    let mpp =
+        mpp_point(x, bank, bias.is_some(), y, tile, tuning).filter(|_| sums_fit && nax.is_none());
+    let mxfp4 = mxfp4_mpp_point(x, bank, y, tile, tuning).filter(|_| nax.is_none());
+    let point = if mpp.is_some() || mxfp4.is_some() || nax.is_some() {
+        None
+    } else {
+        match batched_point(op, bank, bias.is_some(), tile, bn, fp16)? {
             Some(point) => Some(point),
             None => return Ok(false),
-        },
+        }
     };
     debug_assert!(
         scratch.x.rows >= padded && scratch.y.rows >= padded,
@@ -1143,7 +1210,8 @@ pub fn matmul_select_batched(
         x.width.arg(),
         0u32.arg(),
     ];
-    let lanes = router_lanes(op, experts)?;
+    router_lanes(op, experts)?;
+    let lanes = SORT_LANES;
     // The MPP kernel's group sums ride the gather, which has the rows in hand.
     let gathered_sums = !sorted.input && mpp.is_some() && x.width.is_multiple_of(64);
     if !sorted.input {
@@ -1169,7 +1237,7 @@ pub fn matmul_select_batched(
         )?;
     } else if !sorted.input {
         ctx.fire(
-            Fire::at(ROUTE_FILE, "route_gather").apply(route_rows(op, x.width, padded)?),
+            route_copy(op, "route_gather", x.width, padded)?,
             &[
                 x.arg(),
                 scratch.x.arg_mut(),
@@ -1185,7 +1253,45 @@ pub fn matmul_select_batched(
         )?;
     }
 
-    if let Some((m, n, simdgroups)) = mxfp4 {
+    if let Some(bm) = nax {
+        const FILE: &str = "linear/moe/qmm_nax.metal";
+        let (mxfp4, biased) = (!bank.affine(), bias.is_some());
+        let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
+            "routed_qmm_nax_m{bm}_f{}_b{}",
+            u8::from(mxfp4),
+            u8::from(biased)
+        ));
+        let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
+            "PIE_ROUTED_NAX_POINT(\"{entry}\",{bm},{mxfp4},{biased})"
+        ));
+        ctx.fire(
+            Fire::at(FILE, entry).stamp(stamp).apply(Grid::of(
+                [2 * bm * y.width.div_ceil(128), padded / bm, 1],
+                [2 * bm, 1, 1],
+            )),
+            &[
+                bank.codes.arg(),
+                bank.scales.arg(),
+                zero_points(ctx, bank)?,
+                scratch.x.arg(),
+                scratch.y.arg_mut(),
+                stated(op, x.width)?.arg(),
+                stated(op, y.width)?.arg(),
+                match bias {
+                    Some(bias) => bias.arg(),
+                    None => ctx.absent()?,
+                },
+                scratch.tile_expert.arg(),
+                scratch.perm.arg(),
+                ctx.absent()?,
+                ctx.absent()?,
+                ctx.absent()?,
+            ]
+            .into_iter()
+            .chain(table_args(ctx, op, experts_at)?)
+            .collect::<Vec<_>>(),
+        )?;
+    } else if let Some((m, n, simdgroups)) = mxfp4 {
         const FILE: &str = "linear/qmm_mpp.metal";
         let biased = bias.is_some();
         let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
@@ -1316,7 +1422,7 @@ pub fn matmul_select_batched(
         return Ok(true);
     }
     ctx.fire(
-        Fire::at(ROUTE_FILE, "route_scatter").apply(route_rows(op, y.width, pairs)?),
+        route_copy(op, "route_scatter", y.width, pairs)?,
         &[
             scratch.y.arg(),
             y.arg_mut(),
@@ -1387,7 +1493,8 @@ pub fn matmul_select_dense_batched(
         count_routes(ctx, routes, hits)?;
     }
     let gather_fan = if fan.x_slot_stride == 0 { fan.top_k } else { 1 };
-    let lanes = router_lanes(OP, experts)?;
+    router_lanes(OP, experts)?;
+    let lanes = SORT_LANES;
     ctx.fire(
         Fire::at(ROUTE_FILE, "route_sort").apply(Grid::of([lanes, 1, 1], [lanes, 1, 1])),
         &[
@@ -1406,7 +1513,7 @@ pub fn matmul_select_dense_batched(
         ],
     )?;
     ctx.fire(
-        Fire::at(ROUTE_FILE, "route_gather").apply(route_rows(OP, x.width, padded)?),
+        route_copy(OP, "route_gather", x.width, padded)?,
         &[
             x.arg(),
             scratch.x.arg_mut(),
@@ -1456,7 +1563,7 @@ pub fn matmul_select_dense_batched(
         &args,
     )?;
     ctx.fire(
-        Fire::at(ROUTE_FILE, "route_scatter").apply(route_rows(OP, y.width, pairs)?),
+        route_copy(OP, "route_scatter", y.width, pairs)?,
         &[
             scratch.y.arg(),
             y.arg_mut(),

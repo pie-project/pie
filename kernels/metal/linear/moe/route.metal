@@ -691,6 +691,32 @@ constant constexpr uint kMaxExperts = 1024;
 
 
 
+// `route_gather` eight inputs a lane, for a width of whole eights: a 16-byte load and store
+// a lane rather than one bfloat (the plain pass ran at a third of the bandwidth).
+[[kernel]] void route_gather8(
+    const device bfloat* x     [[buffer(0)]],
+    device bfloat* out         [[buffer(1)]],
+    const device int* perm     [[buffer(2)]],
+
+    const constant uint& n                 [[buffer(3)]],
+    const constant uint& n_experts         [[buffer(4)]],
+    const constant uint& experts_per_token [[buffer(5)]],
+    const constant uint& tile_rows         [[buffer(6)]],
+    const constant uint& padded            [[buffer(7)]],
+    const constant uint& width             [[buffer(8)]],
+    const constant uint& x_pitch           [[buffer(9)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    if (gid.x >= width / 8u || gid.y >= padded) return;
+    const int sel = perm[gid.y];
+    if (sel < 0) return;
+    const uint k = experts_per_token < 1u ? 1u : experts_per_token;
+    const uint pitch = x_pitch != 0u ? x_pitch : width;
+    const device uint4* src =
+        reinterpret_cast<const device uint4*>(x + ulong(uint(sel) / k) * pitch);
+    device uint4* dst = reinterpret_cast<device uint4*>(out + ulong(gid.y) * width);
+    dst[gid.x] = src[gid.x];
+}
+
 // `route_gather` that also lands each copied row's 64-wide group sums where the MPP routed
 // matmul reads them (`qmm_mpp_input_sums`' layout over `tile_rows`-row tiles), so the stack
 // is read once rather than again by a sums pass. A threadgroup takes one stack row; eight
@@ -750,6 +776,24 @@ constant constexpr uint kMaxExperts = 1024;
         return;
     }
     out[uint(gid.y) * pitch + gid.x] = sorted[uint(at) * width + gid.x];
+}
+
+// `route_scatter` eight outputs a lane, for a width (and pitch) of whole eights.
+[[kernel]] void route_scatter8(
+    const device bfloat* sorted [[buffer(0)]],
+    device bfloat* out         [[buffer(1)]],
+    const device int* inv      [[buffer(2)]],
+
+    const constant uint& rows      [[buffer(3)]],
+    const constant uint& width     [[buffer(4)]],
+    const constant uint& out_pitch [[buffer(5)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    if (gid.x >= width / 8u || gid.y >= rows) return;
+    const int at = inv[gid.y];
+    const uint pitch = out_pitch != 0u ? out_pitch : width;
+    device uint4* dst = reinterpret_cast<device uint4*>(out + ulong(gid.y) * pitch);
+    dst[gid.x] = at < 0 ? uint4(0)
+                        : reinterpret_cast<const device uint4*>(sorted + ulong(at) * width)[gid.x];
 }
 
 [[kernel]] void expert_combine(

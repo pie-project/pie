@@ -287,6 +287,11 @@ pub enum MoePath {
     Tiled,
     /// The MPP kernel for the 4-bit, 64-group banks it serves.
     Mpp,
+    /// As `mpp`, but a prompt's 64-row tiles of 4-bit affine (64-group) and MXFP4
+    /// banks take the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`): the codes
+    /// decoded into threadgroup bfloat once a step for the whole tile, the multiplies' operands
+    /// and sums in registers.
+    Nax,
 }
 
 /// The row tile a routed matmul sorts its pairs into, by pairs per expert;
@@ -593,7 +598,13 @@ impl Tuning {
 
     #[must_use]
     pub fn moe_mpp(&self) -> bool {
-        *self.profile.get::<MoePath>() == MoePath::Mpp
+        matches!(*self.profile.get::<MoePath>(), MoePath::Mpp | MoePath::Nax)
+    }
+
+    /// Whether a prompt's wide routed tiles take the simdgroup tensor-op kernel.
+    #[must_use]
+    pub fn moe_nax(&self) -> bool {
+        *self.profile.get::<MoePath>() == MoePath::Nax
     }
 
     /// The row tile `pairs` routed pairs over `experts` experts sort into;

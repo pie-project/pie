@@ -11,11 +11,12 @@ qmm = [
   { when = "rows >= 12", use = "tiled", crossover_tg = 160 },
   { use = "qmv", rows_max = 8, packs = 1, crossover_tg = 160 },
 ]
-moe.path        = "mpp"
+moe.path        = "nax"
 moe.tile_rows   = [
   { when = "per_expert < 2", value = 1 },
-  { when = "per_expert >= 64", value = 64 },
-  { when = "per_expert >= 32", value = 32 },
+  # The tensor-op routed kernel skips a tile's padding a 16-row block at a time, so it takes
+  # a 64-row tile from 32 routes an expert on; a kernel that cannot narrows it to 32.
+  { when = "per_expert >= 32", value = 64 },
   { value = 16 },
 ]
 sdpa.prefill    = "mpp"
