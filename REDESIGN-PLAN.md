@@ -532,3 +532,17 @@ that behavior.
   - FLUX.1-dev and Qwen-Image: dynamic shift through their lanes, as a fidelity fix.
   - gpt_oss: MXFP4 stored-dtype inference is fixed (mlx was mislabelled U4g32).
   - At the serving switch, a tp split must count quantized blocks.
+- **Wan 2.2 A14B was a pre-existing bug.** The model has two experts (boundary 0.875), but
+  the old package served the high-noise one at every step.
+  - The fix adds `dit2`, a `denoise_2` reading and an `expert` row from the schedule lane.
+  - Expert row value k means: k = 0 fires `denoise`, k ≥ 1 fires `denoise_{k+1}`; no row means
+    one expert.
+  - Later: a UniPC sampler (Wan's release) instead of Euler.
+- **Other decisions:**
+  - `reads_leaf(yields=)`, checked at import (MiMo FP8 re-lays its scales).
+  - A group's act applies only to its quantized members (Nemotron Super).
+  - The same_lanes refusal-equality rule for joint attention.
+  - `inputs.image_marks()`: staged by CUDA; other backends refuse it.
+  - The chatml driver takes knobs `{preserve_thinking, xml_tools, reasoning_effort,
+    think_cue}`.
+  - FLUX.2 serves 1024² through chunk runs and the voxel floor.
