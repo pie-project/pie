@@ -2516,6 +2516,150 @@ pub fn ltx2_release(deployment: &str) -> Tensors {
     )
 }
 
+/// A HunyuanImage 3.0 release (its trunk under `model.`, the image heads
+/// and time embedders at the top) of the deployment `deployment`'s widths:
+/// each layer's shared expert's gate and up rows one `gate_and_up_proj`,
+/// each routed expert's own `gate_and_up_proj` and `down_proj`, the canvas
+/// time embedding's doubled output the release's `timestep_emb.mlp.2`.
+pub fn hunyuan3_image_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let exact: Vec<(String, String)> = [
+        ("trunk.embed", "model.wte.weight"),
+        ("trunk.head", "lm_head.weight"),
+        ("trunk.final_norm.w", "model.ln_f.weight"),
+        ("trunk.canvas.ones", ""),
+        (
+            "trunk.layers.{}.attn_norm.w",
+            "model.layers.{}.input_layernorm.weight",
+        ),
+        (
+            "trunk.layers.{}.mlp_norm.w",
+            "model.layers.{}.post_attention_layernorm.weight",
+        ),
+        (
+            "trunk.layers.{}.qkv",
+            "model.layers.{}.self_attn.qkv_proj.weight",
+        ),
+        (
+            "trunk.layers.{}.q_norm.w",
+            "model.layers.{}.self_attn.query_layernorm.weight",
+        ),
+        (
+            "trunk.layers.{}.k_norm.w",
+            "model.layers.{}.self_attn.key_layernorm.weight",
+        ),
+        (
+            "trunk.layers.{}.o_proj",
+            "model.layers.{}.self_attn.o_proj.weight",
+        ),
+        (
+            "trunk.layers.{}.mlp.router",
+            "model.layers.{}.mlp.gate.wg.weight",
+        ),
+        (
+            "trunk.layers.{}.mlp.shared.down",
+            "model.layers.{}.mlp.shared_mlp.down_proj.weight",
+        ),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    let stems: Vec<(String, String)> = [
+        ("trunk.canvas.timestep_emb.mlp_in", "timestep_emb.mlp.0"),
+        ("image_in.time_embed.mlp_in", "time_embed.mlp.0"),
+        ("image_in.time_embed.mlp_out", "time_embed.mlp.2"),
+        ("image_out.time_embed.mlp_in", "time_embed_2.mlp.0"),
+        ("image_out.time_embed.mlp_out", "time_embed_2.mlp.2"),
+        ("image_in.conv_in", "patch_embed.model.0"),
+        ("image_in.res.norm_in", "patch_embed.model.1.in_layers.0"),
+        ("image_in.res.conv_in", "patch_embed.model.1.in_layers.2"),
+        ("image_in.res.emb", "patch_embed.model.1.emb_layers.1"),
+        ("image_in.res.norm_out", "patch_embed.model.1.out_layers.0"),
+        ("image_in.res.conv_out", "patch_embed.model.1.out_layers.3"),
+        ("image_in.res.skip", "patch_embed.model.1.skip_connection"),
+        ("image_out.res.norm_in", "final_layer.model.0.in_layers.0"),
+        ("image_out.res.conv_in", "final_layer.model.0.in_layers.2"),
+        ("image_out.res.emb", "final_layer.model.0.emb_layers.1"),
+        ("image_out.res.norm_out", "final_layer.model.0.out_layers.0"),
+        ("image_out.res.conv_out", "final_layer.model.0.out_layers.3"),
+        ("image_out.res.skip", "final_layer.model.0.skip_connection"),
+        ("image_out.norm_out", "final_layer.model.1.0"),
+        ("image_out.conv_out", "final_layer.model.1.2"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    release(&params, |p, path, at| {
+        let segs: Vec<&str> = path.split('.').collect();
+        if segs.len() >= 4 && segs[..2] == ["trunk", "layers"] {
+            let l = segs[2];
+            let layer = format!("model.layers.{l}.mlp");
+            match segs[3..].join(".").as_str() {
+                "mlp.shared.gate" | "mlp.shared.up" => {
+                    return vec![(
+                        format!("{layer}.shared_mlp.gate_and_up_proj.weight"),
+                        vec![2 * at[0], at[1]],
+                    )];
+                }
+                "mlp.experts_gate_up" => {
+                    return (0..at[0])
+                        .map(|e| {
+                            (
+                                format!("{layer}.experts.{e}.gate_and_up_proj.weight"),
+                                at[1..].to_vec(),
+                            )
+                        })
+                        .collect();
+                }
+                "mlp.experts_down" => {
+                    return (0..at[0])
+                        .map(|e| {
+                            (
+                                format!("{layer}.experts.{e}.down_proj.weight"),
+                                at[1..].to_vec(),
+                            )
+                        })
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        let named = match path {
+            "trunk.canvas.timestep_emb.mlp_out.w" => {
+                vec![(
+                    "timestep_emb.mlp.2.weight".to_string(),
+                    vec![at[0] / 2, at[1]],
+                )]
+            }
+            "trunk.canvas.timestep_emb.mlp_out.bias" => {
+                vec![("timestep_emb.mlp.2.bias".to_string(), vec![at[0] / 2])]
+            }
+            _ => plain(p, path, at),
+        };
+        // The image heads' convolutions, 3 wide but for the 1-wide skips.
+        named
+            .into_iter()
+            .map(|(name, at)| {
+                let conv = path.starts_with("image_")
+                    && path.ends_with(".w")
+                    && at.len() == 2
+                    && ["conv_in", "conv_out", "skip"]
+                        .iter()
+                        .any(|c| path.ends_with(&format!(".{c}.w")));
+                if !conv {
+                    return (name, at);
+                }
+                let k = if path.ends_with(".skip.w") { 1 } else { 3 };
+                let at = vec![at[0], at[1] / (k * k), k, k];
+                (name, at)
+            })
+            .collect()
+    })
+}
+
 /// What a family's minimum faults (the playbook's §8) are set against.
 pub struct Faults {
     /// A deployment storing bf16 alone and the entry serving it, whose
