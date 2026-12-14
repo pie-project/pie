@@ -374,3 +374,14 @@ that behavior.
   variant. The direction is to make the variants parts in one exclusive group sharing the
   `dflash` field, with the state shaped by the live variant's config. It is decided when
   those sizes convert.
+- **Stored dtypes (W6 step 6).**
+  - Serving as stored: a pre-pass, `Program::stored_precisions(src)`, records each leaf's
+    source names in a probe and classifies them by codec kind and stored dtype into
+    `Knobs.precisions`. Codec readers are unchanged.
+  - Import targets such as bf16 → u4g64: the family declares
+    `model(…, precisions = fn)`, with `fn(target)` returning `{group: dtype}` and
+    evaluated at boot or import. Groups are shared with activation quantization.
+  - The gate checks both against the old per-leaf precisions for every old deployment.
+- **Two DFlash variants:** a field shared by one exclusive group may hold
+  `by_part({...})`. The served member's value becomes the field, and each reader identifies
+  its variant with `has()`.
