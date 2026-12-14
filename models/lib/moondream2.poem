@@ -1,0 +1,227 @@
+# TRANSITION ONLY: the Moondream 2 family sits under `lib/` (the shared helpers' place) while `../moondream2.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/moondream2.poem`.
+#
+# Moondream 2 (`vikhyatk/moondream2`) as a program: `moondream2(c)` is the
+# model a size's entry binds, `c` its dimensions. A SigLIP vision encoder
+# with a 2-layer GELU projection MLP (the part `vision`) feeds a Phi-1.5
+# parallel-block decoder with partial RoPE, fused QKV and a biased LM head.
+# Its weights state no dtype: the deployment's precisions hold them;
+# imported to a target, the table, the head and the tower stay at the
+# compute dtype.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
+load("./elemwise.poem", "add_bias", "residual_add")
+load("./mlp.poem", "gelu_tanh")
+load("./nn.poem", "layernorm")
+load("./peft.poem", "residual_lora")
+load("./reads.poem", "flattened")
+
+# GPT-2's tokenizer as Moondream 2 ships it: byte-level BPE, its end pinned
+# where the release spells it.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 50295,
+    specials = {"<|endoftext|>": 50256},
+)
+
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+def image(v):
+    """How a still is read: stretched to the tower's square, cut into
+    `v.patch`-pixel patches, a token each."""
+    side = v.grid_side * v.patch
+    return media.image(
+        patch = v.patch,
+        block = 1,
+        mrope = False,
+        resize = resize.fixed(height = side, width = side),
+        mean = MEAN,
+        std = STD,
+    )
+
+def vision_block(th, ti, heads, eps):
+    hd = th // heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(th, eps = eps),
+        qkv = linear(th, 3 * th, bias = True, group = "tower"),
+        proj = linear(th, th, bias = True, group = "tower"),
+        ln2 = layernorm(th, eps = eps),
+        fc1 = linear(th, ti, bias = True, group = "tower"),
+        fc2 = linear(ti, th, bias = True, group = "tower"),
+    )
+
+    def forward(s, y, segments):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.ln1(y)), th, th)
+        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.fc2(gelu_tanh(s.fc1(s.ln2(y)))), y)
+
+    return module(s, forward)
+
+def vision_tower(v, out_dim):
+    th = v.hidden
+    patch_w = 3 * v.patch * v.patch
+    positions = v.grid_side * v.grid_side
+    s = struct(
+        patch_emb = linear(patch_w, th, bias = True, group = "tower"),
+        pos_emb = weight([positions, th]),
+        blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
+        post_ln = layernorm(th, eps = v.eps),
+        proj_fc1 = linear(2 * th, v.proj_inner, bias = True, group = "tower"),
+        proj_fc2 = linear(v.proj_inner, out_dim, bias = True, group = "tower"),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_w), MEAN, STD, "chw", 1)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_emb(x)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_emb, positions), y)
+        for b in s.blocks:
+            y = b(y, segments)
+        y = s.post_ln(y)
+        return s.proj_fc2(gelu_tanh(s.proj_fc1(ops.gather.concat_cols([y, y]))))
+
+    return module(s, forward)
+
+def phi_attention(c):
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qkv = linear(c.hidden, q_w + 2 * kv_w, bias = True),
+        proj = linear(q_w, c.hidden, bias = True),
+        kv = state([tokens, 2, c.kv_heads, hd]),
+    )
+
+    def forward(s, x, inputs, positions):
+        pages = inputs.kv(s.kv)
+        q, k, v = ops.gather.split_qkv(s.qkv(x), q_w, kv_w)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        return s.proj(o)
+
+    return module(s, forward)
+
+def phi_layer(c):
+    s = struct(
+        ln = layernorm(c.hidden, eps = c.eps),
+        attn = phi_attention(c),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.ln(y)
+        o = s.lora(x, s.attn(x, inputs, positions))
+        m = s.fc2(gelu_tanh(s.fc1(x)))
+        return residual_add(m, residual_add(o, y))
+
+    return module(s, forward)
+
+def pick(m, f):
+    return getattr(m, f) if m != None else None
+
+def read_tower(b, t):
+    """The tower `t` (None where the part is cut) from `model.vision.`."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    weight = lambda w, name: read_weight(b, w, name, part = "vision")
+
+    def ln(m, stem):
+        tensor(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    def biased(m, stem):
+        weight(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    biased(pick(t, "patch_emb"), "model.vision.patch_emb")
+    pos = pick(t, "pos_emb")
+    read_expr(b, pos, "model.vision.pos_emb", lambda: flattened("model.vision.pos_emb", pos.shape), part = "vision")
+    for i, blk in enumerate(t.blocks if t != None else []):
+        bn = lambda leaf: "model.vision.blocks.{}.{}".format(i, leaf)
+        ln(blk.ln1, bn("ln1"))
+        biased(blk.qkv, bn("attn.qkv"))
+        biased(blk.proj, bn("attn.proj"))
+        ln(blk.ln2, bn("ln2"))
+        biased(blk.fc1, bn("mlp.fc1"))
+        biased(blk.fc2, bn("mlp.fc2"))
+    ln(pick(t, "post_ln"), "model.vision.post_ln")
+    biased(pick(t, "proj_fc1"), "model.vision.proj_mlp.fc1")
+    biased(pick(t, "proj_fc2"), "model.vision.proj_mlp.fc2")
+
+def read_hf(b, s):
+    def ln(m, stem):
+        b.read(m.w, stem + ".weight")
+        b.read(m.bias, stem + ".bias")
+
+    def biased(m, stem):
+        read_weight(b, m.w, stem + ".weight")
+        b.read(m.bias, stem + ".bias")
+
+    read_weight(b, s.embed, "model.text.wte")
+    ln(s.post_ln, "model.text.post_ln")
+    biased(s.head, "model.text.lm_head")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.text.blocks.{}.{}".format(l, leaf)
+        ln(w.ln, n("ln"))
+        biased(w.attn.qkv, n("attn.qkv"))
+        biased(w.attn.proj, n("attn.proj"))
+        biased(w.fc1, n("mlp.fc1"))
+        biased(w.fc2, n("mlp.fc2"))
+    read_tower(b, s.tower)
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.text.wte"),
+            extra = read_hf,
+        ),
+    ]
+
+def moondream2(c, layers = None):
+    """The Moondream 2 model of dimensions `c`, `layers` deep (`c.layers` if
+    none), its vision tower the part `vision`."""
+    layers = layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [phi_layer(c) for _ in range(layers)],
+        post_ln = layernorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab, bias = True, group = "head"),
+        tower = vision_tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        towered = s.tower(inputs) if s.tower != None else None
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        positions = inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.post_ln(y), inputs.readout_rows())
+        output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # decoder's projections at the target; the table, the head and the tower
+    # at the compute dtype.
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target), "tower": compute(target)}
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        parts = {"vision": "tower"},
+        media = {"vision": image(c.vision)},
+        precisions = precisions,
+    )

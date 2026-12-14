@@ -1,0 +1,6 @@
+{
+ "source": "vikhyatk/moondream2 tokenizer.json, the added token its end is",
+ "added": {
+  "<|endoftext|>": 50256
+ }
+}
