@@ -25,6 +25,7 @@ pub mod altered;
 pub mod deepseek4;
 pub mod diffusion;
 pub mod encoders;
+pub mod muse;
 pub mod qwen;
 
 /// What the gate found alike: the lanes it compared, whether it read a

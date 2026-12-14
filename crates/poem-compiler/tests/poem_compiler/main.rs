@@ -127,3 +127,4 @@ mod the_wan2_family_serves_every_older_deployment;
 mod the_ltx2_family_serves_every_older_deployment;
 mod the_hunyuan3_image_family_serves_every_older_deployment;
 mod the_muse_spark_family_serves_every_older_deployment;
+mod the_muse_glimmer_family_serves_every_older_deployment;
