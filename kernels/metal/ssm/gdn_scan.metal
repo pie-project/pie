@@ -459,7 +459,7 @@ inline device uchar* gdn_buffered_row(
     device uchar* slab, const device int* pages, int e, uint page_tokens, uint page_bytes,
     uint row_bytes) {
   const uint at = uint(pages[0] + e);
-  return slab + pie_page_at(uint(pages[1 + at / page_tokens]), page_bytes, 1) +
+  return pie_page(slab, uint(pages[1 + at / page_tokens]), page_bytes, 1) +
          size_t(at % page_tokens) * row_bytes;
 }
 

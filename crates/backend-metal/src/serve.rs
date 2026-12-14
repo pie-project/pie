@@ -2398,7 +2398,7 @@ impl PreparedLoad<'_> {
             keepalive,
             pipelines: {
                 let pipelines = Pipelines::new();
-                pipelines.set_pool(pools.delta_table(), pools.page_ids());
+                pipelines.set_pool(pools.part_reach(), pools.page_ids());
                 pipelines
             },
             handles,

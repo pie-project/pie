@@ -614,12 +614,12 @@ pub struct Pools {
     /// Every state row's segment table, one after another, in the tables
     /// run.
     maps: Option<crate::inputs::Region>,
-    /// Each buffer's address less the first's, one ulong a buffer, where
-    /// the range spans more than one: what kernels reach a page in another
-    /// buffer by (`kv_page.h`'s `pie_fc_part_table`). A buffer of its own,
+    /// Each buffer's GPU address, one ulong a buffer, where the range spans
+    /// more than one: what kernels reach a page in a buffer past the second
+    /// through (`kv_page.h`'s `pie_fc_part_table`). A buffer of its own,
     /// outside the pool: fixed for the load, so nothing written into the
     /// pool can move a page.
-    deltas: Option<Buffer>,
+    parts_table: Option<Buffer>,
     /// Where the next of the engine's own tables lies in the tables run
     /// (`Reserved::Tables`), and where the run ends: range byte offsets.
     table_run: (u64, u64),
@@ -801,7 +801,7 @@ impl Pools {
                 ..paging
             },
             maps: None,
-            deltas: None,
+            parts_table: None,
             shape_rows: [rows.kv_rows.clone(), rows.state_rows.clone()],
             // A load without state rows still numbers each lane's seat: one
             // band of one id.
@@ -834,17 +834,17 @@ impl Pools {
             pools.pool.commit_segments(segments)?;
         }
         pools.write_maps(device)?;
-        pools.write_deltas(device)?;
+        pools.write_parts_table(device)?;
         Ok(pools)
     }
 
-    /// Writes the buffers' delta table where the range spans more than one
-    /// and pages a shape (kv list, window lists, rs list) kernels reach
+    /// Writes the buffers' address table where the range spans more than
+    /// one and pages a shape (kv list, window lists, rs list) kernels reach
     /// through it; a state row reaches the buffers through its own map. The
-    /// table is fixed for the load and every buffer-1 page is reached
-    /// through it, so it lies in a buffer of its own, outside the pool: no
-    /// write into the pool's chunks, stray or not, can move a page.
-    fn write_deltas(&mut self, device: &Context) -> Result<()> {
+    /// table is fixed for the load and a page past the second buffer is
+    /// reached through it, so it lies in a buffer of its own, outside the
+    /// pool: no write into the pool's chunks, stray or not, can move a page.
+    fn write_parts_table(&mut self, device: &Context) -> Result<()> {
         let paged = self.layout.list.is_some()
             || self.layout.rs.is_some()
             || (0..MAX_WINDOWS).any(|k| self.layout.window(k).is_some());
@@ -853,21 +853,29 @@ impl Pools {
         }
         let words: Vec<u8> = self
             .pool
-            .deltas()
+            .addresses()
             .iter()
-            .flat_map(|delta| delta.to_le_bytes())
+            .flat_map(|address| address.to_le_bytes())
             .collect();
         let mut table = Buffer::zeroed(device, words.len() as u64)?;
         table.write(0, &words)?;
-        self.deltas = Some(table);
+        self.parts_table = Some(table);
         Ok(())
     }
 
-    /// The device address of the buffers' delta table, where the range
-    /// spans more than one buffer.
+    /// How kernels reach the pool's buffers past the first, where the range
+    /// spans more than one buffer and pages a shape
+    /// ([`crate::device::library::PoolParts`]).
     #[must_use]
-    pub fn delta_table(&self) -> Option<u64> {
-        self.deltas.as_ref().and_then(|table| table.address_at(0))
+    pub fn part_reach(&self) -> Option<crate::device::library::PoolParts> {
+        let table = self.parts_table.as_ref()?.address_at(0)?;
+        let addresses = self.pool.addresses();
+        Some(crate::device::library::PoolParts {
+            table,
+            shift: self.pool.part_shift(),
+            first: addresses[0],
+            second: addresses.get(1).copied().unwrap_or(addresses[0]),
+        })
     }
 
     /// Writes each state row's segment table: the bank is the whole pool,
@@ -1699,12 +1707,12 @@ impl Pools {
     }
 
     /// Every buffer of the range past the first, which kernels reach
-    /// through an address in the first.
+    /// through its own address rather than a binding.
     #[must_use]
     pub fn part_slabs(&self) -> Vec<crate::device::alloc::Slab> {
         (1..self.pool.parts())
             .map(|at| self.pool.part_view(at).slab().clone())
-            .chain(self.deltas.as_ref().map(|table| table.slab().clone()))
+            .chain(self.parts_table.as_ref().map(|table| table.slab().clone()))
             .collect()
     }
 
