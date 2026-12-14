@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod channel_tests;
+
 use crate::rt::Instant;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -2204,28 +2207,29 @@ impl Lane {
                 LaneCommit::CloseInstance { id }
             }
             QueuedItem::CloseChannels { ids } => {
-                let mut valid = Vec::with_capacity(ids.len());
+                let roles = roles_of(engine_idx);
+                let mut device_ids = Vec::with_capacity(ids.len());
                 for id in ids {
                     if !channels.contains(id) {
                         tracing::warn!(
                             channel_id = id.0,
                             "scheduler close_channel failed: channel {id} is unknown or stale"
                         );
+                    } else if channels.engine_registered(id) {
+                        device_ids.push(id);
                     } else {
-                        valid.push(id);
+                        channels.remove(id);
+                        if let Some(roles) = &roles {
+                            roles.lock().unwrap().close_channel(id);
+                        }
                     }
                 }
-                if !valid.is_empty() {
+                if !device_ids.is_empty() {
                     match backend(engine) {
                         Ok(engine) => {
-                            let batch_ok = match engine.close_channels(&valid) {
-                                Ok(()) | Err(engine::Error::Unsupported { .. }) => true,
-                                Err(_) => false,
-                            };
-                            if batch_ok {
-                                let roles = roles_of(engine_idx);
+                            if engine.close_channels(&device_ids).is_ok() {
                                 let mut roles_guard = roles.as_ref().map(|r| r.lock().unwrap());
-                                for id in valid {
+                                for id in device_ids {
                                     channels.remove(id);
                                     if let Some(ref mut r) = roles_guard {
                                         r.close_channel(id);
@@ -2233,11 +2237,11 @@ impl Lane {
                                 }
                             } else {
                                 // Partial failure fallback: close individually so healthy channels still free.
-                                for id in valid {
+                                for id in device_ids {
                                     match Self::close_channel(engine, id) {
                                         Ok(()) => {
                                             channels.remove(id);
-                                            if let Some(roles) = roles_of(engine_idx) {
+                                            if let Some(roles) = &roles {
                                                 roles.lock().unwrap().close_channel(id);
                                             }
                                         }
@@ -2253,7 +2257,7 @@ impl Lane {
                             }
                         }
                         Err(err) => {
-                            for id in valid {
+                            for id in device_ids {
                                 tracing::warn!(
                                     channel_id = id.0,
                                     ?err,

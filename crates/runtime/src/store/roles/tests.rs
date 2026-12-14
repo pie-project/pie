@@ -9,6 +9,7 @@
 //! `Adapter` slots, freed at the last close, parked only once every holder
 //! is, and rebound for each holder where it lands.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ::engine::chunk::{
@@ -153,6 +154,7 @@ fn held(pool: &Shared) -> u64 {
 /// is bound with and rebound to.
 #[derive(Default)]
 pub(crate) struct FakeEngine {
+    pub(crate) close_only: Option<(ChannelId, Arc<AtomicBool>)>,
     next: u64,
     pub(crate) bindings: Vec<InstanceBinding>,
     registrations: Vec<ChannelRegistration>,
@@ -407,6 +409,12 @@ impl ::engine::Channels for FakeEngine {
     }
 
     fn close(&mut self, id: ChannelId) -> ::engine::Result<()> {
+        if let Some((device, released)) = &self.close_only {
+            if id != *device {
+                return Err(::engine::Error::unsupported(self.kind(), "close_channel"));
+            }
+            released.store(true, Ordering::Relaxed);
+        }
         if self.bound_on(id) {
             self.closing.push(id);
         } else {
