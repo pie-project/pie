@@ -169,8 +169,10 @@ fn a_cut_banks_routed_rows_read_each_piece_where_its_table_says() {
     let (experts, tokens, top_k, k) = (6u32, 40u32, 2u32, 128u32);
     // (columns, rows a piece, batched); on a GPU with tensor ops the tensor-op
     // tile takes the widest of 128, 64 or 32 columns that tiles the columns,
-    // and a tile across a piece's edge (96-row pieces under 128- and 64-wide
-    // tiles, as Qwen3-30B-A3B's 224-row gate-up pieces) lands 32 at a time.
+    // and a tile across a piece's edge (as Qwen3-30B-A3B's 224-row gate-up
+    // pieces) lands as tiles inside one piece each: the edge's two sides
+    // (160- and 224-row pieces, an edge 32, 64 or 96 into a 128-wide tile),
+    // else 32 at a time (96-row pieces).
     let cases = [
         (96u32, 64u32, true),
         (96, 32, true),
@@ -180,6 +182,8 @@ fn a_cut_banks_routed_rows_read_each_piece_where_its_table_says() {
         (224, 96, true),
         (256, 96, true),
         (192, 96, true),
+        (384, 160, true),
+        (384, 224, true),
     ];
     for (tuning, (n, piece_rows, batches)) in tunings
         .iter()

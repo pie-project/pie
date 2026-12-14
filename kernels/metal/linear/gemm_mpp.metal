@@ -207,8 +207,8 @@ inline void dense_mpp_routed_tile(const device bfloat *w, const device bfloat *a
   converted.store(destination.template slice<N, M>(0, 0));
 }
 
-// A column tile across a cut piece's edge lands as 32-wide tiles, each inside one piece
-// (pieces hold whole 32s).
+// A column tile across a cut piece's edge lands as tiles each inside one piece (pieces hold
+// whole 32s): the edge's two sides where it is the tile's one edge, else 32 columns at a time.
 template <int M, int N, int S>
 [[kernel]] void dense_gemm_mpp_routed(const device bfloat *w [[buffer(0)]],
                                       const device bfloat *act [[buffer(1)]],
@@ -224,9 +224,25 @@ template <int M, int N, int S>
   const uint row = position.y * M, column = position.x * N;
   if (N > 32 && pieces > 0 &&
       column / uint(piece_rows) != (column + N - 1) / uint(piece_rows)) {
-    for (uint at = 0; at < uint(N); at += 32)
-      dense_mpp_routed_tile<M, 32, S>(w, act, y, K, columns, codes_at, pieces, piece_rows,
-                                      uint(e), row, column + at);
+#define PIE_ROUTED_PART(n, at)                                                                     \
+  dense_mpp_routed_tile<M, n, S>(w, act, y, K, columns, codes_at, pieces, piece_rows, uint(e),    \
+                                 row, column + (at))
+    // One edge inside a 128-wide tile (pieces of 128 rows or more): its two sides, each whole.
+    const uint edge = uint(piece_rows) - column % uint(piece_rows);
+    if (N == 128 && piece_rows >= 128 && edge == 32) {
+      PIE_ROUTED_PART(32, 0);
+      PIE_ROUTED_PART(96, 32);
+    } else if (N == 128 && piece_rows >= 128 && edge == 64) {
+      PIE_ROUTED_PART(64, 0);
+      PIE_ROUTED_PART(64, 64);
+    } else if (N == 128 && piece_rows >= 128 && edge == 96) {
+      PIE_ROUTED_PART(96, 0);
+      PIE_ROUTED_PART(32, 96);
+    } else {
+      for (uint at = 0; at < uint(N); at += 32)
+        PIE_ROUTED_PART(32, at);
+    }
+#undef PIE_ROUTED_PART
     return;
   }
   dense_mpp_routed_tile<M, N, S>(w, act, y, K, columns, codes_at, pieces, piece_rows, uint(e),
