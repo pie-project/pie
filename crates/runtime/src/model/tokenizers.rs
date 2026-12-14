@@ -54,6 +54,12 @@ pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Resu
                     return Tokenizer::from_spec_file(spec, &path);
                 }
             }
+            Candidate::VocabMerges { vocab, merges } => {
+                let (vocab, merges) = (dir.join(vocab), dir.join(merges));
+                if vocab.is_file() && merges.is_file() {
+                    return Tokenizer::from_spec_pair(spec, &vocab, &merges);
+                }
+            }
             Candidate::GgufMetadata => {
                 let Some(gguf) = gguf_of(weights)? else {
                     continue;
