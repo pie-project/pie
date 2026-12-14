@@ -1,0 +1,22 @@
+# LFM3 1.7B as a miniature: its first five layers (conv, conv, full,
+# conv, sliding), read from the whole model's checkpoint.
+
+load("./lib/lfm3.poem", "lfm3")
+
+SIZE = struct(
+    layers = 24,
+    vocab = 128000,
+    hidden = 2048,
+    q_heads = 16,
+    kv_heads = 4,
+    head_dim = 128,
+    inter = 7680,
+    conv_width = 7,
+    window = 256,
+    theta_full = 1000000.0,
+    full_rotary_dim = 64,
+    theta_sliding = 10000.0,
+    norm_eps = 1e-5,
+)
+
+MODEL = lfm3(SIZE, layers = 5)
