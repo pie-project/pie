@@ -69,8 +69,11 @@ NATIVE = 32768
 TAPS = [1, 17, 32]
 
 # The dtypes a release keeps its projections at, its tables and the MTP
-# head's projections at the compute dtype beside them.
-RELEASED = [dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4]
+# head's projections at the compute dtype beside them: Qwen's block FP8,
+# compressed-tensors' per-channel FP8, ModelOpt's NVFP4. A target is a
+# stored dtype (the `act` knob quantizes activations apart), so these are
+# the dtypes, not the older deployments' `…a8` precisions.
+RELEASED = [dtype.e4m3tile128, dtype.e4m3g128, dtype.nvfp4]
 
 def decoder_layer(c):
     s = struct(
