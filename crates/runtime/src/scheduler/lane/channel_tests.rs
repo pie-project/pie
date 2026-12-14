@@ -9,7 +9,7 @@ fn mixed_close_batch_releases_device_channel() {
     let (host, device) = (ChannelId(1), ChannelId(2));
     let released = Arc::new(AtomicBool::new(false));
     let mut backend = FakeEngine::default();
-    backend.close_only = Some((device, Arc::clone(&released)));
+    backend.close_refuses_all_but = Some((device, Arc::clone(&released)));
     let mut engine = Some(crate::engine::backend::wrap_test_engine(backend));
     let mut channels = ChannelJoin::new();
     let engine_id = usize::MAX;
