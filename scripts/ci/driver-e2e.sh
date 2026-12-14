@@ -23,6 +23,7 @@
 #   PIE_E2E_INSTALL="name=file.wasm ..." ... # also install programs (system) under names
 #   PIE_E2E_SUITE=0 ...                      # skip the compat API suite
 #   PIE_E2E_RELEASE=1 ...                    # the daemons built --release (for timing)
+#   PIE_E2E_DIAG="nan-check,..." ...         # the engine's diagnostics words ([engine] diagnostics)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 driver="${PIE_DRIVER:-chatml}"
@@ -91,6 +92,7 @@ inferlets_dir = "$work/inferlets"
 [engine]
 type = "cuda"
 device = ["cuda:0"]
+${PIE_E2E_DIAG:+diagnostics = \"$PIE_E2E_DIAG\"}
 [sandbox]
 allow_fs = false
 allow_network = true
