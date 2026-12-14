@@ -543,33 +543,18 @@ impl VmTracker {
         if pin_ops.is_empty() || !engine.supports_vm_memory() {
             return Ok(());
         }
-        let n_pin: u64 = pin_ops
-            .iter()
-            .map(|op| match op {
-                ShardMutation::PinPages { pages, .. } => pages.len() as u64,
-                _ => 0,
-            })
-            .sum();
-        let pinned_by_kind: Vec<(PageKind, Vec<u32>)> = pin_ops
-            .iter()
-            .filter_map(|op| match op {
+        for op in pin_ops {
+            let pinned = match &op {
                 ShardMutation::PinPages { kind, pages } => Some((*kind, pages.clone())),
                 _ => None,
-            })
-            .collect();
-        engine.apply_vm_batch(pin_ops)?;
-        {
-            let mut s = self.state.lock().unwrap();
-            s.pin_ops += n_pin;
-            for (kind, pages) in pinned_by_kind {
+            };
+            engine.apply_vm_batch(vec![op])?;
+            // A later kind may fail. Record this success so release can undo it.
+            if let Some((kind, pages)) = pinned {
+                let mut s = self.state.lock().unwrap();
+                s.pin_ops += pages.len() as u64;
                 self.remove_idle(&mut s, kind, &pages);
             }
-            tracing::debug!(
-                target: "runtime::store::vm",
-                pinned = n_pin,
-                pin_pages = s.pin_ops,
-                "vm_memory pin_vm applied"
-            );
         }
         Ok(())
     }
@@ -578,11 +563,8 @@ impl VmTracker {
         if pages.is_empty() {
             return;
         }
-        let handler = {
-            let mut s = self.state.lock().unwrap();
-            self.remove_idle(&mut s, kind, &pages);
-            s.eviction_handler.clone()
-        };
+        // A lookup can race invalidation, so only the final release clears the pin requirement.
+        let handler = self.state.lock().unwrap().eviction_handler.clone();
         if let Some(cb) = handler {
             cb(kind, &pages);
         }

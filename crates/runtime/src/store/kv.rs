@@ -2919,6 +2919,41 @@ impl KvStore {
         ))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn snapshot_scope(&self, tenant: &str, holder: ProcessId) -> SetScope {
+        use crate::policy::share::{Asker, SessionId, ShareAs, ShareScope, TenantId, domain_now};
+        let ask = ShareAs::Scope(
+            ShareScope::Tenant,
+            Asker {
+                tenant: TenantId(tenant.into()),
+                session: SessionId::Process(holder),
+            },
+        );
+        SetScope {
+            domain: domain_now(&self.domain, &ask),
+            share: Some(ask),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn snapshot_keys(
+        &self,
+        tenant: &str,
+        holder: ProcessId,
+        log: &[u32],
+    ) -> Vec<Hash256> {
+        let scope = self.snapshot_scope(tenant, holder);
+        Self::fresh_page_keys(
+            &hash::chain_slots(&scope.domain, None, 0, log),
+            self.page_size,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn share_snapshot(&mut self, ws: WorkingSetId, tenant: &str, holder: ProcessId) {
+        self.scopes.insert(ws, self.snapshot_scope(tenant, holder));
+    }
+
     /// A working set of its own on `backings` (host slots a snapshot was
     /// written into, or device pages its shards wrote), for `holder` of
     /// `tenant`. Rows keyed under the tenant's scope stay so: the set shares
@@ -2932,30 +2967,19 @@ impl KvStore {
         tenant: &str,
         holder: ProcessId,
     ) -> Result<WorkingSetId, KvStoreError> {
-        use crate::policy::share::{Asker, SessionId, ShareAs, ShareScope, TenantId, domain_now};
-        let ask = ShareAs::Scope(
-            ShareScope::Tenant,
-            Asker {
-                tenant: TenantId(tenant.into()),
-                session: SessionId::Process(holder),
-            },
-        );
-        let domain = domain_now(&self.domain, &ask);
+        let scope = self.snapshot_scope(tenant, holder);
         // Its first row's hash says the scope it was keyed under.
         let tenants = set.logged.first().is_some_and(|&token| {
             let first = set.pages.first().and_then(|page| page.token_hashes.first());
-            first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
+            first
+                == Some(&Some(
+                    hash::chain_slots(&scope.domain, None, 0, &[token])[0],
+                ))
         });
         let ws = self.table.imported(set, backings, tenants)?;
         self.refresh_flat(ws);
         if tenants {
-            self.scopes.insert(
-                ws,
-                SetScope {
-                    domain,
-                    share: Some(ask),
-                },
-            );
+            self.scopes.insert(ws, scope);
         } else {
             self.private_scope(ws);
         }
@@ -3399,6 +3423,34 @@ impl KvStore {
 
     pub fn set_owner(&mut self, ws: WorkingSetId, owner: ProcessId) -> Result<(), KvStoreError> {
         Ok(self.table.set_owner(ws, owner)?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn attach_snapshot(
+        &mut self,
+        keys: &[Hash256],
+        log: &[u32],
+    ) -> Option<(WorkingSetId, Vec<::engine::wire::ShardMutation>)> {
+        let run = self.cached_run(keys);
+        let count = keys.len() as u64;
+        if run.len() != keys.len() {
+            return None;
+        }
+        let pages: Vec<_> = run
+            .iter()
+            .map(|at| match self.table.backing_at(at).ok()? {
+                KvPageBacking::Resident(id) if self.pool.credit_ref(id).is_some() => Some(id),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let ws = self.create_working_set();
+        if self.attach_run(ws, &run, count) != Ok(count) {
+            self.release_working_set(ws, self.current_epoch());
+            return None;
+        }
+        self.freeze(ws, log.len() as u64).expect("attached set");
+        self.log_rows(ws, 0, log).expect("attached set");
+        Some((ws, self.pool.vm_repin_or_ops(&pages)))
     }
 
     /// Maps in only when the pages `ws` holds are the run's first. What is

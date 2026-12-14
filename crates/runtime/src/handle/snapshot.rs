@@ -206,7 +206,7 @@ struct SavedCursor {
     spans: Vec<(u32, u32, u32)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedState {
     state_size: u64,
@@ -1364,6 +1364,72 @@ async fn load_on_shards(
         .ok_or_else(|| HandleError::invalid("its shards' digests are not digests"))?;
     let count = manifest.pages.len();
     let geom = manifest.state.as_ref().map(state_geometry).transpose()?;
+    let d = dir.to_path_buf();
+    let hashes = blocking(move || {
+        let hashes = std::fs::read(d.join(TOKENS))?;
+        token_hashes(&hashes, count)
+            .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))
+    })
+    .await;
+    let keys = manifest.state.as_ref().and_then(|saved| {
+        let hashes = hashes.as_ref().ok()?;
+        let end = manifest.folded;
+        if !saved.folded
+            || u64::from(saved.frozen) != end
+            || manifest.tokens != end
+            || manifest.page_len != count as u64
+            || manifest.prompt_pages != manifest.page_len
+            || manifest.logged.len() as u64 != end
+            || manifest.page_len * u64::from(manifest.page_tokens) != end
+        {
+            return None;
+        }
+        let keys = store_registry::with_kv_lock(&stores.kv, "snapshot-keys", |kv| {
+            kv.snapshot_keys(tenant, holder, &manifest.logged)
+        });
+        hashes
+            .iter()
+            .map(|page| crate::store::kv::hash::page_hash(page))
+            .eq(keys.iter().copied())
+            .then_some(keys)
+    });
+    let resident = async {
+        let keys = keys.as_ref()?;
+        let key = keys.last()?;
+        let (geom, saved) = geom.zip(manifest.state.as_ref())?;
+        let (id, adopted, state) = {
+            let mut store = stores.rs.lock().unwrap();
+            let id = store.create_working_set(geom);
+            (
+                id,
+                store.adopt_checkpoint_checked(id, key),
+                store.export(id),
+            )
+        };
+        let rs = RsWorkingSet::new(0, engine, id, geom);
+        let (true, mut pins) = adopted.ok()? else {
+            return None;
+        };
+        if saved_state(&rs, &state.ok()?, saved.bytes) != *saved {
+            return None;
+        }
+        let (id, kv_pins) = store_registry::with_kv_lock(&stores.kv, "snapshot-resident", |kv| {
+            kv.attach_snapshot(keys, &manifest.logged)
+        })?;
+        let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
+        pins.extend(kv_pins);
+        if !pins.is_empty() {
+            scheduler::pin_vm(engine, pins).await.ok()?;
+        }
+        store_registry::with_kv_lock(&stores.kv, "snapshot-resident", |kv| {
+            kv.share_snapshot(id, tenant, holder);
+        });
+        Some((kv, rs))
+    };
+    if let Some((kv, rs)) = resident.await {
+        tracing::debug!(tokens = manifest.tokens, "snapshot: reused resident prefix");
+        return Ok(Held::park(holder, kv, Some(rs), restored(manifest.cursor)));
+    }
     let pages = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
         kv.reserve_device_pages(count)
     })
@@ -1416,13 +1482,6 @@ async fn load_on_shards(
         None => None,
     };
     let shards = space(&tenant_dir(&store()?.0, tenant));
-    let (d, n) = (dir.to_path_buf(), count);
-    let hashes = blocking(move || {
-        let hashes = std::fs::read(d.join(TOKENS))?;
-        token_hashes(&hashes, n)
-            .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))
-    })
-    .await;
     let written = match hashes {
         Ok(hashes) => scheduler::load_slots(engine, shards, shares.id.clone(), units, digests)
             .await
@@ -1474,6 +1533,12 @@ async fn load_on_shards(
         kv.import(exported, backings, tenant, holder)
     })
     .map_err(|error| failed("taking the pages in", error))?;
+    if let (Some(key), Some(rs)) = (keys.as_ref().and_then(|keys| keys.last()), &rs) {
+        let mut store = stores.rs.lock().unwrap();
+        if !store.has_checkpoint(key) && store.checkpoint_room() {
+            let _ = store.checkpoint(rs.id, *key, Some(holder));
+        }
+    }
     let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
     Ok(Held::park(holder, kv, rs, restored(cursor)))
 }
