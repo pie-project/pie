@@ -14,6 +14,7 @@ mod depth_anything2;
 mod dino2;
 mod dino3;
 mod siglip2;
+mod vggt;
 mod vit;
 mod vjepa2;
 
