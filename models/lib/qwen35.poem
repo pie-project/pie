@@ -5,18 +5,22 @@
 # no dtype: the deployment's precisions hold them. Its kv rows are kept at the
 # deployment's kv dtype.
 #
-# Served so far: the dense trunk (gated attention every `attn_every` layers,
-# gated-delta recurrences between), self-drafting where it ends in an
-# attention, the vision tower (the part `vision`, where `c.vision` states
-# one), and the MTP or EAGLE draft head (the parts `mtp` and `eagle`, served
-# one at most, where `c.drafters` names them), read from Hugging Face or MLX
-# safetensors.
+# Served so far: the trunk (gated attention every `attn_every` layers,
+# gated-delta recurrences between, each followed by a dense MLP or, where
+# `c.routed`, routed experts beside a shared one), self-drafting where a
+# dense one ends in an attention, the vision tower (the part `vision`, where
+# `c.vision` states one), and the MTP or EAGLE draft head (the parts `mtp`
+# and `eagle`, served one at most, where `c.drafters` names them), read from
+# Hugging Face, MLX or ModelOpt safetensors. A deployment quantizes the
+# activations of the groups `proj` (the attentions' and recurrences'
+# projections) and `experts` (the routed banks) by its `act` knob.
 
 load("./attn.poem", "attend")
-load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
+load("./checkpoints.poem", "read_bank", "read_expr", "read_tensor", "read_weight")
+load("./codec.poem", "fused", "kept")
 load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./mlp.poem", "gelu_tanh")
-load("./nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./norm.poem", "rmsnorm_gated")
 load("./peft.poem", "residual_lora")
 load("./reads.poem", "flattened", "squeezed")
@@ -156,10 +160,10 @@ def gated_attn(c, kv):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd),
-        k_proj = linear(c.hidden, c.kv_heads * hd),
-        v_proj = linear(c.hidden, c.kv_heads * hd),
-        o_proj = linear(c.q_heads * hd, c.hidden),
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
@@ -191,15 +195,15 @@ def gdn(c, conv_state, delta_state):
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
     s = struct(
-        in_qkv = linear(c.hidden, qkv),
-        in_z = linear(c.hidden, v_w),
+        in_qkv = linear(c.hidden, qkv, group = "proj"),
+        in_z = linear(c.hidden, v_w, group = "proj"),
         in_b = linear(c.hidden, c.v_heads),
         in_a = linear(c.hidden, c.v_heads),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
         norm = weight([c.v_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden),
+        out_proj = linear(v_w, c.hidden, group = "proj"),
         conv_state = conv_state,
         delta_state = delta_state,
     )
@@ -232,7 +236,16 @@ def decoder_layer(l, c):
         ),
         mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = swiglu(c.hidden, c.inter),
+        mlp = moe(
+            c.hidden,
+            c.inter,
+            c.experts,
+            min(c.top_k, c.experts),
+            None,
+            shared = swiglu(c.hidden, c.shared_inter),
+            shared_gate = True,
+            group = "experts",
+        ) if routed(c) else swiglu(c.hidden, c.inter),
         lora = residual_lora(c.hidden),
     )
 
@@ -244,6 +257,10 @@ def decoder_layer(l, c):
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
+
+def routed(c):
+    """Whether `c`'s MLPs are routed experts beside a shared one."""
+    return getattr(c, "routed", False)
 
 def mtp_drafter(c, kv):
     """Single-step MTP draft head over trunk hidden states and logits: the
@@ -403,6 +420,29 @@ def read_drafts(b, s, hidden):
     if probing or (d != None and d.pre_fc == None):
         read_head(b, d, "eagle", "aux", False, hidden)
 
+def read_routed(b, f, n, is_mlx):
+    """Routed experts and their shared one: MLX's stacked banks, a release's
+    own encoding expert by expert (NVFP4, FP8), or Transformers' fused
+    banks."""
+    b.read(f.router, n("mlp.gate.weight"))
+    if is_mlx:
+        b.read(f.gate, n("mlp.switch_mlp.gate_proj.weight"))
+        b.read(f.up, n("mlp.switch_mlp.up_proj.weight"))
+        b.read(f.down, n("mlp.switch_mlp.down_proj.weight"))
+    elif kept(f.gate):
+        e = lambda i, leg: n("mlp.experts.{}.{}.weight".format(i, leg))
+        count = f.gate.shape[0]
+        read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
+        read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
+        read_bank(b, f.down, [[e(i, "down_proj")] for i in range(count)])
+    else:
+        fused(b, [f.gate, f.up], n("mlp.experts.gate_up_proj"), axis = 1)
+        b.read(f.down, n("mlp.experts.down_proj"))
+    read_weight(b, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"), quantized = "read")
+    read_weight(b, f.shared.up, n("mlp.shared_expert.up_proj.weight"), quantized = "read")
+    read_weight(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
+    b.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
+
 def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
     norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
     b.read(s.embed, trunk + "embed_tokens.weight")
@@ -417,9 +457,12 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
             read_attn(b, w.attn, n, norm)
         else:
             read_gdn(b, w.gdn, n)
-        b.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-        b.read(w.mlp.up, n("mlp.up_proj.weight"))
-        b.read(w.mlp.down, n("mlp.down_proj.weight"))
+        if hasattr(w.mlp, "router"):
+            read_routed(b, w.mlp, n, is_mlx)
+        else:
+            b.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+            b.read(w.mlp.up, n("mlp.up_proj.weight"))
+            b.read(w.mlp.down, n("mlp.down_proj.weight"))
     # A format with a tower reads it as the part `vision`; one without
     # (text-only) serves without it.
     if tower != None and hasattr(s, "tower"):
@@ -454,7 +497,9 @@ def qwen35(c, layers = None):
     none: a miniature reads its checkpoint's first layers); with a vision
     tower where `c.vision` states one."""
     layers = layers or c.layers
-    ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
+    # A dense model ending in an attention drafts by itself; a routed one
+    # does not.
+    ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1 and not routed(c)
     sees = getattr(c, "vision", None) != None
     drafters = [d for d in getattr(c, "drafters", []) if d in ["mtp", "eagle"]]
     fields = dict(

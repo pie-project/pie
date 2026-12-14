@@ -26,6 +26,7 @@ const QWEN35_TINY: Qwen35 = Qwen35 {
     vision: None,
     mtp: false,
     eagle: false,
+    routed: None,
 };
 
 #[test]
@@ -106,6 +107,7 @@ const QWEN35_D0P8B: Qwen35 = Qwen35 {
     vision: Some((12, 768, 3072)),
     mtp: false,
     eagle: false,
+    routed: None,
 };
 
 #[test]
