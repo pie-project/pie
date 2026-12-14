@@ -12,6 +12,7 @@ use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::Stores;
 use crate::store::rs::{RsGeometry, RsUnits, RsWorkingSetId};
 
+use super::Acquired;
 use super::grant::Demand;
 use super::pool::{ChunkStats, PoolPort, RegistryPool};
 use super::{PlannerError, ProcessId, ResidencyPlanner};
@@ -57,6 +58,73 @@ fn one_slot() -> Demand {
             slots: 1,
             ..RsUnits::default()
         },
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn allocations_wait_for_the_vm_target_to_rise() {
+    use crate::store::{registry, shared, vm::VmTracker};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let state = Demand {
+        rs: RsUnits::of(3, 0),
+        ..Demand::default()
+    };
+    let kv = Demand {
+        kv_pages: 32,
+        ..Demand::default()
+    };
+    for (low_chunks, demand) in [(3, state), (1, kv)] {
+        let mut facts = shared::tests::facts();
+        facts.act_chunks = vec![(16, facts.segment_chunks)];
+        if demand == state {
+            // Without a KV list, the combined page check cannot mask the record limit.
+            facts
+                .shapes
+                .retain(|shape| !matches!(shape.kind, ::engine::chunk::SlotKind::List { .. }));
+        }
+        let mut pool = shared::SharedPool::new(&facts, 256).unwrap();
+        pool.committed(u32::MAX);
+        let chunk = pool.list().map_or(1, |list| list.slots_per_chunk);
+        let engine = registry::EngineStores {
+            shared: Some(Arc::new(std::sync::Mutex::new(pool))),
+            ..Default::default()
+        };
+        let model = registry::register_model_with_chunks(16, &[engine]);
+        let stores = registry::get(model, 0);
+        let vm = Arc::new(VmTracker::default());
+        stores.kv.lock().attach_vm_tracker(vm.clone());
+        stores.rs.lock().unwrap().attach_vm_tracker(vm.clone());
+        let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+            model, 0, false,
+        ))));
+        let (pid, _residency) = process(&planner, model, &[written(&stores)]);
+        planner.note_admitted(pid);
+        drop(planner.grant_now(pid, one_slot()).unwrap());
+
+        let target = |chunks| {
+            vm.on_capacity(::engine::CapacityUpdate {
+                target_capacity_pages: chunks * chunk,
+                ..Default::default()
+            })
+        };
+        target(low_chunks);
+        let mut request = std::pin::pin!(planner.acquire(pid, pid, demand));
+        let early = request.as_mut().now_or_never();
+        assert!(
+            early.is_none(),
+            "{demand:?} must wait: {:?}",
+            early.and_then(Result::err)
+        );
+        target(8);
+        planner.pages_freed();
+        let Some(Ok(Acquired::Granted(grant))) = request.now_or_never() else {
+            panic!("the raised target should grant {demand:?}");
+        };
+        assert_eq!(
+            (grant.remaining_kv(), grant.remaining_rs()),
+            (demand.kv_pages as usize, demand.rs)
+        );
     }
 }
 

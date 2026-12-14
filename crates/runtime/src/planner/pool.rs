@@ -700,6 +700,13 @@ pub trait PoolPort: Send + Sync + 'static {
     fn device_stats(&self) -> (u32, u32) {
         self.chunk_stats().pages
     }
+    /// The live KV limit, including any activation span already lent to state.
+    fn device_page_capacity(&self) -> u32 {
+        self.device_stats().1
+    }
+    fn device_page_ceiling(&self) -> u32 {
+        self.device_stats().1
+    }
     /// Device pages handed out. A target below the pool is room the target
     /// can rise into, so this is not `device_stats`' complement there.
     fn device_out(&self) -> u32 {
@@ -710,6 +717,9 @@ pub trait PoolPort: Send + Sync + 'static {
     fn disk_stats(&self) -> (u32, u32);
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.chunk_stats().rs
+    }
+    fn rs_ceiling(&self) -> RsUnits {
+        self.rs_stats().1
     }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits);
     /// Drops idle cache for what a waiter is `short` of, and no more,
@@ -1363,6 +1373,14 @@ impl PoolPort for RegistryPool {
         (free, total)
     }
 
+    fn device_page_capacity(&self) -> u32 {
+        self.with_kv_tagged("planner-device-capacity", |kv| kv.capacity_pages())
+    }
+
+    fn device_page_ceiling(&self) -> u32 {
+        self.with_kv_tagged("planner-device-ceiling", |kv| kv.device_page_ceiling())
+    }
+
     fn room(&self) -> Option<crate::store::shared::PoolRoom> {
         let stores = crate::store::registry::try_get(self.model, self.engine)?;
         let room = stores.shared.as_ref()?.lock().unwrap().room();
@@ -1399,6 +1417,9 @@ impl PoolPort for RegistryPool {
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
+    }
+    fn rs_ceiling(&self) -> RsUnits {
+        self.with_rs(|rs| rs.capacity_most())
     }
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {

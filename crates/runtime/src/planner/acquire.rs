@@ -108,15 +108,19 @@ impl ResidencyPlanner {
     /// ([`PlannerError::PastDevice`]). `None` for every unit that fits
     /// alone, however short the pool is now.
     pub fn past_device(&self, alone: Demand) -> Option<PlannerError> {
-        let total = self.device_pages_most();
-        let need = alone
-            .kv_pages
-            .saturating_add(self.port.rs_as_pages(alone.rs));
+        let total = self.port.device_page_ceiling();
+        let need = self.device_pages_for(alone);
         (need > total).then_some(PlannerError::PastDevice {
             need,
             total,
             runs: None,
         })
+    }
+
+    pub(super) fn device_pages_for(&self, demand: Demand) -> u32 {
+        demand
+            .kv_pages
+            .saturating_add(self.port.rs_as_pages(demand.rs))
     }
 
     pub async fn acquire(
@@ -141,7 +145,7 @@ impl ResidencyPlanner {
         // A need past the device alone is no admission's: it is refused
         // as never fitting ([`PlannerError::Impossible`],
         // [`PlannerError::PastPool`]) by the ask itself.
-        if newcomer && demand.kv_pages > 0 && demand.kv_pages <= self.device_pages_most() {
+        if newcomer && demand.kv_pages > 0 && demand.kv_pages <= self.port.device_page_ceiling() {
             let (device, host, disk) = (
                 self.port.device_stats(),
                 self.port.host_stats(),
@@ -205,13 +209,13 @@ impl ResidencyPlanner {
         if let Some(grant) = self.grant_now(pid, demand) {
             return Ok(Acquired::Granted(grant));
         }
-        let (_, kv_total) = self.port.device_stats();
+        let kv_total = self.port.device_page_ceiling();
         // The finisher grows on the device alone: an end past the device
         // never finishes, and is refused by name at its first ask, the
         // bound named (the declared context: a process states no end).
         if !rise
             && let Some(end) = self.port.context_pages()
-            && end > self.device_pages_most()
+            && end > kv_total
             && let Some(room) = self.port.room()
         {
             return Err(PlannerError::EndPastDevice { end, room });
@@ -231,9 +235,8 @@ impl ResidencyPlanner {
         // On a shared pool the ask's state takes chunks its kv would: kv and
         // state together past the pool never fit, whatever the process holds
         // (an empty-handed ask is caught here, not by a wedge's verdict).
-        let state_pages = self.port.rs_as_pages(demand.rs);
-        if !rise && state_pages > 0 && demand.kv_pages.saturating_add(state_pages) > kv_total {
-            let need = demand.kv_pages.saturating_add(state_pages);
+        let need = self.device_pages_for(demand);
+        if !rise && need > kv_total {
             if let Some(room) = self.port.room() {
                 return Err(PlannerError::PastPool { need, room });
             }
@@ -243,7 +246,8 @@ impl ResidencyPlanner {
             });
         }
         if !demand.rs.is_zero() {
-            let (rs_free, rs_total) = self.port.rs_stats();
+            let (rs_free, _) = self.port.rs_stats();
+            let rs_total = self.port.rs_ceiling();
             if !rs_total.covers(demand.rs) {
                 let (need, total) = if demand.rs.slots > rs_total.slots {
                     (demand.rs.slots, rs_total.slots)
@@ -680,7 +684,7 @@ impl ResidencyPlanner {
             .chunks_as_pages(run.max(1).saturating_mul(pieces).saturating_add(singles));
         // Runs past the whole device pool never stand: refused by name, at
         // once. Any other bind waits for its runs, however long.
-        let total = self.device_pages_most();
+        let total = self.port.device_page_ceiling();
         if pages > total {
             return Err(PlannerError::PastDevice {
                 need: pages,

@@ -362,7 +362,8 @@ impl ResidencyPlanner {
         }) else {
             return;
         };
-        let (free, total) = self.port.rs_stats();
+        let free = self.port.rs_stats().0;
+        let total = self.port.rs_ceiling();
         if free.covers(need) {
             self.poke();
             return;
@@ -443,7 +444,7 @@ impl ResidencyPlanner {
         if self.serve_from_hoard() {
             return;
         }
-        let (free, total) = self.port.device_stats();
+        let free = self.port.device_stats().0;
         if self.with_inner(|inner| inner.kill_in_flight()) {
             return;
         }
@@ -479,16 +480,39 @@ impl ResidencyPlanner {
         // never failed for another's room (seed 3243: a decoder's one-page
         // ask failed for a head behind a full disk, the pool able to serve
         // both in turn).
-        let victim_fits_alone = self.with_inner(|inner| {
-            inner
-                .queue
-                .get(&victim_key)
-                .map(|victim| victim.kv_need() <= total)
-        });
-        if cause != StarveCause::SoleHolder && victim_fits_alone == Some(true) {
+        let Some((pid, mut demand)) = self.with_inner(|inner| {
+            let victim = inner.queue.get(&victim_key)?;
+            Some((
+                victim.pid,
+                super::Demand {
+                    kv_pages: victim.kv_need(),
+                    rs: victim.rs_need(),
+                },
+            ))
+        }) else {
             return;
+        };
+        if cause == StarveCause::SoleHolder {
+            let (model, engine) = self.port.locus();
+            demand.kv_pages = demand
+                .kv_pages
+                .saturating_add(held_page_count(pid, model, engine));
+            demand.rs = demand.rs.add(held_rs_units(pid, model, engine));
         }
         let (rs_free, rs_total) = self.port.rs_stats();
+        let rs_ceiling = self.port.rs_ceiling();
+        let total = self.port.device_page_ceiling();
+        let needed_pages = self.device_pages_for(demand);
+        let past_pages = needed_pages > total;
+        // A later target or rung change can unblock even a sole holder.
+        if !past_pages
+            && rs_ceiling.covers(demand.rs)
+            && (cause != StarveCause::SoleHolder
+                || self.port.device_page_capacity() < total
+                || (!demand.rs.is_zero() && !rs_total.covers(rs_ceiling)))
+        {
+            return;
+        }
         let notify = self.with_inner(|inner| {
             let (_, head) = inner.unmet_head()?;
             // A head the pools already cover is served next, so a kill would
@@ -513,12 +537,17 @@ impl ResidencyPlanner {
             if outcome.is_some() {
                 return None;
             }
-            // A shared pool routes a state shortfall as kv pages to park: an
-            // ask whose pages stand free lacked the state, and says so.
-            let state = (cause == StarveCause::NoRsSlots || !rs_free.covers(demand.rs))
-                .then_some((demand.rs, rs_free, rs_total));
+            // Report the combined page ceiling if it was exceeded. Otherwise
+            // show the state ceiling when state was short.
+            let state = (!past_pages
+                && (cause == StarveCause::NoRsSlots || !rs_free.covers(demand.rs)))
+            .then_some((demand.rs, rs_free, rs_ceiling));
             *outcome = Some(Err(PlannerError::Starved {
-                need: demand.kv_pages,
+                need: if past_pages {
+                    needed_pages
+                } else {
+                    demand.kv_pages
+                },
                 free,
                 total,
                 cause,
@@ -643,7 +672,7 @@ impl ResidencyPlanner {
         }
         let (model, engine) = self.port.locus();
         let held = held_page_count(head_pid, model, engine);
-        let (_, total) = self.port.device_stats();
+        let total = self.port.device_page_ceiling();
         let notify = self.with_inner(|inner| {
             let waiter = inner.queue.get_mut(&head_key)?;
             let WaitKind::Allocation {

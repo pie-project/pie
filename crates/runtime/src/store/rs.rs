@@ -2516,10 +2516,18 @@ impl RsStore {
     }
 
     pub fn capacity(&self) -> RsUnits {
-        let wbuf = self.wpages.capacity();
+        self.device_capacity(ShapePool::capacity)
+    }
+
+    pub(crate) fn capacity_most(&self) -> RsUnits {
+        self.device_capacity(ShapePool::capacity_most)
+    }
+
+    fn device_capacity(&self, count: impl Fn(&ShapePool<RsSlotId>) -> u32) -> RsUnits {
+        let wbuf = count(&self.wpages);
         RsUnits {
             wbuf,
-            ..RsUnits::of(self.slots.capacity(), self.pages.capacity() + wbuf)
+            ..RsUnits::of(count(&self.slots), count(&self.pages) + wbuf)
         }
     }
 

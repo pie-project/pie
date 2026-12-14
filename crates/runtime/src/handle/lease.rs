@@ -93,7 +93,7 @@ impl Lease {
         store_registry::with_kv_lock(&stores.kv, "handle-fits", |store| {
             // One count over all of them: forks share pages.
             let need = store.held_page_count(&sets).unwrap_or(0);
-            let capacity = store.capacity_pages() as usize;
+            let capacity = store.device_page_ceiling() as usize;
             if need > capacity {
                 return Err(HandleError::quota(format!(
                     "these handles map {need} pages and the device holds {capacity}"
