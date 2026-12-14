@@ -204,7 +204,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
 enum Generation {
     Plain(Box<step::Run>),
     Drafted {
-        m: step::Dflash,
+        m: Box<step::Dflash>,
         /// The last token: the next round drafts after it.
         anchor: u32,
         /// The prefill's token is not yet handed out.
@@ -397,7 +397,7 @@ async fn generate(
                     step::dflash_prefill(pipe, &prompt.tokens, &prompt.ends, draft, sampled_at)
                         .await?;
                 Generation::Drafted {
-                    m,
+                    m: Box::new(m),
                     anchor,
                     first: true,
                 }
