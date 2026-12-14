@@ -427,12 +427,15 @@ async fn a_head_short_under_a_fixed_budget_is_served_by_emptying_chunks_it_cover
         },
     ));
     let mut served = None;
+    let mut holder_done = false;
     for _ in 0..64 {
         if let Some(acquired) = ask.as_mut().now_or_never() {
             served = Some(acquired);
             break;
         }
-        let _ = holder_ask.as_mut().now_or_never();
+        if !holder_done {
+            holder_done = holder_ask.as_mut().now_or_never().is_some();
+        }
         tokio::task::yield_now().await;
         planner.tick();
     }
