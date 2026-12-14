@@ -32,6 +32,14 @@ thread_local! {
     /// by the group's name: a program's, as its deployment states it.
     pub(crate) static ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The dtype a deployment imports its weights to, where it states one: a
+    /// leaf weight stating no dtype, none named by `PRECISIONS`, its group's
+    /// by `POLICY`, is held at it.
+    pub(crate) static TARGET: Cell<Option<Dtype>> = const { Cell::new(None) };
+    /// The precision each group of weights is held at under `TARGET`, as the
+    /// model's `precisions(target)` states it.
+    pub(crate) static POLICY: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 #[starlark_module]

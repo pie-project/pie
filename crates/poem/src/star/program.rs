@@ -55,6 +55,9 @@ pub(crate) struct ModelGen<V> {
     pub(crate) media: V,
     /// The groups of parts of which at most one is served each.
     pub(crate) exclusive: V,
+    /// `precisions(target)`: the dtype each group of weights is imported
+    /// to where a deployment imports them to `target`, or `None`.
+    pub(crate) precisions: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -74,6 +77,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             parts: self.parts.freeze(freezer)?,
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
+            precisions: self.precisions.freeze(freezer)?,
         })
     }
 }
@@ -94,6 +98,7 @@ where
             "parts" => Some(self.parts.to_value()),
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
+            "precisions" => Some(self.precisions.to_value()),
             _ => None,
         }
     }
@@ -106,6 +111,7 @@ where
             "kv".into(),
             "media".into(),
             "parts".into(),
+            "precisions".into(),
             "state".into(),
         ]
     }
@@ -128,6 +134,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] parts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -188,6 +195,14 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 checkpoints.get_type()
             );
         }
+        let precisions = precisions.into_option().unwrap_or_else(Value::new_none);
+        if !precisions.is_none() && !callable(precisions) {
+            anyhow::bail!(
+                "`model(..., precisions = ...)`: `precisions` is a function of the dtype a \
+                 deployment imports to, not {}",
+                precisions.get_type()
+            );
+        }
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -196,6 +211,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             parts,
             media,
             exclusive,
+            precisions,
         }))
     }
 
@@ -534,7 +550,8 @@ impl Program {
         self.acted(&knobs)?;
         let dead = self.dead(&knobs)?;
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
-        let _held = Held::set(&knobs);
+        let policy = self.policy(&model, &knobs)?;
+        let _held = Held::with(&knobs, policy);
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             let heap = module.heap();
@@ -599,6 +616,9 @@ impl Program {
         let dead = self.dead(&knobs).map_err(|e| illegible(format!("{e:#}")))?;
         let (_, _, model) =
             evaluate(&self.source, &self.entry, &knobs).map_err(|e| illegible(format!("{e:#}")))?;
+        let policy = self
+            .policy(&model, &knobs)
+            .map_err(|e| illegible(format!("{e:#}")))?;
         let fields = tokenizer_fields(&model)
             .into_iter()
             .map(|(name, value, _)| (name, value))
@@ -614,7 +634,7 @@ impl Program {
             });
         });
         let _reading = Reading;
-        let _held = Held::set(&knobs);
+        let _held = Held::with(&knobs, policy);
         let mut contract = Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             let heap = module.heap();
@@ -864,6 +884,68 @@ impl Program {
     /// is in, by the weight's path: what a deployment's `act` knob names.
     pub fn groups(&self) -> &BTreeMap<String, String> {
         &self.groups
+    }
+
+    /// The precision each group of weights is held at where `knobs` import
+    /// them to a target: what the model's `precisions(target)` (`model`
+    /// evaluated under `knobs`) states, each a group the model declares.
+    fn policy(
+        &self,
+        model: &OwnedFrozenValue,
+        knobs: &Knobs,
+    ) -> anyhow::Result<BTreeMap<String, crate::Precision>> {
+        let Some(target) = knobs.weights else {
+            return Ok(BTreeMap::new());
+        };
+        let stated_by = |model: &OwnedFrozenValue| {
+            model
+                .value()
+                .downcast_ref::<FrozenModel>()
+                .expect("a program's `MODEL` is a model")
+                .precisions
+        };
+        if stated_by(model).to_value().is_none() {
+            return Ok(BTreeMap::new());
+        }
+        let declared: BTreeSet<&String> = self.groups.values().collect();
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            let heap = module.heap();
+            let model = heap.access_owned_frozen_value(model);
+            let precisions = model
+                .downcast_ref::<FrozenModel>()
+                .expect("a program's `MODEL` is a model")
+                .precisions
+                .to_value();
+            let stated = eval
+                .eval_function(precisions, &[heap.alloc(DtypeValue(target))], &[])
+                .map_err(|e| anyhow::anyhow!("`{}`: `precisions({target:?})`: {e}", self.entry))?;
+            let entries = dict_entries(stated).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`{}`: `precisions({target:?})` maps a group to its dtype, not {}",
+                    self.entry,
+                    stated.get_type()
+                )
+            })?;
+            let mut policy = BTreeMap::new();
+            for (group, dtype) in entries {
+                let group = group
+                    .unpack_str()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("`{}`: a group is named, not {group}", self.entry)
+                    })?
+                    .to_string();
+                if !declared.contains(&group) {
+                    anyhow::bail!(
+                        "`{}`: `precisions({target:?})` states the group `{group}`, and the \
+                         model declares {declared:?}",
+                        self.entry
+                    );
+                }
+                policy.insert(group, crate::star::values::precision(dtype)?);
+            }
+            Ok(policy)
+        })
     }
 
     /// Whether every group `knobs`' `act` names is one the model declares.
@@ -1444,6 +1526,11 @@ pub struct Knobs {
     /// The parts the deployment serves; `None` serves every part the model
     /// has. A part not served is cut: its field of the state is `None`.
     pub parts: Option<BTreeSet<String>>,
+    /// The dtype the deployment imports its weights to: a leaf weight
+    /// stating no dtype, and none `precisions` names, is held at its
+    /// group's dtype as the model's `precisions(target)` states it, else at
+    /// this.
+    pub weights: Option<Dtype>,
     /// The precision each group of weights (`linear(..., group = ...)`)
     /// quantizes its activations to; a group not named reads them as they
     /// are. Every group named is one the model declares.
@@ -1457,10 +1544,18 @@ struct Held {
     kv: Option<Dtype>,
     precisions: BTreeMap<String, crate::Precision>,
     act: BTreeMap<String, poem_ir::ActQuant>,
+    target: Option<Dtype>,
+    policy: BTreeMap<String, crate::Precision>,
 }
 
 impl Held {
     fn set(knobs: &Knobs) -> Held {
+        Held::with(knobs, BTreeMap::new())
+    }
+
+    /// [`Held::set`], each group of weights under `knobs`' target held at
+    /// `policy`'s precision.
+    fn with(knobs: &Knobs, policy: BTreeMap<String, crate::Precision>) -> Held {
         let compute = knobs.compute.unwrap_or(Dtype::Bf16);
         let kv = knobs.kv.unwrap_or(Dtype::Bf16);
         Held {
@@ -1469,6 +1564,8 @@ impl Held {
             precisions: crate::star::layout::PRECISIONS
                 .with(|p| p.replace(knobs.precisions.clone())),
             act: crate::star::layout::ACT.with(|a| a.replace(knobs.act.clone())),
+            target: crate::star::layout::TARGET.with(|t| t.replace(knobs.weights)),
+            policy: crate::star::layout::POLICY.with(|p| p.replace(policy)),
         }
     }
 }
@@ -1480,6 +1577,8 @@ impl Drop for Held {
         crate::star::layout::PRECISIONS
             .with(|p| *p.borrow_mut() = std::mem::take(&mut self.precisions));
         crate::star::layout::ACT.with(|a| *a.borrow_mut() = std::mem::take(&mut self.act));
+        crate::star::layout::TARGET.with(|t| t.set(self.target));
+        crate::star::layout::POLICY.with(|p| *p.borrow_mut() = std::mem::take(&mut self.policy));
     }
 }
 
