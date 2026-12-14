@@ -329,6 +329,7 @@ impl Vocabulary {
                 ("<|im_start|>".to_string(), vocab - 3),
                 ("<|im_end|>".to_string(), vocab - 2),
             ]),
+            roles: BTreeMap::new(),
         }
     }
 }
