@@ -1372,7 +1372,7 @@ async fn load_on_shards(
             .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))
     })
     .await;
-    let keys = manifest.state.as_ref().and_then(|saved| {
+    let resident_keys = manifest.state.as_ref().and_then(|saved| {
         let hashes = hashes.as_ref().ok()?;
         let end = manifest.folded;
         if !saved.folded
@@ -1395,7 +1395,7 @@ async fn load_on_shards(
             .then_some(keys)
     });
     let resident = async {
-        let keys = keys.as_ref()?;
+        let keys = resident_keys.as_ref()?;
         let key = keys.last()?;
         let (geom, saved) = geom.zip(manifest.state.as_ref())?;
         let (id, adopted, state) = {
@@ -1538,7 +1538,7 @@ async fn load_on_shards(
         kv.import(exported, backings, tenant, holder)
     })
     .map_err(|error| failed("taking the pages in", error))?;
-    if let (Some(key), Some(rs)) = (keys.as_ref().and_then(|keys| keys.last()), &rs) {
+    if let (Some(key), Some(rs)) = (resident_keys.as_ref().and_then(|keys| keys.last()), &rs) {
         let mut store = stores.rs.lock().unwrap();
         if !store.has_checkpoint(key) && store.checkpoint_room() {
             let _ = store.checkpoint(rs.id, *key, Some(holder));
