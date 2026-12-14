@@ -22,6 +22,7 @@ mod a_program_serves_the_parts_its_checkpoint_holds;
 mod a_program_traces_what_its_older_package_does;
 mod a_ragged_attention_joins_two_arms;
 mod a_row_permutation_keeps_the_row_space;
+mod a_switch_whose_arms_one_step_reads_together_is_no_lane;
 mod an_in_place_fold_is_the_last_read_of_its_operand;
 mod every_row_permutation_runs_in_every_class_its_guard_admits;
 mod the_axis_rope_states_its_axes_once;
