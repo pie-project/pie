@@ -511,3 +511,14 @@ that behavior.
   - a part-scoped `media.audio(rate, features = audio.raw(...) | audio.mel(...), pad_to,
     chunk, stages)`;
   - the token count as a pure function of the conv stages.
+- **Audio-out decisions.**
+  - A part may name a list of state fields.
+  - A unary `atan` op (CPU, CUDA; other backends refuse it) for stable_audio's schedule lane.
+  - TTS schedules are lanes, added to both the old and new packages. omnivoice's unmask count
+    stays in its driver.
+  - Two-dtype import recipes with no release behind them:
+    - fish_drama3: unservable.
+    - qwen3_tts: expressed through the `precisions(target)` policy if it is the only u4 recipe.
+  - The TTS output contract is deferred to the first audio driver.
+  - ESM-2 needs a generic `vocab.txt` tokenizer source; dropping its tokenizer would be a
+    regression.
