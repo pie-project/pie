@@ -195,13 +195,15 @@ template <typename T, int N>
   const float scale = 1.0f / sqrt(float(N));
   const size_t base = size_t(tgid) * size_t(N);
 
+  // The block's signs start at `base % signs_width`, in 32 bits (as below).
+  const uint sign_base = signs_width != 0u ? (tgid % (signs_width / uint(N))) * uint(N) : 0u;
   thread float reg[NE];
   for (int i = 0; i < NE; ++i) {
     const uint within = uint(i) * uint(NW) + lane;
     const size_t p = base + size_t(within);
     float s = 1.0f;
     if (signs_width != 0u) {
-      s = float(signs[uint(p % size_t(signs_width))]);
+      s = float(signs[sign_base + within]);
     }
     reg[i] = float(src[p]) * s * scale;
   }
@@ -246,13 +248,17 @@ template <typename T, int N, int THREADS>
   const size_t base = size_t(tgid) * size_t(N);
   threadgroup float shmem[N];
 
+  // The block's signs start at `base % signs_width`: the block index modulo
+  // the blocks a sign vector spans, in 32 bits (a 64-bit modulo an element
+  // cost the turn a third of its rate).
+  const uint sign_base = signs_width != 0u ? (tgid % (signs_width / uint(N))) * uint(N) : 0u;
   thread float reg[NE];
   for (int i = 0; i < NE; ++i) {
     const uint within = uint(i) * uint(THREADS) + tid;
     const size_t p = base + size_t(within);
     float s = 1.0f;
     if (signs_width != 0u) {
-      s = float(signs[uint(p % size_t(signs_width))]);
+      s = float(signs[sign_base + within]);
     }
     reg[i] = float(src[p]) * s * scale;
   }

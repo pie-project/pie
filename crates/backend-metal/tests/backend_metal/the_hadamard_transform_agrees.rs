@@ -241,6 +241,8 @@ fn the_hadamard_transform_agrees() {
     // Signed path `H·(S·x)`, bit-exact against the host reference. A full-width
     // diagonal (signs_width == width) and a block-wide diagonal that repeats
     // block-wise across the row are both exercised, on both pipelines.
+    // Bonsai's turn: 1024-blocks under a diagonal as wide as the row.
+    agrees_signed(&device, &handles, &pipelines, 3, 1024 * 5, 1024, 1024 * 5);
     for &block in &[128u32, 256, 512] {
         agrees_signed(
             &device,
