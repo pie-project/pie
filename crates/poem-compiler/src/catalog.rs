@@ -2,6 +2,7 @@
 //! the name it is served by. A build embeds its packages; the tests read the
 //! repository's through [`repository`]. Nothing here names a model.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -102,6 +103,112 @@ impl Deployment {
             parts: Some(parts),
             ..Knobs::default()
         };
+        let deploy = Deploy {
+            weights: stored,
+            kv,
+            tp,
+            ep,
+            parts: served_parts,
+            drafter: served_drafters.into_iter().next(),
+            yarn: None,
+            tap: None,
+            layers: None,
+            experts: None,
+        };
+        Deployment::of_served(program, name, knobs, deploy, digest).map_err(|e| said(&e.0))
+    }
+
+    /// The program `program` imported to `deploy`'s target, its one dtype
+    /// (each group laid out as the model's `precisions(target)` states, its
+    /// activations as the model computes over them): its parts and drafter
+    /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
+    /// its kv and ranks `deploy`'s; under its entry's stem. What
+    /// `ztensor import --spec` stamps. A part, precision or kv the program
+    /// cannot lay out is refused by name, never defaulted.
+    pub fn of_target(program: Program, deploy: Deploy) -> Result<Deployment, Refused> {
+        let entry = program.entry().to_string();
+        let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        for (stated, what) in [
+            (deploy.yarn.is_some(), "a rope stretch"),
+            (deploy.tap.is_some(), "a tap"),
+            (deploy.layers.is_some(), "a layer count"),
+            (deploy.experts.is_some(), "an expert count"),
+        ] {
+            if stated {
+                return Err(said(&format!(
+                    "a target states {what}, which a program states itself"
+                )));
+            }
+        }
+        let [target] = deploy.weights[..] else {
+            return Err(said(&format!(
+                "a target is one dtype, not {:?}",
+                deploy.weights
+            )));
+        };
+        let declared: BTreeSet<&str> = program.parts().collect();
+        let weightless = program.weightless().clone();
+        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let mut parts: BTreeSet<String> = BTreeSet::new();
+        for part in &deploy.parts {
+            if !declared.contains(part.as_str()) || drafters.contains(part) {
+                return Err(said(&format!("the model has no part `{part}`")));
+            }
+            parts.insert(part.clone());
+        }
+        match &deploy.drafter {
+            Some(d) if drafters.contains(d) && !weightless.contains(d) => {
+                parts.insert(d.clone());
+            }
+            Some(d) => return Err(said(&format!("the model has no drafter `{d}`"))),
+            // Naming none, it drafts by itself where it can.
+            None => parts.extend(drafters.iter().filter(|d| weightless.contains(*d)).cloned()),
+        }
+        let knobs = Knobs {
+            kv: Some(deploy.kv),
+            weights: Some(target.dtype),
+            parts: Some(parts),
+            ..Knobs::default()
+        };
+        let digest = program.digest().map_err(|e| said(&e))?;
+        let name = Path::new(&entry)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&entry)
+            .to_string();
+        let served =
+            Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;
+        // Its activations as the target states them: the model's to state.
+        if let Some(act) = target.act {
+            let s = served.program().expect("served by a program");
+            let acted = s
+                .program
+                .target_acts(&s.knobs)
+                .map_err(|e| said(&e))?
+                .into_values()
+                .any(|a| a == act);
+            if !acted {
+                return Err(said(&format!(
+                    "the model computes over {:?} at no {act:?}: it states how it computes \
+                     over what it holds (`model(..., acts = ...)`)",
+                    target.dtype
+                )));
+            }
+        }
+        Ok(served)
+    }
+
+    /// The program `program` served under `name` by `knobs`, deployed as
+    /// `deploy`: its model's facts the program's.
+    fn of_served(
+        program: Program,
+        name: &str,
+        knobs: Knobs,
+        deploy: Deploy,
+        digest: String,
+    ) -> Result<Deployment, Refused> {
+        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let weightless = program.weightless().clone();
         let (spelled, pinned, roles) = program
             .tokenizers()
             .values()
@@ -124,7 +231,7 @@ impl Deployment {
         // the logits it scores, padded past the ids its tokenizer spells.
         let traced = program
             .trace(name, Platform::Cuda, &knobs)
-            .map_err(|e| said(&e))?;
+            .map_err(|e| Refused(format!("{e:#}")))?;
         let vocab = logits_width(&traced).unwrap_or(spelled);
         let mut marked = std::collections::BTreeMap::new();
         for (part, media) in program.media(&knobs) {
@@ -167,18 +274,6 @@ impl Deployment {
             vocab,
             configs: Vec::new(),
             spec_config: None,
-        };
-        let deploy = Deploy {
-            weights: stored,
-            kv,
-            tp,
-            ep,
-            parts: served_parts,
-            drafter: served_drafters.into_iter().next(),
-            yarn: None,
-            tap: None,
-            layers: None,
-            experts: None,
         };
         Ok(Deployment {
             name: name.to_string(),

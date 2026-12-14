@@ -841,11 +841,11 @@ impl Program {
     pub fn trace(&self, name: &str, platform: Platform, knobs: &Knobs) -> anyhow::Result<Recorded> {
         let knobs = self.resolved(knobs);
         self.acted(&knobs)?;
-        let _facts = Facts::set(self.facts(&knobs)?);
         let dead = self.dead(&knobs)?;
         let served = self.served(&knobs)?;
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
         let policy = self.policy(&model, &knobs)?;
+        let _facts = Facts::set(self.facts(&knobs, &policy)?);
         let _held = Held::with(&knobs, policy);
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
@@ -909,10 +909,6 @@ impl Program {
         let knobs = self.resolved(knobs);
         self.acted(&knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
-        let _facts = Facts::set(
-            self.facts(&knobs)
-                .map_err(|e| illegible(format!("{e:#}")))?,
-        );
         let dead = self.dead(&knobs).map_err(|e| illegible(format!("{e:#}")))?;
         let served = self
             .served(&knobs)
@@ -922,6 +918,10 @@ impl Program {
         let policy = self
             .policy(&model, &knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
+        let _facts = Facts::set(
+            self.facts(&knobs, &policy)
+                .map_err(|e| illegible(format!("{e:#}")))?,
+        );
         let fields = tokenizer_fields(&model)
             .into_iter()
             .map(|(name, value, _)| (name, value))
@@ -1422,12 +1422,44 @@ impl Program {
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
     /// The activations' quantization the model states of what `knobs`
     /// holds as stored, group by group: none where the knob `act` is given.
-    fn facts(&self, knobs: &Knobs) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
-        if knobs.act.is_empty() {
-            self.stored_acts(&knobs.precisions)
-        } else {
-            Ok(BTreeMap::new())
+    /// The quantization of the activations each group of weights reads
+    /// under `knobs` (held as stored, or imported to a target), as the model
+    /// states it computes over what it holds: none where the knob `act` is
+    /// given.
+    pub fn target_acts(
+        &self,
+        knobs: &Knobs,
+    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
+        let knobs = self.resolved(knobs);
+        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
+        let policy = self.policy(&model, &knobs)?;
+        self.facts(&knobs, &policy)
+    }
+
+    /// Held as stored (`knobs.precisions`) or imported to a target, each
+    /// group at what `policy` (`precisions(target)`) lays it out at, else at
+    /// the target.
+    fn facts(
+        &self,
+        knobs: &Knobs,
+        policy: &BTreeMap<String, crate::Precision>,
+    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
+        if !knobs.act.is_empty() {
+            return Ok(BTreeMap::new());
         }
+        let mut held = knobs.precisions.clone();
+        if let Some(target) = knobs.weights {
+            for (name, group) in &self.groups {
+                if self.unstated.contains(name) && !held.contains_key(name) {
+                    let at = policy
+                        .get(group)
+                        .copied()
+                        .unwrap_or_else(|| crate::Precision::of(target));
+                    held.insert(name.clone(), at);
+                }
+            }
+        }
+        self.stored_acts(&held)
     }
 
     fn resolved(&self, knobs: &Knobs) -> Knobs {

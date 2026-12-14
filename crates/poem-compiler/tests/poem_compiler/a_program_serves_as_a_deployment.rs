@@ -183,3 +183,127 @@ fn the_released_0p8b_serves_its_mtp_head_by_default() {
     assert_eq!(served.deploy.drafter.as_deref(), Some("mtp"));
     assert_eq!(served.deploy.parts, ["vision"]);
 }
+
+fn target(weights: &[poem::Precision], kv: poem::Dtype) -> poem::star::Deploy {
+    poem::star::Deploy {
+        weights: weights.to_vec(),
+        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, kv)
+    }
+}
+
+fn dtype_of(d: &Deployment, param: &str) -> poem::Dtype {
+    let trace = d.recorded(Platform::Cuda).unwrap();
+    trace
+        .params
+        .iter()
+        .find(|p| p.name == param)
+        .unwrap_or_else(|| panic!("no param `{param}`"))
+        .dtype
+}
+
+#[test]
+fn a_program_imported_to_a_target_lays_its_groups_out_as_its_model_says() {
+    use poem::{Dtype, Precision};
+    let d = Deployment::of_target(
+        program("qwen35_d0p8b.poem"),
+        target(&[Precision::of(Dtype::U4g64)], Dtype::Bf16),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(d.name, "qwen35_d0p8b");
+    assert_eq!(d.origin_name(), "qwen35_d0p8b.poem");
+    // Its projections and its table at the target, as the family states.
+    assert_eq!(dtype_of(&d, "layers.3.attn.o_proj"), Dtype::U4g64);
+    assert_eq!(dtype_of(&d, "embed"), Dtype::U4g64);
+    // Naming no drafter or part: drafting by itself, no tower.
+    let parts = d.program().unwrap().knobs.parts.clone().unwrap();
+    assert_eq!(parts.into_iter().collect::<Vec<_>>(), ["self"]);
+    assert!(d.deploy.parts.is_empty() && d.deploy.drafter.is_none());
+
+    // Its tower and MTP head, named.
+    let with = Deployment::of_target(
+        program("qwen35_d0p8b.poem"),
+        poem::star::Deploy {
+            parts: vec!["vision".to_string()],
+            drafter: Some("mtp".to_string()),
+            ..target(&[Precision::of(Dtype::Bf16)], Dtype::E4m3)
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let parts = with.program().unwrap().knobs.parts.clone().unwrap();
+    assert_eq!(parts.into_iter().collect::<Vec<_>>(), ["mtp", "vision"]);
+    assert_eq!(with.program().unwrap().knobs.kv, Some(Dtype::E4m3));
+}
+
+#[test]
+fn a_target_quantizes_activations_as_its_model_computes_over_what_it_holds() {
+    use poem::{Dtype, Precision};
+    let fp8 = Precision::ACTED
+        .into_iter()
+        .find(|p| p.dtype == Dtype::E4m3tile128)
+        .unwrap();
+    let d = Deployment::of_target(
+        program("qwen36_35b_a3b_mini.poem"),
+        target(&[fp8], Dtype::Bf16),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let acts = d
+        .program()
+        .unwrap()
+        .program
+        .target_acts(&d.program().unwrap().knobs)
+        .unwrap();
+    // Under block FP8 its table stays at the compute dtype.
+    assert_eq!(dtype_of(&d, "embed"), Dtype::Bf16);
+    assert_eq!(acts["proj"], poem_ir::ActQuant::E4m3 { gran: 128 });
+    assert_eq!(acts["experts"], poem_ir::ActQuant::E4m3 { gran: 128 });
+}
+
+#[test]
+fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
+    use poem::{Dtype, Precision};
+    let refused = |entry: &str, deploy: poem::star::Deploy, says: &str| {
+        let Err(why) = Deployment::of_target(program(entry), deploy) else {
+            panic!("`{entry}` lays out a target it cannot")
+        };
+        assert!(why.0.contains(says), "{}", why.0);
+    };
+    let bf16 = || target(&[Precision::of(Dtype::Bf16)], Dtype::Bf16);
+    refused(
+        "qwen35_d0p8b.poem",
+        poem::star::Deploy {
+            parts: vec!["audio".to_string()],
+            ..bf16()
+        },
+        "no part `audio`",
+    );
+    refused(
+        "qwen35_d0p8b.poem",
+        poem::star::Deploy {
+            drafter: Some("dflash".to_string()),
+            ..bf16()
+        },
+        "no drafter `dflash`",
+    );
+    refused(
+        "qwen35_d0p8b.poem",
+        poem::star::Deploy {
+            layers: Some(2),
+            ..bf16()
+        },
+        "a layer count",
+    );
+    refused(
+        "qwen35_d0p8b.poem",
+        target(
+            &[Precision::of(Dtype::Bf16), Precision::of(Dtype::Nvfp4)],
+            Dtype::Bf16,
+        ),
+        "one dtype",
+    );
+    // A dense size computes over no NVFP4 at W4A4: its model states none.
+    let w4a4 = Precision::ACTED
+        .into_iter()
+        .find(|p| p.dtype == Dtype::Nvfp4)
+        .unwrap();
+    refused("qwen35_d0p8b.poem", target(&[w4a4], Dtype::Bf16), "at no");
+}
