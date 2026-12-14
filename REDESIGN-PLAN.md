@@ -392,3 +392,13 @@ that behavior.
   and old-style boot keeps serving them.
 - **Merged** W5 (pictures and continuation), W6 steps 2–3 (vision, drafters) and W7
   (deepseek, latent) at 905b0e379. R1-Distill deepseek gate: 36/36 stable cases match.
+- **Lane-table fix** (`02a55ec92`): the audit found no other affected pack among cuda, rocm,
+  metal, vulkan and wgpu. Cerebras drops `g` for gated residuals. The bug is latent there
+  (configures are not evaluated at serve time) and gets a refusal guard. The existing
+  regression test `the_double_block_lands_the_host_reference_on_four_lanes` was already red
+  on the base.
+- **Watch item: backend_cuda device tests.** Four tests fail on the base for unknown reasons:
+  `a_piepack_hot_swaps_…`, `a_synthesized_region_…` (two cases) and
+  `an_adapted_lane_beside_a_plain_one_…`. Seven more fail only in a parallel run on a 32GB
+  card. Open question: does CI run this suite at all?
+- **Bug: `nan-check` diagnostics segfault the worker** right after arming (FLUX.2-klein).
