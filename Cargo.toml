@@ -46,6 +46,7 @@ members = [
     "crates/eta-compiler",
 
     "crates/inferlet",
+    "crates/inferlet-wire",
     "crates/inferlet-macros",
     "crates/policy",
     "crates/wasmtime-web",
@@ -127,6 +128,7 @@ default-members = [
     "crates/eta-ir",
     "crates/eta-dsl",
     "crates/eta-compiler",
+    "crates/inferlet-wire",
     "crates/inferlet-macros",
     "packages/python/server",
     "packages/javascript/server",

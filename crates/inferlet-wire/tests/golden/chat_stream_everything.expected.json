@@ -1,0 +1,60 @@
+{
+  "frames": [
+    "{\"data\":{\"id\":\"chatcmpl-abc123\",\"object\":\"chat.completion.chunk\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Hel\",\"role\":\"assistant\"},\"finish_reason\":null,\"logprobs\":{\"content\":[{\"token\":\"Hel\",\"logprob\":-0.5,\"bytes\":[72,101,108],\"top_logprobs\":[{\"token\":\"Hel\",\"logprob\":-0.5,\"bytes\":[72,101,108]},{\"token\":\"lo\",\"logprob\":-1.25,\"bytes\":[108,111]}]}]},\"token_ids\":[5]}],\"prompt_token_ids\":[1,2,3]}}",
+    "{\"data\":{\"id\":\"chatcmpl-abc123\",\"object\":\"chat.completion.chunk\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo world\"},\"finish_reason\":null,\"logprobs\":{\"content\":[{\"token\":\"lo\",\"logprob\":-0.25,\"bytes\":[108,111],\"top_logprobs\":[{\"token\":\"lo\",\"logprob\":-0.25,\"bytes\":[108,111]},{\"token\":\" world\",\"logprob\":-2.0,\"bytes\":[32,119,111,114,108,100]}]},{\"token\":\" world\",\"logprob\":-9999.0,\"bytes\":[32,119,111,114,108,100],\"top_logprobs\":[{\"token\":\" world\",\"logprob\":-9999.0,\"bytes\":[32,119,111,114,108,100]}]}]},\"token_ids\":[6,7]}]}}",
+    "{\"data\":{\"id\":\"chatcmpl-abc123\",\"object\":\"chat.completion.chunk\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]},\"finish_reason\":null,\"logprobs\":{\"content\":[]},\"token_ids\":[]}]}}",
+    "{\"data\":{\"id\":\"chatcmpl-abc123\",\"object\":\"chat.completion.chunk\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\",\"logprobs\":{\"content\":[{\"token\":\"!\",\"logprob\":-0.10000000149011612,\"bytes\":[33],\"top_logprobs\":[{\"token\":\"!\",\"logprob\":-0.10000000149011612,\"bytes\":[33]},{\"token\":\"Hel\",\"logprob\":-4.0,\"bytes\":[72,101,108]}]}]},\"stop_reason\":9,\"token_ids\":[9]}]}}",
+    "{\"data\":{\"id\":\"chatcmpl-abc123\",\"object\":\"chat.completion.chunk\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":2}}}}",
+    "{\"data\":\"[DONE]\"}"
+  ],
+  "result": {
+    "ok": ""
+  },
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [
+        "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}"
+      ],
+      "tool_choice": "auto",
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": null,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": 2,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 1024,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "model_default",
+      "effort": "xhigh",
+      "stream": true,
+      "return_token_ids": true,
+      "choice": 0
+    }
+  ]
+}

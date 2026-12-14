@@ -1,0 +1,187 @@
+{
+ "adapter": "openai",
+ "short_id": "abc123",
+ "model": "test-model",
+ "prefix_tokens": 1,
+ "prompt_tokens": 7,
+ "decode": {
+  "5": "Hel",
+  "6": "lo",
+  "7": " world",
+  "8": "�",
+  "9": "!",
+  "10": "<s>",
+  "11": "Hi",
+  "12": " there",
+  "13": "é",
+  "20": "a",
+  "21": "b"
+ },
+ "seeded": false,
+ "input": {
+  "path": "/v1/chat/completions",
+  "query": {},
+  "body": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "stream": true,
+   "stream_options": {
+    "include_usage": true
+   },
+   "logprobs": true,
+   "top_logprobs": 2,
+   "return_token_ids": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ]
+  },
+  "time": 1758400000
+ },
+ "choices": [
+  {
+   "events": [
+    {
+     "prompt_tokens": [
+      1,
+      2,
+      3
+     ]
+    },
+    {
+     "tokens": [
+      5
+     ]
+    },
+    {
+     "logprobs": [
+      {
+       "token": 5,
+       "logprob": -0.5,
+       "rank": null,
+       "top": [
+        [
+         5,
+         -0.5
+        ],
+        [
+         6,
+         -1.25
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "reasoning": "Hel"
+    },
+    {
+     "reasoning_end": null
+    },
+    {
+     "tokens": [
+      6,
+      7
+     ]
+    },
+    {
+     "logprobs": [
+      {
+       "token": 6,
+       "logprob": -0.25,
+       "rank": null,
+       "top": [
+        [
+         7,
+         -2.0
+        ],
+        [
+         6,
+         -0.25
+        ]
+       ]
+      },
+      {
+       "token": 7,
+       "logprob": -12000.0,
+       "rank": null,
+       "top": [
+        [
+         8,
+         -3.0
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "text": "lo world"
+    },
+    {
+     "tool_call": {
+      "id": "call_abc123_0",
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\"}"
+     }
+    },
+    {
+     "tokens": [
+      9
+     ]
+    },
+    {
+     "logprobs": [
+      {
+       "token": 9,
+       "logprob": -0.1,
+       "rank": null,
+       "top": [
+        [
+         9,
+         -0.1
+        ],
+        [
+         5,
+         -4.0
+        ]
+       ]
+      }
+     ]
+    }
+   ],
+   "outcome": {
+    "finish": "tool_calls",
+    "stop_sequence": null,
+    "stop_reason": null,
+    "stop_token": 9,
+    "prompt_tokens": 9,
+    "cached_tokens": 2,
+    "completion_tokens": 4,
+    "content": "lo world",
+    "reasoning": "Hel",
+    "tool_calls": [
+     {
+      "id": "call_abc123_0",
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\"}"
+     }
+    ],
+    "logprobs": [],
+    "prompt_logprobs": [],
+    "prompt_token_ids": [],
+    "token_ids": []
+   }
+  }
+ ]
+}

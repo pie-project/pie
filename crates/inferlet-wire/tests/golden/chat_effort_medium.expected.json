@@ -1,0 +1,53 @@
+{
+  "frames": [],
+  "result": {
+    "ok": "{\"id\":\"chatcmpl-abc123\",\"object\":\"chat.completion\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\",\"stop_reason\":null,\"logprobs\":null}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
+  },
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [],
+      "tool_choice": "none",
+      "response_format": "json_object",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": null,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": null,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 1024,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [
+        "X"
+      ],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "enabled",
+      "effort": "medium",
+      "stream": false,
+      "return_token_ids": false,
+      "choice": 0
+    }
+  ]
+}

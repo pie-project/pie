@@ -1,0 +1,7 @@
+{
+  "frames": [],
+  "result": {
+    "err": "{\"status\":400,\"body\":{\"error\":{\"code\":400,\"message\":\"`responseMimeType` `text/x-yaml` is not supported\",\"status\":\"INVALID_ARGUMENT\"}}}"
+  },
+  "requests": []
+}

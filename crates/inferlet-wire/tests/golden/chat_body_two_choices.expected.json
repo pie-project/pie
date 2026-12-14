@@ -1,0 +1,94 @@
+{
+  "frames": [],
+  "result": {
+    "ok": "{\"id\":\"chatcmpl-abc123\",\"object\":\"chat.completion\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hello\",\"reasoning_content\":\"thought\"},\"finish_reason\":\"stop\",\"stop_reason\":null,\"logprobs\":{\"content\":[{\"token\":\"token_id:5\",\"logprob\":-0.5,\"bytes\":[72,101,108],\"top_logprobs\":[{\"token\":\"token_id:5\",\"logprob\":-0.5,\"bytes\":[72,101,108]}]},{\"token\":\"token_id:6\",\"logprob\":-0.75,\"bytes\":[108,111],\"top_logprobs\":[{\"token\":\"token_id:6\",\"logprob\":-0.75,\"bytes\":[108,111]}]}]},\"token_ids\":[5,6]},{\"index\":1,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123_1_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"length\",\"stop_reason\":null,\"logprobs\":{\"content\":[{\"token\":\"token_id:7\",\"logprob\":-0.5,\"bytes\":[32,119,111,114,108,100],\"top_logprobs\":[{\"token\":\"token_id:7\",\"logprob\":-0.5,\"bytes\":[32,119,111,114,108,100]}]}]},\"token_ids\":[7]}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":8,\"total_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":2}},\"prompt_logprobs\":[null,{\"11\":{\"logprob\":-1.5,\"rank\":2,\"decoded_token\":\"Hi\"},\"12\":{\"logprob\":-0.5,\"rank\":1,\"decoded_token\":\" there\"}}],\"prompt_token_ids\":[10,11]}"
+  },
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [],
+      "tool_choice": "auto",
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": 42,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": 1,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": 1
+      },
+      "max_tokens": 1024,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "model_default",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": true,
+      "choice": 0
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [],
+      "tool_choice": "auto",
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": 2654435811,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": 1,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 1024,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "model_default",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": true,
+      "choice": 1
+    }
+  ]
+}

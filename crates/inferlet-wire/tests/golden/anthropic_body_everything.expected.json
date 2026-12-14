@@ -1,0 +1,112 @@
+{
+  "frames": [],
+  "result": {
+    "ok": "{\"id\":\"msg_abc123\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\",\"signature\":\"\"},{\"type\":\"tool_use\",\"id\":\"toolu_abc123_0\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},{\"type\":\"tool_use\",\"id\":\"toolu_abc123_1\",\"name\":\"look\",\"input\":[1,2]}],\"stop_reason\":\"tool_use\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}"
+  },
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief.",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        },
+        {
+          "role": "user",
+          "content": "What?",
+          "reasoning": "",
+          "images": [
+            [
+              104,
+              101,
+              108,
+              108,
+              111
+            ]
+          ],
+          "tool_calls": [],
+          "tool_name": null
+        },
+        {
+          "role": "assistant",
+          "content": "Let me look.",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [
+            {
+              "id": "tu1",
+              "name": "look",
+              "arguments": "{\"x\":1}"
+            }
+          ],
+          "tool_name": null
+        },
+        {
+          "role": "tool",
+          "content": "a cat",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": "look"
+        },
+        {
+          "role": "user",
+          "content": "So?",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        },
+        {
+          "role": "assistant",
+          "content": "A cat.",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [
+        "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"w\",\"parameters\":{\"type\":\"object\"}}}",
+        "{\"type\":\"function\",\"function\":{\"name\":\"look\",\"description\":null,\"parameters\":{\"type\":\"object\"}}}"
+      ],
+      "tool_choice": {
+        "named": "look"
+      },
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 0.5,
+        "top_p": 0.8999999761581421,
+        "top_k": 4,
+        "seed": null,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": null,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 32,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [
+        "END"
+      ],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "disabled",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": false,
+      "choice": 0
+    }
+  ]
+}

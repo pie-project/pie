@@ -1,0 +1,108 @@
+{
+  "frames": [],
+  "result": {
+    "ok": "{\"id\":\"resp_abc123\",\"object\":\"response\",\"created_at\":1758400000,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"test-model\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_abc123\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"why\"}]},{\"type\":\"function_call\",\"id\":\"fc_abc123_0\",\"call_id\":\"call_abc123_0\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"status\":\"completed\"},{\"type\":\"function_call\",\"id\":\"fc_abc123_1\",\"call_id\":\"call_abc123_1\",\"name\":\"get_weather\",\"arguments\":\"{}\",\"status\":\"completed\"}],\"usage\":{\"input_tokens\":9,\"output_tokens\":4,\"total_tokens\":13,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens_details\":{\"reasoning_tokens\":0}},\"parallel_tool_calls\":true,\"previous_response_id\":null,\"store\":false,\"metadata\":{}}"
+  },
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief.",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        },
+        {
+          "role": "user",
+          "content": "What is ",
+          "reasoning": "",
+          "images": [
+            [
+              104,
+              101,
+              108,
+              108,
+              111
+            ]
+          ],
+          "tool_calls": [],
+          "tool_name": null
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [
+            {
+              "id": "c1",
+              "name": "look",
+              "arguments": "{\"x\":1}"
+            },
+            {
+              "id": "c2",
+              "name": "peek",
+              "arguments": "{\"y\":2}"
+            }
+          ],
+          "tool_name": null
+        },
+        {
+          "role": "tool",
+          "content": "a cat",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": "look"
+        },
+        {
+          "role": "assistant",
+          "content": "A cat.",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [
+        "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"w\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}"
+      ],
+      "tool_choice": {
+        "named": "get_weather"
+      },
+      "response_format": {
+        "json_schema": "{\"type\":\"object\"}"
+      },
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 0.5,
+        "top_p": 0.75,
+        "top_k": 3,
+        "seed": null,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": null,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 12,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "disabled",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": false,
+      "choice": 0
+    }
+  ]
+}

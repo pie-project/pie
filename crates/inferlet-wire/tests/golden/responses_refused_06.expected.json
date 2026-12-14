@@ -1,0 +1,7 @@
+{
+  "frames": [],
+  "result": {
+    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"input[0]: message has no `role`\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":null}}}"
+  },
+  "requests": []
+}

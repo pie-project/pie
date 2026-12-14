@@ -1,0 +1,76 @@
+{
+  "frames": [],
+  "result": {
+    "ok": "{\"id\":\"cmpl-abc123\",\"object\":\"text_completion\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"text\":\"Hi thereHel\",\"logprobs\":{\"tokens\":[\"token_id:11\",\"token_id:12\",\"token_id:5\"],\"token_logprobs\":[-1.0,-0.25,-0.5],\"top_logprobs\":[{\"token_id:11\":-1.0},{\"token_id:12\":-0.25},{\"token_id:5\":-0.5,\"token_id:6\":-0.25}],\"text_offset\":[0,2,8]},\"finish_reason\":\"stop\",\"stop_reason\":null,\"prompt_logprobs\":[null,{\"11\":{\"logprob\":-1.0,\"rank\":2,\"decoded_token\":\"Hi\"},\"12\":{\"logprob\":-0.5,\"rank\":1,\"decoded_token\":\" there\"}},{\"12\":{\"logprob\":-0.25,\"rank\":1,\"decoded_token\":\" there\"},\"9\":{\"logprob\":-3.0,\"rank\":2,\"decoded_token\":\"!\"}}],\"prompt_token_ids\":[10,11,12],\"token_ids\":[5]},{\"index\":1,\"text\":\"Hi therelo\",\"logprobs\":{\"tokens\":[\"token_id:11\",\"token_id:12\",\"token_id:6\"],\"token_logprobs\":[-1.0,-0.25,-0.125],\"top_logprobs\":[{\"token_id:11\":-1.0},{\"token_id:12\":-0.25},{\"token_id:6\":-0.125}],\"text_offset\":[0,2,8]},\"finish_reason\":\"stop\",\"stop_reason\":null,\"prompt_logprobs\":[null,{\"11\":{\"logprob\":-1.0,\"rank\":2,\"decoded_token\":\"Hi\"},\"12\":{\"logprob\":-0.5,\"rank\":1,\"decoded_token\":\" there\"}},{\"12\":{\"logprob\":-0.25,\"rank\":1,\"decoded_token\":\" there\"},\"9\":{\"logprob\":-3.0,\"rank\":2,\"decoded_token\":\"!\"}}],\"prompt_token_ids\":[10,11,12],\"token_ids\":[6]}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":8,\"total_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
+  },
+  "requests": [
+    {
+      "messages": [],
+      "raw_prompt": "Hi there",
+      "prompt_tokens": null,
+      "tools": [],
+      "tool_choice": "auto",
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": 5,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": 1,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": 2
+      },
+      "max_tokens": 16,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "model_default",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": true,
+      "choice": 0
+    },
+    {
+      "messages": [],
+      "raw_prompt": "Hi there",
+      "prompt_tokens": null,
+      "tools": [],
+      "tool_choice": "auto",
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": 2654435774,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": 1,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 16,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "model_default",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": true,
+      "choice": 1
+    }
+  ]
+}

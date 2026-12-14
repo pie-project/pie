@@ -1,0 +1,148 @@
+{
+ "adapter": "gemini",
+ "short_id": "abc123",
+ "model": "test-model",
+ "prefix_tokens": 1,
+ "prompt_tokens": 7,
+ "decode": {
+  "5": "Hel",
+  "6": "lo",
+  "7": " world",
+  "8": "�",
+  "9": "!",
+  "10": "<s>",
+  "11": "Hi",
+  "12": " there",
+  "13": "é",
+  "20": "a",
+  "21": "b"
+ },
+ "seeded": true,
+ "input": {
+  "path": "/v1beta/models/gemini-x:generateContent",
+  "query": {},
+  "body": {
+   "systemInstruction": {
+    "parts": [
+     {
+      "text": "Be brief."
+     }
+    ]
+   },
+   "contents": [
+    {
+     "role": "user",
+     "parts": [
+      {
+       "text": "Weather?"
+      }
+     ]
+    },
+    {
+     "role": "model",
+     "parts": [
+      {
+       "text": "x",
+       "thought": true
+      },
+      {
+       "functionCall": {
+        "name": "get_weather",
+        "args": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "parts": [
+      {
+       "functionResponse": {
+        "name": "get_weather",
+        "response": {
+         "temp": 20
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "functionDeclarations": [
+      {
+       "name": "get_weather",
+       "description": "w",
+       "parameters": {
+        "type": "OBJECT",
+        "properties": {
+         "city": {
+          "type": "STRING"
+         }
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "toolConfig": {
+    "functionCallingConfig": {
+     "mode": "ANY",
+     "allowedFunctionNames": [
+      "get_weather"
+     ]
+    }
+   },
+   "generationConfig": {
+    "temperature": 0.5,
+    "topP": 0.5,
+    "topK": 5,
+    "presencePenalty": 0.25,
+    "frequencyPenalty": 0.125,
+    "seed": 9,
+    "maxOutputTokens": 20,
+    "stopSequences": [
+     "END"
+    ],
+    "responseMimeType": "application/json",
+    "responseSchema": {
+     "type": "OBJECT"
+    },
+    "thinkingConfig": {
+     "thinkingBudget": 0,
+     "includeThoughts": true
+    }
+   }
+  },
+  "time": 1758400000
+ },
+ "choices": [
+  {
+   "events": [],
+   "outcome": {
+    "finish": "abort",
+    "stop_sequence": null,
+    "stop_reason": null,
+    "stop_token": null,
+    "prompt_tokens": 9,
+    "cached_tokens": 2,
+    "completion_tokens": 4,
+    "content": "",
+    "reasoning": " r ",
+    "tool_calls": [
+     {
+      "id": "call_abc123_0",
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\"}"
+     }
+    ],
+    "logprobs": [],
+    "prompt_logprobs": [],
+    "prompt_token_ids": [],
+    "token_ids": []
+   }
+  }
+ ]
+}

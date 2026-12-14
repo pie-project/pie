@@ -1,0 +1,56 @@
+{
+  "frames": [
+    "{\"data\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hmm\",\"thought\":true}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-x\",\"responseId\":\"abc123\"}}",
+    "{\"data\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-x\",\"responseId\":\"abc123\"}}",
+    "{\"data\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-x\",\"responseId\":\"abc123\"}}",
+    "{\"data\":{\"candidates\":[{\"content\":{\"parts\":[],\"role\":\"model\"},\"index\":0,\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-x\",\"responseId\":\"abc123\",\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4,\"totalTokenCount\":13}}}"
+  ],
+  "result": {
+    "ok": ""
+  },
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [],
+      "tool_choice": "auto",
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": null,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": null,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 1024,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "enabled",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": false,
+      "choice": 0
+    }
+  ]
+}

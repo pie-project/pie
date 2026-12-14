@@ -1,0 +1,61 @@
+{
+  "frames": [],
+  "result": {
+    "ok": "{\"id\":\"cmpl-abc123\",\"object\":\"text_completion\",\"created\":1758400000,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"text\":\"x\",\"logprobs\":null,\"finish_reason\":\"stop\",\"stop_reason\":\"\\n\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
+  },
+  "requests": [
+    {
+      "messages": [],
+      "raw_prompt": null,
+      "prompt_tokens": [
+        1,
+        2,
+        3
+      ],
+      "tools": [],
+      "tool_choice": "auto",
+      "response_format": {
+        "structural_tag": {
+          "structures": [
+            {
+              "begin": "<f=a>",
+              "schema": "{\"type\":\"object\"}",
+              "end": "</f>"
+            }
+          ],
+          "triggers": [
+            "<f="
+          ]
+        }
+      },
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": null,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": null,
+        "logprobs_mode": "RawLogits",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 16,
+      "min_tokens": 1,
+      "ignore_eos": true,
+      "stop": [
+        "\n"
+      ],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "model_default",
+      "effort": "xhigh",
+      "stream": false,
+      "return_token_ids": false,
+      "choice": 0
+    }
+  ]
+}

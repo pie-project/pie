@@ -1,0 +1,7 @@
+{
+  "frames": [],
+  "result": {
+    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"`previous_response_id` is not supported: this server keeps no conversation state; send the whole conversation as `input`\",\"type\":\"invalid_request_error\",\"param\":\"previous_response_id\",\"code\":null}}}"
+  },
+  "requests": []
+}

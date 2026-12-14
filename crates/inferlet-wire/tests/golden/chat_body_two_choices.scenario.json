@@ -1,0 +1,159 @@
+{
+ "adapter": "openai",
+ "short_id": "abc123",
+ "model": "test-model",
+ "prefix_tokens": 1,
+ "prompt_tokens": 7,
+ "decode": {
+  "5": "Hel",
+  "6": "lo",
+  "7": " world",
+  "8": "�",
+  "9": "!",
+  "10": "<s>",
+  "11": "Hi",
+  "12": " there",
+  "13": "é",
+  "20": "a",
+  "21": "b"
+ },
+ "seeded": true,
+ "input": {
+  "path": "/v1/chat/completions",
+  "query": {},
+  "body": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "n": 2,
+   "seed": 42,
+   "logprobs": true,
+   "top_logprobs": 1,
+   "prompt_logprobs": 1,
+   "return_token_ids": true,
+   "return_tokens_as_token_ids": true
+  },
+  "time": 1758400000
+ },
+ "choices": [
+  {
+   "events": [
+    {
+     "text": "Hello"
+    }
+   ],
+   "outcome": {
+    "finish": "stop",
+    "stop_sequence": null,
+    "stop_reason": null,
+    "stop_token": null,
+    "prompt_tokens": 9,
+    "cached_tokens": 2,
+    "completion_tokens": 4,
+    "content": "Hello",
+    "reasoning": "  thought  ",
+    "tool_calls": [],
+    "logprobs": [
+     {
+      "token": 5,
+      "logprob": -0.5,
+      "rank": null,
+      "top": [
+       [
+        5,
+        -0.5
+       ]
+      ]
+     },
+     {
+      "token": 6,
+      "logprob": -0.75,
+      "rank": null,
+      "top": [
+       [
+        9,
+        -0.25
+       ]
+      ]
+     }
+    ],
+    "prompt_logprobs": [
+     [
+      10,
+      null
+     ],
+     [
+      11,
+      {
+       "logprob": -1.5,
+       "rank": 2,
+       "top": [
+        [
+         12,
+         -0.5
+        ],
+        [
+         11,
+         -1.5
+        ]
+       ]
+      }
+     ]
+    ],
+    "prompt_token_ids": [
+     10,
+     11
+    ],
+    "token_ids": [
+     5,
+     6
+    ]
+   }
+  },
+  {
+   "events": [],
+   "outcome": {
+    "finish": "length",
+    "stop_sequence": null,
+    "stop_reason": null,
+    "stop_token": null,
+    "prompt_tokens": 9,
+    "cached_tokens": 2,
+    "completion_tokens": 4,
+    "content": "",
+    "reasoning": "",
+    "tool_calls": [
+     {
+      "id": "call_abc123_1_0",
+      "name": "get_weather",
+      "arguments": "{}"
+     }
+    ],
+    "logprobs": [
+     {
+      "token": 7,
+      "logprob": -0.5,
+      "rank": null,
+      "top": [
+       [
+        7,
+        -0.5
+       ]
+      ]
+     }
+    ],
+    "prompt_logprobs": [],
+    "prompt_token_ids": [
+     10,
+     11
+    ],
+    "token_ids": [
+     7
+    ]
+   }
+  }
+ ]
+}

@@ -1,0 +1,7 @@
+{
+  "frames": [],
+  "result": {
+    "err": "{\"status\":404,\"body\":{\"error\":{\"code\":404,\"message\":\"method `countTokens` is not supported\",\"status\":\"NOT_FOUND\"}}}"
+  },
+  "requests": []
+}

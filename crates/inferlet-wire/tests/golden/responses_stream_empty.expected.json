@@ -1,0 +1,61 @@
+{
+  "frames": [
+    "{\"event\":\"response.created\",\"data\":{\"response\":{\"id\":\"resp_abc123\",\"object\":\"response\",\"created_at\":1758400000,\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"test-model\",\"output\":[],\"usage\":null,\"parallel_tool_calls\":true,\"previous_response_id\":null,\"store\":false,\"metadata\":{}},\"type\":\"response.created\",\"sequence_number\":0}}",
+    "{\"event\":\"response.in_progress\",\"data\":{\"response\":{\"id\":\"resp_abc123\",\"object\":\"response\",\"created_at\":1758400000,\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"test-model\",\"output\":[],\"usage\":null,\"parallel_tool_calls\":true,\"previous_response_id\":null,\"store\":false,\"metadata\":{}},\"type\":\"response.in_progress\",\"sequence_number\":1}}",
+    "{\"event\":\"response.output_item.added\",\"data\":{\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_abc123_0\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}]},\"type\":\"response.output_item.added\",\"sequence_number\":2}}",
+    "{\"event\":\"response.content_part.added\",\"data\":{\"item_id\":\"msg_abc123_0\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]},\"type\":\"response.content_part.added\",\"sequence_number\":3}}",
+    "{\"event\":\"response.output_text.delta\",\"data\":{\"item_id\":\"msg_abc123_0\",\"output_index\":0,\"content_index\":0,\"delta\":\"\",\"logprobs\":[],\"type\":\"response.output_text.delta\",\"sequence_number\":4}}",
+    "{\"event\":\"response.output_text.done\",\"data\":{\"item_id\":\"msg_abc123_0\",\"output_index\":0,\"content_index\":0,\"text\":\"\",\"logprobs\":[],\"type\":\"response.output_text.done\",\"sequence_number\":5}}",
+    "{\"event\":\"response.content_part.done\",\"data\":{\"item_id\":\"msg_abc123_0\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]},\"type\":\"response.content_part.done\",\"sequence_number\":6}}",
+    "{\"event\":\"response.output_item.done\",\"data\":{\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_abc123_0\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}]},\"type\":\"response.output_item.done\",\"sequence_number\":7}}",
+    "{\"event\":\"response.completed\",\"data\":{\"response\":{\"id\":\"resp_abc123\",\"object\":\"response\",\"created_at\":1758400000,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"test-model\",\"output\":[{\"type\":\"message\",\"id\":\"msg_abc123_0\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}]}],\"usage\":{\"input_tokens\":9,\"output_tokens\":4,\"total_tokens\":13,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens_details\":{\"reasoning_tokens\":0}},\"parallel_tool_calls\":true,\"previous_response_id\":null,\"store\":false,\"metadata\":{}},\"type\":\"response.completed\",\"sequence_number\":8}}"
+  ],
+  "result": {
+    "ok": ""
+  },
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi",
+          "reasoning": "",
+          "images": [],
+          "tool_calls": [],
+          "tool_name": null
+        }
+      ],
+      "raw_prompt": null,
+      "prompt_tokens": null,
+      "tools": [],
+      "tool_choice": "auto",
+      "response_format": "text",
+      "sampling": {
+        "speculative": true,
+        "speculative_sampled": false,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": null,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "min_p": 0.0,
+        "logprobs": null,
+        "logprobs_mode": "RawLogprobs",
+        "prompt_logprobs": null
+      },
+      "max_tokens": 1024,
+      "min_tokens": 0,
+      "ignore_eos": false,
+      "stop": [],
+      "stop_token_ids": [],
+      "include_stop_str_in_output": false,
+      "thinking": "model_default",
+      "effort": "xhigh",
+      "stream": true,
+      "return_token_ids": false,
+      "choice": 0
+    }
+  ]
+}

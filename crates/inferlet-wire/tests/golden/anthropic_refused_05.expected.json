@@ -1,0 +1,7 @@
+{
+  "frames": [],
+  "result": {
+    "err": "{\"status\":400,\"body\":{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages[0]: block type `document` is not supported; only `text`, `image` and `tool_result` are\"}}}"
+  },
+  "requests": []
+}
