@@ -16,6 +16,7 @@
 #
 #   bash scripts/ci/driver-e2e.sh            # the chatml driver
 #   PIE_DRIVER=none bash scripts/ci/driver-e2e.sh   # the built-ins, for comparison
+#   PIE_E2E_RECORD=out.jsonl ...             # also record tests/drivers/compare.py's replies
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -94,6 +95,10 @@ base="http://127.0.0.1:$port"
 status=0
 echo "== compat API suite against $driver"
 uv run --with openai --with anthropic --with google-genai python tests/builtins/test_compat.py --base-url "$base" || status=$?
+if [ -n "${PIE_E2E_RECORD:-}" ]; then
+    echo "== recording replies to $PIE_E2E_RECORD"
+    python3 tests/drivers/compare.py record "$base" "$PIE_E2E_RECORD" || status=$?
+fi
 if [ -n "${PIE_E2E_PROBE:-}" ]; then
     echo "== probe"
     $PIE_E2E_PROBE "$base" || status=$?
