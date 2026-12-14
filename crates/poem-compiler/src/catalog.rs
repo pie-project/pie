@@ -860,6 +860,11 @@ impl Tree {
             if let Some(name) = one_file(&dir) {
                 let text = std::fs::read_to_string(&dir)
                     .map_err(|why| io(&format!("read {dir:?}"), why))?;
+                // A program's entry (`MODEL = model(...)`) is opened alone,
+                // by `Program::open`, never as a package of the catalog.
+                if poem::star::is_entry(&text) {
+                    continue;
+                }
                 let file = format!("{name}.poem");
                 packages.push((name, vec![(file, text)]));
                 continue;
@@ -894,6 +899,9 @@ impl Tree {
             if dir == "lib" || dir.starts_with("lib/") {
                 let name = format!("{LIBRARY}{}", &path["lib/".len()..]);
                 put(&mut self.library, name, text);
+            } else if dir.is_empty() && poem::star::is_entry(&text) {
+                // A program's entry is no package: one it replaces goes.
+                self.packages.retain(|(name, _)| name != stem);
             } else if dir.is_empty() {
                 let at = package_at(&mut self.packages, stem);
                 *at = vec![(file.to_string(), text)];
