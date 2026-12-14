@@ -1479,7 +1479,7 @@ pub fn matmul_select_dense_batched(
         })
     };
     let tile = tile_rows(pairs, experts, tuning);
-    let mpp = dense_mpp_point(x.width, y.width, tile, tuning).filter(|&(_, bn)| pieces_hold(bn));
+    let mpp = dense_mpp_point(x.width, y.width, tile, tuning, pieces_hold);
     let tile = if mpp.is_some() {
         tile
     } else {
@@ -1617,8 +1617,10 @@ const DENSE_MPP_SIMDGROUPS: u32 = 4;
 
 /// The routed tensor-op tile `(rows, columns)` a dense (bf16) routed matmul
 /// over `width` inputs into `out` columns takes at `tile` rows an expert,
-/// where the GPU has tensor ops and the shape is whole 64-wide steps and
-/// tiles: the sorted tile's rows, 128 columns where they are whole 128s. On
+/// where the GPU has tensor ops and the contraction is whole 64-wide steps:
+/// the sorted tile's rows by the widest of 128, 64 or 32 columns, at most
+/// twice the rows, that tiles `out`, where `holds` 32 columns (a cut bank's pieces hold whole 32s; a
+/// tile across a piece's edge lands 32 columns at a time). On
 /// an M5 Max the simdgroup tiles it replaces run a prompt's routed experts at
 /// a quarter of the tensor ops' rate.
 fn dense_mpp_point(
@@ -1626,12 +1628,19 @@ fn dense_mpp_point(
     out: u32,
     tile: u32,
     tuning: &crate::kernels_metal::Tuning,
+    holds: impl Fn(u32) -> bool,
 ) -> Option<(u32, u32)> {
-    let fits = tuning.tensor_ops()
-        && MOE_TILE_ROWS[1..].contains(&tile)
-        && width.is_multiple_of(64)
-        && out.is_multiple_of(64);
-    fits.then(|| (tile, if out.is_multiple_of(128) { 128 } else { 64 }))
+    let fits =
+        tuning.tensor_ops() && MOE_TILE_ROWS[1..].contains(&tile) && width.is_multiple_of(64);
+    if !fits {
+        return None;
+    }
+    // At most twice the tile's rows: a decode's few rows an expert spread
+    // over more threadgroups, a prompt's reuse each weight row it reads.
+    let bn = [128, 64, 32]
+        .into_iter()
+        .find(|&bn| bn <= 2 * tile && out.is_multiple_of(bn))?;
+    holds(32).then_some((tile, bn))
 }
 
 /// The routed tensor-op tile's pipeline for a `bm` x `bn` tile.

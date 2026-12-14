@@ -168,25 +168,18 @@ dense_gemm_thin(const device bfloat *act [[buffer(0)]], const device bfloat *w [
 // matmul: row tile `position.y` (whole, `M` rows) belongs to expert `tile_expert[position.y]`
 // (none past the stack's end), whose [N][K] plane sits in the contiguous bank or where its
 // table says; a threadgroup lands an `M` x `N` tile, the contraction walked 64 at a time
-// (whole 64-wide steps), and `N` is whole column tiles that each sit inside one table piece.
+// (whole 64-wide steps); a cut table's pieces hold whole 32-column tiles.
 // `dense_gemm_t_routed`'s arguments and grid, on the tensor ops.
+// One `M` x `N` tile of a routed expert's rows `column ..`, all inside one table piece.
 template <int M, int N, int S>
-[[kernel]] void dense_gemm_mpp_routed(const device bfloat *w [[buffer(0)]],
-                                      const device bfloat *act [[buffer(1)]],
-                                      device bfloat *y [[buffer(2)]],
-                                      const constant int &K [[buffer(3)]],
-                                      const constant int &columns [[buffer(4)]],
-                                      const device int *tile_expert [[buffer(12)]],
-                                      PIE_EXPERT_TABLE_ARGS,
-                                      uint3 position [[threadgroup_position_in_grid]]) {
-  const int e = tile_expert[position.y];
-  if (e < 0)
-    return;
-  const uint row = position.y * M, column = position.x * N;
+inline void dense_mpp_routed_tile(const device bfloat *w, const device bfloat *act,
+                                  device bfloat *y, int K, int columns,
+                                  const device ExpertPlaneAt *codes_at, int pieces,
+                                  int piece_rows, uint e, uint row, uint column) {
   const ulong row_bytes = ulong(K) * sizeof(bfloat);
   const device bfloat *we = (const device bfloat *)expert_plane(
       (const device char *)w, codes_at, pieces, piece_rows, ulong(columns) * row_bytes, row_bytes,
-      uint(e), column);
+      e, column);
   auto activations = tensor(const_cast<device bfloat *>(act) + ulong(row) * K,
                             dextents<int, 2>{K, M}, array<int, 2>{1, K});
   auto weights = tensor(const_cast<device bfloat *>(we) + ulong(column) * K,
@@ -212,6 +205,32 @@ template <int M, int N, int S>
   auto destination = tensor(y + ulong(row) * columns + column, dextents<int, 2>{columns, M},
                             array<int, 2>{1, columns});
   converted.store(destination.template slice<N, M>(0, 0));
+}
+
+// A column tile across a cut piece's edge lands as 32-wide tiles, each inside one piece
+// (pieces hold whole 32s).
+template <int M, int N, int S>
+[[kernel]] void dense_gemm_mpp_routed(const device bfloat *w [[buffer(0)]],
+                                      const device bfloat *act [[buffer(1)]],
+                                      device bfloat *y [[buffer(2)]],
+                                      const constant int &K [[buffer(3)]],
+                                      const constant int &columns [[buffer(4)]],
+                                      const device int *tile_expert [[buffer(12)]],
+                                      PIE_EXPERT_TABLE_ARGS,
+                                      uint3 position [[threadgroup_position_in_grid]]) {
+  const int e = tile_expert[position.y];
+  if (e < 0)
+    return;
+  const uint row = position.y * M, column = position.x * N;
+  if (N > 32 && pieces > 0 &&
+      column / uint(piece_rows) != (column + N - 1) / uint(piece_rows)) {
+    for (uint at = 0; at < uint(N); at += 32)
+      dense_mpp_routed_tile<M, 32, S>(w, act, y, K, columns, codes_at, pieces, piece_rows,
+                                      uint(e), row, column + at);
+    return;
+  }
+  dense_mpp_routed_tile<M, N, S>(w, act, y, K, columns, codes_at, pieces, piece_rows, uint(e),
+                                 row, column);
 }
 
 #define PIE_DENSE_MPP_ROUTED_POINT(name, m, n, s)                                                  \

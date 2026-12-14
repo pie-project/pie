@@ -155,26 +155,34 @@ fn a_cut_banks_routed_rows_read_each_piece_where_its_table_says() {
     };
     let handles = Handles::new();
     let pipelines = Pipelines::new();
-    let plain = backend_metal::chip::tuning(
-        r#"
-[kernel]
-moe.tile_rows = [{ value = 16 }]
-"#,
-        false,
-    );
+    // 16-row tiles take 32-wide tensor-op tiles, 64-row ones up to 128-wide.
+    let tunings: Vec<_> = [16, 64]
+        .into_iter()
+        .map(|rows| {
+            backend_metal::chip::tuning(
+                &format!("[kernel]\nmoe.tile_rows = [{{ value = {rows} }}]\n"),
+                false,
+            )
+        })
+        .flat_map(|plain| [plain.clone(), plain.with_family(device.family())])
+        .collect();
     let (experts, tokens, top_k, k) = (6u32, 40u32, 2u32, 128u32);
-    // (columns, rows a piece, batched); on a GPU with tensor ops 128 columns
-    // in whole 128-row pieces take the tensor-op tile, and 64-row pieces,
-    // which split its column tile, the simdgroup tiles.
+    // (columns, rows a piece, batched); on a GPU with tensor ops the tensor-op
+    // tile takes the widest of 128, 64 or 32 columns that tiles the columns,
+    // and a tile across a piece's edge (96-row pieces under 128- and 64-wide
+    // tiles, as Qwen3-30B-A3B's 224-row gate-up pieces) lands 32 at a time.
     let cases = [
         (96u32, 64u32, true),
         (96, 32, true),
         (96, 48, false),
         (128, 128, true),
         (128, 64, true),
+        (224, 96, true),
+        (256, 96, true),
+        (192, 96, true),
     ];
-    for (tuning, (n, piece_rows, batches)) in [plain.clone(), plain.with_family(device.family())]
-        .into_iter()
+    for (tuning, (n, piece_rows, batches)) in tunings
+        .iter()
         .flat_map(|tuning| cases.map(|case| (tuning.clone(), case)))
     {
         let pieces = n.div_ceil(piece_rows);
