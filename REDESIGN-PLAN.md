@@ -494,3 +494,14 @@ that behavior.
   - Config knobs are only kv_dtype and tp/pp/ep.
   - Stamps hold the entry path and the transitive digest. This is transitional until Phase 2b.
   - Slug parsing is deleted once the last family is converted.
+- **Media decisions.**
+  - New resize variants:
+    - `fixed(height, width)`: refuses an empty still;
+    - `fit(longest, step)`: Pixtral;
+    - `budget(factor, max_pixels)`: Gemma 4.
+  - MLA state: `state(..., by_kv = {kv dtype: layout})`.
+  - Transitional `media.image(markers=)`, for today's host splice only. Phase 4 deletes it.
+  - Vision encoders keep no media; driver-fed pixels match the old packages. Later item:
+    media on a model that has no parts.
+- **Stack 4 merge fix:** 165ad5d39 adds `roles` to the tokenizer worker's test spec. W7
+  added the field.
