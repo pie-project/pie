@@ -241,9 +241,15 @@ Pre-existing failure on main, not caused by the redesign:
   eps) are what the entry file states, unchecked. Parts are collected per chosen format in
   `live_parts`.
 - **Shape checks.** `Program::import` checks whole-tensor raw reads against the stored
-  extents. Slice, concat and quantized-unpack reads are left to the plan-time
-  `verify::check_contract`, pending confirmation that it runs on every serving boot path
-  before the first forward.
+  extents and names the tensor. Every other declared-shape read is checked at boot by
+  `checkpoint::plan::build` (`check_declared_shape`, build.rs:340-366), which runs before the
+  first forward on CUDA, Metal, Vulkan/WGPU, XLA, the default Cerebras path, overwrite and raw
+  identify. `verify::check_contract` is not on any serving path. Gaps, all pre-existing:
+  1. **Bug:** the CPU backend reads params by name with no contract. A missing name serves
+     zeros (`backend-cpu/src/lib.rs:183`), and its length check is a `debug_assert`.
+  2. The Cerebras `knobs.weights` path (`prepare.rs:337`) skips land and compile.
+  3. Quantized planes carry no declared shape (`poem/src/import.rs:984`). Whether
+     scales and unpack catch an extent mismatch is checked in W6 step 4.
 - **`//lib/` inside lib files.** While both styles coexist, files under `models/lib/` may
   still `load("//lib/…")`. New-style entry and family files must use `./` or `../`.
   **TODO at SPECS removal:** rewrite the six lib loads as relative paths in one go. This
