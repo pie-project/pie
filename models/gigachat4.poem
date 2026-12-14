@@ -369,6 +369,14 @@ def model(c, deploy):
 
 # How a GigaChat-4 checkpoint is laid out (Hugging Face `model.layers.`).
 
+def widened_rows(reads, name, at, width):
+    """Rows `at` to `at + width` of `name` widened to bf16 by their block
+    factors, in a tensor of their own (joined e4m3 runs, left to the landing
+    cast, were read with no factors at all)."""
+    leg = "{}.rows{}".format(name, at)
+    reads.push(tensor(leg, src(name).slice(0, at, width).cast(raw(dtype.bf16)), raw(dtype.bf16), internal = True))
+    return out(leg)
+
 def checkpoints(m):
     c = m.spec
     moe_layers = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
@@ -426,12 +434,11 @@ def checkpoints(m):
                     read_weight(reads, g.in_qkv, qkvz, rows = pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g), quantized = "widen")
                     read_weight(reads, g.in_z, qkvz, rows = pick(2 * c.k_dim + v_g, v_g), quantized = "widen")
                 else:
-                    # Widened whole first: a row gather lowers only over a
-                    # whole tensor, not over the widening's computed rows.
-                    # Each head's q, k, v and z rows start on a block row, so
-                    # each run widens as a slice of the source (a gather lowers
-                    # over a source, not over a widening's computed rows).
-                    runs = lambda at, width: [src(qkvz).slice(0, h * stride + at, width) for h in range(c.k_heads)]
+                    # A row gather lowers only over a source, not over a
+                    # widening's computed rows. Each head's q, k, v and z rows
+                    # start on a block row, so each run is widened by its block
+                    # factors in a tensor of its own, and the runs are joined.
+                    runs = lambda at, width: [widened_rows(reads, qkvz, h * stride + at, width) for h in range(c.k_heads)]
                     qkv = [r for at, width in [(0, c.k_dim), (c.k_dim, c.k_dim), (2 * c.k_dim, v_g)] for r in runs(at, width)]
                     land(reads, g.in_qkv, concat(0, qkv))
                     land(reads, g.in_z, concat(0, runs(2 * c.k_dim + v_g, v_g)))
