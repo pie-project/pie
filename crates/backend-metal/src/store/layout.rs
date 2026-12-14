@@ -615,7 +615,12 @@ impl Layout {
             // `RS_SNAPSHOTS` rows a lane), and a windowed snapshot its own
             // copies after the forward.
             snapshots_per_lane: true,
-            ring_grows: false,
+            // A lane's table reads its ring pages for its rows `[0, end)`
+            // alone (`store::windowed::WindowedLane::pages`), and its folds,
+            // fills and snapshot copies stay within them: a record's ring
+            // holds the pieces its rows reach, the rest padding no fire
+            // touches.
+            ring_grows: true,
             eager_rungs: Vec::new(),
             held_bytes: 0,
             outside_bytes: 0,
