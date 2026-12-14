@@ -3355,6 +3355,25 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         {
             Ok(Dtype::Mxfp4)
         }
+        // MXFP4 as releases otherwise spell it (Ergo's banks, ERNIE 5.5's
+        // experts): e2m1 pairs (u8 or i8) beside e8m0 exponents named
+        // `{name}_scale`, `{name}.scale` or `{name}_scale_inv`, one a 32
+        // values (a sixteenth of the codes' bytes), with no tensor scale
+        // beside them as NVFP4's e4m3 ones have.
+        DType::U8 | DType::I8
+            if ["_scale", ".scale", "_scale_inv"].iter().any(|leaf| {
+                let scale = format!("{name}{leaf}");
+                let last = |n: &str| src.get(n).and_then(|t| t.shape().last().copied());
+                matches!(
+                    stored_encoding(src, &scale),
+                    Ok(Encoding::Raw(DType::U8 | DType::E8m0))
+                ) && last(&scale).is_some_and(|c| c > 0 && last(name) == Some(16 * c))
+                    && !has(&format!("{scale}2"))
+                    && !has(&format!("{scale}_2"))
+            }) =>
+        {
+            Ok(Dtype::Mxfp4)
+        }
         DType::U32 if stored_mlx_codes(src, name)? => {
             let columns = w.shape.last().copied().unwrap_or(0);
             let columns = i64::try_from(columns).expect("an extent inside i64");
@@ -3908,7 +3927,8 @@ mod tests {
     /// MXFP4 codes beside u8 e8m0 exponents are told as MXFP4 in each
     /// spelling a checkpoint stores them in (mlx_lm's u32 words beside
     /// `.scales`, Transformers' `_blocks` beside `_scales`, a release's
-    /// `.weight` bytes beside `.weight_scale`), where affine words beside
+    /// `.weight` bytes beside `.weight_scale`, bytes beside `_scale`,
+    /// `.scale` or `_scale_inv` a sixteenth as wide), where affine words beside
     /// bf16 `.scales` and `.biases` keep their width and grouping and NVFP4
     /// pairs beside e4m3 scales and a tensor scale stay NVFP4.
     fn mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled() {
@@ -3930,6 +3950,14 @@ mod tests {
         add("nv.weight", vec![R, C / 2], ztensor::Leaf::U8, 1);
         add("nv.weight_scale", vec![R, C / 16], ztensor::Leaf::E4M3, 1);
         add("nv.weight_scale_2", vec![], ztensor::Leaf::F32, 4);
+        add("bank", vec![2, R, C / 2], ztensor::Leaf::U8, 1);
+        add("bank_scale", vec![2, R, C / 32], ztensor::Leaf::U8, 1);
+        add("dotted", vec![R, C / 2], ztensor::Leaf::U8, 1);
+        add("dotted.scale", vec![R, C / 32], ztensor::Leaf::U8, 1);
+        add("expert.weight", vec![R, C / 2], ztensor::Leaf::I8, 1);
+        add("expert.weight_scale_inv", vec![R, C / 32], ztensor::Leaf::E8M0, 1);
+        add("odd", vec![R, C / 2], ztensor::Leaf::U8, 1);
+        add("odd_scale", vec![R, C / 16], ztensor::Leaf::U8, 1);
         // A container is written in its names' order.
         planes.sort_by(|a, b| a.0.cmp(b.0));
         let mut writer = ztensor::Writer::create(&path).expect("the container opens");
@@ -3948,6 +3976,11 @@ mod tests {
         assert_eq!(told("leg.weight"), Dtype::Mxfp4);
         assert_eq!(told("affine.weight"), Dtype::U4g64);
         assert_eq!(told("nv.weight"), Dtype::Nvfp4);
+        assert_eq!(told("bank"), Dtype::Mxfp4);
+        assert_eq!(told("dotted"), Dtype::Mxfp4);
+        assert_eq!(told("expert.weight"), Dtype::Mxfp4);
+        // Bytes beside a scale of another extent are bytes.
+        assert_eq!(told("odd"), Dtype::U8);
     }
 
     /// A bank of four experts cut along its experts over two tensor ranks:
