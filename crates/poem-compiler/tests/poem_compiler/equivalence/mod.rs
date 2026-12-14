@@ -13,6 +13,7 @@
 //! stated by its group (`act`), as a program is given it.
 
 pub mod audio;
+pub mod chatterbox;
 pub mod f5_tts;
 pub mod kokoro;
 pub mod omnivoice;
