@@ -446,3 +446,9 @@ that behavior.
   tokenizer.wit gains `role(name) -> option<u32>`, and Phase 4's named tokenizer handle keeps
   it. First use: FLUX.2 pads its prompt to the 512 rows the denoise lane states
   (`rows = exact(512)`), matching BFL's official code.
+- **A tokenizer file may extend its spec with added tokens only.** The mlx-community
+  Qwen3.5/3.6 repacks ship 7 extra audio added tokens (248077 ids, against 248070 in the
+  official releases). A file passes if its base vocab, merges, split, normalization and
+  specials match the spec exactly, and its extra ids are added tokens at or above the spec's
+  vocab and below the embedding rows. Extras get no role. Deleting the old `qwen35.poem` waits
+  on this and on the GGUF tokenizer source.
