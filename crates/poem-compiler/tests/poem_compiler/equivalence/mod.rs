@@ -17,6 +17,7 @@ pub mod gpt_neox;
 pub mod gpt_oss;
 pub mod lfm2_moe;
 pub mod lfm3;
+pub mod mimo2;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

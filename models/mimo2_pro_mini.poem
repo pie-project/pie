@@ -1,0 +1,31 @@
+# MiMo-V2.6 Pro as a miniature: the release's layers 0, 1, 2 and 7, eight
+# of its experts.
+
+load("./lib/mimo2.poem", "mimo2")
+
+SIZE = struct(
+    layers = 4,
+    vocab = 152576,
+    hidden = 6144,
+    full = [0, 3],
+    dense = [0],
+    q_heads = 128,
+    full_kv_heads = 8,
+    window_kv_heads = 8,
+    qk_head_dim = 192,
+    v_head_dim = 128,
+    padded_head_dim = 256,
+    rotary_dim = 64,
+    full_theta = 10000000.0,
+    window_theta = 10000.0,
+    window = 128,
+    value_scale = 0.612,
+    experts = 8,
+    top_k = 8,
+    inter = 2048,
+    dense_inter = 16384,
+    norm_eps = 1e-5,
+    shards = 8,
+)
+
+MODEL = mimo2(SIZE)
