@@ -7,8 +7,8 @@ use eta_dsl::Tensor;
 
 pub mod prelude {
     pub use super::{
-        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, Trace, apg, at, cfg_combine,
-        dynamic_shift, euler_step, noise, rng_state,
+        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, ReadSchedule, Trace, apg, at,
+        cfg_combine, dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -47,6 +47,14 @@ fn bits<S: serde::Serializer>(xs: &[f32], s: S) -> Result<S::Ok, S::Error> {
 pub struct FlowMatchEuler {
     pub sigmas: Vec<f32>,
     pub train_steps: u32,
+    /// The timestep of each sigma as the model states it (its `schedule`
+    /// reading's `timesteps`), one a sigma; empty where it states none and
+    /// a timestep is the sigma times `train_steps`.
+    pub timesteps: Vec<f32>,
+    /// The expert each step fires (its `schedule` reading's `expert`): 0
+    /// the `denoise` reading, `k` the `denoise_{k+1}`; empty where the
+    /// model states one expert.
+    pub experts: Vec<u32>,
 }
 
 impl FlowMatchEuler {
@@ -85,23 +93,67 @@ impl FlowMatchEuler {
         Ok(FlowMatchEuler {
             sigmas,
             train_steps: fact.train_steps.max(1),
+            timesteps: Vec::new(),
+            experts: Vec::new(),
         })
     }
 
     /// The model's own schedule for `steps` steps over a latent of `cells`
     /// cells, fired from its `schedule` reading (the model computes it: a
-    /// row of `sigmas` as wide as the lane's output states); the stated
-    /// schedule fact where the model has no such reading.
+    /// row of `sigmas`, and of `timesteps` where it states them, as wide as
+    /// the lane's outputs); the stated schedule fact where the model has no
+    /// such reading.
     pub async fn of_model(steps: u32, cells: u32) -> Result<FlowMatchEuler, String> {
-        let Some(fact) = crate::model::schedule() else {
-            return Err("this model states no schedule; nothing here denoises".to_string());
-        };
-        match schedule_sigmas(steps, cells).await? {
-            Some(sigmas) => Ok(FlowMatchEuler {
-                sigmas,
-                train_steps: fact.train_steps.max(1),
+        let fact = crate::model::schedule();
+        match (schedule_sigmas(steps, cells).await?, fact) {
+            // The model's timesteps need no train steps of the host's.
+            (Some(read), fact) if !read.timesteps.is_empty() => Ok(FlowMatchEuler {
+                sigmas: read.sigmas,
+                train_steps: fact.map_or(1, |fact| fact.train_steps.max(1)),
+                timesteps: read.timesteps,
+                experts: read.experts,
             }),
-            None => FlowMatchEuler::from_schedule(&fact, steps, None),
+            (Some(read), Some(fact)) => Ok(FlowMatchEuler {
+                sigmas: read.sigmas,
+                train_steps: fact.train_steps.max(1),
+                timesteps: Vec::new(),
+                experts: read.experts,
+            }),
+            (Some(_), None) => Err(
+                "this model's `schedule` reads out no `timesteps` and it states no train steps"
+                    .to_string(),
+            ),
+            (None, Some(fact)) => FlowMatchEuler::from_schedule(&fact, steps, None),
+            (None, None) => Err("this model states no schedule; nothing here denoises".to_string()),
+        }
+    }
+
+    /// The schedule from step `from` on: a partial denoise (img2img's
+    /// strength) runs its last steps, sigmas and timesteps alike.
+    #[must_use]
+    pub fn skip(&self, from: usize) -> FlowMatchEuler {
+        let from = from.min(self.sigmas.len().saturating_sub(1));
+        FlowMatchEuler {
+            sigmas: self.sigmas[from..].to_vec(),
+            train_steps: self.train_steps,
+            timesteps: self
+                .timesteps
+                .get(from..)
+                .map_or_else(Vec::new, <[f32]>::to_vec),
+            experts: self
+                .experts
+                .get(from..)
+                .map_or_else(Vec::new, <[u32]>::to_vec),
+        }
+    }
+
+    /// The reading step `i` fires: `denoise` for expert 0 (and where the
+    /// model states one expert), `denoise_{k+1}` for expert `k`.
+    #[must_use]
+    pub fn reading(&self, i: u32) -> String {
+        match self.experts.get(i as usize) {
+            None | Some(0) => "denoise".to_string(),
+            Some(k) => format!("denoise_{}", k + 1),
         }
     }
 
@@ -113,6 +165,8 @@ impl FlowMatchEuler {
         FlowMatchEuler {
             sigmas,
             train_steps: train_steps.max(1),
+            timesteps: Vec::new(),
+            experts: Vec::new(),
         }
     }
 
@@ -137,6 +191,9 @@ impl FlowMatchEuler {
 
     #[must_use]
     pub fn timestep(&self, i: u32) -> f32 {
+        if let Some(&t) = self.timesteps.get(i as usize) {
+            return t;
+        }
         self.sigmas.get(i as usize).copied().unwrap_or(0.0) * self.train_steps as f32
     }
 
@@ -154,20 +211,42 @@ impl FlowMatchEuler {
     }
 }
 
-/// The `steps + 1` sigmas the model's `schedule` reading computes for a
-/// latent of `cells` cells, or `None` when the model has no such reading.
-/// One row of `sigmas`, as wide as the lane's output states, holds them; a
-/// count of steps it cannot hold is refused, naming that width.
-pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<Vec<f32>>, String> {
+/// What a model's `schedule` reading computes for one schedule: `steps + 1`
+/// sigmas, the timestep of each where the reading states `timesteps`, and
+/// the expert each step fires where it states `expert` (each empty where
+/// it does not).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadSchedule {
+    pub sigmas: Vec<f32>,
+    pub timesteps: Vec<f32>,
+    pub experts: Vec<u32>,
+}
+
+/// The schedule the model's `schedule` reading computes for `steps` steps
+/// over a latent of `cells` cells, or `None` when the model has no such
+/// reading. One row of `sigmas` (and of `timesteps`, where stated), as wide
+/// as the lane's output states, holds it: columns `0..steps` the schedule,
+/// column `steps` its terminal 0. A count of steps the row cannot hold is
+/// refused, naming that width.
+pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedule>, String> {
     let Ok(lane) = crate::model::lane_of(&[("reading", "schedule")]) else {
         return Ok(None);
     };
-    let width = lane
-        .outputs
-        .iter()
-        .find(|o| o.name == "sigmas")
-        .map(|o| o.width)
-        .ok_or("the `schedule` reading reads out no `sigmas`")?;
+    let width_of = |name: &str| {
+        lane.outputs
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| o.width)
+    };
+    let width = width_of("sigmas").ok_or("the `schedule` reading reads out no `sigmas`")?;
+    let stated = |name: &str| match width_of(name) {
+        None => Ok(false),
+        Some(w) if w == width => Ok(true),
+        Some(w) => Err(format!(
+            "the `schedule` reading's `{name}` is {w} wide and its `sigmas` {width}"
+        )),
+    };
+    let (timesteps, experts) = (stated("timesteps")?, stated("expert")?);
     let steps = steps.max(1);
     if steps >= width {
         return Err(format!(
@@ -185,13 +264,43 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<Vec<f32>>,
     pass.switch(0, "reading", "schedule")?;
     pass.input(0, "steps", &row(steps as f32))?;
     pass.input(0, "latent_cells", &row(cells as f32))?;
-    let out = Channel::new([1, width], crate::eta::dtype::f32);
-    pass.epilogue(move || out.put(crate::eta::intrinsics::output_rows(0, "sigmas", 1)));
+    let sig = Channel::new([1, width], crate::eta::dtype::f32);
+    let ts = timesteps.then(|| Channel::new([1, width], crate::eta::dtype::f32));
+    let ex = experts.then(|| Channel::new([1, width], crate::eta::dtype::f32));
+    pass.epilogue(move || {
+        sig.put(crate::eta::intrinsics::output_rows(0, "sigmas", 1));
+        if let Some(ts) = ts {
+            ts.put(crate::eta::intrinsics::output_rows(0, "timesteps", 1));
+        }
+        if let Some(ex) = ex {
+            ex.put(crate::eta::intrinsics::output_rows(0, "expert", 1));
+        }
+    });
     let pipe = Pipeline::new();
     pass.submit(&pipe)?;
-    let sigmas: Vec<f32> = out.take_host().await?;
-    out.release();
-    Ok(Some(sigmas[..=steps as usize].to_vec()))
+    let take = |ch: Channel| async move {
+        let row: Vec<f32> = ch.take_host().await?;
+        ch.release();
+        Ok::<_, String>(row[..=steps as usize].to_vec())
+    };
+    let sigmas = take(sig).await?;
+    let timesteps = match ts {
+        Some(ts) => take(ts).await?,
+        None => Vec::new(),
+    };
+    // An expert per step: the row's first `steps` columns, as whole numbers.
+    let experts = match ex {
+        Some(ex) => take(ex).await?[..steps as usize]
+            .iter()
+            .map(|&k| k.round().max(0.0) as u32)
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(Some(ReadSchedule {
+        sigmas,
+        timesteps,
+        experts,
+    }))
 }
 
 fn shift_sigma(sigma: f32, shift: f32) -> f32 {
@@ -420,6 +529,30 @@ pub struct Dpm2mChannels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stated_timestep_is_read_as_stated_and_skips_with_its_sigma() {
+        let sched = FlowMatchEuler {
+            sigmas: vec![1.0, 0.5, 0.0],
+            train_steps: 1000,
+            timesteps: vec![999.0, 480.0, 0.0],
+            experts: vec![0, 1],
+        };
+        assert_eq!(sched.reading(0), "denoise");
+        assert_eq!(sched.reading(1), "denoise_2");
+        assert_eq!(sched.skip(1).reading(0), "denoise_2");
+        assert_eq!(
+            FlowMatchEuler::from_sigmas(vec![1.0], 1).reading(0),
+            "denoise"
+        );
+        assert_eq!(sched.timesteps(), vec![999.0, 480.0]);
+        let tail = sched.skip(1);
+        assert_eq!(tail.sigmas, vec![0.5, 0.0]);
+        assert_eq!(tail.timesteps(), vec![480.0]);
+        let computed = FlowMatchEuler::from_sigmas(vec![1.0, 0.5], 1000);
+        assert_eq!(computed.timesteps(), vec![1000.0, 500.0]);
+        assert_eq!(computed.skip(1).timesteps(), vec![500.0]);
+    }
 
     #[test]
     fn latent_every_case() {

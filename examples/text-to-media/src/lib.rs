@@ -276,10 +276,7 @@ async fn main(input: Input) -> Result<Output> {
             ));
         }
         let run = ((steps as f32 * strength).round() as u32).clamp(1, steps);
-        sched = FlowMatchEuler::from_sigmas(
-            sched.sigmas[(steps - run) as usize..].to_vec(),
-            sched.train_steps,
-        );
+        sched = sched.skip((steps - run) as usize);
     }
     let sigma0 = sched.sigmas[0];
     let mut ts = sched.timesteps();
@@ -408,7 +405,10 @@ async fn main(input: Input) -> Result<Output> {
         k.put(&zero);
         t.put(at(&ts.read(), &zero));
     };
-    let denoise = |first: bool, with_sync: bool| -> Result<(ForwardPass, Option<Channel>)> {
+    let denoise = |reading: &str,
+                   first: bool,
+                   with_sync: bool|
+     -> Result<(ForwardPass, Option<Channel>)> {
         let pass = ForwardPass::new();
         let step_sync = with_sync.then(|| Channel::new([1], dtype::u32));
         // each image its group (and its negative's): a context lane and a latents lane each
@@ -423,7 +423,7 @@ async fn main(input: Input) -> Result<Output> {
                 .enumerate()
             {
                 let at = 2 * g as u32 + s as u32;
-                on(&pass, at, "denoise", stream)?;
+                on(&pass, at, reading, stream)?;
                 pass.group(at, g as u32)?;
                 for decl in &lane.inputs {
                     let ch = match decl.name.as_str() {
@@ -540,20 +540,36 @@ async fn main(input: Input) -> Result<Output> {
         });
         Ok((pass, step_sync))
     };
-    let head = denoise(true, host_step || (skip_vae && num_steps == 1))?;
-    let middle = denoise(false, host_step)?;
-    let tail = denoise(false, host_step || skip_vae)?;
+    // A pass for each expert's reading (the schedule's `expert` row; one
+    // `denoise` where it states none) and position (head, middle, tail),
+    // built once.
+    type Built = ((String, u8), (ForwardPass, Option<Channel>));
+    let mut passes: Vec<Built> = Vec::new();
     for step in 0..num_steps {
-        let (pass, sync) = if step == 0 {
-            &head
+        let place = if step == 0 {
+            0
         } else if step + 1 < num_steps {
-            &middle
+            1
         } else {
-            &tail
+            2
         };
+        let key = (sched.reading(step), place);
+        let i = match passes.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                let with_sync = match place {
+                    0 => host_step || (skip_vae && num_steps == 1),
+                    1 => host_step,
+                    _ => host_step || skip_vae,
+                };
+                passes.push((key.clone(), denoise(&key.0, place == 0, with_sync)?));
+                passes.len() - 1
+            }
+        };
+        let (pass, sync) = &passes[i].1;
         pass.submit(&pipe)?;
         if let Some(trace) = &mut trace {
-            trace.passes.push("denoise".into());
+            trace.passes.push(key.0);
         }
         if (host_step || (skip_vae && step + 1 == num_steps))
             && let Some(s) = sync

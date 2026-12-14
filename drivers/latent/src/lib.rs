@@ -193,7 +193,7 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
         k.put(&zero);
         t.put(at(&ts.read(), &zero));
     };
-    let denoise = |first: bool| -> Result<ForwardPass> {
+    let denoise = |reading: &str, first: bool| -> Result<ForwardPass> {
         let pass = ForwardPass::new();
         // each picture its group: a context lane and a latents lane
         for (g, ((ctx, len), x)) in conds.iter().zip(&xs).enumerate() {
@@ -202,7 +202,7 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
                 .enumerate()
             {
                 let at = 2 * g as u32 + s as u32;
-                on(&pass, at, "denoise", stream)?;
+                on(&pass, at, reading, stream)?;
                 pass.group(at, g as u32)?;
                 for decl in &lane.inputs {
                     let ch = match decl.name.as_str() {
@@ -254,13 +254,21 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
         });
         Ok(pass)
     };
-    let head = denoise(true)?;
-    let rest = denoise(false)?;
+    // A pass for each expert's reading (the schedule's `expert` row; one
+    // `denoise` where it states none) and position, built once.
+    let mut passes: Vec<((String, bool), ForwardPass)> = Vec::new();
     for step in 0..num_steps {
-        let pass = if step == 0 { &head } else { &rest };
-        pass.submit(&pipe)?;
+        let key = (sched.reading(step), step == 0);
+        let i = match passes.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                passes.push((key.clone(), denoise(&key.0, key.1)?));
+                passes.len() - 1
+            }
+        };
+        passes[i].1.submit(&pipe)?;
         if let Some(trace) = &mut trace {
-            trace.passes.push("denoise".into());
+            trace.passes.push(key.0);
         }
     }
 
