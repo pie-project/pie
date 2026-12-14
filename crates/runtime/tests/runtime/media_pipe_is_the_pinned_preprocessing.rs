@@ -23,12 +23,11 @@ impl Front {
         let d = poem_compiler::catalog::deployment(deployment)
             .unwrap_or_else(|| panic!("the catalog lists {deployment}"));
         let spec = d
-            .package
-            .image(&d.model.id, &d.deploy)
+            .image()
             .expect("the package states its media")
             .expect("a vision deployment reads stills");
         Front {
-            package: Arc::clone(&d.package),
+            package: Arc::clone(d.package().expect("a listed deployment is a package's")),
             id: d.model.id.clone(),
             deploy: d.deploy.clone(),
             spec,

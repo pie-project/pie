@@ -670,7 +670,7 @@ mod tests {
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
         for row in crate::catalog::deployments() {
-            let name = row.package.name();
+            let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {
@@ -735,7 +735,7 @@ mod tests {
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
         for row in crate::catalog::deployments() {
-            let name = row.package.name();
+            let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {

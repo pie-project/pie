@@ -156,7 +156,7 @@ pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> 
 pub fn compose(base: &str, overrides: &Overrides, platform: Platform) -> Result<String> {
     let base = deployment(base)?;
     let deploy = composed(&base.name, base.deploy.clone(), overrides)?;
-    let composed = Deployment::of(base.package.clone(), &base.model, deploy);
+    let composed = base.with(deploy);
     composed
         .check(platform)
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", composed.name))?;
@@ -728,8 +728,7 @@ fn request_inner(
             self::trace(&name, platform)?
         } else {
             let dep = deployment(&name)?;
-            dep.package
-                .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
+            dep.recorded(platform)
                 .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
         }
     };

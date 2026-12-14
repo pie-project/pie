@@ -256,7 +256,7 @@ fn model(source: &str, dir: &Path, platform: Platform) -> Checked {
     let catalog = runtime::catalog::catalog();
     let package = catalog
         .parse(&deployment)
-        .map(|d| d.package.name().to_string());
+        .map(|d| d.origin_name().to_string());
     let quant = deployment
         .split("-kv-")
         .next()

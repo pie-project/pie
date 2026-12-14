@@ -40,7 +40,8 @@ pub fn models() -> PathBuf {
 /// quantization with it), and the parts it serves, its drafter among them.
 pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
     let precisions = d
-        .package
+        .package()
+        .unwrap()
         .precisions(&d.model.id, &d.deploy)
         .map_err(|e| format!("`{}`: its precisions: {e:#}", d.name))?;
     let mut parts: BTreeSet<String> = d.deploy.parts.iter().cloned().collect();
@@ -269,7 +270,8 @@ fn gated(
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let platform = Platform::Cuda;
     let old = d
-        .package
+        .package()
+        .unwrap()
         .trace(&d.model.id, &d.deploy, &d.name, platform)
         .map_err(|e| format!("`{deployment}` does not trace: {e:#}"))?;
     let new = program
@@ -290,8 +292,11 @@ fn gated(
         });
     };
     if recorded {
-        let (was, was_log) =
-            poem::import::recording(|| d.package.import(&d.model.id, &d.deploy, src, platform));
+        let (was, was_log) = poem::import::recording(|| {
+            d.package()
+                .unwrap()
+                .import(&d.model.id, &d.deploy, src, platform)
+        });
         was.map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
         if was_log.is_empty() {
             return Err(format!("`{deployment}` records no read of the checkpoint"));
@@ -315,7 +320,8 @@ fn gated(
         });
     }
     let was = d
-        .package
+        .package()
+        .unwrap()
         .import(&d.model.id, &d.deploy, src, platform)
         .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
     let is = program
@@ -370,7 +376,8 @@ fn media_difference(
     ids: Option<&Ids>,
 ) -> Result<Vec<String>, String> {
     let was = d
-        .package
+        .package()
+        .unwrap()
         .image(&d.model.id, &d.deploy)
         .map_err(|e| format!("the deployment's image: {e:#}"))?;
     let is = program.media(knobs);
@@ -396,7 +403,8 @@ fn media_difference(
             }
             for (h, w) in FRAMED {
                 let old = d
-                    .package
+                    .package()
+                    .unwrap()
                     .frame(&d.model.id, &d.deploy, h, w, "still")
                     .map_err(|e| format!("{e:#}"));
                 let new = is.resize.frame(h, w).map_err(|e| format!("{e:#}"));

@@ -16,7 +16,8 @@ fn a_pipeline_stage_reads_only_planes_the_whole_model_stores() {
         .deployment("inkling-small-mini-l7-e8-bf16-u4g64-kv-bf16")
         .expect("the Inkling-Small miniature in the catalog");
     let whole = dep
-        .package
+        .package()
+        .unwrap()
         .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
         .expect("trace the miniature");
     let lowered = poem_compiler::catalog::lowered(whole.clone(), &dep.deploy).expect("lower");
@@ -61,7 +62,8 @@ fn a_pipeline_stage_holds_its_affine_weights_planes() {
         .deployment("dsv41-flash-mini-u4g64-mxfp4-kv-bf16")
         .expect("the DeepSeek-V4.1-Flash miniature in the catalog");
     let whole = dep
-        .package
+        .package()
+        .unwrap()
         .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
         .expect("trace the miniature");
     let lowered = poem_compiler::catalog::lowered(whole.clone(), &dep.deploy).expect("lower");

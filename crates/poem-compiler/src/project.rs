@@ -1680,7 +1680,8 @@ mod tests {
             .deployment("gemma4-e4b-bf16-kv-bf16")
             .expect("gemma4-e4b-bf16-kv-bf16 in catalog");
         let trace = dep
-            .package
+            .package()
+            .unwrap()
             .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
             .expect("trace gemma4-e4b");
 
@@ -1723,7 +1724,8 @@ mod tests {
                 .deployment(dep_name)
                 .unwrap_or_else(|| panic!("missing catalog deployment `{dep_name}`"));
             let whole = dep
-                .package
+                .package()
+                .unwrap()
                 .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
                 .unwrap_or_else(|e| panic!("trace `{dep_name}`: {e}"));
             let stages = project_all_stages(&whole, &mesh)
@@ -1793,7 +1795,8 @@ mod tests {
             .deployment("gemma4-e4b-mini-l6-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
         let whole = dep
-            .package
+            .package()
+            .unwrap()
             .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
             .unwrap();
         let (node_layers, total_layers) = effective_node_layers(&whole);
@@ -1831,7 +1834,8 @@ mod tests {
             .deployment("gemma4-e4b-mini-l6-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
         let whole_raw = dep
-            .package
+            .package()
+            .unwrap()
             .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
             .unwrap();
         // Attach platform covers on the whole trace and inject a cross-stage hint
@@ -1889,7 +1893,8 @@ mod tests {
             .deployment("qwen3-0.6b-bf16-kv-bf16")
             .expect("qwen3-0.6b in catalog");
         let whole = dep
-            .package
+            .package()
+            .unwrap()
             .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
             .unwrap();
         let stages = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
@@ -1929,7 +1934,8 @@ mod tests {
             .deployment("qwen3-0.6b-bf16-kv-bf16")
             .expect("qwen3-0.6b in catalog");
         let qtrace = qdep
-            .package
+            .package()
+            .unwrap()
             .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
             .unwrap();
         let w_small = partition_stages_weighted(&qtrace, 3, &[1, 2, 2]).expect("1:2:2 split");
@@ -1951,7 +1957,8 @@ mod tests {
             .deployment("gemma4-e4b-bf16-kv-bf16")
             .expect("gemma4-e4b in catalog");
         let gtrace = gdep
-            .package
+            .package()
+            .unwrap()
             .trace(&gdep.model.id, &gdep.deploy, &gdep.name, Platform::Cuda)
             .unwrap();
         let forbidden = find_cut_forbidden_intervals(&gtrace);
@@ -1974,7 +1981,8 @@ mod tests {
                 .deployment(dep_name)
                 .unwrap_or_else(|| panic!("missing `{dep_name}`"));
             let whole = dep
-                .package
+                .package()
+                .unwrap()
                 .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
                 .unwrap();
 
@@ -2055,7 +2063,8 @@ mod tests {
                 .deployment(dep_name)
                 .unwrap_or_else(|| panic!("missing `{dep_name}`"));
             let whole = dep
-                .package
+                .package()
+                .unwrap()
                 .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
                 .unwrap_or_else(|e| panic!("trace `{dep_name}`: {e}"));
             let (_, total) = effective_node_layers(&whole);
@@ -2070,7 +2079,8 @@ mod tests {
             .deployment("qwen3-0.6b-bf16-kv-bf16")
             .expect("qwen3-0.6b in catalog");
         let qwhole = qdep
-            .package
+            .package()
+            .unwrap()
             .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
             .unwrap();
         let mesh =
@@ -2131,7 +2141,8 @@ mod tests {
         ] {
             let dep = catalog.deployment(dep_name).unwrap();
             let whole = dep
-                .package
+                .package()
+                .unwrap()
                 .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
                 .unwrap();
             let expected = dep.deploy.layers.unwrap_or(dep.model.layers);

@@ -150,12 +150,9 @@ pub fn register(
 
     let model = Arc::new(Model {
         name,
-        image: deployment
-            .package
-            .image(&deployment.model.id, &deployment.deploy)
-            .map_err(|why| {
-                anyhow!("`{model_id}` states a still front end this runtime refuses: {why:#}")
-            })?,
+        image: deployment.image().map_err(|why| {
+            anyhow!("`{model_id}` states a still front end this runtime refuses: {why:#}")
+        })?,
         deployment: deployment.clone(),
         instruct,
         facts,
@@ -454,7 +451,7 @@ impl Model {
     /// The size a `h` × `w` still is framed to before the tower reads it.
     pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32)> {
         let d = &self.deployment;
-        d.package.frame(&d.model.id, &d.deploy, h, w, budget)
+        Ok(d.frame(h, w, budget)?)
     }
 
     pub fn instruct(&self) -> &dyn Instruct {

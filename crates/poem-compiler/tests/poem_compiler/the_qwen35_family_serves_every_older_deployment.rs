@@ -41,7 +41,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "qwen35")
+        .filter(|d| d.origin_name() == "qwen35")
     {
         let id = d.model.id.as_str();
         let entry = moved

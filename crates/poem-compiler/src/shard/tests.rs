@@ -491,7 +491,8 @@ fn the_distribution_names_the_collectives_the_rewrite_lands() {
     let deployment = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let mut trace = deployment
-        .package
+        .package()
+        .unwrap()
         .trace(
             &deployment.model.id,
             &deployment.deploy,
@@ -638,7 +639,8 @@ fn deepseek_v4_cut_by_its_experts_reduces_each_moe_once() {
     let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
     for platform in [Platform::Metal, Platform::Cuda] {
         let whole = dep
-            .package
+            .package()
+            .unwrap()
             .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
             .expect("traces");
         let project = |mesh: MeshPlan| {
@@ -783,7 +785,8 @@ fn a_dspark_head_is_cut_by_its_vocabulary() {
     const ROW: &str = "dsv41-flash-mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
     let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
     let whole = dep
-        .package
+        .package()
+        .unwrap()
         .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
         .expect("traces");
     let split = project_all_stages(

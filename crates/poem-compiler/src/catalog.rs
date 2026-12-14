@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use checkpoint::contract::ModelContract;
 use poem::generative::Generative;
-use poem::star::{Deploy, Model, Package, Published};
+use poem::star::{Deploy, Knobs, Model, Package, Program, Published};
 use poem::{Dtype, Platform, Trace};
 
 /// Why a model does not serve a deployment.
@@ -15,11 +15,27 @@ use poem::{Dtype, Platform, Trace};
 #[error("{0}")]
 pub struct Refused(pub String);
 
+/// What serves a deployment: an older package, by the deployment its slug
+/// names; or a program (an entry and the files it loads), served as its
+/// checkpoint stores it. TRANSITIONAL: the package side goes with `SPECS`.
+#[derive(Clone)]
+pub enum Origin {
+    Package(Arc<Package>),
+    Program(Arc<Served>),
+}
+
+/// A program and the knobs it serves a checkpoint by.
+pub struct Served {
+    pub program: Arc<Program>,
+    pub knobs: Knobs,
+    digest: String,
+}
+
 /// One deployment of one model, under the name it is served by.
 #[derive(Clone)]
 pub struct Deployment {
     pub name: String,
-    pub package: Arc<Package>,
+    pub origin: Origin,
     pub model: Model,
     pub deploy: Deploy,
 }
@@ -29,25 +45,256 @@ impl Deployment {
     pub fn of(package: Arc<Package>, model: &Model, deploy: Deploy) -> Deployment {
         Deployment {
             name: model.name(&deploy),
-            package,
+            origin: Origin::Package(package),
             model: model.clone(),
             deploy,
         }
     }
 
+    /// The program `program` serving `src` as `src` stores it, under
+    /// `name`: the parts it holds, of each exclusive group the first it
+    /// holds, each weight at the precision it is stored at; its kv at `kv`,
+    /// else the model's own; across `tp` tensor and `ep` expert ranks.
+    pub fn of_program(
+        program: Program,
+        name: &str,
+        src: &ztensor::Source,
+        kv: Option<Dtype>,
+        tp: u32,
+        ep: u32,
+    ) -> Result<Deployment, Refused> {
+        let entry = program.entry().to_string();
+        let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        let parts = program
+            .serving_parts(src, None, None)
+            .map_err(|e| said(&e))?;
+        let precisions = program.stored_precisions(src).map_err(|e| said(&e))?;
+        let digest = program.digest().map_err(|e| said(&e))?;
+        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        // A weightless part (a drafter's rows alone) is the model's own, as
+        // an older deployment drafting by itself states no drafter.
+        let weightless = program.weightless();
+        let (served_drafters, served_parts): (Vec<String>, Vec<String>) = parts
+            .iter()
+            .filter(|p| !weightless.contains(*p))
+            .cloned()
+            .partition(|p| drafters.contains(p));
+        let mut stored: Vec<poem::Precision> = precisions.values().copied().collect();
+        stored.sort_by_key(|p| format!("{p:?}"));
+        stored.dedup();
+        let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
+        let knobs = Knobs {
+            kv: Some(kv),
+            precisions,
+            parts: Some(parts),
+            ..Knobs::default()
+        };
+        let (vocab, pinned, roles) = program
+            .tokenizers()
+            .values()
+            .next()
+            .map(|(spec, _)| {
+                let pinned = spec
+                    .specials
+                    .iter()
+                    .map(|(t, id)| (t.clone(), *id))
+                    .collect();
+                let roles = spec
+                    .roles
+                    .iter()
+                    .map(|(role, t)| (role.clone(), t.clone()))
+                    .collect();
+                (spec.vocab, pinned, roles)
+            })
+            .unwrap_or_default();
+        let mut marked = std::collections::BTreeMap::new();
+        for (part, media) in program.media(&knobs) {
+            let poem::star::Media::Image(image) = media;
+            if let Some(m) = image.markers {
+                marked.insert(part, vec![vec![m.prefix, m.placeholder, m.suffix]]);
+            }
+        }
+        let id = Path::new(program.entry())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(program.entry())
+            .to_string();
+        let model = Model {
+            id: id.clone(),
+            mini: false,
+            parts: program
+                .parts()
+                .filter(|p| !drafters.iter().any(|d| d == p) && !weightless.contains(*p))
+                .map(str::to_string)
+                .collect(),
+            drafters: drafters
+                .into_iter()
+                .filter(|d| !weightless.contains(d))
+                .collect(),
+            taps: false,
+            // A program states no template: a driver assembles its turns.
+            template: poem::star::Template {
+                format: "raw".to_string(),
+                ..poem::star::Template::default()
+            },
+            tokenizer: poem::star::Tokenizer {
+                markers: Vec::new(),
+                pinned,
+                roles,
+                parts: marked,
+            },
+            arch: id,
+            layers: program.depth().unwrap_or(0),
+            vocab,
+            configs: Vec::new(),
+            spec_config: None,
+        };
+        let deploy = Deploy {
+            weights: stored,
+            kv,
+            tp,
+            ep,
+            parts: served_parts,
+            drafter: served_drafters.into_iter().next(),
+            yarn: None,
+            tap: None,
+            layers: None,
+            experts: None,
+        };
+        Ok(Deployment {
+            name: name.to_string(),
+            origin: Origin::Program(Arc::new(Served {
+                program: Arc::new(program),
+                knobs,
+                digest,
+            })),
+            model,
+            deploy,
+        })
+    }
+
+    /// This deployment's model, by what serves it, deployed as `deploy`: a
+    /// package's under the name its slug spells, a program's under its own.
+    #[must_use]
+    pub fn with(&self, deploy: Deploy) -> Deployment {
+        let (name, origin) = match &self.origin {
+            Origin::Package(_) => (self.model.name(&deploy), self.origin.clone()),
+            // A program serves its checkpoint as stored: only its kv is the
+            // deployment's to change.
+            Origin::Program(s) => (
+                self.name.clone(),
+                Origin::Program(Arc::new(Served {
+                    program: Arc::clone(&s.program),
+                    knobs: Knobs {
+                        kv: Some(deploy.kv),
+                        ..s.knobs.clone()
+                    },
+                    digest: s.digest.clone(),
+                })),
+            ),
+        };
+        Deployment {
+            name,
+            origin,
+            model: self.model.clone(),
+            deploy,
+        }
+    }
+
+    /// The older package serving it, where one does.
+    #[must_use]
+    pub fn package(&self) -> Option<&Arc<Package>> {
+        match &self.origin {
+            Origin::Package(p) => Some(p),
+            Origin::Program(_) => None,
+        }
+    }
+
+    /// The program serving it, where one does.
+    #[must_use]
+    pub fn program(&self) -> Option<&Served> {
+        match &self.origin {
+            Origin::Package(_) => None,
+            Origin::Program(s) => Some(s),
+        }
+    }
+
+    /// What serves it, as an artifact's stamp records it: the package's
+    /// name, or the program's entry.
+    #[must_use]
+    pub fn origin_name(&self) -> &str {
+        match &self.origin {
+            Origin::Package(p) => p.name(),
+            Origin::Program(s) => s.program.entry(),
+        }
+    }
+
+    /// A digest of what serves it: the package's, or every file of the
+    /// program's.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        match &self.origin {
+            Origin::Package(p) => p.digest(),
+            Origin::Program(s) => s.digest.clone(),
+        }
+    }
+
+    /// How it reads a still, where it reads stills. A program's still
+    /// marked by no tokens (`media.image(..., markers = ...)`) is read by no
+    /// host splice: none, here.
+    pub fn image(&self) -> Result<Option<poem::star::ImageSpec>, Refused> {
+        match &self.origin {
+            Origin::Package(p) => p
+                .image(&self.model.id, &self.deploy)
+                .map_err(|why| Refused(format!("{why:#}"))),
+            Origin::Program(s) => Ok(served_image(s).map(|(image, m)| poem::star::ImageSpec {
+                patch: image.patch,
+                block: image.block,
+                mrope: image.mrope,
+                prefix: m.prefix,
+                placeholder: m.placeholder,
+                suffix: m.suffix,
+            })),
+        }
+    }
+
+    /// The size an `h` × `w` still is framed to before it is read, under
+    /// `budget` (`still` or `video`; a program frames both alike).
+    pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32), Refused> {
+        let framed = match &self.origin {
+            Origin::Package(p) => p.frame(&self.model.id, &self.deploy, h, w, budget),
+            Origin::Program(s) => {
+                let Some((image, _)) = served_image(s) else {
+                    return Err(Refused(format!("`{}` reads no stills", self.name)));
+                };
+                image.resize.frame(h, w)
+            }
+        };
+        framed.map_err(|why| Refused(format!("{why:#}")))
+    }
+
     /// The model admits the deployment and its trace builds and shards.
     pub fn check(&self, platform: Platform) -> Result<(), Refused> {
-        self.model
-            .admits(&self.deploy)
-            .map_err(|why| Refused(format!("{why:#}")))?;
+        if self.package().is_some() {
+            self.model
+                .admits(&self.deploy)
+                .map_err(|why| Refused(format!("{why:#}")))?;
+        }
         self.try_trace(platform).map(drop)
     }
 
+    /// The trace its package or program records, as one rank runs it
+    /// unlowered.
+    pub fn recorded(&self, platform: Platform) -> Result<Trace, Refused> {
+        match &self.origin {
+            Origin::Package(p) => p.trace(&self.model.id, &self.deploy, &self.name, platform),
+            Origin::Program(s) => s.program.trace(&self.name, platform, &s.knobs),
+        }
+        .map_err(|why| Refused(format!("{why:#}")))
+    }
+
     pub fn try_trace(&self, platform: Platform) -> Result<Trace, Refused> {
-        let trace = self
-            .package
-            .trace(&self.model.id, &self.deploy, &self.name, platform)
-            .map_err(|why| Refused(format!("{why:#}")))?;
+        let trace = self.recorded(platform)?;
         lowered(trace, &self.deploy).map_err(Refused)
     }
 
@@ -64,10 +311,17 @@ impl Deployment {
         platform: Platform,
     ) -> Result<ModelContract, poem::import::Error> {
         whole(self.deploy.tp)?;
-        self.package
-            .import_lazy_lowered(&self.model.id, &self.deploy, src, platform, || {
-                self.lowering(platform)
-            })
+        match &self.origin {
+            Origin::Package(p) => {
+                p.import_lazy_lowered(&self.model.id, &self.deploy, src, platform, || {
+                    self.lowering(platform)
+                })
+            }
+            Origin::Program(s) => {
+                s.program
+                    .import_lowered(src, platform, &s.knobs, &self.lowering(platform))
+            }
+        }
     }
 
     /// What the compiler decides of this deployment's weights that its
@@ -79,7 +333,7 @@ impl Deployment {
         static LOWERED: LazyLock<std::sync::Mutex<std::collections::HashMap<Key, poem::Lowering>>> =
             LazyLock::new(Default::default);
         let key = (
-            self.package.digest(),
+            self.digest(),
             self.model.id.clone(),
             self.deploy.clone(),
             platform,
@@ -88,8 +342,7 @@ impl Deployment {
             return lowering;
         }
         let lowering = self
-            .package
-            .trace(&self.model.id, &self.deploy, &self.name, platform)
+            .recorded(platform)
             .map(|trace| lowering_of(&trace, self.deploy.tp))
             .unwrap_or_default();
         if let Ok(mut held) = LOWERED.lock() {
@@ -103,14 +356,21 @@ impl Deployment {
     /// takes the checkpoint by its header facts (`Package::may_read`).
     #[must_use]
     pub fn may_read(&self, src: &ztensor::Source, platform: Platform) -> bool {
-        self.package
-            .may_read(&self.model.id, &self.deploy, src, platform)
+        match &self.origin {
+            Origin::Package(p) => p.may_read(&self.model.id, &self.deploy, src, platform),
+            // A program is bound to the checkpoint it serves when made.
+            Origin::Program(_) => true,
+        }
     }
 
+    /// What it states of itself as a generative model: a program, nothing.
     pub fn try_generative(&self) -> Result<Option<Generative>, Refused> {
-        self.package
-            .generative(&self.model.id, &self.deploy)
-            .map_err(|why| Refused(format!("{why:#}")))
+        match &self.origin {
+            Origin::Package(p) => p
+                .generative(&self.model.id, &self.deploy)
+                .map_err(|why| Refused(format!("{why:#}"))),
+            Origin::Program(_) => Ok(None),
+        }
     }
 
     /// [`Deployment::try_generative`], panicking: for a listed deployment.
@@ -125,6 +385,7 @@ impl Deployment {
     /// them than at its own: a checkpoint cut to other counts than listed.
     #[must_use]
     pub fn cut(&self, src: &ztensor::Source, platform: Platform) -> Option<Deployment> {
+        let package = self.package()?;
         if !self.model.mini {
             return None;
         }
@@ -143,13 +404,8 @@ impl Deployment {
         if deploy == self.deploy {
             return None;
         }
-        let cut = Deployment::of(Arc::clone(&self.package), &self.model, deploy);
-        let params = |d: &Deployment| {
-            d.package
-                .trace(&d.model.id, &d.deploy, &d.name, platform)
-                .ok()
-                .map(|trace| trace.params)
-        };
+        let cut = Deployment::of(Arc::clone(package), &self.model, deploy);
+        let params = |d: &Deployment| d.recorded(platform).ok().map(|trace| trace.params);
         let own = params(self)?;
         params(&cut).filter(|cut| *cut != own)?;
         Some(cut)
@@ -160,6 +416,16 @@ impl Deployment {
     pub fn markers(&self) -> Vec<Vec<String>> {
         self.model.tokenizer.markers_for(&self.deploy.parts)
     }
+}
+
+/// The still a served program reads and the tokens marking it, where it
+/// reads marked stills.
+fn served_image(s: &Served) -> Option<(poem::star::Image, poem::star::Markers)> {
+    s.program.media(&s.knobs).into_values().find_map(|media| {
+        let poem::star::Media::Image(image) = media;
+        let markers = image.markers.clone()?;
+        Some((image, markers))
+    })
 }
 
 /// The refusal of a deployment no format of which takes a checkpoint by
@@ -528,7 +794,7 @@ impl Catalog {
                     tp,
                     ..whole.deploy.clone()
                 };
-                Deployment::of(Arc::clone(&whole.package), &whole.model, deploy)
+                whole.with(deploy)
             })
         })
     }
@@ -1387,7 +1653,7 @@ mod lb1_tests {
 
         for &(pkg, dep_name) in deployments_list {
             let dep = deployments()
-                .find(|d| d.package.name() == pkg && d.name == dep_name)
+                .find(|d| d.origin_name() == pkg && d.name == dep_name)
                 .unwrap_or_else(|| panic!("missing deployment {pkg}/{dep_name}"));
             let mut trace = dep.trace(Platform::Cuda);
             poem_ir::check(&trace).unwrap_or_else(|e| panic!("raw trace check `{pkg}`: {e:?}"));
@@ -1640,7 +1906,7 @@ mod lb1_tests {
         let pre_rename = dir.join("pre_rename.zt");
         let bytes = vec![0u8; 64];
         let stamp_same =
-            Stamp::of("cuda", &dep.name).with_package(dep.package.name(), &dep.package.digest());
+            Stamp::of("cuda", &dep.name).with_package(dep.origin_name(), &dep.digest());
         emit::write(
             &pre_rename,
             &stamp_same,
@@ -1676,7 +1942,7 @@ mod lb1_tests {
         //    clear re-import message.
         let stale_digest = dir.join("stale_digest.zt");
         let stamp_old =
-            Stamp::of("cuda", &dep.name).with_package(dep.package.name(), "0000000000000000");
+            Stamp::of("cuda", &dep.name).with_package(dep.origin_name(), "0000000000000000");
         emit::write(
             &stale_digest,
             &stamp_old,

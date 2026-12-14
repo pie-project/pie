@@ -1367,7 +1367,7 @@ fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoin
     let row = runtime::engine::load::deployment(deployment)?;
     Ok(
         checkpoint::serving::Stamp::of(&backend_word(platform), deployment)
-            .with_package(row.package.name(), &row.package.digest()),
+            .with_package(row.origin_name(), &row.digest()),
     )
 }
 

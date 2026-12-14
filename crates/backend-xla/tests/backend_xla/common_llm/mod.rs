@@ -274,7 +274,11 @@ impl Model {
         // A deployment named: its model at its dtypes (gpt-oss's experts in
         // mxfp4 beside bf16 weights); a model named: every plane in bf16.
         let (package, model_id, base) = match poem_compiler::catalog::deployment(name) {
-            Some(d) => (&d.package, d.model.id.as_str(), d.deploy.clone()),
+            Some(d) => (
+                d.package().expect("a listed deployment is a package's"),
+                d.model.id.as_str(),
+                d.deploy.clone(),
+            ),
             None => (
                 poem_compiler::catalog::package_of(name).expect("the model is listed"),
                 name,
