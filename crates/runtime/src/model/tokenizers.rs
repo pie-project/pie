@@ -60,6 +60,12 @@ pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Resu
                     return Tokenizer::from_spec_pair(spec, &vocab, &merges);
                 }
             }
+            Candidate::CharMap { file, key } => {
+                let path = dir.join(file);
+                if path.is_file() {
+                    return Tokenizer::from_spec_char_map(spec, &path, key);
+                }
+            }
             Candidate::GgufMetadata => {
                 let Some(gguf) = gguf_of(weights)? else {
                     continue;

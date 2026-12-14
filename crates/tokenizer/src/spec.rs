@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::loader::{gguf, huggingface, tiktoken, vocab_list, vocab_merges};
+use crate::loader::{char_map, gguf, huggingface, tiktoken, vocab_list, vocab_merges};
 use crate::{BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
 
 /// What a model states about one of its tokenizers.
@@ -155,6 +155,11 @@ pub enum Source<'a> {
         merges: &'a [u8],
         config: Option<&'a [u8]>,
     },
+    /// A character map: the JSON object of single characters to ids held
+    /// under `key` of the JSON `file` (a model config's `"vocab"`). It
+    /// states no pipeline and no id count; the spec's kind supplies the one
+    /// and its `vocab` the other.
+    CharMap { file: &'a [u8], key: &'a str },
 }
 
 /// The candidate that names a GGUF checkpoint's own tokenizer tables: the
@@ -177,6 +182,11 @@ pub enum Candidate<'a> {
     /// ([`Source::VocabMerges`]), each relative to the checkpoint's
     /// directory. It exists when both do.
     VocabMerges { vocab: &'a str, merges: &'a str },
+    /// A character map under a key of a JSON file, spelled `<file>#<key>`
+    /// (`config.json#vocab`): the file relative to the checkpoint's
+    /// directory, the key one of its top-level keys ([`Source::CharMap`]).
+    /// It exists when the file does.
+    CharMap { file: &'a str, key: &'a str },
 }
 
 impl<'a> Candidate<'a> {
@@ -191,6 +201,17 @@ impl<'a> Candidate<'a> {
             "the tokenizer candidate {text:?} names GGUF metadata other than \
              {GGUF_METADATA:?}, the only GGUF tables a tokenizer is read from"
         );
+        if let Some((file, key)) = text.split_once('#') {
+            ensure!(
+                !key.is_empty() && !key.contains('#'),
+                "the tokenizer candidate {text:?} names no single key; `<file>#<key>` names \
+                 a character map under a key of a JSON file"
+            );
+            return Ok(Self::CharMap {
+                file: Self::relative(file, text)?,
+                key,
+            });
+        }
         if let Some((vocab, merges)) = text.split_once('+') {
             ensure!(
                 !merges.contains('+'),
@@ -640,6 +661,7 @@ impl Tokenizer {
                 let merges = std::str::from_utf8(merges).context("a merges list is text")?;
                 vocab_merges::from_spec(spec, vocab, merges, config)?
             }
+            Source::CharMap { file, key } => char_map::from_spec(spec, file, key)?,
         })
     }
 
@@ -671,6 +693,14 @@ impl Tokenizer {
             Self::from_spec(spec, Source::HfJson(&bytes))
         };
         tokenizer.with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// [`Tokenizer::from_spec`] over the character map under `key` of the
+    /// JSON file at `path` ([`Source::CharMap`]).
+    pub fn from_spec_char_map(spec: &TokenizerSpec, path: &Path, key: &str) -> Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_spec(spec, Source::CharMap { file: &bytes, key })
+            .with_context(|| format!("reading {}#{key}", path.display()))
     }
 
     /// [`Tokenizer::from_spec`] over a vocabulary and merges pair
