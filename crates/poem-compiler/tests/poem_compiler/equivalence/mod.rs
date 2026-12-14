@@ -13,6 +13,7 @@
 //! stated by its group (`act`), as a program is given it.
 
 pub mod gpt2;
+pub mod gpt_neox;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
