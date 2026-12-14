@@ -279,8 +279,8 @@ pub struct SdpaMppRows {
     pub from: u32,
     pub direct_from: u32,
     pub paired_below: u32,
-    /// `kernel.sdpa.register`: 64- and 128-wide heads over a bf16 pool attend
-    /// on the register-resident tensor-op kernel (`attn/sdpa_nax.metal`).
+    /// `kernel.sdpa.register`: 64-, 128- and 256-wide heads over a bf16 pool
+    /// attend on the register-resident tensor-op kernel (`attn/sdpa_nax.metal`).
     pub register: bool,
 }
 
@@ -350,9 +350,9 @@ pub enum SdpaPrefill {
 )]
 pub struct SdpaTileRowsPerRequest(pub u32);
 
-/// Whether the MPP prompt attention over a bf16 pool takes, for 64- and 128-wide
-/// heads, the kernel whose simdgroups each hold 16 query rows and every operand
-/// in registers (`attn/sdpa_nax.metal`), in Apple10's register layout.
+/// Whether the MPP prompt attention over a bf16 pool takes, for 64-, 128- and
+/// 256-wide heads, the kernel whose simdgroups each hold 16 query rows and every
+/// operand in registers (`attn/sdpa_nax.metal`), in Apple10's register layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.sdpa.register", flag, default = false, tune = search)]
 pub struct SdpaRegister;

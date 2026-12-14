@@ -74,10 +74,18 @@ pub(super) fn attention(
         && q.rows >= from;
     let p16 = mpp && pool.page_size == 16;
     // The register-resident kernel: 16 rows of up to four neighbouring heads a
-    // threadgroup, a simdgroup a head, so a GQA group's heads share their key
-    // and value reads.
-    let nax = mpp && register && !q8 && matches!(dim, 64 | 128) && (lse.is_none() || dim == 64);
-    let nax_heads = [4u32, 2]
+    // threadgroup, a simdgroup a head (two for a 256-wide head, each owning
+    // half its width), so a GQA group's heads share their key and value reads.
+    let nax = mpp
+        && register
+        && !q8
+        && match dim {
+            64 => true,
+            128 | 256 => lse.is_none(),
+            _ => false,
+        };
+    let split = if dim == 256 { 2u32 } else { 1 };
+    let nax_heads = [4 / split, 2]
         .into_iter()
         .find(|h| shape.q_heads.is_multiple_of(*h))
         .unwrap_or(1);
@@ -93,6 +101,8 @@ pub(super) fn attention(
         "q8_vector_gqa_2"
     } else if nax {
         match (lse.is_some(), dim, pool.page_size) {
+            (false, 256, 16) => "sdpa_nax_d256_p16",
+            (false, 256, _) => "sdpa_nax_d256_p32",
             (false, 128, 16) => "sdpa_nax_d128_p16",
             (false, 128, _) => "sdpa_nax_d128_p32",
             (false, _, 16) => "sdpa_nax_d64_p16",
@@ -155,14 +165,14 @@ pub(super) fn attention(
         args.push(ctx.absent()?);
     }
     let threads = if nax {
-        32 * nax_heads
+        32 * nax_heads * split
     } else if mpp {
         256
     } else {
         1024
     };
     let grid = if nax {
-        [shape.q_heads * 32, q.rows.div_ceil(16), 1]
+        [shape.q_heads * 32 * split, q.rows.div_ceil(16), 1]
     } else if mpp {
         [shape.q_heads * threads, q.rows.div_ceil(32), 1]
     } else {

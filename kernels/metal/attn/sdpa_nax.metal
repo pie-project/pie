@@ -44,13 +44,19 @@ nax_pv(thread nax_frag<float> (&of)[TD], const thread nax_frag<bfloat> &p0,
 }
 
 // Prompt attention over a bf16 pool of P-token pages (16 or 32) on the Metal 4
-// tensor ops with every operand in registers: each threadgroup is one
-// simdgroup owning 16 query rows of one head and walks its keys 32 at a time (two 16-key fragments, one page of
-// 32 or two of 16), so scores, probabilities and the output never pass through
-// threadgroup memory and no barrier separates the steps. The arguments are
+// tensor ops with every operand in registers: each simdgroup owns 16 query rows
+// of one head and walks its keys 32 at a time (two 16-key fragments, one page
+// of 32 or two of 16), so probabilities and the output never pass through
+// threadgroup memory. A threadgroup's simdgroups share their rows (and so
+// every loop bound), several heads of one key/value head reading the same
+// cells. With `SPLIT` 2 (256-wide heads, whose whole output would not stay in
+// registers) a head's two simdgroups each own half its width: each multiplies
+// its half of the queries and keys, the two trade partial scores through
+// threadgroup memory and sum them in one order, so both take the same
+// softmax, and each lands its half of the output. The arguments are
 // `attn/q8_mpp.metal`'s (`attn::q8::attention`): rows of several requests, each
 // row's position, mask word and window, answered as that kernel answers them.
-template <int D, int P, bool LSE>
+template <int D, int P, bool LSE, int SPLIT>
 [[kernel, max_total_threads_per_threadgroup(128)]] void
 sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffer(1)]],
          const device bfloat *values [[buffer(2)]], device bfloat *out [[buffer(3)]],
@@ -70,11 +76,20 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
          ushort sg [[simdgroup_index_in_threadgroup]],
          ushort sgs [[simdgroups_per_threadgroup]]) {
   static_assert(P == 16 || P == 32, "a 32-key step is one page of 32 or two of 16");
-  constexpr int TD = D / 16;
+  static_assert(SPLIT == 1 || SPLIT == 2, "a head is one simdgroup or two");
+  // This simdgroup's share of the head's width: TD fragments from column `share`.
+  constexpr int TD = D / 16 / SPLIT;
   static_assert(TD % 2 == 0, "the output's fragments pair");
+  // The partial scores a pair trades, double-buffered so one barrier a step
+  // keeps a quick simdgroup's next write off its peer's read.
+  threadgroup float traded[SPLIT > 1 ? 2 * 4 * 16 * 32 : 1];
+  int parity = 0;
+  const int share = SPLIT > 1 ? int(sg % SPLIT) * (D / SPLIT) : 0;
+  const int per_group = sgs / SPLIT;
   const device bfloat *kplane = pie_kv_plane(keys, k_offset);
   const device bfloat *vplane = pie_kv_plane(values, v_offset);
-  const int head = int(tile.x) * sgs + sg, heads = int(grid.x) * sgs, kv = head / gqa;
+  const int head = int(tile.x) * per_group + sg / SPLIT, heads = int(grid.x) * per_group,
+            kv = head / gqa;
   const int row0 = int(tile.y) * 16;
   if (row0 >= rows)
     return;
@@ -98,7 +113,7 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
   const device bfloat *qrow[2];
 #pragma unroll
   for (short i = 0; i < 2; ++i)
-    qrow[i] = q + (ulong(min(row[i], rows - 1)) * heads + head) * D + sc.x;
+    qrow[i] = q + (ulong(min(row[i], rows - 1)) * heads + head) * D + share + sc.x;
   nax_frag<float> of[TD];
 #pragma unroll
   for (short d = 0; d < TD; ++d)
@@ -142,7 +157,7 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
       for (short f = 0; f < 2; ++f) {
         const int key = (f == 0 || base + 16 <= last) ? base + 16 * f : base;
         const uint physical = pages[page0 + key / P];
-        const ulong in_page = ulong(key % P) * kstride + ulong(kv) * D;
+        const ulong in_page = ulong(key % P) * kstride + ulong(kv) * D + share;
         k_at[f] = pie_page_at(physical, k_page_stride / sizeof(bfloat), sizeof(bfloat)) + in_page;
         v_at[f] = pie_page_at(physical, v_page_stride / sizeof(bfloat), sizeof(bfloat)) + in_page;
       }
@@ -167,6 +182,31 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
           }
         }
         nax_mma<true>(s0, s1, qf, k0, k1);
+      }
+      if constexpr (SPLIT > 1) {
+        // Four quads a lane, lane-major: a quad's 32 lanes are one contiguous run.
+        threadgroup float4 *slot =
+            reinterpret_cast<threadgroup float4 *>(traded) + ((parity * 4 + sg) * 4) * 32 + lane;
+        slot[0] = float4(s0[0], s0[1], s0[2], s0[3]);
+        slot[32] = float4(s0[4], s0[5], s0[6], s0[7]);
+        slot[64] = float4(s1[0], s1[1], s1[2], s1[3]);
+        slot[96] = float4(s1[4], s1[5], s1[6], s1[7]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const threadgroup float4 *a = reinterpret_cast<const threadgroup float4 *>(traded) +
+                                      ((parity * 4 + (sg & ~1)) * 4) * 32 + lane;
+        const threadgroup float4 *b = a + 4 * 32;
+        float4 q[4];
+#pragma unroll
+        for (short i = 0; i < 4; ++i)
+          q[i] = a[i * 32] + b[i * 32];
+#pragma unroll
+        for (short j = 0; j < 4; ++j) {
+          s0[j] = q[0][j];
+          s0[4 + j] = q[1][j];
+          s1[j] = q[2][j];
+          s1[4 + j] = q[3][j];
+        }
+        parity ^= 1;
       }
 #pragma unroll
       for (short i = 0; i < 8; ++i) {
@@ -246,7 +286,7 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
     if (row[i] >= rows)
       continue;
     const float inverse = totals[i] > 0 ? 1.0f / totals[i] : 0;
-    device bfloat *to = out + (ulong(row[i]) * heads + head) * D + sc.x;
+    device bfloat *to = out + (ulong(row[i]) * heads + head) * D + share + sc.x;
 #pragma unroll
     for (short d = 0; d < TD; ++d) {
       vec<bfloat, 4> v;
@@ -257,23 +297,25 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
     }
     // The log-sum-exp in base 2 of the row's scaled scores, as `q8_mpp` publishes it.
     if constexpr (LSE)
-      if (sc.x == 0)
+      if (sc.x == 0 && share == 0)
         lse[ulong(row[i]) * heads + head] =
             totals[i] > 0 ? maxima[i] + log2(totals[i]) : -INFINITY;
   }
 }
 
-#define SDPA_NAX(DIM, PAGE, LSE, NAME)                                                             \
-  template [[host_name(NAME)]] [[kernel]] void sdpa_nax<DIM, PAGE, LSE>(                           \
+#define SDPA_NAX(DIM, PAGE, LSE, SPLIT, NAME)                                                      \
+  template [[host_name(NAME)]] [[kernel]] void sdpa_nax<DIM, PAGE, LSE, SPLIT>(                    \
       const device bfloat *, const device bfloat *, const device bfloat *, device bfloat *,        \
       constant int &, const device int *, const device int *, const device uint *,                 \
       const device uint *, constant int &, constant int &, constant float &,                       \
       const device uchar *, constant uint &, const device uint *, constant int &,                  \
       const device bfloat *, constant int &, device float *, PIE_KV_LAYOUT_TYPES uint2, uint2,      \
       ushort, ushort, ushort);
-SDPA_NAX(128, 16, false, "sdpa_nax_d128_p16")
-SDPA_NAX(128, 32, false, "sdpa_nax_d128_p32")
-SDPA_NAX(64, 16, false, "sdpa_nax_d64_p16")
-SDPA_NAX(64, 32, false, "sdpa_nax_d64_p32")
-SDPA_NAX(64, 16, true, "sdpa_nax_lse_d64_p16")
-SDPA_NAX(64, 32, true, "sdpa_nax_lse_d64_p32")
+SDPA_NAX(128, 16, false, 1, "sdpa_nax_d128_p16")
+SDPA_NAX(128, 32, false, 1, "sdpa_nax_d128_p32")
+SDPA_NAX(64, 16, false, 1, "sdpa_nax_d64_p16")
+SDPA_NAX(64, 32, false, 1, "sdpa_nax_d64_p32")
+SDPA_NAX(64, 16, true, 1, "sdpa_nax_lse_d64_p16")
+SDPA_NAX(64, 32, true, 1, "sdpa_nax_lse_d64_p32")
+SDPA_NAX(256, 16, false, 2, "sdpa_nax_d256_p16")
+SDPA_NAX(256, 32, false, 2, "sdpa_nax_d256_p32")

@@ -14,7 +14,7 @@ fn mpp_attention_over_a_bf16_pool_matches_fp64() {
     // MPP ships with Metal 4, which is what the elastic pool asks of the device too.
     let handles = Handles::new();
     let pipes = Pipelines::new();
-    // The threadgroup kernel, then the register-resident one for 64- and 128-wide heads.
+    // The threadgroup kernel, then the register-resident one for 64-, 128- and 256-wide heads.
     for register in [false, true] {
         let tuning = backend_metal::chip::tuning(
             &format!("[kernel]\nsdpa.prefill = \"mpp\"\nsdpa.register = {register}"),
@@ -39,6 +39,8 @@ fn mpp_attention_over_a_bf16_pool_matches_fp64() {
             (128, 600, 8, 2, 1, 21, 65, 32),
             (128, 77, 4, 1, 3, 4, 3, 16),
             (64, 77, 4, 2, 2, 6, 3, 32),
+            (256, 77, 3, 1, 1, 6, 3, 16),
+            (256, 130, 6, 2, 2, 6, 3, 32),
         ] {
             let form = attn::arbiter::prefill_form(d as u32, page as i32, &tuning);
             assert_eq!(
