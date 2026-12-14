@@ -771,6 +771,7 @@ impl Run<'_> {
                         poem_ir::UnaryOp::Recip => 1.0 / v,
                         poem_ir::UnaryOp::Sin => v.sin(),
                         poem_ir::UnaryOp::Cos => v.cos(),
+                        poem_ir::UnaryOp::Atan => v.atan(),
                         poem_ir::UnaryOp::Sqrt => v.sqrt(),
                         poem_ir::UnaryOp::Rsqrt => 1.0 / v.sqrt(),
                         poem_ir::UnaryOp::Tanh => v.tanh(),

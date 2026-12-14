@@ -1573,6 +1573,7 @@ impl Builder {
                     UnaryOp::Recip => self.push(Op::Unary(Unary::Recip, t)),
                     UnaryOp::Sin => self.push(Op::Unary(Unary::Sin, t)),
                     UnaryOp::Cos => self.push(Op::Unary(Unary::Cos, t)),
+                    UnaryOp::Atan => self.push(Op::Unary(Unary::Atan, t)),
                     UnaryOp::Sqrt => self.push(Op::Unary(Unary::Sqrt, t)),
                     UnaryOp::Rsqrt => self.push(Op::Unary(Unary::Rsqrt, t)),
                     UnaryOp::Tanh => self.tanh(t),

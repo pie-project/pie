@@ -620,6 +620,7 @@ __global__ void floor_unary_op(
         case 14u: out = a / (1.0f + expf(-a)); break;
         case 15u: out = 0.5f * a * (1.0f + erff(a * 0.7071067811865475f)); break;
         case 16u: out = 0.5f * a * (1.0f + tanhf(0.7978845608028654f * (a + 0.044715f * a * a * a))); break;
+        case 17u: out = atanf(a); break;
         default: break;
     }
     floor_store_from_f32(y, y_dt, tid, out);
@@ -1208,6 +1209,7 @@ pub fn dispatch_unary(
             U::Silu => 14,
             U::Gelu { tanh: false } => 15,
             U::Gelu { tanh: true } => 16,
+            U::Atan => 17,
         };
         let (mut px, mut py) = (x.ptr, y.ptr);
         let (mut rows, mut cols) = (y.rows, y.width);
@@ -1248,6 +1250,7 @@ pub fn dispatch_unary(
             U::Silu => 14,
             U::Gelu { tanh: false } => 15,
             U::Gelu { tanh: true } => 16,
+            U::Atan => 17,
         };
         let mut dst = y;
         crate::kernels_cuda::elemwise::pointwise::floor_unary(ctx, x, &mut dst, op_code)
@@ -1859,6 +1862,99 @@ mod tests {
         }
     }
 
+    /// `floor_unary_op`'s arctangent (`UnaryOp::Atan`, op code 17) answers
+    /// what the host's `atan` answers, f32 in and out, across its range.
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[test]
+    fn floor_unary_atan_matches_the_host_on_gpu() {
+        use cudarc::runtime::sys as rt;
+        use std::ffi::c_void;
+
+        if !crate::device::present() {
+            return;
+        }
+        let dev = crate::device::Context::bind(0, None).expect("bind cuda device 0");
+        let major = dev.device().cc_major;
+        let (rows, cols) = (4u32, 64u32);
+        let h_x: Vec<f32> = (0..rows * cols)
+            .map(|i| (i as f32 - 128.0) * 0.37 * if i % 7 == 0 { 40.0 } else { 1.0 })
+            .collect();
+        let mut h_y = vec![0.0f32; h_x.len()];
+        let mut d_x: *mut c_void = std::ptr::null_mut();
+        let mut d_y: *mut c_void = std::ptr::null_mut();
+        // SAFETY: CUDA device 0 is bound; `h_x` lives across the synchronous copy and matches the allocated device buffer's byte size.
+        unsafe {
+            assert_eq!(
+                rt::cudaMalloc(&raw mut d_x, h_x.len() * 4),
+                rt::cudaError::cudaSuccess
+            );
+            assert_eq!(
+                rt::cudaMalloc(&raw mut d_y, h_y.len() * 4),
+                rt::cudaError::cudaSuccess
+            );
+            assert_eq!(
+                rt::cudaMemcpy(
+                    d_x,
+                    h_x.as_ptr().cast(),
+                    h_x.len() * 4,
+                    rt::cudaMemcpyKind::cudaMemcpyHostToDevice
+                ),
+                rt::cudaError::cudaSuccess
+            );
+        }
+        let func = floor_func(0, major, 0, "floor_unary_op").expect("floor_unary_op");
+        let (mut p_x, mut p_y) = (d_x as u64, d_y as u64);
+        let (mut x_dt, mut y_dt) = (0u32, 0u32);
+        let (mut rv, mut cv, mut op) = (rows, cols, 17u32);
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut p_x).cast(),
+            (&raw mut p_y).cast(),
+            (&raw mut x_dt).cast(),
+            (&raw mut y_dt).cast(),
+            (&raw mut rv).cast(),
+            (&raw mut cv).cast(),
+            (&raw mut op).cast(),
+        ];
+        // SAFETY: `func` is the loaded `floor_unary_op`; `params` points to live argument storage matching its ABI, and device pointers are freed after synchronizing.
+        unsafe {
+            assert_eq!(
+                crate::device::dr::cuLaunchKernel(
+                    func,
+                    (rows * cols).div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ),
+                crate::device::dr::CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(rt::cudaDeviceSynchronize(), rt::cudaError::cudaSuccess);
+            assert_eq!(
+                rt::cudaMemcpy(
+                    h_y.as_mut_ptr().cast(),
+                    d_y,
+                    h_y.len() * 4,
+                    rt::cudaMemcpyKind::cudaMemcpyDeviceToHost
+                ),
+                rt::cudaError::cudaSuccess
+            );
+            let _ = rt::cudaFree(d_x);
+            let _ = rt::cudaFree(d_y);
+        }
+        for (&x, &got) in h_x.iter().zip(&h_y) {
+            let want = x.atan();
+            assert!(
+                (got - want).abs() <= 2.0 * f32::EPSILON * want.abs().max(1.0),
+                "atan({x}) = {got}, expected {want}"
+            );
+        }
+    }
+
     /// Regression for Bug C (ROCm `elemwise.fill` and `elemwise.iota`): verify
     /// `floor::dispatch_fill` and `floor::dispatch_iota` dispatch through
     /// `kernels_rocm::elemwise::pointwise` (`elemwise/pointwise.hip`) rather than
@@ -2136,6 +2232,7 @@ mod tests {
             poem_ir::UnaryOp::Silu,
             poem_ir::UnaryOp::Gelu { tanh: false },
             poem_ir::UnaryOp::Gelu { tanh: true },
+            poem_ir::UnaryOp::Atan,
         ];
         if dtypes.iter().all(|&dt| {
             let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);

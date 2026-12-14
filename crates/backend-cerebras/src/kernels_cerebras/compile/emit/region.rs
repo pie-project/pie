@@ -772,6 +772,8 @@ impl Printer<'_> {
             Unary::Not => format!("(if (({x}) == 0.0) @as(f32, 1.0) else @as(f32, 0.0))"),
             Unary::Sin => format!("math.sin1({x})"),
             Unary::Cos => format!("math.cos1({x})"),
+            // No tile computes an arctangent yet: refused by name.
+            Unary::Atan => return None,
         })
     }
 

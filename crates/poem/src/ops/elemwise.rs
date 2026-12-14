@@ -441,6 +441,10 @@ pub fn cos(x: &Value) -> Value {
     unary(x, poem_ir::UnaryOp::Cos)
 }
 
+pub fn atan(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Atan)
+}
+
 pub fn rsqrt(x: &Value) -> Value {
     unary(x, poem_ir::UnaryOp::Rsqrt)
 }

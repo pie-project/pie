@@ -224,6 +224,8 @@ pub enum UnaryOp {
     Sigmoid,
     Silu,
     Gelu { tanh: bool },
+    /// `atan(x)`, as `atanf` computes it.
+    Atan,
 }
 
 /// What an [`Elemwise::Reduce`] combines with.

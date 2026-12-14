@@ -981,6 +981,7 @@ fn fixes_zero(op: UnaryOp) -> bool {
         | UnaryOp::Floor
         | UnaryOp::Sqrt
         | UnaryOp::Sin
+        | UnaryOp::Atan
         | UnaryOp::Tanh
         | UnaryOp::Erf
         | UnaryOp::Silu

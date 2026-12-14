@@ -239,6 +239,7 @@ __global__ void floor_unary_op(
             case 14u: out = a / (1.f + expf(-a)); break;
             case 15u: out = 0.5f * a * (1.f + erff(a * 0.7071067811865475f)); break;
             case 16u: out = 0.5f * a * (1.f + tanhf(0.7978845608028654f * (a + 0.044715f * a * a * a))); break;
+            case 17u: out = atanf(a); break;
             default: break;
         }
         floor_store_from_f32(y, y_dt, at, out);
