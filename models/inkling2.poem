@@ -9,7 +9,9 @@
 # full-attention layer before the loop and the loop's first six layers, with
 # sixteen experts, reading a prefix of the whole model's checkpoint; a
 # second keeps every layer (the loop whole, the MXFP8 experts of the last
-# ones) with sixteen experts.
+# ones) with sixteen experts. Each also ships as mlx-community's 4-bit
+# conversion stores it: its attention projections, embedding and head 4-bit
+# in 64-wide groups, the rest bf16.
 
 load("//lib/attn.poem", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "message_mix", "res_blend", "residual_add")
@@ -32,7 +34,7 @@ SPECS = [
         layers = 24,
         loop_end = 18,
         experts = 128,
-        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+        schema = [schema(weights = dtype.bf16, kv = dtype.bf16), schema(weights = dtype.u4g64, kv = dtype.bf16)],
         template = TEMPLATE,
         tokenizer = TOKENIZER,
         arch = "inkling2",
@@ -69,7 +71,7 @@ SPECS = [
         layers = 12,
         loop_end = 12,
         experts = 16,
-        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+        schema = [schema(weights = dtype.bf16, kv = dtype.bf16), schema(weights = dtype.u4g64, kv = dtype.bf16)],
         template = TEMPLATE,
         tokenizer = TOKENIZER,
         arch = "inkling2",
@@ -106,7 +108,7 @@ SPECS = [
         layers = 24,
         loop_end = 18,
         experts = 16,
-        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+        schema = [schema(weights = dtype.bf16, kv = dtype.bf16), schema(weights = dtype.u4g64, kv = dtype.bf16)],
         template = TEMPLATE,
         tokenizer = TOKENIZER,
         arch = "inkling2",
@@ -192,27 +194,27 @@ def message_gate(c, w):
 
     return module(s, forward)
 
-def attention(c, l, w, kv_dt):
+def attention(c, l, w, p, kv_dt):
     full = is_full(c, l)
     passes = passes_of(c, l)
     hd = c.head_dim
     q_w = c.heads * hd
     kv_w = c.kv_heads * hd
     s = struct(
-        q_proj = linear(c.hidden, q_w, w),
+        q_proj = linear(c.hidden, q_w, p),
         q_scale = weight([q_w], w),
-        k_proj = linear(c.hidden, kv_w, w),
-        v_proj = linear(c.hidden, kv_w, w),
-        k_taps = linear(c.hidden, c.kv_heads * c.conv_width, w) if full else None,
-        v_taps = linear(c.hidden, c.kv_heads * c.conv_width, w) if full else None,
+        k_proj = linear(c.hidden, kv_w, p),
+        v_proj = linear(c.hidden, kv_w, p),
+        k_taps = linear(c.hidden, c.kv_heads * c.conv_width, p) if full else None,
+        v_taps = linear(c.hidden, c.kv_heads * c.conv_width, p) if full else None,
         k_conv = short_conv(kv_w, c.conv_width, passes, w),
         v_conv = short_conv(kv_w, c.conv_width, passes, w),
-        r_proj = linear(c.hidden, c.heads * c.d_rel, w),
+        r_proj = linear(c.hidden, c.heads * c.d_rel, p),
         r_scale = weight([c.heads * c.d_rel], w),
         rel_proj = weight([c.d_rel, c.extent], w),
-        sink_proj = linear(c.hidden, c.heads, w),
-        gate_proj = linear(c.hidden, q_w, w),
-        o_proj = linear(q_w, c.hidden, w),
+        sink_proj = linear(c.hidden, c.heads, p),
+        gate_proj = linear(c.hidden, q_w, p),
+        o_proj = linear(q_w, c.hidden, p),
         # A pass's keys and values, two planes of its kv heads a token.
         kv = [state([tokens, 2, c.kv_heads, hd], kv_dt) for _ in range(passes)],
     )
@@ -250,7 +252,7 @@ def attention(c, l, w, kv_dt):
 
     return module(s, forward)
 
-def decoder_layer(c, l, n_experts, w, kv_dt):
+def decoder_layer(c, l, n_experts, w, p, kv_dt):
     full = is_full(c, l)
     loop = is_loop(c, l)
     passes = passes_of(c, l)
@@ -259,7 +261,7 @@ def decoder_layer(c, l, n_experts, w, kv_dt):
         attn_q = [weight([c.hidden], w) for _ in range(3 if full else 1)] if reads_blocks else None,
         mlp_q = weight([c.hidden], w),
         norms = [rmsnorm(c.hidden, eps = c.norm_eps) for _ in range(3 if full else 1)],
-        attn = attention(c, l, w, kv_dt),
+        attn = attention(c, l, w, p, kv_dt),
         attn_conv = short_conv(c.hidden, c.conv_width, passes, w),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = moe(
@@ -314,18 +316,23 @@ def decoder_layer(c, l, n_experts, w, kv_dt):
 # output as messages), the layers after it, and the head over the blocks.
 
 def model(c, deploy):
-    w = roles(deploy, "w", exact = True).w
+    # mlx-community's 4-bit release: its attention projections, embedding
+    # and head 4-bit in 64-wide groups, landed as stored; the rest bf16, its
+    # NVFP4 and MXFP8 experts widened as the release's own are.
+    mlx4 = deploy.weights == [dtype.u4g64]
+    w = dtype.bf16 if mlx4 else roles(deploy, "w", exact = True).w
+    p = dtype.u4g64 if mlx4 else w
     n_layers = c.layers
     n_experts = deploy.experts or c.experts
     geometry = [(c.kv_heads, c.window), (c.kv_heads, None)]
     s = struct(
-        embed = embed(c.embed_vocab, c.hidden, w),
+        embed = embed(c.embed_vocab, c.hidden, p),
         embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        layers = [decoder_layer(c, l, n_experts, w, deploy.kv) for l in range(n_layers)],
+        layers = [decoder_layer(c, l, n_experts, w, p, deploy.kv) for l in range(n_layers)],
         out_q = weight([c.hidden], w),
         ones = weight([c.hidden], w),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        unembed = linear(c.hidden, c.vocab, w),
+        unembed = linear(c.hidden, c.vocab, p),
     )
 
     # Each layer's application in order: (layer, pass).
@@ -424,23 +431,85 @@ def experts_widened(reads, name, count, factor, rows = None):
         ])
     return out(at + ".bf16")
 
-# How an Inkling 2 checkpoint is laid out: the language model under
-# `model.llm.`; its experts' gate and up projections interleaved row by row,
-# NVFP4 on the first layers and MXFP8 on the last, dequantized to bf16 here;
-# its loop's message queries stored as two tables. Each short conv's
-# residual scale is folded into the projection its input comes from.
+# `experts_widened` of mlx_lm's renaming of the same bank (`stem` its
+# `.weight`, `.scales` and, NVFP4, `.global_scale`): the release's bytes
+# viewed as u32 words, its block scales as raw bytes beside them, and in
+# place of the release's `amax` and denominator their quotient times
+# `6 * 448` a single f32 an expert.
+
+NVFP4_SPAN = 6.0 * 448.0
+
+# mlx_lm's names of a message gate's down, forget and gain projections.
+MLX_GATE_LEAVES = {"down": "down_proj", "forget": "forget_gate_proj", "gain": "message_gate_proj"}
+
+def mlx_experts_widened(reads, stem, count, factor, rows = None):
+    name = stem + ".weight"
+    dims = shape(name)
+    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
+    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    at = name
+    F32 = raw(dtype.f32)
+    BF16 = raw(dtype.bf16)
+    held = shape(stem + ".scales")
+    # The words kept land first, renamed as codes inside the op that scales
+    # them: a cast of a renamed checkpoint tensor reads the stored dtype, so
+    # nothing here casts one.
+    reads.push(tensor(at + ".words", cut(src(name)), raw(dtype.u32), internal = True))
+    words = out(at + ".words")
+    if has(stem + ".global_scale"):
+        codes = words.transmute([count, dims[1], 8 * dims[2]], encoding(dtype.nvfp4))
+        gain = kept(src(stem + ".global_scale")).transmute([count, 1, 1], F32).scale(factor / NVFP4_SPAN)
+        reads.extend([
+            # The block scales land as e4m3 first, so the widen reads them as
+            # e4m3 and not as the bytes they are stored as.
+            tensor(at + ".e4m3", cut(src(stem + ".scales").transmute(held, raw(dtype.e4m3))), raw(dtype.e4m3), internal = True),
+            tensor(at + ".scales", out(at + ".e4m3").cast(F32), F32, internal = True),
+            tensor(at + ".blocked", codes.scale_by(out(at + ".scales")), BF16, internal = True),
+            tensor(at + ".gain", gain, F32, shape = [count, 1, 1], internal = True),
+            tensor(at + ".bf16", out(at + ".blocked").scale_by(out(at + ".gain")), BF16, internal = True),
+        ])
+    else:
+        reads.extend([
+            tensor(at + ".e8m0", cut(src(stem + ".scales").transmute(held, raw(dtype.e8m0))), raw(dtype.e8m0), internal = True),
+            tensor(at + ".exps_f32", out(at + ".e8m0").cast(F32), F32, internal = True),
+        ])
+        exps = at + ".exps_f32"
+        if factor != 1.0:
+            reads.push(tensor(at + ".exps", out(exps).scale(factor), F32, internal = True))
+            exps = at + ".exps"
+        # The e4m3 codes, each times its block's exponent (and the factor)
+        # in f32, rounded once.
+        codes = words.transmute([count, dims[1], 4 * dims[2]], encoding(dtype.e4m3tensor))
+        reads.push(tensor(at + ".bf16", codes.scale_by(out(exps)), BF16, internal = True))
+    return out(at + ".bf16")
+
+# How an Inkling 2 checkpoint is laid out: the release's own, the language
+# model under `model.llm.`; its experts' gate and up projections interleaved
+# row by row, NVFP4 on the first layers and MXFP8 on the last, dequantized to
+# bf16 here; its loop's message queries stored as two tables. Or mlx_lm's
+# renaming of it (mlx-community's 4-bit release), transformers' names under
+# `model.language_model.`, its projections, embedding and head 4-bit in
+# 64-wide groups, its experts the release's codes as u32 words, its message
+# queries one table a looped layer; nothing folded. Each short conv's
+# residual scale is folded into the projection its input comes from (a
+# 4-bit one's scales and biases), and each attention residual's
+# `1 / sqrt(hidden)` into its query.
 
 def checkpoints(m):
     c = m.spec
-    trunk = "model.llm."
     conv_scale = 1.0 / sqrt(c.conv_width + 1)
     own_scale = 1.0 / sqrt(2 * c.conv_width + 1)
     attn_scale = 1.0 / sqrt(c.hidden)
     F32 = raw(dtype.f32)
     BF16 = raw(dtype.bf16)
+    # The deployment reading mlx's 4-bit release, which no other reads.
+    mlx4 = m.layers[0].attn.q_proj.dtype == dtype.u4g64
 
-    def huggingface(reads, m):
+    def read(reads, m, mlx):
+        trunk = "model.language_model." if mlx else "model.llm."
         at = lambda leaf: trunk + leaf
+        # A name as the release states it, or as mlx_lm renames it.
+        pick = lambda native, renamed: renamed if mlx else native
 
         # An attention residual's query: stored f32, `1 / sqrt(hidden)`
         # folded in, landed bf16.
@@ -449,43 +518,54 @@ def checkpoints(m):
             reads.push(tensor(w.name, out(w.name + ".scaled").cast(BF16), BF16, shape = [c.hidden]))
 
         n_experts = m.layers[0].mlp.gate_up.shape[0]
-        reads.read(m.embed, at("embed.weight"))
+        reads.read(m.embed, at(pick("embed.weight", "embed_tokens.weight")))
         reads.read(m.embed_norm.w, at("embed_norm.weight"))
         reads.read(m.final_norm.w, at("norm.weight"))
-        query(m.out_q, src(at("attn_res.output_query")))
+        query(m.out_q, src(at(pick("attn_res.output_query", "final_input.query"))))
         # The blends' unit gain: no checkpoint tensor, ones in the query's shape.
         reads.push(tensor(m.ones.name + ".f32", fill(0.0, [c.hidden], F32).bias(1.0), F32, shape = [c.hidden], internal = True))
         reads.push(tensor(m.ones.name, out(m.ones.name + ".f32").cast(BF16), BF16, shape = [c.hidden]))
-        reads.read_expr(m.unembed, src(at("unembed.weight")).slice(0, 0, c.vocab))
-        q_rows = src(at("middle_cycle_cross_pass_queries"))
-        kv_rows = src(at("middle_cycle_cross_pass_kv_queries"))
+        reads.read_rows(m.unembed, pick(at("unembed.weight"), "lm_head.weight"), 0, c.vocab)
         for l, w in enumerate(m.layers):
             n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+            attn = lambda native, renamed: n(pick("attn." + native, "self_attn." + renamed))
             full = is_full(c, l)
             a = w.attn
 
             # The attention residuals' queries, `1 / sqrt(hidden)` folded in.
             if l > 0:
-                stored_q = src(at("attn_res.attn_queries.{}".format(l - 1)))
+                stored_q = src(pick(at("attn_res.attn_queries.{}".format(l - 1)), n("attention_input.query")))
                 if full:
                     for j, q in enumerate(w.attn_q):
                         query(q, stored_q.slice(0, j, 1).transmute([c.hidden], F32))
                 else:
                     query(w.attn_q[0], stored_q)
-            query(w.mlp_q, src(at("attn_res.mlp_queries.{}".format(l))))
+            query(w.mlp_q, src(pick(at("attn_res.mlp_queries.{}".format(l)), n("mlp_input.query"))))
             if full:
-                for norm, leaf in zip(w.norms, ["q_input_norm", "k_input_norm", "v_input_norm"]):
-                    reads.read(norm.w, n(leaf + ".weight"))
+                for norm, x in zip(w.norms, ["q", "k", "v"]):
+                    reads.read(norm.w, n(pick("{}_input_norm.weight", "{}_input_layernorm.weight").format(x)))
             else:
-                reads.read(w.norms[0].w, n("attn_norm.weight"))
-            reads.read(w.mlp_norm.w, n("mlp_norm.weight"))
+                reads.read(w.norms[0].w, n(pick("attn_norm.weight", "input_layernorm.weight")))
+            reads.read(w.mlp_norm.w, n(pick("mlp_norm.weight", "post_attention_layernorm.weight")))
 
             if is_loop(c, l):
                 i = l - c.loop_start
-                for j, (rows, row) in enumerate([(q_rows, 2 * i), (kv_rows, 2 * i), (kv_rows, 2 * i + 1), (q_rows, 2 * i + 1)]):
-                    query(w.msg_q[j], rows.slice(0, row, 1).transmute([c.hidden], F32))
-                for g, leaf in zip(w.gates, ["attn", "k", "v", "mlp"]):
-                    ctl = lambda x: n("controllers.{}.{}_weight".format(leaf, x))
+                if mlx:
+                    # One table of the query, key, value and MLP messages'
+                    # queries a looped layer.
+                    msgs = src(at("message_input.query"))
+                    for j in range(4):
+                        query(w.msg_q[j], msgs.slice(0, i, 1).slice(1, j, 1).transmute([c.hidden], F32))
+                else:
+                    q_rows = src(at("middle_cycle_cross_pass_queries"))
+                    kv_rows = src(at("middle_cycle_cross_pass_kv_queries"))
+                    for j, (rows, row) in enumerate([(q_rows, 2 * i), (kv_rows, 2 * i), (kv_rows, 2 * i + 1), (q_rows, 2 * i + 1)]):
+                        query(w.msg_q[j], rows.slice(0, row, 1).transmute([c.hidden], F32))
+                for g, native, renamed in zip(w.gates, ["attn", "k", "v", "mlp"], ["q", "k", "v", "mlp"]):
+                    if mlx:
+                        ctl = lambda x: n("{}_message_gate.{}.weight".format(renamed, MLX_GATE_LEAVES[x]))
+                    else:
+                        ctl = lambda x: n("controllers.{}.{}_weight".format(native, x))
                     reads.read_expr(g.down_h, src(ctl("down")).slice(1, 0, c.hidden))
                     reads.read_expr(g.down_m, src(ctl("down")).slice(1, c.hidden, c.hidden))
                     reads.read(g.forget, ctl("forget"))
@@ -494,42 +574,59 @@ def checkpoints(m):
             # Attention: the convs' residual scales ride on the projections
             # feeding them; a row's own taps run newest last, as the static
             # ones do (stored newest first).
-            reads.read(a.q_proj, n("attn.wq_du.weight"))
-            reads.read_expr(a.q_scale, flattened(n("attn.q_l2_clip.scale"), a.q_scale.shape))
+            reads.read(a.q_proj, attn("wq_du.weight", "q_proj.weight"))
+            reads.read_expr(a.q_scale, flattened(attn("q_l2_clip.scale", "q_l2_clip.scale"), a.q_scale.shape))
             kv_scale = own_scale if full else conv_scale
-            reads.read_expr(a.k_proj, src(n("attn.wk_dv.weight")).scale(kv_scale))
-            reads.read_expr(a.v_proj, src(n("attn.wv_dv.weight")).scale(kv_scale))
+            reads.read_scaled(a.k_proj, attn("wk_dv.weight", "k_proj.weight"), kv_scale)
+            reads.read_scaled(a.v_proj, attn("wv_dv.weight", "v_proj.weight"), kv_scale)
             if full:
                 w_taps = c.conv_width
                 newest_last = []
                 for h in range(c.kv_heads):
                     newest_last.extend([h * w_taps + w_taps - 1 - j for j in range(w_taps)])
                 kv_w = c.kv_heads * c.head_dim
-                for taps, conv, leaf in [(a.k_taps, a.k_conv, "k_sconv"), (a.v_taps, a.v_conv, "v_sconv")]:
-                    reads.read_expr(taps, src(n("attn.{}.weight_proj".format(leaf))).gather(0, newest_last))
-                    reads.read_expr(conv.w, src(n("attn.{}.static_w".format(leaf))).permute([w_taps, kv_w], [1, 0], stored(n("attn.{}.static_w".format(leaf))), flip = [1]))
+                for taps, conv, x in [(a.k_taps, a.k_conv, "k"), (a.v_taps, a.v_conv, "v")]:
+                    reads.read_gathered(taps, attn("{}_sconv.weight_proj", "{}_sconv.weight_proj.weight").format(x), newest_last)
+                    static = attn("{}_sconv.static_w", "{}_sconv.static_weight").format(x)
+                    reads.read_expr(conv.w, src(static).permute([w_taps, kv_w], [1, 0], stored(static), flip = [1]))
             else:
-                reads.read_expr(a.k_conv.w, flattened(n("attn.k_sconv.weight"), a.k_conv.w.shape))
-                reads.read_expr(a.v_conv.w, flattened(n("attn.v_sconv.weight"), a.v_conv.w.shape))
-            reads.read(a.r_proj, n("attn.wr_du.weight"))
-            reads.read_expr(a.r_scale, flattened(n("attn.rel_l2_clip.scale"), a.r_scale.shape))
-            reads.read(a.rel_proj, n("attn.rel_logits_proj.proj"))
-            reads.read(a.sink_proj, n("attn.attn_sink_proj.weight"))
-            reads.read(a.gate_proj, n("attn.gate_attn.weight"))
-            reads.read_expr(a.o_proj, src(n("attn.wo_ud.weight")).scale(conv_scale))
-            reads.read_expr(w.attn_conv.w, flattened(n("attn_sconv.weight"), w.attn_conv.w.shape))
-            reads.read_expr(w.mlp_conv.w, flattened(n("mlp_sconv.weight"), w.mlp_conv.w.shape))
+                for conv, x in [(a.k_conv, "k"), (a.v_conv, "v")]:
+                    reads.read_expr(conv.w, flattened(attn("{}_sconv.weight", "{}_sconv.conv1d.weight").format(x), conv.w.shape))
+            reads.read(a.r_proj, attn("wr_du.weight", "r_proj.weight"))
+            reads.read_expr(a.r_scale, flattened(attn("rel_l2_clip.scale", "rel_l2_clip.scale"), a.r_scale.shape))
+            reads.read(a.rel_proj, attn("rel_logits_proj.proj", "rel_logits_proj.proj"))
+            reads.read(a.sink_proj, attn("attn_sink_proj.weight", "sink_proj.weight"))
+            reads.read(a.gate_proj, attn("gate_attn.weight", "gate_proj.weight"))
+            reads.read_scaled(a.o_proj, attn("wo_ud.weight", "o_proj.weight"), conv_scale)
+            reads.read_expr(w.attn_conv.w, flattened(n(pick("attn_sconv.weight", "post_attention_convolution.conv1d.weight")), w.attn_conv.w.shape))
+            reads.read_expr(w.mlp_conv.w, flattened(n(pick("mlp_sconv.weight", "post_mlp_convolution.conv1d.weight")), w.mlp_conv.w.shape))
 
-            # The routed experts, the first `n_experts` of the release's.
+            # The routed experts, the first `n_experts` of the release's,
+            # slicing only a longer axis.
             f = w.mlp
-            # The first `n_experts` of the release's, slicing only a longer axis.
             first = lambda leaf: src(n(leaf)) if n_experts == shape(n(leaf))[0] else src(n(leaf)).slice(0, 0, n_experts)
             reads.read_expr(f.router, first("mlp.gate.weight"))
-            reads.read_expr(f.bias, first("mlp.gate.bias"))
+            reads.read_expr(f.bias, first(pick("mlp.gate.bias", "mlp.gate.e_score_correction_bias")))
             # Gate and up are stored interleaved row by row: the even rows
             # first, then the odd.
             apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
-            reads.push(tensor(f.gate_up.name, experts_widened(reads, n("mlp.experts.w13_weight"), n_experts, 1.0, apart), BF16))
-            reads.push(tensor(f.down.name, experts_widened(reads, n("mlp.experts.w2_weight"), n_experts, conv_scale), BF16))
+            if mlx:
+                gate_up = mlx_experts_widened(reads, n("mlp.experts.gate_up_proj"), n_experts, 1.0, apart)
+                down = mlx_experts_widened(reads, n("mlp.experts.down_proj"), n_experts, conv_scale)
+            else:
+                gate_up = experts_widened(reads, n("mlp.experts.w13_weight"), n_experts, 1.0, apart)
+                down = experts_widened(reads, n("mlp.experts.w2_weight"), n_experts, conv_scale)
+            reads.push(tensor(f.gate_up.name, gate_up, BF16))
+            reads.push(tensor(f.down.name, down, BF16))
 
-    return [checkpoint("hf", extra = huggingface)]
+    return [
+        checkpoint("hf", extra = lambda reads, m: read(reads, m, False)),
+        # mlx_lm's renaming, by its quantized embedding and its message
+        # queries' table: read only into the deployment that keeps its
+        # 4-bit planes as stored.
+        checkpoint(
+            "mlx",
+            recognizes = lambda chk: mlx4 and has("model.language_model.embed_tokens.scales") and has("model.language_model.message_input.query"),
+            extra = lambda reads, m: read(reads, m, True),
+        ),
+    ]
