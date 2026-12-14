@@ -650,6 +650,7 @@ fn pair(spec: &TokenizerSpec, vocab: &[u8], merges: &str) -> anyhow::Result<Toke
         Source::VocabMerges {
             vocab,
             merges: merges.as_bytes(),
+            config: None,
         },
     )
 }
@@ -731,4 +732,103 @@ fn a_vocabulary_and_merges_pair_is_one_candidate_of_two_files() {
     let tok =
         Tokenizer::from_spec_pair(&spec(byte_bpe(Some(GPT2_SPLIT)), 261, &[]), &v, &m).unwrap();
     assert_eq!(tok.encode("123"), vec![257]);
+}
+
+fn configured(
+    spec: &TokenizerSpec,
+    vocab: &[u8],
+    merges: &str,
+    config: &Value,
+) -> anyhow::Result<Tokenizer> {
+    let config = serde_json::to_vec(config).unwrap();
+    Tokenizer::from_spec(
+        spec,
+        Source::VocabMerges {
+            vocab,
+            merges: merges.as_bytes(),
+            config: Some(&config),
+        },
+    )
+}
+
+/// A `tokenizer_config.json` naming `<|special|>` (in the vocabulary) and
+/// two tokens past it.
+fn added_config() -> Value {
+    json!({
+        "added_tokens_decoder": {
+            "260": {"content": "<|special|>", "special": true},
+            "261": {"content": "<|a|>", "special": true},
+            "262": {"content": "<b>", "special": false},
+        }
+    })
+}
+
+#[test]
+fn a_vocabulary_and_merges_pair_takes_its_config_s_added_tokens() {
+    let (_, vocab, merges) = pair_and_json();
+    let spec = spec(
+        byte_bpe(Some(GPT2_SPLIT)),
+        263,
+        &[("<|special|>", 260), ("<|a|>", 261)],
+    );
+    let tok = configured(&spec, &vocab, &merges, &added_config()).unwrap();
+    assert_eq!(tok.vocab_size(), 263);
+    assert_eq!(
+        tok.encode("12<|a|>1234<b><|special|>"),
+        vec![256, 261, 258, 262, 260]
+    );
+    assert_eq!(tok.token_to_id("<b>"), Some(262));
+}
+
+#[test]
+fn a_config_that_disagrees_with_its_pair_or_spec_is_refused() {
+    let (_, vocab, merges) = pair_and_json();
+    let spec_of = |n, specials: &[(&str, u32)]| spec(byte_bpe(Some(GPT2_SPLIT)), n, specials);
+    // The count is the vocabulary's and the config's past it together.
+    let err = refusal(configured(
+        &spec_of(262, &[]),
+        &vocab,
+        &merges,
+        &added_config(),
+    ));
+    assert!(err.contains("holds 263"), "{err}");
+    // An added token past the vocabulary leaves a gap.
+    let mut gap = added_config();
+    gap["added_tokens_decoder"]["264"] = gap["added_tokens_decoder"]["262"].take();
+    gap["added_tokens_decoder"]
+        .as_object_mut()
+        .unwrap()
+        .remove("262");
+    let err = refusal(configured(&spec_of(263, &[]), &vocab, &merges, &gap));
+    assert!(err.contains("gap"), "{err}");
+    // An added token within the vocabulary names another token.
+    let mut moved = added_config();
+    moved["added_tokens_decoder"]["259"] = json!({"content": "<|x|>", "special": true});
+    let err = refusal(configured(&spec_of(263, &[]), &vocab, &merges, &moved));
+    assert!(err.contains("\"<|x|>\" at id 259"), "{err}");
+    // A special pinned where the config adds another.
+    let err = refusal(configured(
+        &spec_of(263, &[("<|a|>", 262)]),
+        &vocab,
+        &merges,
+        &added_config(),
+    ));
+    assert!(err.contains("config adds \"<b>\""), "{err}");
+}
+
+#[test]
+fn a_pair_file_reads_the_config_beside_it() {
+    let (_, vocab, merges) = pair_and_json();
+    let dir = tempfile::tempdir().unwrap();
+    let (v, m) = (dir.path().join("vocab.json"), dir.path().join("merges.txt"));
+    std::fs::write(&v, vocab).unwrap();
+    std::fs::write(&m, merges).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::to_vec(&added_config()).unwrap(),
+    )
+    .unwrap();
+    let spec = spec(byte_bpe(Some(GPT2_SPLIT)), 263, &[("<|a|>", 261)]);
+    let tok = Tokenizer::from_spec_pair(&spec, &v, &m).unwrap();
+    assert_eq!(tok.encode("<|a|>1"), vec![261, u32::from(b'1')]);
 }

@@ -127,9 +127,14 @@ pub enum Source<'a> {
     VocabList(&'a [u8]),
     /// A BPE vocabulary and its merges as two files, GPT-2's slow-tokenizer
     /// pair: `vocab` a JSON map of byte-level token to id, `merges` one
-    /// `left right` merge a line. It states no pipeline; the spec's kind
-    /// supplies one.
-    VocabMerges { vocab: &'a [u8], merges: &'a [u8] },
+    /// `left right` merge a line, and the `tokenizer_config.json` beside
+    /// them when there is one: its `added_tokens_decoder` names the added
+    /// tokens. It states no pipeline; the spec's kind supplies one.
+    VocabMerges {
+        vocab: &'a [u8],
+        merges: &'a [u8],
+        config: Option<&'a [u8]>,
+    },
 }
 
 /// The candidate that names a GGUF checkpoint's own tokenizer tables: the
@@ -513,9 +518,13 @@ impl Tokenizer {
                 let text = std::str::from_utf8(bytes).context("a vocabulary list is text")?;
                 vocab_list::from_spec(spec, text)?
             }
-            Source::VocabMerges { vocab, merges } => {
+            Source::VocabMerges {
+                vocab,
+                merges,
+                config,
+            } => {
                 let merges = std::str::from_utf8(merges).context("a merges list is text")?;
-                vocab_merges::from_spec(spec, vocab, merges)?
+                vocab_merges::from_spec(spec, vocab, merges, config)?
             }
         };
         spec.verify(&tokenizer)?;
@@ -553,17 +562,25 @@ impl Tokenizer {
     }
 
     /// [`Tokenizer::from_spec`] over a vocabulary and merges pair
-    /// ([`Source::VocabMerges`]) read from `vocab` and `merges`.
+    /// ([`Source::VocabMerges`]) read from `vocab` and `merges`, with the
+    /// `tokenizer_config.json` beside `vocab`, if any.
     pub fn from_spec_pair(spec: &TokenizerSpec, vocab: &Path, merges: &Path) -> Result<Self> {
         let read = |path: &Path| {
             std::fs::read(path).with_context(|| format!("reading {}", path.display()))
         };
         let (vocab_bytes, merges_bytes) = (read(vocab)?, read(merges)?);
+        let config_path = vocab.with_file_name("tokenizer_config.json");
+        let config = if config_path.is_file() {
+            Some(read(&config_path)?)
+        } else {
+            None
+        };
         Self::from_spec(
             spec,
             Source::VocabMerges {
                 vocab: &vocab_bytes,
                 merges: &merges_bytes,
+                config: config.as_deref(),
             },
         )
         .with_context(|| format!("reading {} and {}", vocab.display(), merges.display()))
