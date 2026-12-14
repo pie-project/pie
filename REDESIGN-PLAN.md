@@ -505,3 +505,9 @@ that behavior.
     media on a model that has no parts.
 - **Stack 4 merge fix:** 165ad5d39 adds `roles` to the tokenizer worker's test spec. W7
   added the field.
+- **media.audio is parked until Phase 4.** No old audio package declares media, and log-mel
+  features are computed in the guest. The audio-in agent's proposal is the starting point for
+  media.wit, and it covers:
+  - a part-scoped `media.audio(rate, features = audio.raw(...) | audio.mel(...), pad_to,
+    chunk, stages)`;
+  - the token count as a pure function of the conv stages.
