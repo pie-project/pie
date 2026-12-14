@@ -506,10 +506,10 @@ async fn main(input: Input) -> Result<Output> {
             &tail
         };
         pass.submit(&pipe)?;
-        if host_step || (skip_vae && step + 1 == num_steps) {
-            if let Some(s) = sync {
-                let _ = s.take_host::<u32>().await?;
-            }
+        if (host_step || (skip_vae && step + 1 == num_steps))
+            && let Some(s) = sync
+        {
+            let _ = s.take_host::<u32>().await?;
         }
     }
 
