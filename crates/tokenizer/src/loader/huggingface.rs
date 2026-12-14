@@ -1050,21 +1050,21 @@ fn compile_byte_fallback_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     let pre_tokenizer = hf.pre_tokenizer.as_ref().context("missing pre_tokenizer")?;
     ensure!(
         string_pattern(pre_tokenizer) == Some(normalizer_from),
-        "Gemma Split pattern must match the normalized source string"
+        "byte-fallback Split pattern must match the normalized source string"
     );
     ensure!(
         pre_tokenizer
             .get("behavior")
             .and_then(serde_json::Value::as_str)
             == Some("MergedWithPrevious"),
-        "Gemma Split behavior must be MergedWithPrevious"
+        "byte-fallback Split behavior must be MergedWithPrevious"
     );
     ensure!(
         pre_tokenizer
             .get("invert")
             .and_then(serde_json::Value::as_bool)
             == Some(false),
-        "Gemma Split.invert must be false"
+        "byte-fallback Split.invert must be false"
     );
 
     let decoder = hf
@@ -1074,19 +1074,19 @@ fn compile_byte_fallback_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     let decoders = sequence_children(decoder, "decoders")?;
     ensure!(
         decoders.len() == 3,
-        "Gemma decoder must contain Replace, ByteFallback, Fuse"
+        "byte-fallback decoder must contain Replace, ByteFallback, Fuse"
     );
     ensure!(
         node_type(decoders[0]) == "Replace",
-        "first Gemma decoder must be Replace"
+        "first byte-fallback decoder must be Replace"
     );
     ensure!(
         node_type(decoders[1]) == "ByteFallback",
-        "second Gemma decoder must be ByteFallback"
+        "second byte-fallback decoder must be ByteFallback"
     );
     ensure!(
         node_type(decoders[2]) == "Fuse",
-        "third Gemma decoder must be Fuse"
+        "third byte-fallback decoder must be Fuse"
     );
     let decoder_pattern =
         string_pattern(decoders[0]).context("decoder Replace requires a String pattern")?;

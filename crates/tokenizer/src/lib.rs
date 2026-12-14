@@ -2,6 +2,7 @@ mod bpe;
 pub mod canonical;
 pub mod contract;
 pub mod loader;
+pub mod spec;
 mod unigram;
 mod wordpiece;
 
@@ -14,6 +15,7 @@ use smallvec::SmallVec;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use bpe::BpeTable;
+pub use spec::{Kind, Prepend, Source, TokenizerSpec};
 
 #[derive(Debug, Clone)]
 pub struct AddedToken {
@@ -146,6 +148,18 @@ pub(crate) enum Pipeline {
 }
 
 impl Pipeline {
+    /// The pipeline's family, as a spec names it.
+    fn family(&self) -> &'static str {
+        match self {
+            Self::ByteLevelRegex { .. } => "byte_bpe",
+            Self::CharBpe { .. } => "char_bpe",
+            Self::ByteFallbackReplace { .. } => "sentencepiece_bpe",
+            Self::Unigram { .. } => "unigram",
+            Self::WordPiece { .. } => "wordpiece",
+            Self::RawChar => "raw",
+        }
+    }
+
     fn grammar_token_bytes(&self, raw: Arc<[u8]>) -> Arc<[u8]> {
         match self {
             Self::ByteLevelRegex { .. }

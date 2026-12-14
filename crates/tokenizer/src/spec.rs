@@ -1,0 +1,422 @@
+//! A tokenizer as plain data: the pipeline parameters a model file states,
+//! the id count, and the specials pinned at an id. The bytes of the
+//! vocabulary come separately, as a [`Source`].
+//!
+//! A self-describing source (a Hugging Face `tokenizer.json`) states its own
+//! pipeline, and the spec is checked against it. A rank file or a GGUF table
+//! states none, so the spec supplies the pipeline. Either way the vocabulary
+//! count and every pinned special are verified before the tokenizer is
+//! returned.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::loader::{gguf, huggingface, tiktoken};
+use crate::{BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
+
+/// What a model states about one of its tokenizers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenizerSpec {
+    pub kind: Kind,
+    /// Every id the tokenizer spells: base vocabulary plus added and reserved
+    /// tokens. Not the embedding's row count, which may be padded past it.
+    pub vocab: u32,
+    /// Tokens that must exist at exactly this id.
+    #[serde(default)]
+    pub specials: BTreeMap<String, u32>,
+}
+
+/// The pipeline family and the parameters it needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Kind {
+    /// Byte-level BPE.
+    ByteBpe {
+        /// The pre-tokenizer's split regex. Required for sources that do not
+        /// state one (rank files, GGUF); for a `tokenizer.json`, `None` takes
+        /// the file's and `Some` must equal its single splitter.
+        #[serde(default)]
+        split: Option<String>,
+        /// Match whole vocabulary entries before merging (tiktoken-style).
+        #[serde(default)]
+        prefer_whole_token: bool,
+        /// NFC-normalize the text first.
+        #[serde(default)]
+        nfc: bool,
+        /// Collapse every whitespace run to one space.
+        #[serde(default)]
+        collapse_whitespace: bool,
+        #[serde(default)]
+        lowercase: bool,
+        /// A suffix the last piece of each word carries, such as `</w>`.
+        #[serde(default)]
+        end_of_word: Option<String>,
+    },
+    /// BPE over characters (not bytes), split on whitespace.
+    CharBpe {
+        #[serde(default)]
+        split: Option<String>,
+        #[serde(default)]
+        unk_id: Option<u32>,
+    },
+    Unigram {
+        #[serde(default = "metaspace")]
+        replacement: String,
+        prepend_always: bool,
+        unk_id: u32,
+    },
+    WordPiece {
+        #[serde(default = "continuing_prefix")]
+        prefix: String,
+        unk_id: u32,
+        #[serde(default)]
+        lowercase: bool,
+    },
+    /// SentencePiece-style BPE: spaces become a marker, unknown bytes fall
+    /// back to `<0xNN>` pieces.
+    SentencePieceBpe {
+        #[serde(default = "metaspace")]
+        replacement: String,
+        prepend: Prepend,
+        unk_id: u32,
+    },
+}
+
+/// Where a SentencePiece BPE puts the marker before the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Prepend {
+    None,
+    Always,
+    First,
+}
+
+fn metaspace() -> String {
+    "\u{2581}".to_string()
+}
+
+fn continuing_prefix() -> String {
+    "##".to_string()
+}
+
+/// The bytes a tokenizer's vocabulary comes from.
+#[derive(Clone, Copy, Debug)]
+pub enum Source<'a> {
+    /// A Hugging Face `tokenizer.json`.
+    HfJson(&'a [u8]),
+    /// A tiktoken rank file (`*.tiktoken`, `tiktoken.model`), and the
+    /// `tokenizer_config.json` beside it when there is one: its
+    /// `added_tokens_decoder` names the reserved ids and marks which are
+    /// special.
+    Tiktoken {
+        ranks: &'a [u8],
+        config: Option<&'a [u8]>,
+    },
+    /// The tokenizer tables of a GGUF file.
+    Gguf(gguf::Tables<'a>),
+}
+
+impl Kind {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::ByteBpe { .. } => "byte_bpe",
+            Self::CharBpe { .. } => "char_bpe",
+            Self::Unigram { .. } => "unigram",
+            Self::WordPiece { .. } => "wordpiece",
+            Self::SentencePieceBpe { .. } => "sentencepiece_bpe",
+        }
+    }
+
+    /// The pipeline a source that states none is read with.
+    pub(crate) fn byte_level_pipeline(&self, source: &str) -> Result<Pipeline> {
+        let Self::ByteBpe {
+            split,
+            prefer_whole_token,
+            nfc,
+            collapse_whitespace,
+            lowercase,
+            end_of_word,
+        } = self
+        else {
+            bail!(
+                "a {source} holds a byte-level BPE vocabulary, and the spec states a `{}` tokenizer",
+                self.name()
+            );
+        };
+        let split = split.as_deref().with_context(|| {
+            format!("a {source} does not state its split regex, so the spec must")
+        })?;
+        ensure!(
+            end_of_word.is_none(),
+            "a {source} has no end-of-word suffix; the spec states one"
+        );
+        Ok(Pipeline::ByteLevelRegex {
+            nfc: *nfc,
+            collapse_whitespace: *collapse_whitespace,
+            lowercase: *lowercase,
+            splitters: vec![Splitter {
+                regex: fancy_regex::Regex::new(split)
+                    .with_context(|| format!("compiling the spec's split regex {split:?}"))?,
+                keep_gaps: true,
+            }],
+            bpe_mode: if *prefer_whole_token {
+                BpeMode::PreferWholeToken
+            } else {
+                BpeMode::Merge
+            },
+            end_of_word_suffix: None,
+        })
+    }
+
+    /// Whether a pipeline a source stated is the one this kind describes.
+    fn check(&self, pipeline: &Pipeline) -> Result<()> {
+        fn single_split(splitters: &[Splitter]) -> Option<&str> {
+            match splitters {
+                [only] => Some(only.regex.as_str()),
+                _ => None,
+            }
+        }
+        fn same<T: PartialEq + std::fmt::Debug>(field: &str, spec: &T, file: &T) -> Result<()> {
+            ensure!(
+                spec == file,
+                "the spec states {field} = {spec:?} and the tokenizer file states {file:?}"
+            );
+            Ok(())
+        }
+        fn same_split(spec: &Option<String>, splitters: &[Splitter]) -> Result<()> {
+            if let Some(want) = spec {
+                match single_split(splitters) {
+                    Some(found) => same("split", &want.as_str(), &found)?,
+                    None => bail!(
+                        "the spec states one split regex and the tokenizer file \
+                         splits in {} steps",
+                        splitters.len()
+                    ),
+                }
+            }
+            Ok(())
+        }
+
+        match (self, pipeline) {
+            (
+                Self::ByteBpe {
+                    split,
+                    prefer_whole_token,
+                    nfc,
+                    collapse_whitespace,
+                    lowercase,
+                    end_of_word,
+                },
+                Pipeline::ByteLevelRegex {
+                    nfc: file_nfc,
+                    collapse_whitespace: file_collapse,
+                    lowercase: file_lowercase,
+                    splitters,
+                    bpe_mode,
+                    end_of_word_suffix,
+                },
+            ) => {
+                same_split(split, splitters)?;
+                same(
+                    "prefer_whole_token",
+                    prefer_whole_token,
+                    &bpe_mode.prefer_whole_token(),
+                )?;
+                same("nfc", nfc, file_nfc)?;
+                same("collapse_whitespace", collapse_whitespace, file_collapse)?;
+                same("lowercase", lowercase, file_lowercase)?;
+                same("end_of_word", end_of_word, end_of_word_suffix)
+            }
+            (
+                Self::CharBpe { split, unk_id },
+                Pipeline::CharBpe {
+                    splitters,
+                    unk_token_id,
+                    ..
+                },
+            ) => {
+                same_split(split, splitters)?;
+                same("unk_id", unk_id, unk_token_id)
+            }
+            (
+                Self::Unigram {
+                    replacement,
+                    prepend_always,
+                    unk_id,
+                },
+                Pipeline::Unigram {
+                    scores,
+                    replacement: file_replacement,
+                    prepend_always: file_prepend,
+                    ..
+                },
+            ) => {
+                same("replacement", replacement, file_replacement)?;
+                same("prepend_always", prepend_always, file_prepend)?;
+                same("unk_id", unk_id, &scores.unk_id())
+            }
+            (
+                Self::WordPiece {
+                    prefix,
+                    unk_id,
+                    lowercase,
+                },
+                Pipeline::WordPiece {
+                    prefix: file_prefix,
+                    unk_id: file_unk,
+                    lowercase: file_lowercase,
+                    ..
+                },
+            ) => {
+                same("prefix", prefix, file_prefix)?;
+                same("unk_id", unk_id, file_unk)?;
+                same("lowercase", lowercase, file_lowercase)
+            }
+            (
+                Self::SentencePieceBpe {
+                    replacement,
+                    prepend,
+                    unk_id,
+                },
+                Pipeline::ByteFallbackReplace {
+                    normalizer_from,
+                    normalizer_to,
+                    unk_token_id,
+                    dummy_prefix,
+                    ..
+                },
+            ) => {
+                same("the replaced text", &" ", &normalizer_from.as_str())?;
+                same("replacement", replacement, normalizer_to)?;
+                let file_prepend = match dummy_prefix {
+                    DummyPrefix::None => Prepend::None,
+                    DummyPrefix::EverySegment => Prepend::Always,
+                    DummyPrefix::FirstSegment => Prepend::First,
+                };
+                same("prepend", prepend, &file_prepend)?;
+                same("unk_id", &Some(*unk_id), unk_token_id)
+            }
+            (kind, pipeline) => bail!(
+                "the spec states a `{}` tokenizer and the tokenizer file holds a {} pipeline",
+                kind.name(),
+                pipeline.family()
+            ),
+        }
+    }
+}
+
+impl TokenizerSpec {
+    /// The vocabulary count and every pinned special.
+    pub fn verify(&self, tokenizer: &Tokenizer) -> Result<()> {
+        let found = tokenizer.vocab_size();
+        ensure!(
+            found == self.vocab as usize,
+            "the spec states a {}-token vocabulary and the tokenizer spells {found}",
+            self.vocab
+        );
+        for (token, &want) in &self.specials {
+            match tokenizer.token_to_id(token) {
+                Some(id) if id == want => {}
+                Some(id) => {
+                    bail!("the spec pins {token:?} at id {want} and the tokenizer holds it at {id}")
+                }
+                None => bail!(
+                    "the spec pins {token:?} at id {want} and the tokenizer spells no such token"
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Tokenizer {
+    /// A tokenizer read from `source` the way `spec` states, and verified
+    /// against it.
+    pub fn from_spec(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
+        let tokenizer = match source {
+            Source::HfJson(json) => {
+                let tokenizer = huggingface::from_slice(json)?;
+                spec.kind.check(&tokenizer.pipeline)?;
+                tokenizer
+            }
+            Source::Tiktoken { ranks, config } => {
+                let ranks = std::str::from_utf8(ranks).context("a tiktoken rank file is text")?;
+                tiktoken::from_spec(spec, ranks, config)?
+            }
+            Source::Gguf(tables) => gguf::from_spec(spec, &tables)?,
+        };
+        spec.verify(&tokenizer)?;
+        Ok(tokenizer)
+    }
+
+    /// [`Tokenizer::from_spec`] over a file: a tiktoken rank file (with the
+    /// `tokenizer_config.json` beside it, if any) by its name, otherwise a
+    /// `tokenizer.json`.
+    pub fn from_spec_file(spec: &TokenizerSpec, path: &Path) -> Result<Self> {
+        let read = |path: &Path| {
+            std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+        };
+        let bytes = read(path)?;
+        let tokenizer = if crate::loader::is_tiktoken_path(path) {
+            let config_path = path.with_file_name("tokenizer_config.json");
+            let config = if config_path.exists() {
+                Some(read(&config_path)?)
+            } else {
+                None
+            };
+            Self::from_spec(
+                spec,
+                Source::Tiktoken {
+                    ranks: &bytes,
+                    config: config.as_deref(),
+                },
+            )
+        } else {
+            Self::from_spec(spec, Source::HfJson(&bytes))
+        };
+        tokenizer.with_context(|| format!("reading {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spec_round_trips_through_json() {
+        let spec = TokenizerSpec {
+            kind: Kind::ByteBpe {
+                split: Some(r"\p{N}| ?\p{L}+".into()),
+                prefer_whole_token: true,
+                nfc: false,
+                collapse_whitespace: false,
+                lowercase: false,
+                end_of_word: None,
+            },
+            vocab: 300,
+            specials: BTreeMap::from([("<|end|>".to_string(), 299)]),
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        assert_eq!(serde_json::from_str::<TokenizerSpec>(&json).unwrap(), spec);
+    }
+
+    #[test]
+    fn omitted_fields_take_their_defaults() {
+        let spec: TokenizerSpec = serde_json::from_str(
+            r#"{"kind": {"type": "unigram", "prepend_always": true, "unk_id": 2}, "vocab": 10}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.kind,
+            Kind::Unigram {
+                replacement: "\u{2581}".into(),
+                prepend_always: true,
+                unk_id: 2
+            }
+        );
+        assert!(spec.specials.is_empty());
+    }
+}

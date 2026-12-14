@@ -4,3 +4,4 @@ mod common;
 
 mod canonical;
 mod profiles;
+mod spec;
