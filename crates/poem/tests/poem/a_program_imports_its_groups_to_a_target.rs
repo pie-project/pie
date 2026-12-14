@@ -99,3 +99,41 @@ fn a_layout_that_is_no_function_is_refused() {
         "{why:#}"
     );
 }
+
+/// A leaf's group is keyed by the name its weight is materialized at: a
+/// biased linear's `.w`, and a wrapper's primary field (a LoRA's `base`)
+/// at the wrapper's own name.
+#[test]
+fn a_group_names_each_weight_as_it_is_materialized() {
+    const NAMED: &str = r#"
+def wrapped(proj):
+    def forward(s, x):
+        return s.base(x)
+
+    return module(struct(base = proj), forward, primary = "base")
+
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    output("logits", s.o(s.q(x)))
+
+MODEL = model(
+    struct(
+        embed = embed(64, 64, group = "table"),
+        q = linear(64, 64, bias = True, group = "proj"),
+        o = wrapped(linear(64, 64, group = "proj")),
+    ),
+    forward,
+)
+"#;
+    let program = Program::open(&Source::files([("m.poem", NAMED)]).unwrap(), "m.poem").unwrap();
+    let trace = program.trace("m", Platform::Cuda, &Knobs::default()).unwrap();
+    let groups = program.groups();
+    for name in ["q.w", "o"] {
+        assert!(
+            trace.params.iter().any(|p| p.name == name),
+            "the trace holds `{name}`"
+        );
+        assert_eq!(groups.get(name).map(String::as_str), Some("proj"), "{groups:?}");
+    }
+    assert!(!groups.contains_key("q") && !groups.contains_key("o.base"), "{groups:?}");
+}

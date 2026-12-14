@@ -1646,7 +1646,8 @@ fn weightless(value: Value<'_>) -> bool {
     false
 }
 
-/// Each leaf weight declared below `value` (at `path`), by its path.
+/// Each leaf weight declared below `value` (at `path`), by the name its
+/// weight is materialized at.
 fn leaves<'v>(
     value: Value<'v>,
     path: &str,
@@ -1660,9 +1661,27 @@ fn leaves<'v>(
         }
     };
     if let Some(leaf) = value.downcast_ref::<crate::star::module::DeferredLeaf>() {
-        out.push((path.to_string(), leaf));
+        // A biased leaf's weight is its `.w`, as it is materialized.
+        let name = if leaf.bias.is_some() {
+            at("w")
+        } else {
+            path.to_string()
+        };
+        out.push((name, leaf));
     } else if let Some(m) = crate::star::module::Module::from_value(value) {
-        leaves(m.state, path, out);
+        // A wrapper's primary field (a LoRA's `base`) is named as the
+        // wrapper is, as it is materialized.
+        match (
+            m.primary.unpack_str(),
+            starlark::values::structs::StructRef::from_value(m.state),
+        ) {
+            (Some(primary), Some(s)) => s.iter().for_each(|(k, v)| {
+                let k = k.as_str();
+                let field = if k == primary { path.to_string() } else { at(k) };
+                leaves(v, &field, out);
+            }),
+            _ => leaves(m.state, path, out),
+        }
     } else if let Some(members) = by_part_members(value) {
         // Each part's value under the one name.
         members.into_iter().for_each(|(_, v)| leaves(v, path, out));
