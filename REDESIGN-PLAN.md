@@ -264,3 +264,10 @@ Pre-existing failure on main, not caused by the redesign:
   weights are read only through `read_*(part=)` wrappers. `live_parts(src)` probes the
   recognized format: a declared part that format reads nothing for is cut, and a probed part
   that was not declared is an error.
+- **Package digests follow only what a package loads.** The catalog used to put all of `lib/`
+  into every package's digest. So W1 and W1b, which added `lib/tokenizers.poem` and
+  `lib/checkpoints.poem`, changed every digest at 2711c6d5d, and existing `.zt` stamps now
+  warn. The earlier "digest unchanged" check covered hand-built packages, not the catalog path.
+  Fix (W6): `catalog.rs` `loaded()` takes the transitively loaded lib files only, pinned by
+  tests. This is one more digest change for everything, accepted because Phase 2b removes the
+  stamps.
