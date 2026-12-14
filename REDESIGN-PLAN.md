@@ -216,3 +216,14 @@ Pre-existing failure on main, not caused by the redesign:
     convert, starting with `smart`.
   - Order: dense small, then vision, mtp, MoE mixed precision, dflash. Each step pins its
     lane gate in a test.
+- **Speculation in drivers.** compat's speculative path (`speculative.rs`) is the block-drafter
+  loop (DFlash/DSpark), entered only when `draft_block()` is set. qwen35's mtp deployment
+  declares only `mtp.drafts` with depth 1, so compat never speculates there; greedy tokens/s is
+  the same with speculation on or off. The driver ports the block-drafter path as
+  `inferlet::step` dflash functions, verified against compat on a dflash deployment where a
+  small drafter checkpoint exists. **Follow-up (new feature):** draft-head speculation over
+  `mtp.drafts`, which compat does not have.
+- **Watch item: run-to-run nondeterminism.** With caches isolated per tenant and a fixed seed,
+  compat still differs from itself between runs on some greedy and long sampled cases. A
+  split-k/atomic reduction is suspected but unconfirmed. `compare.py` records twice, reports
+  cases where compat differs from itself as unstable, and compares only stable cases.
