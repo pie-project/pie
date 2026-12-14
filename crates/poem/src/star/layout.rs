@@ -32,6 +32,15 @@ thread_local! {
     /// by the group's name: a program's, as its deployment states it.
     pub(crate) static ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The quantization of the activations each group of weights reads, by
+    /// the group's name, as the model computes over what its checkpoint
+    /// stores (`model(..., acts = ...)`), where no `act` knob is given.
+    pub(crate) static FACT_ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The weights whose activations' quantization is `FACT_ACT`'s, by
+    /// name: a product reading one at its own dtype (a head) reads it so.
+    pub(crate) static FACT_ACTED: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     /// The dtype a deployment imports its weights to, where it states one: a
     /// leaf weight stating no dtype, none named by `PRECISIONS`, its group's
     /// by `POLICY`, is held at it.
@@ -40,6 +49,12 @@ thread_local! {
     /// model's `precisions(target)` states it.
     pub(crate) static POLICY: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Whether the weight `name`'s activations' quantization is the one its
+/// model states of what it stores, not a knob's.
+pub(crate) fn of_fact(name: &str) -> bool {
+    FACT_ACTED.with(|a| a.borrow().contains(name))
 }
 
 #[starlark_module]

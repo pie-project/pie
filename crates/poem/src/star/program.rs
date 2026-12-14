@@ -58,6 +58,10 @@ pub(crate) struct ModelGen<V> {
     /// `precisions(target)`: the dtype each group of weights is imported
     /// to where a deployment imports them to `target`, or `None`.
     pub(crate) precisions: V,
+    /// How it computes over the dtypes it stores: a list of acted
+    /// precisions (`dtype.e4m3tile128a8`), each a stored dtype and the
+    /// quantization of the activations a product over it reads.
+    pub(crate) acts: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -78,6 +82,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
+            acts: self.acts.freeze(freezer)?,
         })
     }
 }
@@ -99,12 +104,14 @@ where
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
             "precisions" => Some(self.precisions.to_value()),
+            "acts" => Some(self.acts.to_value()),
             _ => None,
         }
     }
 
     fn dir_attr(&self) -> Vec<String> {
         vec![
+            "acts".into(),
             "checkpoints".into(),
             "exclusive".into(),
             "forward".into(),
@@ -124,8 +131,11 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// it; `parts`, each part's name and the field of its state it is
     /// (`{"vision": "tower"}`), which a deployment may serve without, its
     /// weights read by `read_*(..., part = "vision")`; `media`, each part's
-    /// media by the part's name (`{"vision": media.image(...)}`). A
-    /// program's entry binds one as `MODEL`.
+    /// media by the part's name (`{"vision": media.image(...)}`); `acts`,
+    /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
+    /// a product over block-FP8 codes reads e4m3 activations in 1x128
+    /// blocks), which a checkpoint served as stored takes. A program's
+    /// entry binds one as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -135,6 +145,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -204,6 +215,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 precisions.get_type()
             );
         }
+        let acts = acts
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
+        acts_of(acts)?;
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -213,6 +228,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             media,
             exclusive,
             precisions,
+            acts,
         }))
     }
 
@@ -753,6 +769,45 @@ impl Program {
         &self.tokenizers
     }
 
+    /// The quantization of the activations each group of weights reads,
+    /// served as `precisions` (as stored) holds them: where every weight of
+    /// the group `precisions` names is held at one dtype the model states
+    /// how it computes over (`model(..., acts = ...)`). A deployment's
+    /// `act` knob, where given, is that instead.
+    pub fn stored_acts(
+        &self,
+        precisions: &BTreeMap<String, crate::Precision>,
+    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
+        let acts = acts_of(self.frozen_model().acts.to_value())?;
+        let mut by_group: BTreeMap<&str, Vec<Dtype>> = BTreeMap::new();
+        for (name, group) in &self.groups {
+            if let Some(p) = precisions.get(name) {
+                let dtypes = by_group.entry(group).or_default();
+                if !dtypes.contains(&p.dtype) {
+                    dtypes.push(p.dtype);
+                }
+            }
+        }
+        let mut stated = BTreeMap::new();
+        for (group, dtypes) in by_group {
+            let acted: Vec<&(Dtype, poem_ir::ActQuant)> =
+                acts.iter().filter(|(d, _)| dtypes.contains(d)).collect();
+            match (acted.as_slice(), dtypes.len()) {
+                ([], _) => {}
+                ([(_, act)], 1) => {
+                    stated.insert(group.to_string(), *act);
+                }
+                _ => anyhow::bail!(
+                    "`{}`: the group `{group}` is stored at {dtypes:?}, and reads its \
+                     activations one way: the model states how it computes over {:?}",
+                    self.entry,
+                    acted.iter().map(|(d, _)| d).collect::<Vec<_>>()
+                ),
+            }
+        }
+        Ok(stated)
+    }
+
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
     #[must_use]
     pub fn kv(&self) -> Option<Dtype> {
@@ -770,6 +825,7 @@ impl Program {
     pub fn trace(&self, name: &str, platform: Platform, knobs: &Knobs) -> anyhow::Result<Recorded> {
         let knobs = self.resolved(knobs);
         self.acted(&knobs)?;
+        let _facts = Facts::set(self.facts(&knobs)?);
         let dead = self.dead(&knobs)?;
         let served = self.served(&knobs)?;
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
@@ -837,6 +893,10 @@ impl Program {
         let knobs = self.resolved(knobs);
         self.acted(&knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
+        let _facts = Facts::set(
+            self.facts(&knobs)
+                .map_err(|e| illegible(format!("{e:#}")))?,
+        );
         let dead = self.dead(&knobs).map_err(|e| illegible(format!("{e:#}")))?;
         let served = self
             .served(&knobs)
@@ -1344,6 +1404,16 @@ impl Program {
     }
 
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
+    /// The activations' quantization the model states of what `knobs`
+    /// holds as stored, group by group: none where the knob `act` is given.
+    fn facts(&self, knobs: &Knobs) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
+        if knobs.act.is_empty() {
+            self.stored_acts(&knobs.precisions)
+        } else {
+            Ok(BTreeMap::new())
+        }
+    }
+
     fn resolved(&self, knobs: &Knobs) -> Knobs {
         Knobs {
             kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
@@ -1623,6 +1693,34 @@ fn stated_of(
     Ok((tokenizers, parts))
 }
 
+/// The activations' quantization `acts` (`model(..., acts = ...)`) states
+/// for each stored dtype: a list of acted precisions, one a dtype.
+fn acts_of(acts: Value<'_>) -> anyhow::Result<Vec<(Dtype, poem_ir::ActQuant)>> {
+    let said = || {
+        anyhow::anyhow!(
+            "`model(..., acts = ...)` lists acted precisions (`dtype.e4m3tile128a8`), not {acts}"
+        )
+    };
+    let list = starlark::values::list::ListRef::from_value(acts).ok_or_else(said)?;
+    let mut by_dtype: Vec<(Dtype, poem_ir::ActQuant)> = Vec::new();
+    for item in list.iter() {
+        let Some(crate::Precision {
+            dtype,
+            act: Some(act),
+        }) = item
+            .downcast_ref::<crate::star::values::PrecisionValue>()
+            .map(|p| p.0)
+        else {
+            return Err(said());
+        };
+        if by_dtype.iter().any(|(d, _)| *d == dtype) {
+            anyhow::bail!("`model(..., acts = ...)` states {dtype:?}'s activations twice");
+        }
+        by_dtype.push((dtype, act));
+    }
+    Ok(by_dtype)
+}
+
 /// The dtype `model` keeps its kv in, if it states one.
 fn frozen_kv(model: &FrozenModel) -> Option<Dtype> {
     model.kv.downcast_ref::<DtypeValue>().map(|d| d.0)
@@ -1831,6 +1929,25 @@ pub struct Knobs {
     /// quantizes its activations to; a group not named reads them as they
     /// are. Every group named is one the model declares.
     pub act: BTreeMap<String, poem_ir::ActQuant>,
+}
+
+/// The activations' quantization a model states of what it stores, set
+/// while it is traced or imported, and cleared after.
+struct Facts;
+
+impl Facts {
+    fn set(acts: BTreeMap<String, poem_ir::ActQuant>) -> Facts {
+        crate::star::layout::FACT_ACT.with(|a| *a.borrow_mut() = acts);
+        crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().clear());
+        Facts
+    }
+}
+
+impl Drop for Facts {
+    fn drop(&mut self) {
+        crate::star::layout::FACT_ACT.with(|a| a.borrow_mut().clear());
+        crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().clear());
+    }
 }
 
 /// The dtypes a program's declarations read, set while it is evaluated or

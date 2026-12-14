@@ -1,0 +1,163 @@
+//! A model states how it computes over the dtypes it stores
+//! (`model(..., acts = [...])`, each an acted precision): a group of
+//! weights held as stored at one such dtype quantizes its products'
+//! activations so, where no `act` knob is given. A product reading its
+//! activations at their own dtype (a head) reads them so still.
+
+use std::collections::BTreeMap;
+
+use poem::star::{Knobs, Program, Source};
+use poem::{Dtype, Platform, Precision};
+use poem_ir::{ActQuant, Def, Linear, Operation, Trace};
+
+const ENTRY: &str = r#"
+def forward(s, inputs):
+    x = s.b(s.a(s.embed(inputs.tokens())))
+    output("logits", ops.linear.lm_head(x, s.head))
+
+MODEL = model(
+    struct(
+        embed = embed(64, 64),
+        a = linear(64, 64, group = "proj"),
+        b = linear(64, 64, group = "mid"),
+        head = linear(64, 64, group = "head"),
+    ),
+    forward,
+    acts = [dtype.nvfp4a4],
+)
+"#;
+
+fn program(entry: &str) -> anyhow::Result<Program> {
+    Program::open(&Source::files([("m.poem", entry)])?, "m.poem")
+}
+
+/// Every weight but the table held as stored at NVFP4.
+fn stored() -> BTreeMap<String, Precision> {
+    ["a", "b", "head"]
+        .into_iter()
+        .map(|w| (w.to_string(), Precision::of(Dtype::Nvfp4)))
+        .collect()
+}
+
+/// Each product's activations' quantization, by its weight.
+fn quantized(trace: &Trace) -> BTreeMap<String, Option<ActQuant>> {
+    trace
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.op {
+            Operation::Linear(Linear::Matmul {
+                w,
+                quant,
+                logits: false,
+                ..
+            }) => match trace.values[w.0 as usize].def {
+                Def::Weight(at) => Some((trace.params[at as usize].name.clone(), *quant)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_group_held_at_a_dtype_its_model_computes_over_quantizes_so() {
+    let p = program(ENTRY).unwrap_or_else(|e| panic!("{e:#}"));
+    let acts = p.stored_acts(&stored()).unwrap();
+    assert_eq!(
+        acts,
+        [
+            ("head".to_string(), ActQuant::Nvfp4),
+            ("mid".to_string(), ActQuant::Nvfp4),
+            ("proj".to_string(), ActQuant::Nvfp4),
+        ]
+        .into()
+    );
+    let knobs = Knobs {
+        precisions: stored(),
+        ..Knobs::default()
+    };
+    // The head, which reads its activations as they are, traces.
+    let trace = p
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        quantized(&trace),
+        [
+            ("a".to_string(), Some(ActQuant::Nvfp4)),
+            ("b".to_string(), Some(ActQuant::Nvfp4)),
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn a_knob_given_states_the_activations_instead() {
+    let p = program(ENTRY).unwrap();
+    let knobs = Knobs {
+        precisions: stored(),
+        act: [("proj".to_string(), ActQuant::Nvfp4)].into(),
+        ..Knobs::default()
+    };
+    let trace = p
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        quantized(&trace),
+        [
+            ("a".to_string(), Some(ActQuant::Nvfp4)),
+            ("b".to_string(), None),
+        ]
+        .into()
+    );
+    // A head the knob quantizes is refused, as ever.
+    let knobs = Knobs {
+        precisions: stored(),
+        act: [("head".to_string(), ActQuant::Nvfp4)].into(),
+        ..Knobs::default()
+    };
+    let why = format!("{:#}", p.trace("m", Platform::Cuda, &knobs).unwrap_err());
+    assert!(
+        why.contains("a head reads them at their own dtype"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_group_held_at_other_dtypes_or_none_it_computes_over_reads_as_it_is() {
+    let p = program(ENTRY).unwrap();
+    // Stored otherwise: no group quantizes.
+    let bf16: BTreeMap<String, Precision> = ["a", "b", "head"]
+        .into_iter()
+        .map(|w| (w.to_string(), Precision::of(Dtype::Bf16)))
+        .collect();
+    assert!(p.stored_acts(&bf16).unwrap().is_empty());
+    // A model stating nothing: none.
+    let plain = program(&ENTRY.replace("    acts = [dtype.nvfp4a4],\n", "")).unwrap();
+    assert!(plain.stored_acts(&stored()).unwrap().is_empty());
+}
+
+#[test]
+fn a_group_stored_at_two_dtypes_one_of_which_it_computes_over_is_refused() {
+    let entry = ENTRY.replace(
+        "b = linear(64, 64, group = \"mid\")",
+        "b = linear(64, 64, group = \"proj\")",
+    );
+    let p = program(&entry).unwrap();
+    let mut mixed = stored();
+    mixed.insert("b".to_string(), Precision::of(Dtype::Bf16));
+    let why = format!("{:#}", p.stored_acts(&mixed).unwrap_err());
+    assert!(why.contains("the group `proj`"), "{why}");
+}
+
+#[test]
+fn acts_are_acted_precisions() {
+    for (stated, says) in [
+        ("[dtype.bf16]", "lists acted precisions"),
+        ("dtype.nvfp4a4", "lists acted precisions"),
+        ("[dtype.nvfp4a4, dtype.nvfp4a4]", "twice"),
+    ] {
+        let entry = ENTRY.replace("[dtype.nvfp4a4]", stated);
+        let why = format!("{:#}", program(&entry).unwrap_err());
+        assert!(why.contains(says), "{stated}: {why}");
+    }
+}
