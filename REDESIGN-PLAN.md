@@ -522,3 +522,13 @@ that behavior.
   - The TTS output contract is deferred to the first audio driver.
   - ESM-2 needs a generic `vocab.txt` tokenizer source; dropping its tokenizer would be a
     regression.
+- **Diffusion decisions.**
+  - `model(latent = latent(channels, spatial, temporal, first_frames))` is a plain fact,
+    passed through today's generative channel. Phase 4 decides its WIT home.
+  - Schedule lanes may output `timesteps` and `expert` rows beside `sigmas`, so train_steps
+    and Wan's boundary leave the host. `inferlet::latent` reads them.
+  - Epsilon families (sd15, sdxl) get no lane. They are unserved today; a sampler is a later
+    item.
+  - FLUX.1-dev and Qwen-Image: dynamic shift through their lanes, as a fidelity fix.
+  - gpt_oss: MXFP4 stored-dtype inference is fixed (mlx was mislabelled U4g32).
+  - At the serving switch, a tp split must count quantized blocks.
