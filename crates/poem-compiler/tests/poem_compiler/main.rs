@@ -122,3 +122,4 @@ mod the_krea2_family_serves_every_older_deployment;
 mod the_flux3_family_serves_every_older_deployment;
 mod the_z_image_family_serves_every_older_deployment;
 mod the_p_image_family_serves_every_older_deployment;
+mod the_hunyuan_video_family_serves_every_older_deployment;

@@ -1372,6 +1372,237 @@ fn single_proj_out(
     }
 }
 
+/// A Llama text model's weights under the state's `field.` (attention legs
+/// under `attn.` where `nested`), the release's `prefix`.
+pub fn llama_names(field: &str, prefix: &str, nested: bool) -> Vec<(String, String)> {
+    let a = if nested { "attn." } else { "" };
+    let mut out = vec![
+        (
+            format!("{field}.embed"),
+            format!("{prefix}embed_tokens.weight"),
+        ),
+        (
+            format!("{field}.final_norm.w"),
+            format!("{prefix}norm.weight"),
+        ),
+        (format!("{field}.norm.w"), format!("{prefix}norm.weight")),
+    ];
+    for (x, y) in [
+        ("attn_norm.w", "input_layernorm.weight"),
+        ("mlp_norm.w", "post_attention_layernorm.weight"),
+        ("mlp.gate", "mlp.gate_proj.weight"),
+        ("mlp.up", "mlp.up_proj.weight"),
+        ("mlp.down", "mlp.down_proj.weight"),
+    ] {
+        out.push((
+            format!("{field}.layers.{{}}.{x}"),
+            format!("{prefix}layers.{{}}.{y}"),
+        ));
+    }
+    for (x, y) in [
+        ("q", "q_proj"),
+        ("k", "k_proj"),
+        ("v", "v_proj"),
+        ("o", "o_proj"),
+    ] {
+        out.push((
+            format!("{field}.layers.{{}}.{a}{x}"),
+            format!("{prefix}layers.{{}}.self_attn.{y}.weight"),
+        ));
+    }
+    out
+}
+
+/// A HunyuanVideo diffusers pipeline (`dit.`, its Llama encoder under
+/// `te.`, CLIP-L under `te2.`, its causal 3D VAE under `vae.`) of the
+/// deployment `deployment`'s widths.
+pub fn hunyuan_video_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let exact = llama_names("te", "te.", true);
+    let stream = |a: &str, b: &str, txt: bool| -> Vec<(String, String)> {
+        let legs: &[(&str, &str, &str)] = &[
+            ("mod", "norm1.linear", "norm1_context.linear"),
+            ("q", "attn.to_q", "attn.add_q_proj"),
+            ("k", "attn.to_k", "attn.add_k_proj"),
+            ("v", "attn.to_v", "attn.add_v_proj"),
+            ("q_norm", "attn.norm_q", "attn.norm_added_q"),
+            ("k_norm", "attn.norm_k", "attn.norm_added_k"),
+            ("out", "attn.to_out.0", "attn.to_add_out"),
+            ("ff_in", "ff.net.0.proj", "ff_context.net.0.proj"),
+            ("ff_out", "ff.net.2", "ff_context.net.2"),
+        ];
+        legs.iter()
+            .map(|(x, v, t)| {
+                (
+                    format!("{a}.{x}"),
+                    format!("{b}.{}", if txt { t } else { v }),
+                )
+            })
+            .collect()
+    };
+    let mut stems: Vec<(String, String)> = [
+        ("dit.x_embed", "dit.x_embedder.proj"),
+        ("dit.context_proj", "dit.context_embedder.proj_in"),
+        (
+            "dit.ref_t_embed.linear_1",
+            "dit.context_embedder.time_text_embed.timestep_embedder.linear_1",
+        ),
+        (
+            "dit.ref_t_embed.linear_2",
+            "dit.context_embedder.time_text_embed.timestep_embedder.linear_2",
+        ),
+        (
+            "dit.ref_vec_embed.linear_1",
+            "dit.context_embedder.time_text_embed.text_embedder.linear_1",
+        ),
+        (
+            "dit.ref_vec_embed.linear_2",
+            "dit.context_embedder.time_text_embed.text_embedder.linear_2",
+        ),
+        (
+            "dit.t_embed.linear_1",
+            "dit.time_text_embed.timestep_embedder.linear_1",
+        ),
+        (
+            "dit.t_embed.linear_2",
+            "dit.time_text_embed.timestep_embedder.linear_2",
+        ),
+        (
+            "dit.vec_embed.linear_1",
+            "dit.time_text_embed.text_embedder.linear_1",
+        ),
+        (
+            "dit.vec_embed.linear_2",
+            "dit.time_text_embed.text_embedder.linear_2",
+        ),
+        (
+            "dit.g_embed.linear_1",
+            "dit.time_text_embed.guidance_embedder.linear_1",
+        ),
+        (
+            "dit.g_embed.linear_2",
+            "dit.time_text_embed.guidance_embedder.linear_2",
+        ),
+        (
+            "dit.single.{}.mod",
+            "dit.single_transformer_blocks.{}.norm.linear",
+        ),
+        (
+            "dit.single.{}.q",
+            "dit.single_transformer_blocks.{}.attn.to_q",
+        ),
+        (
+            "dit.single.{}.k",
+            "dit.single_transformer_blocks.{}.attn.to_k",
+        ),
+        (
+            "dit.single.{}.v",
+            "dit.single_transformer_blocks.{}.attn.to_v",
+        ),
+        (
+            "dit.single.{}.q_norm",
+            "dit.single_transformer_blocks.{}.attn.norm_q",
+        ),
+        (
+            "dit.single.{}.k_norm",
+            "dit.single_transformer_blocks.{}.attn.norm_k",
+        ),
+        (
+            "dit.single.{}.mlp_in",
+            "dit.single_transformer_blocks.{}.proj_mlp",
+        ),
+        ("dit.norm_out", "dit.norm_out.linear"),
+        ("dit.proj_out", "dit.proj_out"),
+        ("vae.post_quant_conv", "vae.post_quant_conv"),
+        ("vae.quant_conv", "vae.quant_conv"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    for (x, y) in [
+        ("norm1", "norm1"),
+        ("q", "attn.to_q"),
+        ("k", "attn.to_k"),
+        ("v", "attn.to_v"),
+        ("out", "attn.to_out.0"),
+        ("norm2", "norm2"),
+        ("ff_in", "ff.net.0.proj"),
+        ("ff_out", "ff.net.2"),
+        ("norm_out", "norm_out.linear"),
+    ] {
+        stems.push((
+            format!("dit.refiner.{{}}.{x}"),
+            format!("dit.context_embedder.token_refiner.refiner_blocks.{{}}.{y}"),
+        ));
+    }
+    stems.extend(stream(
+        "dit.double.{}.vid",
+        "dit.transformer_blocks.{}",
+        false,
+    ));
+    stems.extend(stream(
+        "dit.double.{}.txt",
+        "dit.transformer_blocks.{}",
+        true,
+    ));
+    stems.extend(clip_stems("clip", "te2.text_model."));
+    // The VAE's convolutions are each a `CausalConv3d` holding its `conv`.
+    stems.extend(VAE_KL.iter().map(|(a, b)| {
+        let conv = [
+            "conv_in",
+            "conv_out",
+            "conv1",
+            "conv2",
+            "conv_shortcut",
+            "upsamplers.0.conv",
+            "downsamplers.0.conv",
+        ]
+        .iter()
+        .any(|c| b.ends_with(c));
+        (
+            (*a).to_string(),
+            if conv {
+                format!("{b}.conv")
+            } else {
+                (*b).to_string()
+            },
+        )
+    }));
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    let patch = shape(&params, "dit.x_embed.w")[1] / 16;
+    let patch = (patch as f64).sqrt() as u64;
+    let quant_rows = 2 * shape(&params, "vae.quant_conv.w")[0];
+    release(
+        &params,
+        kernels(
+            |p, path, at| {
+                if let Some(out) =
+                    single_proj_out(p, path, at, "dit.single", "dit.single_transformer_blocks")
+                {
+                    return out;
+                }
+                match path {
+                    // A 16-channel latent's `[1, patch, patch]` patches.
+                    "dit.x_embed.w" => vec![(
+                        "dit.x_embedder.proj.weight".to_string(),
+                        vec![at[0], 16, 1, patch, patch],
+                    )],
+                    "vae.quant_conv.w" => {
+                        vec![("vae.quant_conv.weight".to_string(), vec![quant_rows, at[1]])]
+                    }
+                    "vae.quant_conv.bias" => {
+                        vec![("vae.quant_conv.bias".to_string(), vec![quant_rows])]
+                    }
+                    _ => plain(p, path, at),
+                }
+            },
+            3,
+        ),
+    )
+}
+
 /// A P-Image diffusers pipeline (`dit.`, a Qwen3 encoder under `te.` and
 /// its connector under `text_connector.`, its transformer-decoder VAE under
 /// `vae.`) of the deployment `deployment`'s widths: each block's image and
