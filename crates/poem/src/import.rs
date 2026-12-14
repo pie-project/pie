@@ -218,6 +218,75 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    pub fn read_rows(
+        &mut self,
+        w: &Weight,
+        from: impl Into<String>,
+        start: i64,
+        len: i64,
+    ) -> Result<(), Error> {
+        let w = &self.laid(w);
+        let from = from.into();
+        if recorded(|| format!("read_rows {w:?} {from:?} {start} {len}")) {
+            return Ok(());
+        }
+        self.whole_checkpoint(w)?;
+        let read = if stored_mlx_codes(self.src, &from)? {
+            affine_decoded(self.src, w, from, Some((start, len)))?
+        } else {
+            computed(self.src, w, Expr::src(from).slice(0, start, len))?
+        };
+        self.tensors.extend(read);
+        Ok(())
+    }
+
+    pub fn read_padded(
+        &mut self,
+        w: &Weight,
+        parts: impl IntoIterator<Item = String>,
+    ) -> Result<(), Error> {
+        let w = &self.laid(w);
+        let parts: Vec<String> = parts.into_iter().collect();
+        if recorded(|| format!("read_padded {w:?} {parts:?}")) {
+            return Ok(());
+        }
+        self.whole_checkpoint(w)?;
+        let Some(first) = parts.first() else {
+            return Err(Error::Illegible {
+                name: w.name.clone(),
+                detail: "it is padded out of no checkpoint tensor at all".to_string(),
+            });
+        };
+        let stem = first.strip_suffix(".weight").unwrap_or(first);
+        let read = if stored_mlx_codes(self.src, first)? {
+            let stored = mlx_stored(self.src, w, first, stem)?;
+            affine_reencoded(self.src, w, parts, 0, stored, true)?
+        } else {
+            let declared = extents(w);
+            let mut rows = 0;
+            for part in &parts {
+                let tensor = self
+                    .src
+                    .get(part)
+                    .ok_or_else(|| Error::Missing(part.clone()))?;
+                rows += tensor
+                    .shape()
+                    .first()
+                    .map_or(0, |&n| i64::try_from(n).expect("an extent inside i64"));
+            }
+            let mut legs: Vec<Expr> = parts.iter().cloned().map(Expr::src).collect();
+            if rows < declared[0] {
+                let mut zeros = declared.clone();
+                zeros[0] -= rows;
+                let stored = stored_encoding(self.src, first)?;
+                legs.push(Expr::fill(0.0, TensorType::new(zeros, stored)));
+            }
+            computed(self.src, w, Expr::concat(0, legs))?
+        };
+        self.tensors.extend(read);
+        Ok(())
+    }
+
     pub fn read_own(&mut self, w: &Weight) -> Result<(), Error> {
         let w = &self.laid(w);
         if recorded(|| format!("read_own {w:?}")) {
@@ -1286,7 +1355,7 @@ fn planes(
         return reencoded_from_block(src, w, Expr::src(from));
     }
     if matches!(encoding(w.dtype), Encoding::Raw(_)) && stored_mlx_codes(src, &from)? {
-        return affine_decoded(src, w, from);
+        return affine_decoded(src, w, from, None);
     }
     if stored_fp8_scaled(src, &from)? && matches!(encoding(w.dtype), Encoding::Quant(_)) {
         let from = std::slice::from_ref(&from);
@@ -1387,7 +1456,7 @@ fn affine_planes(
     let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
     let stored = stored_affine(src, w, &parts[0], axis)?;
     if stored != w.dtype {
-        return affine_reencoded(src, w, parts, axis, stored);
+        return affine_reencoded(src, w, parts, axis, stored, false);
     }
     let mut codes = Vec::new();
     let mut scales = Vec::new();
@@ -1587,6 +1656,7 @@ fn affine_reencoded(
     parts: Vec<String>,
     axis: u8,
     stored: Dtype,
+    padded: bool,
 ) -> Result<Vec<TensorContract>, Error> {
     let stored_w = Weight {
         dtype: stored,
@@ -1613,20 +1683,43 @@ fn affine_reencoded(
         scales.push(crate::scales_name(stem));
         biases.push(crate::biases_name(stem));
     }
-    holds_the_declared_rectangle(w, axis, &legs)?;
+    let declared = extents(w);
+    let mut held = declared.clone();
+    if padded {
+        let rows: i64 = legs.iter().map(|leg| leg[0]).sum();
+        if axis != 0 || rows > declared[0] || legs.iter().any(|leg| leg[1..] != declared[1..]) {
+            return Err(Error::Illegible {
+                name: w.name.clone(),
+                detail: format!(
+                    "its parts {legs:?} do not stack along the rows into the {declared:?} \
+                     declared, with zero rows after them"
+                ),
+            });
+        }
+        held[0] = rows;
+    } else {
+        holds_the_declared_rectangle(w, axis, &legs)?;
+    }
     let pairing = scaling(&stored_w);
-    let counted = divided(
-        &extents(w),
-        pairing.channel_axis,
-        pairing.group_size,
-        &w.name,
-    );
+    let counted = divided(&held, pairing.channel_axis, pairing.group_size, &w.name);
     let stored_name = format!("{}.stored", w.name);
     let stored_scales = format!("{stored_name}.scales");
     let stored_biases = format!("{stored_name}.biases");
     let scaled = format!("{stored_name}.scaled");
     let values = format!("{stored_name}.values");
     let bf16 = encoding(Dtype::Bf16);
+    let mut landed = Expr::out(values.clone());
+    if held[0] < declared[0] {
+        let mut zeros = declared.clone();
+        zeros[0] -= held[0];
+        landed = Expr::concat(
+            0,
+            vec![
+                landed,
+                Expr::fill(0.0, TensorType::new(zeros, bf16.clone())),
+            ],
+        );
+    }
     Ok(vec![
         TensorContract::inferred(stored_name.clone(), joined(axis, codes), grouped(&stored_w))
             .internal(),
@@ -1635,22 +1728,23 @@ fn affine_reencoded(
         TensorContract::new(
             scaled.clone(),
             Expr::out(stored_name).scale_per_block(Expr::out(stored_scales)),
-            extents(w),
+            held.clone(),
             bf16.clone(),
         )
         .internal(),
         TensorContract::new(
-            values.clone(),
+            values,
             Expr::out(scaled).bias_per_block(Expr::out(stored_biases)),
-            extents(w),
+            held,
             bf16,
         )
         .internal(),
-        TensorContract::inferred(
-            w.name.clone(),
-            Expr::out(values).cast(grouped(w)),
-            grouped(w),
-        ),
+        match encoding(w.dtype) {
+            Encoding::Quant(_) => {
+                TensorContract::inferred(w.name.clone(), landed.cast(grouped(w)), grouped(w))
+            }
+            want => TensorContract::new(w.name.clone(), landed.cast(want.clone()), declared, want),
+        },
     ])
 }
 
@@ -1664,24 +1758,11 @@ fn stored_mlx_codes(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     )
 }
 
-fn affine_decoded(
-    src: &ztensor::Source,
-    w: &Weight,
-    from: String,
-) -> Result<Vec<TensorContract>, Error> {
+fn mlx_stored(src: &ztensor::Source, w: &Weight, from: &str, stem: &str) -> Result<Dtype, Error> {
     let illegible = |detail: String| Error::Illegible {
         name: w.name.clone(),
         detail,
     };
-    let stem = from
-        .strip_suffix(".weight")
-        .ok_or_else(|| {
-            illegible(format!(
-                "`{from}` holds MLX affine codes, whose scales and biases \
-                 are named beside a `.weight`, and it does not end in one"
-            ))
-        })?
-        .to_string();
     let last = |name: &str| -> Result<i64, Error> {
         let tensor = src
             .get(name)
@@ -1699,8 +1780,8 @@ fn affine_decoded(
             w.name
         ))
     })?;
-    let words = last(&from)?;
-    let scale_groups = last(&crate::scales_name(&stem))?;
+    let words = last(from)?;
+    let scale_groups = last(&crate::scales_name(stem))?;
     if words <= 0
         || k % words != 0
         || 32 % (k / words) != 0
@@ -1728,14 +1809,53 @@ fn affine_decoded(
             )));
         }
     };
+    Ok(stored)
+}
+
+fn affine_decoded(
+    src: &ztensor::Source,
+    w: &Weight,
+    from: String,
+    rows: Option<(i64, i64)>,
+) -> Result<Vec<TensorContract>, Error> {
+    let illegible = |detail: String| Error::Illegible {
+        name: w.name.clone(),
+        detail,
+    };
+    let stem = from
+        .strip_suffix(".weight")
+        .ok_or_else(|| {
+            illegible(format!(
+                "`{from}` holds MLX affine codes, whose scales and biases \
+                 are named beside a `.weight`, and it does not end in one"
+            ))
+        })?
+        .to_string();
+    let stored = mlx_stored(src, w, &from, &stem)?;
     let stored_w = Weight {
         dtype: stored,
         ..w.clone()
     };
     let stem = stem.as_str();
-    let unpacked = unpacked_extents(src, &stored_w, &from)?;
+    let mut unpacked = unpacked_extents(src, &stored_w, &from)?;
+    let mut codes =
+        Expr::src(from.clone()).transmute(TensorType::new(unpacked.clone(), grouped(&stored_w)));
+    let sliced = |expr: Expr| match rows {
+        Some((start, len)) => expr.slice(0, start, len),
+        None => expr,
+    };
+    if let Some((start, len)) = rows {
+        if start < 0 || len <= 0 || start + len > unpacked[0] {
+            return Err(illegible(format!(
+                "rows {start}..{} of `{from}` are not inside its {} rows",
+                start + len,
+                unpacked[0]
+            )));
+        }
+        codes = sliced(codes);
+        unpacked[0] = len;
+    }
     holds_the_declared_rectangle(w, 0, std::slice::from_ref(&unpacked))?;
-    let codes = Expr::src(from.clone()).transmute(TensorType::new(unpacked, grouped(&stored_w)));
     let pairing = scaling(&stored_w);
     let counted = divided(
         &extents(w),
@@ -1743,6 +1863,13 @@ fn affine_decoded(
         pairing.group_size,
         &w.name,
     );
+    let factor = |name: String, leg: String| -> Result<TensorContract, Error> {
+        let expr = sliced(Expr::src(leg));
+        let stored = agreed(src, &name, &expr)?;
+        let want = encoding(Dtype::Bf16);
+        let expr = ladder(&name, expr, &stored, &want)?;
+        Ok(TensorContract::new(name, expr, counted.clone(), want))
+    };
     let stored_name = format!("{}.stored", w.name);
     let stored_scales = format!("{stored_name}.scales");
     let stored_biases = format!("{stored_name}.biases");
@@ -1752,22 +1879,8 @@ fn affine_decoded(
     let want = encoding(w.dtype);
     let mut out = vec![
         TensorContract::inferred(stored_name.clone(), codes, grouped(&stored_w)).internal(),
-        factors(
-            src,
-            stored_scales.clone(),
-            &[crate::scales_name(stem)],
-            counted.clone(),
-            0,
-        )?
-        .internal(),
-        factors(
-            src,
-            stored_biases.clone(),
-            &[crate::biases_name(stem)],
-            counted,
-            0,
-        )?
-        .internal(),
+        factor(stored_scales.clone(), crate::scales_name(stem))?.internal(),
+        factor(stored_biases.clone(), crate::biases_name(stem))?.internal(),
         TensorContract::new(
             scaled.clone(),
             Expr::out(stored_name).scale_per_block(Expr::out(stored_scales)),
@@ -1793,12 +1906,19 @@ fn affine_decoded(
             )
             .internal(),
         );
-        out.push(TensorContract::new(
-            w.name.clone(),
-            Expr::out(values).cast(want.clone()),
-            extents(w),
-            want,
-        ));
+        out.push(match want {
+            Encoding::Quant(_) => TensorContract::inferred(
+                w.name.clone(),
+                Expr::out(values).cast(grouped(w)),
+                grouped(w),
+            ),
+            Encoding::Raw(_) => TensorContract::new(
+                w.name.clone(),
+                Expr::out(values).cast(want.clone()),
+                extents(w),
+                want,
+            ),
+        });
     }
     Ok(out)
 }

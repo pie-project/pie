@@ -975,6 +975,18 @@ def checkpoints(m):
             folded = False,
             vlm = True,
         ),
+        struct(
+            kind = "mlx",
+            trunk = "model.",
+            head = "lm_head.weight",
+            tower = "model.vision_tower.",
+            mlx = True,
+            nvfp4 = False,
+            shard = "{}",
+            folded = True,
+            vlm = False,
+            merged = True,
+        ),
     ]
 
     def recognizes(layout):
@@ -1084,9 +1096,14 @@ def checkpoints(m):
     def read_mixer(reads, res, norm, site):
         """A hyper-connection's mix-in, and its injection if it has one."""
         reads.read_expr(res.norm.w, norm(site + ".hc_norm.weight"))
-        reads.read(res.down, site + ".input_mix_weight_down.weight")
+        down = site + ".input_mix_weight_down.weight"
+        if res.inject != None and not has(site + ".block_inject_weight.weight"):
+            reads.read_rows(res.down, down, 0, res.down.shape[0])
+            reads.read_rows(res.inject, down, res.down.shape[0], res.inject.shape[0])
+        else:
+            reads.read(res.down, down)
         reads.read(res.up, site + ".input_mix_weight_up.weight")
-        if res.inject != None:
+        if res.inject != None and has(site + ".block_inject_weight.weight"):
             reads.read(res.inject, site + ".block_inject_weight.weight")
 
     def read_layer(reads, w, layout, norm, n):
@@ -1163,12 +1180,15 @@ def checkpoints(m):
             read_mixer(reads, mtp.mixer, norm, n("hyper_connection_mixer"))
 
         if m.tower != None:
-            read_tower(reads, m.tower, layout.tower, layout.mlx)
+            read_tower(reads, m.tower, layout.tower, layout.mlx and not getattr(layout, "merged", False))
 
         p = m.ple
         n = lambda tail: trunk("layers.{}.ple.{}".format(c.ple_layer, tail))
         shards = [n("ple_embedding.ngram_embedding.{}.weight".format(layout.shard.format(i))) for i in range(c.ple_split_parts)]
-        if layout.nvfp4:
+        if getattr(layout, "merged", False):
+            heads = [n("ple_embedding.ngram_embedding.{}.weight".format(h)) for h in range((c.ple_ngram - 1) * c.ple_heads_per_ngram)]
+            reads.read_padded(p.table, heads)
+        elif layout.nvfp4:
             read_e4m3_table(reads, p.table, shards, n("ple_embedding.ngram_embedding.weight_scale"))
         else:
             reads.read_concat(p.table, shards)

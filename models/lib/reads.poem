@@ -14,6 +14,8 @@ def flattened(name, want, broadcast = False):
     if (not broadcast or product(held) > 1) and product(held) != product(want):
         fail("`{}` is stored {} ({} elements) and the plan reads it as {} ({} elements)".format(
             name, held, product(held), want, product(want)))
+    if list(held) == list(want):
+        return src(name)
     return src(name).transmute(want, stored(name))
 
 def squeezed(name):

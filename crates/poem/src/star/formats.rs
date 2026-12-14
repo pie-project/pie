@@ -34,6 +34,8 @@ pub(crate) enum Read {
     Over(Weight, String, Expr),
     Expr(Weight, Expr),
     Columns(Weight, String, i64, i64),
+    Rows(Weight, String, i64, i64),
+    Padded(Weight, Vec<String>),
     Own(Weight),
     Push(TensorContract),
     Extend(Vec<TensorContract>),
@@ -52,6 +54,8 @@ impl Read {
             Read::Over(w, from, over) => b.read_over(&w, from, |_| over),
             Read::Expr(w, expr) => b.read_expr(&w, expr),
             Read::Columns(w, from, start, len) => b.read_columns(&w, from, start, len),
+            Read::Rows(w, from, start, len) => b.read_rows(&w, from, start, len),
+            Read::Padded(w, parts) => b.read_padded(&w, parts),
             Read::Own(w) => b.read_own(&w),
             Read::Push(t) => b.push(t),
             Read::Extend(ts) => b.extend(ts),
@@ -581,6 +585,18 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         Ok(NoneType)
     }
 
+    fn read_rows<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] name: String,
+        #[starlark(require = pos)] start: i64,
+        #[starlark(require = pos)] len: i64,
+    ) -> anyhow::Result<NoneType> {
+        let w = weight(w)?;
+        READS.with(|r| r.borrow_mut().push(Read::Rows(w, name, start, len)));
+        Ok(NoneType)
+    }
+
     /// `w` lands what `expr` computes.
     fn read_expr<'v>(
         #[starlark(this)] _this: &ReadsHandle,
@@ -666,6 +682,16 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
         READS.with(|r| r.borrow_mut().push(Read::Concat(w, names.items)));
+        Ok(NoneType)
+    }
+
+    fn read_padded<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] names: UnpackList<String>,
+    ) -> anyhow::Result<NoneType> {
+        let w = weight(w)?;
+        READS.with(|r| r.borrow_mut().push(Read::Padded(w, names.items)));
         Ok(NoneType)
     }
 }
