@@ -21,6 +21,8 @@ use starlark::values::{
 };
 use starlark_derive::{starlark_module, starlark_value};
 
+use starlark::values::list::UnpackList;
+
 use crate::star::formats::PartReads;
 use crate::star::module::Stage;
 use crate::star::package::{Evaluated, top_level_bindings};
@@ -43,6 +45,9 @@ pub(crate) struct ModelGen<V> {
     pub(crate) checkpoints: V,
     /// The kv dtype the model prefers where its deployment states none.
     pub(crate) kv: V,
+    /// The model's parts, by name: fields of its state a deployment may
+    /// serve without.
+    pub(crate) parts: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -59,6 +64,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             forward: self.forward.freeze(freezer)?,
             checkpoints: self.checkpoints.freeze(freezer)?,
             kv: self.kv.freeze(freezer)?,
+            parts: self.parts.freeze(freezer)?,
         })
     }
 }
@@ -76,6 +82,7 @@ where
             "forward" => Some(self.forward.to_value()),
             "checkpoints" => Some(self.checkpoints.to_value()),
             "kv" => Some(self.kv.to_value()),
+            "parts" => Some(self.parts.to_value()),
             _ => None,
         }
     }
@@ -85,6 +92,7 @@ where
             "checkpoints".into(),
             "forward".into(),
             "kv".into(),
+            "parts".into(),
             "state".into(),
         ]
     }
@@ -94,14 +102,25 @@ where
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// A program's model: declared state `state`, the `forward(s, inputs)` it
     /// runs over it, and `checkpoints(b, s)`, how a checkpoint is read onto
-    /// it. A program's entry binds one as `MODEL`.
+    /// it; `parts`, the fields of its state a deployment may serve without
+    /// (each read by `read_*(..., part = ...)`). A program's entry binds one
+    /// as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
         #[starlark(require = named, default = NoneOr::None)] checkpoints: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] kv: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = UnpackList::default())] parts: UnpackList<String>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
+        if let Some((at, part)) = parts
+            .items
+            .iter()
+            .enumerate()
+            .find(|(at, part)| parts.items[..*at].contains(part))
+        {
+            anyhow::bail!("`model(..., parts = ...)` names the part `{part}` twice, again at {at}");
+        }
         let kv = kv.into_option().unwrap_or_else(Value::new_none);
         if !kv.is_none() && kv.downcast_ref::<DtypeValue>().is_none() {
             anyhow::bail!(
@@ -129,6 +148,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             forward,
             checkpoints,
             kv,
+            parts: heap.alloc(parts.items),
         }))
     }
 }
@@ -190,7 +210,19 @@ impl Program {
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, &Knobs::default())?;
-        let (tokenizers, parts) = stated_of(&key, &model, None)?;
+        let (tokenizers, read) = stated_of(&key, &model, None)?;
+        let fields = state_fields_of(&model);
+        let mut parts = PartReads::new();
+        for part in declared_parts(&model) {
+            if !fields.contains(&part) {
+                anyhow::bail!(
+                    "`{key}`: the part `{part}` is no field of the model's state; a part is the \
+                     field `s.{part}` its weights hang under"
+                );
+            }
+            let names = read.get(&part).cloned().unwrap_or_default();
+            parts.insert(part, names);
+        }
         Ok(Program {
             source: source.clone(),
             entry: key,
@@ -479,7 +511,12 @@ impl Program {
             }
         };
         let mut live = BTreeSet::new();
-        for (part, reads) in &parts {
+        for part in self.parts.keys() {
+            // A part its format reads nothing of is not in that format's
+            // checkpoints: served without.
+            let Some(reads) = parts.get(part).filter(|reads| !reads.is_empty()) else {
+                continue;
+            };
             let missing: Vec<&str> = reads
                 .iter()
                 .filter(|read| !held(read))
@@ -668,9 +705,9 @@ type Tokenizers = BTreeMap<String, (TokenizerSpec, Vec<String>)>;
 /// What `checkpoints(b, s)` of the model `model` binds (the entry at `entry`)
 /// states while it is probed, no weight read: its tokenizers, the fields of
 /// its state that hold one, and where it reads each from; and the tensors
-/// each of its parts reads, each part a field of its state. With no
-/// checkpoint at hand (`src` none), each format it lists is probed, over a
-/// checkpoint holding nothing; with one, the format that recognizes it.
+/// each of its parts reads, each part a field of its state. The formats it
+/// lists are probed only with a checkpoint at hand (`src`): the one that
+/// recognizes it.
 fn stated_of(
     entry: &str,
     model: &OwnedFrozenValue,
@@ -750,8 +787,10 @@ fn stated_of(
             return Ok(());
         }
         let listed = Listed::of(listed, heap)?;
+        // A format reads by what its checkpoint holds (`has`, `shape`), so it
+        // is probed only over a checkpoint at hand: the one that recognizes it.
         let probed_formats: Vec<&Listed<'_>> = match src {
-            None => listed.iter().collect(),
+            None => Vec::new(),
             Some(_) => {
                 let mut recognized = Vec::new();
                 for format in &listed {
@@ -793,14 +832,12 @@ fn stated_of(
         .with(|i| i.borrow_mut().take())
         .map(|i| i.read)
         .unwrap_or_default();
-    let state_fields = state_fields_of(model);
-    for part in parts.keys() {
-        if !state_fields.iter().any(|f| f == part) {
-            anyhow::bail!(
-                "`{entry}`: the part `{part}` is no field of the model's state; a part is the \
-                 field `s.{part}` its weights hang under"
-            );
-        }
+    let declared = declared_parts(model);
+    if let Some(part) = parts.keys().find(|p| !declared.contains(p)) {
+        anyhow::bail!(
+            "`{entry}`: part `{part}` is read but not declared in model(parts=): a model names \
+             the parts a deployment may serve without"
+        );
     }
     let tokenizers = fields
         .into_iter()
@@ -815,6 +852,21 @@ fn stated_of(
 /// The dtype `model` keeps its kv in, if it states one.
 fn frozen_kv(model: &FrozenModel) -> Option<Dtype> {
     model.kv.downcast_ref::<DtypeValue>().map(|d| d.0)
+}
+
+/// The parts `model` declares (`model(..., parts = [...])`), in order.
+fn declared_parts(model: &OwnedFrozenValue) -> Vec<String> {
+    let frozen = model
+        .value()
+        .downcast_ref::<FrozenModel>()
+        .expect("a program's `MODEL` is a model");
+    starlark::values::list::ListRef::from_frozen_value(frozen.parts)
+        .map(|l| {
+            l.iter()
+                .filter_map(|v| v.unpack_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The names of the fields of `model`'s state, when it is a struct.

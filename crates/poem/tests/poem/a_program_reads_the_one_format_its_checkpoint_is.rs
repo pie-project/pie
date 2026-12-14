@@ -40,6 +40,7 @@ MODEL = model(
     struct(embed = embed(64, 16), head = linear(16, 64), vision = linear(16, 16)),
     forward,
     checkpoints = checkpoints,
+    parts = ["vision"],
 )
 "#;
 
@@ -175,6 +176,32 @@ fn a_format_s_part_is_probed_by_its_own_names() {
         .import(&src, Platform::Cuda, &serving(&[]))
         .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(format!("{new:?}"), old(&[], &src));
+}
+
+#[test]
+fn a_format_that_reads_none_of_a_part_serves_without_it() {
+    // The mlx format reads no tower at all: its checkpoints hold none.
+    let p = program(&ENTRY.replace(
+        "    read_weight(b, s.vision, \"vision_tower.proj.weight\", part = \"vision\")\n",
+        "",
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = checkpoint(dir.path(), &MLX);
+    assert!(p.live_parts(&src).unwrap().is_empty());
+
+    // A format reading a part the model does not declare is refused once a
+    // checkpoint of it is probed.
+    let p = program(&ENTRY.replace(
+        "\"vision_tower.proj.weight\", part = \"vision\"",
+        "\"vision_tower.proj.weight\", part = \"tower\"",
+    ))
+    .unwrap();
+    let why = format!("{:#}", p.live_parts(&src).unwrap_err());
+    assert!(
+        why.contains("part `tower` is read but not declared"),
+        "{why}"
+    );
 }
 
 #[test]

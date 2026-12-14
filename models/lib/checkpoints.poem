@@ -3,11 +3,16 @@
 # model's tokenizers are named (`b.reads_weights` is False then). A program
 # reads its weights through these, not through `b`'s own methods.
 #
-# A weight of a part (`part = "vision"`, the state's field `s.vision`) is read
-# only where the checkpoint holds the part: one holding none of its weights
-# serves without it, its field `None`: a `read_*` of a part's weight skips
-# one cut so, and `forward` reads it under `if s.vision != None:`. One
-# holding some of them is refused.
+# A weight of a part (`part = "vision"`, the state's field `s.vision`, which
+# `model(..., parts = [...])` declares) is read only where the checkpoint
+# holds the part: one holding none of its weights serves without it, its
+# field `None`: a `read_*` of a part's weight skips one cut so, and `forward`
+# reads it under `if s.vision != None:`. One holding some of them is refused.
+#
+# A part's weights are read through these, never by `b`'s own methods (nor
+# by a helper that asks the checkpoint, as `squeezed` does): while
+# `checkpoints(b, s)` is probed for which tensors each part reads, these note
+# them and read nothing.
 #
 # They sit apart from `codec.poem` so that file, which every older package's
 # digest follows, stays as it is.

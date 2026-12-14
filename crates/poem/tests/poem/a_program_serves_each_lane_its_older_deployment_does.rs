@@ -73,6 +73,7 @@ MODEL = model(
     ),
     forward,
     checkpoints = checkpoints,
+    parts = ["vision", "mtp"],
 )
 "#;
 

@@ -32,6 +32,7 @@ MODEL = model(
     ),
     forward,
     checkpoints = checkpoints,
+    parts = ["vision"],
 )
 "#;
 
@@ -146,11 +147,26 @@ fn a_config_narrows_the_parts_and_names_only_the_model_s() {
 }
 
 #[test]
-fn a_part_is_a_field_of_the_state() {
+fn a_part_is_declared_and_a_field_of_the_state() {
+    // Read as a part, and not declared one.
     let stray = ENTRY.replace(
         "part = \"vision\")\n        read_weight(b, s.vision.norm",
         "part = \"eyes\")\n        read_weight(b, s.vision.norm",
     );
     let why = format!("{:#}", program(&stray).unwrap_err());
+    assert!(
+        why.contains("part `eyes` is read but not declared in model(parts=)"),
+        "{why}"
+    );
+    // Declared, and no field of the state.
+    let stray = ENTRY.replace("parts = [\"vision\"]", "parts = [\"vision\", \"eyes\"]");
+    let why = format!("{:#}", program(&stray).unwrap_err());
     assert!(why.contains("the part `eyes` is no field"), "{why}");
+    // Read as a part with no part declared at all.
+    let undeclared = ENTRY.replace("    parts = [\"vision\"],\n", "");
+    let why = format!("{:#}", program(&undeclared).unwrap_err());
+    assert!(
+        why.contains("part `vision` is read but not declared in model(parts=)"),
+        "{why}"
+    );
 }
