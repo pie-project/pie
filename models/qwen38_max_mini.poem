@@ -1,0 +1,30 @@
+# Qwen 3.8 Max's miniature, reading the release's first layers and experts.
+
+load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
+
+MAX_MINI = struct(
+    layers = 5,
+    vocab = 248320,
+    hidden = 8192,
+    attn_every = 4,
+    q_heads = 64,
+    kv_heads = 4,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    k_heads = 16,
+    v_heads = 128,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    norm_eps = 1e-6,
+    tied = False,
+    routed = True,
+    experts = 16,
+    top_k = 10,
+    inter = 2048,
+    shared_inter = 2048,
+    tokenizer = QWEN38_TOKENIZER,
+)
+
+MODEL = qwen35(MAX_MINI)
