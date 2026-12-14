@@ -626,3 +626,57 @@ fn the_stale_ref_check_reads_window_ids_through_their_credits() {
         assert!(check(vec![gone]).is_some_and(|why| why.contains(&format!("slot ref {gone}"))));
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_kv_request_can_wait_for_the_vm_target_to_rise() {
+    use crate::planner::{Acquired, Demand, RegistryPool, ResidencyPlanner};
+    use crate::store::{registry, vm::VmTracker};
+    use futures::FutureExt;
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut facts = windowed_facts();
+    facts.act_chunks = vec![(16, facts.segment_chunks)];
+    let mut pool = SharedPool::new(&facts, 256).unwrap();
+    pool.committed(u32::MAX);
+    let chunk = pool.list().unwrap().slots_per_chunk;
+    let engine = registry::EngineStores {
+        shared: Some(Arc::new(Mutex::new(pool))),
+        ..Default::default()
+    };
+    let model = registry::register_model_with_chunks(16, &[engine]);
+    let vm = Arc::new(VmTracker::default());
+    registry::get(model, 0)
+        .kv
+        .lock()
+        .attach_vm_tracker(vm.clone());
+    let set_target = |target_capacity_pages| {
+        vm.on_capacity(::engine::CapacityUpdate {
+            target_capacity_pages,
+            ..Default::default()
+        })
+    };
+    let port = Arc::new(RegistryPool::new(model, 0, false));
+    let planner = Arc::new(ResidencyPlanner::new(port));
+    let pid = uuid::Uuid::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let kv = |kv_pages| Demand {
+        kv_pages,
+        ..Default::default()
+    };
+    drop(planner.grant_now(pid, kv(1)).unwrap());
+    let _fire = planner.fire_in_flight(pid);
+    set_target(chunk);
+    let mut request = std::pin::pin!(planner.acquire(pid, pid, kv(2 * chunk)));
+    match request.as_mut().now_or_never() {
+        None => {}
+        Some(Err(error)) => panic!("request should wait for the VM target: {error}"),
+        Some(Ok(_)) => panic!("request should wait for the VM target"),
+    }
+    set_target(3 * chunk);
+    planner.pages_freed();
+    let Some(Ok(Acquired::Granted(grant))) = request.now_or_never() else {
+        panic!("request should be granted after the VM target rises");
+    };
+    assert_eq!(grant.remaining_kv(), 2 * chunk as usize);
+}

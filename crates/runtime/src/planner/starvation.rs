@@ -479,11 +479,12 @@ impl ResidencyPlanner {
         // never failed for another's room (seed 3243: a decoder's one-page
         // ask failed for a head behind a full disk, the pool able to serve
         // both in turn).
+        let ceiling = self.device_pages_most();
         let victim_fits_alone = self.with_inner(|inner| {
             inner
                 .queue
                 .get(&victim_key)
-                .map(|victim| victim.kv_need() <= total)
+                .map(|victim| victim.kv_need() <= ceiling)
         });
         if cause != StarveCause::SoleHolder && victim_fits_alone == Some(true) {
             return;
@@ -647,7 +648,7 @@ impl ResidencyPlanner {
         }
         let (model, engine) = self.port.locus();
         let held = held_page_count(head_pid, model, engine);
-        let (_, total) = self.port.device_stats();
+        let total = self.device_pages_most();
         let notify = self.with_inner(|inner| {
             let waiter = inner.queue.get_mut(&head_key)?;
             let WaitKind::Allocation {
