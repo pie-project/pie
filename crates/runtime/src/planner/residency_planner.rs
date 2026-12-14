@@ -204,7 +204,12 @@ impl ResidencyPlanner {
     /// its place, which needs that much room while both stand.
     pub(super) fn restore_reserve(&self) -> RsUnits {
         let (_, total) = self.port.rs_host_stats();
-        RsUnits::of(total.slots.min(1), total.pages.min(1))
+        let wbuf = total.wbuf.min(1);
+        RsUnits {
+            slots: total.slots.min(1),
+            pages: total.pages.saturating_sub(total.wbuf).min(1) + wbuf,
+            wbuf,
+        }
     }
 
     /// Waiter `key` lacks `device` bytes on the device and `host` on the

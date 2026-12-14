@@ -19,6 +19,7 @@ struct TierPool {
     device: (u32, u32),
     device_cache: u32,
     host: (u32, u32),
+    rs_host: (RsUnits, RsUnits),
     disk: (u32, u32),
     host_cache: u32,
     disk_cache: u32,
@@ -47,7 +48,7 @@ impl PoolPort for TierPool {
         self.disk
     }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
-        Default::default()
+        self.rs_host
     }
     fn reclaim_idle(&self, _: super::pool::IdleShort) -> super::pool::IdleReclaim {
         super::pool::IdleReclaim::default()
@@ -105,6 +106,25 @@ fn bucket(pool: TierPool) -> u8 {
 /// A bounded host tier's shape: 1350 host and 5400 disk pages.
 const HOST: u32 = 1350;
 const DISK: u32 = 5400;
+
+#[test]
+fn a_new_ask_leaves_the_last_host_window_slot_for_restore() {
+    let last_window = RsUnits {
+        pages: 1,
+        wbuf: 1,
+        ..RsUnits::default()
+    };
+    let total = RsUnits {
+        pages: 2,
+        ..last_window
+    };
+    let planner = ResidencyPlanner::new(Arc::new(TierPool {
+        rs_host: (last_window, total),
+        ..Default::default()
+    }));
+    let room = planner.swap_room().rs;
+    assert_eq!(room.sub(planner.restore_reserve()), RsUnits::default());
+}
 
 #[test]
 fn host_and_disk_full_of_idle_cache_on_an_idle_worker_admit() {

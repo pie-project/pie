@@ -1,5 +1,14 @@
 use super::{RsError, RsGeometry, RsStore, RsUnits, RsWorkingSetId};
 
+#[test]
+fn subtracting_list_pages_keeps_window_buffer_slots() {
+    let need = RsUnits {
+        wbuf: 2,
+        ..RsUnits::of(0, 3)
+    };
+    assert_eq!(need.sub(RsUnits::of(0, 3)), RsUnits { pages: 2, ..need });
+}
+
 fn slots(slots: u32) -> RsUnits {
     RsUnits::of(slots, 0)
 }
