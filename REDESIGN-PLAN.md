@@ -385,3 +385,10 @@ that behavior.
 - **Two DFlash variants:** a field shared by one exclusive group may hold
   `by_part({...})`. The served member's value becomes the field, and each reader identifies
   its variant with `has()`.
+- **Compiled `.zt` artifacts are not a new-style source.** Recording precisions in a stamp
+  would undo REDESIGN §4. In Phase 2b, `.zt` becomes a passive container of source-named
+  tensors with their encodings. `checkpoints(b, s)` reads it like safetensors, and joins and
+  fusions are built at load time. Until then, new-style programs refuse compiled artifacts,
+  and old-style boot keeps serving them.
+- **Merged** W5 (pictures and continuation), W6 steps 2–3 (vision, drafters) and W7
+  (deepseek, latent) at 905b0e379. R1-Distill deepseek gate: 36/36 stable cases match.
