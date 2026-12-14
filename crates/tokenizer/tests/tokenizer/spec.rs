@@ -572,7 +572,7 @@ const LIST: &str = "<cls>\n<pad>\n<eos>\n<unk>\nL\nA\nG\nV\nX\n<mask>\n";
 fn list_spec(split: Option<&str>) -> TokenizerSpec {
     spec(
         Kind::CharBpe {
-            split: split.map(str::to_string),
+            split: split.map(Into::into),
             unk_id: Some(3),
         },
         10,

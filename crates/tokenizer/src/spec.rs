@@ -364,11 +364,7 @@ impl Kind {
         };
         let splitters = match split {
             None => Vec::new(),
-            Some(split) => vec![Splitter {
-                regex: fancy_regex::Regex::new(split)
-                    .with_context(|| format!("compiling the spec's split regex {split:?}"))?,
-                keep_gaps: false,
-            }],
+            Some(split) => kept_matches(split)?,
         };
         Ok(Pipeline::CharBpe {
             join_with_space: !splitters.is_empty(),
@@ -396,18 +392,14 @@ impl Kind {
                 self.name()
             );
         };
-        let split = split.as_deref().with_context(|| {
+        let split = split.as_ref().with_context(|| {
             format!("a {source} does not state its split regex, so the spec must")
         })?;
         Ok(Pipeline::ByteLevelRegex {
             nfc: *nfc,
             collapse_whitespace: *collapse_whitespace,
             lowercase: *lowercase,
-            splitters: vec![Splitter {
-                regex: fancy_regex::Regex::new(split)
-                    .with_context(|| format!("compiling the spec's split regex {split:?}"))?,
-                keep_gaps: false,
-            }],
+            splitters: kept_matches(split)?,
             bpe_mode: if *prefer_whole_token {
                 BpeMode::PreferWholeToken
             } else {
@@ -693,6 +685,22 @@ impl Tokenizer {
     }
 }
 
+/// A splitter a step of `split`, each keeping its matches and dropping the
+/// text between (`re.findall`).
+fn kept_matches(split: &Split) -> Result<Vec<Splitter>> {
+    split
+        .steps()
+        .into_iter()
+        .map(|step| {
+            Ok(Splitter {
+                regex: fancy_regex::Regex::new(step)
+                    .with_context(|| format!("compiling the spec's split regex {step:?}"))?,
+                keep_gaps: false,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,3 +741,4 @@ mod tests {
         assert!(spec.specials.is_empty());
     }
 }
+

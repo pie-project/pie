@@ -47,7 +47,7 @@ pub const ESM2_IDS: &[(&str, &[u32])] = &[
 fn esm2() -> TokenizerSpec {
     TokenizerSpec {
         kind: Kind::CharBpe {
-            split: Some(r"[^\s]+".to_string()),
+            split: Some(r"[^\s]+".into()),
             unk_id: Some(3),
         },
         vocab: 33,
@@ -88,7 +88,7 @@ fn clip() -> TokenizerSpec {
         kind: Kind::ByteBpe {
             split: Some(
                 r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"
-                    .to_string(),
+                    .into(),
             ),
             prefer_whole_token: false,
             nfc: true,
