@@ -225,6 +225,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
+        #[starlark(require = named, default = false)] split_cjk: bool,
     ) -> anyhow::Result<SpecValue> {
         let prepend = match prepend.as_str() {
             "none" => Prepend::None,
@@ -243,6 +244,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 replacement,
                 prepend,
                 unk_id,
+                split_cjk,
             },
         ))
     }

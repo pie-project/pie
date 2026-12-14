@@ -168,6 +168,7 @@ MODEL = model(s, forward)
             replacement: "\u{2581}".to_string(),
             prepend: Prepend::First,
             unk_id: 0,
+            split_cjk: false,
         }
     );
     assert_eq!(

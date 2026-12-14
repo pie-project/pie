@@ -131,6 +131,10 @@ pub(crate) enum Pipeline {
         unk_token_id: Option<u32>,
         dummy_prefix: DummyPrefix,
         strip_decoder_marker: bool,
+        /// Whether a piece of two CJK characters or more encodes as its
+        /// characters' own pieces, as a release masking multi-character
+        /// Chinese pieces encodes (VoxCPM's).
+        split_cjk: bool,
     },
     Unigram {
         scores: crate::unigram::UnigramScores,
@@ -191,6 +195,47 @@ impl Pipeline {
     }
 }
 
+/// Whether `c` is a CJK ideograph: the unified block, extension A, the
+/// compatibility block or extension B.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2a6df}')
+}
+
+/// Each piece of `bpe` a pipeline splitting CJK encodes as its characters'
+/// pieces: its text, the word marker dropped, two CJK characters or more,
+/// each a piece of its own.
+fn cjk_splits(bpe: &BpeTable, pipeline: &Pipeline) -> rustc_hash::FxHashMap<u32, Vec<u32>> {
+    let Pipeline::ByteFallbackReplace {
+        normalizer_to,
+        split_cjk: true,
+        ..
+    } = pipeline
+    else {
+        return Default::default();
+    };
+    let mut splits = rustc_hash::FxHashMap::default();
+    for id in 0..bpe.vocab_size() as u32 {
+        let Some(text) = bpe
+            .id_to_bytes(id)
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            continue;
+        };
+        let clean = text.replace(normalizer_to.as_str(), "");
+        if clean.chars().count() < 2 || !clean.chars().all(is_cjk) {
+            continue;
+        }
+        let chars: Option<Vec<u32>> = clean
+            .chars()
+            .map(|c| bpe.bytes_to_id(c.encode_utf8(&mut [0; 4]).as_bytes()))
+            .collect();
+        if let Some(chars) = chars {
+            splits.insert(id, chars);
+        }
+    }
+    splits
+}
+
 pub struct Tokenizer {
     bpe: BpeTable,
 
@@ -199,6 +244,9 @@ pub struct Tokenizer {
     special_token_ids: Vec<u32>,
     added_token_matcher: Option<AhoCorasick>,
     added_tokens: Vec<AddedToken>,
+    /// Each piece a [`Pipeline::ByteFallbackReplace`] splitting CJK encodes
+    /// as its characters' pieces, and those pieces.
+    cjk_splits: rustc_hash::FxHashMap<u32, Vec<u32>>,
 
     grammar: OnceLock<GrammarVocabulary>,
 }
@@ -250,12 +298,14 @@ impl Tokenizer {
             None
         };
 
+        let cjk_splits = cjk_splits(&bpe, &pipeline);
         Ok(Tokenizer {
             bpe,
             pipeline,
             special_token_ids,
             added_token_matcher,
             added_tokens,
+            cjk_splits,
             grammar: OnceLock::new(),
         })
     }
@@ -299,6 +349,20 @@ impl Tokenizer {
     }
 
     pub fn encode_into(&self, text: &str, ids: &mut Vec<u32>) {
+        if self.cjk_splits.is_empty() {
+            return self.encode_unsplit(text, ids);
+        }
+        let mut unsplit = Vec::with_capacity(text.len() / 3 + 1);
+        self.encode_unsplit(text, &mut unsplit);
+        for id in unsplit {
+            match self.cjk_splits.get(&id) {
+                Some(chars) => ids.extend_from_slice(chars),
+                None => ids.push(id),
+            }
+        }
+    }
+
+    fn encode_unsplit(&self, text: &str, ids: &mut Vec<u32>) {
         if text.is_empty() {
             self.append_template_tail(ids);
             return;

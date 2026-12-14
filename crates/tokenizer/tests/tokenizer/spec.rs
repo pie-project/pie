@@ -110,6 +110,7 @@ fn a_sentencepiece_bpe_reads_as_the_spec_states_it() {
         replacement: "\u{2581}".into(),
         prepend,
         unk_id: 0,
+        split_cjk: false,
     };
     read(
         &spec(kind(Prepend::None), 263, &[("<special>", 262)]),
@@ -174,6 +175,40 @@ fn a_char_bpe_spells_each_space_as_the_spec_states() {
     assert!(err.contains("spells no such token"), "{err}");
 }
 
+/// Gemma's fixture, its pieces two CJK characters and the characters each
+/// alone too.
+fn cjk_sentencepiece() -> Value {
+    let mut json = gemma_json();
+    let vocab = json["model"]["vocab"].as_object_mut().unwrap();
+    for (token, id) in [("你", 263), ("好", 264), ("你好", 265), ("▁你好", 266)] {
+        vocab.insert(token.into(), json!(id));
+    }
+    let merges = json["model"]["merges"].as_array_mut().unwrap();
+    merges.push(json!(["你", "好"]));
+    merges.push(json!(["▁", "你好"]));
+    json
+}
+
+#[test]
+fn a_sentencepiece_bpe_splits_its_cjk_pieces_as_the_spec_states() {
+    let kind = |split_cjk| Kind::SentencePieceBpe {
+        replacement: "\u{2581}".into(),
+        prepend: Prepend::None,
+        unk_id: 0,
+        split_cjk,
+    };
+    let whole = read(&spec(kind(false), 267, &[]), &cjk_sentencepiece()).unwrap();
+    assert_eq!(whole.encode("你好b"), vec![265, 3]);
+    assert_eq!(whole.encode(" 你好"), vec![266]);
+    // Each piece of CJK characters as its characters' pieces, the word
+    // marker dropped, as VoxCPM's release encodes.
+    let split = read(&spec(kind(true), 267, &[]), &cjk_sentencepiece()).unwrap();
+    assert_eq!(split.encode("你好b"), vec![263, 264, 3]);
+    assert_eq!(split.encode(" 你好"), vec![263, 264]);
+    assert_eq!(split.encode("a b"), whole.encode("a b"));
+    let rebuilt = Tokenizer::from_canonical(&split.to_canonical().unwrap()).unwrap();
+    assert_eq!(rebuilt.encode("<special>你好"), vec![262, 263, 264]);
+}
 
 #[test]
 fn a_unigram_reads_as_the_spec_states_it() {

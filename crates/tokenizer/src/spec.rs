@@ -92,6 +92,11 @@ pub enum Kind {
         replacement: String,
         prepend: Prepend,
         unk_id: u32,
+        /// Whether a piece of two CJK characters or more encodes as its
+        /// characters' pieces: what a release masking multi-character
+        /// Chinese pieces (VoxCPM's) does after its tokenizer file encodes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_cjk: bool,
     },
 }
 
@@ -328,7 +333,8 @@ impl Kind {
     }
 
     /// `tokenizer` read from a source, with what the spec states beyond
-    /// it: the token a char BPE spells a space as.
+    /// it: the token a char BPE spells a space as, and whether a
+    /// SentencePiece BPE splits its CJK pieces.
     fn amend(&self, mut tokenizer: Tokenizer) -> Result<Tokenizer> {
         if let Self::CharBpe {
             space_as: Some(space),
@@ -356,6 +362,20 @@ impl Kind {
                     other.family()
                 ),
             }
+        }
+        if let Self::SentencePieceBpe {
+            split_cjk: true, ..
+        } = self
+        {
+            match &mut tokenizer.pipeline {
+                Pipeline::ByteFallbackReplace { split_cjk, .. } => *split_cjk = true,
+                other => bail!(
+                    "the spec splits CJK pieces, which a `sentencepiece_bpe` does, and the \
+                     source is a `{}`",
+                    other.family()
+                ),
+            }
+            tokenizer.cjk_splits = crate::cjk_splits(&tokenizer.bpe, &tokenizer.pipeline);
         }
         Ok(tokenizer)
     }
@@ -469,6 +489,7 @@ impl Kind {
                     replacement,
                     prepend,
                     unk_id,
+                    ..
                 },
                 Pipeline::ByteFallbackReplace {
                     normalizer_from,

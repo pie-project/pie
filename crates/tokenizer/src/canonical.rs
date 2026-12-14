@@ -143,6 +143,8 @@ enum PipelineDescriptor {
         dummy_prefix: DummyPrefixDescriptor,
         #[serde(default)]
         strip_decoder_marker: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_cjk: bool,
     },
     Unigram {
         replacement: String,
@@ -322,6 +324,7 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            split_cjk,
         } => PipelineDescriptor::ByteFallbackReplace {
             normalizer_from: normalizer_from.clone(),
             normalizer_to: normalizer_to.clone(),
@@ -332,6 +335,7 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
                 DummyPrefix::FirstSegment => DummyPrefixDescriptor::FirstSegment,
             },
             strip_decoder_marker: *strip_decoder_marker,
+            split_cjk: *split_cjk,
         },
         Pipeline::RawChar => PipelineDescriptor::RawChar,
     }
@@ -501,6 +505,7 @@ fn rebuild_pipeline(
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            split_cjk,
         } => Pipeline::ByteFallbackReplace {
             normalizer_from,
             normalizer_to,
@@ -511,6 +516,7 @@ fn rebuild_pipeline(
                 DummyPrefixDescriptor::FirstSegment => DummyPrefix::FirstSegment,
             },
             strip_decoder_marker,
+            split_cjk,
         },
         PipelineDescriptor::WordPiece {
             prefix,
