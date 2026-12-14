@@ -229,7 +229,21 @@ impl DeferredLeaf {
         let stated = match self.dtype {
             Some(p) => p,
             None => {
-                match crate::star::layout::PRECISIONS.with(|p| p.borrow().get(&name).copied()) {
+                let grouped = || {
+                    self.group.as_ref().and_then(|g| {
+                        crate::star::layout::POLICY.with(|p| p.borrow().get(g).copied())
+                    })
+                };
+                let target = || {
+                    crate::star::layout::TARGET
+                        .with(Cell::get)
+                        .map(Precision::of)
+                };
+                match crate::star::layout::PRECISIONS
+                    .with(|p| p.borrow().get(&name).copied())
+                    .or_else(grouped)
+                    .or_else(target)
+                {
                     Some(p) => p,
                     None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
                         anyhow::anyhow!(
