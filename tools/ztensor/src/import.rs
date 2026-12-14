@@ -1667,8 +1667,15 @@ pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
         }
         let raw =
             std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        serde_json::from_slice::<serde_json::Value>(&raw)
-            .map_err(|err| anyhow!("cannot parse {}: {err}", path.display()))?;
+        if let Err(err) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            // Python's json writes `Infinity` and `NaN` bare; the carried
+            // config is spelled as JSON reads it.
+            let text = String::from_utf8_lossy(&raw);
+            let spelled = checkpoint::file::snapshot::python_literals(&text);
+            serde_json::from_str::<serde_json::Value>(&spelled)
+                .map_err(|_| anyhow!("cannot parse {}: {err}", path.display()))?;
+            return Ok(Some(spelled.into_bytes()));
+        }
         return Ok(Some(raw));
     }
     Ok(None)

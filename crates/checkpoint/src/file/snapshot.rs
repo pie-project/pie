@@ -124,7 +124,7 @@ fn json_file(path: &Path) -> Result<Value, Error> {
 /// `text` with the literals Python's `json` writes and JSON lacks, outside
 /// strings, spelled as JSON: `Infinity` as the largest finite f64 (a limit
 /// such as a time step's reads the same), `NaN` as null.
-fn python_literals(text: &str) -> String {
+pub fn python_literals(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut in_string = false;
