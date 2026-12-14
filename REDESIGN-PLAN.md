@@ -201,12 +201,18 @@ Pre-existing failure on main, not caused by the redesign:
   - Precision for the gate: the old `Package` exposes each leaf's full `Precision`, including
     activation quantization, through an accessor. `Param` is not changed now, because trace
     serialization feeds persisted keys.
-  - **Open:** how a new-style model picks activation quantization (a4/a8) for serving, since
-    the stored dtype does not determine it.
+  - Activation quantization is a runtime knob policy over groups the `.poem` declares
+    (`read_weight(…, group = "experts")`, knob `act = {"experts": "nvfp4"}`). An unknown group
+    is a boot error, and the default is no activation quantization. The stored dtype cannot
+    decide it, since nvfp4/nvfp4a4 and e4m3tile128/e4m3tile128a8 store identical tensors.
   - Drafters are parts in a declared exclusive group, `model(…, exclusive = [[…]])`. At most
     one member is live. Config `drafter=` picks it; otherwise the first live member in
     declaration order. Structure that depends on the drafter branches on part presence.
-  - Media preprocessing contracts are part-scoped resources, such as inside `s.vision`, not a
-    new top-level hook.
+  - Media preprocessing contracts are part-scoped declarative resources:
+    `media.image(patch, block, mrope, resize = resize.smart(…), mean, std)`. The host no longer
+    runs a Starlark `frame` at request time. Placeholder token strings stay out of the
+    resource, because drivers assemble image tokens. The host offers a pure "patch tokens
+    needed" count, exposed in Phase 4's media.wit. Resize variants are added as models
+    convert, starting with `smart`.
   - Order: dense small, then vision, mtp, MoE mixed precision, dflash. Each step pins its
     lane gate in a test.
