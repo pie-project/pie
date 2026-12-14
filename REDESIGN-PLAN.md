@@ -420,7 +420,9 @@ that behavior.
   backend sit at the bf16 floor (v0 rel 0.026, against 0.0145 for bf16 vs fp32 within
   diffusers). The noise was the lane-table bug. The latent gate is now bit-exact. Open items:
   - **Sigmas:** pinned at 1024², while diffusers derives μ from the actual token count. Fix:
-    a declarative schedule, with one shared `inferlet::latent` helper computing the sigmas.
+    the `.poem` computes the sigmas in a small `schedule` lane (inputs: steps and packed image
+    rows), and guests fire it through one `inferlet::latent` leaf. No WIT growth: §6.1 deletes
+    the schedule functions from model.wit.
   - **Text padding:** diffusers pads to 512 rows. Match whatever BFL's official code does.
   - **1024² default:** 4123 rows exceed max-pass-rows (4096) and return a 500. Fix: serve
     the default size, and refuse an oversized request with a 400 that names the limit.
