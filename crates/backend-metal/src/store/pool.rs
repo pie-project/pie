@@ -60,12 +60,16 @@ pub fn cap_parts(bytes: u64) {
 }
 
 /// The bytes one buffer of a pool holds at most on `device`: its
-/// `maxBufferLength`, or less where a test caps it ([`cap_parts`]).
+/// `maxBufferLength`, or less where a test caps it ([`cap_parts`]) or the
+/// load's diagnostics state a `pool-part-ceiling`.
 #[must_use]
 pub fn part_cap(device: &Context) -> u64 {
+    let device_cap = crate::diag::on()
+        .pool_part_ceiling
+        .map_or(device.max_buffer(), |stated| stated.min(device.max_buffer()));
     match PART_CAP.with(std::cell::Cell::get) {
-        0 => device.max_buffer(),
-        cap => cap.min(device.max_buffer()),
+        0 => device_cap,
+        cap => cap.min(device_cap),
     }
 }
 
