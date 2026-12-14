@@ -700,6 +700,7 @@ checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 name = "builtins"
 version = "0.6.0"
 dependencies = [
+ "builtins",
  "policy",
  "wit-component 0.251.0",
 ]
@@ -1060,6 +1061,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "builtins",
+ "daemon",
  "fabric",
  "futures",
  "ids",
@@ -4511,6 +4513,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "backend-cpu",
+ "builtins",
  "checkpoint",
  "clap",
  "comm",
@@ -5787,6 +5790,7 @@ dependencies = [
  "builtins",
  "checkpoint",
  "comm",
+ "daemon",
  "dirs",
  "engine",
  "fabric",

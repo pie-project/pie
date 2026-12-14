@@ -137,7 +137,7 @@ default-members = [
 exclude = [
     "examples",
     "crates/builtins/inferlets",
-    "crates/builtins/policies",
+    "policies",
     ".claude",
 ]
 

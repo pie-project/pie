@@ -94,24 +94,30 @@ jobs:
         run: |
           set -euo pipefail
           bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
+          # The stock policies, which no binary embeds: the installers put
+          # `share/` beside `bin/`, where pie loads them.
+          rm -rf "$bin/share"
+          bash scripts/build-policies.sh "$bin/share/pie/policies"
           if [[ "$RUNNER_OS" == Windows ]]; then
             asset="pie-${{ matrix.target.label }}.zip"
             7z a "$asset" \
               "$bin/pie.exe" "$bin/pie-server.exe" "$bin/pie-worker.exe" \
               "$bin/pie-controller.exe" "$bin/pie-gateway.exe" "$bin/pie-pool.exe" \
-              "$bin/ztensor.exe" "$bin/pie-tune.exe" "$bin/pie-doctor.exe"
+              "$bin/ztensor.exe" "$bin/pie-tune.exe" "$bin/pie-doctor.exe" \
+              "$bin/share"
           else
             asset="pie-${{ matrix.target.label }}.tar.gz"
             tar -C "$bin" -czf "$asset" \
               pie pie-server pie-worker pie-controller pie-gateway pie-pool \
-              ztensor pie-tune pie-doctor
+              ztensor pie-tune pie-doctor share
           fi
           ls -la "$asset"
           bash scripts/ci/release.sh upload "${{ inputs.tag }}" "$asset"
 
   # Pure wasm: one asset per language serves every platform. install.sh
   # extracts them into `<prefix>/share/pie/languages`; the built-in inferlets
-  # need none, being in the binary.
+  # need none, being in the binary. The policies are in each binary archive
+  # (`share/pie/policies`).
   languages:
     name: "languages: assets"
     needs: plan
@@ -155,6 +161,8 @@ jobs:
           ztensor families >/dev/null
           test -f "$HOME/.local/share/pie/languages/python.wasm"
           test -f "$HOME/.local/share/pie/languages/javascript.wasm"
+          test -f "$HOME/.local/share/pie/policies/default.wasm"
+          test -f "$HOME/.local/share/pie/policies/default-cluster.wasm"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -173,6 +181,7 @@ jobs:
           ztensor families | Out-Null
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\languages\python.wasm")) { throw "missing python.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\languages\javascript.wasm")) { throw "missing javascript.wasm" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\policies\default.wasm")) { throw "missing default.wasm" }
 
   notes:
     name: "release: notes"

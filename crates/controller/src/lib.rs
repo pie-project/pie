@@ -42,7 +42,7 @@ pub struct Config {
     pub listen: String,
     pub heartbeat_timeout: Duration,
     pub tick_interval: Duration,
-    /// The cluster policies: each a built-in policy's name or a `.wasm`
+    /// The cluster policies: each a stock policy's name (`policies/`) or a `.wasm`
     /// path, no two granted the same write. Default: `default-cluster`.
     /// None: every gateway goes by the columns' own defaults.
     pub cluster_policies: Vec<String>,
@@ -54,7 +54,7 @@ impl Default for Config {
             listen: "0.0.0.0:7000".to_string(),
             heartbeat_timeout: Duration::from_secs(8),
             tick_interval: Duration::from_secs(2),
-            cluster_policies: vec![builtins::DEFAULT_CLUSTER_POLICY.to_string()],
+            cluster_policies: vec![daemon::paths::DEFAULT_CLUSTER_POLICY.to_string()],
         }
     }
 }
@@ -470,11 +470,12 @@ pub fn embed(config: Config) -> ControllerHandle {
     }
 }
 
-/// The components `specs` names, each a built-in policy's name or a file.
+/// The components `specs` names, each a stock policy's name or a file
+/// ([`daemon::paths::policy_component`]).
 fn policy_components(specs: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
     specs
         .iter()
-        .map(|spec| Ok((spec.clone(), builtins::policy_component(spec)?.into_owned())))
+        .map(|spec| Ok((spec.clone(), daemon::paths::policy_component(spec)?)))
         .collect()
 }
 

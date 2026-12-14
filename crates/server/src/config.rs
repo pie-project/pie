@@ -756,7 +756,7 @@ pub struct RuntimeConfig {
     /// engine's fire lanes, which is what fills a batch.
     #[serde(default)]
     pub max_concurrent_processes: Option<usize>,
-    /// The worker-plane PLEX 1.1 policy: a built-in policy's name or a
+    /// The worker-plane PLEX 1.1 policy: a stock policy's name (`policies/`) or a
     /// component path. Omitted, `default`: idle cache a process left is kept
     /// on the device alone, decoded tail before prompt; `noop` writes no
     /// rows, so the columns' own defaults apply. The cluster plane's are
@@ -791,8 +791,8 @@ pub struct RuntimeConfig {
 }
 
 /// The worker policy a worker runs when its configuration names none:
-/// `builtins`' name, said here too because a wasm32 worker (the tab's) links
-/// no `builtins`, which builds its components natively.
+/// `daemon::paths`' name, said here too because a wasm32 worker (the tab's)
+/// links no `daemon`.
 const DEFAULT_WORKER_POLICY: &str = "default";
 
 fn default_worker_policy() -> String {
@@ -1258,13 +1258,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    /// The defaults said here are `builtins`' own.
+    /// The defaults said here are `daemon::paths`' own.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn the_default_policies_are_the_builtins() {
+    fn the_default_policies_are_the_stock_ones() {
         assert_eq!(
             super::DEFAULT_WORKER_POLICY,
-            builtins::DEFAULT_WORKER_POLICY
+            daemon::paths::DEFAULT_WORKER_POLICY
         );
     }
 

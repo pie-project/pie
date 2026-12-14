@@ -56,7 +56,7 @@ pub use serve::{WorkerHandle, run, run_mesh};
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn reload_policy(config: &Config) -> anyhow::Result<()> {
     let name = config.runtime.worker_policy.clone();
-    let component = builtins::policy_component(&name)?.into_owned();
+    let component = daemon::paths::policy_component(&name)?;
     tokio::task::spawn_blocking(move || runtime::policy::reload(&name, &component))
         .await?
         .map_err(|why| anyhow::anyhow!("reload the worker policy: {why}"))

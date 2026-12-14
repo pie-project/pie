@@ -232,12 +232,25 @@ done
 
 ok "Installed ${installed_bins[*]} to ${PIE_INSTALL_DIR}"
 
-# Python and JavaScript inferlets run under a language component per
-# language. Each archive extracts into `<prefix>/share/pie/languages/`
-# adjacent to `<prefix>/bin/` (`<exe_dir>/../share/pie/languages/`), so
-# Pie remains 100% stateless with no `~/.pie` directory.
+# What pie loads at run time lives in `<prefix>/share/pie/` adjacent to
+# `<prefix>/bin/` (`<exe_dir>/../share/pie/`), so Pie remains 100%
+# stateless with no `~/.pie` directory.
 PIE_PREFIX_DIR="$(cd "${PIE_INSTALL_DIR}/.." && pwd)"
 PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
+
+# The stock scheduling policies (`<name>.wasm`), in the binary archive.
+step "Installing policies"
+if [ -d "${tmp}/share/pie/policies" ]; then
+  mkdir -p "${PIE_SHARE_DIR}/policies" || err "could not create ${PIE_SHARE_DIR}/policies"
+  cp "${tmp}/share/pie/policies/"*.wasm "${PIE_SHARE_DIR}/policies/" \
+    || err "could not install the policies to ${PIE_SHARE_DIR}/policies"
+  ok "Policies were installed to ${PIE_SHARE_DIR}/policies"
+else
+  warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
+fi
+
+# Python and JavaScript inferlets run under a language component per
+# language. Each archive extracts into `<prefix>/share/pie/languages/`.
 step "Installing Python and JavaScript support"
 for language in python javascript; do
   lang_url="${PIE_DOWNLOAD_BASE}/pie-language-${language}.tar.gz"

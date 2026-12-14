@@ -25,7 +25,7 @@ fn main() {
         .canonicalize()
         .expect("repository root");
     let inferlets = manifest_dir().join("inferlets");
-    let policies = manifest_dir().join("policies");
+    let policies = root.join("policies");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let target_dir = env::var_os("PIE_BUILTINS_TARGET_DIR").map(PathBuf::from);
 
@@ -35,31 +35,39 @@ fn main() {
         println!("cargo:rerun-if-changed={}", inferlets.join(dep).display());
     }
     for dep in [
-        "cluster-defaults",
-        "worker-defaults",
-        "Cargo.toml",
-        "Cargo.lock",
-    ] {
-        println!("cargo:rerun-if-changed={}", policies.join(dep).display());
-    }
-    for dep in [
         "crates/inferlet/src",
         "crates/inferlet/wit",
         "crates/client/src",
         "crates/inferlet-macros/src",
         "crates/eta-dsl/src",
-        "crates/policy/src",
-        "crates/policy/wit",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(dep).display());
     }
 
     let builtins = find_builtins(&inferlets);
+    // Policies are no binary's: pie loads them at run time
+    // (`daemon::paths::policy_component`). The `test-policies` feature, a
+    // dev-dependency's, builds every one of `policies/` for the policy
+    // hosts' tests, embeds them, and stages them in `policies/target/
+    // components`, the checkout's fallback where no install has them.
     let test_policies = env::var_os("CARGO_FEATURE_TEST_POLICIES").is_some();
-    let policy_builtins: Vec<Builtin> = find_builtins(&policies)
-        .into_iter()
-        .filter(|policy| test_policies || !policy.name.starts_with("test-"))
-        .collect();
+    let policy_builtins: Vec<Builtin> = if test_policies {
+        for dep in [
+            "cluster-defaults",
+            "worker-defaults",
+            "Cargo.toml",
+            "Cargo.lock",
+        ] {
+            println!("cargo:rerun-if-changed={}", policies.join(dep).display());
+        }
+        for dep in ["crates/policy/src", "crates/policy/wit"] {
+            println!("cargo:rerun-if-changed={}", root.join(dep).display());
+        }
+        find_builtins(&policies)
+    } else {
+        Vec::new()
+    };
+    let components = policies.join("target").join("components");
     for builtin in builtins.iter().chain(&policy_builtins) {
         println!("cargo:rerun-if-changed={}", builtin.dir.display());
     }
@@ -69,22 +77,20 @@ fn main() {
         println!("cargo:warning=PIE_BUILTINS=skip: this pie embeds no built-in inferlets");
     }
     // What the built-ins are built from, by content: every file of the
-    // inputs above (the inferlets' and policies' workspaces, their manifests
+    // inputs above (the inferlets' workspace, its manifests
     // and lockfiles, the guest crates they build on), each by its path
     // under the repository and its bytes, sorted. Two trees of the same
     // source give the same fingerprint, where the built bytes differ (cargo
     // keys a path crate's symbols by where it lies), so a key on a
     // built-in's behaviour (a committed host cover's) takes this, not the
     // component's hash.
-    let mut inputs: Vec<PathBuf> = vec![inferlets.clone(), policies.clone()];
+    let mut inputs: Vec<PathBuf> = vec![inferlets.clone()];
     for dep in [
         "crates/inferlet/src",
         "crates/inferlet/wit",
         "crates/client/src",
         "crates/inferlet-macros/src",
         "crates/eta-dsl/src",
-        "crates/policy/src",
-        "crates/policy/wit",
     ] {
         inputs.push(root.join(dep));
     }
@@ -107,7 +113,7 @@ fn main() {
         let staged_dir = out_dir.join(name.to_lowercase());
         fs::create_dir_all(&staged_dir).expect("create staging directory");
         generated.push_str(&format!("static {name}: &[Builtin] = &[\n"));
-        if !skip {
+        if !skip && !set.is_empty() {
             let target_dir = target_dir
                 .clone()
                 .unwrap_or_else(|| workspace.join("target"));
@@ -127,6 +133,10 @@ fn main() {
                         .unwrap_or_else(|e| {
                             panic!("{} is not a PLEX component: {e:#}", wasm.display())
                         });
+                    let out = components.join(format!("{}.wasm", builtin.name));
+                    fs::create_dir_all(&components).expect("create policies/target/components");
+                    fs::write(&out, &component)
+                        .expect("stage the policy in policies/target/components");
                     fs::write(&staged, component).expect("stage the policy");
                 } else {
                     fs::copy(&wasm, &staged)
