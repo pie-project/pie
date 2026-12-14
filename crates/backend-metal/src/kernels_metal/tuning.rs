@@ -27,6 +27,11 @@ pub enum Qmm {
     /// 8 rows, a whole number of its column tiles.
     #[partial]
     Mpp,
+    /// The staged tensor-op tile: 4-bit, 64-group banks decoded to bfloat
+    /// in threadgroup memory a step ahead of Apple10's tensor ops, in 64x64
+    /// tiles of whole 64-column tiles; no scratch.
+    #[partial]
+    Nax,
     /// Up to 8 rows of 4-bit, 64-group banks whose operands are fed to the
     /// tensor-op multiply in registers, laid as Apple10 lays them.
     #[partial]
@@ -105,7 +110,7 @@ impl Qmm {
     /// families with the same tensor ops lay otherwise.
     #[must_use]
     pub fn runs_on(&self, family: u32) -> bool {
-        !matches!(self, Qmm::Staged) || apple10(family)
+        !matches!(self, Qmm::Staged | Qmm::Nax) || apple10(family)
     }
 
     fn fits_shape(&self, at: &QmmAt) -> bool {
@@ -117,6 +122,7 @@ impl Qmm {
                 );
                 at.bits == 4 && at.group == 64 && at.rows >= 8 && at.n % i64::from(bn) == 0
             }
+            Qmm::Nax => at.bits == 4 && at.group == 64 && at.n % 64 == 0 && at.k % 64 == 0,
             Qmm::Staged => at.bits == 4 && at.group == 64 && at.rows <= 8 && at.n % 64 == 0,
             Qmm::Register => {
                 at.bits == 4 && at.group == 64 && at.rows <= 8 && at.n % 64 == 0 && at.k % 256 == 0
@@ -273,6 +279,9 @@ pub struct SdpaMppRows {
     pub from: u32,
     pub direct_from: u32,
     pub paired_below: u32,
+    /// `kernel.sdpa.register`: 64- and 128-wide heads over a bf16 pool attend
+    /// on the register-resident tensor-op kernel (`attn/sdpa_nax.metal`).
+    pub register: bool,
 }
 
 /// How many slices the split paged-attention kernel aims for.
@@ -340,6 +349,13 @@ pub enum SdpaPrefill {
     tune = search
 )]
 pub struct SdpaTileRowsPerRequest(pub u32);
+
+/// Whether the MPP prompt attention over a bf16 pool takes, for 64- and 128-wide
+/// heads, the kernel whose simdgroups each hold 16 query rows and every operand
+/// in registers (`attn/sdpa_nax.metal`), in Apple10's register layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "kernel.sdpa.register", flag, default = false, tune = search)]
+pub struct SdpaRegister;
 
 /// Whether 64-, 128-, 256- and 512-wide heads attend through the simdgroup-matrix kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
@@ -422,6 +438,7 @@ pub fn register(registry: &mut Registry) {
         .add::<SdpaPrefill>()
         .add::<SdpaTileRowsPerRequest>()
         .add::<SdpaMma>()
+        .add::<SdpaRegister>()
         .add::<SdpaKvQ8>()
         .add::<SdpaSplitBf16>()
         .add::<GdnScan>()
@@ -702,6 +719,7 @@ impl Tuning {
             from: self.profile.get::<SdpaMppFrom>().0,
             direct_from: self.profile.get::<SdpaMppDirectFrom>().0,
             paired_below: self.profile.get::<SdpaPairedBelow>().0,
+            register: self.profile.on::<SdpaRegister>(&profile::Anywhere),
         }
     }
 

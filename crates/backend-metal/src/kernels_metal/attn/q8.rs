@@ -63,6 +63,7 @@ pub(super) fn attention(
         from,
         direct_from,
         paired_below,
+        register,
     } = rows;
     let mpp = allow_mpp
         && causal
@@ -72,6 +73,14 @@ pub(super) fn attention(
         && (matches!(dim, 128 | 256) || (dim == 64 && !q8))
         && q.rows >= from;
     let p16 = mpp && pool.page_size == 16;
+    // The register-resident kernel: 16 rows of up to four neighbouring heads a
+    // threadgroup, a simdgroup a head, so a GQA group's heads share their key
+    // and value reads.
+    let nax = mpp && register && !q8 && matches!(dim, 64 | 128) && (lse.is_none() || dim == 64);
+    let nax_heads = [4u32, 2]
+        .into_iter()
+        .find(|h| shape.q_heads.is_multiple_of(*h))
+        .unwrap_or(1);
     let paired = !mpp
         && dim == 256
         && shape.rows < paired_below
@@ -82,6 +91,15 @@ pub(super) fn attention(
         && lse.is_none();
     let entry = if paired {
         "q8_vector_gqa_2"
+    } else if nax {
+        match (lse.is_some(), dim, pool.page_size) {
+            (false, 128, 16) => "sdpa_nax_d128_p16",
+            (false, 128, _) => "sdpa_nax_d128_p32",
+            (false, _, 16) => "sdpa_nax_d64_p16",
+            (false, _, _) => "sdpa_nax_d64_p32",
+            (true, _, 16) => "sdpa_nax_lse_d64_p16",
+            (true, _, _) => "sdpa_nax_lse_d64_p32",
+        }
     } else {
         match (mpp, lse.is_some(), dim) {
             (true, _, 128) if q8 => "q8_mpp_d128",
@@ -136,8 +154,16 @@ pub(super) fn attention(
     } else if mpp {
         args.push(ctx.absent()?);
     }
-    let threads = if mpp { 256 } else { 1024 };
-    let grid = if mpp {
+    let threads = if nax {
+        32 * nax_heads
+    } else if mpp {
+        256
+    } else {
+        1024
+    };
+    let grid = if nax {
+        [shape.q_heads * 32, q.rows.div_ceil(16), 1]
+    } else if mpp {
         [shape.q_heads * threads, q.rows.div_ceil(32), 1]
     } else {
         super::vector_grid(op, shape.q_heads / if paired { 2 } else { 1 }, q.rows)?
@@ -145,7 +171,9 @@ pub(super) fn attention(
     args.extend(pool.page_args());
     ctx.fire(
         Fire::at(
-            if mpp {
+            if nax {
+                "attn/sdpa_nax.metal"
+            } else if mpp {
                 "attn/q8_mpp.metal"
             } else {
                 "attn/q8_decode.metal"

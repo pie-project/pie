@@ -85,6 +85,7 @@ mod the_mpp_prefill_matches_affine_dots;
 mod the_mpp_routed_matmul_matches_affine_dots;
 mod the_mpp_routed_mxfp4_matmul_matches_its_dots;
 mod the_nax_routed_matmul_matches_its_dots;
+mod the_nax_tiles_match_affine_dots;
 mod the_packed_kv_page_migrates;
 mod the_packed_kv_reads;
 mod the_partial_rope_turns_only_the_rotary_pairs;
