@@ -272,6 +272,9 @@ fn gated(
     // a scale) fails here.
     let held = checkpoint::file::zt::describe(src)
         .map_err(|e| format!("the checkpoint is not described: {e}"))?;
+    // Its stated tables (a route's one-hots) mounted as a load mounts them.
+    let (held, is) = checkpoint::plan::constant::mounted(&held, &is)
+        .map_err(|e| format!("`{entry}` does not mount its constants: {e}"))?;
     checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
         .map_err(|e| format!("`{entry}` does not plan its load of the checkpoint: {e:#}"))?;
     Ok(Alike {
