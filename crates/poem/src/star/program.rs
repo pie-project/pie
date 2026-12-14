@@ -348,6 +348,9 @@ pub struct Program {
     parts: PartReads,
     /// Each part's place in the state, and the groups served one at most.
     declared: Declared,
+    /// The parts whose field holds no weight (a drafter's rows alone):
+    /// served whatever a checkpoint holds.
+    weightless: BTreeSet<String>,
     media: BTreeMap<String, Media>,
 }
 
@@ -428,6 +431,12 @@ impl Program {
             let names = read.get(part).cloned().unwrap_or_default();
             parts.insert(part.clone(), names);
         }
+        let weightless = declared
+            .parts
+            .iter()
+            .filter(|(_, place)| below(state, &[place.field.as_str()]).is_some_and(weightless))
+            .map(|(part, _)| part.clone())
+            .collect();
         let media = declared_media(&model);
         Ok(Program {
             source: source.clone(),
@@ -438,6 +447,7 @@ impl Program {
             tokenizers,
             parts,
             declared,
+            weightless,
             media,
         })
     }
@@ -719,9 +729,9 @@ impl Program {
             .collect()
     }
 
-    /// The parts `src` holds: each whose every weight it holds. One holding
-    /// none of its weights is left out; one holding some, refused with
-    /// those it misses.
+    /// The parts `src` holds: each whose every weight it holds, and each
+    /// holding no weight at all. One holding none of its weights is left
+    /// out; one holding some, refused with those it misses.
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
         // The tensors each part reads in the format that recognizes `src`.
         let (_, parts) = stated_of(&self.entry, &self.model, Some(src))?;
@@ -733,7 +743,9 @@ impl Program {
                 names.contains(name.as_str())
             }
         };
-        let mut live = BTreeSet::new();
+        // A part holding no weight (a drafter's rows alone) is served
+        // whatever the checkpoint holds.
+        let mut live = self.weightless.clone();
         for part in self.parts.keys() {
             // A part its format reads nothing of is not in that format's
             // checkpoints: served without.
@@ -1216,6 +1228,24 @@ fn below<'v>(value: Value<'v>, path: &[&str]) -> Option<Value<'v>> {
     let s = starlark::values::structs::StructRef::from_value(value)?;
     let (_, child) = s.iter().find(|(k, _)| k.as_str() == *first)?;
     below(child, rest)
+}
+
+/// Whether `value` holds no weight: rows (`state(...)`) and `None` alone,
+/// in structs, modules and lists. Any other leaf is taken for a weight.
+fn weightless(value: Value<'_>) -> bool {
+    if value.is_none() || value.get_type() == "state" {
+        return true;
+    }
+    if let Some(m) = crate::star::module::Module::from_value(value) {
+        return weightless(m.state);
+    }
+    if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        return s.iter().all(|(_, v)| weightless(v));
+    }
+    if let Some(l) = ListRef::from_value(value) {
+        return l.iter().all(weightless);
+    }
+    false
 }
 
 /// `value` with the value at `path` `None`: a struct, or a module's state,

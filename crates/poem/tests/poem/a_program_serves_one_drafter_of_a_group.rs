@@ -2,7 +2,8 @@
 //! drafters: a deployment serves the one it names, else the first its
 //! checkpoint holds; two parts of a group may be one field of the state, one
 //! of them without some of what the field holds (EAGLE, the MTP head but for
-//! its norm).
+//! its norm); a part holding no weight (drafting by itself, its rows alone)
+//! is held by every checkpoint.
 
 use std::collections::BTreeSet;
 
@@ -45,11 +46,17 @@ MODEL = model(
         head = linear(16, 64),
         mtp = struct(fc = linear(16, 16), norm = linear(16, 16)),
         dflash = struct(fc = linear(16, 16)),
+        draft = state([tokens, 16], dtype.bf16),
     ),
     forward,
     checkpoints = checkpoints,
-    parts = {"mtp": "mtp", "eagle": part("mtp", without = ["norm"]), "dflash": "dflash"},
-    exclusive = [["mtp", "eagle", "dflash"]],
+    parts = {
+        "self": "draft",
+        "mtp": "mtp",
+        "eagle": part("mtp", without = ["norm"]),
+        "dflash": "dflash",
+    },
+    exclusive = [["self", "mtp", "eagle", "dflash"]],
 )
 "#;
 
@@ -104,7 +111,7 @@ fn set(parts: &[&str]) -> BTreeSet<String> {
 #[test]
 fn a_part_sharing_a_field_is_served_without_what_it_lacks() {
     let p = program(ENTRY).unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(p.exclusive(), [vec!["mtp", "eagle", "dflash"]]);
+    assert_eq!(p.exclusive(), [vec!["self", "mtp", "eagle", "dflash"]]);
     let mtp = params(&p, &["mtp"]);
     assert!(
         mtp.contains(&"mtp.fc".to_string()) && mtp.contains(&"mtp.norm".to_string()),
@@ -138,12 +145,23 @@ fn two_parts_of_a_group_are_never_served_together() {
 
 #[test]
 fn a_checkpoint_serves_the_drafter_asked_for_else_the_first_it_holds() {
-    let dir = tempfile::tempdir().unwrap();
     let p = program(ENTRY).unwrap();
 
+    // Drafting by itself holds no weight: every checkpoint holds it, and,
+    // first of its group, a deployment naming no drafter serves it.
+    let dir = tempfile::tempdir().unwrap();
+    let text = checkpoint(dir.path(), &TEXT);
+    assert_eq!(p.live_parts(&text).unwrap(), set(&["self"]));
+    assert_eq!(p.serving_parts(&text, None, None).unwrap(), set(&["self"]));
+
+    let dir = tempfile::tempdir().unwrap();
     let mtp = checkpoint(dir.path(), &[&TEXT[..], &MTP[..]].concat());
-    assert_eq!(p.live_parts(&mtp).unwrap(), set(&["mtp"]));
-    assert_eq!(p.serving_parts(&mtp, None, None).unwrap(), set(&["mtp"]));
+    assert_eq!(p.live_parts(&mtp).unwrap(), set(&["self", "mtp"]));
+    assert_eq!(p.serving_parts(&mtp, None, None).unwrap(), set(&["self"]));
+    assert_eq!(
+        p.serving_parts(&mtp, None, Some("mtp")).unwrap(),
+        set(&["mtp"])
+    );
     let why = format!(
         "{}",
         p.serving_parts(&mtp, None, Some("eagle")).unwrap_err()
@@ -155,25 +173,26 @@ fn a_checkpoint_serves_the_drafter_asked_for_else_the_first_it_holds() {
     let dir = tempfile::tempdir().unwrap();
     let eagle = checkpoint(dir.path(), &[&TEXT[..], &EAGLE[..]].concat());
     assert_eq!(
-        p.serving_parts(&eagle, None, None).unwrap(),
+        p.serving_parts(&eagle, None, Some("eagle")).unwrap(),
         set(&["eagle"])
     );
     p.import(&eagle, Platform::Cuda, &serving(&["eagle"]))
         .unwrap_or_else(|e| panic!("{e:#}"));
 
-    // A checkpoint holding two: the first of the group, or the one asked.
+    // A checkpoint holding both heads: the first of the group, or the one
+    // asked; two of the group asked for are refused.
     let dir = tempfile::tempdir().unwrap();
     let both = checkpoint(dir.path(), &[&TEXT[..], &MTP[..], &EAGLE[..]].concat());
-    assert_eq!(p.live_parts(&both).unwrap(), set(&["mtp", "eagle"]));
-    assert_eq!(p.serving_parts(&both, None, None).unwrap(), set(&["mtp"]));
+    assert_eq!(p.live_parts(&both).unwrap(), set(&["self", "mtp", "eagle"]));
+    assert_eq!(p.serving_parts(&both, None, None).unwrap(), set(&["self"]));
     assert_eq!(
         p.serving_parts(&both, None, Some("eagle")).unwrap(),
         set(&["eagle"])
     );
+    let asked = ["mtp".to_string(), "eagle".to_string()];
     let why = format!(
         "{}",
-        p.serving_parts(&both, Some(&["mtp".to_string(), "eagle".to_string()]), None)
-            .unwrap_err()
+        p.serving_parts(&both, Some(&asked), None).unwrap_err()
     );
     assert!(why.contains("served one at most"), "{why}");
     let why = format!(
@@ -193,8 +212,8 @@ fn a_group_and_a_shared_field_are_declared_as_they_must_be() {
     };
     // A field two parts share, outside one group.
     refused(
-        "exclusive = [[\"mtp\", \"eagle\", \"dflash\"]]",
-        "exclusive = [[\"mtp\", \"dflash\"]]",
+        "exclusive = [[\"self\", \"mtp\", \"eagle\", \"dflash\"]]",
+        "exclusive = [[\"self\", \"mtp\", \"dflash\"]]",
         "the parts `eagle` and `mtp` are both the field `mtp`",
     );
     // A path it is without, below its field.
@@ -205,14 +224,14 @@ fn a_group_and_a_shared_field_are_declared_as_they_must_be() {
     );
     // A group's parts, declared.
     refused(
-        "[[\"mtp\", \"eagle\", \"dflash\"]]",
-        "[[\"mtp\", \"eagle\", \"dflash\", \"medusa\"]]",
+        "[[\"self\", \"mtp\", \"eagle\", \"dflash\"]]",
+        "[[\"self\", \"mtp\", \"eagle\", \"dflash\", \"medusa\"]]",
         "`medusa` is no part `parts` names",
     );
     // A part in one group at most.
     refused(
-        "[[\"mtp\", \"eagle\", \"dflash\"]]",
-        "[[\"mtp\", \"eagle\", \"dflash\"], [\"dflash\", \"mtp\"]]",
+        "[[\"self\", \"mtp\", \"eagle\", \"dflash\"]]",
+        "[[\"self\", \"mtp\", \"eagle\", \"dflash\"], [\"dflash\", \"mtp\"]]",
         "in one group at most",
     );
 }
