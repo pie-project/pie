@@ -335,3 +335,10 @@ that behavior.
   investigation (RTX PRO 4500 peer).
 - **Remaining driver order:** raw, prefill, llama, gemma, harmony, glm, kimi, minimax,
   discrete, qwen3_asr, qwen3_tts. embed waits for pooling in `.poem`.
+- **Activation-quant groups sit on leaf declarations**, as `linear(…, group = "proj")` and
+  `moe(…, group = "experts")`, because activation quantization changes the trace and
+  `read_*` does not run at trace time. Knob `act` defaults to empty. An undeclared group is a
+  boot error.
+- **Stored-dtype inference is W6 step 6**, after dflash, and must land before SPECS removal.
+  Once schemas are gone, the stored dtype can only come from the checkpoint: readers take
+  "as stored" and the codec decides. Until then the gate passes the old per-leaf dtypes.
