@@ -342,6 +342,12 @@ that behavior.
 - **Stored-dtype inference is W6 step 6**, after dflash, and must land before SPECS removal.
   Once schemas are gone, the stored dtype can only come from the checkpoint: readers take
   "as stored" and the codec decides. Until then the gate passes the old per-leaf dtypes.
+- **Root cause found** for the two bugs below. `fused.modulate` and gated `fused.residual_add`
+  bind their per-lane table with `IN(offset = not has_lanes)`, so a lane window with
+  lane_offset ≠ 0 reads one past the last written lane. That gives garbage adaLN scale/shift,
+  which explains both the noise and the cold-start drift. Fix: `IN_WIDE` in the five backends'
+  `elemwise.poem`, with an audit of other packs and a regression test. With the fix, FLUX
+  makes clean, on-prompt images and repeated runs are bit-identical.
 - **Bug: stale activation read (CUDA, FLUX.2-klein denoise).** The first denoise fire reads
   activation-arena bytes that fire did not write. Its output depends on the previous
   launch's contents, which explains the "cold start" drift. Zeroing the carve span before each
