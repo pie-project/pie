@@ -115,3 +115,4 @@ mod windowed_layers_pack_as_ring_and_buffer;
 mod the_flux_family_serves_every_older_deployment;
 mod the_kandinsky_sr_family_serves_every_older_deployment;
 mod the_sd35_family_serves_every_older_deployment;
+mod the_sd15_family_serves_every_older_deployment;

@@ -866,6 +866,144 @@ fn single_proj_out(
     }
 }
 
+/// A Stable Diffusion UNet's weight at its release's shape: each
+/// convolution's `[out, in, k, k]` (`conv_shortcut`'s, and SD 1.5's
+/// `proj_in`/`proj_out`, 1 wide; `convs` 3 wide), any other as it is.
+fn unet_natural(name: &str, at: &[u64], pointwise_proj: bool) -> Vec<u64> {
+    let Some(stem) = name
+        .strip_prefix("unet.")
+        .and_then(|n| n.strip_suffix(".weight"))
+    else {
+        return at.to_vec();
+    };
+    let leaf = stem.rsplit('.').next().unwrap_or(stem);
+    let k = match leaf {
+        "conv_in" | "conv_out" | "conv1" | "conv2" | "conv" => 3,
+        "conv_shortcut" => 1,
+        "proj_in" | "proj_out" if pointwise_proj => 1,
+        _ => return at.to_vec(),
+    };
+    assert_eq!(at.len(), 2, "`{name}` {at:?} is no flattened kernel");
+    [at[0], at[1] / (k * k), k, k].to_vec()
+}
+
+/// An SD 1.5 (or, `xl`, SDXL) diffusers pipeline (`unet.`, CLIP under `te.`
+/// (`te1.` and `te2.`), `vae.`) of the deployment `deployment`'s widths.
+pub fn unet_release(deployment: &str, xl: bool) -> Tensors {
+    let params = params_of(deployment);
+    let mut exact: Vec<(String, String)> =
+        vec![("te2.text_proj".into(), "te2.text_projection.weight".into())];
+    let mut stems: Vec<(String, String)> = [
+        ("unet.time_embed.linear_1", "unet.time_embedding.linear_1"),
+        ("unet.time_embed.linear_2", "unet.time_embedding.linear_2"),
+        ("unet.add_embed.linear_1", "unet.add_embedding.linear_1"),
+        ("unet.add_embed.linear_2", "unet.add_embedding.linear_2"),
+        ("unet.conv_in", "unet.conv_in"),
+        ("unet.conv_out", "unet.conv_out"),
+        ("unet.conv_norm_out", "unet.conv_norm_out"),
+        (
+            "unet.down_conv.{}",
+            "unet.down_blocks.{}.downsamplers.0.conv",
+        ),
+        ("unet.up_conv.{}", "unet.up_blocks.{}.upsamplers.0.conv"),
+        ("vae.quant_conv", "vae.quant_conv"),
+        ("vae.post_quant_conv", "vae.post_quant_conv"),
+    ]
+    .iter()
+    .chain(VAE_KL)
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    let resnet = |a: &str, b: &str, stems: &mut Vec<(String, String)>| {
+        for (x, y) in [
+            ("norm1", "norm1"),
+            ("conv1", "conv1"),
+            ("time_proj", "time_emb_proj"),
+            ("norm2", "norm2"),
+            ("conv2", "conv2"),
+            ("shortcut", "conv_shortcut"),
+        ] {
+            stems.push((format!("{a}.{x}"), format!("{b}.{y}")));
+        }
+    };
+    let attention =
+        |a: &str, b: &str, stems: &mut Vec<(String, String)>, exact: &mut Vec<(String, String)>| {
+            for x in ["norm", "proj_in", "proj_out"] {
+                stems.push((format!("{a}.{x}"), format!("{b}.{x}")));
+            }
+            let (a, b) = (
+                format!("{a}.blocks.{{}}"),
+                format!("{b}.transformer_blocks.{{}}"),
+            );
+            for (x, y) in [
+                ("norm1", "norm1"),
+                ("norm2", "norm2"),
+                ("norm3", "norm3"),
+                ("attn1_out", "attn1.to_out.0"),
+                ("attn2_out", "attn2.to_out.0"),
+                ("ff_in", "ff.net.0.proj"),
+                ("ff_out", "ff.net.2"),
+            ] {
+                stems.push((format!("{a}.{x}"), format!("{b}.{y}")));
+            }
+            for n in ["1", "2"] {
+                for leg in ["q", "k", "v"] {
+                    exact.push((
+                        format!("{a}.attn{n}_{leg}"),
+                        format!("{b}.attn{n}.to_{leg}.weight"),
+                    ));
+                }
+            }
+        };
+    for (side, blocks) in [("down", "down_blocks"), ("up", "up_blocks")] {
+        resnet(
+            &format!("unet.{side}_res.{{}}.{{}}"),
+            &format!("unet.{blocks}.{{}}.resnets.{{}}"),
+            &mut stems,
+        );
+        attention(
+            &format!("unet.{side}_attn.{{}}.{{}}"),
+            &format!("unet.{blocks}.{{}}.attentions.{{}}"),
+            &mut stems,
+            &mut exact,
+        );
+    }
+    resnet("unet.mid_res0", "unet.mid_block.resnets.0", &mut stems);
+    resnet("unet.mid_res1", "unet.mid_block.resnets.1", &mut stems);
+    attention(
+        "unet.mid_attn",
+        "unet.mid_block.attentions.0",
+        &mut stems,
+        &mut exact,
+    );
+    if xl {
+        stems.extend(clip_stems("te1", "te.text_model."));
+        stems.extend(clip_stems("te2", "te2.text_model."));
+    } else {
+        stems.extend(clip_stems("te", "te.text_model."));
+    }
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = kernels(by_names(&exact_b, &stems_b), 2);
+    let quant_rows = 2 * shape(&params, "vae.quant_conv.w")[0];
+    release(&params, |p, path, at| {
+        let named = match path {
+            "vae.quant_conv.w" => vec![(
+                "vae.quant_conv.weight".to_string(),
+                vec![quant_rows, at[1], 1, 1],
+            )],
+            "vae.quant_conv.bias" => vec![("vae.quant_conv.bias".to_string(), vec![quant_rows])],
+            _ => plain(p, path, at),
+        };
+        named
+            .into_iter()
+            .map(|(name, at)| {
+                let at = unet_natural(&name, &at, !xl);
+                (name, at)
+            })
+            .collect()
+    })
+}
+
 /// What a family's minimum faults (the playbook's §8) are set against.
 pub struct Faults {
     /// A deployment storing bf16 alone and the entry serving it, whose
