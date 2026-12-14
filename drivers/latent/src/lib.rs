@@ -105,14 +105,12 @@ fn encode(
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
     let req = images::parse(&envelope.body).map_err(emit_error)?;
-    let (pngs, trace) = generate(&req)
-        .await
-        .map_err(|e| {
-            if is_emitted(&e) {
-                return e;
-            }
-            emit_error(ApiError::new(500, serde_json::json!({"error": {"message": e, "type": "server_error", "param": null, "code": null}})))
-        })?;
+    let (pngs, trace) = generate(&req).await.map_err(|e| {
+        if is_emitted(&e) {
+            return e;
+        }
+        emit_error(ApiError::openai_server(e))
+    })?;
     let trace = trace
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
