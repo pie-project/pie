@@ -56,6 +56,7 @@ mod every_catalog_row_bakes;
 mod every_deployment_packs_into_chunks;
 mod every_deployment_resolves_its_request_classes;
 mod every_deployment_ships_whole;
+mod every_encoder_family_serves_its_older_deployments;
 mod every_fused_trace_keeps_its_order;
 mod every_model_is_spoken_through_a_format_the_runtime_ships;
 mod every_models_lib_helper_anchors_to_its_cover;

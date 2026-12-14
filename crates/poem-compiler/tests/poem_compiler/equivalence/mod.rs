@@ -25,6 +25,7 @@ pub mod altered;
 pub mod deepseek4;
 pub mod encoders;
 pub mod qwen;
+pub mod vision_encoders;
 
 /// What the gate found alike: the lanes it compared, whether it read a
 /// checkpoint's contract, and the parts whose media it compared.
