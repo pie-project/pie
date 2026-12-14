@@ -317,6 +317,10 @@ jobs:
         working-directory: packages/javascript
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
+          # Chromium's dependencies come from Ubuntu.
+          if [[ -f /etc/apt/sources.list.d/microsoft-prod.list ]]; then
+            sudo mv /etc/apt/sources.list.d/microsoft-prod.list "$RUNNER_TEMP/"
+          fi
           npx --prefix tests/browser/tools playwright install --with-deps chromium
       - name: wasm32 lint
         run: ./scripts/browser-check.sh
