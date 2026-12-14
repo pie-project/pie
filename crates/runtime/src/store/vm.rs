@@ -227,6 +227,7 @@ fn split_independent_reclaim(ops: Vec<ShardMutation>) -> (Vec<ShardMutation>, Ve
 /// with `Engine::vm_memory()`.
 pub struct VmTracker {
     room_signal: OnceLock<super::slots::RoomSignal>,
+    pub(super) device_pool: OnceLock<std::sync::Weak<Mutex<super::shared::SharedPool>>>,
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
     max_fire_tokens: AtomicU32,
@@ -265,6 +266,7 @@ impl VmTracker {
     pub fn new(initial_max_fire_tokens: u32) -> Self {
         Self {
             room_signal: OnceLock::new(),
+            device_pool: OnceLock::new(),
             has_pending: AtomicBool::new(false),
             has_idle_unpinned: AtomicBool::new(false),
             max_fire_tokens: AtomicU32::new(initial_max_fire_tokens.max(1)),
@@ -595,9 +597,12 @@ impl VmTracker {
     }
 
     pub fn on_capacity(&self, update: CapacityUpdate) {
+        let pool = self.device_pool.get().and_then(std::sync::Weak::upgrade);
+        let budget = pool.as_ref().map(|pool| pool.lock().unwrap());
         let previous = self
             .target_capacity_pages
             .swap(update.target_capacity_pages, Ordering::AcqRel);
+        drop(budget);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
         if update.max_fire_tokens > 0 {

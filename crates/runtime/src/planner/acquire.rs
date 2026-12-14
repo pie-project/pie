@@ -67,25 +67,16 @@ impl ResidencyPlanner {
             && self.nonresident.load(Ordering::Acquire) == 0;
         if uncontended {
             self.take_idle_room(demand.kv_pages);
-            // The room read, the growth held back and the grant taken as one
-            // step: a burst of prompts read apart from their grants would each
-            // see the room the others are about to take, and seat lanes their
-            // first page boundary finds short.
             let _seating = self.seating.lock();
-            if !demand.rs.is_zero() {
-                let (_, rs_total) = self.port.rs_stats();
-                let reserve =
+            let grant = if demand.rs.is_zero() {
+                self.try_reserve(demand)
+            } else {
+                let (_, total) = self.port.rs_stats();
+                let keep =
                     self.lock_inner()
-                        .seating_reserve(pid, self.rs_growth(), demand.rs, rs_total);
-                if self
-                    .port
-                    .state_shortage(demand.rs.add(reserve), demand.kv_pages)
-                    .is_some()
-                {
-                    return None;
-                }
-            }
-            let grant = self.try_reserve(demand)?;
+                        .seating_reserve(pid, self.rs_growth(), demand.rs, total);
+                self.reserve(demand, keep).ok()
+            }?;
             if let Some(proc) = self.lock_inner().procs.get_mut(&pid) {
                 proc.seated = true;
             }

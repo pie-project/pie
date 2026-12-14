@@ -327,6 +327,18 @@ impl AllocationGrant {
         }
     }
 
+    pub(super) fn include_gathered(&mut self, mut kv: DevicePageReservation) {
+        kv.absorb(std::mem::take(&mut self.kv));
+        self.kv = kv;
+    }
+
+    pub(super) fn into_parts(mut self) -> (DevicePageReservation, RsSlotReservation) {
+        (
+            std::mem::take(&mut self.kv),
+            std::mem::replace(&mut self.rs, RsSlotReservation::empty()),
+        )
+    }
+
     pub fn remaining_kv(&self) -> usize {
         self.kv.len()
     }

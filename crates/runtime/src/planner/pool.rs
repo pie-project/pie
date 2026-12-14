@@ -1,8 +1,9 @@
 use super::ProcessId;
 use std::collections::HashSet;
 
-use crate::store::rs::RsUnits;
-use crate::store::shared::StateShortage;
+use crate::store::kv::page_table::PhysicalKvPageId;
+use crate::store::rs::{RsGrant, RsUnits};
+use crate::store::shared::{ReserveShortage, StateShortage};
 
 /// The device's chunks by slot shape, each free and in all. In the
 /// degenerate mode a chunk is one slot of a pinned shape: a kv page (the list
@@ -1152,6 +1153,13 @@ pub trait PoolPort: Send + Sync + 'static {
     /// activation and the reserved chunks hold, and what is left for kv and
     /// state. `None` where the kv pages are a pool of their own.
     fn room(&self) -> Option<crate::store::shared::PoolRoom> {
+        None
+    }
+    fn reserve_shared(
+        &self,
+        _need: super::Demand,
+        _keep: RsUnits,
+    ) -> Option<Result<(Vec<PhysicalKvPageId>, RsGrant), ReserveShortage>> {
         None
     }
     fn reserve_device(
@@ -2313,6 +2321,36 @@ impl PoolPort for RegistryPool {
 
     fn locus(&self) -> (usize, usize) {
         (self.model, self.engine)
+    }
+
+    fn reserve_shared(
+        &self,
+        need: super::Demand,
+        keep: RsUnits,
+    ) -> Option<Result<(Vec<PhysicalKvPageId>, RsGrant), ReserveShortage>> {
+        let shared = self.shared_state_pool()?;
+        let taken = shared.lock().unwrap().reserve(need, keep);
+        // The credits are already owned. Mint IDs without holding both
+        // stores' locks: the RS store can take the KV lock for disk slots.
+        Some(taken.map(|[kv, records, pages, windows]| {
+            let kv = if kv.is_empty() {
+                Vec::new()
+            } else {
+                self.with_kv_tagged("planner-reserve", |store| {
+                    store.clear_short();
+                    store.adopt_reserved(kv)
+                })
+            };
+            let rs = if need.rs.is_zero() {
+                RsGrant::default()
+            } else {
+                self.with_rs(|store| {
+                    store.note_short_shared(RsUnits::default());
+                    store.adopt_reserved(records, pages, windows)
+                })
+            };
+            (kv, rs)
+        }))
     }
 
     fn reserve_device(

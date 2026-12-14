@@ -1,4 +1,5 @@
-use super::SharedPool;
+use super::{ShapeId, SharedPool};
+use crate::planner::Demand;
 use crate::store::rs::RsUnits;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -7,7 +8,63 @@ pub struct StateShortage {
     pub chunks: u32,
 }
 
+pub enum ReserveShortage {
+    Kv,
+    State(StateShortage),
+}
+
 impl SharedPool {
+    pub(crate) fn reserve(
+        &mut self,
+        demand: Demand,
+        keep: RsUnits,
+    ) -> Result<[Vec<u32>; 4], ReserveShortage> {
+        let kv = self.list.map(|list| list.pool);
+        if u64::from(demand.kv_pages) > kv.map_or(0, |shape| self.available_refs(shape)) {
+            return Err(ReserveShortage::Kv);
+        }
+        if let Some(short) = self.state_shortage(demand.rs.add(keep), demand.kv_pages) {
+            return Err(ReserveShortage::State(short));
+        }
+        let rs = demand.rs;
+        let list = self.buffer_list().map(|list| list.pool);
+        let windows = self.rs_list.and(self.window_buffer).map(|list| list.pool);
+        let mut take = |shape: Option<ShapeId>, count| {
+            shape.filter(|_| count > 0).map_or_else(Vec::new, |shape| {
+                self.take_fitting_refs(shape, u64::from(count))
+                    .expect("slots fit")
+            })
+        };
+        let pages = take(list, rs.pages.saturating_sub(rs.wbuf));
+        let windows = take(windows, rs.wbuf);
+        let kv = take(kv, demand.kv_pages);
+        let records = self.take_fitting_records(rs.slots as usize);
+        Ok([kv, records, pages, windows])
+    }
+
+    pub(in crate::store) fn available_refs(&self, shape: ShapeId) -> u64 {
+        let target = self.vm_target();
+        if target > 0 {
+            if self.list.is_some_and(|list| list.pool == shape) {
+                return self
+                    .pool
+                    .available(shape)
+                    .min(self.vm_kv_available_pages(shape, target) as u64);
+            }
+            if self.rs_list.is_some_and(|list| list.pool == shape)
+                || self.window_buffer.is_some_and(|list| list.pool == shape)
+            {
+                return self.pool.partial_free(shape)
+                    + u64::from(self.shape_slots_fitting(shape, self.state_room()));
+            }
+        }
+        self.pool.available(shape)
+    }
+
+    fn vm_target(&self) -> u32 {
+        self.vm_tracker().map_or(0, |vm| vm.target_capacity_pages())
+    }
+
     /// State missing beside the KV pages that have yet to be gathered.
     pub(crate) fn state_shortage(&self, need: RsUnits, kv: u32) -> Option<StateShortage> {
         if need.is_zero() {
@@ -37,8 +94,8 @@ impl SharedPool {
         })
     }
 
-    pub(in crate::store) fn state_room(&self) -> u32 {
-        let target = self.vm.upgrade().map_or(0, |vm| vm.target_capacity_pages());
+    pub(super) fn state_room(&self) -> u32 {
+        let target = self.vm_target();
         let free = self.pool.free_chunks();
         if target == 0 {
             free

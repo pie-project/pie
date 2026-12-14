@@ -4245,6 +4245,10 @@ impl KvStore {
         self.pool.try_alloc_n(count)
     }
 
+    pub(crate) fn adopt_reserved(&mut self, credits: Vec<u32>) -> Vec<PhysicalKvPageId> {
+        self.pool.adopt_credits(credits)
+    }
+
     pub fn release_device_reservation(&mut self, pages: Vec<PhysicalKvPageId>) {
         self.pool.release_reserved(pages);
     }

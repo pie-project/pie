@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 use crate::store::rs::RsUnits;
+use crate::store::shared::{ReserveShortage, StateShortage};
 
 use super::departure::Departure;
 use super::grant::{
@@ -2600,14 +2601,43 @@ impl ResidencyPlanner {
     }
 
     pub(super) fn try_reserve(&self, demand: Demand) -> Option<AllocationGrant> {
+        self.reserve(demand, RsUnits::default()).ok()
+    }
+
+    pub(super) fn reserve(
+        &self,
+        demand: Demand,
+        keep: RsUnits,
+    ) -> Result<AllocationGrant, ReserveShortage> {
+        if let Some(taken) = self.port.reserve_shared(demand, keep) {
+            let (kv, rs) = taken?;
+            return Ok(AllocationGrant::new(
+                DevicePageReservation::new(kv, self.port.clone(), self.returns.clone()),
+                RsSlotReservation::new(rs, self.port.clone(), self.returns.clone()),
+            ));
+        }
+        if let Some(short) = self
+            .port
+            .state_shortage(demand.rs.add(keep), demand.kv_pages)
+        {
+            return Err(ReserveShortage::State(short));
+        }
         let kv = if demand.kv_pages > 0 {
-            let pages = self.port.reserve_device(demand.kv_pages)?;
+            let pages = self
+                .port
+                .reserve_device(demand.kv_pages)
+                .ok_or(ReserveShortage::Kv)?;
             DevicePageReservation::new(pages, self.port.clone(), self.returns.clone())
         } else {
             DevicePageReservation::empty()
         };
-        let rs = self.reserve_rs_slots(demand.rs)?;
-        Some(AllocationGrant::new(kv, rs))
+        let rs = self
+            .reserve_rs_slots(demand.rs)
+            .ok_or(ReserveShortage::State(StateShortage {
+                units: demand.rs,
+                chunks: 0,
+            }))?;
+        Ok(AllocationGrant::new(kv, rs))
     }
 
     pub(super) fn reserve_rs_slots(&self, need: RsUnits) -> Option<RsSlotReservation> {
