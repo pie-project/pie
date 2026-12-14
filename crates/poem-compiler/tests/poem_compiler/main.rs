@@ -93,6 +93,7 @@ mod the_minimax_h3_rows_bake;
 mod the_modernbert_family_serves_every_older_deployment;
 mod the_muse_spark_rows_bake;
 mod the_nomic_embed_family_serves_every_older_deployment;
+mod the_phi_families_serve_every_older_deployment;
 mod the_qwen25_family_serves_every_older_deployment;
 mod the_qwen35_family_serves_every_older_deployment;
 mod the_qwen36_bonsai_family_serves_every_older_deployment;

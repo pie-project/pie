@@ -26,6 +26,7 @@ pub mod closure;
 pub mod deepseek4;
 pub mod encoders;
 pub mod llama;
+pub mod phi;
 pub mod qwen;
 
 /// What the gate found alike: the lanes it compared, whether it read a
