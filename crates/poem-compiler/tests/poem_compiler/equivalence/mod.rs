@@ -22,6 +22,7 @@ use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
 pub mod altered;
+pub mod deepseek3;
 pub mod deepseek4;
 pub mod encoders;
 pub mod glm4;
