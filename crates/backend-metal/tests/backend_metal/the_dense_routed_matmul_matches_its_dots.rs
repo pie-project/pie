@@ -252,8 +252,8 @@ moe.tile_rows = [{ value = 16 }]
                 for col in 0..n {
                     let (mut want, mut absolute) = (0.0f64, 0.0f64);
                     for at in 0..k {
-                        let product = f64::from(activation(token, at))
-                            * f64::from(weight(expert, col, at));
+                        let product =
+                            f64::from(activation(token, at)) * f64::from(weight(expert, col, at));
                         want += product;
                         absolute += product.abs();
                     }

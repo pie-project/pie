@@ -1202,6 +1202,18 @@ impl<'c> Run<'c> {
         })
     }
 
+    /// Whether the activation of `packed` into `hidden` is a routed chain's
+    /// step, which only [`Run::chain_swiglu`] or [`Run::tiles_swiglu`] runs: a
+    /// sorted chain's gate-up left `packed` unwritten (its rows lie sorted in
+    /// the routed scratch), a register chain's gate-up landed `hidden` already.
+    pub(crate) fn glu_in_chain(&self, packed: ValueId, hidden: ValueId) -> bool {
+        self.chain.get().is_some_and(|chain| {
+            chain.step == ChainStep::GateUp && chain.packed == packed && chain.hidden == hidden
+        }) || self.tiles.get().is_some_and(|tiled| {
+            tiled.step == TiledStep::GateUp && tiled.packed == packed && tiled.hidden == hidden
+        })
+    }
+
     /// The sorted gate-up rows, where their swiglu lands and which rows are
     /// padding, when `packed` is the chain's gate-up output.
     pub(crate) fn chain_swiglu(
