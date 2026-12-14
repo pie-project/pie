@@ -227,3 +227,8 @@ Pre-existing failure on main, not caused by the redesign:
   compat still differs from itself between runs on some greedy and long sampled cases. A
   split-k/atomic reduction is suspected but unconfirmed. `compare.py` records twice, reports
   cases where compat differs from itself as unstable, and compares only stable cases.
+- **`step::dflash` is device-unverified.** It is a 1:1 port of compat's `speculative.rs` and
+  still needs a byte-identity and tokens/s check on a block-drafter deployment. The smallest
+  Qwen3.5 dflash spec is `qwen35-d9b`.
+- **Driver performance (open).** One single-launch bench measured chatml at about 9% under compat
+  (316 vs 347 tok/s). Run-to-run noise is about ±7%. An interleaved A/B bench is pending.
