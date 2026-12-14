@@ -22,7 +22,9 @@ fn as_seen(v: f32) -> f64 {
 }
 
 fn to_f32(p: [u8; 2]) -> f64 {
-    f64::from(f32::from_bits((u32::from(p[1]) << 24) | (u32::from(p[0]) << 16)))
+    f64::from(f32::from_bits(
+        (u32::from(p[1]) << 24) | (u32::from(p[0]) << 16),
+    ))
 }
 
 /// One row's codes LSB-first, `bits` bits each: the affine banks' layout.
@@ -181,7 +183,13 @@ fn the_split_qmv_answers_the_reference() {
     let mut checked = 0usize;
     for bits in [2usize, 4, 8] {
         for gs in [32usize, 64, 128] {
-            for (n, k) in [(1, gs), (7, 3 * gs), (250, 33 * gs), (256, 4096), (13, 8192)] {
+            for (n, k) in [
+                (1, gs),
+                (7, 3 * gs),
+                (250, 33 * gs),
+                (256, 4096),
+                (13, 8192),
+            ] {
                 let vecs = 3;
                 let c = case(vecs, n, k, bits, gs, (bits * 1000 + gs + n * 7 + k) as u64);
                 let b = bind(&device, &c, vecs, n);
@@ -203,7 +211,10 @@ fn the_split_qmv_answers_the_reference() {
                             form,
                         );
                         frame.commit().expect("commit");
-                        let got = b.handles.read(b.ids[4], (vecs * n * 2) as u64).expect("read");
+                        let got = b
+                            .handles
+                            .read(b.ids[4], (vecs * n * 2) as u64)
+                            .expect("read");
                         let got = got.as_chunks::<2>().0;
                         for i in 0..vecs * n {
                             let have = to_f32(got[i]);
@@ -218,10 +229,11 @@ fn the_split_qmv_answers_the_reference() {
                             }
                             let want = c.truth[i];
                             let err = (want - have).abs();
-                            let allowed =
-                                BF16_ULP * want.abs().max(have.abs()) + ACCUM * c.mass[i];
+                            let allowed = BF16_ULP * want.abs().max(have.abs()) + ACCUM * c.mass[i];
                             checked += 1;
-                            if !(err <= allowed) && failures.len() < 16 {
+                            let outside_tolerance =
+                                err.partial_cmp(&allowed).is_none_or(|order| order.is_gt());
+                            if outside_tolerance && failures.len() < 16 {
                                 failures.push(format!(
                                     "b{bits} g{gs} n{n} k{k} {form:?} v{v} at {i}: want {want:.6} \
                                      got {have:.6}"
@@ -250,7 +262,10 @@ fn qmv_split_timings() {
         return;
     };
     let pipelines = Pipelines::new();
-    let cores = std::env::var("QMV_CORES").ok().and_then(|c| c.parse().ok()).unwrap_or(40);
+    let cores = std::env::var("QMV_CORES")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(40);
     let shapes: &[(usize, usize)] = &[
         (256, 8192),
         (8192, 256),
@@ -286,7 +301,13 @@ fn qmv_split_timings() {
                     let frame = device.frame().expect("a frame");
                     let sink = Sink::new(&device, &frame, &pipelines, &b.handles);
                     for _ in 0..reps {
-                        fire(&sink, &b, (1, n as u32, k as u32), (bits as i32, gs as i32), form);
+                        fire(
+                            &sink,
+                            &b,
+                            (1, n as u32, k as u32),
+                            (bits as i32, gs as i32),
+                            form,
+                        );
                     }
                     best = best.min(frame.commit_timed().expect("commit") / f64::from(reps));
                 }

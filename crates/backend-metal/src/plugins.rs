@@ -2336,18 +2336,27 @@ mod tests {
             let pass = first_pass(&eval("linear.matmul", &c));
             match crate::kernels_metal::linear::qmv::qmv_split(rows, n, k, bits, 40) {
                 Some(split) => {
-                    assert_eq!(pass.entry, format!("affine_qmv_split_bfloat16_gs_64_b_{bits}"));
+                    assert_eq!(
+                        pass.entry,
+                        format!("affine_qmv_split_bfloat16_gs_64_b_{bits}")
+                    );
                     assert_eq!(pass.block, [32, split, 1], "{rows}x{n}x{k} b{bits}");
                     assert_eq!(pass.grid, [rows, n.div_ceil(4), 1]);
                 }
-                None => assert_eq!(pass.entry, format!("affine_qmv_fast_bfloat16_gs_64_b_{bits}")),
+                None => assert_eq!(
+                    pass.entry,
+                    format!("affine_qmv_fast_bfloat16_gs_64_b_{bits}")
+                ),
             }
         }
         assert_eq!(
             crate::kernels_metal::linear::qmv::qmv_split(1, 256, 8192, 4, 40),
             Some(8)
         );
-        assert_eq!(crate::kernels_metal::linear::qmv::qmv_split(1, 2048, 4096, 4, 40), None);
+        assert_eq!(
+            crate::kernels_metal::linear::qmv::qmv_split(1, 2048, 4096, 4, 40),
+            None
+        );
         c.tuning.remove("gpu_cores");
         set_slot(&mut c, "act", Dtype::Bf16, 1, 256);
         set_slot(&mut c, "y", Dtype::Bf16, 1, 512);

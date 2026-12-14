@@ -96,7 +96,10 @@ pub fn qmv_split_grid(op: &'static str, vecs: u32, cols: u32, split: u32) -> Res
         return Err(refuse(op, "the split vector kernel has nothing to land"));
     }
     if split == 0 || split > QMV_SPLIT_MAX {
-        return Err(refuse(op, format!("no threadgroup splits over {split} simdgroups")));
+        return Err(refuse(
+            op,
+            format!("no threadgroup splits over {split} simdgroups"),
+        ));
     }
     let x = vecs
         .checked_mul(32)
