@@ -740,7 +740,7 @@ impl<I: PoolId> ShapePool<I> {
             .map_or(raw, |target| raw.min(target))
     }
 
-    pub(crate) fn raw_capacity(&self) -> u32 {
+    fn raw_capacity(&self) -> u32 {
         match &self.slots {
             Backing::Own(_) => self.capacity,
             Backing::Shape(shared, shape) => shared
