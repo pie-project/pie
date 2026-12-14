@@ -423,7 +423,11 @@ that behavior.
     the `.poem` computes the sigmas in a small `schedule` lane (inputs: steps and packed image
     rows), and guests fire it through one `inferlet::latent` leaf. No WIT growth: §6.1 deletes
     the schedule functions from model.wit.
-  - **Text padding:** diffusers pads to 512 rows. Match whatever BFL's official code does.
+  - **Text padding (Phase 4):** BFL's official code pads the prompt to 512 with pad tokens
+    and masks them. pie will match once token ids are a real input-decl (Phase 4), with
+    `embeds: bool` removed. Then `exact(n)` on a token-id input means padding with
+    `role("pad")` plus a mask, and on an embedding input it means zero-fill (Wan). Accepted
+    then: v0 and image against BFL/diffusers at the bf16 floor.
   - **1024² default:** 4123 rows exceed max-pass-rows (4096) and return a 500. Fix: serve
     the default size, and refuse an oversized request with a 400 that names the limit.
 - **W8 progress:** 69 of 99 old qwen35 deployments pass the gate, and 64 also pass
