@@ -24,6 +24,7 @@ fn allocation(demand: Demand) -> WaitKind {
         outcome: None,
         yielded: false,
         rise: false,
+        snapshot: false,
     }
 }
 
@@ -4498,6 +4499,7 @@ async fn a_restore_head_whose_run_stands_is_sent_and_an_understated_one_once_roo
                         outcome: None,
                         yielded: false,
                         rise: false,
+                        snapshot: false,
                     },
                 );
             }

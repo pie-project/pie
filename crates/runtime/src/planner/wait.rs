@@ -22,6 +22,7 @@ pub(super) enum WaitKind {
         /// its pages are given back at once, so it holds nothing past its
         /// grant, and the requester's own pages it moves are no ask of its.
         rise: bool,
+        snapshot: bool,
     },
     Restore {
         demand: Demand,
@@ -103,6 +104,10 @@ pub(super) struct LongWait {
 pub(super) const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl Waiter {
+    pub(super) fn is_snapshot(&self) -> bool {
+        matches!(self.kind, WaitKind::Allocation { snapshot: true, .. })
+    }
+
     pub(super) fn is_unmet(&self) -> bool {
         match &self.kind {
             WaitKind::Allocation {
@@ -168,6 +173,7 @@ impl Waiter {
 
     pub(super) fn kind_name(&self) -> &'static str {
         match self.kind {
+            WaitKind::Allocation { snapshot: true, .. } => "snapshot load",
             WaitKind::Allocation { .. } => "allocation",
             WaitKind::Restore { .. } => "restore",
             WaitKind::BindRoom { rise: Some(_), .. } => "rise room",

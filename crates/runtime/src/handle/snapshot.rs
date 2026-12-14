@@ -25,13 +25,14 @@ use super::HandleError;
 use super::held::{Held, Parts};
 use crate::inferlet::ProcessId;
 use crate::inferlet::host::working_set::Cursor;
+use crate::planner::{self, Demand};
 use crate::scheduler::{self, TierKind, TierMove};
 use crate::store::kv::hash::Hash256;
 use crate::store::kv::page_table::{ExportedPage, ExportedSet, HostKvSlotId, KvPageBacking};
 use crate::store::kv::working_set::KvWorkingSet;
 use crate::store::registry as store_registry;
 use crate::store::rs::working_set::RsWorkingSet;
-use crate::store::rs::{RsExport, RsGeometry, RsSlotId};
+use crate::store::rs::{RsExport, RsGeometry, RsSlotId, RsUnits};
 
 pub(crate) mod maintenance;
 
@@ -1364,19 +1365,39 @@ async fn load_on_shards(
         .ok_or_else(|| HandleError::invalid("its shards' digests are not digests"))?;
     let count = manifest.pages.len();
     let geom = manifest.state.as_ref().map(state_geometry).transpose()?;
-    let pages = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.reserve_device_pages(count)
-    })
-    .ok_or_else(|| HandleError::quota(format!("the device has no room for {count} kv pages")))?;
+    let rs = manifest
+        .state
+        .as_ref()
+        .map_or(RsUnits::default(), |saved| RsUnits {
+            slots: u32::from(saved.folded),
+            pages: saved
+                .buffer
+                .iter()
+                .chain(&saved.window_buffer)
+                .filter(|&&page| page)
+                .count() as u32,
+            wbuf: saved.window_buffer.iter().filter(|&&page| page).count() as u32,
+        });
+    let kv_pages =
+        u32::try_from(count).map_err(|_| HandleError::invalid("too many snapshot pages"))?;
+    let planner = planner::planner_for(0, engine)
+        .ok_or_else(|| HandleError::invalid("no device planner for the snapshot"))?;
+    let mut grant = planner
+        .acquire_snapshot(holder, Demand { kv_pages, rs })
+        .await
+        .ok_or_else(|| {
+            HandleError::quota(format!(
+                "the device has no room for {count} kv pages and recurrent state ({rs})"
+            ))
+        })?;
     let give_pages = |pages: Vec<_>| {
         store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
             kv.release_device_reservation(pages)
         });
     };
     let Some(lids) =
-        store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(&pages))
+        store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(grant.lend_kv()))
     else {
-        give_pages(pages);
         return Err(HandleError::invalid(
             "a snapshot its shards keep, loaded where the shards do not keep memory",
         ));
@@ -1384,37 +1405,21 @@ async fn load_on_shards(
     let mut units = vec![(::engine::wire::PageKind::Kv, lids)];
     let state = match &manifest.state {
         Some(saved) => {
-            let need = crate::store::rs::RsUnits {
-                slots: u32::from(saved.folded),
-                pages: (saved.buffer.iter().chain(&saved.window_buffer))
-                    .filter(|&&page| page)
-                    .count() as u32,
-                wbuf: saved.window_buffer.iter().filter(|&&page| page).count() as u32,
-            };
-            let mut store = stores.rs.lock().unwrap();
-            let Some(grant) = store.reserve(need) else {
-                drop(store);
-                give_pages(pages);
-                return Err(HandleError::quota(format!(
-                    "the device has no room for this recurrent state ({need})"
-                )));
-            };
-            let set = state_set(saved, &grant);
+            let store = stores.rs.lock().unwrap();
+            let set = state_set(saved, grant.lend_rs());
             match store.vm_units(&set) {
                 Some(more) => units.extend(more),
                 None => {
-                    store.release_reservation(grant);
-                    drop(store);
-                    give_pages(pages);
                     return Err(HandleError::invalid(
                         "a recurrent state the shards do not name",
                     ));
                 }
             }
-            Some((grant, set))
+            Some((std::mem::take(grant.lend_rs()), set))
         }
         None => None,
     };
+    let pages = std::mem::take(grant.lend_kv());
     let shards = space(&tenant_dir(&store()?.0, tenant));
     let (d, n) = (dir.to_path_buf(), count);
     let hashes = blocking(move || {
