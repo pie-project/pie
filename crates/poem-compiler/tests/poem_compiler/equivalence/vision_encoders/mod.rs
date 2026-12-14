@@ -7,6 +7,7 @@ use std::path::Path;
 
 use super::{Held, sparse_safetensors};
 
+pub mod chronos;
 pub mod clip;
 pub mod convnext;
 pub mod depth_anything2;
