@@ -154,7 +154,7 @@ fn held(pool: &Shared) -> u64 {
 /// is bound with and rebound to.
 #[derive(Default)]
 pub(crate) struct FakeEngine {
-    pub(crate) close_only: Option<(ChannelId, Arc<AtomicBool>)>,
+    pub(crate) close_refuses_all_but: Option<(ChannelId, Arc<AtomicBool>)>,
     next: u64,
     pub(crate) bindings: Vec<InstanceBinding>,
     registrations: Vec<ChannelRegistration>,
@@ -409,7 +409,7 @@ impl ::engine::Channels for FakeEngine {
     }
 
     fn close(&mut self, id: ChannelId) -> ::engine::Result<()> {
-        if let Some((device, released)) = &self.close_only {
+        if let Some((device, released)) = &self.close_refuses_all_but {
             if id != *device {
                 return Err(::engine::Error::unsupported(self.kind(), "close_channel"));
             }
