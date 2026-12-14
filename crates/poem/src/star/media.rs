@@ -72,6 +72,12 @@ pub enum Resize {
         min_pixels: u64,
         max_pixels: u64,
     },
+    /// The aspect kept, scaled to fill `max_pixels`, each side then cut down
+    /// to a multiple of `factor`; a side cut to nothing is one `factor`, the
+    /// other its multiple of the aspect, at most `max_pixels / factor²`
+    /// factors long (Gemma 4's processor's budgeted resize, `factor` its
+    /// pooled block's side and `max_pixels` its soft-token budget's pixels).
+    Budget { factor: u32, max_pixels: u64 },
     /// Stretched to exactly `height` by `width`, aspect not kept: the
     /// processors that read one fixed square (SigLIP, DaViT, SAM). An empty
     /// still is refused.
@@ -92,6 +98,7 @@ impl Resize {
                 min_pixels,
                 max_pixels,
             } => smart(h, w, factor, min_pixels, max_pixels),
+            Resize::Budget { factor, max_pixels } => budget(h, w, factor, max_pixels),
             Resize::Fixed { height, width } => {
                 if h == 0 || w == 0 {
                     anyhow::bail!("a {h} x {w} image is empty");
@@ -145,6 +152,33 @@ fn smart(
     Ok((hb as u32, wb as u32))
 }
 
+fn budget(h: u32, w: u32, factor: u32, max_pixels: u64) -> anyhow::Result<(u32, u32)> {
+    if h == 0 || w == 0 {
+        anyhow::bail!("a {h} x {w} image is empty");
+    }
+    let f = u64::from(factor);
+    // As the processor computes it: the scale in floats, each side truncated
+    // to its factors.
+    let scale = (max_pixels as f64 / (f64::from(h) * f64::from(w))).sqrt();
+    let down = |ideal: f64| (ideal / f as f64).trunc() as u64 * f;
+    let (mut th, mut tw) = (down(scale * f64::from(h)), down(scale * f64::from(w)));
+    if th == 0 && tw == 0 {
+        anyhow::bail!("a {h} x {w} image resizes to 0 x 0");
+    }
+    let max_side = (max_pixels / (f * f)) * f;
+    let (h, w) = (u64::from(h), u64::from(w));
+    if th == 0 {
+        (th, tw) = (f, (w / h * f).min(max_side));
+    } else if tw == 0 {
+        (th, tw) = ((h / w * f).min(max_side), f);
+    }
+    if th * tw > max_pixels {
+        anyhow::bail!("resizing {h} x {w} to {th} x {tw} exceeds {max_pixels} pixels");
+    }
+    let side = |x: u64| u32::try_from(x).map_err(|_| anyhow::anyhow!("a side of {x} pixels"));
+    Ok((side(th)?, side(tw)?))
+}
+
 /// A media value as a file states it.
 #[derive(Debug, Clone, PartialEq, ProvidesStaticType, NoSerialize, Allocative)]
 pub(crate) struct MediaValue(#[allocative(skip)] pub(crate) Media);
@@ -176,6 +210,9 @@ impl fmt::Display for ResizeValue {
                 min_pixels,
                 max_pixels,
             } => write!(f, "resize.smart({factor}, {min_pixels}, {max_pixels})"),
+            Resize::Budget { factor, max_pixels } => {
+                write!(f, "resize.budget({factor}, {max_pixels})")
+            }
             Resize::Fixed { height, width } => write!(f, "resize.fixed({height}, {width})"),
             Resize::Fit { longest, step } => write!(f, "resize.fit({longest}, {step})"),
         }
@@ -242,6 +279,22 @@ fn resize_namespace(builder: &mut GlobalsBuilder) {
         }))
     }
 
+    /// The aspect kept, scaled to fill `max_pixels`, each side cut down to a
+    /// multiple of `factor` (a side cut to nothing one `factor`, the other
+    /// its multiple of the aspect, capped); refused where nothing is left or
+    /// the frame exceeds `max_pixels`.
+    fn budget(
+        #[starlark(require = named)] factor: u32,
+        #[starlark(require = named)] max_pixels: u64,
+    ) -> anyhow::Result<ResizeValue> {
+        if factor == 0 || max_pixels < u64::from(factor) * u64::from(factor) {
+            anyhow::bail!(
+                "`resize.budget`: `factor` is above zero and `max_pixels` one factor square at least"
+            );
+        }
+        Ok(ResizeValue(Resize::Budget { factor, max_pixels }))
+    }
+
     /// Stretched to exactly `height` by `width`, aspect not kept; an empty
     /// still refused.
     fn fixed(
@@ -295,6 +348,75 @@ mod tests {
         assert!(u64::from(h) * u64::from(w) <= 16_777_216 && h % 32 == 0 && w % 32 == 0);
         assert!(QWEN.frame(1, 201).is_err());
         assert!(QWEN.frame(0, 10).is_err());
+    }
+
+    /// Gemma 4's still budget: 280 soft tokens of 3x3 pooled 16-pixel
+    /// patches, its sides multiples of 48.
+    const GEMMA4: Resize = Resize::Budget {
+        factor: 48,
+        max_pixels: 280 * 9 * 256,
+    };
+
+    /// The older package's `budget_resize`, step by step in floats as its
+    /// Starlark computed it.
+    fn gemma4_lambda(h: u32, w: u32) -> Option<(u64, u64)> {
+        let (pool, patch, soft) = (3u64, 16u64, 280u64);
+        let max_patches = soft * pool * pool;
+        let side_mult = pool * patch;
+        let target_px = max_patches * patch * patch;
+        let (h, w) = (u64::from(h), u64::from(w));
+        if h * w == 0 {
+            return None;
+        }
+        let factor = (target_px as f64 / (h * w) as f64).sqrt();
+        let down = |ideal: f64| ((ideal / side_mult as f64) as i64) as u64 * side_mult;
+        let (mut th, mut tw) = (down(factor * h as f64), down(factor * w as f64));
+        if th == 0 && tw == 0 {
+            return None;
+        }
+        let max_side = (max_patches / (pool * pool)) * side_mult;
+        if th == 0 {
+            (th, tw) = (side_mult, (w / h * side_mult).min(max_side));
+        } else if tw == 0 {
+            (th, tw) = ((h / w * side_mult).min(max_side), side_mult);
+        }
+        (th * tw <= target_px).then_some((th, tw))
+    }
+
+    #[test]
+    fn a_still_is_framed_within_gemma_4_s_budget() {
+        // In budget: the aspect kept, each side a multiple of 48.
+        assert_eq!(GEMMA4.frame(480, 640).unwrap(), (672, 912));
+        assert_eq!(GEMMA4.frame(1, 1).unwrap(), (768, 768));
+        // Wide enough that one side truncates to nothing: one factor, the
+        // other its multiple of the aspect (tw = 0, th = 0), capped at 280
+        // factors.
+        assert_eq!(GEMMA4.frame(20000, 100).unwrap(), (11328, 48));
+        assert_eq!(GEMMA4.frame(30000, 100).unwrap(), (13440, 48));
+        assert_eq!(GEMMA4.frame(100, 30000).unwrap(), (48, 13440));
+        assert_eq!(GEMMA4.frame(1, 100_000).unwrap(), (48, 13440));
+        assert_eq!(GEMMA4.frame(1000, 3000).unwrap(), (432, 1344));
+        // An empty still is refused, as the older division by zero was.
+        assert!(GEMMA4.frame(0, 10).is_err());
+        assert!(GEMMA4.frame(10, 0).is_err());
+        // Both sides to nothing: only below one factor's square of budget,
+        // which `resize.budget` refuses to state; the frame refuses it too.
+        assert!(budget(10, 10, 48, 48 * 48 - 1).is_err());
+        // Over the budget: unreachable (a frame is at most the scaled
+        // area, a capped one one factor by the cap), still refused.
+        let sides = [
+            1, 2, 3, 10, 17, 31, 33, 47, 48, 49, 100, 224, 333, 480, 500, 640, 896, 1000, 1080,
+            1920, 3400, 4096, 6000, 8000, 20000, 65535,
+        ];
+        for h in sides {
+            for w in sides {
+                let framed = GEMMA4
+                    .frame(h, w)
+                    .ok()
+                    .map(|(a, b)| (u64::from(a), u64::from(b)));
+                assert_eq!(framed, gemma4_lambda(h, w), "{h} x {w}");
+            }
+        }
     }
 
     #[test]
