@@ -12,6 +12,9 @@
 //! The knobs are the deployment's, each weight's activations' quantization
 //! stated by its group (`act`), as a program is given it.
 
+pub mod audio;
+pub mod kokoro;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
