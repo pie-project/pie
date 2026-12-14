@@ -1372,6 +1372,167 @@ fn single_proj_out(
     }
 }
 
+/// A P-Image diffusers pipeline (`dit.`, a Qwen3 encoder under `te.` and
+/// its connector under `text_connector.`, its transformer-decoder VAE under
+/// `vae.`) of the deployment `deployment`'s widths: each block's image and
+/// text modulations the halves of one `adaln_proj.linear`.
+pub fn p_image_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let mut exact: Vec<(String, String)> = [
+        ("dit.refine_norm.w", "dit.token_refiner.final_norm.weight"),
+        ("dit.final_norm.w", "dit.norm_out.norm.weight"),
+        ("dit.rope_pos.centre", ""),
+        ("dit.rope_pos.five", ""),
+        ("dit.rope_pos.four", ""),
+        ("dit.rope_pos.minus_four", ""),
+        ("dit.rope_pos.minus_span", ""),
+        ("te.tc_in_mean", "text_connector.input_mean"),
+        ("te.tc_in_rstd", "text_connector.input_std"),
+        ("te.tc_out_mean", "text_connector.output_mean"),
+        ("te.tc_out_std", "text_connector.output_std"),
+        ("te.tc_sink", "text_connector.sink_embedding"),
+        ("te.tc_proj", "text_connector.proj.weight"),
+        (
+            "vae.dec_blocks.{}.scale1",
+            "vae.decoder.transformer_blocks.{}.scale1",
+        ),
+        (
+            "vae.dec_blocks.{}.scale2",
+            "vae.decoder.transformer_blocks.{}.scale2",
+        ),
+        (
+            "vae.dec_blocks.{}.norm1.w",
+            "vae.decoder.transformer_blocks.{}.norm1.weight",
+        ),
+        (
+            "vae.dec_blocks.{}.norm2.w",
+            "vae.decoder.transformer_blocks.{}.norm2.weight",
+        ),
+    ]
+    .iter()
+    .chain(QWEN3_TE)
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    // The VAE's latent and pixel normalizations are constants of the spec.
+    for c in [
+        "z_mean",
+        "z_rstd",
+        "z_std",
+        "z_zero",
+        "img_bias",
+        "img_rscale",
+        "img_scale",
+        "img_zero",
+    ] {
+        exact.push((format!("vae.{c}"), String::new()));
+    }
+    for (field, block) in [
+        ("dit.refine.{}", "dit.token_refiner.refiner_blocks.{}"),
+        ("dit.blocks.{}", "dit.transformer_blocks.{}"),
+    ] {
+        for (x, y) in [
+            ("norm1.w", "norm1.weight"),
+            ("norm2.w", "norm2.weight"),
+            ("attn.q", "attn.to_q.weight"),
+            ("attn.k", "attn.to_k.weight"),
+            ("attn.v", "attn.to_v.weight"),
+            ("attn.q_norm.w", "attn.norm_q.weight"),
+            ("attn.k_norm.w", "attn.norm_k.weight"),
+            ("attn.out", "attn.to_out.0.weight"),
+            ("mlp.fc1", "ff.net.0.proj.weight"),
+            ("mlp.fc2", "ff.net.2.weight"),
+        ] {
+            exact.push((format!("{field}.{x}"), format!("{block}.{y}")));
+        }
+    }
+    let stems: Vec<(String, String)> = [
+        ("dit.proj_in", "dit.proj_in"),
+        ("dit.condition", "dit.context_embedder"),
+        ("dit.t_in", "dit.time_embedder.linear_1"),
+        ("dit.t_out", "dit.time_embedder.linear_2"),
+        ("dit.final_adaln", "dit.norm_out.linear"),
+        ("dit.proj_out", "dit.proj_out"),
+        ("vae.post_quant_conv", "vae.post_quant_conv"),
+        ("vae.dec_proj_in", "vae.decoder.proj_in"),
+        ("vae.dec_norm_out", "vae.decoder.norm_out"),
+        ("vae.dec_proj_out", "vae.decoder.proj_out"),
+        (
+            "vae.dec_blocks.{}.q",
+            "vae.decoder.transformer_blocks.{}.attn.to_q",
+        ),
+        (
+            "vae.dec_blocks.{}.k",
+            "vae.decoder.transformer_blocks.{}.attn.to_k",
+        ),
+        (
+            "vae.dec_blocks.{}.v",
+            "vae.decoder.transformer_blocks.{}.attn.to_v",
+        ),
+        (
+            "vae.dec_blocks.{}.out",
+            "vae.decoder.transformer_blocks.{}.attn.to_out.0",
+        ),
+        (
+            "vae.dec_blocks.{}.ff_in",
+            "vae.decoder.transformer_blocks.{}.ff.net.0.proj",
+        ),
+        (
+            "vae.dec_blocks.{}.ff_out",
+            "vae.decoder.transformer_blocks.{}.ff.net.2",
+        ),
+        ("vae.enc_norm", "vae.encoder.norm_out"),
+    ]
+    .iter()
+    .chain(
+        VAE_KL
+            .iter()
+            .filter(|(a, _)| a.starts_with("vae.enc_") && *a != "vae.enc_norm"),
+    )
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    let quant_rows = 2 * shape(&params, "vae.quant_conv.w")[0];
+    release(
+        &params,
+        kernels(
+            |p, path, at| {
+                let adaln = path
+                    .strip_prefix("dit.blocks.")
+                    .and_then(|r| r.split_once('.'));
+                if let Some((
+                    i,
+                    leg @ ("adaln_img.w" | "adaln_img.bias" | "adaln_txt.w" | "adaln_txt.bias"),
+                )) = adaln
+                {
+                    let leaf = if leg.ends_with(".w") {
+                        "weight"
+                    } else {
+                        "bias"
+                    };
+                    let mut both = at.to_vec();
+                    both[0] *= 2;
+                    return vec![(
+                        format!("dit.transformer_blocks.{i}.adaln_proj.linear.{leaf}"),
+                        both,
+                    )];
+                }
+                match path {
+                    "vae.quant_conv.w" => {
+                        vec![("vae.quant_conv.weight".to_string(), vec![quant_rows, at[1]])]
+                    }
+                    "vae.quant_conv.bias" => {
+                        vec![("vae.quant_conv.bias".to_string(), vec![quant_rows])]
+                    }
+                    _ => plain(p, path, at),
+                }
+            },
+            2,
+        ),
+    )
+}
+
 /// A Z-Image diffusers pipeline (`dit.`, a Qwen3 encoder under `te.`, an
 /// AutoencoderKL under `vae.`) of the deployment `deployment`'s widths:
 /// each pad token one `[1, dim]` row, the encoder's `conv_out` storing the
