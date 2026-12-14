@@ -127,9 +127,16 @@ impl Package {
             Some(file) => Manifest::of(name, &modules[file])?,
             None => Manifest::default(),
         };
+        // A library file no file of the package loads is not the package's:
+        // its digest follows what it reads, not every file `lib/` holds.
+        let sources = spelled
+            .into_iter()
+            .filter(|(file, _)| !is_library(file) || modules.contains_key(file))
+            .map(|(_, spelled)| spelled)
+            .collect();
         Ok(Package {
             name: name.to_string(),
-            sources: spelled.into_values().collect(),
+            sources,
             modules,
             loaded,
             manifest,
@@ -145,7 +152,8 @@ impl Package {
             .map(|(f, s)| (f.as_str(), s.as_str()))
     }
 
-    /// A digest of the name and files: what an artifact records of its package.
+    /// A digest of the name and files (the library files among them those
+    /// it loads): what an artifact records of its package.
     #[must_use]
     pub fn digest(&self) -> String {
         let mut hasher = blake3::Hasher::new();
