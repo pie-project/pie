@@ -37,8 +37,22 @@ about 3 to 5), so a gate that fails on such a case is worth a third
 recording before it is read as the driver's: `gate` takes any number of
 compat recordings before the driver's.
 
+Pictures: the `image_*` cases send a small inline PNG the way each API
+does (compat's Gemini route refuses pictures with a 400; the driver must
+answer alike).
+
+Continuation: the `+continued` cases launch a streamed case raw through
+`/v1/generate`, as the gateway launches it (`continuable`, every frame
+naming the tokens it covers), then launch it again with the
+`continuation` the gateway would send had the worker been lost after 1
+frame and after half of them. A resumed run prefills what was kept in one
+pass, so it need not reproduce the first run's near-tied tokens; what is
+compared is the driver's resumption against compat's, frame for frame.
+
 `compare.py bench BASE_URL OUT.json` (or `PIE_E2E_BENCH=OUT.json`) times
 greedy generation one request at a time with `speculative` on and off. A
+Time with the daemons built `--release` (`PIE_E2E_RELEASE=1`): a debug
+host's per-call cost swamps what is measured. A
 deployment drafts only with a block drafter (DFlash, DSpark); Qwen 3.5's
 `mtp` deployments have none, so there the two match.
 

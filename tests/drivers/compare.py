@@ -21,6 +21,32 @@ import time
 import urllib.error
 import urllib.request
 
+def png(width: int = 32, height: int = 32) -> str:
+    """A small PNG, red on the left half and blue on the right, base64."""
+    import base64
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(
+        b"\0" + b"".join(b"\xd0\x20\x20" if x < width // 2 else b"\x20\x40\xd0" for x in range(width))
+        for _ in range(height)
+    )
+    raw = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+    return base64.b64encode(raw).decode()
+
+
+PNG = png()
+ASK = "What two colors are in this picture?"
+OPENAI_IMAGE = [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}, {"type": "text", "text": ASK}]
+
 WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Weather for a city",
            "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}
 SYS = {"role": "system", "content": "You are terse."}
@@ -50,6 +76,15 @@ CASES = [
     ("long_greedy_stream", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Write a haiku about rain."}], "max_tokens": 200, "temperature": 0, "stream": True,
         "chat_template_kwargs": {"enable_thinking": False}}),
     ("long_speculative_sampled", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Tell me a fact about owls."}], "max_tokens": 200, "temperature": 0.7, "seed": 23, "speculative": True, "return_token_ids": True}),
+    # Pictures (the deployment's vision part): each API's way of sending one.
+    ("image_chat", "/v1/chat/completions", {"messages": [{"role": "user", "content": OPENAI_IMAGE}], "max_tokens": 40, "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False}, "return_token_ids": True}),
+    ("image_chat_stream", "/v1/chat/completions", {"messages": [{"role": "user", "content": OPENAI_IMAGE}], "max_tokens": 40, "seed": 29,
+        "temperature": 0.7, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}),
+    ("image_anth", "/v1/messages", {"model": "default", "max_tokens": 40, "temperature": 0, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}, {"type": "text", "text": ASK}]}]}),
+    ("image_gemini", "/v1beta/models/default:generateContent", {"contents": [{"role": "user", "parts": [
+        {"inlineData": {"mimeType": "image/png", "data": PNG}}, {"text": ASK}]}], "generationConfig": {"maxOutputTokens": 40, "temperature": 0}}),
     ("chat_json", "/v1/chat/completions", {"messages": [{"role": "user", "content": "A JSON object with a name."}], "response_format": {"type": "json_object"}, "max_tokens": 40, "seed": 9, "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": False}}),
     ("chat_n2", "/v1/chat/completions", {"messages": [{"role": "user", "content": "One word."}], "n": 2, "max_tokens": 12, "seed": 13, "temperature": 1.0, "return_token_ids": True}),
     ("chat_logprobs", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 6, "seed": 1, "temperature": 0.8, "logprobs": True, "top_logprobs": 2}),
@@ -76,6 +111,66 @@ def normalize(text: str) -> str:
 
 
 
+# Streamed cases run again as a lost worker's turn is: launched raw (as the
+# gateway launches it, `continuable`, each frame naming the tokens it covers),
+# then launched again with the `continuation` the gateway would send after
+# each cut, the frames the client had. A resumed run prefills what was kept in
+# one pass, so it need not reproduce the first run's near-ties: the driver's
+# resumption is held to compat's, not to the first run.
+CONTINUED = ["chat_stream", "chat_stream_tools", "image_chat_stream", "cmpl_echo_stream", "resp_stream",
+             "anth_stream_tools", "gemini_sse", "long_greedy_stream"]
+
+
+def inferlet(path: str) -> str:
+    if path.startswith("/v1/messages"):
+        return "compat-anthropic"
+    if path.startswith("/v1beta/"):
+        return "compat-gemini"
+    return "compat-openai"
+
+
+def launch(base: str, tenant: str, path: str, body: dict, continuation: dict | None = None) -> list[tuple[str, str]]:
+    """The program's events, launched raw: `(event, value)`, its frames `message`."""
+    route, _, query = path.partition("?")
+    envelope = {"path": route, "query": dict(q.split("=", 1) for q in query.split("&") if q), "body": body,
+                "time": 0, "continuable": True}
+    if continuation is not None:
+        envelope["continuation"] = continuation
+    message = {"type": "launch_process", "corr_id": 1, "inferlet": inferlet(route), "input": json.dumps(envelope),
+               "capture_outputs": True, "props": {}, "session": None, "files": {}}
+    req = urllib.request.Request(base + "/v1/generate", data=json.dumps(message).encode(),
+                                 headers={"content-type": "application/json", "x-pie-identity": f"{tenant}/compare"})
+    events = []
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for line in resp:
+            if line.startswith(b"data: {"):
+                m = json.loads(line[6:])
+                if m.get("type") == "process_event":
+                    events.append((m["event"], m.get("value") or ""))
+    return events
+
+
+def kept(frames: list[tuple[str, str]]) -> dict:
+    """What the gateway keeps of the frames a client was sent: the continuation."""
+    id_, tokens = None, []
+    for _, value in frames:
+        covers = json.loads(value).get("continuation") or {}
+        id_ = id_ or covers.get("id")
+        tokens += covers.get("tokens", [])
+    return {"id": id_, "tokens": tokens, "frames": len(frames)}
+
+
+def continued(base: str, name: str, path: str, body: dict) -> str:
+    tenant = f"continued-{name}".replace("_", "-")
+    first = launch(base, tenant + "-0", path, body)
+    frames = [e for e in first if e[0] == "message"]
+    out = ["== run"] + [f"{e}: {v}" for e, v in first]
+    for cut in sorted({1, len(frames) // 2} - {0, len(frames)}):
+        again = launch(base, f"{tenant}-{cut}", path, body, kept(frames[:cut]))
+        out += [f"== resumed after {cut} of {len(frames)} frames"] + [f"{e}: {v}" for e, v in again]
+    return "\n".join(out)
+
+
 # A reply differs for a reason other than the driver: its API names no seed,
 # so it samples unseeded on both sides.
 UNSEEDED = {"anth"}
@@ -95,7 +190,12 @@ def record(base: str, out: str) -> None:
             except urllib.error.HTTPError as e:
                 text, status = e.read().decode(), e.code
             f.write(json.dumps({"case": name, "status": status, "body": normalize(text)}, ensure_ascii=False) + "\n")
-            print(f"{name:20} {status} {len(text)} bytes")
+            print(f"{name:26} {status} {len(text)} bytes")
+        for name, path, body in CASES:
+            if name in CONTINUED:
+                text = continued(base, name, path, body)
+                f.write(json.dumps({"case": name + "+continued", "status": 200, "body": normalize(text)}, ensure_ascii=False) + "\n")
+                print(f"{name + '+continued':26} {len(text)} bytes")
 
 
 BENCH = [
@@ -156,11 +256,15 @@ def bench(base: str, out: str, tokens: int = 512) -> None:
         json.dump(results, f, indent=1)
 
 
+def names() -> list[str]:
+    return [name for name, _, _ in CASES] + [name + "+continued" for name, _, _ in CASES if name in CONTINUED]
+
+
 def diff(a: str, b: str) -> int:
     left = {r["case"]: r for r in map(json.loads, open(a))}
     right = {r["case"]: r for r in map(json.loads, open(b))}
     failed = 0
-    for name, _, _ in CASES:
+    for name in names():
         x, y = left.get(name), right.get(name)
         if x == y:
             print(f"{name:20} same")
@@ -176,7 +280,7 @@ def diff(a: str, b: str) -> int:
         print(f"   {a}: {xb[max(0, at - 120):at + 120]!r}")
         print(f"   {b}: {yb[max(0, at - 120):at + 120]!r}")
         failed += not expected
-    print(f"{len(CASES) - failed}/{len(CASES)} as expected")
+    print(f"{len(names()) - failed}/{len(names())} as expected")
     return 1 if failed else 0
 
 
@@ -198,12 +302,12 @@ def gate(compats: list[str], driver: str) -> int:
     d = load(driver)
     unstable = [
         name
-        for name, _, _ in CASES
+        for name in names()
         if name in a and (name in UNSEEDED or any(r.get(name) != a[name] for r in rest))
     ]
-    stable = [name for name, _, _ in CASES if name in a and name not in unstable]
+    stable = [name for name in names() if name in a and name not in unstable]
     failed = 0
-    for name, _, _ in CASES:
+    for name in names():
         if name not in a:
             print(f"{name:26} MISSING from {compat_a}")
             failed += 1
@@ -216,9 +320,9 @@ def gate(compats: list[str], driver: str) -> int:
             failed += 1
             show(name, compat_a, a[name], driver, d.get(name))
     print(f"unstable: {', '.join(unstable) or 'none'}")
-    print(f"{len(stable) - failed}/{len(stable)} stable cases the same ({len(unstable)} unstable of {len(CASES)})")
-    if len(stable) < STABLE_SHARE * len(CASES):
-        print(f"WARNING: only {len(stable)} of {len(CASES)} cases are stable: the gate compares little")
+    print(f"{len(stable) - failed}/{len(stable)} stable cases the same ({len(unstable)} unstable of {len(names())})")
+    if len(stable) < STABLE_SHARE * len(names()):
+        print(f"WARNING: only {len(stable)} of {len(names())} cases are stable: the gate compares little")
     return 1 if failed else 0
 
 
