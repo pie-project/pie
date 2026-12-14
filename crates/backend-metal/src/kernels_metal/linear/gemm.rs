@@ -136,6 +136,8 @@ pub fn route(tuning: &Tuning, rows: u32, columns: u32, contraction: u32, f32_out
         KSPLIT_ROWS_ENTRY[unrolled(rows)].to_string()
     } else if few_rows(tuning, rows, columns, contraction) {
         ROWS_ENTRY[unrolled(rows)].to_string()
+    } else if let Some(thin) = thin_fit(tuning, rows, columns, contraction) {
+        thin.entry()
     } else if let Some((bm, bn)) = mpp_fit(tuning, rows, columns, contraction) {
         format!("dense_gemm_mpp_m{bm}_n{bn}_s4")
     } else if rows < TILE_M {
@@ -149,6 +151,9 @@ pub fn route(tuning: &Tuning, rows: u32, columns: u32, contraction: u32, f32_out
 /// dense entry of this file.
 #[must_use]
 pub fn kernel(entry: &str) -> Option<Fire> {
+    if let Some(thin) = Thin::parse(entry) {
+        return Some(thin.fire());
+    }
     if let Some(tile) = entry.strip_prefix("dense_gemm_mpp_m") {
         // `{bm}_n{bn}_s{simdgroups}`, as `mpp` names its pipeline.
         let (bm, rest) = tile.split_once("_n")?;
@@ -259,6 +264,8 @@ pub fn act_x_wt(
         )
     } else if few_rows(tuning, rows, columns, contraction) {
         (ROWS_ENTRY[unrolled(rows)], vector_grid(op, 1, columns)?)
+    } else if let Some(thin) = thin_fit(tuning, rows, columns, contraction) {
+        return thin_matmul(ctx, op, (act, w, y), (rows, columns, contraction), thin);
     } else if let Some((bm, bn)) = mpp_fit(tuning, rows, columns, contraction) {
         return mpp(ctx, op, (act, w, y), (rows, columns, contraction), (bm, bn));
     } else if rows < TILE_M {
@@ -296,15 +303,14 @@ pub fn act_x_wt(
     )
 }
 
-/// The tensor-op tile's rows: one row tile for every row count, so the
-/// pipelines a shape takes do not follow a fire's live rows between the
-/// rungs; the rows past a tail are masked, and below 32 a narrower row tile
-/// saves no weight read.
+/// The tensor-op tile's rows where the columns are not whole 128-wide tiles
+/// past [`MPP_NARROW_ROWS`] rows (those to it take the thin blocks): the
+/// rows past a tail are masked.
 const MPP_M: u32 = 32;
 
-/// Rows up to which the tensor-op tile is 64 columns wide: a decode-sized
-/// matmul reads its weight once whatever its rows, and the narrower column
-/// tile fills the cores where `columns` is few 128-wide tiles.
+/// Rows up to which the tensor-op rung lands a decode batch's thin blocks
+/// ([`thin_fit`]): a decode-sized matmul reads its weight once whatever its
+/// rows, and small blocks over many threadgroups keep that read in flight.
 ///
 /// The pipelines a shape takes change only at 4, 8 and here, and a load's
 /// rung walk builds a fire's at each rung's rows: it covers every band while
@@ -323,6 +329,8 @@ const MPP_NARROW_ROWS: u32 = 64;
 pub fn rows_computed(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> u32 {
     if rows == 1 || few_rows(tuning, rows, columns, contraction) {
         rows
+    } else if let Some(thin) = thin_fit(tuning, rows, columns, contraction) {
+        rows.next_multiple_of(16 * thin.um)
     } else if let Some((bm, _)) = mpp_fit(tuning, rows, columns, contraction) {
         rows.next_multiple_of(bm.max(1))
     } else if rows < TILE_M {
@@ -340,13 +348,106 @@ fn few_rows(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> bool 
 
 /// The tensor-op tile's `(row tile, column tile)`, where `kernel.dense`
 /// picks it for `rows` rows (past one) at this shape on this GPU.
+/// Past [`MPP_NARROW_ROWS`] rows, where the columns are whole 128-wide tiles,
+/// the tile is [`MPP_WIDE_M`] x 128: on an M5 Max a 5122-row prompt over
+/// Qwen3-8B's layer shapes runs at 60-64 TFLOPS on it, 54-60 on the 32-row
+/// tile (its down projection: 8.6 ms against 9.5).
 fn mpp_fit(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> Option<(u32, u32)> {
-    let bn = if rows <= MPP_NARROW_ROWS || !columns.is_multiple_of(128) {
-        64
+    let tile = if rows <= MPP_NARROW_ROWS || !columns.is_multiple_of(128) {
+        (MPP_M, 64)
     } else {
-        128
+        (MPP_WIDE_M, 128)
     };
-    (rows > 1 && tuning.dense(rows, columns, contraction) == Dense::Mpp).then_some((MPP_M, bn))
+    (rows > 1 && tuning.dense(rows, columns, contraction) == Dense::Mpp).then_some(tile)
+}
+
+/// The tensor-op tile's rows past [`MPP_NARROW_ROWS`] rows, over 128-wide
+/// column tiles.
+const MPP_WIDE_M: u32 = 64;
+
+/// The thin tensor-op matmul (`dense_gemm_thin`): each simdgroup a `16 um` x
+/// `16 un` block over a `ks`-th of the contraction, `sn` column blocks a
+/// threadgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Thin {
+    um: u32,
+    un: u32,
+    sn: u32,
+    ks: u32,
+}
+
+impl Thin {
+    fn entry(self) -> String {
+        format!(
+            "dense_gemm_thin_um{}_un{}_sn{}_ks{}",
+            self.um, self.un, self.sn, self.ks
+        )
+    }
+
+    fn parse(entry: &str) -> Option<Thin> {
+        let rest = entry.strip_prefix("dense_gemm_thin_um")?;
+        let (um, rest) = rest.split_once("_un")?;
+        let (un, rest) = rest.split_once("_sn")?;
+        let (sn, ks) = rest.split_once("_ks")?;
+        Some(Thin {
+            um: um.parse().ok()?,
+            un: un.parse().ok()?,
+            sn: sn.parse().ok()?,
+            ks: ks.parse().ok()?,
+        })
+    }
+
+    fn fire(self) -> Fire {
+        let entry = crate::kernels_metal::linear::qmm::symbol(&self.entry());
+        let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
+            "PIE_DENSE_THIN_POINT(\"{entry}\",{},{},{},{})",
+            self.um, self.un, self.sn, self.ks
+        ));
+        Fire::at(MPP_FILE, entry).stamp(stamp)
+    }
+}
+
+/// The thin matmul's blocks: 32x32 a simdgroup, four simdgroups a threadgroup
+/// splitting the contraction. On an M5 Max over 8B-class layer shapes at 8 to
+/// 64 rows it streams the weight at 470-560 GB/s where the 32-row tile reads
+/// it at 290-400 (Qwen3-8B's gate-up at 32 rows: 361 us against 559).
+const THIN: Thin = Thin {
+    um: 2,
+    un: 2,
+    sn: 1,
+    ks: 4,
+};
+
+/// The thin tensor-op matmul's blocks, where the tensor-op rung holds this
+/// shape and its rows are a decode batch's ([`MPP_NARROW_ROWS`] or fewer).
+fn thin_fit(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> Option<Thin> {
+    (rows <= MPP_NARROW_ROWS
+        && columns.is_multiple_of(16 * THIN.un * THIN.sn)
+        && mpp_fit(tuning, rows, columns, contraction).is_some())
+    .then_some(THIN)
+}
+
+fn thin_matmul(
+    ctx: &Ctx<'_>,
+    op: &'static str,
+    (act, w, y): (Tensor, Tensor, Tensor),
+    (rows, columns, contraction): (u32, u32, u32),
+    thin: Thin,
+) -> Result<(), Error> {
+    let groups = rows.div_ceil(16 * thin.um) * (columns / (16 * thin.un * thin.sn));
+    let threads = 32 * thin.sn * thin.ks;
+    ctx.fire(
+        thin.fire()
+            .apply(Grid::of([threads * groups, 1, 1], [threads, 1, 1])),
+        &[
+            act.arg(),
+            w.arg(),
+            y.arg_mut(),
+            stated(op, rows)?.arg(),
+            stated(op, columns)?.arg(),
+            stated(op, contraction)?.arg(),
+        ],
+    )
 }
 
 /// The tensor-op tile's pipeline for a `bm` x `bn` tile over `simdgroups`
@@ -530,7 +631,9 @@ mod walk_tests {
                     for rows in 1..=600 {
                         let entry = route(&tuning, rows, n, k, f32_out);
                         let fire = kernel(&entry).unwrap_or_else(|| {
-                            panic!("rows {rows} at K={k} N={n} route to {entry}, which names no fire")
+                            panic!(
+                                "rows {rows} at K={k} N={n} route to {entry}, which names no fire"
+                            )
                         });
                         assert_eq!(fire.entrypoint, entry);
                     }

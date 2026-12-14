@@ -59,3 +59,106 @@ template <int M, int N, int S>
   template [[host_name(name)]] [[kernel]] void dense_gemm_mpp<m, n, s>(                            \
       const device bfloat *, const device bfloat *, device bfloat *, constant int &,               \
       constant int &, constant int &, uint3);
+
+// `act . w^T` for a few rows (a decode batch, 9 to 64): each simdgroup lands a `16 UM` x `16 UN`
+// block over a `KS`-th of the contraction, 64 at a time, the weight read by the tensor op from
+// device memory and the activations held in registers a step; a threadgroup holds `SN` column
+// blocks of `KS` simdgroups each, whose partial sums meet in threadgroup memory. Threadgroups
+// walk the rows first, so the ones running together share a weight block. The read of the
+// weight is the cost at these rows: small blocks over many threadgroups keep more of it in
+// flight than the 32-row tile above, which waits on each step's loads. As MLX lays its thin
+// tensor-op GEMM (mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h, MIT).
+template <int UM, int UN, int SN, int KS>
+[[kernel, max_total_threads_per_threadgroup(SN *KS * 32)]] void
+dense_gemm_thin(const device bfloat *act [[buffer(0)]], const device bfloat *w [[buffer(1)]],
+                device bfloat *y [[buffer(2)]], constant int &rows [[buffer(3)]],
+                constant int &columns [[buffer(4)]], constant int &width [[buffer(5)]],
+                uint3 position [[threadgroup_position_in_grid]],
+                ushort sgid [[simdgroup_index_in_threadgroup]]) {
+  constexpr int TSM = 16 * UM, TSN = 16 * UN, BK = 64;
+  const int tiles_m = (rows + TSM - 1) / TSM;
+  const int tile_m = int(position.x) % tiles_m, tile_n = int(position.x) / tiles_m;
+  const int k_group = sgid / SN, sg = sgid % SN;
+  const int row = tile_m * TSM, column = (tile_n * SN + sg) * TSN;
+  const int held = min(TSM, rows - row);
+  auto activations = tensor(const_cast<device bfloat *>(act) + ulong(row) * width,
+                            dextents<int, 2>{width, held}, array<int, 2>{1, width});
+  auto weights = tensor(const_cast<device bfloat *>(w) + ulong(column) * width,
+                        dextents<int, 2>{width, TSN}, array<int, 2>{1, width});
+  constexpr auto descriptor = matmul2d_descriptor(TSM, TSN, BK, false, true, true,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroup> multiply;
+  auto a0 = activations.template slice<BK, TSM>(0, 0);
+  auto b0 = weights.template slice<BK, TSN>(0, 0);
+  auto total =
+      multiply.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+  for (ushort i = 0; i < total.get_capacity(); ++i)
+    total[i] = 0;
+  auto held_a = multiply.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  const int steps = width / BK;
+  const int iterations = (steps + KS - 1) / KS;
+  for (int it = 0; it < iterations; ++it) {
+    // The simdgroups stay near each other in the contraction, so their shared loads hit.
+    if ((it & 3) == 0)
+      threadgroup_barrier(mem_flags::mem_none);
+    const int k = (it * KS + k_group) * BK;
+    if (k >= width)
+      continue;
+    auto lhs = activations.template slice<BK, TSM>(k, 0);
+    auto rhs = weights.template slice<BK, TSN>(k, 0);
+    if (held == TSM) {
+      held_a.load(lhs);
+      multiply.run(held_a, rhs, total);
+    } else {
+      multiply.run(lhs, rhs, total);
+    }
+  }
+  if constexpr (KS > 1) {
+    constexpr int BLOCK = TSM * TSN;
+    threadgroup float partials[(KS - 1) * SN * BLOCK];
+    if (k_group > 0) {
+      auto part = tensor(partials + ((k_group - 1) * SN + sg) * BLOCK,
+                         dextents<int, 2>{TSN, TSM}, array<int, 2>{1, TSN});
+      total.store(part);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_group > 0)
+      return;
+    for (int g = 0; g < KS - 1; ++g) {
+      auto part = tensor(partials + (g * SN + sg) * BLOCK, dextents<int, 2>{TSN, TSM},
+                         array<int, 2>{1, TSN});
+      auto other = multiply.template get_destination_cooperative_tensor<decltype(a0),
+                                                                        decltype(b0), float>();
+      other.load(part);
+#pragma unroll
+      for (ushort i = 0; i < total.get_capacity(); ++i)
+        total[i] += other[i];
+    }
+  }
+  if (held < TSM) {
+    // A tail lands its rows one element at a time.
+#pragma unroll
+    for (ushort i = 0; i < total.get_capacity(); ++i) {
+      if (!total.is_valid_element(i))
+        continue;
+      auto at = total.get_multidimensional_index(i);
+      if (at[1] < held)
+        y[ulong(row + at[1]) * columns + column + at[0]] = bfloat(total[i]);
+    }
+    return;
+  }
+  auto converted =
+      multiply.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), bfloat>();
+#pragma unroll
+  for (ushort i = 0; i < total.get_capacity(); ++i)
+    converted[i] = bfloat(total[i]);
+  auto destination = tensor(y + ulong(row) * columns + column, dextents<int, 2>{columns, TSM},
+                            array<int, 2>{1, columns});
+  converted.store(destination.template slice<TSN, TSM>(0, 0));
+}
+
+#define PIE_DENSE_THIN_POINT(name, um, un, sn, ks)                                                 \
+  template [[host_name(name)]] [[kernel]] void dense_gemm_thin<um, un, sn, ks>(                    \
+      const device bfloat *, const device bfloat *, device bfloat *, constant int &,               \
+      constant int &, constant int &, uint3, ushort);
