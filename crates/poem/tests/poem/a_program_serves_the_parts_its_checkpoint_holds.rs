@@ -86,7 +86,7 @@ fn a_checkpoint_holding_a_part_serves_it() {
     let src = checkpoint(dir.path(), &[&TEXT[..], &VISION[..]].concat());
     let p = program(ENTRY).unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(p.parts().collect::<Vec<_>>(), ["vision"]);
-    let live = p.serving_parts(&src, None).unwrap();
+    let live = p.serving_parts(&src, None, None).unwrap();
     assert_eq!(live, BTreeSet::from(["vision".to_string()]));
     let knobs = Knobs {
         parts: Some(live),
@@ -102,7 +102,7 @@ fn a_checkpoint_holding_none_of_a_part_serves_without_it() {
     let dir = tempfile::tempdir().unwrap();
     let src = checkpoint(dir.path(), &TEXT);
     let p = program(ENTRY).unwrap();
-    let live = p.serving_parts(&src, None).unwrap();
+    let live = p.serving_parts(&src, None, None).unwrap();
     assert!(live.is_empty());
     let knobs = serving(&[]);
     let names = params(&p, &knobs);
@@ -112,7 +112,7 @@ fn a_checkpoint_holding_none_of_a_part_serves_without_it() {
         .unwrap_or_else(|e| panic!("{e:#}"));
     // Asking for the part it does not hold is refused.
     let why = p
-        .serving_parts(&src, Some(&["vision".to_string()]))
+        .serving_parts(&src, Some(&["vision".to_string()]), None)
         .unwrap_err();
     assert!(
         format!("{why}").contains("holds none of its weights"),
@@ -135,9 +135,9 @@ fn a_config_narrows_the_parts_and_names_only_the_model_s() {
     let dir = tempfile::tempdir().unwrap();
     let src = checkpoint(dir.path(), &[&TEXT[..], &VISION[..]].concat());
     let p = program(ENTRY).unwrap();
-    assert!(p.serving_parts(&src, Some(&[])).unwrap().is_empty());
+    assert!(p.serving_parts(&src, Some(&[]), None).unwrap().is_empty());
     let why = p
-        .serving_parts(&src, Some(&["audio".to_string()]))
+        .serving_parts(&src, Some(&["audio".to_string()]), None)
         .unwrap_err();
     assert!(format!("{why}").contains("has no part `audio`"), "{why}");
     let why = p

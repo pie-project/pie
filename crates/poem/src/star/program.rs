@@ -13,15 +13,16 @@ use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
 use starlark::environment::{FrozenModule, GlobalsBuilder};
-use starlark::starlark_complex_value;
 use starlark::values::none::NoneOr;
 use starlark::values::{
     Freeze, FreezeResult, Freezer, FrozenValue, Heap, NoSerialize, OwnedFrozenValue, StarlarkValue,
     Trace, Value, ValueLike,
 };
+use starlark::{starlark_complex_value, starlark_simple_value};
 use starlark_derive::{starlark_module, starlark_value};
 
 use starlark::values::dict::AllocDict;
+use starlark::values::list::{AllocList, ListRef, UnpackList};
 
 use crate::star::media::Media;
 
@@ -52,6 +53,8 @@ pub(crate) struct ModelGen<V> {
     pub(crate) parts: V,
     /// Each part's media, by the part's name.
     pub(crate) media: V,
+    /// The groups of parts of which at most one is served each.
+    pub(crate) exclusive: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -70,6 +73,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             kv: self.kv.freeze(freezer)?,
             parts: self.parts.freeze(freezer)?,
             media: self.media.freeze(freezer)?,
+            exclusive: self.exclusive.freeze(freezer)?,
         })
     }
 }
@@ -89,6 +93,7 @@ where
             "kv" => Some(self.kv.to_value()),
             "parts" => Some(self.parts.to_value()),
             "media" => Some(self.media.to_value()),
+            "exclusive" => Some(self.exclusive.to_value()),
             _ => None,
         }
     }
@@ -96,6 +101,7 @@ where
     fn dir_attr(&self) -> Vec<String> {
         vec![
             "checkpoints".into(),
+            "exclusive".into(),
             "forward".into(),
             "kv".into(),
             "media".into(),
@@ -121,30 +127,16 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] kv: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] parts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
-        let named = dict_entries(parts).ok_or_else(|| {
-            anyhow::anyhow!(
-                "`model(..., parts = ...)` maps each part's name to the field of the state it is \
-                 (`{{\"vision\": \"tower\"}}`), not {}",
-                parts.get_type()
-            )
-        })?;
-        let mut fields = BTreeSet::new();
-        for (part, field) in &named {
-            let (Some(_), Some(field)) = (part.unpack_str(), field.unpack_str()) else {
-                anyhow::bail!(
-                    "`model(..., parts = ...)` maps a part's name to a field's, both strings: \
-                     not {part}: {field}"
-                );
-            };
-            if !fields.insert(field.to_string()) {
-                anyhow::bail!("`model(..., parts = ...)` names the field `{field}` for two parts");
-            }
-        }
+        let exclusive = exclusive
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
+        let declared = Declared::of(parts, exclusive)?;
         let media = media
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
@@ -155,10 +147,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             )
         })?;
         for (part, value) in &stated {
-            let declared = part
+            let named = part
                 .unpack_str()
-                .is_some_and(|p| named.iter().any(|(n, _)| n.unpack_str() == Some(p)));
-            if !declared {
+                .is_some_and(|p| declared.parts.contains_key(p));
+            if !named {
                 anyhow::bail!(
                     "`model(..., media = ...)`: {part} is no part `parts` names; a media is a part's"
                 );
@@ -203,7 +195,144 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             kv,
             parts,
             media,
+            exclusive,
         }))
+    }
+
+    /// A part that is the field `field` of the state, each of `without` (a
+    /// path below it, `"pre_fc"`) `None` where it is served: how two parts
+    /// of one `exclusive` group, never served together, share a field (MTP
+    /// and EAGLE heads alike but for MTP's norms).
+    fn part(
+        #[starlark(require = pos)] field: String,
+        #[starlark(require = named, default = UnpackList::default())] without: UnpackList<String>,
+    ) -> anyhow::Result<PartField> {
+        let stray = without
+            .items
+            .iter()
+            .find(|p| p.split('.').any(str::is_empty));
+        if let Some(path) = stray {
+            anyhow::bail!("`part({field:?}, without = ...)`: {path:?} is no path below the field");
+        }
+        Ok(PartField {
+            field,
+            without: without.items,
+        })
+    }
+}
+
+/// A part's place in the state: its field, and the paths below the field
+/// that are `None` where it is served.
+#[derive(Debug, Clone, PartialEq, Eq, ProvidesStaticType, NoSerialize, Allocative)]
+pub(crate) struct PartField {
+    pub(crate) field: String,
+    pub(crate) without: Vec<String>,
+}
+
+starlark_simple_value!(PartField);
+
+impl fmt::Display for PartField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "part({:?}, without = {:?})", self.field, self.without)
+    }
+}
+
+#[starlark_value(type = "part")]
+impl<'v> StarlarkValue<'v> for PartField {}
+
+/// The parts a model declares, and the groups of them served one at most.
+#[derive(Debug, Clone, Default)]
+struct Declared {
+    parts: BTreeMap<String, PartField>,
+    exclusive: Vec<Vec<String>>,
+}
+
+impl Declared {
+    /// What `model(..., parts = parts, exclusive = exclusive)` declares:
+    /// each part a field's name or a `part(...)`; each group's parts
+    /// declared, each in one group at most; a field two parts share, theirs
+    /// only where one group holds both.
+    fn of(parts: Value<'_>, exclusive: Value<'_>) -> anyhow::Result<Declared> {
+        let entries = dict_entries(parts).ok_or_else(|| {
+            anyhow::anyhow!(
+                "`model(..., parts = ...)` maps each part's name to the field of the state it is \
+                 (`{{\"vision\": \"tower\"}}`), not {}",
+                parts.get_type()
+            )
+        })?;
+        let mut declared = Declared::default();
+        for (name, value) in entries {
+            let Some(name) = name.unpack_str() else {
+                anyhow::bail!("`model(..., parts = ...)`: a part's name is a string, not {name}");
+            };
+            let field = match (value.unpack_str(), value.downcast_ref::<PartField>()) {
+                (Some(field), _) => PartField {
+                    field: field.to_string(),
+                    without: Vec::new(),
+                },
+                (None, Some(part)) => part.clone(),
+                (None, None) => anyhow::bail!(
+                    "`model(..., parts = ...)`: the part `{name}` is a field's name or a \
+                     `part(...)`, not {value}"
+                ),
+            };
+            declared.parts.insert(name.to_string(), field);
+        }
+        let not_groups = || {
+            anyhow::anyhow!(
+                "`model(..., exclusive = ...)` lists groups of parts' names \
+                 (`[[\"mtp\", \"eagle\"]]`), not {exclusive}"
+            )
+        };
+        let groups = ListRef::from_value(exclusive).ok_or_else(not_groups)?;
+        for group in groups.iter() {
+            let members: Vec<String> = ListRef::from_value(group)
+                .and_then(|l| {
+                    l.iter()
+                        .map(|v| v.unpack_str().map(str::to_string))
+                        .collect()
+                })
+                .ok_or_else(not_groups)?;
+            if members.len() < 2 {
+                anyhow::bail!(
+                    "`model(..., exclusive = ...)`: a group holds two parts or more, not {group}"
+                );
+            }
+            for (at, member) in members.iter().enumerate() {
+                if !declared.parts.contains_key(member) {
+                    anyhow::bail!(
+                        "`model(..., exclusive = ...)`: `{member}` is no part `parts` names"
+                    );
+                }
+                if members[..at].contains(member) || declared.group_of(member).is_some() {
+                    anyhow::bail!(
+                        "`model(..., exclusive = ...)`: the part `{member}` is in one group at most, \
+                         once"
+                    );
+                }
+            }
+            declared.exclusive.push(members);
+        }
+        for (a, pa) in &declared.parts {
+            for (b, pb) in &declared.parts {
+                let together =
+                    declared.group_of(a).is_some() && declared.group_of(a) == declared.group_of(b);
+                if a < b && pa.field == pb.field && !together {
+                    anyhow::bail!(
+                        "`model(..., parts = ...)`: the parts `{a}` and `{b}` are both the field \
+                         `{}`; parts share a field only in one `exclusive` group, never served \
+                         together",
+                        pa.field
+                    );
+                }
+            }
+        }
+        Ok(declared)
+    }
+
+    /// The `exclusive` group `part` is in, if any.
+    fn group_of(&self, part: &str) -> Option<&Vec<String>> {
+        self.exclusive.iter().find(|g| g.iter().any(|m| m == part))
     }
 }
 
@@ -217,8 +346,8 @@ pub struct Program {
     model: OwnedFrozenValue,
     tokenizers: BTreeMap<String, (TokenizerSpec, Vec<String>)>,
     parts: PartReads,
-    /// Each part's field of the state, by the part's name.
-    fields: BTreeMap<String, String>,
+    /// Each part's place in the state, and the groups served one at most.
+    declared: Declared,
     media: BTreeMap<String, Media>,
 }
 
@@ -271,12 +400,30 @@ impl Program {
         let fields = state_fields_of(&model);
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
-        for (part, field) in &declared {
+        let state = model
+            .value()
+            .downcast_ref::<FrozenModel>()
+            .expect("a program's `MODEL` is a model")
+            .state
+            .to_value();
+        for (part, place) in &declared.parts {
+            let field = &place.field;
             if !fields.contains(field) {
                 anyhow::bail!(
                     "`{key}`: the part `{part}` is the field `{field}`, which the model's state \
                      has not; a part is the field of the state its weights hang under"
                 );
+            }
+            for path in &place.without {
+                let at: Vec<&str> = std::iter::once(field.as_str())
+                    .chain(path.split('.'))
+                    .collect();
+                if below(state, &at).is_none() {
+                    anyhow::bail!(
+                        "`{key}`: the part `{part}` is `{field}` without `{path}`, which is no \
+                         field below `{field}`"
+                    );
+                }
             }
             let names = read.get(part).cloned().unwrap_or_default();
             parts.insert(part.clone(), names);
@@ -290,7 +437,7 @@ impl Program {
             model,
             tokenizers,
             parts,
-            fields: declared,
+            declared,
             media,
         })
     }
@@ -611,19 +758,26 @@ impl Program {
         Ok(live)
     }
 
+    /// The groups of parts the model serves one of at most
+    /// (`model(..., exclusive = [...])`), each in its declared order: a
+    /// model's drafters, say.
+    pub fn exclusive(&self) -> &[Vec<String>] {
+        &self.declared.exclusive
+    }
+
     /// The parts a deployment serves from `src`: `wanted` (a config's
     /// `parts`), each of which `src` must hold, or, `None`, every part it
-    /// holds.
+    /// holds; and of each `exclusive` group one at most: `drafter` (a
+    /// config's `drafter`), which `src` must hold, where it is the group's,
+    /// else the first the checkpoint holds, in the group's order.
     pub fn serving_parts(
         &self,
         src: &ztensor::Source,
         wanted: Option<&[String]>,
+        drafter: Option<&str>,
     ) -> anyhow::Result<BTreeSet<String>> {
         let live = self.live_parts(src)?;
-        let Some(wanted) = wanted else {
-            return Ok(live);
-        };
-        for part in wanted {
+        let asked = |part: &str| -> anyhow::Result<()> {
             if !self.parts.contains_key(part) {
                 anyhow::bail!("`{}` has no part `{part}`", self.entry);
             }
@@ -634,25 +788,102 @@ impl Program {
                     self.entry
                 );
             }
+            Ok(())
+        };
+        let mut served = match wanted {
+            None => live.clone(),
+            Some(wanted) => {
+                for part in wanted {
+                    asked(part)?;
+                }
+                if let Some(group) = self
+                    .declared
+                    .exclusive
+                    .iter()
+                    .find(|g| g.iter().filter(|m| wanted.contains(m)).count() > 1)
+                {
+                    anyhow::bail!(
+                        "`{}`: the parts asked for hold more than one of {group:?}, which are \
+                         served one at most",
+                        self.entry
+                    );
+                }
+                wanted.iter().cloned().collect()
+            }
+        };
+        if let Some(drafter) = drafter {
+            let group = self.declared.group_of(drafter).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`{}`: `{drafter}` is no part of an `exclusive` group, which a drafter is",
+                    self.entry
+                )
+            })?;
+            asked(drafter)?;
+            served.retain(|p| !group.contains(p));
+            served.insert(drafter.to_string());
         }
-        Ok(wanted.iter().cloned().collect())
+        for group in &self.declared.exclusive {
+            let mut held = group.iter().filter(|m| served.contains(*m));
+            if let Some(first) = held.next().cloned() {
+                served.retain(|p| !group.contains(p) || *p == first);
+            }
+        }
+        Ok(served)
     }
 
-    /// The fields of the state `knobs` cuts: those of the parts the model
-    /// has and it does not serve.
-    fn dead(&self, knobs: &Knobs) -> anyhow::Result<BTreeSet<String>> {
-        let Some(served) = &knobs.parts else {
-            return Ok(BTreeSet::new());
+    /// The paths of the state `knobs` cuts, each `None`: the field of each
+    /// part it does not serve, where no part it serves is that field, and the
+    /// paths below a served part's field it is without.
+    fn dead(&self, knobs: &Knobs) -> anyhow::Result<Vec<Vec<String>>> {
+        let served: BTreeSet<String> = match &knobs.parts {
+            Some(served) => {
+                if let Some(stray) = served.iter().find(|p| !self.parts.contains_key(*p)) {
+                    anyhow::bail!("`{}` has no part `{stray}` to serve", self.entry);
+                }
+                if let Some(group) = self
+                    .declared
+                    .exclusive
+                    .iter()
+                    .find(|g| g.iter().filter(|m| served.contains(*m)).count() > 1)
+                {
+                    anyhow::bail!(
+                        "`{}` serves one at most of {group:?}, and is asked to serve more",
+                        self.entry
+                    );
+                }
+                served.clone()
+            }
+            // Every part, and of each group its first.
+            None => self
+                .declared
+                .parts
+                .keys()
+                .filter(|p| {
+                    self.declared
+                        .group_of(p)
+                        .is_none_or(|g| g.first() == Some(*p))
+                })
+                .cloned()
+                .collect(),
         };
-        if let Some(stray) = served.iter().find(|p| !self.parts.contains_key(*p)) {
-            anyhow::bail!("`{}` has no part `{stray}` to serve", self.entry);
+        let mut paths = Vec::new();
+        let fields: BTreeSet<&String> = self.declared.parts.values().map(|p| &p.field).collect();
+        for field in fields {
+            let owner = self
+                .declared
+                .parts
+                .iter()
+                .find(|(part, place)| place.field == *field && served.contains(*part));
+            match owner {
+                None => paths.push(vec![field.clone()]),
+                Some((_, place)) => paths.extend(place.without.iter().map(|path| {
+                    std::iter::once(field.clone())
+                        .chain(path.split('.').map(str::to_string))
+                        .collect()
+                })),
+            }
         }
-        Ok(self
-            .fields
-            .iter()
-            .filter(|(p, _)| !served.contains(*p))
-            .map(|(_, field)| field.clone())
-            .collect())
+        Ok(paths)
     }
 
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
@@ -910,7 +1141,7 @@ fn stated_of(
         .map(|i| i.read)
         .unwrap_or_default();
     let declared = declared_parts(model);
-    if let Some(part) = parts.keys().find(|p| !declared.contains_key(*p)) {
+    if let Some(part) = parts.keys().find(|p| !declared.parts.contains_key(*p)) {
         anyhow::bail!(
             "`{entry}`: part `{part}` is read but not declared in model(parts=): a model names \
              the parts a deployment may serve without"
@@ -936,19 +1167,16 @@ fn dict_entries<'v>(dict: Value<'v>) -> Option<Vec<(Value<'v>, Value<'v>)>> {
     starlark::values::dict::DictRef::from_value(dict).map(|d| d.iter().collect())
 }
 
-/// The parts `model` declares (`model(..., parts = {...})`): each part's
-/// name and the field of its state it is.
-fn declared_parts(model: &OwnedFrozenValue) -> BTreeMap<String, String> {
+/// The parts `model` declares (`model(..., parts = {...}, exclusive =
+/// [...])`): each part's place in the state, and the groups of them served
+/// one at most. `model` checked them.
+fn declared_parts(model: &OwnedFrozenValue) -> Declared {
     let frozen = model
         .value()
         .downcast_ref::<FrozenModel>()
         .expect("a program's `MODEL` is a model");
-    let text = |v: Value<'_>| v.unpack_str().map(str::to_string);
-    dict_entries(frozen.parts.to_value())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(k, v)| Some((text(k)?, text(v)?)))
-        .collect()
+    Declared::of(frozen.parts.to_value(), frozen.exclusive.to_value())
+        .expect("`model(...)` checked its parts")
 }
 
 /// The media `model` states for each of its parts, by the part's name.
@@ -978,31 +1206,62 @@ fn state_fields_of(model: &OwnedFrozenValue) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `state` with each field of `dead` set to `None`: a part the checkpoint
-/// does not hold, served without.
-fn without<'v>(
-    state: Value<'v>,
-    dead: &BTreeSet<String>,
-    heap: Heap<'v>,
-) -> anyhow::Result<Value<'v>> {
-    if dead.is_empty() {
-        return Ok(state);
+/// The value below `value` at `path`: a field of a struct, or of a
+/// module's state, at each step.
+fn below<'v>(value: Value<'v>, path: &[&str]) -> Option<Value<'v>> {
+    let Some((first, rest)) = path.split_first() else {
+        return Some(value);
+    };
+    let value = crate::star::module::Module::from_value(value).map_or(value, |m| m.state);
+    let s = starlark::values::structs::StructRef::from_value(value)?;
+    let (_, child) = s.iter().find(|(k, _)| k.as_str() == *first)?;
+    below(child, rest)
+}
+
+/// `value` with the value at `path` `None`: a struct, or a module's state,
+/// rebuilt along the way.
+fn cleared<'v>(value: Value<'v>, path: &[String], heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+    let Some((first, rest)) = path.split_first() else {
+        return Ok(Value::new_none());
+    };
+    if value.is_none() {
+        return Ok(value);
     }
-    let s = starlark::values::structs::StructRef::from_value(state)
-        .ok_or_else(|| anyhow::anyhow!("a model with parts has a struct state"))?;
-    let fields: Vec<(String, Value<'v>)> = s
+    if let Some(m) = crate::star::module::Module::from_value(value) {
+        let state = cleared(m.state, path, heap)?;
+        return Ok(heap.alloc(crate::star::module::Module {
+            state,
+            forward: m.forward,
+            spec: m.spec,
+            primary: m.primary,
+        }));
+    }
+    let s = starlark::values::structs::StructRef::from_value(value)
+        .ok_or_else(|| anyhow::anyhow!("`{first}` is cut from {}, no struct", value.get_type()))?;
+    let fields = s
         .iter()
         .map(|(k, v)| {
             let k = k.as_str().to_string();
-            let v = if dead.contains(&k) {
-                Value::new_none()
+            let v = if k == *first {
+                cleared(v, rest, heap)?
             } else {
                 v
             };
-            (k, v)
+            Ok((k, v))
         })
-        .collect();
+        .collect::<anyhow::Result<Vec<(String, Value<'v>)>>>()?;
     Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
+}
+
+/// `state` with each path of `dead` `None`: a part not served, or what a
+/// served part is without.
+fn without<'v>(
+    state: Value<'v>,
+    dead: &[Vec<String>],
+    heap: Heap<'v>,
+) -> anyhow::Result<Value<'v>> {
+    dead.iter()
+        .try_fold(state, |state, path| cleared(state, path, heap))
 }
 
 /// What a deployment states that a model's declarations read: the dtype its

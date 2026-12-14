@@ -191,7 +191,7 @@ fn a_part_cut_is_not_read_from_the_checkpoint() {
     writer.finish().unwrap();
     let src = ztensor::Source::open(&path).unwrap();
     let p = program(ENTRY);
-    let served = p.serving_parts(&src, None).unwrap();
+    let served = p.serving_parts(&src, None, None).unwrap();
     assert!(served.is_empty());
     let knobs = Knobs {
         parts: Some(served),
