@@ -8,7 +8,7 @@ use crate::equivalence::{
     qwen35_hf,
 };
 
-const QWEN35_TINY: Qwen35 = Qwen35 {
+pub(crate) const QWEN35_TINY: Qwen35 = Qwen35 {
     vocab: 248_320,
     hidden: 256,
     layers: 4,
@@ -90,7 +90,7 @@ fn a_contract_that_reads_otherwise_is_named_by_its_first_field() {
     );
 }
 
-const QWEN35_D0P8B: Qwen35 = Qwen35 {
+pub(crate) const QWEN35_D0P8B: Qwen35 = Qwen35 {
     vocab: 248_320,
     hidden: 1024,
     layers: 24,

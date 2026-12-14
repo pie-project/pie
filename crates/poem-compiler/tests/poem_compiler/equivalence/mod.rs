@@ -143,6 +143,29 @@ enum Precisions {
     Older,
     /// What the checkpoint stores ([`Program::stored_precisions`]).
     Stored,
+    /// The deployment's one dtype as the import's target, each group laid
+    /// out as the model's `precisions(target)` states.
+    Target,
+}
+
+/// [`gate`], the program importing to the deployment's one dtype as its
+/// target: each weight's precision what the model's `precisions(target)`
+/// lays out, not what the older deployment states, its activations'
+/// quantization still the deployment's.
+pub fn gate_by_target(
+    deployment: &str,
+    entry: &str,
+    checkpoint: Option<&ztensor::Source>,
+    ids: Option<&Ids>,
+) -> Result<Alike, String> {
+    gated(
+        deployment,
+        entry,
+        checkpoint,
+        ids,
+        Precisions::Target,
+        |_| {},
+    )
 }
 
 /// [`gate`], the program serving `checkpoint` as it is stored: each
@@ -195,6 +218,16 @@ fn gated(
             knobs.precisions = program
                 .stored_precisions(src)
                 .map_err(|e| format!("`{entry}` tells no precisions of the checkpoint: {e:#}"))?;
+        }
+        Precisions::Target => {
+            let [one] = d.deploy.weights[..] else {
+                return Err(format!(
+                    "`{deployment}` stores its weights at {} dtypes, which no one target is",
+                    d.deploy.weights.len()
+                ));
+            };
+            knobs.precisions.clear();
+            knobs.weights = Some(one.dtype);
         }
     }
     knob(&mut knobs);
