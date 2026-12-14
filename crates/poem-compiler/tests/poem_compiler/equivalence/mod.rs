@@ -12,6 +12,8 @@
 //! The knobs are the deployment's, each weight's activations' quantization
 //! stated by its group (`act`), as a program is given it.
 
+pub mod gpt2;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
