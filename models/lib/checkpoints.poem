@@ -5,8 +5,9 @@
 #
 # A weight of a part (`part = "vision"`, the state's field `s.vision`) is read
 # only where the checkpoint holds the part: one holding none of its weights
-# serves without it, its field `None`, so `checkpoints(b, s)` and `forward`
-# read it under `if s.vision != None:`. One holding some of them is refused.
+# serves without it, its field `None`: a `read_*` of a part's weight skips
+# one cut so, and `forward` reads it under `if s.vision != None:`. One
+# holding some of them is refused.
 #
 # They sit apart from `codec.poem` so that file, which every older package's
 # digest follows, stays as it is.
@@ -20,6 +21,8 @@ def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
         if part != None:
             b.reads_part(part, names)
         return
+    if w == None and part != None:
+        return
     weight(b, w, names, rows = rows, quantized = quantized)
 
 def read_stack(b, w, legs, part = None):
@@ -27,6 +30,8 @@ def read_stack(b, w, legs, part = None):
     if not b.reads_weights:
         if part != None:
             b.reads_part(part, legs)
+        return
+    if w == None and part != None:
         return
     stack(b, w, legs)
 
@@ -36,6 +41,8 @@ def read_bank(b, w, experts, part = None):
         if part != None:
             b.reads_part(part, experts, prefix = True)
         return
+    if w == None and part != None:
+        return
     bank(b, w, experts)
 
 def read_stacked_bank(b, w, stem, legs = None, part = None):
@@ -43,5 +50,7 @@ def read_stacked_bank(b, w, stem, legs = None, part = None):
     if not b.reads_weights:
         if part != None:
             b.reads_part(part, stem, prefix = True)
+        return
+    if w == None and part != None:
         return
     stacked_bank(b, w, stem, legs)
