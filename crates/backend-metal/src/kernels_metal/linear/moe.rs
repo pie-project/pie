@@ -971,7 +971,10 @@ fn mpp_point(
 
 /// The MPP point of a routed MXFP4 matmul, as `(row tile, column tile, simdgroups)`: the
 /// codes are decoded into threadgroup bfloat a 64-wide slice at a time, so a row tile is
-/// the sorted tile, inside one expert's rows.
+/// the sorted tile, inside one expert's rows. A 16-row tile takes it too: over a decode wave
+/// of distinct prompts on gpt-oss-20b (16 and 32 rows, 2 to 4 routes an expert) its routed
+/// matmuls take 20.5 and 26.1 ms a step on an M5 Max where the simdgroup kernel took 34.8
+/// and 41.0.
 fn mxfp4_mpp_point(
     x: Tensor,
     bank: Bank,
@@ -987,7 +990,7 @@ fn mxfp4_mpp_point(
         && bank.group == MXFP4_BLOCK
         && bank.bits == 4
         && whole
-        && tile >= 32
+        && tile >= 16
         && x.width.is_multiple_of(64)
         && y.width.is_multiple_of(64);
     fits.then_some((tile, 64, 4))

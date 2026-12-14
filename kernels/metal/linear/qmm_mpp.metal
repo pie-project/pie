@@ -382,7 +382,8 @@ mxfp4_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
     }
   } decode{code_row, exponent_row + byte / 16, n * LD + byte * 2};
   // An expert's rows fill its tiles from the front, so a tile whose later rows no route
-  // claimed multiplies only its leading 16 or 32 rows.
+  // claimed multiplies only its leading 16 or 32 rows (of 64), or 8 (of 16: a decode wave's
+  // few routes an expert).
   if constexpr (M == 64) {
     if (perm[row + 16] < 0) {
       mxfp4_mpp_rows<16, N, S, BK, LD, BIAS>(input, output, width, columns, bias, column, row,
@@ -392,6 +393,13 @@ mxfp4_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
     if (perm[row + 32] < 0) {
       mxfp4_mpp_rows<32, N, S, BK, LD, BIAS>(input, output, width, columns, bias, column, row,
                                              column_tile, staged, decode);
+      return;
+    }
+  }
+  if constexpr (M == 16) {
+    if (perm[row + 8] < 0) {
+      mxfp4_mpp_rows<8, N, S, BK, LD, BIAS>(input, output, width, columns, bias, column, row,
+                                            column_tile, staged, decode);
       return;
     }
   }
