@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod channel_tests;
+
 use crate::rt::Instant;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -2211,8 +2214,13 @@ impl Lane {
                             channel_id = id.0,
                             "scheduler close_channel failed: channel {id} is unknown or stale"
                         );
-                    } else {
+                    } else if channels.engine_registered(id) {
                         valid.push(id);
+                    } else {
+                        channels.remove(id);
+                        if let Some(roles) = roles_of(engine_idx) {
+                            roles.lock().unwrap().close_channel(id);
+                        }
                     }
                 }
                 if !valid.is_empty() {
