@@ -279,7 +279,7 @@ pub struct SdpaMppRows {
     pub from: u32,
     pub direct_from: u32,
     pub paired_below: u32,
-    /// `kernel.sdpa.register`: 64-, 128- and 256-wide heads over a bf16 pool
+    /// `kernel.sdpa.register`: 64-, 128-, 256- and 512-wide heads over a bf16 pool
     /// attend on the register-resident tensor-op kernel (`attn/sdpa_nax.metal`).
     pub register: bool,
 }

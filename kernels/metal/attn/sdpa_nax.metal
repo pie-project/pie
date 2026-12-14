@@ -53,7 +53,8 @@ nax_pv(thread nax_frag<float> (&of)[TD], const thread nax_frag<bfloat> &p0,
 // registers) a head's two simdgroups each own half its width: each multiplies
 // its half of the queries and keys, the two trade partial scores through
 // threadgroup memory and sum them in one order, so both take the same
-// softmax, and each lands its half of the output. The arguments are
+// softmax, and each lands its half of the output; with `SPLIT` 4 (512-wide
+// heads) four simdgroups a quarter each, alike. The arguments are
 // `attn/q8_mpp.metal`'s (`attn::q8::attention`): rows of several requests, each
 // row's position, mask word and window, answered as that kernel answers them.
 template <int D, int P, bool LSE, int SPLIT>
@@ -76,7 +77,7 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
          ushort sg [[simdgroup_index_in_threadgroup]],
          ushort sgs [[simdgroups_per_threadgroup]]) {
   static_assert(P == 16 || P == 32, "a 32-key step is one page of 32 or two of 16");
-  static_assert(SPLIT == 1 || SPLIT == 2, "a head is one simdgroup or two");
+  static_assert(SPLIT == 1 || SPLIT == 2 || SPLIT == 4, "a head is one simdgroup, two or four");
   // This simdgroup's share of the head's width: TD fragments from column `share`.
   constexpr int TD = D / 16 / SPLIT;
   static_assert(TD % 2 == 0, "the output's fragments pair");
@@ -126,18 +127,21 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
     int end = sub + 1;
     while (end < 16 && row0 + end < rows && owners[row0 + end] == req)
       ++end;
-    int last = 0, first = 0x7fffffff, least = 0x7fffffff;
-    bool plain = window <= 0;
+    int last = 0, first = 0x7fffffff, least = 0x7fffffff, latest = 0;
+    bool plain = true;
     for (int r = sub; r < end; ++r) {
       const int p = positions[row0 + r];
       const uint w = enabled[row0 + r];
       last = max(last, (w & 3u) == 2 ? int(ptr[req + 1] - ptr[req]) * P - 1 : p);
-      first = min(first, window > 0 ? max(0, p - window + 1) : 0);
+      const int from = window > 0 ? max(0, p - window + 1) : 0;
+      first = min(first, from);
+      latest = max(latest, from);
       least = min(least, p);
       plain = plain && (w & 3u) == 0;
     }
-    // Every row of the simdgroup in this run, none masked or windowed: a step
-    // wholly at or below the least position keeps every score.
+    // Every row of the simdgroup in this run, none masked: a step wholly at or
+    // below the least position and at or past the latest window start keeps
+    // every score (a sliding layer's steps inside every row's window).
     plain = plain && sub == 0 && end == 16;
     bool mine[2];
 #pragma unroll
@@ -193,12 +197,15 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
         slot[96] = float4(s1[4], s1[5], s1[6], s1[7]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const threadgroup float4 *a = reinterpret_cast<const threadgroup float4 *>(traded) +
-                                      ((parity * 4 + (sg & ~1)) * 4) * 32 + lane;
-        const threadgroup float4 *b = a + 4 * 32;
+                                      ((parity * 4 + (sg & ~(SPLIT - 1))) * 4) * 32 + lane;
         float4 q[4];
 #pragma unroll
-        for (short i = 0; i < 4; ++i)
-          q[i] = a[i * 32] + b[i * 32];
+        for (short i = 0; i < 4; ++i) {
+          q[i] = a[i * 32];
+#pragma unroll
+          for (short w = 1; w < SPLIT; ++w)
+            q[i] += a[(w * 4 + i) * 32];
+        }
 #pragma unroll
         for (short j = 0; j < 4; ++j) {
           s0[j] = q[0][j];
@@ -273,12 +280,20 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
       // probability is not zero, so a generic step reads those rows as zero.
       nax_pv<TD, GENERIC>(of, p0, p1, vplane, v_at, kstride, sc, base, last);
     };
+    // The unmasked steps, [from, to) where the run is plain, walked in a loop of their own.
+    int from = ((latest + 31) / 32) * 32, to = ((least + 1) / 32) * 32;
+    if (!plain || to <= from)
+      from = to = 0;
     int base = (first / 32) * 32;
-    if (plain)
-      for (; base + 31 <= least; base += 32)
-        step(false_type{}, base);
-    for (; base <= last; base += 32)
-      step(true_type{}, base);
+    while (base <= last) {
+      if (base == from && from < to)
+        for (; base < to; base += 32)
+          step(false_type{}, base);
+      else {
+        step(true_type{}, base);
+        base += 32;
+      }
+    }
     sub = end;
   }
 #pragma unroll
@@ -319,3 +334,5 @@ SDPA_NAX(64, 16, true, 1, "sdpa_nax_lse_d64_p16")
 SDPA_NAX(64, 32, true, 1, "sdpa_nax_lse_d64_p32")
 SDPA_NAX(256, 16, false, 2, "sdpa_nax_d256_p16")
 SDPA_NAX(256, 32, false, 2, "sdpa_nax_d256_p32")
+SDPA_NAX(512, 16, false, 4, "sdpa_nax_d512_p16")
+SDPA_NAX(512, 32, false, 4, "sdpa_nax_d512_p32")

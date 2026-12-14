@@ -21,6 +21,13 @@ pub(super) fn mpp_serves(dim: u32, page_size: i32) -> bool {
     matches!(dim, 64 | 128 | 256) && super::arbiter::MPP_PAGE_SIZES.contains(&page_size)
 }
 
+/// Whether the register-fed kernel alone serves a `dim`-wide head over a bf16
+/// pool of `page_size`-token pages: 512-wide heads (Gemma 4's global layers),
+/// four simdgroups a head, which the MPP kernel has no form of.
+pub(super) fn register_only(dim: u32, page_size: i32, register: bool) -> bool {
+    register && dim == 512 && super::arbiter::MPP_PAGE_SIZES.contains(&page_size)
+}
+
 /// Whether the MPP kernel serves these rows over a pool stored as it was written.
 pub(super) fn mpp_fits(
     q: Tensor,
@@ -33,7 +40,7 @@ pub(super) fn mpp_fits(
     causal
         && (!lse || dim == 64)
         && q.rows >= rows.from
-        && mpp_serves(dim, pool.page_size)
+        && (mpp_serves(dim, pool.page_size) || register_only(dim, pool.page_size, rows.register))
         && pool.keys.dtype == Dtype::Bf16
         && pool.values.dtype == Dtype::Bf16
         && pool.head_stride == u64::from(dim)
@@ -65,12 +72,13 @@ pub(super) fn attention(
         paired_below,
         register,
     } = rows;
+    let wide = !q8 && register_only(dim, pool.page_size, register);
     let mpp = allow_mpp
         && causal
         && (lse.is_none() || (dim == 64 && !q8))
         // A q8 pool's kernels read 32-token pages; a bf16 pool's, 32 or 16.
-        && (pool.page_size == 32 || (!q8 && mpp_serves(dim, pool.page_size)))
-        && (matches!(dim, 128 | 256) || (dim == 64 && !q8))
+        && (pool.page_size == 32 || (!q8 && mpp_serves(dim, pool.page_size)) || wide)
+        && (matches!(dim, 128 | 256) || (dim == 64 && !q8) || wide)
         && q.rows >= from;
     let p16 = mpp && pool.page_size == 16;
     // The register-resident kernel: 16 rows of up to four neighbouring heads a
@@ -81,10 +89,14 @@ pub(super) fn attention(
         && !q8
         && match dim {
             64 => true,
-            128 | 256 => lse.is_none(),
+            128 | 256 | 512 => lse.is_none(),
             _ => false,
         };
-    let split = if dim == 256 { 2u32 } else { 1 };
+    let split = match dim {
+        256 => 2u32,
+        512 => 4,
+        _ => 1,
+    };
     let nax_heads = [4 / split, 2]
         .into_iter()
         .find(|h| shape.q_heads.is_multiple_of(*h))
@@ -101,6 +113,8 @@ pub(super) fn attention(
         "q8_vector_gqa_2"
     } else if nax {
         match (lse.is_some(), dim, pool.page_size) {
+            (false, 512, 16) => "sdpa_nax_d512_p16",
+            (false, 512, _) => "sdpa_nax_d512_p32",
             (false, 256, 16) => "sdpa_nax_d256_p16",
             (false, 256, _) => "sdpa_nax_d256_p32",
             (false, 128, 16) => "sdpa_nax_d128_p16",

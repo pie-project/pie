@@ -14,7 +14,8 @@ fn mpp_attention_over_a_bf16_pool_matches_fp64() {
     // MPP ships with Metal 4, which is what the elastic pool asks of the device too.
     let handles = Handles::new();
     let pipes = Pipelines::new();
-    // The threadgroup kernel, then the register-resident one for 64-, 128- and 256-wide heads.
+    // The threadgroup kernel, then the register-resident one for 64-, 128-, 256- and (its
+    // own) 512-wide heads.
     for register in [false, true] {
         let tuning = backend_metal::chip::tuning(
             &format!("[kernel]\nsdpa.prefill = \"mpp\"\nsdpa.register = {register}"),
@@ -41,7 +42,12 @@ fn mpp_attention_over_a_bf16_pool_matches_fp64() {
             (64, 77, 4, 2, 2, 6, 3, 32),
             (256, 77, 3, 1, 1, 6, 3, 16),
             (256, 130, 6, 2, 2, 6, 3, 32),
+            (512, 35, 4, 1, 3, 3, 65, 32),
+            (512, 300, 4, 2, 1, 23, 65, 16),
         ] {
+            if d == 512 && !register {
+                continue;
+            }
             let form = attn::arbiter::prefill_form(d as u32, page as i32, &tuning);
             assert_eq!(
                 form,
@@ -87,7 +93,16 @@ fn mpp_attention_over_a_bf16_pool_matches_fp64() {
             }
             .paged_densely();
             // mode 0 is plain causal, 1 a sparse mask, 2 a mask that also admits later keys.
-            for (window, mode) in [(None, 0u8), (Some(19u32), 1), (None, 1), (None, 2)] {
+            // The unmasked windows take the register kernel's unmasked steps inside every
+            // row's window.
+            for (window, mode) in [
+                (None, 0u8),
+                (Some(19u32), 1),
+                (None, 1),
+                (None, 2),
+                (Some(19), 0),
+                (Some(100), 0),
+            ] {
                 let mask: Vec<u8> = (0..m * np * page).map(|i| u8::from(i % 7 != 0)).collect();
                 let mb = upload(&mask);
                 let eb = upload(&mask_words(&vec![u32::from(mode); m]));
