@@ -13,6 +13,7 @@ pub mod convnext;
 pub mod depth_anything2;
 pub mod dino2;
 pub mod dino3;
+pub mod sam2;
 pub mod siglip2;
 pub mod timesfm2;
 pub mod vggt;

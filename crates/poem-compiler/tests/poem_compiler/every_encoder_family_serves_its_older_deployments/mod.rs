@@ -14,6 +14,7 @@ mod convnext;
 mod depth_anything2;
 mod dino2;
 mod dino3;
+mod sam2;
 mod siglip2;
 mod timesfm2;
 mod vggt;

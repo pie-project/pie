@@ -1,0 +1,28 @@
+# sam2-mini: a miniature of the family at test widths.
+
+load("./lib/sam2.poem", "sam2")
+
+SIZE = struct(
+    layers = 5,
+    dims = [64, 128, 128, 256],
+    heads = [1, 2, 2, 4],
+    blocks = [1, 1, 2, 1],
+    image_size = 128,
+    fpn_dim = 128,
+    dec_dim = 128,
+    dec_heads = 4,
+    dec_layers = 1,
+    dec_mlp = 256,
+    mem_dim = 128,
+    mem_kv_dim = 64,
+    mem_heads = 1,
+    mem_layers = 1,
+    mem_ffn = 256,
+    mem_enc_dim = 128,
+    mem_out_ch = 64,
+    fuser_layers = 1,
+    fuser_inter = 256,
+    eps = 1e-6,
+)
+
+MODEL = sam2(SIZE)
