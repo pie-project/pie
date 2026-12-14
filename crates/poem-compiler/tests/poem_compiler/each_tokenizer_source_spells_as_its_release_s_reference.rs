@@ -61,6 +61,7 @@ fn esm2() -> TokenizerSpec {
             .map(|(t, id)| (t.to_string(), id)),
         ),
         roles: BTreeMap::new(),
+        offset: 0,
     }
 }
 
@@ -100,6 +101,7 @@ fn clip() -> TokenizerSpec {
             ("<|endoftext|>".to_string(), 49407),
         ]),
         roles: BTreeMap::new(),
+        offset: 0,
     }
 }
 
@@ -194,6 +196,7 @@ fn qwen3_tts() -> TokenizerSpec {
                 .map(|(t, id)| (t.to_string(), id)),
         ),
         roles: BTreeMap::new(),
+        offset: 0,
     }
 }
 

@@ -161,6 +161,7 @@ mod tests {
             vocab: 259,
             specials: BTreeMap::from([("<|end|>".to_string(), 258)]),
             roles: BTreeMap::new(),
+            offset: 0,
         }
     }
 
@@ -341,6 +342,7 @@ mod tests {
             vocab: from_json.vocab_size() as u32,
             specials: specials.clone(),
             roles: BTreeMap::new(),
+            offset: 0,
         };
         let (spec, from_json) = [true, false]
             .into_iter()

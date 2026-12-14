@@ -28,6 +28,7 @@ fn spec(kind: Kind, vocab: u32, specials: &[(&str, u32)]) -> TokenizerSpec {
             .map(|(token, id)| (token.to_string(), *id))
             .collect::<BTreeMap<_, _>>(),
         roles: BTreeMap::new(),
+        offset: 0,
     }
 }
 
@@ -208,6 +209,28 @@ fn a_sentencepiece_bpe_splits_its_cjk_pieces_as_the_spec_states() {
     assert_eq!(split.encode("a b"), whole.encode("a b"));
     let rebuilt = Tokenizer::from_canonical(&split.to_canonical().unwrap()).unwrap();
     assert_eq!(rebuilt.encode("<special>你好"), vec![262, 263, 264]);
+}
+
+#[test]
+fn a_spec_shifts_the_sources_ids_by_its_offset() {
+    let shifted = |specials: &[(&str, u32)]| TokenizerSpec {
+        offset: 2,
+        ..spec(byte_bpe(Some(SPLIT)), 263, specials)
+    };
+    let below = [("<pad>", 0), ("<bos>", 1), ("<|special|>", 262)];
+    let tokenizer = read(&shifted(&below), &byte_level()).unwrap();
+    // The source's ids two higher, the specials it does not hold below them.
+    assert_eq!(tokenizer.encode("1234"), vec![259, u32::from(b'4') + 2]);
+    assert_eq!(tokenizer.encode("<bos>1"), vec![1, u32::from(b'1') + 2]);
+    assert_eq!(tokenizer.decode(&[1, 259], Specials::Skip), "123");
+    assert_eq!(tokenizer.token_to_id("<|special|>"), Some(262));
+    let rebuilt = Tokenizer::from_canonical(&tokenizer.to_canonical().unwrap()).unwrap();
+    assert_eq!(
+        rebuilt.encode("<pad>1234"),
+        vec![0, 259, u32::from(b'4') + 2]
+    );
+    let err = refusal(read(&shifted(&[("<pad>", 0)]), &byte_level()));
+    assert!(err.contains("names no special at id 1"), "{err}");
 }
 
 #[test]
@@ -420,6 +443,7 @@ impl Vocabulary {
                 ("<|im_end|>".to_string(), vocab - 2),
             ]),
             roles: BTreeMap::new(),
+            offset: 0,
         }
     }
 }
@@ -670,6 +694,30 @@ fn a_vocabulary_list_split_on_whitespace_drops_the_gaps() {
     // Unsplit, the space is a character the list does not hold.
     let tok = list(&list_spec(None), LIST).unwrap();
     assert_eq!(tok.encode("LA GV"), [4, 5, 3, 6, 7]);
+}
+
+#[test]
+fn a_vocabulary_list_shifted_by_its_offset_reads_its_specials_past_it() {
+    // F5-TTS's: the list's ids one higher, 0 the filler below them.
+    let shifted = |specials: &[(&str, u32)]| TokenizerSpec {
+        offset: 1,
+        ..spec(
+            Kind::CharBpe {
+                split: None,
+                unk_id: Some(3),
+                space_as: None,
+            },
+            11,
+            specials,
+        )
+    };
+    let tok = list(&shifted(&[("<filler>", 0), ("<eos>", 3), ("<mask>", 10)]), LIST).unwrap();
+    assert_eq!(tok.vocab_size(), 11);
+    assert_eq!(tok.encode("LZ<mask>"), [5, 4, 10]);
+    assert_eq!(tok.token_to_id("<filler>"), Some(0));
+    // A special is checked on the list's line, the shift below it.
+    let err = refusal(list(&shifted(&[("<filler>", 0), ("<eos>", 2)]), LIST));
+    assert!(err.contains("\"<eos>\" at id 1"), "{err}");
 }
 
 #[test]

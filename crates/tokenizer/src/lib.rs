@@ -327,6 +327,74 @@ impl Tokenizer {
             .expect("raw vocabulary must produce a valid tokenizer")
     }
 
+    /// The tokenizer with every id `offset` higher, each id below it the
+    /// special of `specials` stated there.
+    pub(crate) fn offset_by(
+        self,
+        offset: u32,
+        specials: &std::collections::BTreeMap<String, u32>,
+    ) -> anyhow::Result<Self> {
+        let named: std::collections::BTreeMap<u32, &str> = specials
+            .iter()
+            .filter(|(_, id)| **id < offset)
+            .map(|(token, id)| (*id, token.as_str()))
+            .collect();
+        let mut below = Vec::with_capacity(offset as usize);
+        for id in 0..offset {
+            let token = named.get(&id).with_context(|| {
+                format!(
+                    "the spec shifts the source's ids by {offset} and names no special at id \
+                     {id}; each id below the shift is a special the spec states"
+                )
+            })?;
+            below.push(token.to_string());
+        }
+        let shift = |id: &mut Option<u32>| {
+            if let Some(id) = id {
+                *id += offset;
+            }
+        };
+        let mut pipeline = self.pipeline;
+        match &mut pipeline {
+            Pipeline::ByteLevelRegex { .. } => {}
+            Pipeline::CharBpe {
+                unk_token_id,
+                space_id,
+                ..
+            } => {
+                shift(unk_token_id);
+                shift(space_id);
+            }
+            Pipeline::ByteFallbackReplace { unk_token_id, .. } => shift(unk_token_id),
+            other => anyhow::bail!(
+                "the spec shifts the source's ids, which a BPE's are, and the source is a `{}`",
+                other.family()
+            ),
+        }
+        let bpe = self.bpe.shifted(
+            below
+                .iter()
+                .map(|token| token.as_bytes().to_vec())
+                .collect(),
+        )?;
+        let mut added_tokens: Vec<AddedToken> = below
+            .into_iter()
+            .enumerate()
+            .map(|(id, content)| AddedToken {
+                id: id as u32,
+                content,
+                special: true,
+                lstrip: false,
+                rstrip: false,
+            })
+            .collect();
+        added_tokens.extend(self.added_tokens.into_iter().map(|token| AddedToken {
+            id: token.id + offset,
+            ..token
+        }));
+        Self::new(bpe, pipeline, added_tokens)
+    }
+
     pub fn from_file(path: &std::path::Path) -> anyhow::Result<Self> {
         loader::from_file(path)
     }

@@ -103,7 +103,13 @@ fn spec(
         vocab,
         specials: specials.entries.into_iter().collect(),
         roles: roles.entries.into_iter().collect(),
+        offset: 0,
     })
+}
+
+/// `spec`, its ids `offset` higher than the source's.
+fn shifted(spec: SpecValue, offset: u32) -> SpecValue {
+    SpecValue(TokenizerSpec { offset, ..spec.0 })
 }
 
 const METASPACE: &str = "\u{2581}";
@@ -112,6 +118,9 @@ const METASPACE: &str = "\u{2581}";
 fn kinds(builder: &mut MethodsBuilder) {
     /// Byte-level BPE (GPT-2, tiktoken, CLIP's with `lowercase`,
     /// `collapse_whitespace`, `nfc` and `end_of_word = "</w>"`).
+    /// `offset` (here, `char_bpe` and `sentencepiece_bpe`): how much higher
+    /// the model's ids are than the source's, each id below it a special
+    /// `specials` states.
     fn byte_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
@@ -125,23 +134,28 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = false)] collapse_whitespace: bool,
         #[starlark(require = named, default = false)] lowercase: bool,
         #[starlark(require = named, default = NoneOr::None)] end_of_word: NoneOr<String>,
+        #[starlark(require = named, default = 0)] offset: u32,
     ) -> anyhow::Result<SpecValue> {
-        Ok(spec(
-            vocab,
-            specials,
-            roles,
-            Kind::ByteBpe {
-                split: split.into_option(),
-                prefer_whole_token,
-                nfc,
-                collapse_whitespace,
-                lowercase,
-                end_of_word: end_of_word.into_option(),
-            },
+        Ok(shifted(
+            spec(
+                vocab,
+                specials,
+                roles,
+                Kind::ByteBpe {
+                    split: split.into_option(),
+                    prefer_whole_token,
+                    nfc,
+                    collapse_whitespace,
+                    lowercase,
+                    end_of_word: end_of_word.into_option(),
+                },
+            ),
+            offset,
         ))
     }
 
-    /// BPE over characters, split on whitespace.
+    /// BPE over characters, split on whitespace; `space_as` the token each
+    /// space of the text is spelled as, where the release spells it so.
     fn char_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
@@ -152,16 +166,20 @@ fn kinds(builder: &mut MethodsBuilder) {
         roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = NoneOr::None)] unk_id: NoneOr<u32>,
         #[starlark(require = named, default = NoneOr::None)] space_as: NoneOr<String>,
+        #[starlark(require = named, default = 0)] offset: u32,
     ) -> anyhow::Result<SpecValue> {
-        Ok(spec(
-            vocab,
-            specials,
-            roles,
-            Kind::CharBpe {
-                split: split.into_option(),
-                unk_id: unk_id.into_option(),
-                space_as: space_as.into_option(),
-            },
+        Ok(shifted(
+            spec(
+                vocab,
+                specials,
+                roles,
+                Kind::CharBpe {
+                    split: split.into_option(),
+                    unk_id: unk_id.into_option(),
+                    space_as: space_as.into_option(),
+                },
+            ),
+            offset,
         ))
     }
 
@@ -214,7 +232,9 @@ fn kinds(builder: &mut MethodsBuilder) {
     }
 
     /// SentencePiece-style BPE: spaces as a marker, bytes it cannot spell as
-    /// `<0xNN>` pieces. `prepend` is `"none"`, `"always"` or `"first"`.
+    /// `<0xNN>` pieces. `prepend` is `"none"`, `"always"` or `"first"`;
+    /// `split_cjk`, whether a piece of two CJK characters or more encodes as
+    /// its characters' pieces.
     fn sentencepiece_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
@@ -226,6 +246,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
         #[starlark(require = named, default = false)] split_cjk: bool,
+        #[starlark(require = named, default = 0)] offset: u32,
     ) -> anyhow::Result<SpecValue> {
         let prepend = match prepend.as_str() {
             "none" => Prepend::None,
@@ -236,16 +257,19 @@ fn kinds(builder: &mut MethodsBuilder) {
                  \"always\" or \"first\""
             ),
         };
-        Ok(spec(
-            vocab,
-            specials,
-            roles,
-            Kind::SentencePieceBpe {
-                replacement,
-                prepend,
-                unk_id,
-                split_cjk,
-            },
+        Ok(shifted(
+            spec(
+                vocab,
+                specials,
+                roles,
+                Kind::SentencePieceBpe {
+                    replacement,
+                    prepend,
+                    unk_id,
+                    split_cjk,
+                },
+            ),
+            offset,
         ))
     }
 }

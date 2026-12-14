@@ -32,6 +32,16 @@ pub struct TokenizerSpec {
     /// ([`crate::contract::roles`]) and answered to a guest by name.
     #[serde(default)]
     pub roles: BTreeMap<String, String>,
+    /// How much higher the model's ids are than the source's: a source
+    /// id `i` is the model's `i + offset`. Each id below it is one of
+    /// `specials`, a token the source does not hold. The kind's ids
+    /// (`unk_id`) are the source's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: u32,
+}
+
+fn is_zero(offset: &u32) -> bool {
+    *offset == 0
 }
 
 /// The pipeline family and the parameters it needs.
@@ -519,6 +529,29 @@ impl Kind {
 }
 
 impl TokenizerSpec {
+    /// The spec as its source states the ids, `offset` below the model's:
+    /// its count less the shift, and only the specials at or past it.
+    fn as_its_source_states(&self) -> Result<TokenizerSpec> {
+        let vocab = self.vocab.checked_sub(self.offset).with_context(|| {
+            format!(
+                "the spec shifts the source's ids by {} past its {}-token vocabulary",
+                self.offset, self.vocab
+            )
+        })?;
+        Ok(TokenizerSpec {
+            kind: self.kind.clone(),
+            vocab,
+            specials: self
+                .specials
+                .iter()
+                .filter(|(_, id)| **id >= self.offset)
+                .map(|(token, id)| (token.clone(), id - self.offset))
+                .collect(),
+            roles: self.roles.clone(),
+            offset: 0,
+        })
+    }
+
     /// The vocabulary count and every pinned special.
     ///
     /// A source may spell more ids than the spec states, but only as added
@@ -563,7 +596,19 @@ impl Tokenizer {
     /// A tokenizer read from `source` the way `spec` states, and verified
     /// against it.
     pub fn from_spec(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
-        let tokenizer = Self::from_source(spec, source)?;
+        let unshifted;
+        let source_spec = if spec.offset > 0 {
+            unshifted = spec.as_its_source_states()?;
+            &unshifted
+        } else {
+            spec
+        };
+        let tokenizer = Self::from_source(source_spec, source)?;
+        let tokenizer = if spec.offset > 0 {
+            tokenizer.offset_by(spec.offset, &spec.specials)?
+        } else {
+            tokenizer
+        };
         let tokenizer = spec.kind.amend(tokenizer)?;
         spec.verify(&tokenizer)?;
         Ok(tokenizer)
@@ -672,6 +717,7 @@ mod tests {
             vocab: 300,
             specials: BTreeMap::from([("<|end|>".to_string(), 299)]),
             roles: BTreeMap::from([("pad".to_string(), "<|end|>".to_string())]),
+            offset: 0,
         };
         let json = serde_json::to_string(&spec).unwrap();
         assert_eq!(serde_json::from_str::<TokenizerSpec>(&json).unwrap(), spec);
