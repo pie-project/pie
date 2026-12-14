@@ -25,6 +25,7 @@ pub mod altered;
 pub mod deepseek4;
 pub mod encoders;
 pub mod glm4;
+pub mod minimax_m2;
 pub mod quant;
 pub mod qwen;
 
