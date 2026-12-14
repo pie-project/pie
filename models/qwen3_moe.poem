@@ -326,23 +326,44 @@ def model(c, deploy):
 
 def checkpoints(m):
     c = m.spec
+    states = {
+        "hidden_size": c.hidden,
+        "vocab_size": c.vocab,
+        "num_attention_heads": c.q_heads,
+        "num_key_value_heads": c.kv_heads,
+        "head_dim": c.head_dim,
+        "num_hidden_layers": len(m.layers),
+        "moe_intermediate_size": c.inter,
+        "num_experts": m.layers[0].gate.shape[0],
+        "num_experts_per_tok": c.top_k,
+        "rms_norm_eps": c.eps,
+        "rope_theta": c.theta,
+    }
+
+    def read_mlx(reads, m):
+        reads.read(m.embed, "model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.norm.weight")
+        reads.read(m.head, "lm_head.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda tail: "model.layers.{}.{}".format(l, tail)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.attn.q, n("self_attn.q_proj.weight"))
+            reads.read(w.attn.k, n("self_attn.k_proj.weight"))
+            reads.read(w.attn.v, n("self_attn.v_proj.weight"))
+            reads.read(w.attn.o, n("self_attn.o_proj.weight"))
+            reads.read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
+            reads.read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read(w.router, n("mlp.gate.weight"))
+            reads.read(w.gate, n("mlp.switch_mlp.gate_proj.weight"))
+            reads.read(w.up, n("mlp.switch_mlp.up_proj.weight"))
+            reads.read(w.down, n("mlp.switch_mlp.down_proj.weight"))
+
     return [
         checkpoint(
             "hf",
             recognizes = lambda checkpoint: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
-            states = {
-                "hidden_size": c.hidden,
-                "vocab_size": c.vocab,
-                "num_attention_heads": c.q_heads,
-                "num_key_value_heads": c.kv_heads,
-                "head_dim": c.head_dim,
-                "num_hidden_layers": len(m.layers),
-                "moe_intermediate_size": c.inter,
-                "num_experts": m.layers[0].gate.shape[0],
-                "num_experts_per_tok": c.top_k,
-                "rms_norm_eps": c.eps,
-                "rope_theta": c.theta,
-            },
+            states = states,
             map = [
                 ("model.embed_tokens.weight", "embed"),
                 ("model.norm.weight", "final_norm.w"),
@@ -360,5 +381,13 @@ def checkpoints(m):
                 ("model.layers.{l}.mlp.experts.{e}.up_proj.weight", "layers.{l}.up"),
                 ("model.layers.{l}.mlp.experts.{e}.down_proj.weight", "layers.{l}.down"),
             ],
+        ),
+        # mlx_lm's conversion: each layer's experts stacked under `switch_mlp`,
+        # quantized with their scales and biases beside them.
+        checkpoint(
+            "mlx",
+            recognizes = lambda checkpoint: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.switch_mlp.down_proj.weight"),
+            states = states,
+            extra = read_mlx,
         ),
     ]
