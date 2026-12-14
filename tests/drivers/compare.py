@@ -8,13 +8,16 @@ built on, and the arrival time. Two recordings diff to nothing when the
 driver answers as compat does. See README.md.
 
     python3 compare.py record BASE_URL OUT.jsonl
-    python3 compare.py diff COMPAT.jsonl DRIVER.jsonl
+    python3 compare.py gate COMPAT1.jsonl COMPAT2.jsonl [COMPAT3.jsonl ...] DRIVER.jsonl
+    python3 compare.py diff A.jsonl B.jsonl         # any two recordings
+    python3 compare.py bench BASE_URL OUT.json     # greedy tokens a second
 """
 from __future__ import annotations
 
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -41,6 +44,12 @@ CASES = [
     ("chat_structural_tag", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Call get_weather for Paris, writing <function=get_weather>{...}</function>."}],
         "response_format": {"type": "structural_tag", "structures": [{"begin": "<function=get_weather>", "schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}, "end": "</function>"}], "triggers": ["<function="]},
         "max_tokens": 80, "seed": 8, "temperature": 0.6, "chat_template_kwargs": {"enable_thinking": False}}),
+    # Long generations; greedy and `speculative: true` ones are drafted where the
+    # deployment has a block drafter (DFlash, DSpark) and the server is idle.
+    ("long_greedy", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Explain how a refrigerator works."}], "max_tokens": 300, "temperature": 0, "return_token_ids": True}),
+    ("long_greedy_stream", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Write a haiku about rain."}], "max_tokens": 200, "temperature": 0, "stream": True,
+        "chat_template_kwargs": {"enable_thinking": False}}),
+    ("long_speculative_sampled", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Tell me a fact about owls."}], "max_tokens": 200, "temperature": 0.7, "seed": 23, "speculative": True, "return_token_ids": True}),
     ("chat_json", "/v1/chat/completions", {"messages": [{"role": "user", "content": "A JSON object with a name."}], "response_format": {"type": "json_object"}, "max_tokens": 40, "seed": 9, "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": False}}),
     ("chat_n2", "/v1/chat/completions", {"messages": [{"role": "user", "content": "One word."}], "n": 2, "max_tokens": 12, "seed": 13, "temperature": 1.0, "return_token_ids": True}),
     ("chat_logprobs", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 6, "seed": 1, "temperature": 0.8, "logprobs": True, "top_logprobs": 2}),
@@ -89,6 +98,37 @@ def record(base: str, out: str) -> None:
             print(f"{name:20} {status} {len(text)} bytes")
 
 
+BENCH = [
+    "Explain how a refrigerator works.",
+    "Write a short story about a lighthouse keeper.",
+    "Describe the water cycle step by step.",
+    "What are the main causes of the French Revolution?",
+]
+
+
+def bench(base: str, out: str, tokens: int = 512) -> None:
+    """Greedy generations one at a time, drafted and not: tokens a second."""
+    results = {}
+    for speculative in (True, False):
+        total_tokens, total_seconds = 0, 0.0
+        for i, prompt in enumerate(BENCH):
+            body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": tokens, "temperature": 0,
+                    "ignore_eos": True, "speculative": speculative}
+            headers = {"content-type": "application/json", "x-plex-tenant": f"bench-{int(speculative)}-{i}"}
+            req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
+            start = time.monotonic()
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                reply = json.loads(resp.read())
+            total_seconds += time.monotonic() - start
+            total_tokens += reply["usage"]["completion_tokens"]
+        key = "drafted" if speculative else "plain"
+        results[key] = {"tokens": total_tokens, "seconds": round(total_seconds, 3),
+                        "tokens_per_second": round(total_tokens / total_seconds, 1)}
+        print(key, results[key])
+    with open(out, "w") as f:
+        json.dump(results, f, indent=1)
+
+
 def diff(a: str, b: str) -> int:
     left = {r["case"]: r for r in map(json.loads, open(a))}
     right = {r["case"]: r for r in map(json.loads, open(b))}
@@ -113,10 +153,74 @@ def diff(a: str, b: str) -> int:
     return 1 if failed else 0
 
 
+# Below this share of stable cases the gate compares too little to mean much.
+STABLE_SHARE = 0.75
+
+
+def gate(compats: list[str], driver: str) -> int:
+    """The driver against compat, on the cases every compat recording answers alike.
+
+    A case compat itself answers otherwise run to run (the device's numerics
+    sway near-tied tokens apart, even greedy, even with the cache isolated)
+    says nothing about the driver: it is reported unstable, not failed. Two
+    recordings catch most such cases; a near-tie can still agree twice by
+    chance, so a third or fourth catches more.
+    """
+    compat_a = compats[0]
+    a, *rest = (load(path) for path in compats)
+    d = load(driver)
+    unstable = [
+        name
+        for name, _, _ in CASES
+        if name in a and (name in UNSEEDED or any(r.get(name) != a[name] for r in rest))
+    ]
+    stable = [name for name, _, _ in CASES if name in a and name not in unstable]
+    failed = 0
+    for name, _, _ in CASES:
+        if name not in a:
+            print(f"{name:26} MISSING from {compat_a}")
+            failed += 1
+        elif name in unstable:
+            why = "unseeded" if name in UNSEEDED else "compat differs from itself"
+            print(f"{name:26} unstable ({why})")
+        elif d.get(name) == a[name]:
+            print(f"{name:26} same")
+        else:
+            failed += 1
+            show(name, compat_a, a[name], driver, d.get(name))
+    print(f"unstable: {', '.join(unstable) or 'none'}")
+    print(f"{len(stable) - failed}/{len(stable)} stable cases the same ({len(unstable)} unstable of {len(CASES)})")
+    if len(stable) < STABLE_SHARE * len(CASES):
+        print(f"WARNING: only {len(stable)} of {len(CASES)} cases are stable: the gate compares little")
+    return 1 if failed else 0
+
+
+def load(path: str) -> dict:
+    return {r["case"]: r for r in map(json.loads, open(path))}
+
+
+def show(name: str, a: str, x: dict, b: str, y: dict | None) -> None:
+    if y is None:
+        print(f"{name:26} MISSING from {b}")
+        return
+    xb, yb = x["body"], y["body"]
+    at = next((i for i in range(min(len(xb), len(yb))) if xb[i] != yb[i]), min(len(xb), len(yb)))
+    print(f"{name:26} DIFFERS at byte {at}")
+    print(f"   {a}: {xb[max(0, at - 120):at + 120]!r}")
+    print(f"   {b}: {yb[max(0, at - 120):at + 120]!r}")
+
+
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["record", base, out]:
             record(base, out)
+        case ["bench", base, out]:
+            bench(base, out)
+        case ["gate", a, b, *more]:
+            *compats, d = [a, b, *more]
+            if len(compats) < 2:
+                sys.exit("gate: at least two compat recordings, then the driver's")
+            sys.exit(gate(compats, d))
         case ["diff", a, b]:
             sys.exit(diff(a, b))
         case _:

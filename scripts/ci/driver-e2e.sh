@@ -17,6 +17,7 @@
 #   bash scripts/ci/driver-e2e.sh            # the chatml driver
 #   PIE_DRIVER=none bash scripts/ci/driver-e2e.sh   # the built-ins, for comparison
 #   PIE_E2E_RECORD=out.jsonl ...             # also record tests/drivers/compare.py's replies
+#   PIE_E2E_BENCH=out.json ...               # also time greedy generation (compare.py bench)
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -98,6 +99,10 @@ uv run --with openai --with anthropic --with google-genai python tests/builtins/
 if [ -n "${PIE_E2E_RECORD:-}" ]; then
     echo "== recording replies to $PIE_E2E_RECORD"
     python3 tests/drivers/compare.py record "$base" "$PIE_E2E_RECORD" || status=$?
+fi
+if [ -n "${PIE_E2E_BENCH:-}" ]; then
+    echo "== greedy throughput to $PIE_E2E_BENCH"
+    python3 tests/drivers/compare.py bench "$base" "$PIE_E2E_BENCH" || status=$?
 fi
 if [ -n "${PIE_E2E_PROBE:-}" ]; then
     echo "== probe"
