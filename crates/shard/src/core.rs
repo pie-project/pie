@@ -1047,6 +1047,32 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
 
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
         let mut results = Vec::with_capacity(mutations.len());
+        // A batch of channel reads and writes alone moves nothing in the
+        // pool: its kv target and warmth stand as the last batch left them.
+        let touches_pool = mutations.iter().any(|m| {
+            !matches!(
+                m,
+                ShardMutation::TakeChannel { .. } | ShardMutation::PublishChannel { .. }
+            )
+        });
+        // A batch that allocates several records or kv pages grows the
+        // pool for all of them at once.
+        if self.vm_pool.is_initialized() {
+            let (mut records, mut kv_pages) = (0u32, 0u32);
+            for m in &mutations {
+                if let ShardMutation::AllocPages { kind, pages } = m {
+                    let n = u32::try_from(pages.len()).unwrap_or(u32::MAX);
+                    match kind {
+                        PageKind::Record => records = records.saturating_add(n),
+                        PageKind::Kv => kv_pages = kv_pages.saturating_add(n),
+                        _ => {}
+                    }
+                }
+            }
+            if records.saturating_add(kv_pages) > 0 {
+                self.run_vm(|vm, d, _| vm.grow_ahead(d, records, kv_pages))?;
+            }
+        }
         let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
         for m in mutations {
             match m {
@@ -1091,6 +1117,9 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             let count = prewarm_batch.len();
             self.driver.prewarm_programs(&prewarm_batch)?;
             results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
+        }
+        if !touches_pool {
+            return Ok(ApplyAck { results });
         }
         if let Some(event) = self.vm_pool.capacity_event_if_changed() {
             self.emit(event);

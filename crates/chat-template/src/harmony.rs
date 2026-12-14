@@ -21,6 +21,9 @@ pub struct Harmony {
     stop_ids: Vec<u32>,
     analysis_prefix: Vec<u32>,
     generation_prefix: Vec<u32>,
+    start: u32,
+    channel: u32,
+    message: u32,
 }
 
 impl Harmony {
@@ -63,6 +66,9 @@ impl Harmony {
             stop_ids,
             analysis_prefix,
             generation_prefix,
+            start,
+            channel,
+            message,
             tokenizer,
         })
     }
@@ -227,10 +233,15 @@ impl Instruct for Harmony {
     }
 
     fn chat_decoder(&self) -> Box<dyn ChatDecoder> {
-        Box::new(GenericChatDecoder::new(
-            self.tokenizer.clone(),
-            self.stop_ids.clone(),
-        ))
+        Box::new(Unframed {
+            inner: GenericChatDecoder::new(self.tokenizer.clone(), self.stop_ids.clone()),
+            tokenizer: self.tokenizer.clone(),
+            opens: [self.start, self.channel],
+            message: self.message,
+            end: self.end,
+            header: None,
+            addressed: false,
+        })
     }
 
     fn reasoning_decoder(&self) -> Box<dyn ReasoningDecoder> {
@@ -247,6 +258,56 @@ impl Instruct for Harmony {
             accumulated: String::new(),
             calling: None,
         })
+    }
+}
+
+/// The reply's text without its message frames: a header
+/// (`<|start|>assistant<|channel|>final<|message|>`, or the `<|channel|>…`
+/// left over around a thinking block) is the template's, not the answer's,
+/// and a message addressed to a recipient (`… to=functions.f …`) is a tool
+/// call's arguments, which the tool decoder reports.
+struct Unframed {
+    inner: GenericChatDecoder,
+    tokenizer: Arc<Tokenizer>,
+    opens: [u32; 2],
+    message: u32,
+    end: u32,
+    /// The header's tokens while one is open.
+    header: Option<Vec<u32>>,
+    /// Inside a message addressed to a recipient, until its `<|end|>`.
+    addressed: bool,
+}
+
+impl ChatDecoder for Unframed {
+    fn feed(&mut self, tokens: &[u32]) -> Vec<crate::ChatEvent> {
+        let mut kept = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            if self.opens.contains(&token) {
+                self.header.get_or_insert_with(Vec::new);
+                self.addressed = false;
+            } else if let Some(header) = self.header.as_mut() {
+                if token == self.message {
+                    let header = self.header.take().unwrap_or_default();
+                    let text = self.tokenizer.decode(&header, Specials::Skip);
+                    self.addressed = text.contains(" to=") || text.starts_with("to=");
+                } else {
+                    header.push(token);
+                }
+            } else if self.addressed {
+                if token == self.end {
+                    self.addressed = false;
+                }
+            } else if token != self.end {
+                kept.push(token);
+            }
+        }
+        self.inner.feed(&kept)
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.header = None;
+        self.addressed = false;
     }
 }
 

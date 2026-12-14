@@ -5,8 +5,9 @@
 //! every kernel form its dispatch routes to: the matrix-vector kernel (one
 //! vector, and 2, 4 and 8 vectors sharing each decoded block, with ragged
 //! tails), the split-contraction tensor-op tile for a batch of decode rows
-//! (16- and 32-row tiles), and the whole-contraction tile for a prompt (32-
-//! and 64-row tiles, a row tail, bank rows ending inside a column tile) — and
+//! (16- and 32-row tiles), the whole-contraction tile for a prompt (32-
+//! and 64-row tiles, a row tail, bank rows ending inside a column tile), the
+//! register-fed prompt tile (whole 64-row column tiles, a row tail) — and
 //! the routed dispatch (`qmm::matmul`) with and without tensor ops. The
 //! bank's blocks are real fixture blocks with their qs/qh bytes scrambled, so
 //! every byte value is met; the reference is the host decoder's weights times
@@ -185,7 +186,7 @@ fn a_ternary_bank_serves_every_row_count_every_case() {
     if std::env::var_os("PTQ1_0_BENCH").is_some() {
         return bench(&dev);
     }
-    let forms: [(Kernel, &[Shape]); 8] = [
+    let forms: [(Kernel, &[Shape]); 9] = [
         (Kernel::Qmv { vecs: 1 }, &[(1, 200, 1024), (3, 64, 5120)]),
         (Kernel::Qmv { vecs: 2 }, &[(2, 72, 1024), (3, 64, 512)]),
         (Kernel::Qmv { vecs: 4 }, &[(3, 72, 1024), (9, 64, 512)]),
@@ -197,6 +198,10 @@ fn a_ternary_bank_serves_every_row_count_every_case() {
         (Kernel::Split { m: 32 }, &[(17, 96, 1024), (32, 64, 5120)]),
         (Kernel::Tile { m: 32 }, &[(9, 200, 1024), (40, 192, 512)]),
         (Kernel::Tile { m: 64 }, &[(100, 200, 640), (64, 64, 5120)]),
+        (
+            Kernel::Nax,
+            &[(100, 192, 640), (64, 64, 5120), (128, 192, 1024), (3, 64, 256)],
+        ),
     ];
     let mut seed = 7;
     for (kernel, shapes) in forms {
@@ -208,9 +213,13 @@ fn a_ternary_bank_serves_every_row_count_every_case() {
     let plain = backend_metal::chip::tuning("", false);
     let tensor_ops = backend_metal::chip::tuning("", false).with_family(10);
     for tuning in [&plain, &tensor_ops] {
-        for m in [1usize, 2, 5, 24, 70] {
-            seed += 1;
-            check(&dev, Way::Routed(tuning), (m, 136, 1024), seed);
+        // 136 bank rows are not whole 64-row tiles: the prompt takes the
+        // whole-contraction tile; 128 take the register-fed one.
+        for n in [136usize, 128] {
+            for m in [1usize, 2, 5, 24, 70] {
+                seed += 1;
+                check(&dev, Way::Routed(tuning), (m, n, 1024), seed);
+            }
         }
     }
 }
@@ -255,6 +264,7 @@ fn bench(dev: &Device) {
             if m >= 8 {
                 forms.push(Kernel::Tile { m: 32 });
                 forms.push(Kernel::Tile { m: 64 });
+                forms.push(Kernel::Nax);
             }
             for kernel in forms {
                 let times = if m >= 64 { 4 } else { 20 };

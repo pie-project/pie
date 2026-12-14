@@ -634,6 +634,27 @@ fn try_bind_builtin(
             vec![Some(m.value("y"))],
             vec![BoundAttr::F32(m.f32("s"))],
         ),
+        "fused.mul_rounded" => build(
+            sym,
+            alt,
+            vec![Some(m.value("a")), Some(m.value("b"))],
+            vec![Some(m.value("y"))],
+            vec![],
+        ),
+        "fused.scale_rounded" => build(
+            sym,
+            alt,
+            vec![Some(m.value("x"))],
+            vec![Some(m.value("y"))],
+            vec![BoundAttr::F32(m.f32("s"))],
+        ),
+        "fused.add_scaled_rounded" => build(
+            sym,
+            alt,
+            vec![Some(m.value("a")), Some(m.value("b"))],
+            vec![Some(m.value("y"))],
+            vec![BoundAttr::F32(m.f32("s"))],
+        ),
         "fused.softcap" => build(
             sym,
             alt,
