@@ -222,19 +222,35 @@ fn declare(builder: &mut GlobalsBuilder) {
     /// slab a sequence holds one of. A per-token state's dtype may be a
     /// block-scaled row format (`kv_rows.v4`, ...): its one plane, of the
     /// dims a row of the format encodes, is stored as the format's rows.
+    ///
+    /// A state stating no dtype is kept at the deployment's kv dtype, or,
+    /// where `by_kv` maps that dtype (`{dtype.e4m3: kv_rows.fp8}`), at the
+    /// dtype or row format it maps it to. A row format packs a per-token
+    /// state's listed planes into one plane of their summed dims.
     fn state<'v>(
         #[starlark(require = pos)] shape: UnpackList<Star<'v>>,
         #[starlark(require = pos)] dtype: Option<Star<'v>>,
+        #[starlark(require = named)] by_kv: Option<Star<'v>>,
     ) -> anyhow::Result<StateValue> {
         crate::star::module::require_declare("state")?;
-        let (dtype, rows) = if let Some(dtype) = dtype.filter(|d| !d.is_none()) {
+        let stated = |dtype: Star<'v>, what: &str| -> anyhow::Result<(Dtype, Option<RowFormat>)> {
             if let Some(d) = dtype.downcast_ref::<DtypeValue>() {
-                (d.0, None)
+                Ok((d.0, None))
             } else if let Some(r) = dtype.downcast_ref::<RowFormat>() {
-                (Dtype::U8, Some(*r))
+                Ok((Dtype::U8, Some(*r)))
             } else {
-                anyhow::bail!("a state's dtype is a dtype or a `kv_rows` format, not {dtype}");
+                anyhow::bail!("{what} is a dtype or a `kv_rows` format, not {dtype}");
             }
+        };
+        let by_kv = by_kv.filter(|m| !m.is_none());
+        let (dtype, rows) = if let Some(dtype) = dtype.filter(|d| !d.is_none()) {
+            if by_kv.is_some() {
+                anyhow::bail!(
+                    "a state stating its dtype is kept at it: `by_kv` maps the kv dtype of a \
+                     state stating none"
+                );
+            }
+            stated(dtype, "a state's dtype")?
         } else {
             // Stating none, a state is kept at the deployment's kv dtype.
             let kv = crate::star::layout::KV
@@ -244,7 +260,28 @@ fn declare(builder: &mut GlobalsBuilder) {
                         "a state states no dtype and its deployment keeps its kv in none"
                     )
                 })?;
-            (kv, None)
+            let mapped = match by_kv {
+                None => None,
+                Some(map) => {
+                    let map = DictRef::from_value(map).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "`by_kv` maps kv dtypes to a dtype or a `kv_rows` format, not {map}"
+                        )
+                    })?;
+                    let mut found = None;
+                    for (key, to) in map.iter() {
+                        let Some(key) = key.downcast_ref::<DtypeValue>() else {
+                            anyhow::bail!("`by_kv` is keyed by kv dtypes, not {key}");
+                        };
+                        let to = stated(to, &format!("`by_kv`'s value for dtype.{}", word(key.0)))?;
+                        if key.0 == kv {
+                            found = Some(to);
+                        }
+                    }
+                    found
+                }
+            };
+            mapped.unwrap_or((kv, None))
         };
         let mut axes = shape.items.into_iter();
         let per_token = match axes.clone().next() {
@@ -291,6 +328,12 @@ fn declare(builder: &mut GlobalsBuilder) {
         if per_token.is_some() && planes.is_empty() {
             anyhow::bail!("a per-token state holds at least one plane");
         }
+        // A row format packs a per-token state's planes into one row.
+        let planes = if rows.is_some() && planes.len() > 1 {
+            vec![planes.iter().sum()]
+        } else {
+            planes
+        };
         if let Some(format) = rows {
             let (Some(_), &[dims]) = (per_token, &planes[..]) else {
                 anyhow::bail!(
@@ -765,4 +808,90 @@ fn lower(states: &[StateDecl], read: &[Reads]) -> anyhow::Result<StateRows> {
         }
     }
     Ok(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starlark::environment::Module;
+    use starlark::eval::Evaluator;
+    use starlark::syntax::{AstModule, Dialect};
+
+    /// The state `expr` declares under a deployment keeping its kv at `kv`.
+    fn declared_at(kv: Dtype, expr: &str) -> anyhow::Result<StateDecl> {
+        let before = crate::star::layout::KV.with(|c| c.replace(Some(kv)));
+        let result = Module::with_temp_heap(|module| {
+            let ast = AstModule::parse("t.poem", expr.to_string(), &Dialect::Extended)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut eval = Evaluator::new(&module);
+            let v = eval
+                .eval_module(ast, crate::star::package::globals())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            v.downcast_ref::<StateValue>()
+                .map(|s| s.0.clone())
+                .ok_or_else(|| anyhow::anyhow!("not a state: {v}"))
+        });
+        crate::star::layout::KV.with(|c| c.set(before));
+        result
+    }
+
+    const LATENT: &str = "state([tokens, [512, 64]], None, by_kv = {dtype.e4m3: kv_rows.fp8})";
+    const KEYS: &str = "state([tokens, 128], by_kv = {dtype.e4m3: dtype.bf16})";
+
+    #[test]
+    fn a_kv_dtype_by_kv_lists_packs_the_planes_into_one_row_of_its_format() {
+        let s = declared_at(Dtype::E4m3, LATENT).unwrap();
+        assert_eq!(s.planes, [576]);
+        assert_eq!(s.rows, Some(RowFormat::Fp8));
+        assert_eq!(s.dtype, Dtype::U8);
+    }
+
+    #[test]
+    fn a_kv_dtype_by_kv_does_not_list_keeps_the_planes_at_it() {
+        let s = declared_at(Dtype::Bf16, LATENT).unwrap();
+        assert_eq!(s.planes, [512, 64]);
+        assert_eq!(s.rows, None);
+        assert_eq!(s.dtype, Dtype::Bf16);
+    }
+
+    #[test]
+    fn index_keys_are_kept_bf16_under_an_e4m3_kv_and_at_the_kv_else() {
+        let s = declared_at(Dtype::E4m3, KEYS).unwrap();
+        assert_eq!((s.planes, s.rows, s.dtype), (vec![128], None, Dtype::Bf16));
+        let s = declared_at(Dtype::F32, KEYS).unwrap();
+        assert_eq!((s.planes, s.rows, s.dtype), (vec![128], None, Dtype::F32));
+    }
+
+    #[test]
+    fn a_kv_dtype_mapped_to_no_dtype_or_format_is_refused() {
+        let why = declared_at(Dtype::Bf16, "state([tokens, 128], by_kv = {dtype.e4m3: 3})")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("`by_kv`'s value for dtype.e4m3 is a dtype or a `kv_rows` format"),
+            "{why}"
+        );
+        let why = declared_at(
+            Dtype::Bf16,
+            "state([tokens, 128], by_kv = {\"e4m3\": dtype.bf16})",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(why.contains("`by_kv` is keyed by kv dtypes"), "{why}");
+        let why = declared_at(Dtype::Bf16, "state([tokens, 128], dtype.bf16, by_kv = {})")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("a state stating its dtype is kept at it"),
+            "{why}"
+        );
+        // A format fixing its dims refuses planes summing otherwise.
+        let why = declared_at(
+            Dtype::E4m3,
+            "state([tokens, [512, 64]], by_kv = {dtype.e4m3: kv_rows.mx8})",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(why.contains("encode 512 dims, not 576"), "{why}");
+    }
 }
