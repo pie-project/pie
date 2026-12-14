@@ -360,3 +360,11 @@ that behavior.
   - Fix: the declarative `media.image` gets token layout fields (`row_end`, `end`), and the
     host counts `rows × (cols + row_end) + end`. No lambda. The model gets this when it
     converts to new style.
+- **Media token layout.** `media.image(…, row_end, end)` is in place, and the host counts
+  `rows × (cols + row_end) + end`. qwen35 is unaffected and the gate is unchanged.
+- **FP8 code extents are declared** by `fp8_read`, `fp8_rows` and `channel_fp8_read`. This
+  changes old codec-loading package digests, which is accepted.
+- **A size with two DFlash variants** (qwen36-35b-a3b, qwen36-27b) will not get one entry per
+  variant. The direction is to make the variants parts in one exclusive group sharing the
+  `dflash` field, with the state shaped by the live variant's config. It is decided when
+  those sizes convert.
