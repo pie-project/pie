@@ -215,6 +215,13 @@ def kv_page_size() -> int:
     Tokens per KV page for the bound model/engine.
     """
     raise NotImplementedError
+def max_sequence_tokens() -> int:
+    """
+    Tokens one sequence may hold before a fire growing it is refused:
+    the engine's context in whole KV pages, the least across engines; 0
+    when no engine sets one.
+    """
+    raise NotImplementedError
 def frame_size() -> int:
     """
     Waves per frame (k) for this deployment — a static constant fixed at
