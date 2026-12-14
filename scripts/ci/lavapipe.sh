@@ -33,7 +33,7 @@ worker=./target/release/pie-worker
 pie=./target/release/pie
 ztensor=./target/release/ztensor
 echo "== inferlets (wasm32-wasip3)"
-(cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
+(cd examples && cargo build -q --release -p text-completion -p naive-baseline)
 
 echo "== ztensor import"
 artifact="$work/tiny.$engine.zt"
@@ -109,8 +109,8 @@ curl -fsS -X POST "$http/v1/chat/completions" -H 'content-type: application/json
 
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
   echo "== a Python and a JavaScript inferlet, uploaded live over WebSocket"
-  "$pie" -c "$work/config.toml" install inferlets/text-completion-py/main.py
-  "$pie" -c "$work/config.toml" install inferlets/text-completion-js/index.js
+  "$pie" -c "$work/config.toml" install examples/text-completion-py/main.py
+  "$pie" -c "$work/config.toml" install examples/text-completion-js/index.js
   for name in text-completion-py text-completion-js; do
     uv run --project packages/python/client python scripts/ci/launch.py "$ws" "$name" | tee /dev/stderr | grep -q '^ok' || exit 1
   done

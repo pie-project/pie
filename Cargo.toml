@@ -135,7 +135,7 @@ default-members = [
     "tools/pie-doctor",
 ]
 exclude = [
-    "inferlets",
+    "examples",
     "crates/builtins/inferlets",
     "crates/builtins/policies",
     ".claude",

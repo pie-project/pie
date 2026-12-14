@@ -22,7 +22,7 @@ doctor=$target_dir/pie-doctor
 
 cargo build -p pie -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build -p pie-server -p pie-worker -p pie-doctor --features cuda
-(cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
+(cd examples && cargo build -q --release -p text-completion -p naive-baseline)
 
 # Download local checkpoint snapshot into the runner cache if needed, then pack `.zt`.
 snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
@@ -71,7 +71,7 @@ uv run --with openai --with anthropic --with google-genai python tests/builtins/
 
 echo "== install and replace live while serving"
 submit() { uv run --project packages/python/client python scripts/ci/launch.py "ws://127.0.0.1:$port" "$1" || true; }
-wasm=$(cd inferlets && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/wasm32-wasip3/release
+wasm=$(cd examples && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/wasm32-wasip3/release
 tc=$wasm/text_completion.wasm
 nb=$wasm/naive_baseline.wasm
 submit text-completion | grep -q '^error' || { echo "expected: not installed"; exit 1; }

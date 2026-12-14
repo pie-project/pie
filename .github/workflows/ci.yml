@@ -183,7 +183,7 @@ jobs:
           python -c "from pie import _engine; from pie.config import Config; print(Config().to_toml())"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
 
-  # `inferlets` is its own workspace, so `cargo build --workspace` never
+  # `examples/` is its own workspace, so `cargo build --workspace` never
   # touches the inferlet library's only consumers.
   inferlets:
     name: "inferlets: wasm32-wasip3"
@@ -196,12 +196,12 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            inferlets/target
-          key: ${{ runner.os }}-inferlets-${{ hashFiles('inferlets/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-inferlets-
+            examples/target
+          key: ${{ runner.os }}-examples-${{ hashFiles('examples/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-examples-
       # The workspace's cargo config targets wasm32-wasip3.
       - run: cargo check
-        working-directory: inferlets
+        working-directory: examples
         env:
           RUSTFLAGS: -D warnings
 

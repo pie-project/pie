@@ -1514,7 +1514,7 @@ fn verify_config(config: &Config) -> Result<()> {
 const CORE_RESOURCES_PER_COMPONENT: u32 = 16;
 
 /// The tables one component's core instances may define, in the pool. Every
-/// component measured defines 2: the 41 inferlets of `inferlets/`, the
+/// component measured defines 2: the 41 inferlets of `examples/`, the
 /// built-ins (`compat-*`, `prefill`), the policies and the 0.6.0 Python and
 /// JavaScript language runtimes. Twice that. A pooled instance commits its
 /// tables whole on Windows, so this and [`TABLE_ELEMENTS`] are what an
