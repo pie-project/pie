@@ -8,6 +8,7 @@ use std::path::Path;
 use crate::equivalence::vision_encoders::Stored;
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, models};
 
+mod dino2;
 mod vit;
 
 /// How many of a family's older deployments each gate passed: `gate`

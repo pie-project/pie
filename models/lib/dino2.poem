@@ -1,0 +1,213 @@
+# TRANSITION ONLY: the DINOv2 family sits under `lib/` while `../dino2.poem`
+# still serves its specs; once they move, that file goes and this one becomes
+# `models/dino2.poem`.
+#
+# DINOv2 as a program: `dino2(c)` is the model a size's entry binds
+# (`MODEL = dino2(SIZE)`), `c` its dimensions. A pre-LayerNorm Vision
+# Transformer over a Conv2d patch stem, a CLS token, register tokens where
+# `c.num_register_tokens` states some, learned positions, per-block
+# LayerScale and an exact-GELU or (`c.use_swiglu`) SwiGLU MLP, read from
+# Hugging Face `Dinov2Model` / `Dinov2WithRegistersModel` safetensors.
+#
+# Its weights state no dtype but the stem's and the LayerScales': the
+# deployment's precisions hold them, the encoder's projections the group
+# `proj`. The driver hands it pixels; it states no media.
+
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "gating", "glu")
+load("./nn.poem", "conv3d", "layernorm")
+load("./reads.poem", "flattened")
+
+def patch_stem(c):
+    shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
+    s = struct(
+        proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        y, grid = s.proj(x, grid, shape_p)
+        output("patches", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def dinov2_mlp(c):
+    if c.use_swiglu:
+        s = struct(
+            weights_in = linear(c.hidden, 2 * c.inter, bias = True, group = "proj"),
+            weights_out = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        )
+
+        def forward(s, x):
+            x1, x2 = ops.gather.split_cols(s.weights_in(x), c.inter)
+            return s.weights_out(glu(x1, gating.swiglu(), up = x2))
+
+        return module(s, forward)
+
+    s = struct(
+        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
+        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.fc2(ops.elemwise.gelu(s.fc1(x), False))
+
+    return module(s, forward)
+
+def dinov2_layer(c):
+    dim = c.hidden
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        o = linear(dim, dim, bias = True, group = "proj"),
+        ls1 = weight([dim], dtype.f32),
+        norm2 = layernorm(dim, eps = c.eps),
+        mlp = dinov2_mlp(c),
+        ls2 = weight([dim], dtype.f32),
+    )
+
+    def forward(s, y, g):
+        n = s.norm1(y)
+        a = ops.attn.ragged(
+            ops.gather.pack_rows(s.q(n), g.perm),
+            ops.gather.pack_rows(s.k(n), g.perm),
+            ops.gather.pack_rows(s.v(n), g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            unmasked(),
+        )
+        ao = s.o(ops.gather.unpack_rows(a, g.perm))
+        y = residual_add((ao.cast(dtype.f32) * s.ls1).cast(ao.dtype), y)
+        ff = s.mlp(s.norm2(y))
+        return residual_add((ff.cast(dtype.f32) * s.ls2).cast(ff.dtype), y)
+
+    return module(s, forward)
+
+def dinov2_encoder(c, n_layers):
+    max_pos = 1 + c.grid_side * c.grid_side
+    s = struct(
+        cls_token = weight([c.hidden]),
+        register_tokens = weight([c.num_register_tokens, c.hidden]) if c.num_register_tokens > 0 else None,
+        pos_embed = weight([max_pos, c.hidden]),
+        layers = [dinov2_layer(c) for _ in range(n_layers)],
+        layernorm = layernorm(c.hidden, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        y = arm.input("patches", dtype.bf16, "row", c.hidden)
+        pos = arm.positions()
+        posf = pos.cast(dtype.f32)
+        is_cls_1d = posf.eq(0.0)
+        is_cls = ops.gather.reshape(is_cls_1d, [1])
+        r = c.num_register_tokens
+        patch_pos = is_cls_1d.select(fill_like(posf, 0.0), (posf - float(r)).max(0.0)).cast(dtype.i32)
+        pos_row = ops.gather.embed(patch_pos, s.pos_embed, max_pos)
+        cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
+        y = residual_add(pos_row, is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype))
+        if s.register_tokens != None:
+            is_reg = ops.gather.reshape(posf.ge(1.0) * posf.le(float(r)), [1])
+            reg_idx = (posf - 1.0).max(0.0).min(float(r - 1)).cast(dtype.i32)
+            reg_row = ops.gather.embed(reg_idx, s.register_tokens, r)
+            y = is_reg.select(reg_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
+        for layer in s.layers:
+            y = layer(y, g)
+        h = s.layernorm(y)
+        out = ops.gather.rows(h, arm.readout_rows())
+        output("embeddings", out)
+        return out
+
+    return module(s, forward)
+
+def read_ln(b, ln, stem):
+    b.read(ln.w, stem + ".weight")
+    b.read(ln.bias, stem + ".bias")
+
+def read_b(b, proj, stem):
+    b.read(proj.w, stem + ".weight")
+    b.read(proj.bias, stem + ".bias")
+
+def read_hf(b, s, c, p):
+    """`Dinov2Model` (`p` empty) or one under `dinov2.` (`p`)."""
+    max_pos = 1 + c.grid_side * c.grid_side
+    pw = p + "embeddings.patch_embeddings.projection.weight"
+    b.read_expr(s.stem.proj.w, src(pw).transmute(s.stem.proj.w.shape, stored(pw)))
+    b.read(s.stem.proj.bias, p + "embeddings.patch_embeddings.projection.bias")
+    enc = s.encoder
+    b.read_expr(enc.cls_token, flattened(p + "embeddings.cls_token", [c.hidden]))
+    if enc.register_tokens != None:
+        b.read_expr(
+            enc.register_tokens,
+            flattened(p + "embeddings.register_tokens", [c.num_register_tokens, c.hidden]),
+        )
+    b.read_expr(enc.pos_embed, flattened(p + "embeddings.position_embeddings", [max_pos, c.hidden]))
+    for l, w in enumerate(enc.layers):
+        n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
+        read_ln(b, w.norm1, n("norm1"))
+        read_b(b, w.q, n("attention.attention.query"))
+        read_b(b, w.k, n("attention.attention.key"))
+        read_b(b, w.v, n("attention.attention.value"))
+        read_b(b, w.o, n("attention.output.dense"))
+        b.read(w.ls1, n("layer_scale1.lambda1"))
+        read_ln(b, w.norm2, n("norm2"))
+        if c.use_swiglu:
+            read_b(b, w.mlp.weights_in, n("mlp.weights_in"))
+            read_b(b, w.mlp.weights_out, n("mlp.weights_out"))
+        else:
+            read_b(b, w.mlp.fc1, n("mlp.fc1"))
+            read_b(b, w.mlp.fc2, n("mlp.fc2"))
+        b.read(w.ls2, n("layer_scale2.lambda1"))
+    read_ln(b, enc.layernorm, p + "layernorm")
+
+def recognizes(c, p):
+    """Whether the checkpoint holds this size's encoder under `p`: its
+    registers and its MLP's kind as `c` states them."""
+    if not (
+        has(p + "embeddings.patch_embeddings.projection.weight")
+        and has(p + "encoder.layer.0.layer_scale1.lambda1")
+        and has(p + "layernorm.weight")
+    ):
+        return False
+    if (c.num_register_tokens > 0) != has(p + "embeddings.register_tokens"):
+        return False
+    return c.use_swiglu == has(p + "encoder.layer.0.mlp.weights_in.weight")
+
+def dino2(c, layers = None):
+    """The DINOv2 of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    if c.heads * c.head_dim != c.hidden:
+        fail("DINOv2: heads * head_dim must equal hidden")
+    s = struct(
+        stem = patch_stem(c),
+        encoder = dinov2_encoder(c, layers or c.layers),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["patch", "encode"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.stem(reading("patch"))
+        s.encoder(reading("encode"))
+
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: [
+            checkpoint(
+                "hf",
+                recognizes = lambda ckpt: recognizes(c, "dinov2."),
+                extra = lambda b, s: read_hf(b, s, c, "dinov2."),
+            ),
+            checkpoint(
+                "hf",
+                recognizes = lambda ckpt: not has("dinov2.embeddings.cls_token") and recognizes(c, ""),
+                extra = lambda b, s: read_hf(b, s, c, ""),
+            ),
+        ],
+    )
