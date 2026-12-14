@@ -237,6 +237,10 @@ pub(crate) struct Reads {
     fields: Vec<(String, FrozenValue)>,
     #[allocative(skip)]
     read: Mutex<BTreeMap<String, Vec<String>>>,
+    /// The checkpoint tensors each part's weights are read from: a name, or
+    /// a prefix (`true`) a bank's experts share.
+    #[allocative(skip)]
+    parts: Mutex<BTreeMap<String, Vec<(String, bool)>>>,
 }
 
 starlark_simple_value!(Reads);
@@ -252,7 +256,13 @@ impl Reads {
         Reads {
             fields,
             read: Mutex::new(BTreeMap::new()),
+            parts: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The tensors each part reads, taken out.
+    pub(crate) fn take_parts(&self) -> BTreeMap<String, Vec<(String, bool)>> {
+        std::mem::take(&mut *self.parts.lock().expect("the part reads are not poisoned"))
     }
 
     /// What was read, taken out.
@@ -282,6 +292,49 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     fn reads_weights<'v>(this: Value<'v>) -> anyhow::Result<bool> {
         let _ = this;
         Ok(false)
+    }
+
+    /// Note that the part `part` (a field of the state) reads the checkpoint's
+    /// tensors `names` (a name, or lists of them), or, `prefix`, the tensors
+    /// they begin.
+    fn reads_part<'v>(
+        #[starlark(this)] this: Value<'v>,
+        #[starlark(require = pos)] part: String,
+        #[starlark(require = pos)] names: Value<'v>,
+        #[starlark(require = named, default = false)] prefix: bool,
+    ) -> anyhow::Result<starlark::values::none::NoneType> {
+        fn flat(v: Value<'_>, out: &mut Vec<String>) -> anyhow::Result<()> {
+            if let Some(s) = v.unpack_str() {
+                out.push(s.to_string());
+                return Ok(());
+            }
+            let items = starlark::values::list::ListRef::from_value(v)
+                .map(|l| l.iter().collect::<Vec<_>>())
+                .or_else(|| {
+                    starlark::values::tuple::TupleRef::from_value(v)
+                        .map(|t| t.iter().collect::<Vec<_>>())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("a part reads tensors by name, not {}", v.get_type())
+                })?;
+            for item in items {
+                flat(item, out)?;
+            }
+            Ok(())
+        }
+        let reads = this
+            .downcast_ref::<Reads>()
+            .expect("`reads_part` is a method of the builder");
+        let mut names_read = Vec::new();
+        flat(names, &mut names_read)?;
+        reads
+            .parts
+            .lock()
+            .expect("the part reads are not poisoned")
+            .entry(part)
+            .or_default()
+            .extend(names_read.into_iter().map(|n| (n, prefix)));
+        Ok(starlark::values::none::NoneType)
     }
 
     /// Read the tokenizer `field` (a field of the state) from the first of
