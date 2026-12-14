@@ -155,6 +155,7 @@ SPECS = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.e4m3),
             schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
         variant = "nano",
         pattern = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
