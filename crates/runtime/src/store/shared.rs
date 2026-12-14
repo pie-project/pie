@@ -1847,18 +1847,20 @@ impl SharedPool {
     /// filled chunks first.
     #[must_use]
     pub fn records_available(&self) -> u32 {
-        if self.fixed.is_empty() {
-            return 0;
-        }
-        let chunks = self.state_room();
+        let free_ids = self
+            .records_capacity()
+            .saturating_sub(self.live_records() as u32);
+        self.records_available_in(self.state_room(), free_ids)
+    }
+
+    fn records_available_in(&self, chunks: u32, limit: u32) -> u32 {
         let fits = |n| {
             self.state_chunks_short(
                 crate::store::rs::RsUnits::of(n as u32, 0),
                 u64::from(chunks),
             ) == 0
         };
-        let capacity = self.records_capacity();
-        let (mut low, mut high) = (0u64, u64::from(capacity));
+        let (mut low, mut high) = (0u64, u64::from(limit));
         while low < high {
             let mid = low + (high - low).div_ceil(2);
             if fits(mid) {
@@ -1867,8 +1869,7 @@ impl SharedPool {
                 high = mid - 1;
             }
         }
-        let free = (capacity as usize).saturating_sub(self.live_records());
-        (low as u32).min(free as u32)
+        low as u32
     }
 
     fn live_records(&self) -> usize {

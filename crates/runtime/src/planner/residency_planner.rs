@@ -795,10 +795,11 @@ impl ResidencyPlanner {
 
     pub(super) fn state_idle_short(&self, short: crate::store::shared::StateShortage) -> IdleShort {
         IdleShort {
-            kv_pages: self
-                .port
-                .chunks_as_pages(short.chunks)
-                .max(self.port.rs_as_pages(short.units)),
+            kv_pages: if short.chunks > 0 {
+                self.port.chunks_as_pages(short.chunks)
+            } else {
+                self.port.rs_as_pages(short.units)
+            },
             rs: true,
             chunks: short.chunks,
         }

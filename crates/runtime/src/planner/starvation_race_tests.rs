@@ -9137,3 +9137,5 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
         |inner| !inner.failed.contains_key(&head) && !inner.failed.contains_key(&older)
     ));
 }
+
+mod mixed_shortage;
