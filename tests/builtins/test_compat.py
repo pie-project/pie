@@ -863,11 +863,24 @@ def test_logprobs_mode(http: Http):
         choice = json.loads(text)["choices"][0]
         return choice["token_ids"], choice["logprobs"]["top_logprobs"]
 
-    def gaps(tops):
-        return [{(a, b): row[a] - row[b] for a in row for b in row if a < b} for row in tops]
+    # A step lands its logprobs as bf16 (`eta_dsl::sampler`): each value is
+    # off by up to half a bf16 ulp at its magnitude, 1/32 at -10, so a gap
+    # between two of them carries both values' rounding, and a gap scaled by
+    # 1 / t carries it scaled too.
+    def half_ulp(v):
+        return 0.0 if v == 0 else 2.0 ** (math.floor(math.log2(abs(v))) - 8)
 
-    def close(x, y):
-        return abs(x - y) <= 1e-2 + 1e-2 * abs(y)
+    def gaps(tops):
+        return [
+            {(a, b): (row[a] - row[b], half_ulp(row[a]) + half_ulp(row[b])) for a in row for b in row if a < b}
+            for row in tops
+        ]
+
+    def close(x, y, slack=0.0):
+        return abs(x - y) <= 1e-2 + 1e-2 * abs(y) + slack
+
+    def close_gap(got, want, scale):
+        return close(got[0], want[0] * scale, got[1] + want[1] * scale)
 
     t = 0.5
     draw(temperature=t)
@@ -877,13 +890,21 @@ def test_logprobs_mode(http: Http):
         assert drawn == ids, f"{mode} changed the draw"
         for got, want in zip(gaps(tops), gaps(raw)):
             assert got.keys() == want.keys(), (mode, got, want)
-            assert all(close(got[k], want[k] * scale) for k in got), (mode, got, want)
+            assert all(close_gap(got[k], want[k], scale) for k in got), (mode, got, want)
 
+    # Top-k keeps every token tied with the k-th, as vLLM's does, and bf16
+    # logits tie often: a third token is cut unless it ties the second, and
+    # then the kept tokens (maybe more than the three shown) share the mass.
     _, tops = draw(temperature=1.0, top_k=2, logprobs_mode="processed_logprobs")
     for row in tops:
         values = sorted(row.values(), reverse=True)
-        assert abs(math.exp(values[0]) + math.exp(values[1]) - 1.0) < 1e-3, row
-        assert values[2] == -9999.0, row
+        kept = values[:2] if values[2] == -9999.0 else values
+        mass = sum(math.exp(v) for v in kept)
+        slack = 1e-3 + sum(math.exp(v) * half_ulp(v) for v in kept)
+        if values[2] == -9999.0:
+            assert abs(mass - 1.0) < slack, row
+        else:
+            assert values[2] == values[1] and mass < 1.0 + slack, row
 
     _, greedy = draw(temperature=0)
     _, processed = draw(temperature=0, logprobs_mode="processed_logprobs")
@@ -910,7 +931,7 @@ def test_logprobs_mode(http: Http):
         assert status == 200, text
         rows[mode] = [{e["token"]: e["logprob"] for e in entry["top_logprobs"]} for entry in json.loads(text)["choices"][0]["logprobs"]["content"]]
     for got, want in zip(gaps(rows["processed_logprobs"]), gaps(rows["raw_logprobs"])):
-        assert got.keys() == want.keys() and all(close(got[k], want[k] / t) for k in got), (got, want)
+        assert got.keys() == want.keys() and all(close_gap(got[k], want[k], 1 / t) for k in got), (got, want)
 
 
 def test_official_openai_client_vllm_fields(http: Http):
