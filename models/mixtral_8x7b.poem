@@ -1,0 +1,22 @@
+# Mixtral 8x7B (`mistralai/Mixtral-8x7B-v0.1`): eight experts, two a row.
+# Its tokenizer is the base release's, which puts `▁` before every segment;
+# the Instruct release's file states the first alone, and is refused for now:
+# a spec cannot yet leave `prepend` to the file.
+
+load("./lib/llama.poem", "llama")
+
+D8X7B = struct(
+    layers = 32,
+    vocab = 32000,
+    hidden = 4096,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 14336,
+    experts = 8,
+    top_k = 2,
+    theta = 1000000.0,
+    eps = 1e-5,
+)
+
+MODEL = llama(D8X7B)

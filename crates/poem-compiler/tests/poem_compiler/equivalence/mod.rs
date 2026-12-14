@@ -22,8 +22,10 @@ use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
 pub mod altered;
+pub mod closure;
 pub mod deepseek4;
 pub mod encoders;
+pub mod llama;
 pub mod qwen;
 
 /// What the gate found alike: the lanes it compared, whether it read a

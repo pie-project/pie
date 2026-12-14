@@ -1,0 +1,17 @@
+# Llama 2 7B (`meta-llama/Llama-2-7b-hf`).
+
+load("./lib/llama.poem", "llama")
+
+LLAMA2_7B = struct(
+    layers = 32,
+    vocab = 32000,
+    hidden = 4096,
+    q_heads = 32,
+    kv_heads = 32,
+    head_dim = 128,
+    inter = 11008,
+    theta = 10000.0,
+    eps = 1e-5,
+)
+
+MODEL = llama(LLAMA2_7B)
