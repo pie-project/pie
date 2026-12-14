@@ -1889,11 +1889,16 @@ fn checkpoints_of(model: Value<'_>) -> Value<'_> {
 /// Whether `new` (a program's trace) serves every lane `old` (the older
 /// deployment's) does: for each pick of a value for every switch they
 /// declare, the two pinned to it hash alike ([`poem_ir::lane::lane_hash`]).
-/// The number of lanes compared, or the first lane that differs and how.
+/// A switch whose arms one step reads together (a decoder's cross-attention
+/// reading the memory stream beside its own tokens) is no lane's: pinned to
+/// one value it would cut what the other arm feeds, so it is left unpinned,
+/// and the two must leave the same switches so. The number of lanes
+/// compared, or the first lane that differs and how.
 ///
 /// # Errors
 ///
-/// The two declare other switches, or a lane differs.
+/// The two declare other switches, read other switches' arms together, or
+/// a lane differs.
 pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     use poem_ir::lane::{lane_hash, pinned};
     let switches = |t: &Recorded| -> Vec<(String, Vec<String>)> {
@@ -1913,8 +1918,31 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
             switches(new)
         ));
     }
+    // The switches each reads arms of together: those a pin to one of their
+    // values alone leaves a kept node reading a value it cuts.
+    let joint = |t: &Recorded| -> Vec<&str> {
+        declared
+            .iter()
+            .filter(|(name, values)| {
+                values
+                    .iter()
+                    .any(|v| pinned(t, &[(name.as_str(), v.as_str())]).is_err())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    let together = joint(old);
+    if together != joint(new) {
+        return Err(format!(
+            "the older deployment reads the arms of {together:?} together, the program of {:?}",
+            joint(new)
+        ));
+    }
     let mut picks: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
-    for (name, values) in &declared {
+    for (name, values) in declared
+        .iter()
+        .filter(|(n, _)| !together.contains(&n.as_str()))
+    {
         picks = picks
             .into_iter()
             .flat_map(|pick| {
