@@ -2202,8 +2202,8 @@ impl PoolPort for RegistryPool {
                     kv.reclaim_cache(short.kv_pages as usize, crate::policy::retention::Installed);
                 // The new count already includes the pages freed but still
                 // returning. Only the earlier returns add to that coverage.
-                let reclaim_rs =
-                    kv.page_pool().is_shared() && pages + earlier_returns < short.kv_pages as usize;
+                let reclaim_rs = kv.page_pool().is_shared()
+                    && pages + earlier_returns < short.kv_pages as usize;
                 (pages, kv.reclaim_returning(), reclaim_rs)
             })
         } else {
