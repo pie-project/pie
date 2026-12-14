@@ -1,0 +1,18 @@
+# Qwen 3 4B (`Qwen/Qwen3-4B`): its embedding tied as the head.
+
+load("./lib/qwen3.poem", "qwen3")
+
+QWEN3_4B = struct(
+    layers = 36,
+    vocab = 151936,
+    hidden = 2560,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 9728,
+    tied = True,
+    theta = 1000000.0,
+    norm_eps = 1e-6,
+)
+
+MODEL = qwen3(QWEN3_4B)
