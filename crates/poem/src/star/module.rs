@@ -254,15 +254,22 @@ impl DeferredLeaf {
             }
         };
         let mut stated = stated;
-        // A group's activations' quantization pairs with its quantized
-        // weights: a member held at its compute dtype (a release's bf16
-        // projection beside FP8 ones) reads its activations as they are.
-        let quantized = crate::compute_dtype(stated.dtype) != Some(stated.dtype);
+        // A group's activations' quantization pairs with the members whose
+        // dtype it forms an acted pair with (`Precision::ACTED`): a member
+        // held at its compute dtype (a release's bf16 projection beside FP8
+        // ones), or quantized with no product against it (NVFP4 under e4m3
+        // activations), reads its activations as they are.
+        let dtype = stated.dtype;
         if let Some(act) = self
             .group
             .as_ref()
-            .filter(|_| quantized)
             .and_then(|g| crate::star::layout::ACT.with(|a| a.borrow().get(g).copied()))
+            .filter(|act| {
+                crate::Precision::ACTED.contains(&crate::Precision {
+                    dtype,
+                    act: Some(*act),
+                })
+            })
         {
             if stated.act.is_some() {
                 anyhow::bail!(

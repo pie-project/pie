@@ -122,39 +122,48 @@ fn acts(trace: &poem::Trace) -> Vec<(String, Option<poem_ir::ActQuant>)> {
 }
 
 /// A release choosing its projections' precision layer by layer (ModelOpt's
-/// mixes) holds one group's members FP8 and bf16: the group's activations'
-/// quantization pairs with its quantized members, and a member at its
-/// compute dtype reads its activations as they are.
+/// mixes) holds one group's members FP8, NVFP4 and bf16: the group's
+/// activations' quantization pairs with the members whose dtype forms an
+/// acted pair with it, and the others (a member at its compute dtype, NVFP4
+/// under e4m3 activations) read their activations as they are.
 #[test]
-fn a_group_s_activations_are_quantized_for_its_quantized_members_only() {
+fn a_group_s_activations_are_quantized_for_the_members_they_pair_with_only() {
     const MIXED: &str = r#"
 def forward(s, inputs):
     x = s.embed(inputs.tokens())
-    output("logits", s.b(s.a(x)))
+    output("logits", s.c(s.b(s.a(x))))
 
 MODEL = model(
     struct(
         embed = embed(256, 256, dtype.bf16),
         a = linear(256, 256, group = "proj"),
         b = linear(256, 256, group = "proj"),
+        c = linear(256, 256, group = "proj"),
     ),
     forward,
 )
 "#;
     let program = Program::open(&Source::files([("m.poem", MIXED)]).unwrap(), "m.poem").unwrap();
     let mut knobs = Knobs::default();
-    knobs
-        .precisions
-        .insert("a".to_string(), poem::Precision::of(Dtype::E4m3tile128));
-    knobs
-        .precisions
-        .insert("b".to_string(), poem::Precision::of(Dtype::Bf16));
+    for (name, dtype) in [
+        ("a", Dtype::E4m3tile128),
+        ("b", Dtype::Bf16),
+        ("c", Dtype::Nvfp4),
+    ] {
+        knobs
+            .precisions
+            .insert(name.to_string(), poem::Precision::of(dtype));
+    }
     let gran = poem_ir::ActQuant::E4m3 { gran: 128 };
     knobs.act.insert("proj".to_string(), gran);
     let trace = program.trace("m", Platform::Cuda, &knobs).unwrap();
     assert_eq!(
         acts(&trace),
-        [("a".to_string(), Some(gran)), ("b".to_string(), None)]
+        [
+            ("a".to_string(), Some(gran)),
+            ("b".to_string(), None),
+            ("c".to_string(), None),
+        ]
     );
 }
 
