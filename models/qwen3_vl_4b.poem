@@ -1,0 +1,21 @@
+# Qwen3-VL 4B (`Qwen/Qwen3-VL-4B-Instruct`), its vision tower a part a deployment may serve without.
+
+load("./lib/qwen3_vl.poem", "qwen3_vl")
+
+SIZE = struct(
+    vocab = 151936,
+    hidden = 2560,
+    layers = 36,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 9728,
+    tied = True,
+    routed = False,
+    theta = 5000000.0,
+    eps = 1e-6,
+    mrope_sections = [24, 20, 20],
+    vision = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096, grid_side = 48, deepstack = [5, 11, 17], eps = 1e-6),
+)
+
+MODEL = qwen3_vl(SIZE)

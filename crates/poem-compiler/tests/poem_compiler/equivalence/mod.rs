@@ -22,6 +22,7 @@ use serde_json::Value;
 
 pub mod family;
 pub mod qwen25_vl;
+pub mod qwen3_vl;
 
 /// What the gate found alike: the lanes it compared, whether it read a
 /// checkpoint's contract, and the parts whose media it compared.

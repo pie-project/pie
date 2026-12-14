@@ -1,0 +1,375 @@
+# TRANSITION ONLY: the Qwen3-VL family sits under `lib/` (the shared helpers' place) while `../qwen3_vl.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/qwen3_vl.poem`.
+#
+# Qwen3-VL (`Qwen/Qwen3-VL-{2B,4B,8B,30B-A3B}-Instruct`) as a program:
+# `qwen3_vl(c)` is the model a size's entry binds, `c` its dimensions. A ViT
+# with 2D RoPE, bilinear position embeddings, a spatial 2x2 patch merger and
+# post-shuffle DeepStack mergers (the part `vision`) feeds an M-RoPE Qwen3
+# trunk, dense or (where `c.routed`) routed experts, with per-head Q/K
+# RMSNorm; read from Hugging Face or mlx_vlm safetensors. A deployment
+# quantizes the activations of the groups `proj` (the trunk's projections)
+# and `experts` (the routed banks) by its `act` knob, and imports its
+# weights to the dtype its `weights` knob states, the table, the head, the
+# router and the tower at the compute dtype.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
+load("./codec.poem", "kept")
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "gelu_tanh")
+load("./nn.poem", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./peft.poem", "residual_lora")
+load("./reads.poem", "flattened")
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+# Qwen 3's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 26
+# added tokens, each pinned where the release spells it.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|object_ref_start|>": 151646,
+        "<|object_ref_end|>": 151647,
+        "<|box_start|>": 151648,
+        "<|box_end|>": 151649,
+        "<|quad_start|>": 151650,
+        "<|quad_end|>": 151651,
+        "<|vision_start|>": 151652,
+        "<|vision_end|>": 151653,
+        "<|vision_pad|>": 151654,
+        "<|image_pad|>": 151655,
+        "<|video_pad|>": 151656,
+        "<tool_call>": 151657,
+        "</tool_call>": 151658,
+        "<|fim_prefix|>": 151659,
+        "<|fim_middle|>": 151660,
+        "<|fim_suffix|>": 151661,
+        "<|fim_pad|>": 151662,
+        "<|repo_name|>": 151663,
+        "<|file_sep|>": 151664,
+        "<tool_response>": 151665,
+        "</tool_response>": 151666,
+        "<think>": 151667,
+        "</think>": 151668,
+    },
+)
+
+# The tower's frames: 16-pixel patches, two frames deep, merged 2x2.
+PATCH = 16
+TEMPORAL = 2
+MERGE = 2
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+# How a still is read: framed by the processor's resize, cut into 16x16
+# patches in 2x2 merge blocks, its tokens placed by M-RoPE.
+IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    mrope = True,
+    resize = resize.smart(factor = PATCH * MERGE, min_pixels = 65536, max_pixels = 16777216),
+    mean = MEAN,
+    std = STD,
+)
+
+def vision_block(th, ti, heads, eps):
+    head_dim = th // heads
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        norm1 = layernorm(th, eps = eps),
+        qkv = linear(th, 3 * th, bias = True, group = "tower"),
+        proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = layernorm(th, eps = eps),
+        fc1 = linear(th, ti, bias = True, group = "tower"),
+        fc2 = linear(ti, th, bias = True, group = "tower"),
+    )
+
+    def forward(s, y, grid, segments):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
+        q, k = ops.elemwise.rope(
+            q,
+            grid,
+            head_dim,
+            10000.0,
+            rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
+            k = k,
+        )
+        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.fc2(gelu_tanh(s.fc1(s.norm2(y)))), y)
+
+    return module(s, forward)
+
+def vision_merger(th, out, eps, postshuffle = False):
+    merged = MERGE * MERGE * th
+    s = struct(
+        norm = layernorm(merged if postshuffle else th, eps = eps),
+        fc1 = linear(merged, merged, bias = True, group = "tower"),
+        fc2 = linear(merged, out, bias = True, group = "tower"),
+    )
+
+    def forward(s, y):
+        folded = s.norm(ops.gather.merge_rows(y, MERGE)) if postshuffle else ops.gather.merge_rows(s.norm(y), MERGE)
+        return s.fc2(gelu_tanh(s.fc1(folded)))
+
+    return module(s, forward)
+
+def vision_tower(v, out):
+    th = v.hidden
+    patch_width = 3 * TEMPORAL * PATCH * PATCH
+    positions = v.grid_side * v.grid_side
+    s = struct(
+        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        pos_embed = weight([positions, th]),
+        blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
+        deepstack = [vision_merger(th, out, v.eps, postshuffle = True) for _ in range(len(v.deepstack))],
+        merger = vision_merger(th, out, v.eps, postshuffle = False),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", TEMPORAL)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
+        ds_sum = None
+        for idx, b in enumerate(s.blocks):
+            y = b(y, grid, segments)
+            if idx in v.deepstack:
+                feat = s.deepstack[v.deepstack.index(idx)](y)
+                ds_sum = feat if ds_sum == None else residual_add(feat, ds_sum)
+        out_v = s.merger(y)
+        return residual_add(out_v, ds_sum) if ds_sum != None else out_v
+
+    return module(s, forward)
+
+def qwen3_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(c.hidden, c.q_heads * hd, group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        kv = state([tokens, 2, c.kv_heads, hd]),
+    )
+
+    def forward(s, x, inputs, positions, vision):
+        mode = rotary.mrope(c.mrope_sections, "interleaved", hd) if vision else rotary.full()
+        pages = inputs.kv(s.kv)
+        q, k, v = s.q_norm(s.q_proj(x)), s.k_norm(s.k_proj(x)), s.v_proj(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, mode, k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def decoder_layer(c, experts):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = qwen3_attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            moe(c.hidden, c.inter, experts, min(c.top_k, experts), None, group = "experts", router_group = "router")
+            if c.routed
+            else swiglu(c.hidden, c.inter, group = "proj")
+        ),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions, vision):
+        x = s.attn_norm(y)
+        o = s.lora(x, s.attn(x, inputs, positions, vision))
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def pick(m, f):
+    return getattr(m, f) if m != None else None
+
+def read_tower(b, t, visual, channels_last):
+    """The tower `t` (None where the part is cut) from `visual`; its patch
+    convolution channels last where `channels_last` (mlx_vlm's)."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    weight = lambda w, name: read_weight(b, w, name, part = "vision")
+    v = lambda leaf: visual + leaf
+
+    def biased(m, stem):
+        weight(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    def ln(m, stem):
+        tensor(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    def merger(mg, stem):
+        ln(pick(mg, "norm"), stem + ".norm")
+        biased(pick(mg, "fc1"), stem + ".linear_fc1")
+        biased(pick(mg, "fc2"), stem + ".linear_fc2")
+
+    patch = v("patch_embed.proj.weight")
+    pe = pick(pick(t, "patch_embed"), "w")
+
+    def patch_embed():
+        flat = flattened(patch, pe.shape)
+        if channels_last:
+            # mlx_vlm stores the convolution [out, t, h, w, channels]; the
+            # tower reads transformers' [out, channels, t, h, w].
+            channels = shape(patch)[-1]
+            per = pe.shape[1] // channels
+            flat = flat.gather(1, [j * channels + ch for ch in range(channels) for j in range(per)])
+        return flat
+
+    read_expr(b, pe, patch, patch_embed, part = "vision")
+    tensor(pick(pick(t, "patch_embed"), "bias"), v("patch_embed.proj.bias"))
+    tensor(pick(t, "pos_embed"), v("pos_embed.weight"))
+    for i, blk in enumerate(t.blocks if t != None else []):
+        bn = lambda leaf: v("blocks.{}.{}".format(i, leaf))
+        ln(blk.norm1, bn("norm1"))
+        biased(blk.qkv, bn("attn.qkv"))
+        biased(blk.proj, bn("attn.proj"))
+        ln(blk.norm2, bn("norm2"))
+        biased(blk.fc1, bn("mlp.linear_fc1"))
+        biased(blk.fc2, bn("mlp.linear_fc2"))
+    for i, dm in enumerate(t.deepstack if t != None else []):
+        merger(dm, v("deepstack_merger_list.{}".format(i)))
+    merger(pick(t, "merger"), v("merger"))
+
+def read_moe(b, c, f, n):
+    """A routed MLP `f`: expert by expert where the release stores them so
+    (or `f` keeps its codes); else the banks a release stores fused, gate
+    and up joined along their rows, or Transformers' transposed `[experts,
+    in, out]`."""
+    read_weight(b, f.router, n("mlp.gate.weight"))
+    count = f.gate.shape[0]
+    probing = not b.reads_weights
+    split = probing or kept(f.gate) or has(n("mlp.experts.0.gate_proj.weight"))
+    if split:
+        e = lambda i, s: n("mlp.experts.{}.{}.weight".format(i, s))
+        read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
+        read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
+        read_bank(b, f.down, [[e(i, "down_proj")] for i in range(count)])
+    if probing or not split:
+        gu = n("mlp.experts.gate_up_proj")
+        dn = n("mlp.experts.down_proj")
+        if probing or shape(gu)[1] == 2 * c.inter:
+            read_fused(b, [f.gate, f.up], gu, axis = 1)
+            read_tensor(b, f.down, dn)
+        if probing or shape(gu)[1] != 2 * c.inter:
+            def permuted(name, at, width, rows, cols):
+                enc = stored(name)
+                parts = []
+                for e in range(count):
+                    p = src(name).slice(0, e, 1)
+                    if width != None:
+                        p = p.slice(2, at, width)
+                    parts.append(p.permute([1, rows, cols], [0, 2, 1], enc))
+                return concat(0, parts)
+
+            read_expr(b, f.gate, gu, lambda: permuted(gu, 0, c.inter, c.hidden, c.inter))
+            read_expr(b, f.up, gu, lambda: permuted(gu, c.inter, c.inter, c.hidden, c.inter))
+            read_expr(b, f.down, dn, lambda: permuted(dn, 0, None, c.inter, c.hidden))
+
+def read_safetensors(b, s, c, lm, head, visual, channels_last):
+    read_weight(b, s.embed, lm + "embed_tokens.weight")
+    b.read(s.final_norm.w, lm + "norm.weight")
+    if s.head != None:
+        read_weight(b, s.head, head)
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "{}layers.{}.{}".format(lm, l, leaf)
+        b.read(w.attn_norm.w, n("input_layernorm.weight"))
+        b.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        read_weight(b, w.attn.q_proj, n("self_attn.q_proj.weight"), quantized = "read")
+        read_weight(b, w.attn.k_proj, n("self_attn.k_proj.weight"), quantized = "read")
+        read_weight(b, w.attn.v_proj, n("self_attn.v_proj.weight"), quantized = "read")
+        read_weight(b, w.attn.o_proj, n("self_attn.o_proj.weight"), quantized = "read")
+        b.read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
+        b.read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
+        if c.routed:
+            read_moe(b, c, w.mlp, n)
+        else:
+            read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"), quantized = "read")
+            read_weight(b, w.mlp.up, n("mlp.up_proj.weight"), quantized = "read")
+            read_weight(b, w.mlp.down, n("mlp.down_proj.weight"), quantized = "read")
+    read_tower(b, s.tower, visual, channels_last)
+
+def read_mlx(b, s, c):
+    # A quantized release lands as the deployment that keeps its codes, not
+    # widened into a bf16 one.
+    q = "language_model.model.layers.0.self_attn.q_proj"
+    if b.reads_weights and has(q + ".scales") and s.layers[0].attn.q_proj.dtype == dtype.bf16:
+        fail("`{}` is stored quantized; this deployment would widen it to bf16".format(q + ".weight"))
+    read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", "vision_tower.", True)
+
+def checkpoints(b, s, c):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight"),
+            extra = lambda b, s: read_safetensors(b, s, c, "model.language_model.", "lm_head.weight", "model.visual.", False),
+        ),
+        # mlx_vlm's conversion: `language_model.model.` and `vision_tower.`
+        # names, the patch convolution channels last.
+        checkpoint(
+            "mlx",
+            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight"),
+            extra = lambda b, s: read_mlx(b, s, c),
+        ),
+    ]
+
+def qwen3_vl(c, layers = None, experts = None):
+    """The Qwen3-VL model of dimensions `c`, `layers` deep (`c.layers` if
+    none) and, where routed, `experts` of its experts (`c.experts` if none),
+    its vision tower the part `vision`."""
+    layers = layers or c.layers
+    experts = (experts or c.experts) if c.routed else 0
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(c, experts) for _ in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tower = vision_tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        vision = s.tower != None
+        towered = s.tower(inputs) if vision else None
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        positions = inputs.mrope_positions() if vision else inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, vision)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # trunk's projections and the experts at the target; the table, the
+    # head, the router and the tower at the compute dtype.
+    def precisions(target):
+        held = {"table": compute(target), "tower": compute(target)}
+        if not c.tied:
+            held["head"] = compute(target)
+        if c.routed:
+            held["router"] = compute(target)
+        return held
+
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        parts = {"vision": "tower"},
+        media = {"vision": IMAGE},
+        precisions = precisions,
+    )
