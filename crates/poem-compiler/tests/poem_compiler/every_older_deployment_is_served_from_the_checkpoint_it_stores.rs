@@ -262,9 +262,11 @@ fn layout_of(d: &Deployment, next: bool) -> Option<Layout> {
 }
 
 /// The older deployments computing over a checkpoint otherwise than its
-/// model states: ModelOpt's NVFP4 experts against bf16 activations, where
-/// the model computes over them W4A4 (as the `nvfp4a4` deployments of the
-/// same checkpoint do).
+/// release was calibrated for: ModelOpt's NVFP4 experts against bf16
+/// activations, an older package's recipe, where the release ships the
+/// `input_scale` its W4A4 reads (as the `nvfp4a4` deployments of the same
+/// checkpoint compute). The package's knob, not a release's, so no
+/// program serves them as stored.
 const KNOBBED: [&str; 4] = [
     "qwen36-35b-a3b-bf16-nvfp4-e4m3tile128a8-kv-e4m3",
     "qwen36-35b-a3b-bf16-nvfp4-e4m3tile128a8-kv-bf16",
