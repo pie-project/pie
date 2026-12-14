@@ -681,13 +681,9 @@ impl Shape {
                 if row * experts * rows != full {
                     return None;
                 }
-                // As the recipe cuts it: a layer holding a packed plane on
-                // whole tiles of every routed arm.
-                let grain = if layer_quantized {
-                    poem_compiler::chunk::weights::PIECE_ROW_GRAIN
-                } else {
-                    1
-                };
+                // As the recipe cuts it: on whole column tiles of every
+                // routed arm that reads the layer's planes.
+                let grain = poem_compiler::chunk::weights::piece_grain(layer_quantized);
                 let piece_rows =
                     poem_compiler::chunk::weights::piece_rows(rows, u64::from(pieces), grain);
                 let piece = piece_rows * row;

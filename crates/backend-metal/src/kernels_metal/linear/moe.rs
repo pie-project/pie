@@ -1360,6 +1360,13 @@ pub fn matmul_select_dense_batched(
     if tile <= 1 || !y.width.is_multiple_of(BN) {
         return Ok(false);
     }
+    // A column tile reads its expert's rows through its first row's piece,
+    // so a cut table's pieces must hold whole tiles.
+    if experts_at.is_some_and(|table| {
+        table.pieces > 1 && table.piece_rows < y.width && !table.piece_rows.is_multiple_of(BN)
+    }) {
+        return Ok(false);
+    }
     let (entry, group) = match tile {
         8 => ("dense_gemm_t_routed_bfloat16_bm_8_bk_64_bn_32", [32, 1, 2]),
         16 => ("dense_gemm_t_routed_bfloat16_bm_16_bk_32_bn_32", [32, 1, 2]),
