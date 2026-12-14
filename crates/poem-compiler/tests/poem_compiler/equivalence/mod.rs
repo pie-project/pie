@@ -23,6 +23,7 @@ use serde_json::Value;
 
 pub mod altered;
 pub mod deepseek4;
+pub mod diffusion;
 pub mod encoders;
 pub mod qwen;
 
