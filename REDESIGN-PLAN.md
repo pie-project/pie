@@ -194,3 +194,19 @@ Pre-existing failure on main, not caused by the redesign:
 - **Watch item.** The RTX PRO 4500 saw one engine-creation failure, `cudaStreamSynchronize
   answered 700`, before any inferlet ran; a retry was clean. It has not been reproduced on the
   A40 (two clean driver-e2e runs at `52b335707`). Capture the log if it recurs.
+- **W6 (Phase 3 equivalence) decisions.**
+  - The gate is a poem-compiler test harness over a table of (old deployment name, new entry,
+    knobs). It checks `same_lanes`, the unpinned canonical graph, and the import contract,
+    with a structural diff. A CLI wraps it later.
+  - Precision for the gate: the old `Package` exposes each leaf's full `Precision`, including
+    activation quantization, through an accessor. `Param` is not changed now, because trace
+    serialization feeds persisted keys.
+  - **Open:** how a new-style model picks activation quantization (a4/a8) for serving, since
+    the stored dtype does not determine it.
+  - Drafters are parts in a declared exclusive group, `model(…, exclusive = [[…]])`. At most
+    one member is live. Config `drafter=` picks it; otherwise the first live member in
+    declaration order. Structure that depends on the drafter branches on part presence.
+  - Media preprocessing contracts are part-scoped resources, such as inside `s.vision`, not a
+    new top-level hook.
+  - Order: dense small, then vision, mtp, MoE mixed precision, dflash. Each step pins its
+    lane gate in a test.
