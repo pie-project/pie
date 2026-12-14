@@ -348,6 +348,7 @@ fn route(
                 qmv::fire(
                     ctx,
                     op,
+                    tuning.cores(),
                     (act, w, biases, y),
                     (rows_max, packs, crossover_tg),
                     (m, n, k, cols, ld, group, bits),

@@ -504,7 +504,25 @@ pub fn masked_with_scratch(
     )
 }
 
-/// [`super::relative_lse`] over a prompt's rows or a decode's.
+/// The wide heads' relative-bias prompt kernels (`sdpa_paged_mma_wide`
+/// with Inkling's bias and log scale): `(head width, with lse, without)`.
+const MMA_WIDE_REL: [(u32, &str, &str); 2] = [
+    (
+        128,
+        "sdpa_paged_mma_wide_rel_bfloat16_d_128",
+        "sdpa_paged_mma_wide_rel_nolse_bfloat16_d_128",
+    ),
+    (
+        256,
+        "sdpa_paged_mma_wide_rel_bfloat16_d_256",
+        "sdpa_paged_mma_wide_rel_nolse_bfloat16_d_256",
+    ),
+];
+
+/// [`super::relative_lse`] over a prompt's rows or a decode's: a prompt of
+/// enough rows a request (`should_tile`) over a bf16 pool reads each key
+/// block once for 32 rows through the simdgroup-matrix kernel; fewer rows,
+/// or a head width it is not stamped at, take the vector decode.
 #[allow(clippy::too_many_arguments)]
 pub fn relative_prefill_lse(
     ctx: &Ctx<'_>,
@@ -519,20 +537,97 @@ pub fn relative_prefill_lse(
     rel: poem_ir::Relative,
     o: Tensor,
     lse: Option<Tensor>,
+    requests: u32,
+    tuning: &Tuning,
 ) -> Result<(), Error> {
-    kv_heads_agree("attn.paged", pool, head_dim, kv_heads)?;
-    super::relative_lse(
-        ctx,
-        q.data,
-        pool,
-        &as_decode(plan, plan.mask),
-        window,
-        head_dim,
-        sm_scale,
-        bias,
-        rel,
-        o,
-        lse,
+    const OP: &str = "attn.paged";
+    kv_heads_agree(OP, pool, head_dim, kv_heads)?;
+    let q = q.data;
+    let tiles = should_tile(q.rows, requests, tuning)
+        && tuning.sdpa_mma()
+        && q.dtype == dtype::Dtype::Bf16
+        && pool.keys.dtype == dtype::Dtype::Bf16
+        && !super::q8::enabled(pool, head_dim);
+    let Some(&(threads, with_lse, bare)) = MMA_WIDE_REL
+        .iter()
+        .find(|w| w.0 == head_dim)
+        .filter(|_| tiles)
+    else {
+        return super::relative_lse(
+            ctx,
+            q,
+            pool,
+            &as_decode(plan, plan.mask),
+            window,
+            head_dim,
+            sm_scale,
+            bias,
+            rel,
+            o,
+            lse,
+        );
+    };
+    debug_assert!(
+        o.rows == q.rows && o.width == q.width && o.dtype == q.dtype,
+        "the attention lands one output row per query row"
+    );
+    let shape = Paged::of(OP, q, pool, window, true, head_dim)?;
+    debug_assert!(
+        bias.dtype == dtype::Dtype::F32
+            && bias.rows == q.rows
+            && u64::from(bias.width) == u64::from(shape.q_heads) * u64::from(rel.extent),
+        "`{OP}`'s relative bias is `extent` f32 a head a row"
+    );
+    let lanes = shape.q_heads.checked_mul(threads).ok_or_else(|| {
+        refuse(
+            OP,
+            format!(
+                "the grid will not launch: {} query heads, one {threads}-thread group each",
+                shape.q_heads
+            ),
+        )
+    })?;
+    let (entry, lse_arg) = match lse {
+        Some(lse) => {
+            lse_plane(OP, lse, &shape);
+            (with_lse, lse.arg_mut())
+        }
+        None => (bare, ctx.absent()?),
+    };
+    let mut args = vec![
+        q.arg(),
+        pool.keys.arg(),
+        pool.values.arg(),
+        o.arg_mut(),
+        stated(OP, shape.gqa)?.arg(),
+        plan.positions.arg(),
+        plan.request_of_token.arg(),
+        pool.page_indices.arg(),
+        pool.page_indptr.arg(),
+        pool.page_size.arg(),
+        stated(OP, shape.kv_heads)?.arg(),
+        sm_scale.arg(),
+        plan.mask.arg(),
+        plan.mask_stride.arg(),
+        plan.mask_enabled.arg(),
+        shape.window.arg(),
+        ctx.absent()?,
+        stated(OP, shape.rows)?.arg(),
+        lse_arg,
+    ];
+    args.extend(pool.page_args());
+    args.extend([
+        bias.arg(),
+        stated(OP, rel.extent)?.arg(),
+        (rel.log_floor as f32).arg(),
+        rel.log_alpha.arg(),
+    ]);
+    ctx.fire(
+        Fire::at(MMA_FILE, entry).apply(Grid::of(
+            [lanes, shape.rows.div_ceil(SDPA_TILE).max(1), 1],
+            [threads, 1, 1],
+        )),
+        &args,
     )
 }
 

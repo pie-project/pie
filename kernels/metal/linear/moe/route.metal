@@ -39,9 +39,7 @@ template <typename T, typename W, bool SCALED>
   threadgroup float part_s[kRouterMaxSimdgroups];
   threadgroup float all_max;
   threadgroup float all_sum;
-  threadgroup uint part_i[kRouterMaxSimdgroups];
   threadgroup float chosen[kRouterMaxTopK];
-  threadgroup uint winner_of_round;
 
   if (softmax_over_all != 0u) {
     const float m0 = simd_max(v);
@@ -65,32 +63,35 @@ template <typename T, typename W, bool SCALED>
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  // The rounds run in the first simdgroup alone, over the scores staged in
+  // threadgroup memory: lane `l` walks experts `l`, `l + 32`, ..., so a
+  // round is a few loads and two simdgroup reductions, with no threadgroup
+  // barrier (three a round across the threadgroup: Qwen4's 256-expert, top-8
+  // router profiled 9.2 us a launch so, 7.6 this way). A round's winner is the
+  // lowest-numbered expert of the highest score, as across simdgroups.
+  threadgroup float staged[kRouterMaxSimdgroups * 32];
+  const uint lanes = n_simd * 32u;
+  if (lid < lanes) staged[lid] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid != 0) return;
   for (uint r = 0; r < k; ++r) {
-    const float m = simd_max(v);
-    const uint w = simd_min(v == m ? lid : 0xFFFFFFFFu);
-    if (simd_lid == 0) {
-      part_v[simd_gid] = m;
-      part_i[simd_gid] = w;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lid == 0) {
-      float best = NEG_INF;
-      uint best_i = 0xFFFFFFFFu;
-      for (uint sg = 0; sg < n_simd; ++sg) {
-        if (part_v[sg] > best) {
-          best = part_v[sg];
-          best_i = part_i[sg];
-        }
+    float best = NEG_INF;
+    uint best_i = 0xFFFFFFFFu;
+    for (uint e = simd_lid; e < lanes; e += 32u) {
+      const float s = staged[e];
+      if (s > best || best_i == 0xFFFFFFFFu) {
+        best = s;
+        best_i = e;
       }
-      expert_ids[r] = int(best_i);
-      chosen[r] = best;
-      winner_of_round = best_i;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lid == winner_of_round) v = NEG_INF;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m = simd_max(best);
+    const uint w = simd_min(best == m ? best_i : 0xFFFFFFFFu);
+    if (simd_lid == 0) {
+      expert_ids[r] = int(w);
+      chosen[r] = m;
+    }
+    if (w < lanes && (w & 31u) == simd_lid) staged[w] = NEG_INF;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if (lid == 0) {

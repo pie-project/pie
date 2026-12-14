@@ -305,6 +305,119 @@ instantiate_qmv_fast(bfloat16, bfloat, 64, 2)
 instantiate_qmv_fast(bfloat16, bfloat, 32, 2)
 instantiate_qmv_fast(bfloat16, bfloat, 128, 2)
 
+// The vector kernel with its contraction split across a threadgroup: for a
+// decode whose output rows are too few to fill the GPU (a hyper-connection's
+// 256-wide projection off an 8192-wide row, Qwen4's), each threadgroup's
+// `simds` simdgroups (its `y` extent, 1 to QMV_SPLIT_MAX) walk interleaved
+// blocks of the same 4 rows' contraction and sum their partials through
+// threadgroup memory, so the launch keeps `simds` times as many simdgroups
+// in flight. Each lane reads one 32-bit pack a row a step (`qmv_fast` reads
+// two): the block is half as wide, so a short contraction (256 4-bit codes)
+// keeps every lane busy and a long one has twice the blocks to split; at
+// one simdgroup a threadgroup it measured even with or ahead of two packs.
+// A row past the bank's (`out_vec_size` not a multiple of 4) reads the last
+// row and is not written.
+PIE_CONST int QMV_SPLIT_MAX = 8;
+PIE_CONST int QMV_SPLIT_ROWS = 4;
+
+template <typename T, int group_size, int bits>
+[[kernel]] void affine_qmv_split(
+    const device uint32_t* w   [[buffer(0)]],
+    const device T* scales     [[buffer(1)]],
+    const device T* biases     [[buffer(2)]],
+    const device T* x          [[buffer(3)]],
+    device T* y                [[buffer(4)]],
+    const constant int& in_vec_size  [[buffer(5)]],
+    const constant int& out_vec_size [[buffer(6)]],
+    const constant int& ld     [[buffer(7)]],
+    uint3 tid       [[threadgroup_position_in_grid]],
+    uint simd_gid   [[simdgroup_index_in_threadgroup]],
+    uint simd_lid   [[thread_index_in_simdgroup]],
+    uint simds      [[simdgroups_per_threadgroup]]) {
+  constexpr int R = QMV_SPLIT_ROWS;
+  constexpr int packs_per_thread = 1;
+  constexpr int pack_factor = get_pack_factor<bits, 32>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits, 32>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  typedef float U;
+
+  threadgroup float part[QMV_SPLIT_MAX][R];
+  thread U x_thread[values_per_thread];
+  thread U result[R] = {0};
+
+  const int in_vec_size_w = ld * bytes_per_pack / pack_factor;
+  const int in_vec_size_g = ld / group_size;
+  const int out_row = int(tid.y) * R;
+  const int last = out_vec_size - 1;
+
+  const device uint8_t* wr[R];
+  const device T* sr[R];
+  const device T* br[R];
+  for (int r = 0; r < R; r++) {
+    const int64_t at = int64_t(min(out_row + r, last));
+    wr[r] = (const device uint8_t*)w + at * in_vec_size_w;
+    sr[r] = scales + at * in_vec_size_g;
+    br[r] = biases + at * in_vec_size_g;
+  }
+  x += int64_t(tid.x) * in_vec_size;
+
+  const int stride = int(simds) * block_size;
+  for (int k = int(simd_gid) * block_size + int(simd_lid) * values_per_thread;
+       k < in_vec_size; k += stride) {
+    U sum = load_vector<T, U, values_per_thread, bits>(x + k, x_thread);
+    const int wo = k * bytes_per_pack / pack_factor;
+    const int g = k / group_size;
+    for (int r = 0; r < R; r++) {
+      U s = sr[r][g];
+      U b = br[r][g];
+      result[r] += qdot<U, values_per_thread, bits>(wr[r] + wo, x_thread, s, b, sum);
+    }
+  }
+
+  for (int r = 0; r < R; r++) {
+    result[r] = simd_sum(result[r]);
+  }
+  if (simds == 1) {
+    if (simd_lid == 0) {
+      for (int r = 0; r < R && out_row + r < out_vec_size; r++) {
+        y[int64_t(tid.x) * out_vec_size + out_row + r] = static_cast<T>(result[r]);
+      }
+    }
+    return;
+  }
+  if (simd_lid == 0) {
+    for (int r = 0; r < R; r++) {
+      part[simd_gid][r] = result[r];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0 && simd_lid < uint(R) && out_row + int(simd_lid) < out_vec_size) {
+    U total = 0;
+    for (uint s = 0; s < simds; s++) {
+      total += part[s][simd_lid];
+    }
+    y[int64_t(tid.x) * out_vec_size + out_row + simd_lid] = static_cast<T>(total);
+  }
+}
+
+#define instantiate_qmv_split(name, itype, gs, b)                             \
+  template [[host_name("affine_qmv_split_" #name "_gs_" #gs "_b_" #b)]]       \
+  [[kernel]] void affine_qmv_split<itype, gs, b>(                             \
+      const device uint32_t*, const device itype*, const device itype*,       \
+      const device itype*, device itype*, const constant int&,                \
+      const constant int&, const constant int&, uint3, uint, uint, uint);
+
+instantiate_qmv_split(bfloat16, bfloat, 32, 2)
+instantiate_qmv_split(bfloat16, bfloat, 64, 2)
+instantiate_qmv_split(bfloat16, bfloat, 128, 2)
+instantiate_qmv_split(bfloat16, bfloat, 32, 4)
+instantiate_qmv_split(bfloat16, bfloat, 64, 4)
+instantiate_qmv_split(bfloat16, bfloat, 128, 4)
+instantiate_qmv_split(bfloat16, bfloat, 32, 8)
+instantiate_qmv_split(bfloat16, bfloat, 64, 8)
+instantiate_qmv_split(bfloat16, bfloat, 128, 8)
+
 #define instantiate_qmv_fast_residual(name, itype, gs, b)                       \
   template [[host_name("affine_qmv_fast_residual_" #name "_gs_" #gs "_b_" #b)]] \
   [[kernel]] void affine_qmv_fast_residual<itype, gs, b>(                       \

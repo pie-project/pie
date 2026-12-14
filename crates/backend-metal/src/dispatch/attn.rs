@@ -394,6 +394,8 @@ impl Run<'_> {
                 *rel,
                 self.tensor(*o)?,
                 lse.map(|lse| self.tensor(lse)).transpose()?,
+                self.requests()?,
+                self.tuning(),
             ),
             Attn::ReplayFloor {
                 positions,

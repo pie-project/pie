@@ -101,7 +101,15 @@ pub fn declared_context(config: &[u8], stretch: Option<(f64, Option<f64>)>) -> O
             .filter_map(|key| c.get(*key).and_then(serde_json::Value::as_f64))
             .reduce(f64::min)
     };
-    let stated = length(text).or_else(|| length(&config))?;
+    // A GGUF's own key-value block, carried when no config.json came beside
+    // it, states the context as `<architecture>.context_length`.
+    let gguf = || {
+        let arch = config.get("general.architecture")?.as_str()?;
+        config
+            .get(format!("{arch}.context_length"))?
+            .as_f64()
+    };
+    let stated = length(text).or_else(|| length(&config)).or_else(gguf)?;
     if let Some((factor, original)) = stretch {
         return whole(original.unwrap_or(stated) * factor);
     }
@@ -555,6 +563,8 @@ mod tests {
             {"full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.25},
              "sliding_attention": {"rope_type": "default"}}}}"#;
         assert_eq!(declared_context(gemma, None), Some(262_144));
+        let gguf = br#"{"general.architecture": "qwen35", "qwen35.context_length": 262144}"#;
+        assert_eq!(declared_context(gguf, None), Some(262_144));
         assert_eq!(declared_context(br#"{"hidden_size": 8}"#, None), None);
     }
 
