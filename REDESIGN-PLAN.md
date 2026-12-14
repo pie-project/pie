@@ -437,3 +437,8 @@ that behavior.
   naming the field, all in one exclusive group. The live member's value is substituted at the
   `without()` step. Readers use `b.variant(field, part)` and identify their variant with
   `has()`. Two members reading at once is an error.
+- **Amendment to REDESIGN §6.1: tokenizer roles.** A tokenizer may state roles
+  (`roles = {"pad": "<|endoftext|>"}`), an open set of names the host never interprets.
+  tokenizer.wit gains `role(name) -> option<u32>`, and Phase 4's named tokenizer handle keeps
+  it. First use: FLUX.2 pads its prompt to the 512 rows the denoise lane states
+  (`rows = exact(512)`), matching BFL's official code.
