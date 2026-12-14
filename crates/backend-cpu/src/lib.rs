@@ -159,7 +159,16 @@ pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
                 param.name
             ))
         })?;
-        let expected: usize = tensor.entry().shape.iter().copied().product::<u64>() as usize;
+        let stored = &tensor.entry().shape;
+        if *stored != param.shape {
+            return Err(Error::Load(format!(
+                "checkpoint {} stores `{}` as {stored:?}, but the trace declares {:?}",
+                path.display(),
+                param.name,
+                param.shape
+            )));
+        }
+        let expected: usize = stored.iter().copied().product::<u64>() as usize;
         let leaf = match tensor.term() {
             Some(ztensor::Term::Leaf(l)) => *l,
             other => {
@@ -176,11 +185,18 @@ pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
 
     let decoded = Arc::new(decoded);
     let weight_fn: WeightFn = Arc::new(move |name: &str, count: usize| {
-        if let Some(v) = decoded.get(name) {
-            debug_assert_eq!(v.len(), count);
-            return (**v).clone();
-        }
-        vec![0.0f32; count]
+        // Every param the trace names was loaded above, so a name or size
+        // outside it is a caller's bug: fail loudly rather than serve zeros.
+        let v = decoded
+            .get(name)
+            .unwrap_or_else(|| panic!("weight `{name}` is not a parameter of the loaded trace"));
+        assert_eq!(
+            v.len(),
+            count,
+            "weight `{name}` holds {} values, but {count} were asked for",
+            v.len()
+        );
+        (**v).clone()
     });
     Ok((weight_fn, weight_bytes))
 }
