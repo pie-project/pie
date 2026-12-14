@@ -21,6 +21,9 @@ thread_local! {
     /// The dtype the deployment whose layout runs computes in: its first
     /// stated dtype's (`compute`), a weight's where it states none.
     pub(crate) static COMPUTE: Cell<Option<Dtype>> = const { Cell::new(None) };
+    /// The dtype the deployment whose layout runs keeps its kv in: a
+    /// `state` that states none is kept at it.
+    pub(crate) static KV: Cell<Option<Dtype>> = const { Cell::new(None) };
 }
 
 #[starlark_module]

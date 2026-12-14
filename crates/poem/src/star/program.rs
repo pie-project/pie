@@ -25,6 +25,8 @@ use crate::star::module::Stage;
 use crate::star::package::{Evaluated, top_level_bindings};
 use crate::star::source::Source;
 use crate::star::tokenizers::{Reads, SpecValue};
+use crate::star::values::DtypeValue;
+use crate::{Dtype, Platform, Trace as Recorded};
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
 use tokenizer::TokenizerSpec;
@@ -37,6 +39,8 @@ pub(crate) struct ModelGen<V> {
     pub(crate) state: V,
     pub(crate) forward: V,
     pub(crate) checkpoints: V,
+    /// The kv dtype the model prefers where its deployment states none.
+    pub(crate) kv: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -52,6 +56,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             state: self.state.freeze(freezer)?,
             forward: self.forward.freeze(freezer)?,
             checkpoints: self.checkpoints.freeze(freezer)?,
+            kv: self.kv.freeze(freezer)?,
         })
     }
 }
@@ -68,12 +73,18 @@ where
             "state" => Some(self.state.to_value()),
             "forward" => Some(self.forward.to_value()),
             "checkpoints" => Some(self.checkpoints.to_value()),
+            "kv" => Some(self.kv.to_value()),
             _ => None,
         }
     }
 
     fn dir_attr(&self) -> Vec<String> {
-        vec!["checkpoints".into(), "forward".into(), "state".into()]
+        vec![
+            "checkpoints".into(),
+            "forward".into(),
+            "kv".into(),
+            "state".into(),
+        ]
     }
 }
 
@@ -86,8 +97,16 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
         #[starlark(require = named, default = NoneOr::None)] checkpoints: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] kv: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
+        let kv = kv.into_option().unwrap_or_else(Value::new_none);
+        if !kv.is_none() && kv.downcast_ref::<DtypeValue>().is_none() {
+            anyhow::bail!(
+                "`model(..., kv = ...)`: `kv` is a dtype, not {}",
+                kv.get_type()
+            );
+        }
         let callable =
             |v: Value<'v>| v.get_type() == "function" || v.get_type() == "builtin_function";
         if !callable(forward) {
@@ -107,6 +126,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             state,
             forward,
             checkpoints,
+            kv,
         }))
     }
 }
@@ -114,6 +134,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
 /// A program: its entry and every file it loads, each evaluated once, and
 /// the `MODEL` its entry binds.
 pub struct Program {
+    source: Source,
     entry: String,
     modules: BTreeMap<String, FrozenModule>,
     order: Vec<String>,
@@ -148,20 +169,12 @@ impl Program {
         if !bound.contains("MODEL") {
             anyhow::bail!("`{key}` binds no `MODEL`: a program's entry binds `MODEL = model(...)`");
         }
-        let mut evaluated = Evaluated::default();
-        evaluated.freeze("", &key, source, Stage::Declare, &mut Vec::new())?;
-        let Evaluated { modules, order, .. } = evaluated;
-        let model = modules[&key]
-            .get("MODEL")
-            .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
-        if model.value().downcast_ref::<FrozenModel>().is_none() {
-            anyhow::bail!(
-                "`{key}` binds `MODEL` to {}, not `model(state, forward, ...)`",
-                model.value().get_type()
-            );
-        }
+        // Read once to check it and name its tokenizers, the dtypes a
+        // deployment states not known yet: a trace reads it again with them.
+        let (modules, order, model) = evaluate(source, &key, &Knobs::default())?;
         let tokenizers = tokenizers_of(&key, &model)?;
         Ok(Program {
+            source: source.clone(),
             entry: key,
             modules,
             order,
@@ -212,6 +225,47 @@ impl Program {
     #[must_use]
     pub fn tokenizers(&self) -> &BTreeMap<String, (TokenizerSpec, Vec<String>)> {
         &self.tokenizers
+    }
+
+    /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
+    #[must_use]
+    pub fn kv(&self) -> Option<Dtype> {
+        self.frozen_model()
+            .kv
+            .to_value()
+            .downcast_ref::<DtypeValue>()
+            .map(|d| d.0)
+    }
+
+    /// The trace named `name` the model records on `platform` under
+    /// `knobs`: its kv kept at the knob's dtype, else the model's own, else
+    /// bf16; its weights that state no dtype at the knob's compute dtype,
+    /// else bf16.
+    pub fn trace(&self, name: &str, platform: Platform, knobs: &Knobs) -> anyhow::Result<Recorded> {
+        let knobs = Knobs {
+            kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
+            compute: knobs.compute,
+        };
+        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
+        let _held = Held::set(&knobs);
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            let heap = module.heap();
+            let model = heap.access_owned_frozen_value(&model);
+            let (state, forward) = parts_of(model);
+            let root = heap.alloc(crate::star::module::Module {
+                state,
+                forward,
+                spec: Value::new_none(),
+                primary: Value::new_none(),
+            });
+            let m = {
+                let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
+                crate::star::paths::named(heap, root)?
+            };
+            let states = crate::star::state::declared(m);
+            crate::star::run::traced_root(name, states, &mut eval, m, platform)
+        })
     }
 
     fn frozen_model(&self) -> &FrozenModel {
@@ -281,4 +335,75 @@ fn tokenizers_of(
             (name, (spec, read))
         })
         .collect())
+}
+
+/// What a deployment states that a model's declarations read: the dtype its
+/// kv is kept in and the one its weights compute in, where they state none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Knobs {
+    pub kv: Option<Dtype>,
+    pub compute: Option<Dtype>,
+}
+
+/// The dtypes a program's declarations read, set while it is evaluated or
+/// traced, and the ones before restored after.
+struct Held {
+    compute: Option<Dtype>,
+    kv: Option<Dtype>,
+}
+
+impl Held {
+    fn set(knobs: &Knobs) -> Held {
+        let compute = knobs.compute.unwrap_or(Dtype::Bf16);
+        let kv = knobs.kv.unwrap_or(Dtype::Bf16);
+        Held {
+            compute: crate::star::layout::COMPUTE.with(|c| c.replace(Some(compute))),
+            kv: crate::star::layout::KV.with(|c| c.replace(Some(kv))),
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::star::layout::COMPUTE.with(|c| c.set(self.compute));
+        crate::star::layout::KV.with(|c| c.set(self.kv));
+    }
+}
+
+/// The files of the program whose entry is `key`, evaluated under `knobs`,
+/// and the model its entry binds.
+fn evaluate(
+    source: &Source,
+    key: &str,
+    knobs: &Knobs,
+) -> anyhow::Result<(
+    BTreeMap<String, FrozenModule>,
+    Vec<String>,
+    OwnedFrozenValue,
+)> {
+    let _held = Held::set(knobs);
+    let mut evaluated = Evaluated::default();
+    evaluated.freeze("", key, source, Stage::Declare, &mut Vec::new())?;
+    let Evaluated { modules, order, .. } = evaluated;
+    let model = modules[key]
+        .get("MODEL")
+        .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
+    if model.value().downcast_ref::<FrozenModel>().is_none() {
+        anyhow::bail!(
+            "`{key}` binds `MODEL` to {}, not `model(state, forward, ...)`",
+            model.value().get_type()
+        );
+    }
+    Ok((modules, order, model))
+}
+
+/// The state and forward of `model`, a model value on a heap.
+fn parts_of(model: Value<'_>) -> (Value<'_>, Value<'_>) {
+    if let Some(m) = model.downcast_ref::<Model>() {
+        return (m.state, m.forward);
+    }
+    let m = model
+        .downcast_ref::<FrozenModel>()
+        .expect("a program's `MODEL` is a model");
+    (m.state.to_value(), m.forward.to_value())
 }

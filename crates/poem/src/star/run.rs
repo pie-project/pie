@@ -169,6 +169,7 @@ impl Package {
             .and_then(|stated| crate::compute_dtype(stated.dtype));
         let _stage = crate::star::module::StageGuard::enter(crate::star::module::Stage::Declare);
         let before = crate::star::layout::COMPUTE.with(|c| c.replace(compute));
+        let kv_before = crate::star::layout::KV.with(|c| c.replace(Some(deploy.kv)));
         let m = eval.eval_function(layout, &[c, deploy.alloc(heap)], &[]);
         let res = m
             .map_err(error)
@@ -193,6 +194,7 @@ impl Package {
                 })
             });
         crate::star::layout::COMPUTE.with(|c| c.set(before));
+        crate::star::layout::KV.with(|c| c.set(kv_before));
         res
     }
 
@@ -322,14 +324,7 @@ impl Package {
                      handle where the forward reads or writes it"
                 );
             }
-            let trace = if states.is_empty() {
-                traced(name, StateRows::default(), &mut eval, m, platform)?
-            } else {
-                let first = crate::star::state::provisional(&states)?;
-                let first = traced(name, first, &mut eval, m, platform)?;
-                let spec = crate::star::state::lowered(&states, &first)?;
-                traced(name, spec, &mut eval, m, platform)?
-            };
+            let trace = traced_root(name, states, &mut eval, m, platform)?;
             if let Some(factor) = deploy.yarn
                 && !stretched(&trace)
             {
@@ -343,9 +338,28 @@ impl Package {
     }
 }
 
+/// The trace of the root module `m`, its states `states`: over their rows as
+/// the layout alone declares them, then, if it holds any, over the rows the
+/// ops reading each lower them to.
+pub(crate) fn traced_root<'v, 'e>(
+    name: &str,
+    states: Vec<crate::star::state::StateDecl>,
+    eval: &mut Evaluator<'v, 'e, 'e>,
+    m: Star<'v>,
+    platform: Platform,
+) -> anyhow::Result<Trace> {
+    if states.is_empty() {
+        return traced(name, StateRows::default(), eval, m, platform);
+    }
+    let first = crate::star::state::provisional(&states)?;
+    let first = traced(name, first, eval, m, platform)?;
+    let spec = crate::star::state::lowered(&states, &first)?;
+    traced(name, spec, eval, m, platform)
+}
+
 /// The trace recorded by invoking the root module `m` over the cache rows
 /// `spec` declares.
-fn traced<'v, 'e>(
+pub(crate) fn traced<'v, 'e>(
     name: &str,
     spec: StateRows,
     eval: &mut Evaluator<'v, 'e, 'e>,
