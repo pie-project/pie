@@ -62,7 +62,7 @@ def fp8_read(reads, w, names):
         factors.append(block_factors(reads, factor))
     counted = [(rows + 127) // 128, (cols + 127) // 128]
     reads.extend([
-        tensor(w.name, codes[0] if len(codes) == 1 else concat(0, codes), encoding(dtype.e4m3)),
+        tensor(w.name, codes[0] if len(codes) == 1 else concat(0, codes), encoding(dtype.e4m3), shape = w.shape),
         tensor(scales_name(w.name), factors[0] if len(factors) == 1 else concat(0, factors), encoding(dtype.f32), shape = counted),
     ])
 
@@ -86,7 +86,7 @@ def fp8_rows(reads, w, names, rows):
         factors = out(scale + ".f32")
     n, k = w.shape[0], w.shape[1]
     reads.extend([
-        tensor(w.name, src(name).gather(0, rows), encoding(dtype.e4m3)),
+        tensor(w.name, src(name).gather(0, rows), encoding(dtype.e4m3), shape = w.shape),
         tensor(scales_name(w.name), factors, encoding(dtype.f32), shape = [n // 128, (k + 127) // 128]),
     ])
 
@@ -176,7 +176,7 @@ def channel_fp8_read(reads, w, names):
     rows = [factors(reads, name, cols) for name in names]
     one = len(names) == 1
     reads.extend([
-        tensor(w.name, codes[0] if one else concat(0, codes), encoding(dtype.e4m3)),
+        tensor(w.name, codes[0] if one else concat(0, codes), encoding(dtype.e4m3), shape = w.shape),
         tensor(scales_name(w.name), rows[0] if one else concat(0, rows), encoding(dtype.f32), shape = [w.shape[0], (cols + 127) // 128]),
     ])
 
