@@ -479,7 +479,12 @@ fn media_difference(
             let ids = ids.ok_or_else(|| {
                 format!("`{part}`'s markers: the gate is given no ids of the release's tokenizer")
             })?;
-            for marker in [&was.prefix, &was.placeholder, &was.suffix] {
+            // A package framing a still with no prefix (or suffix) names
+            // no marker there.
+            for marker in [&was.prefix, &was.placeholder, &was.suffix]
+                .into_iter()
+                .filter(|m| !m.is_empty())
+            {
                 let held: Vec<u32> = program
                     .tokenizers()
                     .values()
