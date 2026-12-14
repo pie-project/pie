@@ -203,7 +203,7 @@ impl std::fmt::Display for PlannerError {
                 ),
                 None => write!(
                     f,
-                    "[{STARVED}] KV pool starved: {need} pages asked, {free} free of {total}, {}, and no \
+                    "[{STARVED}] KV pool starved: {need} pages needed, {free} free of {total}, {}, and no \
                      fire in flight anywhere to complete and free pages",
                     cause.describe(),
                 ),

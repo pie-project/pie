@@ -288,25 +288,6 @@ impl ResidencyPlanner {
         }
     }
 
-    /// The error waiter `key` is refused with where its need could never
-    /// fit the device pool, even with nothing else resident: its kv pages
-    /// and the pages that free the runs of whole chunks it asks (a bind's,
-    /// or a restore's for its roles or the bind that suspended it), together
-    /// past the pool's total ([`super::PlannerError::PastDevice`]). `None`
-    /// for every other need, however short and for however long: it waits
-    /// (its owner parked) while the planner suspends and evicts by its
-    /// victim choice and the chunk map, and room given back, an eviction
-    /// landed or a completion wakes it. Over-demand is served slower, never
-    /// failed; no clock and no answer of the policy refuses a need that fits.
-    /// The device's room for state as pages, one figure for every
-    /// never-fits check (restores, binds, a fire's unit alone): the state
-    /// room at the narrowest rung, the lent span included
-    /// ([`super::pool::PoolPort::state_chunks_most`]); the kv pool's pages
-    /// where the kv pages are a pool of their own.
-    pub(super) fn device_pages_most(&self) -> u32 {
-        self.port.device_page_ceiling()
-    }
-
     /// [`super::pool::PoolPort::chunk_occupants`] of `pids`, the pass
     /// counted as one that built the occupancy map
     /// ([`super::stats::PlannerStats::map_passes`]).
@@ -377,12 +358,13 @@ impl ResidencyPlanner {
         hasher.finish()
     }
 
+    /// Refuses only where the waiter's pages and runs cannot fit even on an empty device.
     pub(super) fn never_fits(&self, key: EntryKey) -> Option<super::PlannerError> {
         // One device figure on every path: the state room at the narrowest
         // rung, lent span included, so no two paths read figures the lent
         // chunks apart.
         let most = self.port.state_chunks_most();
-        let total = self.device_pages_most();
+        let total = self.port.device_page_ceiling();
         // Its runs, its unpark's and its state's chunks together past every
         // chunk state may take: with every other process evicted and all
         // parked state moved down it still would not fit, and it is refused
@@ -505,7 +487,7 @@ impl ResidencyPlanner {
         self.report_short();
         self.note_lapsed_fires();
         // One read of the queue, as `never_fits` reads each need.
-        let total = self.device_pages_most();
+        let total = self.port.device_page_ceiling();
         let past: Vec<Arc<Notify>> = self.with_inner(|inner| {
             inner
                 .queue
@@ -915,7 +897,7 @@ impl ResidencyPlanner {
     pub(super) fn take_idle_room(self: &Arc<Self>, pages: u32) {
         let short = pages.saturating_sub(self.port.device_stats().0);
         if short == 0
-            || pages > self.device_pages_most()
+            || pages > self.port.device_page_ceiling()
             || !self.port.holds_idle()
             || self.port.commit_room() > 0
             || self.demote_idle(short)

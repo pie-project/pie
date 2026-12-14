@@ -444,7 +444,7 @@ impl ResidencyPlanner {
         if self.serve_from_hoard() {
             return;
         }
-        let (free, total) = self.port.device_stats();
+        let free = self.port.device_stats().0;
         if self.with_inner(|inner| inner.kill_in_flight()) {
             return;
         }
@@ -501,11 +501,14 @@ impl ResidencyPlanner {
         }
         let (rs_free, rs_total) = self.port.rs_stats();
         let rs_ceiling = self.port.rs_ceiling();
+        let total = self.port.device_page_ceiling();
+        let needed_pages = self.device_pages_for(demand);
+        let past_pages = needed_pages > total;
         // A later target or rung change can unblock even a sole holder.
-        if self.past_device(demand).is_none()
+        if !past_pages
             && rs_ceiling.covers(demand.rs)
             && (cause != StarveCause::SoleHolder
-                || self.port.device_page_capacity() < self.device_pages_most()
+                || self.port.device_page_capacity() < total
                 || (!demand.rs.is_zero() && !rs_total.covers(rs_ceiling)))
         {
             return;
@@ -534,16 +537,21 @@ impl ResidencyPlanner {
             if outcome.is_some() {
                 return None;
             }
-            // A shared pool routes a state shortfall as kv pages to park: an
-            // ask whose pages stand free lacked the state, and says so.
-            let state = (cause == StarveCause::NoRsSlots
-                || self
-                    .port
-                    .state_shortage(demand.rs, demand.kv_pages)
-                    .is_some())
-            .then_some((demand.rs, rs_free, rs_total));
+            // Report the combined page ceiling if it was exceeded. Otherwise
+            // show the state ceiling when state was short.
+            let state = (!past_pages
+                && (cause == StarveCause::NoRsSlots
+                    || self
+                        .port
+                        .state_shortage(demand.rs, demand.kv_pages)
+                        .is_some()))
+            .then_some((demand.rs, rs_free, rs_ceiling));
             *outcome = Some(Err(PlannerError::Starved {
-                need: demand.kv_pages,
+                need: if past_pages {
+                    needed_pages
+                } else {
+                    demand.kv_pages
+                },
                 free,
                 total,
                 cause,
@@ -668,7 +676,7 @@ impl ResidencyPlanner {
         }
         let (model, engine) = self.port.locus();
         let held = held_page_count(head_pid, model, engine);
-        let total = self.device_pages_most();
+        let total = self.port.device_page_ceiling();
         let notify = self.with_inner(|inner| {
             let waiter = inner.queue.get_mut(&head_key)?;
             let WaitKind::Allocation {

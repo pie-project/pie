@@ -4964,6 +4964,11 @@ impl KvStore {
         self.pool.capacity()
     }
 
+    /// Device pages under the narrowest activation rung, including lent span.
+    pub(crate) fn device_page_ceiling(&self) -> u32 {
+        self.pool.capacity_most()
+    }
+
     /// The device pages' slot pool: what is held and wanted of it.
     pub fn page_pool(&self) -> &ShapePool<PhysicalKvPageId> {
         &self.pool

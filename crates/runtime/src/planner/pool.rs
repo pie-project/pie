@@ -707,10 +707,7 @@ pub trait PoolPort: Send + Sync + 'static {
         self.device_stats().1
     }
     fn device_page_ceiling(&self) -> u32 {
-        match self.state_chunks_most() {
-            u32::MAX => self.device_stats().1,
-            most => self.chunks_as_pages(most),
-        }
+        self.device_stats().1
     }
     /// Device pages handed out. A target below the pool is room the target
     /// can rise into, so this is not `device_stats`' complement there.
@@ -1409,9 +1406,7 @@ impl PoolPort for RegistryPool {
     }
 
     fn device_page_ceiling(&self) -> u32 {
-        self.with_kv_tagged("planner-device-ceiling", |kv| {
-            kv.page_pool().capacity_most()
-        })
+        self.with_kv_tagged("planner-device-ceiling", |kv| kv.device_page_ceiling())
     }
 
     fn room(&self) -> Option<crate::store::shared::PoolRoom> {
