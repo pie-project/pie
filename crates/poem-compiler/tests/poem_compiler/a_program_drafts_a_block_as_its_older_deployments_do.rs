@@ -34,6 +34,8 @@ pub(crate) const D9B: Qwen35 = Qwen35 {
         kv_heads: 8,
         head_dim: 128,
         inter: 12288,
+        conv: None,
+        readout: None,
     }),
 };
 

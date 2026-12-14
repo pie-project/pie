@@ -541,6 +541,7 @@ def dflash_drafter(c, d):
         ],
         norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         selector = dflash_selector(c.hidden, c.vocab, d.readout) if d.readout != None else None,
+        config = d,
     )
 
     def forward(s, inputs, fused, h_block, block_draft):
@@ -558,13 +559,41 @@ def dflash_drafter(c, d):
 
     return module(s, forward)
 
-def read_dflash(b, s, hidden):
+def dflash_variants(c):
+    """The DFlash-family block drafters `c.dflash` states: one, or a list of
+    variants (`struct(name, config)`) of which a checkpoint holds one."""
+    stated = getattr(c, "dflash", None)
+    if stated == None:
+        return []
+    return stated if type(stated) == "list" else [stated]
+
+def held_variant(variants):
+    """The variant of `variants` whose head the checkpoint holds, told by
+    what its blocks and readout store: a convolution, a candidate selector,
+    a Markov head. The first where none is held."""
+    conv = has("aux.layers.0.attention_conv.base_kernel") or has("aux.layers.0.mlp_conv.base_kernel")
+    selector = has("aux.candidate_selector.predecessor_codebook")
+    markov = has("aux.markov_head.markov_w1.weight")
+
+    def fits(d):
+        kind = d.readout.kind if d.readout != None else None
+        return (d.conv != None) == conv and (kind == "selector") == selector and (kind == "markov") == markov
+
+    fitting = [v for v in variants if fits(v.config)]
+    if len(fitting) > 1:
+        fail("the block drafters {} store alike; a checkpoint tells none apart".format([v.name for v in fitting]))
+    return fitting[0] if fitting else variants[0]
+
+def read_dflash(b, s, hidden, variants):
     """A DFlash head, shipped apart and merged in under `aux.`: its norms
-    stored as their multipliers, its fused `fc` one slice a tap."""
-    d = getattr(s, "dflash", None)
+    stored as their multipliers, its fused `fc` one slice a tap; of several
+    variants, the one the checkpoint holds."""
+    if not variants or getattr(s, "dflash", None) == None:
+        return
+    part = held_variant(variants).name
+    d = b.variant(s.dflash, part)
     if d == None:
         return
-    part = "dflash"
     tensor = lambda w, name: read_tensor(b, w, name, part = part)
     norm = lambda w, name: read_expr(b, w, name, lambda: src(name).bias(-1.0), part = part)
     norm(d.hidden_norm.w, "aux.hidden_norm.weight")
@@ -677,7 +706,7 @@ def read_routed(b, f, n, is_mlx):
     read_weight(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
     b.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
 
-def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
+def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []):
     norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
     b.read(s.embed, trunk + "embed_tokens.weight")
     b.read_expr(s.final_norm.w, norm(trunk + "norm.weight"))
@@ -702,28 +731,30 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
     if tower != None and hasattr(s, "tower"):
         read_tower(b, s.tower, tower, is_mlx)
     read_drafts(b, s, s.final_norm.w.shape[0])
-    read_dflash(b, s, s.final_norm.w.shape[0])
+    read_dflash(b, s, s.final_norm.w.shape[0], variants)
 
 # A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
 NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
 
-def checkpoints(b, s):
+def checkpoints(b, s, variants = []):
+    """The formats a checkpoint of the family is read in; `variants` the
+    block drafters of which it may hold one."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual."),
+            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants),
         ),
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False),
+            extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants),
         ),
         checkpoint(
             "mlx",
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower."),
+            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants),
         ),
     ]
 
@@ -739,7 +770,7 @@ def qwen35(c, layers = None):
     drafters = [d for d in getattr(c, "drafters", []) if d in ["mtp", "eagle"]]
     # The DFlash-family block drafter `c.dflash` states, if any: one a
     # program, its weights under `dflash.`.
-    blocked = getattr(c, "dflash", None)
+    variants = dflash_variants(c)
     fields = dict(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
@@ -750,8 +781,12 @@ def qwen35(c, layers = None):
         fields["tower"] = vision_tower(c.vision, c.hidden)
     if drafters:
         fields["mtp"] = mtp_drafter(c, state([tokens, 2, c.kv_heads, c.head_dim]))
-    if blocked != None:
-        fields["dflash"] = dflash_drafter(c, blocked.config)
+    # One block drafter, or variants of one a deployment serves one of, each
+    # its own widths under `dflash.`.
+    if len(variants) == 1:
+        fields["dflash"] = dflash_drafter(c, variants[0].config)
+    elif variants:
+        fields["dflash"] = by_part({v.name: dflash_drafter(c, v.config) for v in variants})
     # A dense model ending in an attention, drafting by itself, keeps the
     # rows a draft layer's keys and values would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None
@@ -780,7 +815,7 @@ def qwen35(c, layers = None):
             h_block = y.on(block_draft)
             y = y.on(~block_draft)
         fused = None
-        taps = blocked.config.taps if dr != None else []
+        taps = dr.config.taps if dr != None else []
         for l, layer in enumerate(s.layers):
             y = layer(y, inputs, trunk_inputs, vision = vision)
             if l in taps:
@@ -793,7 +828,7 @@ def qwen35(c, layers = None):
         x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, head)
         if dr != None:
-            d = blocked.config
+            d = dr.config
             block_drafter(logits, rows = d.block, mask_token = d.mask_token, proposals_from = d.proposals_from)
             dlogits = logits.on(block_draft)
             output("mtp.logits", dlogits)
@@ -823,9 +858,9 @@ def qwen35(c, layers = None):
         parts["mtp"] = "mtp"
     if "eagle" in drafters:
         parts["eagle"] = part("mtp", without = ["pre_fc", "norm"])
-    if blocked != None:
-        drafters.append(blocked.name)
-        parts[blocked.name] = "dflash"
+    for v in variants:
+        drafters.append(v.name)
+        parts[v.name] = "dflash"
     # Imported to `target`, as the older package lays the family out: under
     # FP8 the table, the head, the router and the recurrences' beta and alpha
     # stay at the compute dtype; under 4-bit codes, the router 8-bit; the
@@ -848,7 +883,7 @@ def qwen35(c, layers = None):
     return model(
         s,
         forward,
-        checkpoints = checkpoints,
+        checkpoints = lambda b, s: checkpoints(b, s, variants),
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],

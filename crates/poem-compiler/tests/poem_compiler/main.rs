@@ -1,6 +1,7 @@
 //! poem-compiler's integration tests, one binary: each module was a test file.
 
 mod a_score_output_states_its_heads_and_keys;
+mod a_size_drafts_by_the_variant_its_checkpoint_holds;
 mod common;
 mod each_size_reads_its_release_s_tokenizer;
 mod equivalence;
