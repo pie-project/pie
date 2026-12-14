@@ -8,7 +8,7 @@ use crate::equivalence::{
 
 const ENTRY: &str = "qwen35_d9b.poem";
 
-const D9B: Qwen35 = Qwen35 {
+pub(crate) const D9B: Qwen35 = Qwen35 {
     vocab: 248320,
     hidden: 4096,
     layers: 32,

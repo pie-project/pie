@@ -10,7 +10,7 @@ use crate::equivalence::{Layout, Qwen35, Scratch, gate, gate_with, qwen35_checkp
 const ENTRY: &str = "qwen36_35b_a3b_mini.poem";
 
 /// The miniature's dimensions: five layers, sixteen experts.
-const A3B_MINI: Qwen35 = Qwen35 {
+pub(crate) const A3B_MINI: Qwen35 = Qwen35 {
     vocab: 248320,
     hidden: 2048,
     layers: 5,
