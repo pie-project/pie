@@ -279,3 +279,10 @@ Pre-existing failure on main, not caused by the redesign:
   Fix (W6): `catalog.rs` `loaded()` takes the transitively loaded lib files only, pinned by
   tests. This is one more digest change for everything, accepted because Phase 2b removes the
   stamps.
+- **All fixes land on the integration branch** (user, 2026-12-14). This includes pre-existing
+  bugs found along the way; nothing goes to main separately. The first batch:
+  - backend-cpu: a weight outside the trace, or of the wrong size, is an error instead of zeros,
+    and stored shapes are checked against the trace.
+  - checkpoint: the mlx clippy lint is fixed, and the stale `quant_terms` test case now uses
+    3-bit, since six-bit MLX is decoded since #1812.
+  - The whole workspace is formatted with `cargo fmt`.
