@@ -100,3 +100,19 @@ workspace target dir), following `crates/daemon/src/paths.rs`.
 - Phase 4+5: WIT pruning together with leaf helpers, drivers and example/SDK migration.
 - Phase 6: config/CLI, generic relay, packaging; GPU e2e on chatml, deepseek, embed,
   latent.
+
+## Decision log
+
+- **TokenizerSpec (W1↔W2 contract, fixed).** `tokenizer::TokenizerSpec { kind, vocab, specials }`
+  with `vocab` = the tokenizer's id count (not the embed row count). `Kind`:
+  `ByteBpe { split, prefer_whole_token, nfc, collapse_whitespace, lowercase, end_of_word }`
+  (CLIP is a ByteBpe; REDESIGN.md's `char_bpe` CLIP example reads as `byte_bpe`),
+  `CharBpe { split, unk_id }`, `Unigram { replacement, prepend_always, unk_id }`,
+  `WordPiece { prefix, unk_id, lowercase }`, `SentencePieceBpe { replacement, prepend, unk_id }`.
+  `Source` = HF `tokenizer.json` | tiktoken ranks (+ `tokenizer_config.json`) | GGUF tables.
+  Poem builtins `tokenizer.<kind>(vocab=, specials=, <fields>)` take the field names verbatim.
+  The tiktoken reserved count is derived as vocab minus base ranks.
+- **Deferred:** a `spiece.model` (SentencePiece protobuf) source.
+- **Accepted interim regression until Phase 2b:** ztensor cannot compile tiktoken (Kimi, Qwen4)
+  or GGUF qwen tokenizers without a spec. It errors or warns clearly. Phase 2b deletes
+  ztensor's tokenizer compilation outright.
