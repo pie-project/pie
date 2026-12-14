@@ -465,3 +465,10 @@ that behavior.
   - Fail only in the full suite: `a_drop_in_layer1_ptx…`, `a_k4_broken_user_overlay…`,
     `a_synthesized_region…`, `an_anchored_region…` and `two_models_served_at_once…`. This is
     a test-isolation issue.
+- **FLUX large sizes (item 3):**
+  - A voxel load treats the profile's fire_rows as a floor, not a cap.
+  - `forward-pass.rows()` lets a driver refuse an oversized request with a 400.
+  - A contiguous slot item may span a run of chunks.
+  - Requests larger than the deployment are refused as typed 400s.
+  - Later item: voxel seats sized to the widest lane. Today seats are max_context, so a 2048²
+    request is refused with a 400 naming the seat size.
