@@ -112,6 +112,14 @@ pub trait Encode {
         false
     }
 
+    /// Whether [`Encode::fire`] waits for the GPU to run each dispatch
+    /// before it returns (the kernel profile times each one so): a kernel
+    /// that spins on a word only the encoding thread stores must find it
+    /// stored before it is fired, or the fire never returns to store it.
+    fn waits_each_fire(&self) -> bool {
+        false
+    }
+
     /// Commits work encoded so far without waiting for it, going on in a
     /// fresh buffer. Only a live encode can.
     fn commit_ahead(&self) -> Result<(), Error> {

@@ -742,6 +742,36 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable
     same("a ring at its floor", &decode(&fixture, &mut ringed), &want);
 }
 
+/// A ring-filled load under the kernel profile, which waits for the GPU to
+/// run each dispatch as it fires: each held fill lands before its await is
+/// fired (the await finds it landed and runs on), landing the seated load's
+/// logits. Fired before the fill, the await spun on a landing only the
+/// waiting thread stores until it gave up, and every fire after it failed.
+#[test]
+fn a_ring_filled_load_under_the_kernel_profile_lands_its_fills() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    struct Profiled;
+    impl Drop for Profiled {
+        fn drop(&mut self) {
+            backend_metal::encode::profile_kernels(false);
+            backend_metal::reset_kernel_profile();
+        }
+    }
+    let (fixture, want, mut ringed) = ring_filled();
+    assert!(!ringed.weight_rings().is_empty(), "the load ring-fills");
+    let _ = ringed.take_host_bridged();
+    let _profiled = Profiled;
+    backend_metal::encode::profile_kernels(true);
+    let got = decode(&fixture, &mut ringed);
+    let (held, _) = ringed.take_host_bridged();
+    assert!(held > 0, "the profiled fires held their fills");
+    same("a ring under the kernel profile", &got, &want);
+}
+
 /// A held set naming the atoms a load seated whole takes no memory beside
 /// the pool's chunks though a ring-filled cache beside them is never whole:
 /// each cache's own copy goes on its own, none opened for a table read only
