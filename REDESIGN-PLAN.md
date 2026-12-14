@@ -424,3 +424,14 @@ that behavior.
   - **Text padding:** diffusers pads to 512 rows. Match whatever BFL's official code does.
   - **1024² default:** 4123 rows exceed max-pass-rows (4096) and return a 500. Fix: serve
     the default size, and refuse an oversized request with a 400 that names the limit.
+- **W8 progress:** 69 of 99 old qwen35 deployments pass the gate, and 64 also pass
+  `gate_by_target`. The other 30 are listed as pending and pinned by a closure test: 35b-a3b
+  and 38-27b wait on `by_part`, qwen3-next on its reader.
+  - The routed `e4m3tile128a8` deployments also quantize the shared expert's activations, so
+    `shared` is its own group.
+  - `models/lib/nn.poem` changed (`router_group`, `swiglu(group=)`), which changes the
+    digests of old packages that load it. Accepted, same kind as before.
+- **`by_part` API:** `fields[f] = by_part({part: module})`. The keys must equal the parts
+  naming the field, all in one exclusive group. The live member's value is substituted at the
+  `without()` step. Readers use `b.variant(field, part)` and identify their variant with
+  `has()`. Two members reading at once is an error.
