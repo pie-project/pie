@@ -202,7 +202,7 @@ fn of_fmt_sorts_the_bridge_rows_into_served_and_import_only() {
 
 fn an_mlx_width_the_decoder_does_not_know_gets_no_row() {
     let scheme = QuantScheme::MlxAffineU4;
-    assert_eq!(sized(scheme, 6, 64).term(), None);
+    assert_eq!(sized(scheme, 3, 64).term(), None);
     assert_eq!(
         sized(QuantScheme::GptqInt4, 8, 128).term(),
         None,
