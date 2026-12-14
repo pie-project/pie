@@ -1074,6 +1074,10 @@ def qwen35(c, layers = None):
             held["tower"] = compute(target)
         return held
 
+    acts = {"proj": dtype.e4m3tile128a8}
+    if routed(c):
+        acts["experts"] = [dtype.e4m3tile128a8, dtype.nvfp4a4]
+        acts["shared"] = dtype.e4m3tile128a8
     return model(
         s,
         forward,
@@ -1084,7 +1088,7 @@ def qwen35(c, layers = None):
         precisions = precisions,
         # How a product computes over what a release stores: over block FP8,
         # e4m3 activations in 1x128 blocks (W8A8, as vLLM serves Qwen's FP8
-        # releases). Not NVFP4: its W4A4 quantizes the routed experts' alone,
-        # the shared expert's NVFP4 reading bf16, which a dtype cannot tell.
-        acts = [dtype.e4m3tile128a8],
+        # releases); over ModelOpt's NVFP4, the routed experts' NVFP4 (W4A4),
+        # the shared expert's NVFP4 reading bf16.
+        acts = acts,
     )

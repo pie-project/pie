@@ -9,11 +9,12 @@
 //! stamps its artifact by its entry and digest, not the package's.
 //!
 //! A program served as stored computes over what its checkpoint stores as
-//! its model states (`model(..., acts = ...)`): Qwen's block FP8 against
-//! e4m3 activations in 1x128 blocks (`a8`). What neither states it cannot
-//! be deployed otherwise: NVFP4 activations for the routed experts alone
-//! (`nvfp4a4`, its shared expert's NVFP4 reading bf16) are the older
-//! package's knob; and no release stores 8-bit affine codes.
+//! its model states (`model(..., acts = ...)`, group by group): Qwen's
+//! block FP8 against e4m3 activations in 1x128 blocks (`a8`), ModelOpt's
+//! routed NVFP4 experts against NVFP4 (`nvfp4a4`). One checkpoint is
+//! computed over one way: the older deployments reading ModelOpt's experts
+//! against bf16 are the package's knob. No release stores 8-bit affine
+//! codes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -260,12 +261,15 @@ fn layout_of(d: &Deployment, next: bool) -> Option<Layout> {
     })
 }
 
-/// The older deployments quantizing activations as no model states of
-/// what it stores: the routed experts' NVFP4 against NVFP4, the shared
-/// expert's against bf16.
-const KNOBBED: [&str; 2] = [
-    "qwen36-35b-a3b-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
-    "qwen36-35b-a3b-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+/// The older deployments computing over a checkpoint otherwise than its
+/// model states: ModelOpt's NVFP4 experts against bf16 activations, where
+/// the model computes over them W4A4 (as the `nvfp4a4` deployments of the
+/// same checkpoint do).
+const KNOBBED: [&str; 4] = [
+    "qwen36-35b-a3b-bf16-nvfp4-e4m3tile128a8-kv-e4m3",
+    "qwen36-35b-a3b-bf16-nvfp4-e4m3tile128a8-kv-bf16",
+    "qwen36-35b-a3b-mini-bf16-nvfp4-e4m3tile128a8-kv-e4m3",
+    "qwen36-35b-a3b-mini-bf16-nvfp4-e4m3tile128a8-kv-bf16",
 ];
 
 /// What `d` and the program `entry` served from the checkpoint storing `d`
@@ -431,7 +435,7 @@ fn every_release_size_deployment_is_served_from_the_checkpoint_it_stores() {
     assert_eq!(unstored, ["qwen35-d0.8b-vision-u8g64-kv-bf16"]);
     assert_eq!(
         (alike.len(), unstored.len(), IMPORTED.len(), KNOBBED.len()),
-        (86, 1, 10, 2),
+        (84, 1, 10, 4),
         "alike {alike:?}"
     );
 }
