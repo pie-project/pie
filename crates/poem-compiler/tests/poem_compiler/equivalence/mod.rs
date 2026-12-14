@@ -16,6 +16,7 @@ pub mod audio;
 pub mod chatterbox;
 pub mod csm;
 pub mod f5_tts;
+pub mod fish_drama3;
 pub mod kokoro;
 pub mod omnivoice;
 pub mod voxcpm2;

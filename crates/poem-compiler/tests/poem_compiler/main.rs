@@ -65,6 +65,7 @@ mod the_chatterbox_family_serves_every_older_deployment;
 mod the_csm_family_serves_every_older_deployment;
 mod the_dsv41_plan_is_the_published_one;
 mod the_f5_tts_family_serves_every_older_deployment;
+mod the_fish_drama3_family_serves_every_older_deployment;
 mod the_flux_2_import_reads_the_klein_snapshot;
 mod the_flux_2_rows_bake;
 mod the_flux_2_vae_bakes;
