@@ -533,6 +533,10 @@ pub enum Layout {
     /// `.input_scale`), each attention and recurrence projection FP8 (e4m3
     /// under one `.weight_scale`), the rest bf16.
     ModelOpt,
+    /// Qwen3-Next's release: `model.`, each GDN's q, k, v and z fused head
+    /// by head (`in_proj_qkvz`) and its beta and alpha (`in_proj_ba`),
+    /// experts expert by expert, no tower.
+    Next,
 }
 
 /// A tensor of a fixture checkpoint: its name, shape and dtype.
@@ -562,8 +566,11 @@ pub fn qwen35_checkpoint_with(
 ) -> ztensor::Source {
     let mlx = matches!(layout, Layout::Mlx | Layout::MlxU4);
     let modelopt = layout == Layout::ModelOpt;
+    let next = layout == Layout::Next;
     let p = if mlx {
         "language_model.model."
+    } else if next {
+        "model."
     } else {
         "model.language_model."
     };
@@ -605,13 +612,24 @@ pub fn qwen35_checkpoint_with(
             put(n("self_attn.q_norm.weight"), vec![c.head_dim]);
             put(n("self_attn.k_norm.weight"), vec![c.head_dim]);
         } else {
-            put(n("linear_attn.in_proj_qkv.weight"), vec![qkv, c.hidden]);
-            put(
-                n("linear_attn.in_proj_z.weight"),
-                vec![c.v_heads * c.v_dim, c.hidden],
-            );
-            put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
-            put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
+            if next {
+                put(
+                    n("linear_attn.in_proj_qkvz.weight"),
+                    vec![qkv + c.v_heads * c.v_dim, c.hidden],
+                );
+                put(
+                    n("linear_attn.in_proj_ba.weight"),
+                    vec![2 * c.v_heads, c.hidden],
+                );
+            } else {
+                put(n("linear_attn.in_proj_qkv.weight"), vec![qkv, c.hidden]);
+                put(
+                    n("linear_attn.in_proj_z.weight"),
+                    vec![c.v_heads * c.v_dim, c.hidden],
+                );
+                put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
+                put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
+            }
             let conv = if mlx {
                 vec![qkv, c.conv_kernel, 1]
             } else {
@@ -639,7 +657,7 @@ pub fn qwen35_checkpoint_with(
                     put(e("gate_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("up_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("down_proj"), vec![experts, c.hidden, c.inter]);
-                } else if modelopt {
+                } else if modelopt || next {
                     // Expert by expert, as ModelOpt exports them.
                     for i in 0..experts {
                         let e = |leg: &str| n(&format!("mlp.experts.{i}.{leg}.weight"));
