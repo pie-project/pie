@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use anyhow::{Result, bail, ensure};
 
 use crate::bpe::BpeTable;
-use crate::{AddedToken, BpeMode, Pipeline, Splitter, Tokenizer};
+use crate::spec::TokenizerSpec;
+use crate::{AddedToken, Pipeline, Tokenizer};
 
 const NORMAL: i64 = 1;
 const CONTROL: i64 = 3;
@@ -19,7 +20,24 @@ pub struct Tables<'a> {
     pub merges: &'a [String],
 }
 
+/// GGUF names its pre-tokenizer (`tokenizer.ggml.pre`) rather than stating
+/// its pattern, so its tables are read only through a [`TokenizerSpec`].
 pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
+    bail!(
+        "this GGUF names its pre-tokenizer `{}` without stating its pattern; \
+         its tokenizer loads through `Tokenizer::from_spec` with the model's \
+         tokenizer spec",
+        tables.pre.unwrap_or("(none)")
+    )
+}
+
+/// The tables read with the pipeline `spec` states.
+pub(crate) fn from_spec(spec: &TokenizerSpec, tables: &Tables) -> Result<Tokenizer> {
+    let pipeline = spec.kind.byte_level_pipeline("GGUF")?;
+    read(tables, pipeline)
+}
+
+fn read(tables: &Tables, pipeline: Pipeline) -> Result<Tokenizer> {
     ensure!(
         !tables.tokens.is_empty(),
         "this GGUF carries no tokenizer.ggml.tokens"
@@ -38,7 +56,6 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
          vocabulary into a byte-level pipeline",
         tables.model
     );
-    let pipeline = pipeline_named(tables.pre)?;
 
     let mut vocab = HashMap::with_capacity(tables.tokens.len());
     let mut added = Vec::new();
@@ -93,39 +110,4 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
     }
 
     Tokenizer::new(bpe, pipeline, added)
-}
-
-fn pipeline_named(pre: Option<&str>) -> Result<Pipeline> {
-    let pre = pre.unwrap_or_default();
-    let (pattern, nfc) = match pre {
-        "qwen2" => (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            true,
-        ),
-        "qwen35" => (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            true,
-        ),
-        "" => bail!(
-            "this GGUF names no tokenizer.ggml.pre, so its pre-tokenizer is \
-             not recoverable -- llama.cpp writes the name of a hard-coded \
-             splitter rather than its pattern"
-        ),
-        other => bail!(
-            "unknown tokenizer.ggml.pre `{other}`; the pattern it stands for \
-             is not in the file, and defaulting would silently pick a \
-             different model's splitter"
-        ),
-    };
-    Ok(Pipeline::ByteLevelRegex {
-        nfc,
-        collapse_whitespace: false,
-        lowercase: false,
-        splitters: vec![Splitter {
-            regex: fancy_regex::Regex::new(pattern)?,
-            keep_gaps: true,
-        }],
-        bpe_mode: BpeMode::Merge,
-        end_of_word_suffix: None,
-    })
 }

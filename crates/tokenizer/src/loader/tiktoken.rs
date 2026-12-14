@@ -5,43 +5,31 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 use crate::bpe::BpeTable;
-use crate::{AddedToken, BpeMode, Pipeline, Splitter, Tokenizer};
+use crate::spec::TokenizerSpec;
+use crate::{AddedToken, Tokenizer};
 
-const KIMI_TIKTOKEN_REGEX: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-const KIMI_RESERVED_SPECIAL_TOKENS: u32 = 256;
-
-const QWEN4_TIKTOKEN_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-const QWEN4_RESERVED_SPECIAL_TOKENS: u32 = 276;
-
-#[derive(Clone, Copy)]
-struct TiktokenProfile {
-    split_regex: &'static str,
-    reserved_special_tokens: u32,
-}
-
-const KIMI_PROFILE: TiktokenProfile = TiktokenProfile {
-    split_regex: KIMI_TIKTOKEN_REGEX,
-    reserved_special_tokens: KIMI_RESERVED_SPECIAL_TOKENS,
-};
-
-const QWEN4_PROFILE: TiktokenProfile = TiktokenProfile {
-    split_regex: QWEN4_TIKTOKEN_REGEX,
-    reserved_special_tokens: QWEN4_RESERVED_SPECIAL_TOKENS,
-};
-
+/// A rank file states neither its split regex nor where its added tokens
+/// sit, so it is read only through a [`TokenizerSpec`].
 pub fn from_file(path: &Path) -> Result<Tokenizer> {
-    let config_path = config_path_of(path)?;
-    let config = std::fs::read(&config_path)
-        .with_context(|| format!("reading {}", config_path.display()))?;
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    from_str(&text, &config, &path.display().to_string())
+    bail!(
+        "{} is a tiktoken rank file, which states no split regex or reserved range; \
+         it loads through `Tokenizer::from_spec` with the model's tokenizer spec",
+        path.display()
+    )
 }
 
-pub fn from_str(ranks: &str, config_json: &[u8], label: &str) -> Result<Tokenizer> {
-    let (config, profile) = parse_config(config_json, label)?;
+/// The ranks of a rank file, read with the pipeline `spec` states. The ids
+/// past the ranks, up to `spec.vocab`, are its added tokens: named by
+/// `config`'s `added_tokens_decoder` when there is one, otherwise by
+/// `spec.specials`, and `<|reserved_token_N|>` where neither names one.
+pub(crate) fn from_spec(
+    spec: &TokenizerSpec,
+    ranks: &str,
+    config: Option<&[u8]>,
+) -> Result<Tokenizer> {
+    let label = "tiktoken rank file";
+    let pipeline = spec.kind.byte_level_pipeline(label)?;
     let mut map: HashMap<u32, Vec<u8>> = HashMap::new();
-
     for (line_no, line) in ranks.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -89,39 +77,29 @@ pub fn from_str(ranks: &str, config_json: &[u8], label: &str) -> Result<Tokenize
     );
     ensure!(
         bpe.has_all_byte_atoms(),
-        "tiktoken profile requires all 256 byte atoms"
+        "a byte-level rank file requires all 256 byte atoms"
     );
-    let added_tokens =
-        config.into_added_tokens(base_vocab_size, profile.reserved_special_tokens)?;
+    let reserved = spec.vocab.checked_sub(base_vocab_size).with_context(|| {
+        format!(
+            "the spec states a {}-token vocabulary and the rank file alone holds {base_vocab_size}",
+            spec.vocab
+        )
+    })?;
+    let config = match config {
+        Some(data) => serde_json::from_slice(data)
+            .context("parsing the tokenizer_config.json beside the rank file")?,
+        None => TiktokenTokenizerConfig::from_specials(spec),
+    };
+    let added_tokens = config.into_added_tokens(base_vocab_size, reserved)?;
     for token in &added_tokens {
         bpe.insert_added(token.content.as_bytes().to_vec(), token.id)?;
     }
-    let split_regex =
-        fancy_regex::Regex::new(profile.split_regex).context("compiling tiktoken split regex")?;
 
-    Tokenizer::new(
-        bpe,
-        Pipeline::ByteLevelRegex {
-            nfc: false,
-            collapse_whitespace: false,
-            lowercase: false,
-            splitters: vec![Splitter {
-                regex: split_regex,
-                keep_gaps: true,
-            }],
-            bpe_mode: BpeMode::PreferWholeToken,
-            end_of_word_suffix: None,
-        },
-        added_tokens,
-    )
+    Tokenizer::new(bpe, pipeline, added_tokens)
 }
 
 #[derive(serde::Deserialize)]
 struct TiktokenTokenizerConfig {
-    #[serde(default)]
-    tokenizer_class: Option<String>,
-    #[serde(default)]
-    auto_map: HashMap<String, Vec<Option<String>>>,
     #[serde(default)]
     added_tokens_decoder: HashMap<String, TiktokenConfigToken>,
 }
@@ -134,6 +112,26 @@ struct TiktokenConfigToken {
 }
 
 impl TiktokenTokenizerConfig {
+    /// With no config beside the ranks, the spec's specials name the ids.
+    fn from_specials(spec: &TokenizerSpec) -> Self {
+        let added_tokens_decoder = spec
+            .specials
+            .iter()
+            .map(|(content, id)| {
+                (
+                    id.to_string(),
+                    TiktokenConfigToken {
+                        content: content.clone(),
+                        special: true,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            added_tokens_decoder,
+        }
+    }
+
     fn into_added_tokens(
         self,
         base_vocab_size: u32,
@@ -184,49 +182,24 @@ impl TiktokenTokenizerConfig {
     }
 }
 
-fn config_path_of(path: &Path) -> Result<std::path::PathBuf> {
-    let dir = path
-        .parent()
-        .context("tiktoken model path has no parent directory")?;
-    Ok(dir.join("tokenizer_config.json"))
-}
-
-fn parse_config(data: &[u8], label: &str) -> Result<(TiktokenTokenizerConfig, TiktokenProfile)> {
-    let config: TiktokenTokenizerConfig = serde_json::from_slice(data)
-        .with_context(|| format!("parsing the tokenizer_config.json beside {label}"))?;
-    let implementation = config
-        .auto_map
-        .get("AutoTokenizer")
-        .and_then(|entry| entry.first())
-        .and_then(Option::as_deref);
-
-    let profile = match (config.tokenizer_class.as_deref(), implementation) {
-        (Some("TikTokenTokenizer"), Some("tokenization_kimi.TikTokenTokenizer")) => KIMI_PROFILE,
-        (Some("Qwen4Tokenizer"), _) => QWEN4_PROFILE,
-        _ => {
-            bail!(
-                "unsupported tiktoken tokenizer in the tokenizer_config.json beside {label}: \
-                 rank files require a format-specific split regex; recognized profiles: \
-                 Kimi K2/K2.5, Qwen4"
-            )
-        }
-    };
-    Ok((config, profile))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::Specials;
+    use crate::spec::{Kind, Source};
 
-    #[test]
-    fn kimi_loader_matches_split_and_special_token_contract() {
-        let dir = tempfile::tempdir().unwrap();
-        let model_path = dir.path().join("tiktoken.model");
+    /// Digits in runs of up to three, letters in runs.
+    const RUNS: &str = r"\p{N}{1,3}| ?\p{L}+|\s+(?!\S)|\s+|.";
+    /// Every digit on its own.
+    const SINGLE_DIGITS: &str = r"\p{N}| ?\p{L}+|\s+(?!\S)|\s+|.";
+
+    fn ranks(extra: &[&[u8]]) -> (String, u32) {
         let mut rank_bytes = (0u16..=255)
             .map(|byte| vec![byte as u8])
             .collect::<Vec<_>>();
-        rank_bytes.extend([b"12".to_vec(), b"123".to_vec(), b"1234".to_vec()]);
+        rank_bytes.extend(extra.iter().map(|bytes| bytes.to_vec()));
         let mut model = String::new();
         for (rank, bytes) in rank_bytes.iter().enumerate() {
             model.push_str(&format!(
@@ -234,130 +207,166 @@ mod tests {
                 BASE64_STANDARD.encode(bytes.as_slice())
             ));
         }
-        std::fs::write(&model_path, model).unwrap();
+        (model, rank_bytes.len() as u32)
+    }
 
-        let base_vocab_size = rank_bytes.len() as u32;
+    fn spec(split: &str, vocab: u32, specials: &[(&str, u32)]) -> TokenizerSpec {
+        TokenizerSpec {
+            kind: Kind::ByteBpe {
+                split: Some(split.into()),
+                prefer_whole_token: true,
+                nfc: false,
+                collapse_whitespace: false,
+                lowercase: false,
+                end_of_word: None,
+            },
+            vocab,
+            specials: specials
+                .iter()
+                .map(|(token, id)| (token.to_string(), *id))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    #[test]
+    fn a_rank_file_reads_with_the_specs_split_and_reserved_range() {
+        let (model, base) = ranks(&[b"12", b"123", b"1234"]);
         let mut added_tokens = serde_json::Map::new();
         added_tokens.insert(
-            base_vocab_size.to_string(),
-            serde_json::json!({"content": "<|im_user|>", "special": true}),
+            base.to_string(),
+            serde_json::json!({"content": "<|user|>", "special": true}),
         );
         added_tokens.insert(
-            (base_vocab_size + 1).to_string(),
+            (base + 1).to_string(),
             serde_json::json!({"content": "<|tool|>", "special": false}),
         );
         added_tokens.insert(
-            (base_vocab_size + 255).to_string(),
+            (base + 255).to_string(),
             serde_json::json!({"content": "[PAD]", "special": true}),
         );
-        let config = serde_json::json!({
-            "tokenizer_class": "TikTokenTokenizer",
-            "auto_map": {
-                "AutoTokenizer": ["tokenization_kimi.TikTokenTokenizer", null]
-            },
+        let config = serde_json::to_vec(&serde_json::json!({
             "added_tokens_decoder": added_tokens
-        });
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            serde_json::to_vec(&config).unwrap(),
+        }))
+        .unwrap();
+        let spec = spec(
+            RUNS,
+            base + 256,
+            &[("<|user|>", base), ("[PAD]", base + 255)],
+        );
+        let tokenizer = Tokenizer::from_spec(
+            &spec,
+            Source::Tiktoken {
+                ranks: model.as_bytes(),
+                config: Some(&config),
+            },
         )
         .unwrap();
 
-        let tokenizer = from_file(&model_path).unwrap();
-        assert_eq!(tokenizer.split_regex(), Some(KIMI_TIKTOKEN_REGEX));
+        assert_eq!(tokenizer.split_regex(), Some(RUNS));
+        assert_eq!(tokenizer.vocab_size(), (base + 256) as usize);
         assert_eq!(
-            tokenizer.vocab_size(),
-            (base_vocab_size + KIMI_RESERVED_SPECIAL_TOKENS) as usize
-        );
-        assert_eq!(
-            tokenizer.decoded_token_bytes(base_vocab_size),
+            tokenizer.decoded_token_bytes(base),
             None,
             "special tokens must be excluded from grammar bytes"
         );
         assert_eq!(
-            tokenizer.token_to_id(&format!("<|reserved_token_{}|>", base_vocab_size + 2)),
-            Some(base_vocab_size + 2)
+            tokenizer.token_to_id(&format!("<|reserved_token_{}|>", base + 2)),
+            Some(base + 2)
         );
-
         assert_eq!(tokenizer.encode("1234"), vec![257, b'4' as u32]);
         assert_eq!(
-            tokenizer.encode("<|im_user|>1234<|tool|>"),
-            vec![base_vocab_size, 257, b'4' as u32, base_vocab_size + 1]
+            tokenizer.encode("<|user|>1234<|tool|>"),
+            vec![base, 257, b'4' as u32, base + 1]
         );
         assert_eq!(
-            tokenizer.decode(
-                &[base_vocab_size, b'h' as u32, base_vocab_size + 1],
-                Specials::Keep
-            ),
-            "<|im_user|>h<|tool|>"
+            tokenizer.decode(&[base, b'h' as u32, base + 1], Specials::Keep),
+            "<|user|>h<|tool|>"
         );
         assert_eq!(
-            tokenizer.decode(
-                &[base_vocab_size, b'h' as u32, base_vocab_size + 1],
-                Specials::Skip
-            ),
+            tokenizer.decode(&[base, b'h' as u32, base + 1], Specials::Skip),
             "h<|tool|>"
         );
     }
 
     #[test]
-    fn qwen4_loader_matches_split_and_special_token_contract() {
-        let dir = tempfile::tempdir().unwrap();
-        let model_path = dir.path().join("tiktoken.model");
-        let mut rank_bytes = (0u16..=255)
-            .map(|byte| vec![byte as u8])
-            .collect::<Vec<_>>();
-        rank_bytes.extend([b"12".to_vec(), b"123".to_vec()]);
-        let mut model = String::new();
-        for (rank, bytes) in rank_bytes.iter().enumerate() {
-            model.push_str(&format!(
-                "{} {rank}\n",
-                BASE64_STANDARD.encode(bytes.as_slice())
-            ));
-        }
-        std::fs::write(&model_path, model).unwrap();
-
-        let base_vocab_size = rank_bytes.len() as u32;
-        let mut added_tokens = serde_json::Map::new();
-        added_tokens.insert(
-            base_vocab_size.to_string(),
-            serde_json::json!({"content": "<|endoftext|>", "special": true}),
-        );
-        added_tokens.insert(
-            (base_vocab_size + 1).to_string(),
-            serde_json::json!({"content": "<|im_start|>", "special": true}),
-        );
-        added_tokens.insert(
-            (base_vocab_size + 2).to_string(),
-            serde_json::json!({"content": "<|im_end|>", "special": true}),
-        );
-        let config = serde_json::json!({
-            "tokenizer_class": "Qwen4Tokenizer",
-            "auto_map": {
-                "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", null]
-            },
-            "added_tokens_decoder": added_tokens
-        });
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            serde_json::to_vec(&config).unwrap(),
-        )
-        .unwrap();
-
-        let tokenizer = from_file(&model_path).unwrap();
-        assert_eq!(tokenizer.split_regex(), Some(QWEN4_TIKTOKEN_REGEX));
+    fn the_split_regex_comes_from_the_spec() {
+        let (model, base) = ranks(&[b"12", b"123"]);
+        let read = |split| {
+            Tokenizer::from_spec(
+                &spec(split, base + 3, &[]),
+                Source::Tiktoken {
+                    ranks: model.as_bytes(),
+                    config: None,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(read(RUNS).encode("123"), vec![base - 1]);
         assert_eq!(
-            tokenizer.vocab_size(),
-            (base_vocab_size + QWEN4_RESERVED_SPECIAL_TOKENS) as usize
-        );
-        // Qwen4 splits digits individually (\p{N}), unlike Kimi (\p{N}{1,3}).
-        assert_eq!(
-            tokenizer.encode("123"),
+            read(SINGLE_DIGITS).encode("123"),
             vec![b'1' as u32, b'2' as u32, b'3' as u32]
         );
+    }
+
+    #[test]
+    fn without_a_config_the_specials_name_the_added_ids() {
+        let (model, base) = ranks(&[]);
+        let tokenizer = Tokenizer::from_spec(
+            &spec(
+                RUNS,
+                base + 3,
+                &[("<|start|>", base + 1), ("<|end|>", base + 2)],
+            ),
+            Source::Tiktoken {
+                ranks: model.as_bytes(),
+                config: None,
+            },
+        )
+        .unwrap();
         assert_eq!(
-            tokenizer.encode("<|im_start|>1<|im_end|>"),
-            vec![base_vocab_size + 1, b'1' as u32, base_vocab_size + 2]
+            tokenizer.encode("<|start|>1<|end|>"),
+            vec![base + 1, b'1' as u32, base + 2]
         );
+        assert_eq!(
+            tokenizer.token_to_id(&format!("<|reserved_token_{base}|>")),
+            Some(base)
+        );
+    }
+
+    #[test]
+    fn a_rank_file_without_a_spec_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiktoken.model");
+        std::fs::write(&path, ranks(&[]).0).unwrap();
+        let why = Tokenizer::from_file(&path).err().unwrap().to_string();
+        assert!(why.contains("from_spec"), "{why}");
+    }
+
+    #[test]
+    fn a_spec_that_misstates_the_rank_file_is_refused() {
+        let (model, base) = ranks(&[]);
+        let source = Source::Tiktoken {
+            ranks: model.as_bytes(),
+            config: None,
+        };
+        let short = Tokenizer::from_spec(&spec(RUNS, base - 1, &[]), source);
+        assert!(short.is_err());
+        let displaced =
+            Tokenizer::from_spec(&spec(RUNS, base + 2, &[("<|end|>", base + 5)]), source);
+        assert!(displaced.is_err());
+        let mut no_split = spec(RUNS, base, &[]);
+        no_split.kind = Kind::ByteBpe {
+            split: None,
+            prefer_whole_token: true,
+            nfc: false,
+            collapse_whitespace: false,
+            lowercase: false,
+            end_of_word: None,
+        };
+        let why = Tokenizer::from_spec(&no_split, source)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(why.contains("split regex"), "{why}");
     }
 }

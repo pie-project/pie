@@ -16,7 +16,7 @@ pub fn from_file(path: &Path) -> Result<Tokenizer> {
     }
 }
 
-fn is_tiktoken_path(path: &Path) -> bool {
+pub(crate) fn is_tiktoken_path(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()) == Some("tiktoken.model")
         || path.extension().and_then(|extension| extension.to_str()) == Some("tiktoken")
 }
