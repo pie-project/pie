@@ -10,6 +10,7 @@ mod a_mistyped_port_is_refused_by_its_field_name;
 mod a_modulate_over_lanes_broadcasts_by_request_of_token;
 mod a_package_names_its_deployments_and_travels_whole;
 mod a_package_runs_each_file_in_its_own_stage;
+mod a_part_may_be_several_fields;
 mod a_precision_traces_the_product_it_quantizes_for;
 mod a_program_imports_its_groups_to_a_target;
 mod a_program_loads_its_files_relative_to_each_other;

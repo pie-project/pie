@@ -48,8 +48,8 @@ pub(crate) struct ModelGen<V> {
     pub(crate) checkpoints: V,
     /// The kv dtype the model prefers where its deployment states none.
     pub(crate) kv: V,
-    /// The model's parts: each part's name and the field of its state it
-    /// is, which a deployment may serve without.
+    /// The model's parts: each part's name and the field (or fields) of
+    /// its state it is, which a deployment may serve without.
     pub(crate) parts: V,
     /// Each part's media, by the part's name.
     pub(crate) media: V,
@@ -122,8 +122,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// A program's model: declared state `state`, the `forward(s, inputs)` it
     /// runs over it, and `checkpoints(b, s)`, how a checkpoint is read onto
     /// it; `parts`, each part's name and the field of its state it is
-    /// (`{"vision": "tower"}`), which a deployment may serve without, its
-    /// weights read by `read_*(..., part = "vision")`; `media`, each part's
+    /// (`{"vision": "tower"}`) or the fields, cut and probed together
+    /// (`{"audio": ["codec_dec", "codec_q"]}`), which a deployment may serve
+    /// without, its weights read by `read_*(..., part = "vision")`; `media`, each part's
     /// media by the part's name (`{"vision": media.image(...)}`). A
     /// program's entry binds one as `MODEL`.
     fn model<'v>(
@@ -232,7 +233,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             anyhow::bail!("`part({field:?}, without = ...)`: {path:?} is no path below the field");
         }
         Ok(PartField {
-            field,
+            fields: vec![field],
             without: without.items,
         })
     }
@@ -320,19 +321,30 @@ pub(crate) fn alloc_by_part<'v>(heap: Heap<'v>, members: Vec<(String, Value<'v>)
     heap.alloc(ByPart { members })
 }
 
-/// A part's place in the state: its field, and the paths below the field
-/// that are `None` where it is served.
+/// A part's place in the state: its fields (one, but for a part whose
+/// weights hang under several, cut and probed together), and the paths
+/// below its one field that are `None` where it is served.
 #[derive(Debug, Clone, PartialEq, Eq, ProvidesStaticType, NoSerialize, Allocative)]
 pub(crate) struct PartField {
-    pub(crate) field: String,
+    pub(crate) fields: Vec<String>,
     pub(crate) without: Vec<String>,
+}
+
+impl PartField {
+    /// Whether `field` is one of the part's.
+    fn is(&self, field: &str) -> bool {
+        self.fields.iter().any(|f| f == field)
+    }
 }
 
 starlark_simple_value!(PartField);
 
 impl fmt::Display for PartField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "part({:?}, without = {:?})", self.field, self.without)
+        match self.fields.as_slice() {
+            [field] => write!(f, "part({field:?}, without = {:?})", self.without),
+            fields => write!(f, "{fields:?}"),
+        }
     }
 }
 
@@ -364,15 +376,38 @@ impl Declared {
             let Some(name) = name.unpack_str() else {
                 anyhow::bail!("`model(..., parts = ...)`: a part's name is a string, not {name}");
             };
-            let field = match (value.unpack_str(), value.downcast_ref::<PartField>()) {
-                (Some(field), _) => PartField {
-                    field: field.to_string(),
+            // A list of fields' names: a part whose weights hang under
+            // several fields of the state, cut and probed together.
+            let listed = ListRef::from_value(value).map(|l| {
+                l.iter()
+                    .map(|v| v.unpack_str().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
+            });
+            let field = match (value.unpack_str(), value.downcast_ref::<PartField>(), listed) {
+                (Some(field), _, _) => PartField {
+                    fields: vec![field.to_string()],
                     without: Vec::new(),
                 },
-                (None, Some(part)) => part.clone(),
-                (None, None) => anyhow::bail!(
-                    "`model(..., parts = ...)`: the part `{name}` is a field's name or a \
-                     `part(...)`, not {value}"
+                (None, Some(part), _) => part.clone(),
+                (None, None, Some(Some(fields))) => {
+                    let twice = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(at, f)| fields[..*at].contains(f));
+                    if fields.len() < 2 || twice.is_some() {
+                        anyhow::bail!(
+                            "`model(..., parts = ...)`: the part `{name}` lists two fields or \
+                             more, each once, not {value}"
+                        );
+                    }
+                    PartField {
+                        fields,
+                        without: Vec::new(),
+                    }
+                }
+                (None, None, _) => anyhow::bail!(
+                    "`model(..., parts = ...)`: the part `{name}` is a field's name, a list of \
+                     fields' names or a `part(...)`, not {value}"
                 ),
             };
             declared.parts.insert(name.to_string(), field);
@@ -416,12 +451,18 @@ impl Declared {
             for (b, pb) in &declared.parts {
                 let together =
                     declared.group_of(a).is_some() && declared.group_of(a) == declared.group_of(b);
-                if a < b && pa.field == pb.field && !together {
+                let shared = pa.fields.iter().find(|f| pb.is(f));
+                if let (true, Some(field), false) = (a < b, shared, together) {
                     anyhow::bail!(
                         "`model(..., parts = ...)`: the parts `{a}` and `{b}` are both the field \
-                         `{}`; parts share a field only in one `exclusive` group, never served \
-                         together",
-                        pa.field
+                         `{field}`; parts share a field only in one `exclusive` group, never \
+                         served together"
+                    );
+                }
+                if a < b && shared.is_some() && (pa.fields.len() > 1 || pb.fields.len() > 1) {
+                    anyhow::bail!(
+                        "`model(..., parts = ...)`: the parts `{a}` and `{b}` share a field, and \
+                         one of them is several: parts that share a field are each that field"
                     );
                 }
             }
@@ -444,7 +485,7 @@ impl Declared {
             let declared: BTreeSet<&str> = self
                 .parts
                 .iter()
-                .filter(|(_, place)| place.field == field)
+                .filter(|(_, place)| place.is(field))
                 .map(|(part, _)| part.as_str())
                 .collect();
             if stated != declared {
@@ -457,7 +498,7 @@ impl Declared {
             if let Some((part, _)) = self
                 .parts
                 .iter()
-                .find(|(_, place)| place.field == field && !place.without.is_empty())
+                .find(|(_, place)| place.is(field) && !place.without.is_empty())
             {
                 anyhow::bail!(
                     "`model(...)`: the part `{part}` is `{field}` without some of it, and \
@@ -578,13 +619,16 @@ impl Program {
             .state
             .to_value();
         for (part, place) in &declared.parts {
-            let field = &place.field;
-            if !fields.contains(field) {
-                anyhow::bail!(
-                    "`{key}`: the part `{part}` is the field `{field}`, which the model's state \
-                     has not; a part is the field of the state its weights hang under"
-                );
+            for field in &place.fields {
+                if !fields.contains(field) {
+                    anyhow::bail!(
+                        "`{key}`: the part `{part}` is the field `{field}`, which the model's \
+                         state has not; a part is the field of the state its weights hang under"
+                    );
+                }
             }
+            // `without` is stated of a `part(field, ...)`: one field.
+            let field = &place.fields[0];
             for path in &place.without {
                 let at: Vec<&str> = std::iter::once(field.as_str())
                     .chain(path.split('.'))
@@ -602,7 +646,12 @@ impl Program {
         let weightless = declared
             .parts
             .iter()
-            .filter(|(_, place)| below(state, &[place.field.as_str()]).is_some_and(weightless))
+            .filter(|(_, place)| {
+                place
+                    .fields
+                    .iter()
+                    .all(|f| below(state, &[f.as_str()]).is_some_and(weightless))
+            })
             .map(|(part, _)| part.clone())
             .collect();
         let mut declared_leaves = Vec::new();
@@ -1046,10 +1095,11 @@ impl Program {
             if missing.is_empty() {
                 // Two parts of one `by_part` field each held: the reads name
                 // one, by what the checkpoint holds.
-                let field = &self.declared.parts[part].field;
+                let place = &self.declared.parts[part];
+                let field = &place.fields[0];
                 let other = live
                     .iter()
-                    .find(|p| p.as_str() != part && self.declared.parts[*p].field == *field);
+                    .find(|p| p.as_str() != part && self.declared.parts[*p].is(field));
                 if let (true, Some(other)) = (self.by_part.contains(field), other) {
                     anyhow::bail!(
                         "`{}`: the checkpoint holds both `{other}` and `{part}`, parts of the \
@@ -1229,13 +1279,18 @@ impl Program {
     fn dead(&self, knobs: &Knobs) -> anyhow::Result<Vec<Vec<String>>> {
         let served = self.served(knobs)?;
         let mut paths = Vec::new();
-        let fields: BTreeSet<&String> = self.declared.parts.values().map(|p| &p.field).collect();
+        let fields: BTreeSet<&String> = self
+            .declared
+            .parts
+            .values()
+            .flat_map(|p| &p.fields)
+            .collect();
         for field in fields {
             let owner = self
                 .declared
                 .parts
                 .iter()
-                .find(|(part, place)| place.field == *field && served.contains(*part));
+                .find(|(part, place)| place.is(field) && served.contains(*part));
             match owner {
                 None => paths.push(vec![field.clone()]),
                 Some((_, place)) => paths.extend(place.without.iter().map(|path| {
