@@ -183,6 +183,45 @@ fn idle_cache_on_the_device_is_headroom() {
 }
 
 #[test]
+fn kv_shortage_reclaims_idle_recurrent_checkpoint() {
+    use std::sync::Mutex;
+
+    use super::pool::IdleShort;
+    use crate::pipeline::fire::rs::{prepare, settle};
+    use crate::store::registry::{EngineStores, get, register_model_with_chunks};
+    use crate::store::rs::RsGeometry;
+
+    let shared = Arc::new(Mutex::new(crate::store::shared::tests::pool()));
+    let engines = [EngineStores {
+        shared: Some(shared),
+        ..EngineStores::default()
+    }];
+    let model = register_model_with_chunks(16, &engines);
+    {
+        let stores = get(model, 0);
+        let mut rs = stores.rs.lock().unwrap();
+        let ws = rs.create_working_set(RsGeometry {
+            state_size: 1024,
+            buffer_page_tokens: 16,
+        });
+        let first = prepare(&mut rs, ws, 1).unwrap();
+        settle(&mut rs, first.txn);
+        assert!(rs.checkpoint(ws, [1; 32], None).unwrap());
+        rs.release_working_set(ws);
+    }
+
+    let port = RegistryPool::new(model, 0, false);
+    let held = port.reserve_device_up_to(u32::MAX);
+    assert!(port.reserve_device(1).is_none());
+    port.reclaim_idle(IdleShort {
+        kv_pages: 1,
+        ..IdleShort::default()
+    });
+    port.release_device(port.reserve_device(1).expect("checkpoint frees a KV page"));
+    port.release_device(held);
+}
+
+#[test]
 fn a_parked_process_alone_holds_no_launch() {
     let planner = ResidencyPlanner::new(Arc::new(TierPool {
         device: (1024, 1024),
