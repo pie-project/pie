@@ -275,12 +275,27 @@ fn gated(
             media,
         });
     };
+    // Each imported with the joins the compiler makes of its trace, as a load
+    // imports it: a reader taking one plane apart into a join's legs reads
+    // only under that join. Tiling and cuts lay the planes out otherwise, and
+    // the contract read is not theirs to change.
+    let joined = |lowering: poem::Lowering| poem::Lowering {
+        joins: lowering.joins,
+        ..Default::default()
+    };
     let was = d
         .package
-        .import(&d.model.id, &d.deploy, src, platform)
+        .import_lowered(
+            &d.model.id,
+            &d.deploy,
+            src,
+            platform,
+            &joined(d.lowering(platform)),
+        )
         .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
+    let lowering = joined(poem_compiler::catalog::lowering_of(&new, d.deploy.tp));
     let is = program
-        .import(src, platform, &knobs)
+        .import_lowered(src, platform, &knobs, &lowering)
         .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
     if let Some(how) = contract_difference(&was, &is) {
         return Err(format!(
