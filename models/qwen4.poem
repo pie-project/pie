@@ -185,6 +185,10 @@ SPECS = [
             schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
             schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
             schema(weights = dtype.u4g32, kv = dtype.bf16),
+            # mlx-community's 4-bit release (4 bits in 64-wide groups) as
+            # stored: every projection 4-bit, where `u4g64` alone keeps them 8.
+            schema(weights = [dtype.u4g64, dtype.u4g64], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u4g64], kv = dtype.bf16, parts = ["vision"]),
             schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16, drafter = "mtp"),
             schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16),
             schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
@@ -718,6 +722,7 @@ def model(c, deploy):
     vision = "vision" in deploy.parts
     mtp = deploy.drafter == "mtp"
     mixed = deploy.weights == [dtype.u4g64, dtype.u2g128]
+    stored_4bit = deploy.weights == [dtype.u4g64, dtype.u4g64]
     refused = "{} does not ship {}".format(c.id, deploy)
     # The native context a deployment's YaRN stretches.
     rope_cfg = yarn(deploy, c.yarn_native)
@@ -797,6 +802,18 @@ def model(c, deploy):
         elif mixed and (mtp or deploy.drafter == None):
             mix = mixed_2bit
             draft = mtp
+            has_vision = vision
+        elif stored_4bit and deploy.drafter == None:
+            mix = struct(
+                embed = dtype.u4g64,
+                head = dtype.u4g64,
+                proj = dtype.u4g64,
+                inject = dtype.bf16,
+                gdn_ba = dtype.bf16,
+                experts = dtype.u4g64,
+                table = dtype.u4g64,
+            )
+            draft = False
             has_vision = vision
         elif nvfp4 != None and not vision and deploy.drafter == None:
             mix = nvfp4
