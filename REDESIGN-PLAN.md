@@ -142,3 +142,15 @@ Pre-existing failure on main, not caused by the redesign:
   `seed: Option<u32>` (the driver draws one). `LogprobsMode` is duplicated as a plain enum,
   with no eta-dsl dependency. Embedding and image request parsing are deferred to the
   embed and latent drivers, since no endpoint exists today.
+- **Deploy fields in new-style models (W1b).** Poem reads no knobs. `kv` becomes the runtime
+  `kv_dtype` (a `state` with no dtype takes it). Weight precision comes from the stored dtype
+  through `read_weight`/`stored`; traces without a checkpoint state it explicitly. `tp`/`ep`/`pp`
+  are runtime knobs used by the compiler. `layers`/`experts` (miniatures) and `yarn` are entry
+  arguments (`MODEL = qwen35(layers = 4, …)`); yarn goes only through a shared lib helper.
+  `parts` and `drafter` are switches, inputs and outputs of one graph, and `read_weight(…,
+  part = "vision")` marks optional weights. A part whose weights are all absent is cut. A part
+  whose weights are partly absent is a boot error. Config `parts`/`drafter` can only narrow.
+  `tap` is a test-only trace argument.
+- **Phase 3 equivalence gate unit.** The gate compares lane traces, not whole programs: an old
+  deployment (drafter, parts) against the new program under the same switch selection, by
+  lane trace hash. A normalized graph comparison is the fallback.
