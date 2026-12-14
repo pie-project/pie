@@ -45,6 +45,24 @@ pub fn difference(a: &Trace, b: &Trace) -> Option<String> {
     None
 }
 
+/// What [`difference`] compares, as one text: two traces it finds no
+/// difference between have one `normal`, and two it finds one between, two.
+#[must_use]
+pub fn normal(t: &Trace) -> String {
+    let mut k = Keys::of(t);
+    let nodes = k.nodes(t);
+    let outputs = k.outputs(t);
+    format!(
+        "params {:?}\ncaches {:?}\ndrafter {:?}\nfacts {:?}\nnodes {:?}\noutputs {:?}\n",
+        t.params,
+        t.caches,
+        t.drafter,
+        facts(t),
+        nodes,
+        outputs
+    )
+}
+
 fn first_unlike<T: std::fmt::Debug + PartialEq>(what: &str, a: &[T], b: &[T]) -> String {
     match a.iter().zip(b).position(|(x, y)| x != y) {
         Some(at) => format!("{what}[{at}]: {:?} vs {:?}", a[at], b[at]),
