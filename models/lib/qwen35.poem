@@ -14,7 +14,9 @@
 # (the part `c.dflash.name`, where `c.dflash` states one), drafters served
 # one at most, read from Hugging Face, MLX or ModelOpt safetensors. A deployment quantizes the
 # activations of the groups `proj` (the attentions' and recurrences'
-# projections) and `experts` (the routed banks) by its `act` knob.
+# projections) and `experts` (the routed banks) by its `act` knob, and imports
+# its weights to the dtype its `weights` knob states, each group as
+# `precisions(target)` lays it out.
 
 load("./attn.poem", "attend")
 load("./checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
@@ -78,11 +80,11 @@ def vision_block(th, ti, heads):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(th, eps = 1e-6),
-        qkv = linear(th, 3 * th, bias = True),
-        proj = linear(th, th, bias = True),
+        qkv = linear(th, 3 * th, bias = True, group = "tower"),
+        proj = linear(th, th, bias = True, group = "tower"),
         norm2 = layernorm(th, eps = 1e-6),
-        fc1 = linear(th, ti, bias = True),
-        fc2 = linear(ti, th, bias = True),
+        fc1 = linear(th, ti, bias = True, group = "tower"),
+        fc2 = linear(ti, th, bias = True, group = "tower"),
     )
 
     def forward(s, y, grid, segments):
@@ -106,8 +108,8 @@ def vision_merger(th, out):
     merged = MERGE * MERGE * th
     s = struct(
         norm = layernorm(th, eps = 1e-6),
-        fc1 = linear(merged, merged, bias = True),
-        fc2 = linear(merged, out, bias = True),
+        fc1 = linear(merged, merged, bias = True, group = "tower"),
+        fc2 = linear(merged, out, bias = True, group = "tower"),
     )
 
     def forward(s, y):
@@ -122,7 +124,7 @@ def vision_tower(v, out):
     patch_width = 3 * TEMPORAL * PATCH * PATCH
     positions = GRID_SIDE * GRID_SIDE
     s = struct(
-        patch_embed = linear(patch_width, th, bias = True),
+        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads) for _ in range(v.depth)],
         merger = vision_merger(th, out),
@@ -198,8 +200,8 @@ def gdn(c, conv_state, delta_state):
     s = struct(
         in_qkv = linear(c.hidden, qkv, group = "proj"),
         in_z = linear(c.hidden, v_w, group = "proj"),
-        in_b = linear(c.hidden, c.v_heads),
-        in_a = linear(c.hidden, c.v_heads),
+        in_b = linear(c.hidden, c.v_heads, group = "ba"),
+        in_a = linear(c.hidden, c.v_heads, group = "ba"),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
@@ -246,6 +248,7 @@ def decoder_layer(l, c):
             shared = swiglu(c.hidden, c.shared_inter),
             shared_gate = True,
             group = "experts",
+            router_group = "router",
         ) if routed(c) else swiglu(c.hidden, c.inter),
         lora = residual_lora(c.hidden),
     )
@@ -684,8 +687,8 @@ def qwen35(c, layers = None):
     # program, its weights under `dflash.`.
     blocked = getattr(c, "dflash", None)
     fields = dict(
-        embed = embed(c.vocab, c.hidden),
-        head = None if c.tied else linear(c.hidden, c.vocab),
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
         layers = [decoder_layer(l, c) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
     )
@@ -767,6 +770,25 @@ def qwen35(c, layers = None):
     if blocked != None:
         drafters.append(blocked.name)
         parts[blocked.name] = "dflash"
+    # Imported to `target`, as the older package lays the family out: under
+    # FP8 the table, the head, the router and the recurrences' beta and alpha
+    # stay at the compute dtype; under 4-bit codes, the router 8-bit; the
+    # tower always at the compute dtype.
+    def precisions(target):
+        fp8 = target in [dtype.e4m3tile128, dtype.e4m3tile128a8]
+        table = compute(target) if fp8 else target
+        held = {
+            "table": table,
+            "ba": compute(target) if fp8 else target,
+        }
+        if not c.tied:
+            held["head"] = table
+        if routed(c):
+            held["router"] = dtype.u8g64 if target == dtype.u4g64 else table
+        if sees:
+            held["tower"] = compute(target)
+        return held
+
     return model(
         s,
         forward,
@@ -774,4 +796,5 @@ def qwen35(c, layers = None):
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
+        precisions = precisions,
     )
