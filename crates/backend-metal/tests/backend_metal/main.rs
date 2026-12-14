@@ -99,6 +99,7 @@ mod the_selector_reads_out_the_reference_walk;
 mod the_served_logits_answer_the_cpu_oracle;
 mod the_shifted_hc_pre_mix_is_its_kernels;
 mod the_short_conv_answers_a_running_reference;
+mod the_softmax_router_picks_the_host_top_k;
 mod the_sink_rescale_answers_its_host_chain;
 mod the_staged_rows_match_affine_dots;
 mod the_tiled_relative_attention_is_the_decode_one;
