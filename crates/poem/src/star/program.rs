@@ -21,10 +21,11 @@ use starlark::values::{
 };
 use starlark_derive::{starlark_module, starlark_value};
 
+use crate::star::formats::PartReads;
 use crate::star::module::Stage;
 use crate::star::package::{Evaluated, top_level_bindings};
 use crate::star::source::Source;
-use crate::star::tokenizers::{Reads, SpecValue};
+use crate::star::tokenizers::SpecValue;
 use crate::star::values::DtypeValue;
 use crate::{Dtype, Platform, Trace as Recorded};
 use checkpoint::contract::ModelContract;
@@ -189,7 +190,7 @@ impl Program {
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, &Knobs::default())?;
-        let (tokenizers, parts) = stated_of(&key, &model)?;
+        let (tokenizers, parts) = stated_of(&key, &model, None)?;
         Ok(Program {
             source: source.clone(),
             entry: key,
@@ -372,26 +373,82 @@ impl Program {
             let named = crate::star::module::Module::from_value(m)
                 .expect("`paths::named` keeps the root a module")
                 .state;
+            let tiled = formats::TILED.with(|t| t.borrow().clone());
+            let build = |reads: Vec<formats::Read>| -> Result<ModelContract, crate::import::Error> {
+                let mut built = crate::import::Builder::new(src, 1, platform).tiling(&tiled);
+                for t in &stated {
+                    formats::Read::Push(t.clone()).onto(&mut built)?;
+                }
+                for read in reads {
+                    read.onto(&mut built)?;
+                }
+                Ok(built.build())
+            };
+            let missed = |e: starlark::Error| match formats::missed() {
+                Some(name) => crate::import::Error::Missing(name),
+                None => illegible(format!("{e}")),
+            };
             formats::READS.with(|r| r.borrow_mut().clear());
             formats::missed();
             let b = heap.alloc(formats::ReadsHandle);
-            eval.eval_function(checkpoints, &[b, named], &[]).map_err(
-                |e| match formats::missed() {
-                    Some(name) => crate::import::Error::Missing(name),
-                    None => illegible(format!("{e}")),
-                },
-            )?;
-            let reads = formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
-            let tiled = formats::TILED.with(|t| t.borrow().clone());
-            let mut built = crate::import::Builder::new(src, 1, platform).tiling(&tiled);
-            for t in stated {
-                formats::Read::Push(t).onto(&mut built)?;
+            let listed = eval
+                .eval_function(checkpoints, &[b, named], &[])
+                .map_err(missed)?;
+            let body = formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+            if listed.is_none() {
+                return build(body);
             }
-            for read in reads {
-                read.onto(&mut built)?;
+            if !body.is_empty() {
+                return Err(illegible(
+                    "`checkpoints(b, s)` reads weights in its body and lists formats too; a \
+                     program reads them in one or the other"
+                        .to_string(),
+                ));
             }
-            Ok(built.build())
+            let listed = Listed::of(listed, heap).map_err(|e| illegible(format!("{e:#}")))?;
+            let eval = std::cell::RefCell::new(eval);
+            let formats_read = listed
+                .into_iter()
+                .map(|format| {
+                    let (eval, build, missed) = (&eval, &build, &missed);
+                    let said = format.name.clone();
+                    let recognizes = format.recognizes;
+                    crate::import::format::Format::new(
+                        format.name,
+                        move |_src| {
+                            eval.borrow_mut()
+                                .eval_function(
+                                    recognizes,
+                                    &[heap.alloc(formats::SourceHandle)],
+                                    &[],
+                                )
+                                .ok()
+                                .and_then(|v| v.unpack_bool())
+                                .unwrap_or(false)
+                        },
+                        move || {
+                            formats::READS.with(|r| r.borrow_mut().clear());
+                            formats::missed();
+                            let b = heap.alloc(formats::ReadsHandle);
+                            eval.borrow_mut()
+                                .eval_function(format.extra, &[b, named], &[])
+                                .map_err(|e| match missed(e) {
+                                    crate::import::Error::Illegible { detail, .. } => {
+                                        crate::import::Error::Illegible {
+                                            name: said.clone(),
+                                            detail,
+                                        }
+                                    }
+                                    other => other,
+                                })?;
+                            build(formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut())))
+                        },
+                    )
+                })
+                .collect();
+            crate::import::format::read_one(&self.entry, src, formats_read)
         })?;
+        extents_agree(&contract, src).map_err(&illegible)?;
         for join in &lowering.joins {
             crate::import::join_read(src, &mut contract, join).map_err(&illegible)?;
         }
@@ -411,6 +468,8 @@ impl Program {
     /// none of its weights is left out; one holding some, refused with
     /// those it misses.
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
+        // The tensors each part reads in the format that recognizes `src`.
+        let (_, parts) = stated_of(&self.entry, &self.model, Some(src))?;
         let names: BTreeSet<&str> = src.names().collect();
         let held = |(name, prefix): &(String, bool)| {
             if *prefix {
@@ -420,7 +479,7 @@ impl Program {
             }
         };
         let mut live = BTreeSet::new();
-        for (part, reads) in &self.parts {
+        for (part, reads) in &parts {
             let missing: Vec<&str> = reads
                 .iter()
                 .filter(|read| !held(read))
@@ -500,48 +559,240 @@ impl Program {
 
 /// The tokenizers of the model `model` binds (the entry at `entry`): the
 /// fields of its state that hold one, and where its `checkpoints(b, s)` reads
+/// Whether each weight `contract` reads whole from one tensor of `src`, as
+/// it is stored, is declared at that tensor's extents: what a program checks
+/// a checkpoint by, where an older package checked the configuration it
+/// states. A dimension stated otherwise (a hidden size, a vocabulary) fails
+/// here, naming the tensor, the shape declared and the shape stored; a read
+/// that slices, joins or unpacks is checked when its contract is planned.
+fn extents_agree(contract: &ModelContract, src: &ztensor::Source) -> Result<(), String> {
+    for tensor in &contract.tensors {
+        let (checkpoint::contract::Expr::Src(name), Some(declared)) = (&tensor.expr, &tensor.shape)
+        else {
+            continue;
+        };
+        if !matches!(tensor.encoding, checkpoint::types::Encoding::Raw(_)) {
+            continue;
+        }
+        let Some(stored) = src.get(name) else {
+            continue;
+        };
+        let stored: Vec<i64> = stored
+            .shape()
+            .iter()
+            .map(|&n| i64::try_from(n).unwrap_or(i64::MAX))
+            .collect();
+        if stored != *declared {
+            return Err(format!(
+                "`{}` is declared {declared:?} and the checkpoint stores `{name}` as {stored:?}",
+                tensor.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One format a program's `checkpoints(b, s)` lists: a checkpoint holding
+/// the tensors `recognizes` asks of is one of it, and `extra(b, s)` reads it.
+struct Listed<'v> {
+    name: String,
+    recognizes: Value<'v>,
+    extra: Value<'v>,
+}
+
+impl<'v> Listed<'v> {
+    /// The formats `listed` (what `checkpoints(b, s)` returned) states. A
+    /// program's format is recognized by the tensors a checkpoint holds and
+    /// read by `extra`: it states no configuration a checkpoint must agree
+    /// with (a dimension it disagrees on fails on the extents its tensors
+    /// are read at) and no declarative `map`.
+    fn of(listed: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Vec<Listed<'v>>> {
+        let items = listed.iterate(heap).map_err(|e| {
+            anyhow::anyhow!(
+                "`checkpoints(b, s)` returns a list of `checkpoint(...)` formats or None: {e}"
+            )
+        })?;
+        items
+            .map(|format| {
+                let field = |name: &str| -> anyhow::Result<Value<'v>> {
+                    format.get_attr(name, heap).ok().flatten().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "a listed format is a `checkpoint(...)`, not {}",
+                            format.get_type()
+                        )
+                    })
+                };
+                let name = field("name")?
+                    .unpack_str()
+                    .expect("`checkpoint` names its format kind")
+                    .to_string();
+                if !field("states")?.is_none() {
+                    anyhow::bail!(
+                        "a program's `{name}` format states a configuration; a program's \
+                         checkpoints are checked by the extents their tensors are read at, \
+                         not by the configuration they state"
+                    );
+                }
+                if field("map")?.length().unwrap_or(0) > 0 {
+                    anyhow::bail!(
+                        "a program's `{name}` format maps tensors declaratively; a program reads \
+                         them in its `extra(b, s)`"
+                    );
+                }
+                let recognizes = field("recognizes")?;
+                if recognizes.is_none() {
+                    anyhow::bail!(
+                        "a program's `{name}` format states no `recognizes`: a format is known \
+                         by the tensors its checkpoints hold"
+                    );
+                }
+                let extra = field("extra")?;
+                if extra.is_none() {
+                    anyhow::bail!(
+                        "a program's `{name}` format reads nothing: it states no `extra`"
+                    );
+                }
+                Ok(Listed {
+                    name,
+                    recognizes,
+                    extra,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Tokenizers by field: their specs and the paths they are read from.
 type Tokenizers = BTreeMap<String, (TokenizerSpec, Vec<String>)>;
-/// The tensors each part reads, by part: a name, or a prefix (`true`).
-type PartReads = BTreeMap<String, Vec<(String, bool)>>;
 
 /// What `checkpoints(b, s)` of the model `model` binds (the entry at `entry`)
-/// states with no checkpoint at hand: its tokenizers, the fields of its state
-/// that hold one, and where it reads each from; and the tensors each of its
-/// parts reads, each part a field of its state.
-fn stated_of(entry: &str, model: &OwnedFrozenValue) -> anyhow::Result<(Tokenizers, PartReads)> {
+/// states while it is probed, no weight read: its tokenizers, the fields of
+/// its state that hold one, and where it reads each from; and the tensors
+/// each of its parts reads, each part a field of its state. With no
+/// checkpoint at hand (`src` none), each format it lists is probed, over a
+/// checkpoint holding nothing; with one, the format that recognizes it.
+fn stated_of(
+    entry: &str,
+    model: &OwnedFrozenValue,
+    src: Option<&ztensor::Source>,
+) -> anyhow::Result<(Tokenizers, PartReads)> {
+    use crate::star::formats;
     let frozen = model
         .value()
         .downcast_ref::<FrozenModel>()
         .expect("`open` checked `MODEL` is a model");
     let fields = tokenizer_fields(model);
-    let (mut paths, parts) = if frozen.checkpoints.is_none() {
-        (BTreeMap::new(), BTreeMap::new())
-    } else {
-        let reads = Reads::new(fields.iter().map(|(n, v, _)| (n.clone(), *v)).collect());
-        Module::with_temp_heap(|module| -> anyhow::Result<_> {
-            let heap = module.heap();
-            let model = heap.access_owned_frozen_value(model);
-            let (state, _) = parts_of(model);
-            let checkpoints = checkpoints_of(model);
-            let b = heap.alloc(reads);
-            {
-                let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
-                let mut eval = Evaluator::new(&module);
-                eval.eval_function(checkpoints, &[b, state], &[])
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "`{entry}`: `checkpoints(b, s)` with no checkpoint at hand (its \
-                             tokenizers and parts named, no weight read): {e}"
-                        )
-                    })?;
+    if frozen.checkpoints.is_none() {
+        return Ok((
+            fields
+                .into_iter()
+                .map(|(name, _, spec)| (name, (spec, Vec::new())))
+                .collect(),
+            BTreeMap::new(),
+        ));
+    }
+    /// What a probe sets while it runs, cleared after.
+    struct Probing;
+    impl Drop for Probing {
+        fn drop(&mut self) {
+            formats::PROBING.with(|p| *p.borrow_mut() = None);
+            formats::SOURCE.with(|s| *s.borrow_mut() = None);
+            formats::READS.with(|r| r.borrow_mut().clear());
+            crate::star::tokenizers::IMPORTING.with(|i| *i.borrow_mut() = None);
+        }
+    }
+    formats::PROBING.with(|p| *p.borrow_mut() = Some(BTreeMap::new()));
+    formats::SOURCE.with(|s| {
+        *s.borrow_mut() = Some(src.map_or_else(formats::Snapshot::empty, formats::Snapshot::of));
+    });
+    crate::star::tokenizers::IMPORTING.with(|i| {
+        *i.borrow_mut() = Some(crate::star::tokenizers::Importing {
+            fields: fields.iter().map(|(n, v, _)| (n.clone(), *v)).collect(),
+            read: BTreeMap::new(),
+        });
+    });
+    let _probing = Probing;
+    let _held = Held::set(&Knobs {
+        kv: Some(frozen_kv(frozen).unwrap_or(Dtype::Bf16)),
+        ..Knobs::default()
+    });
+    Module::with_temp_heap(|module| -> anyhow::Result<()> {
+        let heap = module.heap();
+        let model = heap.access_owned_frozen_value(model);
+        let (state, forward) = parts_of(model);
+        let checkpoints = checkpoints_of(model);
+        let root = heap.alloc(crate::star::module::Module {
+            state,
+            forward,
+            spec: Value::new_none(),
+            primary: Value::new_none(),
+        });
+        let named = {
+            let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
+            let m = crate::star::paths::named(heap, root)?;
+            crate::star::module::Module::from_value(m)
+                .expect("`paths::named` keeps the root a module")
+                .state
+        };
+        let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
+        let mut eval = Evaluator::new(&module);
+        let b = heap.alloc(formats::ReadsHandle);
+        let probed = |e: starlark::Error| {
+            anyhow::anyhow!(
+                "`{entry}`: `checkpoints(b, s)` while it is probed (its tokenizers and parts \
+                 named, no weight read): {e}"
+            )
+        };
+        let listed = eval
+            .eval_function(checkpoints, &[b, named], &[])
+            .map_err(probed)?;
+        if listed.is_none() {
+            return Ok(());
+        }
+        let listed = Listed::of(listed, heap)?;
+        let probed_formats: Vec<&Listed<'_>> = match src {
+            None => listed.iter().collect(),
+            Some(_) => {
+                let mut recognized = Vec::new();
+                for format in &listed {
+                    let holds = eval
+                        .eval_function(format.recognizes, &[heap.alloc(formats::SourceHandle)], &[])
+                        .map_err(probed)?
+                        .unpack_bool()
+                        .unwrap_or(false);
+                    if holds {
+                        recognized.push(format);
+                    }
+                }
+                if recognized.len() > 1 {
+                    anyhow::bail!(
+                        "`{entry}`: {} all recognize this checkpoint; a format recognizes what \
+                         only its checkpoints hold",
+                        recognized
+                            .iter()
+                            .map(|f| f.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    );
+                }
+                recognized
             }
-            let reads = b
-                .downcast_ref::<Reads>()
-                .expect("the builder is the one allocated");
-            Ok((reads.take(), reads.take_parts()))
-        })?
-    };
+        };
+        for format in probed_formats {
+            eval.eval_function(format.extra, &[b, named], &[])
+                .map_err(|e| {
+                    anyhow::anyhow!("`{entry}`: its `{}` format, probed: {e}", format.name)
+                })?;
+        }
+        Ok(())
+    })?;
+    let parts = formats::PROBING
+        .with(|p| p.borrow_mut().take())
+        .expect("the probe holds its parts until it ends");
+    let mut paths = crate::star::tokenizers::IMPORTING
+        .with(|i| i.borrow_mut().take())
+        .map(|i| i.read)
+        .unwrap_or_default();
     let state_fields = state_fields_of(model);
     for part in parts.keys() {
         if !state_fields.iter().any(|f| f == part) {
@@ -559,6 +810,11 @@ fn stated_of(entry: &str, model: &OwnedFrozenValue) -> anyhow::Result<(Tokenizer
         })
         .collect();
     Ok((tokenizers, parts))
+}
+
+/// The dtype `model` keeps its kv in, if it states one.
+fn frozen_kv(model: &FrozenModel) -> Option<Dtype> {
+    model.kv.downcast_ref::<DtypeValue>().map(|d| d.0)
 }
 
 /// The names of the fields of `model`'s state, when it is a struct.

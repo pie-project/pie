@@ -437,6 +437,16 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// A checkpoint holding nothing: what a program's formats are probed
+    /// over before one is at hand.
+    pub(crate) fn empty() -> Snapshot {
+        Snapshot {
+            names: std::collections::HashSet::new(),
+            tensors: std::collections::HashMap::new(),
+            attributes: None,
+        }
+    }
+
     pub(crate) fn of(src: &ztensor::Source) -> Snapshot {
         let tensors = src
             .names()
@@ -470,6 +480,10 @@ fn tensor<R>(
     })
 }
 
+/// The tensors each part of a program reads, by part: a name, or a prefix
+/// (`true`) a bank's experts share.
+pub(crate) type PartReads = std::collections::BTreeMap<String, Vec<(String, bool)>>;
+
 thread_local! {
     /// The reads the format reading a checkpoint states.
     pub(crate) static READS: RefCell<Vec<Read>> = const { RefCell::new(Vec::new()) };
@@ -483,6 +497,9 @@ thread_local! {
     pub(crate) static TILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The cuts the compiler inferred for the deployment being read.
     pub(crate) static CUTS: RefCell<Vec<(String, crate::Split)>> = const { RefCell::new(Vec::new()) };
+    /// While a program's `checkpoints(b, s)` is probed, no weight read: the
+    /// tensors each part reads, by part (a name, or a prefix: `true`).
+    pub(crate) static PROBING: RefCell<Option<PartReads>> = const { RefCell::new(None) };
     /// Set while a deployment's formats are recognized without its lowering
     /// (`Package::may_read`): whether anything read the lowering.
     pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -564,12 +581,58 @@ impl<'v> StarlarkValue<'v> for ReadsHandle {
 
 #[starlark_module]
 fn reads_methods(builder: &mut MethodsBuilder) {
-    /// Whether these reads read weights: they do, where a program's
-    /// `checkpoints(b, s)` is read into a contract.
+    /// Whether these reads read weights: they do where a program's
+    /// `checkpoints(b, s)` is read into a contract, and not while it is
+    /// probed for its tokenizers and its parts.
     #[starlark(attribute)]
     fn reads_weights(this: &ReadsHandle) -> anyhow::Result<bool> {
         let _ = this;
-        Ok(true)
+        Ok(PROBING.with(|p| p.borrow().is_none()))
+    }
+
+    /// Note that the part `part` (a field of the state) reads the checkpoint's
+    /// tensors `names` (a name, or lists of them), or, `prefix`, the tensors
+    /// they begin; read only while the reads are probed.
+    fn reads_part<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] part: String,
+        #[starlark(require = pos)] names: Value<'v>,
+        #[starlark(require = named, default = false)] prefix: bool,
+    ) -> anyhow::Result<NoneType> {
+        fn flat(v: Value<'_>, out: &mut Vec<String>) -> anyhow::Result<()> {
+            if let Some(s) = v.unpack_str() {
+                out.push(s.to_string());
+                return Ok(());
+            }
+            let items = starlark::values::list::ListRef::from_value(v)
+                .map(|l| l.iter().collect::<Vec<_>>())
+                .or_else(|| {
+                    starlark::values::tuple::TupleRef::from_value(v)
+                        .map(|t| t.iter().collect::<Vec<_>>())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("a part reads tensors by name, not {}", v.get_type())
+                })?;
+            for item in items {
+                flat(item, out)?;
+            }
+            Ok(())
+        }
+        let mut read = Vec::new();
+        flat(names, &mut read)?;
+        PROBING.with(|p| match p.borrow_mut().as_mut() {
+            Some(parts) => {
+                parts
+                    .entry(part)
+                    .or_default()
+                    .extend(read.into_iter().map(|n| (n, prefix)));
+                Ok(NoneType)
+            }
+            None => anyhow::bail!(
+                "`reads_part` notes a part's tensors while the reads are probed; read its \
+                 weights by `read_weight(..., part = ...)`"
+            ),
+        })
     }
 
     /// Read a program's tokenizer `field` from the first of `paths` the

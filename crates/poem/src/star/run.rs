@@ -338,6 +338,32 @@ impl Package {
     }
 }
 
+impl Package {
+    /// The precision each weight of `id`'s deployment `deploy` is held at,
+    /// its activations' quantization with it, by the weight's path: what a
+    /// program serving the deployment states by [`crate::star::Knobs`].
+    pub fn precisions(
+        &self,
+        id: &str,
+        deploy: &Deploy,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, crate::Precision>> {
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            let m = self.layout(id, deploy, &module, &mut eval)?;
+            Ok(crate::star::paths::weights(m)
+                .into_iter()
+                .map(|w| {
+                    let precision = crate::Precision {
+                        dtype: w.dtype,
+                        act: w.act,
+                    };
+                    (w.name, precision)
+                })
+                .collect())
+        })
+    }
+}
+
 /// The trace of the root module `m`, its states `states`: over their rows as
 /// the layout alone declares them, then, if it holds any, over the rows the
 /// ops reading each lower them to.
