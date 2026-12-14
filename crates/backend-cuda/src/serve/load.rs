@@ -155,9 +155,22 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // A serving load on a device whose profile states its fire top
     // (`engine.fire_rows`, from a measured sweep) takes it; else the rule
     // weighs it below. A check's load lays its rungs as it asks.
+    //
+    // The profile's top is a throughput preference measured on prompt
+    // fires, which chunk; a load that seats a voxel axis fires a clip's
+    // patches in one pass, which nothing chunks. For it the profile's top is
+    // a floor, not a cap: the widest rung the room holds, up to the most a
+    // fire may take (`MOST_FIRE_ROWS`).
+    let voxel_floor = boot.voxels.is_some();
     let stated_top =
         (boot.budget.max_tokens == 0 && boot.knobs.every_rung.is_none() && engine.fire_rows > 0)
-            .then_some(engine.fire_rows);
+            .then(|| {
+                if voxel_floor {
+                    engine.fire_rows.max(MOST_FIRE_ROWS)
+                } else {
+                    engine.fire_rows
+                }
+            });
     if boot.budget.max_tokens == 0 {
         boot.budget.max_tokens = lattice_top;
         // only where it at least halves the fire: a trunk of few value heads seats enough lanes that the
@@ -172,7 +185,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             );
             boot.budget.max_tokens = fit;
         }
-        if engine.fire_rows > 0 && engine.fire_rows < boot.budget.max_tokens {
+        if engine.fire_rows > 0 && engine.fire_rows < boot.budget.max_tokens && !voxel_floor {
             boot.budget.max_tokens = engine.fire_rows;
         }
     }
@@ -687,10 +700,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         );
         let top_tokens = if let Some(asked) = stated_top {
             let top = crate::top::stated(&rungs, asked).map_err(refused)?;
-            tracing::info!(
-                "top rung {top}: the device's profile states a fire top of {asked} rows \
-                 (`engine.fire_rows`); the estimate is not weighed"
-            );
+            if voxel_floor {
+                tracing::info!(
+                    "top rung {top}: a voxel load fires a clip's patches in one pass, so the \
+                     profile's fire top of {} rows (`engine.fire_rows`) is its floor; the \
+                     widest rung the room holds up to {asked}; the estimate is not weighed",
+                    engine.fire_rows
+                );
+            } else {
+                tracing::info!(
+                    "top rung {top}: the device's profile states a fire top of {asked} rows \
+                     (`engine.fire_rows`); the estimate is not weighed"
+                );
+            }
             weighed = choice.ok().map(|(_, estimate)| crate::top::Weighed {
                 rungs: rungs.clone(),
                 estimate,
