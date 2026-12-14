@@ -11,6 +11,7 @@ mod a_package_names_its_deployments_and_travels_whole;
 mod a_package_runs_each_file_in_its_own_stage;
 mod a_precision_traces_the_product_it_quantizes_for;
 mod a_program_loads_its_files_relative_to_each_other;
+mod a_program_names_its_tokenizers_by_their_fields;
 mod a_ragged_attention_joins_two_arms;
 mod a_row_permutation_keeps_the_row_space;
 mod an_in_place_fold_is_the_last_read_of_its_operand;

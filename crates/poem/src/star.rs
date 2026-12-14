@@ -21,6 +21,7 @@ mod run;
 pub mod schema;
 mod source;
 mod state;
+mod tokenizers;
 mod values;
 
 pub use manifest::{Manifest, Model, Published, Template, Tokenizer, dtype_of, precision_of};

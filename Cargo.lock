@@ -4348,6 +4348,7 @@ dependencies = [
  "starlark",
  "starlark_derive",
  "tempfile",
+ "tokenizer",
  "ztensor",
 ]
 
