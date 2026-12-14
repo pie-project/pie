@@ -1,7 +1,7 @@
 //! Qwen3-Next's release, read by the Qwen 3.5 family's program: each GDN's
 //! q, k, v and z fused head by head and its beta and alpha, gathered apart
 //! into the scan's order; its experts expert by expert. Each older
-//! bf16 deployment of its miniature reads it alike.
+//! deployment of its miniature, bf16 or FP8, reads its release alike.
 
 use crate::equivalence::{Layout, Qwen35, Scratch, gate, qwen35_checkpoint};
 
@@ -32,13 +32,18 @@ const ENTRY: &str = "qwen3_next_80b_a3b_mini.poem";
 
 #[test]
 fn qwen3_next_s_miniature_reads_its_release_as_its_older_deployments_do() {
-    let dir = Scratch::new("next-mini");
-    let src = qwen35_checkpoint(dir.path(), &NEXT_MINI, Layout::Next);
-    // Its bf16 release; the FP8 one (`_scale_inv` planes) its FP8
-    // deployments read is gated without a checkpoint.
-    let deployment = "qwen3-next-80b-a3b-mini-bf16-kv-bf16";
-    let alike = gate(deployment, ENTRY, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
-    assert!(alike.contract, "{deployment}: {alike:?}");
+    for (layout, deployment) in [
+        (Layout::Next, "qwen3-next-80b-a3b-mini-bf16-kv-bf16"),
+        (
+            Layout::NextFp8,
+            "qwen3-next-80b-a3b-mini-e4m3tile128a8-kv-e4m3",
+        ),
+    ] {
+        let dir = Scratch::new(deployment);
+        let src = qwen35_checkpoint(dir.path(), &NEXT_MINI, layout);
+        let alike = gate(deployment, ENTRY, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{deployment}: {alike:?}");
+    }
 }
 
 #[test]

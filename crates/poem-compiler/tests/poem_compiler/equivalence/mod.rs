@@ -537,6 +537,11 @@ pub enum Layout {
     /// by head (`in_proj_qkvz`) and its beta and alpha (`in_proj_ba`),
     /// experts expert by expert, no tower.
     Next,
+    /// Qwen3-Next's FP8 release: [`Layout::Next`], each attention and
+    /// recurrence projection, expert and the shared expert e4m3 beside f32
+    /// `.weight_scale_inv` factors a 128-square block; `in_proj_ba`, the
+    /// router and the shared expert's gate bf16.
+    NextFp8,
 }
 
 /// A tensor of a fixture checkpoint: its name, shape and dtype.
@@ -566,7 +571,7 @@ pub fn qwen35_checkpoint_with(
 ) -> ztensor::Source {
     let mlx = matches!(layout, Layout::Mlx | Layout::MlxU4);
     let modelopt = layout == Layout::ModelOpt;
-    let next = layout == Layout::Next;
+    let next = matches!(layout, Layout::Next | Layout::NextFp8);
     let p = if mlx {
         "language_model.model."
     } else if next {
@@ -828,6 +833,9 @@ pub fn qwen35_checkpoint_with(
     if layout == Layout::MlxU4 {
         tensors = mlx_quantized(tensors);
     }
+    if layout == Layout::NextFp8 {
+        tensors = block_fp8(tensors);
+    }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
 }
@@ -872,6 +880,34 @@ fn mlx_quantized(tensors: Vec<Held>) -> Vec<Held> {
 /// e4m3 a 16, scalar `.weight_scale_2` and `.input_scale`); each attention
 /// and recurrence projection FP8 (e4m3 under a scalar `.weight_scale`, and
 /// `.input_scale`); the rest as they were.
+/// The release's block FP8, as Qwen's FP8 releases store it: each
+/// projection e4m3 beside an f32 `.weight_scale_inv` factor a 128-square
+/// block.
+fn block_fp8(tensors: Vec<Held>) -> Vec<Held> {
+    const FP8: [&str; 9] = [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "linear_attn.in_proj_qkvz.weight",
+        "linear_attn.out_proj.weight",
+        ".gate_proj.weight",
+        ".up_proj.weight",
+        ".down_proj.weight",
+    ];
+    let mut out = Vec::new();
+    for (name, shape, dtype) in tensors {
+        if name.starts_with("model.layers.") && FP8.iter().any(|t| name.ends_with(t)) {
+            let blocks = vec![shape[0].div_ceil(128), shape[1].div_ceil(128)];
+            out.push((format!("{name}_scale_inv"), blocks, "F32"));
+            out.push((name, shape, "F8_E4M3"));
+        } else {
+            out.push((name, shape, dtype));
+        }
+    }
+    out
+}
+
 fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
     const NVFP4: [&str; 4] = [
         ".gate_proj.weight",
