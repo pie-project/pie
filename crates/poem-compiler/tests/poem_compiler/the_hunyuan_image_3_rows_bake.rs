@@ -347,7 +347,7 @@ fn both_fact_columns_state_what_the_trace_does() {
         assert_eq!(
             names,
             Some(
-                ["text", "denoise", "image.in", "image.out"]
+                ["text", "denoise", "image.in", "image.out", "schedule"]
                     .map(String::from)
                     .to_vec()
             ),
