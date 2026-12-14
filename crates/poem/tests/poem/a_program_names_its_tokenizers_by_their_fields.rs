@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use poem::star::{Program, Source};
-use tokenizer::{Kind, Prepend, TokenizerSpec};
+use tokenizer::{Kind, Prepend, Split, TokenizerSpec};
 
 const LIB: &str = include_str!("../../../../models/lib/tokenizers.poem");
 
@@ -60,7 +60,7 @@ MODEL = model(s, forward, checkpoints = checkpoints)
         *spec,
         TokenizerSpec {
             kind: Kind::ByteBpe {
-                split: Some(QWEN4.to_string()),
+                split: Some(QWEN4.into()),
                 prefer_whole_token: true,
                 nfc: false,
                 collapse_whitespace: false,
@@ -141,6 +141,32 @@ fn a_tokenizer_no_checkpoint_reads_has_no_paths() {
     );
 }
 
+/// A split stated as a list is its steps, in order; a list of one is that
+/// regex.
+#[test]
+fn a_split_in_steps_arrives_as_its_steps() {
+    let p = opened(&format!(
+        r#"{FORWARD}
+s = struct(
+    a = tokenizer.byte_bpe(vocab = 1, split = ["x", "y"]),
+    b = tokenizer.byte_bpe(vocab = 1, split = ["x"]),
+)
+MODEL = model(s, forward)
+"#
+    ));
+    let t = p.tokenizers();
+    let split = |field: &str| match &t[field].0.kind {
+        Kind::ByteBpe { split, .. } => split.clone(),
+        kind => panic!("`{field}` is {kind:?}"),
+    };
+    assert_eq!(split("a"), Some(Split::Steps(vec!["x".into(), "y".into()])));
+    assert_eq!(split("b"), Some(Split::One("x".into())));
+    let why = refused(&format!(
+        "{FORWARD}\nMODEL = model(struct(a = tokenizer.byte_bpe(vocab = 1, split = [])), forward)\n"
+    ));
+    assert!(why.contains("at least one regex"), "{why}");
+}
+
 #[test]
 fn every_kind_takes_its_fields_by_name() {
     let p = opened(&format!(
@@ -157,7 +183,7 @@ MODEL = model(s, forward)
     assert_eq!(
         t["a"].0.kind,
         Kind::CharBpe {
-            split: Some(" ".to_string()),
+            split: Some(" ".into()),
             unk_id: Some(0),
         }
     );
@@ -256,7 +282,7 @@ MODEL = model(s, forward)
             panic!("`{field}` is a byte_bpe");
         };
         assert_eq!(
-            split.as_deref().map(str::as_bytes),
+            split.as_ref().and_then(Split::one).map(str::as_bytes),
             Some(want.as_bytes()),
             "{field}"
         );
