@@ -618,8 +618,17 @@ pub struct ModelConfig {
     /// the deployment, not the checkpoint.
     pub name: String,
     /// Path to a `.zt` serving artifact (packed with `ztensor import`) or a
-    /// local checkpoint directory. See `weights::resolve`.
+    /// local checkpoint directory. See `weights::resolve`. `weights` names
+    /// it too, as a program's config spells it.
+    #[serde(alias = "weights")]
     pub source: String,
+    /// The program that serves the checkpoint: an entry's stem
+    /// (`qwen35_d0p8b`, a file of the installed models) or a path to one
+    /// (`./my_model.poem`). It serves the checkpoint (a directory or a
+    /// GGUF) as stored: of the keys below, `kv_dtype` alone applies.
+    /// Unstated, the catalog's packages identify the checkpoint.
+    #[serde(default)]
+    pub spec: Option<String>,
     /// The weight precision to serve (`bf16`, `u4g64`, or a mixed recipe's
     /// banks joined with `+`, as `u4g64+u2g64`). The checkpoint stores its own
     /// and is served at it; stating one picks between artifacts of one model
@@ -729,6 +738,26 @@ impl ModelConfig {
             !self.source.trim().is_empty(),
             "model.source must be a path to a `.zt` artifact or checkpoint directory"
         );
+        if let Some(spec) = &self.spec {
+            ensure!(
+                !spec.trim().is_empty(),
+                "model.spec must name an entry or a path"
+            );
+            // A program serves its checkpoint as stored: what these keys
+            // pick, the checkpoint states.
+            for (stated, key) in [
+                (self.weight_precision.is_some(), "weight_precision"),
+                (!self.skip_parts.is_empty(), "skip_parts"),
+                (self.drafter.is_some(), "drafter"),
+                (self.rope_scaling.is_some(), "rope_scaling"),
+            ] {
+                ensure!(
+                    !stated,
+                    "model.{key} does not apply to a program (`model.spec = {spec:?}`), which \
+                     serves the checkpoint as it is stored: delete it"
+                );
+            }
+        }
         self.overrides()?;
         Ok(())
     }
@@ -1300,6 +1329,32 @@ device = ["metal:0"]
     /// suspends to disk rather than restarting processes. A stated 0 is no
     /// disk tier, a positive budget is its size, and a disk path or
     /// persistence beside a stated 0 is refused by name.
+    /// A program (`[model] spec`) serves `weights` as stored: of the keys
+    /// that pick a deployment, `kv_dtype` alone applies.
+    #[test]
+    fn a_program_serves_its_weights_as_stored() {
+        let program = MINIMAL_METAL.replace(
+            "source = \"Qwen/Qwen3-0.6B\"",
+            "spec = \"qwen35_d0p8b\"\nweights = \"./Qwen3.5-0.8B\"\nkv_dtype = \"e4m3\"",
+        );
+        let cfg = Config::parse_file(&program, None).expect("a program's config");
+        assert_eq!(cfg.model.spec.as_deref(), Some("qwen35_d0p8b"));
+        assert_eq!(cfg.model.source, "./Qwen3.5-0.8B");
+        for key in [
+            "weight_precision = \"bf16\"",
+            "skip_parts = [\"vision\"]",
+            "drafter = \"mtp\"",
+            "rope_scaling = { rope_type = \"yarn\", factor = 4 }",
+        ] {
+            let stated = program.replace("kv_dtype = \"e4m3\"", key);
+            let why = Config::parse_file(&stated, None).unwrap_err();
+            assert!(
+                format!("{why:#}").contains("does not apply to a program"),
+                "{key}: {why:#}"
+            );
+        }
+    }
+
     #[test]
     fn a_default_home_has_a_disk_tier_and_0_states_none() {
         let unset = Config::parse(MINIMAL_METAL).unwrap();

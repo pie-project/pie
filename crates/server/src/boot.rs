@@ -142,6 +142,7 @@ pub(crate) fn load_model_engines(
         },
     )
     .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    served_program(m, resolved_model.path(), &base_overrides)?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -441,9 +442,12 @@ fn load_without_engine(
     let metadata = resolved
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-    let deployment = checkpoint::file::serve::stamp_of(&artifact)?
-        .map(|stamp| stamp.deployment)
-        .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?;
+    let deployment = match served_program(m, &artifact, &m.overrides()?)? {
+        Some(name) => name,
+        None => checkpoint::file::serve::stamp_of(&artifact)?
+            .map(|stamp| stamp.deployment)
+            .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?,
+    };
     let config =
         translate::build_without_engine(user_cfg, builtins, &artifact, &deployment, metadata)
             .context("translating to bootstrap::Config")?;
@@ -464,6 +468,32 @@ fn load_without_engine(
         },
         config,
     })
+}
+
+/// Serves the program `[model] spec` names over the checkpoint at
+/// `checkpoint`, where it names one: the deployment's name. Else the
+/// catalog's packages serve, by the checkpoint's stamp or what it holds.
+fn served_program(
+    m: &config::ModelConfig,
+    checkpoint: &Path,
+    overrides: &runtime::engine::load::Overrides,
+) -> Result<Option<String>> {
+    let Some(spec) = &m.spec else {
+        runtime::catalog::clear_program();
+        return Ok(None);
+    };
+    let served = runtime::catalog::serve_program(spec, checkpoint, overrides.kv)
+        .map_err(|why| anyhow!("model {:?}: {}", m.name, why.0))?;
+    tracing::info!(
+        model = m.name,
+        entry = served.origin_name(),
+        deployment = served.name,
+        parts = ?served.deploy.parts,
+        drafter = ?served.deploy.drafter,
+        weights = ?served.deploy.weights,
+        "a program serves the checkpoint as stored"
+    );
+    Ok(Some(served.name))
 }
 
 fn artifact_name(path: &Path) -> String {

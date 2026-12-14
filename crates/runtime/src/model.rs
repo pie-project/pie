@@ -20,9 +20,13 @@ pub struct ModelMetadata {
     pub config: Vec<u8>,
 }
 
-/// The deployment `model_id` names: of the package an artifact's stamp
-/// names, or of this build's catalog for a raw checkpoint.
+/// The deployment `model_id` names: the program served, where it is that;
+/// of the package an artifact's stamp names; or of this build's catalog for
+/// a raw checkpoint.
 pub fn deployment_of(model_id: &str, artifact: &Path) -> Result<crate::catalog::Deployment> {
+    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == model_id) {
+        return Ok(served);
+    }
     if checkpoint::file::serve::stamp_of(artifact)?.is_none() {
         return crate::catalog::catalog().parse(model_id).ok_or_else(|| {
             anyhow!("the engine loaded {model_id:?}, which names no deployment this build serves")
@@ -266,6 +270,19 @@ pub(crate) fn template_of(model: &poem::star::Model) -> chat_template::Spec {
     }
 }
 
+/// Whether `deployment` states the template the host's chat, tools and
+/// reasoning interfaces speak: a program's does not, a driver assembling its
+/// turns. TRANSITIONAL: goes with the builtin chat path (Phase 5/6).
+pub fn templated(deployment: &crate::catalog::Deployment) -> Result<()> {
+    if deployment.program().is_some() {
+        anyhow::bail!(
+            "`{}` states no template (a program serves it); serve it with a driver",
+            deployment.model.id
+        );
+    }
+    Ok(())
+}
+
 pub fn model() -> Arc<Model> {
     MODEL.get().expect("model accessed before registration")
 }
@@ -456,6 +473,15 @@ impl Model {
 
     pub fn instruct(&self) -> &dyn Instruct {
         &*self.instruct
+    }
+
+    /// The model's template, as the host's chat, tools and reasoning
+    /// interfaces speak it. A program states none: a driver assembles its
+    /// turns, and a model a program serves is refused here.
+    /// TRANSITIONAL: goes with the builtin chat path (Phase 5/6).
+    pub fn templated(&self) -> Result<&dyn Instruct> {
+        templated(&self.deployment)?;
+        Ok(&*self.instruct)
     }
 
     pub fn tokenizer(&self) -> &Arc<Tokenizer> {

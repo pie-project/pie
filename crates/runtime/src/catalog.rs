@@ -222,11 +222,110 @@ pub fn catalog() -> Arc<Catalog> {
 
 #[must_use]
 pub fn deployment(name: &str) -> Option<Deployment> {
+    if let Some(served) = served_program().filter(|d| d.name == name) {
+        return Some(served);
+    }
     catalog().deployment(name).cloned()
 }
 
 pub fn deployments() -> Vec<Deployment> {
     catalog().deployments().cloned().collect()
+}
+
+/// The deployment a program serves, where the boot names one (`[model]
+/// spec`): what every lookup of a deployment by its name finds first.
+static PROGRAM: RwLock<Option<Deployment>> = RwLock::new(None);
+
+/// The program `spec` names, as `[model] spec` (or the CLI's `<spec>`)
+/// states it: a path where it holds a `/` or ends `.poem`, opened as it is;
+/// else an entry's stem, `<exe>/../share/pie/models/<stem>.poem`, or, in a
+/// workspace build, `<exe>/../../models/<stem>.poem`.
+pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
+    let path = if spec.contains('/') || spec.ends_with(".poem") {
+        PathBuf::from(spec)
+    } else {
+        let exe = std::env::current_exe()
+            .map_err(|e| Refused(format!("`{spec}`: where this executable is: {e}")))?;
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        let file = format!("{spec}.poem");
+        let candidates = [
+            dir.join("../share/pie/models").join(&file),
+            dir.join("../../models").join(&file),
+        ];
+        candidates
+            .iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .ok_or_else(|| {
+                Refused(format!(
+                    "`{spec}` names no model entry: none of {candidates:?} is a file"
+                ))
+            })?
+    };
+    let root = path.parent().unwrap_or(Path::new("."));
+    let entry = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .ok_or_else(|| Refused(format!("`{spec}` names no file")))?;
+    poem::star::Program::open(&poem::star::Source::dir(root), entry)
+        .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
+}
+
+/// Serves the program `spec` names over the checkpoint at `checkpoint`
+/// (a directory or a GGUF), as the checkpoint stores it, its kv at `kv`,
+/// else the model's own: the deployment every lookup by its name finds
+/// from now on. A stamped `.zt` artifact serves by its stamp, not so.
+pub fn serve_program(
+    spec: &str,
+    checkpoint: &Path,
+    kv: Option<poem::Dtype>,
+) -> Result<Deployment, Refused> {
+    if checkpoint::file::serve::stamp_of(checkpoint)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Err(Refused(format!(
+            "`{spec}` serves a checkpoint (a directory or a GGUF); {checkpoint:?} is a stamped \
+             artifact, which serves by its stamp: state no spec to serve it"
+        )));
+    }
+    let program = open_spec(spec)?;
+    let src = checkpoint::file::snapshot::open(checkpoint)
+        .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
+    let name = Path::new(program.entry())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(spec)
+        .to_string();
+    let deployment = Deployment::of_program(program, &name, &src, kv, 1, 1)?;
+    serve(deployment.clone());
+    Ok(deployment)
+}
+
+/// Serves `deployment`, a program's, in place of the one served: what a
+/// load composes of it under the config.
+pub fn serve(deployment: Deployment) {
+    debug_assert!(deployment.program().is_some());
+    *PROGRAM
+        .write()
+        .expect("the served program's lock is poisoned") = Some(deployment);
+}
+
+/// The deployment a program serves, where one is served.
+#[must_use]
+pub fn served_program() -> Option<Deployment> {
+    PROGRAM
+        .read()
+        .expect("the served program's lock is poisoned")
+        .clone()
+}
+
+/// Serves no program: lookups find the catalog's deployments alone.
+pub fn clear_program() {
+    *PROGRAM
+        .write()
+        .expect("the served program's lock is poisoned") = None;
 }
 
 #[cfg(test)]
