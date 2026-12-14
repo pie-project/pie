@@ -1467,6 +1467,11 @@ fn pinned_sibling(
     }
     let suffix = chosen.strip_prefix(first.model.id.as_str())?;
     let tokenizer = tokenizer::Tokenizer::from_file(&tokenizer_path(source)?).ok()?;
+    // A release's own chat template, where it ships one: a sibling whose
+    // template takes a reasoning effort is not the release whose template
+    // takes none (mlx-community's Qwen3.6 conversions carry Qwen3.8's
+    // tokenizer, pins and all).
+    let shipped = shipped_chat_template(source);
     runtime::catalog::deployments()
         .into_iter()
         .find_map(|other| {
@@ -1483,6 +1488,12 @@ fn pinned_sibling(
                 pinned: pins.clone(),
             };
             contract.verify(&tokenizer).ok()?;
+            if other.model.template.reasoning_effort
+                && !first.model.template.reasoning_effort
+                && shipped.as_deref().is_some_and(|t| !t.contains("reasoning_effort"))
+            {
+                return None;
+            }
             runtime::engine::load::conversion_contract_named(
                 opened,
                 metadata,
@@ -1492,6 +1503,23 @@ fn pinned_sibling(
             .ok()
             .map(|(name, contract)| (name.to_string(), contract))
         })
+}
+
+/// The chat template `source` ships: `chat_template.jinja`, or the
+/// `chat_template` string of its `tokenizer_config.json`.
+fn shipped_chat_template(source: &Source) -> Option<String> {
+    if source.path.is_file() {
+        return None;
+    }
+    if let Ok(text) = std::fs::read_to_string(source.path.join("chat_template.jinja")) {
+        return Some(text);
+    }
+    let config = std::fs::read_to_string(source.path.join("tokenizer_config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&config).ok()?;
+    config
+        .get("chat_template")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
 }
 
 fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyhow::Error {
