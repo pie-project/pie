@@ -298,7 +298,7 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or(spec)
         .to_string();
-    let deployment = Deployment::of_program(program, &name, &src, kv, 1, 1)?;
+    let deployment = Deployment::of_program(program, &name, &src, None, kv, 1, 1)?;
     serve(deployment.clone());
     Ok(deployment)
 }

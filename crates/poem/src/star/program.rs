@@ -1064,7 +1064,9 @@ impl Program {
 
     /// The parts `src` holds: each whose every weight it holds, and each
     /// holding no weight at all. One holding none of its weights is left
-    /// out; one holding some, refused with those it misses.
+    /// out; one holding some, refused with those it misses, unless another
+    /// part of its field is held whole (EAGLE's head is MTP's without its
+    /// norms: a checkpoint of it holds some of MTP's).
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
         // The tensors each part reads in the format that recognizes `src`.
         let (_, parts) = stated_of(&self.entry, &self.model, Some(src))?;
@@ -1079,6 +1081,7 @@ impl Program {
         // A part holding no weight (a drafter's rows alone) is served
         // whatever the checkpoint holds.
         let mut live = self.weightless.clone();
+        let mut partial = Vec::new();
         for part in self.parts.keys() {
             // A part its format reads nothing of is not in that format's
             // checkpoints: served without.
@@ -1106,10 +1109,19 @@ impl Program {
                 }
                 live.insert(part.clone());
             } else if missing.len() < reads.len() {
+                partial.push((part, missing.join(", ")));
+            }
+        }
+        for (part, missing) in partial {
+            let field = &self.declared.parts[part].field;
+            if !live
+                .iter()
+                .any(|p| p != part && self.declared.parts[p].field == *field)
+            {
                 anyhow::bail!(
-                    "`{}`: the checkpoint holds some of the part `{part}`'s weights and misses {}",
-                    self.entry,
-                    missing.join(", ")
+                    "`{}`: the checkpoint holds some of the part `{part}`'s weights and misses \
+                     {missing}",
+                    self.entry
                 );
             }
         }

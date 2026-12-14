@@ -7,6 +7,11 @@
 //! A routed bank so left whole is held by every rank, every expert of it,
 //! where its experts split evenly: the experts cut it could fall back to is
 //! not taken yet (see `a_routed_bank_of_too_few_blocks_is_whole`).
+//!
+//! TODO(programs at tp > 1): such a bank falls back to the experts cut
+//! (`Experts::Cut`) where its experts split evenly across the ranks; else
+//! it stays whole, and the boot logs why with both numbers (its blocks, the
+//! ranks). Unreachable while a program serves one rank.
 
 use poem::star::{Deploy, Knobs, Program, Source, precision_of};
 use poem_compiler::catalog::{lowered, one_rank};

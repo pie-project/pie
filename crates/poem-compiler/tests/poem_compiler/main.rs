@@ -55,6 +55,7 @@ mod every_deployment_ships_whole;
 mod every_fused_trace_keeps_its_order;
 mod every_model_is_spoken_through_a_format_the_runtime_ships;
 mod every_models_lib_helper_anchors_to_its_cover;
+mod every_older_deployment_is_served_from_the_checkpoint_it_stores;
 mod every_out_seam_holds_one_row_per_readout;
 mod every_retired_op_is_served_on_every_backend;
 mod every_row_is_a_deployment_its_model_checks;

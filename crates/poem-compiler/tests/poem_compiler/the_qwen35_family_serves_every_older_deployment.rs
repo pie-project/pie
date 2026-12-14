@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crate::equivalence::{added_tokens, gate, gate_by_target};
 
 /// Each moved size's model id and the entry serving it.
-const MOVED: [(&str, &str); 23] = [
+pub(crate) const MOVED: [(&str, &str); 23] = [
     ("qwen35-tiny", "qwen35_tiny.poem"),
     ("qwen35-d0.8b", "qwen35_d0p8b.poem"),
     ("qwen35-d2b", "qwen35_d2b.poem"),

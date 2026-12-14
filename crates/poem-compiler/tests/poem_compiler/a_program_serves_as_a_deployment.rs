@@ -19,8 +19,16 @@ fn program(entry: &str) -> poem::star::Program {
 fn a_program_serves_its_checkpoint_as_its_older_deployment_does() {
     let dir = Scratch::new("served-tiny");
     let src = qwen35_hf(dir.path(), &QWEN35_TINY);
-    let served = Deployment::of_program(program("qwen35_tiny.poem"), "default", &src, None, 1, 1)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let served = Deployment::of_program(
+        program("qwen35_tiny.poem"),
+        "default",
+        &src,
+        None,
+        None,
+        1,
+        1,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     let older = poem_compiler::catalog::repository()
         .parse("qwen35-tiny-bf16-kv-bf16")
         .expect("the tiny package spells a bf16 deployment");
@@ -52,7 +60,9 @@ fn a_program_serves_its_checkpoint_as_its_older_deployment_does() {
     );
     assert_eq!(served.model.id, "qwen35_tiny");
     assert_eq!(served.model.layers, 4);
-    assert_eq!(served.model.vocab, 248_070);
+    // Its vocabulary the logits' width, past the ids its tokenizer spells.
+    assert_eq!(served.model.vocab, older.model.vocab);
+    assert_eq!(served.model.vocab, 248_320);
     assert_eq!(served.model.template.format, "raw");
     assert!(served.try_generative().unwrap().is_none());
     assert!(served.image().unwrap().is_none());
@@ -84,6 +94,15 @@ fn a_program_whose_checkpoint_holds_a_part_partly_is_refused() {
     let src = qwen35_hf(dir.path(), &QWEN35_TINY);
     // The 0.8B over the tiny checkpoint: its trunk is not the tiny's.
     assert!(
-        Deployment::of_program(program("qwen35_d0p8b.poem"), "default", &src, None, 1, 1).is_err()
+        Deployment::of_program(
+            program("qwen35_d0p8b.poem"),
+            "default",
+            &src,
+            None,
+            None,
+            1,
+            1
+        )
+        .is_err()
     );
 }

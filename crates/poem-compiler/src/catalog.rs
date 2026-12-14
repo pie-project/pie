@@ -52,13 +52,15 @@ impl Deployment {
     }
 
     /// The program `program` serving `src` as `src` stores it, under
-    /// `name`: the parts it holds, of each exclusive group the first it
-    /// holds, each weight at the precision it is stored at; its kv at `kv`,
-    /// else the model's own; across `tp` tensor and `ep` expert ranks.
+    /// `name`: the parts it holds, of each exclusive group `drafter` where
+    /// it is the group's, else the first it holds; each weight at the
+    /// precision it is stored at; its kv at `kv`, else the model's own;
+    /// across `tp` tensor and `ep` expert ranks.
     pub fn of_program(
         program: Program,
         name: &str,
         src: &ztensor::Source,
+        drafter: Option<&str>,
         kv: Option<Dtype>,
         tp: u32,
         ep: u32,
@@ -66,7 +68,7 @@ impl Deployment {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         let parts = program
-            .serving_parts(src, None, None)
+            .serving_parts(src, None, drafter)
             .map_err(|e| said(&e))?;
         let precisions = program.stored_precisions(src).map_err(|e| said(&e))?;
         let digest = program.digest().map_err(|e| said(&e))?;
@@ -89,7 +91,7 @@ impl Deployment {
             parts: Some(parts),
             ..Knobs::default()
         };
-        let (vocab, pinned, roles) = program
+        let (spelled, pinned, roles) = program
             .tokenizers()
             .values()
             .next()
@@ -107,6 +109,12 @@ impl Deployment {
                 (spec.vocab, pinned, roles)
             })
             .unwrap_or_default();
+        // Its vocabulary as an inferlet sizes a distribution: the width of
+        // the logits it scores, padded past the ids its tokenizer spells.
+        let traced = program
+            .trace(name, Platform::Cuda, &knobs)
+            .map_err(|e| said(&e))?;
+        let vocab = logits_width(&traced).unwrap_or(spelled);
         let mut marked = std::collections::BTreeMap::new();
         for (part, media) in program.media(&knobs) {
             let poem::star::Media::Image(image) = media;
@@ -490,6 +498,18 @@ fn resolved(trace: &mut Trace, tp: u32) -> (Vec<poem_ir::Param>, Vec<(String, po
 /// What [`lowered`] decides of `trace`'s weights that an import across `tp`
 /// ranks stores so.
 #[must_use]
+/// The width of `trace`'s logits, where it scores any.
+fn logits_width(trace: &Trace) -> Option<u32> {
+    let out = trace.outputs.iter().find(|o| o.name == "logits")?;
+    match &trace.values[out.value.0 as usize].ty {
+        poem_ir::Ty::Tensor { shape, .. } => match shape.last() {
+            Some(poem_ir::Dim::Const(w)) => u32::try_from(*w).ok(),
+            _ => None,
+        },
+        poem_ir::Ty::Struct(_) => None,
+    }
+}
+
 pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
     let mut trace = trace.clone();
     let (shape, cuts) = resolved(&mut trace, tp);

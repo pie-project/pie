@@ -666,11 +666,12 @@ def read_head(b, d, part, p, mtp, hidden):
     if mtp:
         tensor("norm.w", p + ".norm.weight")
 
-def read_drafts(b, s, hidden):
+def read_drafts(b, s, hidden, eagle):
     """The draft head a checkpoint holds: MTP's under `mtp.` (or `aux.`,
-    where a head is shipped apart), EAGLE's under `aux.`. While the probe
-    runs, each one's names are noted; an import reads the one its state
-    holds, MTP's with its norms, EAGLE's without."""
+    where a head is shipped apart), EAGLE's under `aux.` where the model
+    drafts by one (`eagle`). While the probe runs, each one's names are
+    noted; an import reads the one its state holds, MTP's with its norms,
+    EAGLE's without."""
     if not hasattr(s, "mtp"):
         return
     d = s.mtp
@@ -681,7 +682,7 @@ def read_drafts(b, s, hidden):
     probing = not b.reads_weights
     if probing or (d != None and d.pre_fc != None):
         read_head(b, d, "mtp", "aux" if aux else "mtp", True, hidden)
-    if (probing and not dflash) or (d != None and d.pre_fc == None):
+    if (probing and eagle and not dflash) or (d != None and d.pre_fc == None):
         read_head(b, d, "eagle", "aux", False, hidden)
 
 def read_routed(b, f, n, is_mlx):
@@ -710,7 +711,7 @@ def read_routed(b, f, n, is_mlx):
     read_weight(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
     b.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
 
-def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []):
+def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = [], eagle = False):
     norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
     b.read(s.embed, trunk + "embed_tokens.weight")
     b.read_expr(s.final_norm.w, norm(trunk + "norm.weight"))
@@ -734,7 +735,7 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []
     # (text-only) serves without it.
     if tower != None and hasattr(s, "tower"):
         read_tower(b, s.tower, tower, is_mlx)
-    read_drafts(b, s, s.final_norm.w.shape[0])
+    read_drafts(b, s, s.final_norm.w.shape[0], eagle)
     read_dflash(b, s, s.final_norm.w.shape[0], variants)
 
 # A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
@@ -919,21 +920,22 @@ def checkpoints(b, s, c, variants = []):
     """The formats a checkpoint of the family is read in; `variants` the
     block drafters of which it may hold one."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    eagle = "eagle" in getattr(c, "drafters", [])
     return [
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants),
+            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants),
+            extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants, eagle = eagle),
         ),
         checkpoint(
             "mlx",
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants),
+            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
