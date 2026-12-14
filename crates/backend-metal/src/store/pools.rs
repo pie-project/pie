@@ -839,16 +839,17 @@ impl Pools {
     }
 
     /// Writes the buffers' address table where the range spans more than
-    /// one and pages a shape (kv list, window lists, rs list) kernels reach
-    /// through it; a state row reaches the buffers through its own map. The
-    /// table is fixed for the load and a page past the second buffer is
-    /// reached through it, so it lies in a buffer of its own, outside the
-    /// pool: no write into the pool's chunks, stray or not, can move a page.
+    /// [`PoolParts::NAMED`](crate::device::library::PoolParts::NAMED)
+    /// buffers and pages a shape (kv list, window lists, rs list): kernels
+    /// reach the first four through load constants and the rest through
+    /// it. The table is fixed for the load, so it lies in a buffer of its
+    /// own, outside the pool: no write into the pool's chunks, stray or
+    /// not, can move a page.
     fn write_parts_table(&mut self, device: &Context) -> Result<()> {
         let paged = self.layout.list.is_some()
             || self.layout.rs.is_some()
             || (0..MAX_WINDOWS).any(|k| self.layout.window(k).is_some());
-        if self.pool.parts() < 2 || !paged {
+        if self.pool.parts() <= crate::device::library::PoolParts::NAMED || !paged {
             return Ok(());
         }
         let words: Vec<u8> = self
@@ -864,17 +865,27 @@ impl Pools {
     }
 
     /// How kernels reach the pool's buffers past the first, where the range
-    /// spans more than one buffer and pages a shape
+    /// spans more than one buffer
     /// ([`crate::device::library::PoolParts`]).
     #[must_use]
     pub fn part_reach(&self) -> Option<crate::device::library::PoolParts> {
-        let table = self.parts_table.as_ref()?.address_at(0)?;
+        if self.pool.parts() < 2 {
+            return None;
+        }
         let addresses = self.pool.addresses();
+        let mut next = [0u64; 3];
+        for (slot, address) in next.iter_mut().zip(addresses.iter().skip(1)) {
+            *slot = *address;
+        }
         Some(crate::device::library::PoolParts {
-            table,
+            table: self
+                .parts_table
+                .as_ref()
+                .and_then(|table| table.address_at(0))
+                .unwrap_or(0),
             shift: self.pool.part_shift(),
             first: addresses[0],
-            second: addresses.get(1).copied().unwrap_or(addresses[0]),
+            next,
         })
     }
 

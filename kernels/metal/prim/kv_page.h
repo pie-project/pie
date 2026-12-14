@@ -1,3 +1,5 @@
+#ifndef PIE_KV_PAGE_H
+#define PIE_KV_PAGE_H
 #include <metal_stdlib>
 using namespace metal;
 
@@ -28,21 +30,30 @@ constant bool pie_fc_pages = is_function_constant_defined(pie_fc_k_page) &&
 // buffer that holds it: a page in the first through the plane it binds
 // there, a page in buffer `b` through `b`'s own GPU address, at the plane's
 // place in it (the plane's address less the first buffer's,
-// `pie_fc_part_base`). The second buffer's address is `pie_fc_part_next`;
-// every buffer's is entry `b` of the table at device address
-// `pie_fc_part_table`, a buffer of its own outside the pool, read only for
-// a buffer past the second. Never the plane plus the buffers' distance: on
+// `pie_fc_part_base`). Never the plane plus the buffers' distance: on
 // Apple10 (M5 Max) an access the compiler bases on a pointer into one
 // buffer but whose address lies in another runs at a fraction of the rate
 // (a sliding attention over pages in the second buffer took 2.6 times as
-// long as through that buffer's own address, a kv write whose distance it
-// read from the table twelve times). Function constants, fixed for a load,
-// so a pool of one buffer compiles to `plane + page * stride`, bit for bit.
+// long as through that buffer's own address).
+//
+// The addresses of buffers 1 to 3 are function constants
+// (`pie_fc_part_1` .. `pie_fc_part_3`), picked by compares the compiler
+// folds. Only a pool of more than four buffers reads an address from
+// memory: entry `b` of the table at device address `pie_fc_part_table`, a
+// buffer of its own outside the pool, 0 (and the read compiled away) for
+// four or fewer. A read from memory anywhere on a page's way costs every
+// page, taken or not: with that read on the way to buffers past the second,
+// Gemma4's d256 prompt attention over a pool of two buffers ran 15% slower
+// than over one, even with every page in the first (M5 Max); with constants
+// alone it runs as fast. Function constants, fixed for a load, so a pool of
+// one buffer compiles to `plane + page * stride`, bit for bit.
 constant bool pie_fc_pool_split [[function_constant(2)]];
 constant uint pie_fc_part_shift [[function_constant(3)]];
 constant ulong pie_fc_part_table [[function_constant(4)]];
 constant ulong pie_fc_part_base [[function_constant(5)]];
-constant ulong pie_fc_part_next [[function_constant(9)]];
+constant ulong pie_fc_part_1 [[function_constant(9)]];
+constant ulong pie_fc_part_2 [[function_constant(10)]];
+constant ulong pie_fc_part_3 [[function_constant(11)]];
 constant bool pie_pool_split =
     is_function_constant_defined(pie_fc_pool_split) && pie_fc_pool_split;
 
@@ -70,6 +81,14 @@ inline ulong pie_page_in_part(uint page, ulong stride, ulong unit) {
              : ulong(local) * stride;
 }
 
+// The GPU address of buffer `part` (past the first) of a split pool.
+inline ulong pie_part_address(uint part) {
+  if (pie_fc_part_table == 0ul || part < 4u) {
+    return part == 1u ? pie_fc_part_1 : part == 2u ? pie_fc_part_2 : pie_fc_part_3;
+  }
+  return reinterpret_cast<const device ulong*>(pie_fc_part_table)[part];
+}
+
 // The plane `plane` (bound in the first buffer) where page `page`'s buffer
 // holds it: `plane` itself for the first buffer, else the same place in the
 // page's buffer, reached from that buffer's own address.
@@ -82,9 +101,8 @@ inline P pie_page_plane(P plane, uint page) {
   if (part == 0u) {
     return plane;
   }
-  const ulong at = part == 1u ? pie_fc_part_next
-                              : reinterpret_cast<const device ulong*>(pie_fc_part_table)[part];
-  return reinterpret_cast<P>(at + (reinterpret_cast<ulong>(plane) - pie_fc_part_base));
+  return reinterpret_cast<P>(pie_part_address(part) +
+                             (reinterpret_cast<ulong>(plane) - pie_fc_part_base));
 }
 
 // Where page `page` starts: `plane` a plane bound in the first buffer,
@@ -154,3 +172,4 @@ inline bool pie_mask_admits(const device uchar* plane, uint stride, uint origin,
   const uint column = kp - origin;
   return column < stride && plane[ulong(row) * ulong(stride) + column] != 0;
 }
+#endif

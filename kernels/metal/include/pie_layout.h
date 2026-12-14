@@ -72,7 +72,9 @@ struct PieSeqKvMeta {
 #define PIE_METAL_FC_SLOT_SPLIT   6u
 #define PIE_METAL_FC_SLOT_SHIFT   7u
 #define PIE_METAL_FC_CHUNK_BYTES  8u
-#define PIE_METAL_FC_PART_NEXT    9u
+#define PIE_METAL_FC_PART_1       9u
+#define PIE_METAL_FC_PART_2       10u
+#define PIE_METAL_FC_PART_3       11u
 
 /* Metal q8 KV page quantization group size. */
 #define PIE_METAL_KV_Q8_GROUP     32u

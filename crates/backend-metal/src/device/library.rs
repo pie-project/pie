@@ -71,14 +71,23 @@ pub struct Pipelines {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolParts {
     /// The device address of the table of every buffer's GPU address
-    /// (`pie_fc_part_table`), read for a buffer past the second.
+    /// (`pie_fc_part_table`) where the pool spans more than
+    /// [`PoolParts::NAMED`] buffers; 0 for fewer, which compiles the
+    /// table's read away.
     pub table: u64,
     /// The bits of a page id under its buffer (`pie_fc_part_shift`).
     pub shift: u32,
     /// The first buffer's GPU address (`pie_fc_part_base`).
     pub first: u64,
-    /// The second buffer's GPU address (`pie_fc_part_next`).
-    pub second: u64,
+    /// The GPU addresses of buffers 1 to 3 (`pie_fc_part_1` ..
+    /// `pie_fc_part_3`), 0 past the pool's last.
+    pub next: [u64; 3],
+}
+
+impl PoolParts {
+    /// The buffers a kernel reaches through constants alone; a pool of
+    /// more reads the rest's addresses from the table.
+    pub const NAMED: usize = 4;
 }
 
 // SAFETY: `MTLLibrary` and `MTLComputePipelineState` are documented
@@ -230,23 +239,29 @@ impl Pipelines {
         // The pool's buffers (`kv_page.h`): split where there is more than
         // one, a page id's buffer in the bits over the part shift, a page in
         // a buffer past the first reached through that buffer's address.
-        let (split, table, part_shift, first, second) = match self.pool.get() {
-            Some(parts) => (true, parts.table, parts.shift, parts.first, parts.second),
-            None => (false, 0u64, 31u32, 0u64, 0u64),
+        let (split, table, part_shift, first, next) = match self.pool.get() {
+            Some(parts) => (true, parts.table, parts.shift, parts.first, parts.next),
+            None => (false, 0u64, 31u32, 0u64, [0u64; 3]),
         };
-        // SAFETY: a bool at index 2, a uint at 3 and ulongs at 4, 5 and 9,
-        // each read from a live value of its type.
+        // SAFETY: a bool at index 2, a uint at 3 and ulongs at 4, 5 and 9
+        // to 11, each read from a live value of its type.
         unsafe {
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&first).cast(),
                 objc2_metal::MTLDataType::ULong,
                 crate::layout_abi::PIE_METAL_FC_PART_BASE as usize,
             );
-            constants.setConstantValue_type_atIndex(
-                std::ptr::NonNull::from(&second).cast(),
-                objc2_metal::MTLDataType::ULong,
-                crate::layout_abi::PIE_METAL_FC_PART_NEXT as usize,
-            );
+            for (address, index) in next.iter().zip([
+                crate::layout_abi::PIE_METAL_FC_PART_1,
+                crate::layout_abi::PIE_METAL_FC_PART_2,
+                crate::layout_abi::PIE_METAL_FC_PART_3,
+            ]) {
+                constants.setConstantValue_type_atIndex(
+                    std::ptr::NonNull::from(address).cast(),
+                    objc2_metal::MTLDataType::ULong,
+                    index as usize,
+                );
+            }
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&split).cast(),
                 objc2_metal::MTLDataType::Bool,
