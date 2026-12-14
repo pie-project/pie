@@ -7,7 +7,10 @@
 //!   ([`poem::star::same_lanes`]);
 //! - the whole graphs, unpinned, are the same ([`poem_ir::canon::difference`]);
 //! - a checkpoint reads into the same import contract, the first field that
-//!   differs named by its path.
+//!   differs named by its path, and its load plans over the checkpoint.
+//!
+//! The knobs are the deployment's, each weight's activations' quantization
+//! stated by its group (`act`), as a program is given it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -53,6 +56,41 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
         parts: Some(parts),
         act: BTreeMap::new(),
     })
+}
+
+/// `knobs` stating each weight's activations' quantization by its group, as
+/// a program is given it, where the older deployment stated it weight by
+/// weight: every weight of a group alike, and none outside a group.
+pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut by_group: BTreeMap<String, (String, Option<poem_ir::ActQuant>)> = BTreeMap::new();
+    for (name, precision) in &mut knobs.precisions {
+        let act = precision.act.take();
+        let Some(group) = groups.get(name) else {
+            if let Some(act) = act {
+                return Err(format!(
+                    "`{name}` quantizes its activations ({act:?}), and is in no group"
+                ));
+            }
+            continue;
+        };
+        match by_group.get(group) {
+            Some((first, was)) if *was != act => {
+                return Err(format!(
+                    "the group `{group}` quantizes `{first}`'s activations as {was:?} and \
+                     `{name}`'s as {act:?}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                by_group.insert(group.clone(), (name.clone(), act));
+            }
+        }
+    }
+    knobs.act = by_group
+        .into_iter()
+        .filter_map(|(group, (_, act))| act.map(|act| (group, act)))
+        .collect();
+    Ok(())
 }
 
 /// Whether the program `entry` (a path under [`models`]) serves what the
@@ -107,6 +145,8 @@ pub fn gate_with(
             .get_or_insert_with(Default::default)
             .insert("self".to_string());
     }
+    acts_by_group(&mut knobs, program.groups())
+        .map_err(|why| format!("`{entry}` against `{deployment}`: {why}"))?;
     knob(&mut knobs);
     let media = media_difference(d, &program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
@@ -144,6 +184,13 @@ pub fn gate_with(
             "`{entry}` reads the checkpoint otherwise than `{deployment}`: {how}"
         ));
     }
+    // Its reads typed over the checkpoint, as a load's or an import's plan
+    // types them: a plane read at extents its bytes do not hold (an unpack,
+    // a scale) fails here.
+    let held = checkpoint::file::zt::describe(src)
+        .map_err(|e| format!("the checkpoint is not described: {e}"))?;
+    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
+        .map_err(|e| format!("`{entry}` does not plan its load of the checkpoint: {e:#}"))?;
     Ok(Alike {
         lanes,
         contract: true,
@@ -339,6 +386,9 @@ pub struct Qwen35 {
     /// Whether its checkpoint holds an EAGLE head (`aux.`), as a head
     /// shipped apart is merged in.
     pub eagle: bool,
+    /// Its routed experts' count and its shared expert's width, where its
+    /// MLPs are routed (each expert `inter` wide).
+    pub routed: Option<(u64, u64)>,
 }
 
 /// How a checkpoint spells a Qwen 3.5 model's tensors.
@@ -350,10 +400,16 @@ pub enum Layout {
     /// embedding channels last and each depthwise convolution `[channels,
     /// kernel, 1]`.
     Mlx,
+    /// Transformers' names as NVIDIA ModelOpt quantizes a release: each
+    /// expert and the shared expert NVFP4 (`.weight` e2m1 pairs,
+    /// `.weight_scale` e4m3 per 16, scalar `.weight_scale_2` and
+    /// `.input_scale`), each attention and recurrence projection FP8 (e4m3
+    /// under one `.weight_scale`), the rest bf16.
+    ModelOpt,
 }
 
 /// A tensor of a fixture checkpoint: its name, shape and dtype.
-type Held = (String, Vec<u64>, &'static str);
+pub type Held = (String, Vec<u64>, &'static str);
 
 /// A Hugging Face Qwen 3.5 checkpoint of dimensions `c`, its tensors spelled
 /// as Transformers spells them (`scripts/tiny_qwen35.py`; the tower as
@@ -366,7 +422,19 @@ pub fn qwen35_hf(dir: &Path, c: &Qwen35) -> ztensor::Source {
 /// A Qwen 3.5 checkpoint of dimensions `c` laid out as `layout` spells it,
 /// its values zero.
 pub fn qwen35_checkpoint(dir: &Path, c: &Qwen35, layout: Layout) -> ztensor::Source {
+    qwen35_checkpoint_with(dir, c, layout, |_| {})
+}
+
+/// [`qwen35_checkpoint`], its tensors' names, shapes and dtypes edited by
+/// `edit` before it is written.
+pub fn qwen35_checkpoint_with(
+    dir: &Path,
+    c: &Qwen35,
+    layout: Layout,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
     let mlx = layout == Layout::Mlx;
+    let modelopt = layout == Layout::ModelOpt;
     let p = if mlx {
         "language_model.model."
     } else {
@@ -431,9 +499,42 @@ pub fn qwen35_checkpoint(dir: &Path, c: &Qwen35, layout: Layout) -> ztensor::Sou
                 vec![c.hidden, c.v_heads * c.v_dim],
             );
         }
-        put(n("mlp.gate_proj.weight"), vec![c.inter, c.hidden]);
-        put(n("mlp.up_proj.weight"), vec![c.inter, c.hidden]);
-        put(n("mlp.down_proj.weight"), vec![c.hidden, c.inter]);
+        match c.routed {
+            None => {
+                put(n("mlp.gate_proj.weight"), vec![c.inter, c.hidden]);
+                put(n("mlp.up_proj.weight"), vec![c.inter, c.hidden]);
+                put(n("mlp.down_proj.weight"), vec![c.hidden, c.inter]);
+            }
+            Some((experts, shared)) => {
+                put(n("mlp.gate.weight"), vec![experts, c.hidden]);
+                if mlx {
+                    let e = |leg: &str| n(&format!("mlp.switch_mlp.{leg}.weight"));
+                    put(e("gate_proj"), vec![experts, c.inter, c.hidden]);
+                    put(e("up_proj"), vec![experts, c.inter, c.hidden]);
+                    put(e("down_proj"), vec![experts, c.hidden, c.inter]);
+                } else if modelopt {
+                    // Expert by expert, as ModelOpt exports them.
+                    for i in 0..experts {
+                        let e = |leg: &str| n(&format!("mlp.experts.{i}.{leg}.weight"));
+                        put(e("gate_proj"), vec![c.inter, c.hidden]);
+                        put(e("up_proj"), vec![c.inter, c.hidden]);
+                        put(e("down_proj"), vec![c.hidden, c.inter]);
+                    }
+                } else {
+                    // Transformers' fused banks.
+                    put(
+                        n("mlp.experts.gate_up_proj"),
+                        vec![experts, 2 * c.inter, c.hidden],
+                    );
+                    put(n("mlp.experts.down_proj"), vec![experts, c.hidden, c.inter]);
+                }
+                let e = |leg: &str| n(&format!("mlp.shared_expert.{leg}.weight"));
+                put(e("gate_proj"), vec![shared, c.hidden]);
+                put(e("up_proj"), vec![shared, c.hidden]);
+                put(e("down_proj"), vec![c.hidden, shared]);
+                put(n("mlp.shared_expert_gate.weight"), vec![1, c.hidden]);
+            }
+        }
     }
     if let Some((depth, th, ti)) = c.vision {
         // 16-pixel patches two frames deep, a 48-square position grid, 2x2 merges.
@@ -515,7 +616,57 @@ pub fn qwen35_checkpoint(dir: &Path, c: &Qwen35, layout: Layout) -> ztensor::Sou
         put(l("mlp.down_proj.weight"), vec![c.hidden, c.inter]);
     }
     tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, "F32")));
+    if modelopt {
+        tensors = modelopt_quantized(tensors);
+    }
+    edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
+}
+
+/// `tensors` as NVIDIA ModelOpt's NVFP4 recipe stores them: each expert, the
+/// shared expert and the head NVFP4 (`.weight` e2m1 pairs, `.weight_scale`
+/// e4m3 a 16, scalar `.weight_scale_2` and `.input_scale`); each attention
+/// and recurrence projection FP8 (e4m3 under a scalar `.weight_scale`, and
+/// `.input_scale`); the rest as they were.
+fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
+    const NVFP4: [&str; 4] = [
+        ".gate_proj.weight",
+        ".up_proj.weight",
+        ".down_proj.weight",
+        "lm_head.weight",
+    ];
+    const FP8: [&str; 7] = [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "linear_attn.in_proj_qkv.weight",
+        "linear_attn.in_proj_z.weight",
+        "linear_attn.out_proj.weight",
+    ];
+    let mut out = Vec::new();
+    for (name, shape, dtype) in tensors {
+        let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
+        let routed = name.contains(".mlp.experts.") || name.contains(".mlp.shared_expert.");
+        if (routed || name == "lm_head.weight") && NVFP4.iter().any(|t| name.ends_with(t)) {
+            let (rows, cols) = (shape[0], shape[1]);
+            out.push((name, vec![rows, cols / 2], "U8"));
+            out.push((
+                format!("{stem}.weight_scale"),
+                vec![rows, cols / 16],
+                "F8_E4M3",
+            ));
+            out.push((format!("{stem}.weight_scale_2"), vec![], "F32"));
+            out.push((format!("{stem}.input_scale"), vec![], "F32"));
+        } else if FP8.iter().any(|t| name.ends_with(t)) {
+            out.push((name, shape, "F8_E4M3"));
+            out.push((format!("{stem}.weight_scale"), vec![], "F32"));
+            out.push((format!("{stem}.input_scale"), vec![], "F32"));
+        } else {
+            out.push((name, shape, dtype));
+        }
+    }
+    out
 }
 
 /// A safetensors file of `tensors`, each zero: its header written and its
@@ -525,7 +676,11 @@ fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
     let mut header = serde_json::Map::new();
     let mut at = 0u64;
     for (name, shape, dtype) in &tensors {
-        let width = if *dtype == "F32" { 4 } else { 2 };
+        let width = match *dtype {
+            "F32" => 4,
+            "U8" | "F8_E4M3" => 1,
+            _ => 2,
+        };
         let end = at + shape.iter().product::<u64>() * width;
         header.insert(
             name.clone(),
