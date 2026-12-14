@@ -14,6 +14,7 @@ pub mod depth_anything2;
 pub mod dino2;
 pub mod dino3;
 pub mod siglip2;
+pub mod timesfm2;
 pub mod vggt;
 pub mod vit;
 pub mod vjepa2;
