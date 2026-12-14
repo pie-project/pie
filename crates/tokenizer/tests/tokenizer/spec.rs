@@ -1076,3 +1076,13 @@ fn a_character_map_is_one_candidate_of_a_file_and_a_key() {
     let tok = Tokenizer::from_spec_char_map(&char_spec(None), &path, "vocab").unwrap();
     assert_eq!(tok.encode("a;"), vec![2, 1]);
 }
+
+#[test]
+fn a_gguf_json_candidate_names_a_metadata_key() {
+    assert_eq!(
+        Candidate::parse("gguf-json:arch.tokenizer.json").unwrap(),
+        Candidate::GgufJson("arch.tokenizer.json")
+    );
+    assert_eq!(tokenizer::GGUF_JSON, "gguf-json:");
+    refusal(Candidate::parse("gguf-json:"));
+}

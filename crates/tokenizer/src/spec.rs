@@ -167,6 +167,10 @@ pub enum Source<'a> {
 /// it.
 pub const GGUF_METADATA: &str = "gguf:tokenizer.ggml";
 
+/// The prefix of a candidate that names a GGUF metadata key holding a
+/// Hugging Face `tokenizer.json` as a string: `gguf-json:<key>`.
+pub const GGUF_JSON: &str = "gguf-json:";
+
 /// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
 /// order: the first that exists is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +181,11 @@ pub enum Candidate<'a> {
     /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
     /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
     GgufMetadata,
+    /// A `tokenizer.json` held as a string under a key of the checkpoint's
+    /// GGUF metadata, spelled `gguf-json:<key>` ([`GGUF_JSON`]). It exists
+    /// when the checkpoint is a GGUF whose metadata holds the key; it is
+    /// read as a `tokenizer.json` file is.
+    GgufJson(&'a str),
     /// Two files read together, spelled `<vocab>+<merges>`
     /// (`vocab.json+merges.txt`): a BPE vocabulary and its merges
     /// ([`Source::VocabMerges`]), each relative to the checkpoint's
@@ -195,6 +204,13 @@ impl<'a> Candidate<'a> {
     pub fn parse(text: &'a str) -> Result<Self> {
         if text == GGUF_METADATA {
             return Ok(Self::GgufMetadata);
+        }
+        if let Some(key) = text.strip_prefix(GGUF_JSON) {
+            ensure!(
+                !key.is_empty(),
+                "the tokenizer candidate {text:?} names no GGUF metadata key"
+            );
+            return Ok(Self::GgufJson(key));
         }
         ensure!(
             !text.starts_with("gguf:"),
