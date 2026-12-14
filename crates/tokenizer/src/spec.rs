@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::loader::{gguf, huggingface, tiktoken};
+use crate::loader::{gguf, huggingface, tiktoken, vocab_list, vocab_merges};
 use crate::{BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
 
 /// What a model states about one of its tokenizers.
@@ -122,6 +122,14 @@ pub enum Source<'a> {
     },
     /// The tokenizer tables of a GGUF file.
     Gguf(gguf::Tables<'a>),
+    /// A vocabulary list (`vocab.txt`): one token a line, its id the line's
+    /// number. It states no pipeline; the spec's kind supplies one.
+    VocabList(&'a [u8]),
+    /// A BPE vocabulary and its merges as two files, GPT-2's slow-tokenizer
+    /// pair: `vocab` a JSON map of byte-level token to id, `merges` one
+    /// `left right` merge a line. It states no pipeline; the spec's kind
+    /// supplies one.
+    VocabMerges { vocab: &'a [u8], merges: &'a [u8] },
 }
 
 /// The candidate that names a GGUF checkpoint's own tokenizer tables: the
@@ -139,6 +147,11 @@ pub enum Candidate<'a> {
     /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
     /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
     GgufMetadata,
+    /// Two files read together, spelled `<vocab>+<merges>`
+    /// (`vocab.json+merges.txt`): a BPE vocabulary and its merges
+    /// ([`Source::VocabMerges`]), each relative to the checkpoint's
+    /// directory. It exists when both do.
+    VocabMerges { vocab: &'a str, merges: &'a str },
 }
 
 impl<'a> Candidate<'a> {
@@ -153,16 +166,36 @@ impl<'a> Candidate<'a> {
             "the tokenizer candidate {text:?} names GGUF metadata other than \
              {GGUF_METADATA:?}, the only GGUF tables a tokenizer is read from"
         );
-        ensure!(!text.is_empty(), "a tokenizer candidate names no file");
-        let path = Path::new(text);
+        if let Some((vocab, merges)) = text.split_once('+') {
+            ensure!(
+                !merges.contains('+'),
+                "the tokenizer candidate {text:?} names more than two files; \
+                 `<vocab>+<merges>` names a vocabulary and its merges"
+            );
+            return Ok(Self::VocabMerges {
+                vocab: Self::relative(vocab, text)?,
+                merges: Self::relative(merges, text)?,
+            });
+        }
+        Ok(Self::File(Self::relative(text, text)?))
+    }
+
+    /// `path`, one file `text` names, checked to lie inside the checkpoint's
+    /// directory.
+    fn relative(path: &'a str, text: &str) -> Result<&'a str> {
         ensure!(
-            path.is_relative()
-                && !path
+            !path.is_empty(),
+            "the tokenizer candidate {text:?} names no file"
+        );
+        let p = Path::new(path);
+        ensure!(
+            p.is_relative()
+                && !p
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir)),
             "the tokenizer candidate {text:?} is not a path inside the checkpoint's directory"
         );
-        Ok(Self::File(text))
+        Ok(path)
     }
 }
 
@@ -215,6 +248,71 @@ impl Kind {
                 BpeMode::Merge
             },
             end_of_word_suffix: None,
+        })
+    }
+
+    /// The pipeline a vocabulary list, which states none, is read with:
+    /// characters looked up one by one (a list states no merges), after the
+    /// split the spec states, if any.
+    pub(crate) fn char_level_pipeline(&self, source: &str) -> Result<Pipeline> {
+        let Self::CharBpe { split, unk_id } = self else {
+            bail!(
+                "a {source} is read character by character, and the spec states a `{}` tokenizer",
+                self.name()
+            );
+        };
+        let splitters = match split {
+            None => Vec::new(),
+            Some(split) => vec![Splitter {
+                regex: fancy_regex::Regex::new(split)
+                    .with_context(|| format!("compiling the spec's split regex {split:?}"))?,
+                keep_gaps: false,
+            }],
+        };
+        Ok(Pipeline::CharBpe {
+            join_with_space: !splitters.is_empty(),
+            splitters,
+            unk_token_id: *unk_id,
+        })
+    }
+
+    /// The pipeline a vocabulary and merges pair, which states none, is read
+    /// with: the spec's byte-level BPE, its split regex required. GPT-2's
+    /// and CLIP's own readers keep each match of the split and drop the
+    /// text between (`re.findall`), so the gaps are dropped here too.
+    pub(crate) fn pair_pipeline(&self, source: &str) -> Result<Pipeline> {
+        let Self::ByteBpe {
+            split,
+            prefer_whole_token,
+            nfc,
+            collapse_whitespace,
+            lowercase,
+            end_of_word,
+        } = self
+        else {
+            bail!(
+                "a {source} holds a byte-level BPE vocabulary, and the spec states a `{}` tokenizer",
+                self.name()
+            );
+        };
+        let split = split.as_deref().with_context(|| {
+            format!("a {source} does not state its split regex, so the spec must")
+        })?;
+        Ok(Pipeline::ByteLevelRegex {
+            nfc: *nfc,
+            collapse_whitespace: *collapse_whitespace,
+            lowercase: *lowercase,
+            splitters: vec![Splitter {
+                regex: fancy_regex::Regex::new(split)
+                    .with_context(|| format!("compiling the spec's split regex {split:?}"))?,
+                keep_gaps: false,
+            }],
+            bpe_mode: if *prefer_whole_token {
+                BpeMode::PreferWholeToken
+            } else {
+                BpeMode::Merge
+            },
+            end_of_word_suffix: end_of_word.clone(),
         })
     }
 
@@ -411,6 +509,14 @@ impl Tokenizer {
                 tiktoken::from_spec(spec, ranks, config)?
             }
             Source::Gguf(tables) => gguf::from_spec(spec, &tables)?,
+            Source::VocabList(bytes) => {
+                let text = std::str::from_utf8(bytes).context("a vocabulary list is text")?;
+                vocab_list::from_spec(spec, text)?
+            }
+            Source::VocabMerges { vocab, merges } => {
+                let merges = std::str::from_utf8(merges).context("a merges list is text")?;
+                vocab_merges::from_spec(spec, vocab, merges)?
+            }
         };
         spec.verify(&tokenizer)?;
         Ok(tokenizer)
@@ -438,10 +544,29 @@ impl Tokenizer {
                     config: config.as_deref(),
                 },
             )
+        } else if vocab_list::is_vocab_list_path(path) {
+            Self::from_spec(spec, Source::VocabList(&bytes))
         } else {
             Self::from_spec(spec, Source::HfJson(&bytes))
         };
         tokenizer.with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// [`Tokenizer::from_spec`] over a vocabulary and merges pair
+    /// ([`Source::VocabMerges`]) read from `vocab` and `merges`.
+    pub fn from_spec_pair(spec: &TokenizerSpec, vocab: &Path, merges: &Path) -> Result<Self> {
+        let read = |path: &Path| {
+            std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+        };
+        let (vocab_bytes, merges_bytes) = (read(vocab)?, read(merges)?);
+        Self::from_spec(
+            spec,
+            Source::VocabMerges {
+                vocab: &vocab_bytes,
+                merges: &merges_bytes,
+            },
+        )
+        .with_context(|| format!("reading {} and {}", vocab.display(), merges.display()))
     }
 }
 
