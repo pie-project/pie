@@ -1,0 +1,46 @@
+# Qwen 3.5 9B: its vision tower, its MTP head, and z-lab's DFlash block
+# drafter (Qwen3.5-9B-DFlash, merged in under `aux.`), drafting one at most.
+
+load("./lib/qwen35.poem", "qwen35")
+
+D9B = struct(
+    vocab = 248320,
+    hidden = 4096,
+    layers = 32,
+    attn_every = 4,
+    q_heads = 16,
+    kv_heads = 4,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    k_heads = 16,
+    v_heads = 32,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    norm_eps = 1e-6,
+    tied = False,
+    inter = 12288,
+    vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+    drafters = ["mtp"],
+    dflash = struct(
+        name = "dflash",
+        config = struct(
+            taps = [1, 5, 9, 13, 17, 21, 25, 29],
+            windows = [4096, 4096, 4096, 4096, 4096, None],
+            q_heads = 32,
+            kv_heads = 8,
+            head_dim = 128,
+            inter = 12288,
+            theta = 10000000.0,
+            block = 16,
+            mask_token = 248077,
+            proposals_from = 1,
+            conv = None,
+            readout = None,
+            bidirectional = False,
+        ),
+    ),
+)
+
+MODEL = qwen35(D9B)

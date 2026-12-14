@@ -27,6 +27,7 @@ const QWEN35_TINY: Qwen35 = Qwen35 {
     mtp: false,
     eagle: false,
     routed: None,
+    dflash: None,
 };
 
 #[test]
@@ -108,6 +109,7 @@ const QWEN35_D0P8B: Qwen35 = Qwen35 {
     mtp: false,
     eagle: false,
     routed: None,
+    dflash: None,
 };
 
 #[test]

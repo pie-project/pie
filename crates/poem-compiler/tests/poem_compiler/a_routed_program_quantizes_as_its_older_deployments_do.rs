@@ -29,6 +29,7 @@ const A3B_MINI: Qwen35 = Qwen35 {
     mtp: false,
     eagle: false,
     routed: Some((16, 512)),
+    dflash: None,
 };
 
 /// ModelOpt's mix: experts NVFP4 (against NVFP4 activations, or not),

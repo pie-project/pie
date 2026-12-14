@@ -9,9 +9,10 @@
 # gated-delta recurrences between, each followed by a dense MLP or, where
 # `c.routed`, routed experts beside a shared one), self-drafting where a
 # dense one ends in an attention, the vision tower (the part `vision`, where
-# `c.vision` states one), and the MTP or EAGLE draft head (the parts `mtp`
-# and `eagle`, served one at most, where `c.drafters` names them), read from
-# Hugging Face, MLX or ModelOpt safetensors. A deployment quantizes the
+# `c.vision` states one), the MTP or EAGLE draft head (the parts `mtp` and
+# `eagle`, where `c.drafters` names them) and a DFlash-family block drafter
+# (the part `c.dflash.name`, where `c.dflash` states one), drafters served
+# one at most, read from Hugging Face, MLX or ModelOpt safetensors. A deployment quantizes the
 # activations of the groups `proj` (the attentions' and recurrences'
 # projections) and `experts` (the routed banks) by its `act` knob.
 
@@ -373,6 +374,176 @@ def at(x, path):
         x = getattr(x, step, None)
     return x
 
+def dyn_conv(hidden, conv):
+    """Dynamic two-sided block convolution of DFlash2's sublayers."""
+    s = struct(
+        base = weight([2 * conv.taps, hidden]),
+        proj = linear(hidden, 2 * conv.taps * (hidden // conv.group)),
+    )
+
+    def forward(s, x, coeff = None):
+        if coeff == None:
+            c_out = s.proj(x)
+            return ops.ssm.dyn_conv(x, c_out, s.base, 0, conv.taps, conv.group), c_out
+        return ops.ssm.dyn_conv(x, coeff, s.base, 1, conv.taps, conv.group)
+
+    return module(s, forward)
+
+def dflash_attention(hidden, d, norm_eps, kv, window):
+    """DFlash GQA with plus-one per-head q/k norms over paged `kv`."""
+    dq, dkv, hd = d.q_heads, d.kv_heads, d.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(hidden, dq * hd, group = "proj"),
+        k_proj = linear(hidden, dkv * hd, group = "proj"),
+        v_proj = linear(hidden, dkv * hd, group = "proj"),
+        o_proj = linear(dq * hd, hidden, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions, block_inputs = None):
+        if block_inputs == None:
+            k, v = s.k_proj(x), s.v_proj(x)
+            k = s.k_norm(k)
+            k = ops.elemwise.rope(k, positions, hd, d.theta, rotary.partial(hd))
+            ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+            return None
+
+        plan = ops.attn.plan(block_inputs, dq, dkv, hd, window)
+        q, k, v = s.q_proj(x), s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.partial(hd), k = k)
+        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        causal = window != None and not d.bidirectional
+        o = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, dkv, sm_scale, causal = causal)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def dflash_block(hidden, d, norm_eps, kv, window):
+    """One DFlash block: pre-norm GQA and SwiGLU, each under a dynamic
+    convolution where `d.conv` states one."""
+    s = struct(
+        mixer_norm = rmsnorm(hidden, eps = norm_eps, plus_one = True),
+        attn = dflash_attention(hidden, d, norm_eps, kv, window),
+        mlp_norm = rmsnorm(hidden, eps = norm_eps, plus_one = True),
+        mlp = swiglu(hidden, d.inter),
+        attn_conv = dyn_conv(hidden, d.conv) if d.conv != None else None,
+        mlp_conv = dyn_conv(hidden, d.conv) if d.conv != None else None,
+    )
+
+    def forward(s, h, inputs, block_inputs, positions):
+        x = s.mixer_norm(h)
+        attn_coeff = None
+        if s.attn_conv != None:
+            x, attn_coeff = s.attn_conv(x)
+        o = s.attn(x, inputs, positions, block_inputs = block_inputs)
+        if s.attn_conv != None:
+            o = s.attn_conv(o, attn_coeff)
+        h = residual_add(o, h)
+
+        x = s.mlp_norm(h)
+        mlp_coeff = None
+        if s.mlp_conv != None:
+            x, mlp_coeff = s.mlp_conv(x)
+        f = s.mlp(x)
+        if s.mlp_conv != None:
+            f = s.mlp_conv(f, mlp_coeff)
+        return residual_add(f, h)
+
+    return module(s, forward)
+
+def dflash_selector(hidden, vocab, readout):
+    """DFlash2's candidate selector, or DSpark's Markov bigram lattice."""
+    s = struct(
+        hidden_projection = linear(hidden, readout.rank) if readout.kind == "selector" else None,
+        pred = weight([vocab, readout.rank]),
+        succ = weight([vocab, readout.rank]),
+    )
+
+    def forward(s, dlogits, inputs, read, block_draft, proposals_from):
+        unary, cand = ops.sampling.top_k(dlogits, readout.top_k)
+        hb = read.on(block_draft)
+        hp = s.hidden_projection(hb) if s.hidden_projection != None else None
+        toks = ops.gather.rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
+        return ops.sampling.selector_walk(cand, unary, hp, toks, s.pred, s.succ, proposals_from)
+
+    return module(s, forward)
+
+def dflash_drafter(c, d):
+    """A DFlash-family block drafter: the trunk's residuals at `d.taps`,
+    fused, drafting a block of `d.block` rows."""
+    s = struct(
+        fc = [linear(c.hidden, c.hidden) for _ in range(len(d.taps))],
+        hidden_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        blocks = [
+            dflash_block(c.hidden, d, c.norm_eps, state([tokens, 2, d.kv_heads, d.head_dim]), win)
+            for win in d.windows
+        ],
+        norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        selector = dflash_selector(c.hidden, c.vocab, d.readout) if d.readout != None else None,
+    )
+
+    def forward(s, inputs, fused, h_block, block_draft):
+        h_ctx = s.hidden_norm(fused)
+        ctx_positions = inputs.positions().on(~block_draft)
+        for b in s.blocks:
+            b.attn(h_ctx, inputs, ctx_positions)
+
+        input_block = inputs.on(block_draft)
+        block_positions = inputs.positions().on(block_draft)
+        h = h_block
+        for b in s.blocks:
+            h = b(h, inputs, input_block, block_positions)
+        return s.norm(h)
+
+    return module(s, forward)
+
+def read_dflash(b, s, hidden):
+    """A DFlash head, shipped apart and merged in under `aux.`: its norms
+    stored as their multipliers, its fused `fc` one slice a tap."""
+    d = getattr(s, "dflash", None)
+    if d == None:
+        return
+    part = "dflash"
+    tensor = lambda w, name: read_tensor(b, w, name, part = part)
+    norm = lambda w, name: read_expr(b, w, name, lambda: src(name).bias(-1.0), part = part)
+    norm(d.hidden_norm.w, "aux.hidden_norm.weight")
+    for i, fc in enumerate(d.fc):
+        read_expr(b, fc, "aux.fc.weight", lambda: src("aux.fc.weight").slice(1, hidden * i, hidden), part = part)
+    for l, block in enumerate(d.blocks):
+        n = lambda leaf: "aux.layers.{}.{}".format(l, leaf)
+        a = block.attn
+        norm(block.mixer_norm.w, n("input_layernorm.weight"))
+        tensor(a.q_proj, n("self_attn.q_proj.weight"))
+        tensor(a.k_proj, n("self_attn.k_proj.weight"))
+        tensor(a.v_proj, n("self_attn.v_proj.weight"))
+        tensor(a.o_proj, n("self_attn.o_proj.weight"))
+        norm(a.q_norm.w, n("self_attn.q_norm.weight"))
+        norm(a.k_norm.w, n("self_attn.k_norm.weight"))
+        norm(block.mlp_norm.w, n("post_attention_layernorm.weight"))
+        for cv, which in [(block.attn_conv, "attention_conv"), (block.mlp_conv, "mlp_conv")]:
+            if cv != None:
+                base = n("{}.base_kernel".format(which))
+                read_expr(b, cv.base, base, lambda: flattened(base, cv.base.shape), part = part)
+                tensor(cv.proj, n("{}.kernel_projection.weight".format(which)))
+        tensor(block.mlp.gate, n("mlp.gate_proj.weight"))
+        tensor(block.mlp.up, n("mlp.up_proj.weight"))
+        tensor(block.mlp.down, n("mlp.down_proj.weight"))
+    norm(d.norm.w, "aux.norm.weight")
+    sel = d.selector
+    if sel == None:
+        return
+    if sel.hidden_projection != None:
+        tensor(sel.hidden_projection, "aux.candidate_selector.hidden_projection.weight")
+        tensor(sel.pred, "aux.candidate_selector.predecessor_codebook")
+        tensor(sel.succ, "aux.candidate_selector.successor_codebook")
+    else:
+        tensor(sel.pred, "aux.markov_head.markov_w1.weight")
+        tensor(sel.succ, "aux.markov_head.markov_w2.weight")
+
 def read_head(b, d, part, p, mtp, hidden):
     """A draft head read as the part `part` from the tensors under `p`:
     MTP's (`mtp`), with its pre-fc norms and final norm, or EAGLE's."""
@@ -413,11 +584,14 @@ def read_drafts(b, s, hidden):
     if not hasattr(s, "mtp"):
         return
     d = s.mtp
-    aux = has("aux.fc.weight") or has("aux.fc_embed.weight")
+    # A DFlash head merged in under `aux.` holds the names an EAGLE head
+    # does; its `hidden_norm` tells it apart.
+    dflash = has("aux.hidden_norm.weight")
+    aux = not dflash and (has("aux.fc.weight") or has("aux.fc_embed.weight"))
     probing = not b.reads_weights
     if probing or (d != None and d.pre_fc != None):
         read_head(b, d, "mtp", "aux" if aux else "mtp", True, hidden)
-    if probing or (d != None and d.pre_fc == None):
+    if (probing and not dflash) or (d != None and d.pre_fc == None):
         read_head(b, d, "eagle", "aux", False, hidden)
 
 def read_routed(b, f, n, is_mlx):
@@ -468,6 +642,7 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
     if tower != None and hasattr(s, "tower"):
         read_tower(b, s.tower, tower, is_mlx)
     read_drafts(b, s, s.final_norm.w.shape[0])
+    read_dflash(b, s, s.final_norm.w.shape[0])
 
 # A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
 NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
@@ -502,6 +677,9 @@ def qwen35(c, layers = None):
     ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1 and not routed(c)
     sees = getattr(c, "vision", None) != None
     drafters = [d for d in getattr(c, "drafters", []) if d in ["mtp", "eagle"]]
+    # The DFlash-family block drafter `c.dflash` states, if any: one a
+    # program, its weights under `dflash.`.
+    blocked = getattr(c, "dflash", None)
     fields = dict(
         embed = embed(c.vocab, c.hidden),
         head = None if c.tied else linear(c.hidden, c.vocab),
@@ -512,6 +690,8 @@ def qwen35(c, layers = None):
         fields["tower"] = vision_tower(c.vision, c.hidden)
     if drafters:
         fields["mtp"] = mtp_drafter(c, state([tokens, 2, c.kv_heads, c.head_dim]))
+    if blocked != None:
+        fields["dflash"] = dflash_drafter(c, blocked.config)
     # A dense model ending in an attention, drafting by itself, keeps the
     # rows a draft layer's keys and values would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None
@@ -520,18 +700,44 @@ def qwen35(c, layers = None):
 
     def forward(s, inputs):
         vision = getattr(s, "tower", None) != None
+        dr = getattr(s, "dflash", None)
+        if dr != None and vision:
+            fail("a block drafter drafts over text alone: serve `dflash` without `vision`")
+        block_draft = None
+        if dr != None:
+            switch("block_draft", ["off", "on"])
+            block_draft = fact.switch("block_draft", "on")
+        trunk_inputs = inputs.on(~block_draft) if dr != None else inputs
         towered = s.tower(inputs) if vision else None
         y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
-        for layer in s.layers:
-            y = layer(y, inputs, inputs, vision = vision)
+        h_block = None
+        if dr != None:
+            h_block = y.on(block_draft)
+            y = y.on(~block_draft)
+        fused = None
+        taps = blocked.config.taps if dr != None else []
+        for l, layer in enumerate(s.layers):
+            y = layer(y, inputs, trunk_inputs, vision = vision)
+            if l in taps:
+                tapped = dr.fc[taps.index(l)](y)
+                fused = tapped if fused == None else residual_add(tapped, fused)
         x = s.final_norm(y)
         head = s.embed if s.head == None else s.head
+        if dr != None:
+            x = merge([dr(inputs, fused, h_block, block_draft), x])
         x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, head)
-        if getattr(s, "mtp", None) != None:
+        if dr != None:
+            d = blocked.config
+            block_drafter(logits, rows = d.block, mask_token = d.mask_token, proposals_from = d.proposals_from)
+            dlogits = logits.on(block_draft)
+            output("mtp.logits", dlogits)
+            picks = dr.selector(dlogits, inputs, x, block_draft, d.proposals_from) if dr.selector != None else ops.sampling.argmax([dlogits])
+            output("mtp.drafts", picks)
+        elif getattr(s, "mtp", None) != None:
             s.mtp(inputs, x, logits, s.embed, head)
         elif s.draft_kv != None:
             proposal = logits.on(fact.drafts)
@@ -555,6 +761,9 @@ def qwen35(c, layers = None):
         parts["mtp"] = "mtp"
     if "eagle" in drafters:
         parts["eagle"] = part("mtp", without = ["pre_fc", "norm"])
+    if blocked != None:
+        drafters.append(blocked.name)
+        parts[blocked.name] = "dflash"
     return model(
         s,
         forward,

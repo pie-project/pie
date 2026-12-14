@@ -401,6 +401,20 @@ pub struct Qwen35 {
     /// Its routed experts' count and its shared expert's width, where its
     /// MLPs are routed (each expert `inter` wide).
     pub routed: Option<(u64, u64)>,
+    /// The DFlash head its checkpoint holds under `aux.`, if any.
+    pub dflash: Option<Dflash>,
+}
+
+/// A DFlash head's dimensions: the trunk layers it taps, its blocks, and
+/// each block's attention and MLP.
+#[derive(Clone, Copy, Debug)]
+pub struct Dflash {
+    pub taps: u64,
+    pub blocks: u64,
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub inter: u64,
 }
 
 /// How a checkpoint spells a Qwen 3.5 model's tensors.
@@ -626,6 +640,39 @@ pub fn qwen35_checkpoint_with(
         put(l("mlp.gate_proj.weight"), vec![c.inter, c.hidden]);
         put(l("mlp.up_proj.weight"), vec![c.inter, c.hidden]);
         put(l("mlp.down_proj.weight"), vec![c.hidden, c.inter]);
+    }
+    if let Some(d) = c.dflash {
+        // As z-lab ships it, merged in: one fused `fc` over the taps.
+        let h = c.hidden;
+        put("aux.hidden_norm.weight".to_string(), vec![h]);
+        put("aux.fc.weight".to_string(), vec![h, d.taps * h]);
+        put("aux.norm.weight".to_string(), vec![h]);
+        for l in 0..d.blocks {
+            let n = |leaf: &str| format!("aux.layers.{l}.{leaf}");
+            put(n("input_layernorm.weight"), vec![h]);
+            put(
+                n("self_attn.q_proj.weight"),
+                vec![d.q_heads * d.head_dim, h],
+            );
+            put(
+                n("self_attn.k_proj.weight"),
+                vec![d.kv_heads * d.head_dim, h],
+            );
+            put(
+                n("self_attn.v_proj.weight"),
+                vec![d.kv_heads * d.head_dim, h],
+            );
+            put(
+                n("self_attn.o_proj.weight"),
+                vec![h, d.q_heads * d.head_dim],
+            );
+            put(n("self_attn.q_norm.weight"), vec![d.head_dim]);
+            put(n("self_attn.k_norm.weight"), vec![d.head_dim]);
+            put(n("post_attention_layernorm.weight"), vec![h]);
+            put(n("mlp.gate_proj.weight"), vec![d.inter, h]);
+            put(n("mlp.up_proj.weight"), vec![d.inter, h]);
+            put(n("mlp.down_proj.weight"), vec![h, d.inter]);
+        }
     }
     tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, "F32")));
     if modelopt {
