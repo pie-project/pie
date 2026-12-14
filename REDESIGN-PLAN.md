@@ -171,3 +171,7 @@ Pre-existing failure on main, not caused by the redesign:
     samplers) is plain leaf code in `crates/inferlet`.
   - Stages: A (OpenAI chat/completions basics), B (tool_choice and structured output),
     C (logprobs), D (Anthropic/Gemini), E (MTP, images, continuation).
+- **KV dtype default.** `config kv_dtype` overrides the model's declared `model(…, kv = dtype.X)`,
+  which overrides bf16. This reproduces today's default, which is each model's first schema's
+  kv: e4m3 for minimax-m25/m27 (and m25-mini) and nemotron3-super/ultra (and super-mini),
+  bf16 elsewhere.
