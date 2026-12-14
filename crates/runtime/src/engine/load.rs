@@ -322,8 +322,8 @@ pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
 }
 
 /// The first of `fits` (each deployment, in catalog order, and how it reads
-/// the checkpoint `metadata` describes) that lands on this platform; else
-/// why each does not.
+/// the checkpoint `metadata` describes) that lands on this platform and
+/// leaves the fewest of its tensors unread; else why each does not.
 fn first_fit(
     metadata: &Metadata,
     platform: Platform,
@@ -336,6 +336,7 @@ fn first_fit(
 ) -> std::result::Result<String, Vec<String>> {
     let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
     let mut misses: Vec<String> = Vec::new();
+    let mut best: Option<(usize, String)> = None;
     for (deployment, read) in fits {
         // Metal multiplies activations as they are: a deployment that quantizes them is CUDA's.
         if platform == Platform::Metal && deployment.deploy.weights.iter().any(|w| w.act.is_some())
@@ -354,11 +355,40 @@ fn first_fit(
             }
         };
         match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) => return Ok(deployment.name.clone()),
+            Ok(_) => {
+                let left = unread(metadata, &contract);
+                if left == 0 {
+                    return Ok(deployment.name.clone());
+                }
+                if best.as_ref().is_none_or(|(fewest, _)| left < *fewest) {
+                    best = Some((left, deployment.name.clone()));
+                }
+            }
             Err(why) => misses.push(format!("{}: {why}", deployment.name)),
         }
     }
-    Err(misses)
+    best.map(|(_, name)| name).ok_or(misses)
+}
+
+/// How many of the tensors `metadata` lists no plane of `contract` reads.
+///
+/// A deployment that fits a checkpoint while leaving some of its tensors
+/// unread is a weaker reading of it than one that reads them: a 12-layer
+/// encoder fits a 6-layer deployment of the same width (it reads layers
+/// 0..6 and drops the rest), and nothing but the count of what is left over
+/// tells the two apart when no configuration states the depth. Leftovers are
+/// not refused outright: releases carry tensors no deployment reads (a BERT
+/// pooler, a `position_ids` buffer, a vision tower a text deployment skips).
+fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
+    let read: std::collections::HashSet<&str> = contract
+        .tensors
+        .iter()
+        .flat_map(|tensor| tensor.expr.sources())
+        .collect();
+    metadata
+        .weights()
+        .filter(|tensor| !read.contains(tensor.name.as_str()))
+        .count()
 }
 
 pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
@@ -417,7 +447,11 @@ pub fn conversion_contract(
     // that re-quantizes some plane of it, or widens its codes to a float
     // plane, is taken only when none does (a quantized release at a grouping
     // no deployment ships as stored), the one re-coding the fewest first.
-    let mut requantizing = None;
+    // Among those alike, the one leaving the fewest of the checkpoint's
+    // tensors unread (`unread`) wins, the catalog's order breaking ties: a
+    // deployment that reads a prefix of the layers is not taken over one
+    // that reads them all.
+    let mut best: Option<((usize, usize), String, ModelContract)> = None;
     for deployment in cat.candidates_of(source, platform) {
         let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
@@ -430,21 +464,36 @@ pub fn conversion_contract(
             }
         };
         let requantized = requantized_planes(&contract) + widened_planes(source, &contract);
+        if best
+            .as_ref()
+            .is_some_and(|((fewest, _), _, _)| *fewest < requantized)
+        {
+            continue;
+        }
         if requantized > 0 {
-            if requantizing
-                .as_ref()
-                .is_some_and(|(fewest, _, _)| *fewest <= requantized)
-            {
-                continue;
-            }
             tracing::debug!(
                 deployment = %deployment.name,
                 "identify: reads it only by re-coding {requantized} quantized plane(s); kept as a fallback"
             );
         }
         match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) if requantized == 0 => return Some((deployment.name, contract)),
-            Ok(_) => requantizing = Some((requantized, deployment.name, contract)),
+            Ok(_) => {
+                let key = (requantized, unread(metadata, &contract));
+                if key == (0, 0) {
+                    return Some((deployment.name, contract));
+                }
+                if best.as_ref().is_none_or(|(fewest, _, _)| key < *fewest) {
+                    if key.1 > 0 {
+                        tracing::debug!(
+                            deployment = %deployment.name,
+                            "identify: leaves {} of the checkpoint's tensors unread; kept \
+                             unless another reads more of them",
+                            key.1
+                        );
+                    }
+                    best = Some((key, deployment.name, contract));
+                }
+            }
             Err(why) => {
                 tracing::debug!(
                     deployment = %deployment.name,
@@ -453,7 +502,7 @@ pub fn conversion_contract(
             }
         }
     }
-    requantizing.map(|(_, name, contract)| (name, contract))
+    best.map(|(_, name, contract)| (name, contract))
 }
 
 /// How many of `contract`'s float planes decode MLX affine codes the
@@ -712,6 +761,108 @@ mod tests {
             )
             .expect("write the stranger");
         writer.finish().expect("finish the checkpoint");
+    }
+
+    /// A sparse safetensors snapshot of a Hugging Face BertModel 384 wide
+    /// and `layers` deep (all-MiniLM-L6-v2's and bge-small-en-v1.5's
+    /// geometry), its pooler included and no config.json beside it: only
+    /// the header is written, the data a hole.
+    fn a_bert_snapshot(dir: &Path, layers: usize) {
+        let (hidden, inter) = (384u64, 1536u64);
+        let mut tensors: Vec<(String, Vec<u64>)> = vec![
+            (
+                "embeddings.word_embeddings.weight".into(),
+                vec![30522, hidden],
+            ),
+            (
+                "embeddings.position_embeddings.weight".into(),
+                vec![512, hidden],
+            ),
+            (
+                "embeddings.token_type_embeddings.weight".into(),
+                vec![2, hidden],
+            ),
+            ("embeddings.LayerNorm.weight".into(), vec![hidden]),
+            ("embeddings.LayerNorm.bias".into(), vec![hidden]),
+            ("pooler.dense.weight".into(), vec![hidden, hidden]),
+            ("pooler.dense.bias".into(), vec![hidden]),
+        ];
+        for l in 0..layers {
+            let n = |leaf: &str| format!("encoder.layer.{l}.{leaf}");
+            for proj in [
+                "attention.self.query",
+                "attention.self.key",
+                "attention.self.value",
+                "attention.output.dense",
+            ] {
+                tensors.push((n(&format!("{proj}.weight")), vec![hidden, hidden]));
+                tensors.push((n(&format!("{proj}.bias")), vec![hidden]));
+            }
+            tensors.extend([
+                (n("intermediate.dense.weight"), vec![inter, hidden]),
+                (n("intermediate.dense.bias"), vec![inter]),
+                (n("output.dense.weight"), vec![hidden, inter]),
+                (n("output.dense.bias"), vec![hidden]),
+            ]);
+            for norm in ["attention.output.LayerNorm", "output.LayerNorm"] {
+                tensors.push((n(&format!("{norm}.weight")), vec![hidden]));
+                tensors.push((n(&format!("{norm}.bias")), vec![hidden]));
+            }
+        }
+        let mut header = String::from("{");
+        let mut offset = 0u64;
+        for (index, (name, shape)) in tensors.iter().enumerate() {
+            let bytes = shape.iter().product::<u64>() * 4;
+            if index > 0 {
+                header.push(',');
+            }
+            let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
+                dims.join(","),
+                offset + bytes
+            ));
+            offset += bytes;
+        }
+        header.push('}');
+        std::fs::create_dir_all(dir).expect("create the snapshot directory");
+        let path = dir.join("model.safetensors");
+        let mut head = (header.len() as u64).to_le_bytes().to_vec();
+        head.extend_from_slice(header.as_bytes());
+        std::fs::write(&path, &head).expect("write the header");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len(head.len() as u64 + offset))
+            .expect("leave the data a hole");
+    }
+
+    #[test]
+    fn a_deeper_checkpoint_is_not_read_as_a_shallower_deployment_of_its_width() {
+        for (layers, expected) in [(12, "bge-small-en-v1.5"), (6, "all-minilm-l6-v2")] {
+            let dir = tempfile::tempdir().expect("a scratch directory");
+            a_bert_snapshot(dir.path(), layers);
+            let source = open_source(dir.path()).expect("open the snapshot");
+            let metadata = checkpoint_metadata(dir.path()).expect("read the snapshot");
+
+            let (name, contract) = conversion_contract(&source, &metadata, Platform::Cuda)
+                .expect("a BERT encoder of a shipped geometry is claimed");
+            assert!(
+                name.starts_with(expected),
+                "{layers} layers convert as `{name}`, not as {expected}"
+            );
+            assert_eq!(
+                unread(&metadata, &contract),
+                2,
+                "`{name}` leaves only the pooler unread"
+            );
+
+            let served = identify(dir.path(), Platform::Cuda).expect("and served as stored");
+            assert!(
+                served.starts_with(expected),
+                "{layers} layers serve as `{served}`, not as {expected}"
+            );
+        }
     }
 
     #[test]
