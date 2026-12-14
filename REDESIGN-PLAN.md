@@ -472,3 +472,12 @@ that behavior.
   - Requests larger than the deployment are refused as typed 400s.
   - Later item: voxel seats sized to the widest lane. Today seats are max_context, so a 2048²
     request is refused with a 400 naming the seat size.
+- **Phase 3 fan-out started (2026-12-14).** Twelve local agents, each on
+  `redesign/p3-<group>` off p3-base (51f43f0e6, which is the integration branch plus stack 4),
+  follow PHASE3-PLAYBOOK.md.
+  - Groups: llama, qwen, gemma, moe, gpt, misc-llm, text-enc, vision-enc, vlm, audio-in,
+    audio-out, diffusion.
+  - flux2 is left to W7 and qwen35 to W8.
+  - Contract changes (media.audio, the TTS output contract, diffusion components) come to the
+    coordinator as one consolidated proposal per group.
+  - Old files stay until the serving switch lands.
