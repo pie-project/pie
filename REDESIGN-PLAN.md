@@ -297,3 +297,14 @@ that behavior.
     Model: flux2-klein-4b.
   - deepseek: compared with compat on unlimited-ocr. Tool rendering is checked through
     prompt token ids, and tool parsing through goldens recorded from compat's `deepseek.rs`.
+- **deepseek has no GPU target here.**
+  - unlimited-ocr cannot serve. Its `.poem` vision tower does not match the checkpoint: it
+    reads `sam_proj`/`sam_out` linears, while the checkpoint holds the SAM
+    `patch_embed`/`neck`/`net_2`/`net_3`. It also declares `template("deepseek")`, but the
+    real template is a plain concat with no `<think>`. Both are pre-existing bugs, fixed on
+    this branch.
+  - Every other deepseek deployment is 284B or larger.
+  - The driver is checked by two goldens recorded from compat: rendered prompt tokens and
+    parsed output.
+  - Candidate for GPU e2e: DeepSeek-R1-Distill-Qwen-1.5B (qwen2 graph with the deepseek turn
+    protocol), being checked.
