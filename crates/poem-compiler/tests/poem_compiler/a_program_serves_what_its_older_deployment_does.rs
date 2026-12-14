@@ -3,7 +3,9 @@
 //! computes or reads otherwise is caught, by the lane or the tensor field
 //! that differs.
 
-use crate::equivalence::{Qwen35, Scratch, contract_difference, gate, qwen35_hf};
+use crate::equivalence::{
+    Qwen35, Scratch, added_tokens, contract_difference, gate, gate_with, qwen35_hf,
+};
 
 const QWEN35_TINY: Qwen35 = Qwen35 {
     vocab: 248_320,
@@ -20,14 +22,20 @@ const QWEN35_TINY: Qwen35 = Qwen35 {
     conv_kernel: 4,
     inter: 512,
     tied: true,
+    vision: None,
 };
 
 #[test]
 fn qwen35_tiny_serves_as_its_older_deployment_does() {
     let dir = Scratch::new("qwen35-tiny");
     let src = qwen35_hf(dir.path(), &QWEN35_TINY);
-    let alike = gate("qwen35-tiny-u4g64-kv-bf16", "qwen35_tiny.poem", Some(&src))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let alike = gate(
+        "qwen35-tiny-u4g64-kv-bf16",
+        "qwen35_tiny.poem",
+        Some(&src),
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     assert!(alike.contract);
     assert!(alike.lanes >= 1);
 }
@@ -35,7 +43,7 @@ fn qwen35_tiny_serves_as_its_older_deployment_does() {
 #[test]
 fn a_program_against_another_deployment_is_caught() {
     // The tiny program is no 0.8B: their graphs part at once.
-    let why = gate("qwen35-d0.8b-bf16-kv-bf16", "qwen35_tiny.poem", None).unwrap_err();
+    let why = gate("qwen35-d0.8b-bf16-kv-bf16", "qwen35_tiny.poem", None, None).unwrap_err();
     assert!(
         why.contains("qwen35_tiny.poem") && why.contains("differs"),
         "{why}"
@@ -75,4 +83,113 @@ fn a_contract_that_reads_otherwise_is_named_by_its_first_field() {
         how,
         "contract.tensors[head]: held by the older deployment only"
     );
+}
+
+const QWEN35_D0P8B: Qwen35 = Qwen35 {
+    vocab: 248_320,
+    hidden: 1024,
+    layers: 24,
+    attn_every: 4,
+    q_heads: 8,
+    kv_heads: 2,
+    head_dim: 256,
+    k_heads: 16,
+    v_heads: 16,
+    k_dim: 128,
+    v_dim: 128,
+    conv_kernel: 4,
+    inter: 3584,
+    tied: true,
+    vision: Some((12, 768, 3072)),
+};
+
+#[test]
+fn qwen35_0p8b_serves_as_its_older_deployments_do_with_its_tower_and_without() {
+    let dir = Scratch::new("qwen35-d0p8b");
+    let src = qwen35_hf(dir.path(), &QWEN35_D0P8B);
+    let ids = added_tokens("qwen35_added_tokens");
+    let text = gate(
+        "qwen35-d0.8b-bf16-kv-bf16",
+        "qwen35_d0p8b.poem",
+        Some(&src),
+        Some(&ids),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(text.contract && text.media.is_empty(), "{text:?}");
+    let vision = gate(
+        "qwen35-d0.8b-vision-bf16-kv-bf16",
+        "qwen35_d0p8b.poem",
+        Some(&src),
+        Some(&ids),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(vision.contract, "{vision:?}");
+    assert_eq!(vision.media, ["vision"]);
+    // The checkpoint holds the tower: the program finds the part in it.
+    let program = poem::star::Program::open(
+        &poem::star::Source::dir(crate::equivalence::models()),
+        "qwen35_d0p8b.poem",
+    )
+    .unwrap();
+    let live = program.live_parts(&src).unwrap();
+    assert_eq!(live.into_iter().collect::<Vec<_>>(), ["vision"]);
+}
+
+#[test]
+fn a_program_serving_without_the_tower_its_deployment_serves_is_caught() {
+    let why = gate_with(
+        "qwen35-d0.8b-vision-bf16-kv-bf16",
+        "qwen35_d0p8b.poem",
+        None,
+        Some(&added_tokens("qwen35_added_tokens")),
+        |knobs| knobs.parts = Some(Default::default()),
+    )
+    .unwrap_err();
+    assert!(why.contains("reads stills and the program none"), "{why}");
+}
+
+#[test]
+fn a_marker_pinned_off_the_release_s_id_is_caught() {
+    let mut ids = added_tokens("qwen35_added_tokens");
+    ids.insert("<|image_pad|>".to_string(), 1);
+    let why = gate(
+        "qwen35-d0.8b-vision-bf16-kv-bf16",
+        "qwen35_d0p8b.poem",
+        None,
+        Some(&ids),
+    )
+    .unwrap_err();
+    assert!(
+        why.contains("\"<|image_pad|>\" is pinned at 248056 and the release spells it at Some(1)"),
+        "{why}"
+    );
+}
+
+/// The released Qwen 3.5 0.8B, where a machine holds it (the end-to-end
+/// suite's sources): its tokenizer reads as the program's spec states, and
+/// its checkpoint into the older deployment's contract.
+#[test]
+#[ignore = "reads the released checkpoint from the end-to-end suite's sources"]
+fn qwen35_0p8b_reads_its_release_as_its_older_deployment_does() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let release = std::path::Path::new(&home).join(".cache/pie-e2e/sources/Qwen--Qwen3.5-0.8B");
+    let program = poem::star::Program::open(
+        &poem::star::Source::dir(crate::equivalence::models()),
+        "qwen35_d0p8b.poem",
+    )
+    .unwrap();
+    let (spec, _) = &program.tokenizers()["tokenizer"];
+    tokenizer::Tokenizer::from_spec_file(spec, &release.join("tokenizer.json"))
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let src = ztensor_compat::index(release.join("model.safetensors-00001-of-00001.safetensors"))
+        .unwrap();
+    let ids = added_tokens("qwen35_added_tokens");
+    for deployment in [
+        "qwen35-d0.8b-bf16-kv-bf16",
+        "qwen35-d0.8b-vision-bf16-kv-bf16",
+    ] {
+        let alike = gate(deployment, "qwen35_d0p8b.poem", Some(&src), Some(&ids))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{deployment}: {alike:?}");
+    }
 }

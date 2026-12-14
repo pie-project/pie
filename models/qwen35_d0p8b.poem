@@ -1,0 +1,27 @@
+# Qwen 3.5 0.8B: the dense family's smallest released size, its vision tower
+# a part a deployment may serve without.
+
+load("./lib/qwen35.poem", "qwen35")
+
+D0P8B = struct(
+    vocab = 248320,
+    hidden = 1024,
+    layers = 24,
+    attn_every = 4,
+    q_heads = 8,
+    kv_heads = 2,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    k_heads = 16,
+    v_heads = 16,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    norm_eps = 1e-6,
+    tied = True,
+    inter = 3584,
+    vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072),
+)
+
+MODEL = qwen35(D0P8B)

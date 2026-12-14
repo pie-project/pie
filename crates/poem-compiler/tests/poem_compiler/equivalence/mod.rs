@@ -9,7 +9,7 @@
 //! - a checkpoint reads into the same import contract, the first field that
 //!   differs named by its path.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use poem::Platform;
@@ -17,11 +17,13 @@ use poem::star::{Knobs, Program, Source, same_lanes};
 use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
-/// What the gate found alike: the lanes it compared.
+/// What the gate found alike: the lanes it compared, whether it read a
+/// checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]
 pub struct Alike {
     pub lanes: usize,
     pub contract: bool,
+    pub media: Vec<String>,
 }
 
 /// The repository's models directory: where the catalog reads its packages,
@@ -58,12 +60,47 @@ pub fn gate(
     deployment: &str,
     entry: &str,
     checkpoint: Option<&ztensor::Source>,
+    ids: Option<&Ids>,
+) -> Result<Alike, String> {
+    gate_with(deployment, entry, checkpoint, ids, |_| {})
+}
+
+/// The ids a released tokenizer spells its added tokens at, by their text:
+/// where an older deployment's tokenizer, read from its checkpoint's
+/// `tokenizer.json`, finds the markers its package names.
+pub type Ids = BTreeMap<String, u32>;
+
+/// The ids a fixture of a release's added tokens holds
+/// (`tests/fixtures/<name>.json`, `{"added": {text: id}}`).
+pub fn added_tokens(name: &str) -> Ids {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.json"));
+    let text = std::fs::read_to_string(&path).expect("a fixture of added tokens is read");
+    let json: Value = serde_json::from_str(&text).expect("a fixture of added tokens parses");
+    json["added"]
+        .as_object()
+        .expect("a fixture of added tokens holds `added`")
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_u64().expect("an id") as u32))
+        .collect()
+}
+
+/// [`gate`], the knobs the deployment states changed by `knob` first: how a
+/// test sets a program against a deployment it does not serve as.
+pub fn gate_with(
+    deployment: &str,
+    entry: &str,
+    checkpoint: Option<&ztensor::Source>,
+    ids: Option<&Ids>,
+    knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
     let d = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let program = Program::open(&Source::dir(models()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
-    let knobs = knobs(d)?;
+    let mut knobs = knobs(d)?;
+    knob(&mut knobs);
+    let media = media_difference(d, &program, &knobs, ids)
+        .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let platform = Platform::Cuda;
     let old = d
         .package
@@ -83,6 +120,7 @@ pub fn gate(
         return Ok(Alike {
             lanes,
             contract: false,
+            media,
         });
     };
     let was = d
@@ -100,7 +138,101 @@ pub fn gate(
     Ok(Alike {
         lanes,
         contract: true,
+        media,
     })
+}
+
+/// The sizes of still a media's framing is compared at: in bounds, past
+/// each pixel bound, on the factor and off it, and at the widest aspect.
+const FRAMED: [(u32, u32); 12] = [
+    (480, 640),
+    (500, 333),
+    (1, 1),
+    (10, 10),
+    (31, 33),
+    (256, 256),
+    (4096, 4096),
+    (8000, 6000),
+    (20000, 100),
+    (100, 20000),
+    (17, 3400),
+    (1080, 1920),
+];
+
+/// Whether the program reads each still as `d` does, the parts compared
+/// named: the patch, block and M-RoPE its package states, the frame it
+/// gives each size (an error, as the older one refuses, alike), and the
+/// markers its package frames a still with, each a special of the program's
+/// tokenizer exactly once, at the id the release's tokenizer (`ids`) spells
+/// it: a driver frames a still with these and finds their ids by name.
+fn media_difference(
+    d: &Deployment,
+    program: &Program,
+    knobs: &Knobs,
+    ids: Option<&Ids>,
+) -> Result<Vec<String>, String> {
+    let was = d
+        .package
+        .image(&d.model.id, &d.deploy)
+        .map_err(|e| format!("the deployment's image: {e:#}"))?;
+    let is = program.media(knobs);
+    let image = is
+        .iter()
+        .map(|(part, m)| match m {
+            poem::star::Media::Image(i) => (part.clone(), i),
+        })
+        .next();
+    match (was, image) {
+        (None, None) => Ok(Vec::new()),
+        (Some(_), None) => Err("the deployment reads stills and the program none".into()),
+        (None, Some((part, _))) => Err(format!(
+            "the program's part `{part}` reads stills and the deployment none"
+        )),
+        (Some(was), Some((part, is))) => {
+            let (a, b) = (
+                (was.patch, was.block, was.mrope),
+                (is.patch, is.block, is.mrope),
+            );
+            if a != b {
+                return Err(format!("`{part}`: (patch, block, mrope) {a:?} vs {b:?}"));
+            }
+            for (h, w) in FRAMED {
+                let old = d
+                    .package
+                    .frame(&d.model.id, &d.deploy, h, w, "still")
+                    .map_err(|e| format!("{e:#}"));
+                let new = is.resize.frame(h, w).map_err(|e| format!("{e:#}"));
+                if old.is_ok() != new.is_ok() || (old.is_ok() && old != new) {
+                    return Err(format!("`{part}` frames {h} x {w} as {new:?}, not {old:?}"));
+                }
+            }
+            let ids = ids.ok_or_else(|| {
+                format!("`{part}`'s markers: the gate is given no ids of the release's tokenizer")
+            })?;
+            for marker in [&was.prefix, &was.placeholder, &was.suffix] {
+                let held: Vec<u32> = program
+                    .tokenizers()
+                    .values()
+                    .filter_map(|(spec, _)| spec.specials.get(marker.as_str()).copied())
+                    .collect();
+                let [id] = held[..] else {
+                    return Err(format!(
+                        "`{part}`'s marker {marker:?} is a special of {} of the program's \
+                         tokenizers, not one",
+                        held.len()
+                    ));
+                };
+                let released = ids.get(marker.as_str()).copied();
+                if released != Some(id) {
+                    return Err(format!(
+                        "`{part}`'s marker {marker:?} is pinned at {id} and the release spells \
+                         it at {released:?}"
+                    ));
+                }
+            }
+            Ok(vec![part])
+        }
+    }
 }
 
 /// The first way contract `b` differs from `a`, by its path: a tensor one
@@ -191,15 +323,21 @@ pub struct Qwen35 {
     pub conv_kernel: u64,
     pub inter: u64,
     pub tied: bool,
+    /// Its vision tower's depth, width, and MLP width, if it has one.
+    pub vision: Option<(u64, u64, u64)>,
 }
 
+/// A tensor of a fixture checkpoint: its name, shape and dtype.
+type Held = (String, Vec<u64>, &'static str);
+
 /// A Hugging Face Qwen 3.5 checkpoint of dimensions `c`, its tensors spelled
-/// as Transformers spells them (`scripts/tiny_qwen35.py`), its values zero:
-/// what a contract reads is the tensors' names, extents and encodings.
+/// as Transformers spells them (`scripts/tiny_qwen35.py`; the tower as
+/// `model.visual.`), its values zero: what a contract reads is the tensors'
+/// names, extents and encodings.
 pub fn qwen35_hf(dir: &Path, c: &Qwen35) -> ztensor::Source {
     let p = "model.language_model.";
-    let mut tensors: Vec<(String, Vec<u64>, ztensor::Leaf)> = Vec::new();
-    let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, ztensor::Leaf::BF16));
+    let mut tensors: Vec<Held> = Vec::new();
+    let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
     put(format!("{p}embed_tokens.weight"), vec![c.vocab, c.hidden]);
     put(format!("{p}norm.weight"), vec![c.hidden]);
     if !c.tied {
@@ -251,23 +389,71 @@ pub fn qwen35_hf(dir: &Path, c: &Qwen35) -> ztensor::Source {
         put(n("mlp.up_proj.weight"), vec![c.inter, c.hidden]);
         put(n("mlp.down_proj.weight"), vec![c.hidden, c.inter]);
     }
-    tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, ztensor::Leaf::F32)));
-    tensors.sort_by(|a, b| a.0.cmp(&b.0));
-    let path = dir.join("model.zt");
-    let mut writer = ztensor::Writer::create(&path).expect("a fixture checkpoint is written");
-    for (name, shape, leaf) in tensors {
-        let width = if matches!(leaf, ztensor::Leaf::F32) {
-            4
-        } else {
-            2
-        };
-        let bytes = vec![0u8; shape.iter().product::<u64>() as usize * width];
-        writer
-            .add(&name, shape, leaf, &bytes)
-            .expect("a fixture tensor is written");
+    if let Some((depth, th, ti)) = c.vision {
+        // 16-pixel patches two frames deep, a 48-square position grid, 2x2 merges.
+        let v = |leaf: &str| format!("model.visual.{leaf}");
+        put(v("patch_embed.proj.weight"), vec![th, 3, 2, 16, 16]);
+        put(v("patch_embed.proj.bias"), vec![th]);
+        put(v("pos_embed.weight"), vec![48 * 48, th]);
+        for l in 0..depth {
+            let b = |leaf: &str| v(&format!("blocks.{l}.{leaf}"));
+            for (leaf, shape) in [
+                ("norm1.weight", vec![th]),
+                ("norm1.bias", vec![th]),
+                ("attn.qkv.weight", vec![3 * th, th]),
+                ("attn.qkv.bias", vec![3 * th]),
+                ("attn.proj.weight", vec![th, th]),
+                ("attn.proj.bias", vec![th]),
+                ("norm2.weight", vec![th]),
+                ("norm2.bias", vec![th]),
+                ("mlp.linear_fc1.weight", vec![ti, th]),
+                ("mlp.linear_fc1.bias", vec![ti]),
+                ("mlp.linear_fc2.weight", vec![th, ti]),
+                ("mlp.linear_fc2.bias", vec![th]),
+            ] {
+                put(b(leaf), shape);
+            }
+        }
+        let merged = 4 * th;
+        put(v("merger.norm.weight"), vec![th]);
+        put(v("merger.norm.bias"), vec![th]);
+        put(v("merger.linear_fc1.weight"), vec![merged, merged]);
+        put(v("merger.linear_fc1.bias"), vec![merged]);
+        put(v("merger.linear_fc2.weight"), vec![c.hidden, merged]);
+        put(v("merger.linear_fc2.bias"), vec![c.hidden]);
     }
-    writer.finish().expect("a fixture checkpoint is finished");
-    ztensor::Source::open(&path).expect("a fixture checkpoint opens")
+    tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, "F32")));
+    sparse_safetensors(&dir.join("model.safetensors"), tensors)
+}
+
+/// A safetensors file of `tensors`, each zero: its header written and its
+/// data left a hole, so a model's checkpoint at full size costs its header.
+fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
+    tensors.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut header = serde_json::Map::new();
+    let mut at = 0u64;
+    for (name, shape, dtype) in &tensors {
+        let width = if *dtype == "F32" { 4 } else { 2 };
+        let end = at + shape.iter().product::<u64>() * width;
+        header.insert(
+            name.clone(),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [at, end]}),
+        );
+        at = end;
+    }
+    let mut text = serde_json::to_string(&header).expect("a header serializes");
+    while !text.len().is_multiple_of(8) {
+        text.push(' ');
+    }
+    let mut file = std::fs::File::create(path).expect("a fixture checkpoint is written");
+    use std::io::Write;
+    file.write_all(&(text.len() as u64).to_le_bytes())
+        .and_then(|()| file.write_all(text.as_bytes()))
+        .expect("a fixture header is written");
+    file.set_len(8 + text.len() as u64 + at)
+        .expect("a fixture checkpoint is sized");
+    drop(file);
+    ztensor_compat::index(path).expect("a fixture checkpoint opens")
 }
 
 /// A directory of its own under the system's temporary one, removed when

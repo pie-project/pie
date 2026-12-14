@@ -7,16 +7,147 @@
 #
 # Served so far: the dense trunk (gated attention every `attn_every` layers,
 # gated-delta recurrences between), self-drafting where it ends in an
-# attention, read from Hugging Face or MLX safetensors.
+# attention, and the vision tower (the part `vision`, where `c.vision`
+# states one), read from Hugging Face or MLX safetensors.
 
 load("./attn.poem", "attend")
-load("./checkpoints.poem", "read_weight")
+load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
 load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("./nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./mlp.poem", "gelu_tanh")
+load("./nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./norm.poem", "rmsnorm_gated")
 load("./peft.poem", "residual_lora")
-load("./reads.poem", "squeezed")
+load("./reads.poem", "flattened", "squeezed")
 load("./ssm.poem", "gdn_gates")
+load("./tokenizers.poem", "QWEN4_SPLIT_REGEX")
+
+# The Qwen 3.5 tokenizer: byte-level BPE, its 248044 merges' vocabulary
+# then 26 added tokens, each pinned where the release spells it. A driver
+# finds its markers (`<|im_end|>`, `<|vision_start|>`, ...) among these.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 248070,
+    split = QWEN4_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 248044,
+        "<|im_start|>": 248045,
+        "<|im_end|>": 248046,
+        "<|object_ref_start|>": 248047,
+        "<|object_ref_end|>": 248048,
+        "<|box_start|>": 248049,
+        "<|box_end|>": 248050,
+        "<|quad_start|>": 248051,
+        "<|quad_end|>": 248052,
+        "<|vision_start|>": 248053,
+        "<|vision_end|>": 248054,
+        "<|vision_pad|>": 248055,
+        "<|image_pad|>": 248056,
+        "<|video_pad|>": 248057,
+        "<tool_call>": 248058,
+        "</tool_call>": 248059,
+        "<|fim_prefix|>": 248060,
+        "<|fim_middle|>": 248061,
+        "<|fim_suffix|>": 248062,
+        "<|fim_pad|>": 248063,
+        "<|repo_name|>": 248064,
+        "<|file_sep|>": 248065,
+        "<tool_response>": 248066,
+        "</tool_response>": 248067,
+        "<think>": 248068,
+        "</think>": 248069,
+    },
+)
+
+# The vision tower: 16-pixel patches, two frames deep, merged 2x2 into the
+# trunk's width, each placed on a 48-square grid of learned positions.
+PATCH = 16
+TEMPORAL = 2
+MERGE = 2
+GRID_SIDE = 48
+
+def vision_block(th, ti, heads):
+    """One ViT encoder block: pre-LayerNorm dense 2D-RoPE attention + GELU MLP."""
+    head_dim = th // heads
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        norm1 = layernorm(th, eps = 1e-6),
+        qkv = linear(th, 3 * th, bias = True),
+        proj = linear(th, th, bias = True),
+        norm2 = layernorm(th, eps = 1e-6),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
+    )
+
+    def forward(s, y, grid, segments):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
+        q, k = ops.elemwise.rope(
+            q,
+            grid,
+            head_dim,
+            10000.0,
+            rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
+            k = k,
+        )
+        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.fc2(gelu_tanh(s.fc1(s.norm2(y)))), y)
+
+    return module(s, forward)
+
+def vision_merger(th, out):
+    """Spatial 2x2 patch merger projecting vision tokens into trunk width."""
+    merged = MERGE * MERGE * th
+    s = struct(
+        norm = layernorm(th, eps = 1e-6),
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, out, bias = True),
+    )
+
+    def forward(s, y):
+        folded = ops.gather.merge_rows(s.norm(y), MERGE)
+        return s.fc2(gelu_tanh(s.fc1(folded)))
+
+    return module(s, forward)
+
+def vision_tower(v, out):
+    """Qwen vision tower merging 16x16 patches into `out`-wide trunk rows."""
+    th = v.hidden
+    patch_width = 3 * TEMPORAL * PATCH * PATCH
+    positions = GRID_SIDE * GRID_SIDE
+    s = struct(
+        patch_embed = linear(patch_width, th, bias = True),
+        pos_embed = weight([positions, th]),
+        blocks = [vision_block(th, v.inter, v.heads) for _ in range(v.depth)],
+        merger = vision_merger(th, out),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", TEMPORAL)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", GRID_SIDE)
+        pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, positions)
+        y = residual_add(pos, y)
+        for b in s.blocks:
+            y = b(y, grid, segments)
+        return s.merger(y)
+
+    return module(s, forward)
+
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+# How a still is read: framed by the processor's resize, cut into 16x16
+# patches in 2x2 merge blocks, its tokens placed by M-RoPE.
+IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    mrope = True,
+    resize = resize.smart(factor = PATCH * MERGE, min_pixels = 65536, max_pixels = 16777216),
+    mean = MEAN,
+    std = STD,
+)
 
 def gated_attn(c, kv):
     """Gated GQA with plus-one per-head q/k norms over paged `kv`."""
@@ -32,15 +163,16 @@ def gated_attn(c, kv):
         kv = kv,
     )
 
-    def forward(s, x, inputs, lanes = None):
+    def forward(s, x, inputs, lanes = None, vision = False):
         pages = inputs.kv(s.kv)
         write_page = inputs.write_page(s.kv)
         write_offset = inputs.write_offset(s.kv)
         q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
         k, v = s.k_proj(x), s.v_proj(x)
         q, k = s.q_norm(q), s.k_norm(k)
-        pos = inputs.positions()
-        mode = rotary.partial(c.rotary_dim)
+        # A model reading stills places each token by M-RoPE.
+        pos = inputs.mrope_positions() if vision else inputs.positions()
+        mode = rotary.mrope([11, 11, 10], "interleaved", c.rotary_dim) if vision else rotary.partial(c.rotary_dim)
         q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = rope_scaling(None))
         ops.attn.kv_append(k, v, pages, write_page, write_offset)
         o = attend(q, lanes, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
@@ -99,9 +231,9 @@ def decoder_layer(l, c):
         lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, trunk_inputs):
+    def forward(s, y, inputs, trunk_inputs, vision = False):
         x = s.mixer_norm(y)
-        o = s.attn(x, inputs, lanes = trunk_inputs) if s.attn != None else s.gdn(x, inputs)
+        o = s.attn(x, inputs, lanes = trunk_inputs, vision = vision) if s.attn != None else s.gdn(x, inputs)
         o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
@@ -130,7 +262,52 @@ def read_gdn(b, g, n):
     b.read(g.norm, n("linear_attn.norm.weight"))
     read_weight(b, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
 
-def read_safetensors(b, s, trunk, head_name, is_mlx):
+def read_tower(b, t, prefix, channels_last):
+    v = lambda leaf: prefix + leaf
+    tensor = lambda w, leaf: read_tensor(b, w, v(leaf), part = "vision")
+    patch = v("patch_embed.proj.weight")
+    want = t.patch_embed.w.shape if t != None else None
+
+    def patch_embed():
+        flat = flattened(patch, want, broadcast = True)
+        if channels_last:
+            per = want[1] // 3
+            flat = flat.gather(1, [j * 3 + ch for ch in range(3) for j in range(per)])
+        return flat
+
+    read_expr(b, t.patch_embed.w if t != None else None, patch, patch_embed, part = "vision")
+    tensor(t.patch_embed.bias if t != None else None, "patch_embed.proj.bias")
+    tensor(t.pos_embed if t != None else None, "pos_embed.weight")
+    blocks = t.blocks if t != None else []
+    for l, blk in enumerate(blocks):
+        n = lambda leaf: "blocks.{}.{}".format(l, leaf)
+        for w, name in [
+            (blk.norm1.w, "norm1.weight"),
+            (blk.norm1.bias, "norm1.bias"),
+            (blk.qkv.w, "attn.qkv.weight"),
+            (blk.qkv.bias, "attn.qkv.bias"),
+            (blk.proj.w, "attn.proj.weight"),
+            (blk.proj.bias, "attn.proj.bias"),
+            (blk.norm2.w, "norm2.weight"),
+            (blk.norm2.bias, "norm2.bias"),
+            (blk.fc1.w, "mlp.linear_fc1.weight"),
+            (blk.fc1.bias, "mlp.linear_fc1.bias"),
+            (blk.fc2.w, "mlp.linear_fc2.weight"),
+            (blk.fc2.bias, "mlp.linear_fc2.bias"),
+        ]:
+            tensor(w, n(name))
+    mg = t.merger if t != None else None
+    for w, name in [
+        (mg.norm.w if mg != None else None, "merger.norm.weight"),
+        (mg.norm.bias if mg != None else None, "merger.norm.bias"),
+        (mg.fc1.w if mg != None else None, "merger.linear_fc1.weight"),
+        (mg.fc1.bias if mg != None else None, "merger.linear_fc1.bias"),
+        (mg.fc2.w if mg != None else None, "merger.linear_fc2.weight"),
+        (mg.fc2.bias if mg != None else None, "merger.linear_fc2.bias"),
+    ]:
+        tensor(w, name)
+
+def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
     norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
     b.read(s.embed, trunk + "embed_tokens.weight")
     b.read_expr(s.final_norm.w, norm(trunk + "norm.weight"))
@@ -147,16 +324,21 @@ def read_safetensors(b, s, trunk, head_name, is_mlx):
         b.read(w.mlp.gate, n("mlp.gate_proj.weight"))
         b.read(w.mlp.up, n("mlp.up_proj.weight"))
         b.read(w.mlp.down, n("mlp.down_proj.weight"))
+    # A format with a tower reads it as the part `vision`; one without
+    # (text-only) serves without it.
+    if tower != None and hasattr(s, "tower"):
+        read_tower(b, s.tower, tower, is_mlx)
 
 # A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
 NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
 
 def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False),
+            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual."),
         ),
         checkpoint(
             "hf",
@@ -166,29 +348,40 @@ def checkpoints(b, s):
         checkpoint(
             "mlx",
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True),
+            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower."),
         ),
     ]
 
 def qwen35(c, layers = None):
     """The Qwen 3.5 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers)."""
+    none: a miniature reads its checkpoint's first layers); with a vision
+    tower where `c.vision` states one."""
     layers = layers or c.layers
     ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
-    s = struct(
+    sees = getattr(c, "vision", None) != None
+    fields = dict(
         embed = embed(c.vocab, c.hidden),
         head = None if c.tied else linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        # A dense model ending in an attention, drafting by itself, keeps the
-        # rows a draft layer's keys and values would take.
-        draft_kv = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None,
     )
+    if sees:
+        fields["tower"] = vision_tower(c.vision, c.hidden)
+    # A dense model ending in an attention, drafting by itself, keeps the
+    # rows a draft layer's keys and values would take.
+    fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None
+    fields["tokenizer"] = TOKENIZER
+    s = struct(**fields)
 
     def forward(s, inputs):
+        vision = getattr(s, "tower", None) != None
+        towered = s.tower(inputs) if vision else None
         y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         for layer in s.layers:
-            y = layer(y, inputs, inputs)
+            y = layer(y, inputs, inputs, vision = vision)
         x = s.final_norm(y)
         head = s.embed if s.head == None else s.head
         x = ops.gather.rows(x, inputs.readout_rows())
@@ -200,4 +393,12 @@ def qwen35(c, layers = None):
             draft_depth(1)
         output("logits", logits)
 
-    return model(s, forward, checkpoints = checkpoints)
+    if not sees:
+        return model(s, forward, checkpoints = checkpoints)
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        parts = {"vision": "tower"},
+        media = {"vision": IMAGE},
+    )

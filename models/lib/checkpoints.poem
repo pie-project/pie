@@ -60,3 +60,25 @@ def read_stacked_bank(b, w, stem, legs = None, part = None):
     if w == None and part != None:
         return
     stacked_bank(b, w, stem, legs)
+
+def read_tensor(b, w, name, part = None):
+    """The weight `w` from the tensor `name` as it is stored: `b.read`."""
+    if not b.reads_weights:
+        if part != None:
+            b.reads_part(part, name)
+        return
+    if w == None and part != None:
+        return
+    b.read(w, name)
+
+def read_expr(b, w, names, expr, part = None):
+    """The weight `w` from the tensors `names` (one name, or several), as
+    `expr()` reads them: `b.read_expr`. `expr` is called only when weights
+    are read, so it may ask the checkpoint (`shape`, `has`) what it holds."""
+    if not b.reads_weights:
+        if part != None:
+            b.reads_part(part, names)
+        return
+    if w == None and part != None:
+        return
+    b.read_expr(w, expr())
