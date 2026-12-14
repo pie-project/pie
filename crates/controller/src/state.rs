@@ -35,7 +35,6 @@ pub struct Pool {
 #[derive(Debug, Default)]
 pub struct Cluster {
     pub worker_epoch: u64,
-    pub gateway_epoch: u64,
     pub workers: HashMap<WorkerId, Worker>,
     pub gateways: HashMap<GatewayId, Gateway>,
     pub pools: HashMap<PoolId, Pool>,
@@ -282,13 +281,10 @@ impl Cluster {
             .collect()
     }
 
-    /// Answers whether the routing table changes: the kv bucket crossed, the
-    /// inflight count moved, or the worker began or stopped draining.
-    pub fn report(&mut self, id: WorkerId, status: WorkerStatus, now: Instant) -> Option<bool> {
-        let w = self.workers.get_mut(&id)?;
-        let bucket_crossed = w.load.kv_pressure_bucket != status.kv_pressure_bucket
-            || w.load.inflight != status.inflight;
-        let drain_changed = w.load.draining != status.draining;
+    pub fn report(&mut self, id: WorkerId, status: WorkerStatus, now: Instant) {
+        let Some(w) = self.workers.get_mut(&id) else {
+            return;
+        };
         w.load = status;
         w.last_hb = now;
         if status.draining {
@@ -296,14 +292,12 @@ impl Cluster {
         } else if w.health == Health::Degraded {
             w.health = Health::Healthy;
         }
-        Some(bucket_crossed || drain_changed)
     }
 
-    /// Marks each worker whose heartbeats lag past `lag` unreachable, and
-    /// answers whether any worker's health changed. Coupled `--ep` groups fail
-    /// atomically: if any rank of an `EpGroupId` is unreachable or missing, all
-    /// siblings in that group are marked `Unreachable`.
-    pub fn grade(&mut self, now: Instant, lag: Duration) -> bool {
+    /// Marks workers whose heartbeats lag past `lag` unreachable. If any rank
+    /// of a coupled `--ep` group is unreachable or missing, all siblings are
+    /// marked `Unreachable`.
+    pub fn grade(&mut self, now: Instant, lag: Duration) {
         let mut broken_groups: HashSet<EpGroupId> = HashSet::new();
         let mut group_ranks: HashMap<EpGroupId, (u32, HashSet<u32>)> = HashMap::new();
         let mut next_health: HashMap<WorkerId, Health> = HashMap::with_capacity(self.workers.len());
@@ -332,20 +326,16 @@ impl Cluster {
                 broken_groups.insert(group);
             }
         }
-        let mut changed = false;
         for (&id, w) in &mut self.workers {
-            let mut target = next_health[&id];
-            if w.ep_group
+            w.health = if w
+                .ep_group
                 .is_some_and(|ep| broken_groups.contains(&ep.group))
             {
-                target = Health::Unreachable;
-            }
-            if target != w.health {
-                w.health = target;
-                changed = true;
-            }
+                Health::Unreachable
+            } else {
+                next_health[&id]
+            };
         }
-        changed
     }
 
     pub fn evict_expired(&mut self, now: Instant, timeout: Duration) -> (usize, usize, usize) {
@@ -413,13 +403,12 @@ mod health {
         let t0 = Instant::now();
         let id = cluster.insert_worker(Role::Decode, "m".into(), "a".into(), t0);
         let lag = Duration::from_secs(4);
-        assert!(!cluster.grade(t0 + Duration::from_secs(3), lag));
-        assert!(
-            cluster.grade(t0 + Duration::from_secs(5), lag),
-            "the change is told"
-        );
+        cluster.grade(t0 + Duration::from_secs(3), lag);
+        assert_eq!(cluster.workers[&id].health, Health::Healthy);
+        cluster.grade(t0 + Duration::from_secs(5), lag);
         assert_eq!(cluster.workers[&id].health, Health::Unreachable);
-        assert!(!cluster.grade(t0 + Duration::from_secs(6), lag), "once");
+        cluster.grade(t0 + Duration::from_secs(6), lag);
+        assert_eq!(cluster.workers[&id].health, Health::Unreachable);
         cluster.touch(MemberId::Runtime(id), t0 + Duration::from_secs(6));
         assert_eq!(cluster.workers[&id].health, Health::Healthy);
     }
@@ -452,7 +441,7 @@ mod health {
         cluster.touch(MemberId::Runtime(ep0), t1);
         cluster.touch(MemberId::Runtime(dp0), t1);
         cluster.touch(MemberId::Runtime(dp1), t1);
-        assert!(cluster.grade(t1, lag));
+        cluster.grade(t1, lag);
         assert_eq!(cluster.workers[&ep0].health, Health::Unreachable);
         assert_eq!(cluster.workers[&ep1].health, Health::Unreachable);
         assert_eq!(cluster.workers[&dp0].health, Health::Healthy);
@@ -495,7 +484,7 @@ mod health {
         // Rank 1 stops heartbeating; grade marks the whole group Unreachable.
         let t1 = t0 + Duration::from_secs(5);
         cluster.touch(MemberId::Runtime(ep0), t1);
-        assert!(cluster.grade(t1, lag));
+        cluster.grade(t1, lag);
         assert_eq!(cluster.workers[&ep0].health, Health::Unreachable);
         assert_eq!(cluster.workers[&ep1].health, Health::Unreachable);
 
@@ -504,6 +493,8 @@ mod health {
         let t2 = t0 + Duration::from_secs(6);
         cluster.touch(MemberId::Runtime(ep0), t2);
         assert_eq!(cluster.workers[&ep0].health, Health::Unreachable);
-        assert!(!cluster.grade(t2, lag), "grade must see zero oscillation");
+        cluster.grade(t2, lag);
+        assert_eq!(cluster.workers[&ep0].health, Health::Unreachable);
+        assert_eq!(cluster.workers[&ep1].health, Health::Unreachable);
     }
 }
