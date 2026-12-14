@@ -740,6 +740,20 @@ impl<I: PoolId> ShapePool<I> {
             .map_or(raw, |target| raw.min(target))
     }
 
+    pub(crate) fn capacity_most(&self) -> u32 {
+        let Some(shared) = self.shared_pool() else {
+            return self.capacity;
+        };
+        let pool = shared.lock().unwrap();
+        let chunks = pool.state_chunks_most();
+        match self.slots {
+            Backing::Shape(_, shape) => pool.shape_slots_fitting(shape, chunks),
+            Backing::Records(_) => pool.records_fitting(chunks),
+            Backing::Own(_) => unreachable!(),
+        }
+        .min(self.capacity)
+    }
+
     fn raw_capacity(&self) -> u32 {
         match &self.slots {
             Backing::Own(_) => self.capacity,

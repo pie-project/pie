@@ -362,7 +362,8 @@ impl ResidencyPlanner {
         }) else {
             return;
         };
-        let (free, total) = self.port.rs_stats();
+        let free = self.port.rs_stats().0;
+        let total = self.port.rs_ceiling();
         if self.port.state_shortage(need, 0).is_none() {
             self.poke();
             return;
@@ -479,16 +480,36 @@ impl ResidencyPlanner {
         // never failed for another's room (seed 3243: a decoder's one-page
         // ask failed for a head behind a full disk, the pool able to serve
         // both in turn).
-        let victim_fits_alone = self.with_inner(|inner| {
-            inner
-                .queue
-                .get(&victim_key)
-                .map(|victim| victim.kv_need() <= total)
-        });
-        if cause != StarveCause::SoleHolder && victim_fits_alone == Some(true) {
+        let Some((pid, mut demand)) = self.with_inner(|inner| {
+            let victim = inner.queue.get(&victim_key)?;
+            Some((
+                victim.pid,
+                super::Demand {
+                    kv_pages: victim.kv_need(),
+                    rs: victim.rs_need(),
+                },
+            ))
+        }) else {
             return;
+        };
+        if cause == StarveCause::SoleHolder {
+            let (model, engine) = self.port.locus();
+            demand.kv_pages = demand
+                .kv_pages
+                .saturating_add(held_page_count(pid, model, engine));
+            demand.rs = demand.rs.add(held_rs_units(pid, model, engine));
         }
         let (rs_free, rs_total) = self.port.rs_stats();
+        let rs_ceiling = self.port.rs_ceiling();
+        // A later target or rung change can unblock even a sole holder.
+        if self.past_device(demand).is_none()
+            && rs_ceiling.covers(demand.rs)
+            && (cause != StarveCause::SoleHolder
+                || self.port.device_page_capacity() < self.device_pages_most()
+                || (!demand.rs.is_zero() && !rs_total.covers(rs_ceiling)))
+        {
+            return;
+        }
         let notify = self.with_inner(|inner| {
             let (_, head) = inner.unmet_head()?;
             // A head the pools already cover is served next, so a kill would
@@ -647,7 +668,7 @@ impl ResidencyPlanner {
         }
         let (model, engine) = self.port.locus();
         let held = held_page_count(head_pid, model, engine);
-        let (_, total) = self.port.device_stats();
+        let total = self.device_pages_most();
         let notify = self.with_inner(|inner| {
             let waiter = inner.queue.get_mut(&head_key)?;
             let WaitKind::Allocation {

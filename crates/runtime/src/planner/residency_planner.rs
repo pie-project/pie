@@ -304,10 +304,7 @@ impl ResidencyPlanner {
     /// ([`super::pool::PoolPort::state_chunks_most`]); the kv pool's pages
     /// where the kv pages are a pool of their own.
     pub(super) fn device_pages_most(&self) -> u32 {
-        match self.port.state_chunks_most() {
-            u32::MAX => self.port.device_stats().1,
-            most => self.port.chunks_as_pages(most),
-        }
+        self.port.device_page_ceiling()
     }
 
     /// [`super::pool::PoolPort::chunk_occupants`] of `pids`, the pass
@@ -508,7 +505,7 @@ impl ResidencyPlanner {
         self.report_short();
         self.note_lapsed_fires();
         // One read of the queue, as `never_fits` reads each need.
-        let (_, total) = self.port.device_stats();
+        let total = self.device_pages_most();
         let past: Vec<Arc<Notify>> = self.with_inner(|inner| {
             inner
                 .queue

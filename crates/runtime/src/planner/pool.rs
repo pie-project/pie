@@ -702,6 +702,16 @@ pub trait PoolPort: Send + Sync + 'static {
     fn device_stats(&self) -> (u32, u32) {
         self.chunk_stats().pages
     }
+    /// The live KV limit, including any activation span already lent to state.
+    fn device_page_capacity(&self) -> u32 {
+        self.device_stats().1
+    }
+    fn device_page_ceiling(&self) -> u32 {
+        match self.state_chunks_most() {
+            u32::MAX => self.device_stats().1,
+            most => self.chunks_as_pages(most),
+        }
+    }
     /// Device pages handed out. A target below the pool is room the target
     /// can rise into, so this is not `device_stats`' complement there.
     fn device_out(&self) -> u32 {
@@ -713,6 +723,10 @@ pub trait PoolPort: Send + Sync + 'static {
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.chunk_stats().rs
     }
+    fn rs_ceiling(&self) -> RsUnits {
+        self.rs_stats().1
+    }
+
     fn shared_state_pool(&self) -> Option<crate::store::shared::Shared> {
         None
     }
@@ -1390,6 +1404,16 @@ impl PoolPort for RegistryPool {
         (free, total)
     }
 
+    fn device_page_capacity(&self) -> u32 {
+        self.with_kv_tagged("planner-device-capacity", |kv| kv.capacity_pages())
+    }
+
+    fn device_page_ceiling(&self) -> u32 {
+        self.with_kv_tagged("planner-device-ceiling", |kv| {
+            kv.page_pool().capacity_most()
+        })
+    }
+
     fn room(&self) -> Option<crate::store::shared::PoolRoom> {
         let stores = crate::store::registry::try_get(self.model, self.engine)?;
         let room = stores.shared.as_ref()?.lock().unwrap().room();
@@ -1426,6 +1450,9 @@ impl PoolPort for RegistryPool {
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
+    }
+    fn rs_ceiling(&self) -> RsUnits {
+        self.with_rs(|rs| rs.capacity_most())
     }
 
     fn shared_state_pool(&self) -> Option<crate::store::shared::Shared> {

@@ -200,13 +200,13 @@ impl ResidencyPlanner {
         if let Some(grant) = self.grant_now(pid, demand) {
             return Ok(Acquired::Granted(grant));
         }
-        let (_, kv_total) = self.port.device_stats();
+        let kv_total = self.device_pages_most();
         // The finisher grows on the device alone: an end past the device
         // never finishes, and is refused by name at its first ask, the
         // bound named (the declared context: a process states no end).
         if !rise
             && let Some(end) = self.port.context_pages()
-            && end > self.device_pages_most()
+            && end > kv_total
             && let Some(room) = self.port.room()
         {
             return Err(PlannerError::EndPastDevice { end, room });
@@ -238,7 +238,7 @@ impl ResidencyPlanner {
             });
         }
         if !demand.rs.is_zero() {
-            let (_, rs_total) = self.port.rs_stats();
+            let rs_total = self.port.rs_ceiling();
             if !rs_total.covers(demand.rs) {
                 let (need, total) = if demand.rs.slots > rs_total.slots {
                     (demand.rs.slots, rs_total.slots)

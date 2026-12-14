@@ -776,7 +776,7 @@ fn reserve_beam_columns(
         let end = f0 + named;
         let end_slot = u32::try_from(end * page).unwrap_or(u32::MAX);
         let capacity = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-            kv.capacity_pages()
+            kv.page_pool().capacity_most()
         });
         if let Err(refusal) = beam_pool_fits(lane, end, named, capacity) {
             return Ok(Err(refusal));

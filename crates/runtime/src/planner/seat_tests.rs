@@ -12,6 +12,7 @@ use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::Stores;
 use crate::store::rs::{RsGeometry, RsUnits, RsWorkingSetId};
 
+use super::Acquired;
 use super::grant::Demand;
 use super::pool::{ChunkStats, PoolPort, RegistryPool};
 use super::{PlannerError, ProcessId, ResidencyPlanner};
@@ -58,6 +59,79 @@ fn one_slot() -> Demand {
             ..RsUnits::default()
         },
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kv_waits_for_the_vm_target_to_rise() {
+    wait_for_vm_target(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn state_waits_for_the_vm_target_to_rise() {
+    wait_for_vm_target(true).await;
+}
+
+async fn wait_for_vm_target(state: bool) {
+    use crate::store::{registry, shared, vm::VmTracker};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut facts = shared::tests::facts();
+    facts.act_chunks = vec![(16, facts.segment_chunks)];
+    let mut pool = shared::SharedPool::new(&facts, 256).unwrap();
+    pool.committed(u32::MAX);
+    let chunk = pool.list().unwrap().slots_per_chunk;
+    let engine = registry::EngineStores {
+        shared: Some(Arc::new(std::sync::Mutex::new(pool))),
+        ..Default::default()
+    };
+    let model = registry::register_model_with_chunks(16, &[engine]);
+    let stores = registry::get(model, 0);
+    let vm = Arc::new(VmTracker::default());
+    stores.kv.lock().attach_vm_tracker(vm.clone());
+    stores.rs.lock().unwrap().attach_vm_tracker(vm.clone());
+    let port = Arc::new(RegistryPool::new(model, 0, false));
+    let planner = Arc::new(ResidencyPlanner::new(port));
+    let sets: Vec<_> = state.then(|| written(&stores)).into_iter().collect();
+    let (pid, _residency) = process(&planner, model, &sets);
+    planner.note_admitted(pid);
+    let kv = |kv_pages| Demand {
+        kv_pages,
+        ..Demand::default()
+    };
+    drop(planner.grant_now(pid, kv(1)).unwrap());
+
+    let target = |chunks| {
+        vm.on_capacity(::engine::CapacityUpdate {
+            target_capacity_pages: chunks * chunk,
+            ..Default::default()
+        })
+    };
+    let (low, demand) = if state {
+        (
+            3,
+            Demand {
+                rs: RsUnits::of(3, 0),
+                ..Demand::default()
+            },
+        )
+    } else {
+        (1, kv(2 * chunk))
+    };
+    target(low);
+    let mut request = std::pin::pin!(planner.acquire(pid, pid, demand));
+    let early = request.as_mut().now_or_never();
+    assert!(
+        early.is_none(),
+        "request refused or granted at the low target: {:?}",
+        early.and_then(Result::err)
+    );
+    target(8);
+    planner.pages_freed();
+    let Some(Ok(Acquired::Granted(grant))) = request.now_or_never() else {
+        panic!("the higher target should serve the waiter");
+    };
+    assert_eq!(grant.remaining_kv(), demand.kv_pages as usize);
+    assert_eq!(grant.remaining_rs(), demand.rs);
 }
 
 /// A fork whose copy the pool can never hold beside what its process holds
