@@ -1,0 +1,26 @@
+# clip-vit-base-patch32: the release's dimensions.
+
+load("./lib/clip.poem", "clip")
+
+SIZE = struct(
+    layers = 12,
+    vocab = 49408,
+    v_hidden = 768,
+    v_inter = 3072,
+    v_heads = 12,
+    v_head_dim = 64,
+    v_layers = 12,
+    patch = 32,
+    image_size = 224,
+    grid_side = 7,
+    t_hidden = 512,
+    t_inter = 2048,
+    t_heads = 8,
+    t_head_dim = 64,
+    t_layers = 12,
+    max_pos = 77,
+    proj_dim = 512,
+    eps = 1e-5,
+)
+
+MODEL = clip(SIZE)

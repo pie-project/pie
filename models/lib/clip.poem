@@ -1,0 +1,257 @@
+# TRANSITION ONLY: the CLIP family sits under `lib/` while `../clip.poem`
+# still serves its specs; once they move, that file goes and this one becomes
+# `models/clip.poem`.
+#
+# OpenAI CLIP as a program: `clip(c)` is the model a size's entry binds
+# (`MODEL = clip(SIZE)`), `c` its dimensions. A dual encoder: a causal pre-LN
+# QuickGELU text Transformer (paged kv, `text_projection`) and a
+# bidirectional pre-LN QuickGELU ViT (`pre_layrnorm`, `class_embedding`,
+# `visual_projection`) over a biasless Conv2d patch stem, each emitting
+# L2-normalized `embeddings`, read from Hugging Face `CLIPModel`
+# safetensors. Its tokenizer is CLIP's byte-level BPE.
+#
+# Its weights state no dtype but the stem's: the deployment's precisions
+# hold them. The encoders' projections are the group `proj`; the token
+# table (`table`) and both output projections (`head`) are held at the
+# compute dtype whatever the import's target. Its kv rows are kept at the
+# deployment's kv dtype. The driver hands it pixels; it states no media.
+
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "conv3d", "layernorm")
+load("./norm.poem", "l2_normalize")
+
+# CLIP's tokenizer: byte-level BPE over a lowercased, NFC-normalized text,
+# its whitespace runs collapsed, each word's last piece marked `</w>`; split
+# as its `tokenizer.json` states (CLIP's word regex, then byte-level's own).
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 49408,
+    nfc = True,
+    collapse_whitespace = True,
+    lowercase = True,
+    end_of_word = "</w>",
+    specials = {
+        "<|startoftext|>": 49406,
+        "<|endoftext|>": 49407,
+    },
+)
+
+def quick_gelu(x):
+    """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
+    xf = x.cast(dtype.f32)
+    return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
+
+def clip_text_layer(c):
+    dim = c.t_hidden
+    hd = c.t_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        o = linear(dim, dim, bias = True, group = "proj"),
+        ln2 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.t_inter, bias = True, group = "proj"),
+        fc2 = linear(c.t_inter, dim, bias = True, group = "proj"),
+        kv = state([tokens, 2, c.t_heads, hd]),
+    )
+
+    def forward(s, y, arm, plan):
+        x = s.ln1(y)
+        ops.attn.kv_append(s.k(x), s.v(x), s.kv)
+        o = ops.attn.paged(s.q(x), plan, arm.kv(s.kv), None, hd, c.t_heads, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.fc2(quick_gelu(s.fc1(s.ln2(y)))), y)
+
+    return module(s, forward)
+
+def clip_text_encoder(c, n_layers):
+    s = struct(
+        tok_embed = embed(c.vocab, c.t_hidden, group = "table"),
+        pos_embed = weight([c.max_pos, c.t_hidden]),
+        layers = [clip_text_layer(c) for _ in range(n_layers)],
+        final_ln = layernorm(c.t_hidden, eps = c.eps),
+        text_proj = linear(c.t_hidden, c.proj_dim, group = "head"),
+    )
+
+    def forward(s, arm):
+        plan = ops.attn.plan(arm, c.t_heads, c.t_heads, c.t_head_dim, None)
+        y = residual_add(
+            ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
+            s.tok_embed(arm.tokens()),
+        )
+        for layer in s.layers:
+            y = layer(y, arm, plan)
+        x = ops.gather.rows(s.final_ln(y), arm.readout_rows())
+        out = l2_normalize(s.text_proj(x))
+        output("embeddings", out)
+        return out
+
+    return module(s, forward)
+
+def vision_patch_stem(c):
+    shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
+    s = struct(
+        proj = conv3d(3, c.v_hidden, c.patch * c.patch, dtype.bf16, bias = False),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        y, grid = s.proj(x, grid, shape_p)
+        output("patches", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def clip_vision_layer(c):
+    dim = c.v_hidden
+    hd = c.v_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        o = linear(dim, dim, bias = True, group = "proj"),
+        ln2 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.v_inter, bias = True, group = "proj"),
+        fc2 = linear(c.v_inter, dim, bias = True, group = "proj"),
+    )
+
+    def forward(s, y, g):
+        n = s.ln1(y)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.q(n), g.perm),
+            ops.gather.pack_rows(s.k(n), g.perm),
+            ops.gather.pack_rows(s.v(n), g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            unmasked(),
+        )
+        y = residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y)
+        return residual_add(s.fc2(quick_gelu(s.fc1(s.ln2(y)))), y)
+
+    return module(s, forward)
+
+def clip_vision_encoder(c, n_layers):
+    max_pos = 1 + c.grid_side * c.grid_side
+    s = struct(
+        class_embed = weight([c.v_hidden]),
+        pos_embed = weight([max_pos, c.v_hidden]),
+        pre_ln = layernorm(c.v_hidden, eps = c.eps),
+        layers = [clip_vision_layer(c) for _ in range(n_layers)],
+        post_ln = layernorm(c.v_hidden, eps = c.eps),
+        visual_proj = linear(c.v_hidden, c.proj_dim, group = "head"),
+    )
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        y = arm.input("patches", dtype.bf16, "row", c.v_hidden)
+        pos = arm.positions()
+        is_cls = ops.gather.reshape(pos.cast(dtype.f32).eq(0.0), [1])
+        cls_row = (fill_like(y, 0.0) + s.class_embed).cast(y.dtype)
+        y = is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
+        y = residual_add(ops.gather.embed(pos, s.pos_embed, max_pos), y)
+        y = s.pre_ln(y)
+        for layer in s.layers:
+            y = layer(y, g)
+        x = ops.gather.rows(s.post_ln(y), arm.readout_rows())
+        out = l2_normalize(s.visual_proj(x))
+        output("embeddings", out)
+        return out
+
+    return module(s, forward)
+
+def read_ln(b, ln, stem):
+    b.read(ln.w, stem + ".weight")
+    b.read(ln.bias, stem + ".bias")
+
+def read_b(b, proj, stem):
+    b.read(proj.w, stem + ".weight")
+    b.read(proj.bias, stem + ".bias")
+
+def read_encoder_layers(b, layers, prefix):
+    for l, w in enumerate(layers):
+        bp = "{}.encoder.layers.{}.".format(prefix, l)
+        read_ln(b, w.ln1, bp + "layer_norm1")
+        read_b(b, w.q, bp + "self_attn.q_proj")
+        read_b(b, w.k, bp + "self_attn.k_proj")
+        read_b(b, w.v, bp + "self_attn.v_proj")
+        read_b(b, w.o, bp + "self_attn.out_proj")
+        read_ln(b, w.ln2, bp + "layer_norm2")
+        read_b(b, w.fc1, bp + "mlp.fc1")
+        read_b(b, w.fc2, bp + "mlp.fc2")
+
+def read_hf(b, s):
+    """Transformers' `CLIPModel`: `text_model.`, `text_projection`,
+    `vision_model.` (its first norm `pre_layrnorm`, or `pre_layernorm`),
+    `visual_projection`."""
+    t = s.text
+    b.read(t.tok_embed, "text_model.embeddings.token_embedding.weight")
+    b.read(t.pos_embed, "text_model.embeddings.position_embedding.weight")
+    read_encoder_layers(b, t.layers, "text_model")
+    read_ln(b, t.final_ln, "text_model.final_layer_norm")
+    b.read(t.text_proj, "text_projection.weight")
+    pw = "vision_model.embeddings.patch_embedding.weight"
+    b.read_expr(s.vision_stem.proj.w, src(pw).transmute(s.vision_stem.proj.w.shape, stored(pw)))
+    v = s.vision
+    b.read(v.class_embed, "vision_model.embeddings.class_embedding")
+    b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
+    # While probed, both: the checkpoint holds one.
+    probing = not b.reads_weights
+    misspelled = has("vision_model.pre_layrnorm.weight")
+    if probing or misspelled:
+        read_ln(b, v.pre_ln, "vision_model.pre_layrnorm")
+    if probing or not misspelled:
+        read_ln(b, v.pre_ln, "vision_model.pre_layernorm")
+    read_encoder_layers(b, v.layers, "vision_model")
+    read_ln(b, v.post_ln, "vision_model.post_layernorm")
+    b.read(v.visual_proj, "visual_projection.weight")
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("vision_model.embeddings.class_embedding")
+                and has("visual_projection.weight")
+                and has("text_projection.weight")
+            ),
+            extra = read_hf,
+        ),
+    ]
+
+def clip(c, layers = None):
+    """The CLIP of dimensions `c`, each encoder `layers` deep (its own depth
+    if none)."""
+    if c.v_heads * c.v_head_dim != c.v_hidden:
+        fail("CLIP vision: v_heads * v_head_dim must equal v_hidden")
+    if c.t_heads * c.t_head_dim != c.t_hidden:
+        fail("CLIP text: t_heads * t_head_dim must equal t_hidden")
+    s = struct(
+        text = clip_text_encoder(c, layers or c.t_layers),
+        vision = clip_vision_encoder(c, layers or c.v_layers),
+        vision_stem = vision_patch_stem(c),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "vision", "vision.patch"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.text(reading("text"))
+        s.vision(reading("vision"))
+        s.vision_stem(reading("vision.patch"))
+
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target)}
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+    )
