@@ -3,13 +3,15 @@ name = "builtins"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
-description = "The built-in inferlets and PLEX policies, compiled to wasm and embedded: what serves pie's OpenAI / Anthropic / Gemini routes, and the stock policies"
+description = "The built-in inferlets, compiled to wasm and embedded: what serves pie's OpenAI / Anthropic / Gemini routes (and, for tests, the stock policies)"
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [features]
-# Also embed the `test-*` policies, which misbehave on purpose: for the
-# policy hosts' own tests.
+# Build and embed every policy of `policies/` (no binary embeds any: pie
+# loads them at run time), the `test-*` ones too, which misbehave on
+# purpose, for the policy hosts' own tests; and stage them in
+# `policies/target/components`, a checkout's fallback.
 test-policies = []
 
 [build-dependencies]
@@ -19,6 +21,8 @@ wit-component = "0.251"
 
 [dev-dependencies]
 policy = { path = "../policy", default-features = false, features = ["host"] }
+# Its own policy tests take the policies built.
+builtins = { path = ".", features = ["test-policies"] }
 
 [lints]
 workspace = true

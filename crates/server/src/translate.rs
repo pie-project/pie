@@ -69,7 +69,7 @@ fn runtime_config(
     #[cfg(not(target_arch = "wasm32"))]
     let policy = {
         let spec = &user.runtime.worker_policy;
-        Some((spec.clone(), builtins::policy_component(spec)?))
+        Some((spec.clone(), daemon::paths::policy_component(spec)?.into()))
     };
     // The browser runs no policy.
     #[cfg(target_arch = "wasm32")]

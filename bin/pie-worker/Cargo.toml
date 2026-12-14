@@ -41,6 +41,9 @@ toml = "1.1"
 tracing = "0.1"
 
 [dev-dependencies]
+# The policies, built and staged where `daemon::paths` finds them by name,
+# for the tests that boot a worker and a controller on their defaults.
+builtins = { path = "../../crates/builtins", features = ["test-policies"] }
 backend-cpu = { path = "../../crates/backend-cpu" }
 checkpoint = { path = "../../crates/checkpoint" }
 client = { package = "pie-client", path = "../../crates/client" }

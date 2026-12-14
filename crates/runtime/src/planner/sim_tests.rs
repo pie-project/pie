@@ -1870,7 +1870,7 @@ struct Pinned {
 }
 
 /// The `schedule/hold` rows the built-in `default` policy writes for
-/// seat-to-end (`crates/builtins/policies/default`), enacted at the start
+/// seat-to-end (`policies/default`), enacted at the start
 /// gate as the runtime's admission gates enact them: while more would run
 /// than the pools hold to their end (`pie/lanes-to-end`, the planner's
 /// [`ResidencyPlanner::to_end_facts`]), a newcomer waits to start, let go

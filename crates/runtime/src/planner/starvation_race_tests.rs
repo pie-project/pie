@@ -7453,7 +7453,7 @@ async fn a_process_held_below_the_floor_stays_parked_until_the_policy_lifts_it()
     waiting.abort();
 }
 
-/// The test-pause policy (`crates/builtins/policies/test-pause`), built and
+/// The test-pause policy (`policies/test-pause`), built and
 /// run as PLEX 1.1 runs it: a process that states `pause-at-ms: 200` and
 /// `pause-for-ms: 300` is held from 200 ms after its arrival to 500 ms, by
 /// its `schedule/hold` row, and lifted at the alarm it set for 500 ms. The

@@ -1,9 +1,8 @@
 //! The built-in inferlets: what serves pie's OpenAI / Anthropic / Gemini
-//! interface they were built against.
+//! interface they were built against. With `test-policies`, also the
+//! policies of `policies/`, for tests.
 //!
 //! `build.rs` does the compiling; this crate only holds the bytes.
-
-use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Builtin {
@@ -24,28 +23,15 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     ALL.iter().find(|b| b.name == name)
 }
 
-/// The worker policy a worker runs when its configuration names none.
-pub const DEFAULT_WORKER_POLICY: &str = "default";
-
-/// The cluster policy a controller runs when its configuration names none.
-pub const DEFAULT_CLUSTER_POLICY: &str = "default-cluster";
-
+/// Every policy of `policies/`, `test-*` ones included, with the
+/// `test-policies` feature (the policy hosts' tests'); none without. Pie
+/// itself loads policies at run time (`daemon::paths::policy_component`).
 pub fn policies() -> &'static [Builtin] {
     POLICIES
 }
 
 pub fn policy(name: &str) -> Option<&'static Builtin> {
     POLICIES.iter().find(|b| b.name == name)
-}
-
-pub fn policy_component(spec: &str) -> std::io::Result<Cow<'static, [u8]>> {
-    if let Some(builtin) = policy(spec) {
-        return Ok(Cow::Borrowed(builtin.component));
-    }
-    std::fs::read(spec).map(Cow::Owned).map_err(|e| {
-        let why = format!("`{spec}` is neither a built-in policy nor a readable file: {e}");
-        std::io::Error::new(e.kind(), why)
-    })
 }
 
 #[cfg(test)]

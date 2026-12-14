@@ -30,7 +30,8 @@ futures = "0.3"
 tracing = "0.1"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-builtins = { path = "../builtins" }
+# Finds the policies a config names (`paths::policy_component`).
+daemon = { path = "../daemon", default-features = false }
 client = { package = "pie-client", path = "../client", default-features = false }
 serde_json = "1"
 thiserror = "2.0.19"
@@ -42,6 +43,8 @@ toml = "1.1"
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+# The policies, built: embedded for the tests that load them by bytes, and
+# staged where `daemon::paths` finds them by name.
 builtins = { path = "../builtins", features = ["test-policies"] }
 
 [lints]
