@@ -688,6 +688,89 @@ pub fn kandinsky_sr_release(deployment: &str) -> Tensors {
     release(&params_of(deployment), kernels(by_names(&exact, &stems), 2))
 }
 
+/// An SD3.5 diffusers pipeline (`dit.`, CLIP-L under `te.`, CLIP-G under
+/// `te2.`, T5 under `text_encoder_3.`, `vae.`) of the deployment
+/// `deployment`'s widths.
+pub fn sd35_release(deployment: &str) -> Tensors {
+    let exact: &[(&str, &str)] = &[("te2.text_proj", "te2.text_projection.weight")];
+    let block: &[(&str, &str)] = &[
+        ("img_mod", "norm1.linear"),
+        ("img_q", "attn.to_q"),
+        ("img_k", "attn.to_k"),
+        ("img_v", "attn.to_v"),
+        ("img_q_norm", "attn.norm_q"),
+        ("img_k_norm", "attn.norm_k"),
+        ("img_out", "attn.to_out.0"),
+        ("dual.q", "attn2.to_q"),
+        ("dual.k", "attn2.to_k"),
+        ("dual.v", "attn2.to_v"),
+        ("dual.q_norm", "attn2.norm_q"),
+        ("dual.k_norm", "attn2.norm_k"),
+        ("dual.out", "attn2.to_out.0"),
+        ("img_ff_in", "ff.net.0.proj"),
+        ("img_ff_out", "ff.net.2"),
+        ("txt_mod", "norm1_context.linear"),
+        ("txt_q", "attn.add_q_proj"),
+        ("txt_k", "attn.add_k_proj"),
+        ("txt_v", "attn.add_v_proj"),
+        ("txt_q_norm", "attn.norm_added_q"),
+        ("txt_k_norm", "attn.norm_added_k"),
+        ("txt_out", "attn.to_add_out"),
+        ("txt_ff_in", "ff_context.net.0.proj"),
+        ("txt_ff_out", "ff_context.net.2"),
+    ];
+    let mut stems: Vec<(String, String)> = [
+        ("dit.x_embed", "dit.pos_embed.proj"),
+        ("dit.context_embed", "dit.context_embedder"),
+        (
+            "dit.t_embed.linear_1",
+            "dit.time_text_embed.timestep_embedder.linear_1",
+        ),
+        (
+            "dit.t_embed.linear_2",
+            "dit.time_text_embed.timestep_embedder.linear_2",
+        ),
+        (
+            "dit.y_embed.linear_1",
+            "dit.time_text_embed.text_embedder.linear_1",
+        ),
+        (
+            "dit.y_embed.linear_2",
+            "dit.time_text_embed.text_embedder.linear_2",
+        ),
+        ("dit.norm_out", "dit.norm_out.linear"),
+        ("dit.proj_out", "dit.proj_out"),
+    ]
+    .iter()
+    .chain(VAE_KL)
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    stems.extend(block.iter().map(|(a, b)| {
+        (
+            format!("dit.blocks.{{}}.{a}"),
+            format!("dit.transformer_blocks.{{}}.{b}"),
+        )
+    }));
+    stems.extend(clip_stems("te1", "te.text_model."));
+    stems.extend(clip_stems("te2", "te2.text_model."));
+    stems.extend(t5_stems("te3", "text_encoder_3."));
+    let stems = borrowed(&stems);
+    let plain = kernels(by_names(exact, &stems), 2);
+    let params = params_of(deployment);
+    let patch = (shape(&params, "dit.x_embed.w")[1] / 16) as f64;
+    let patch = patch.sqrt() as u64;
+    release(&params, |p, path, at| match path {
+        // The patch embedding a 16-channel latent's `patch`² convolution,
+        // the position table one `[1, positions, dim]` batch.
+        "dit.x_embed.w" => vec![(
+            "dit.pos_embed.proj.weight".to_string(),
+            vec![at[0], 16, patch, patch],
+        )],
+        "dit.pos_embed" => vec![("dit.pos_embed.pos_embed".to_string(), vec![1, at[0], at[1]])],
+        _ => plain(p, path, at),
+    })
+}
+
 /// A VAE weight's shape as its release stores it, from the flattened shape
 /// the state holds it at: a convolution's kernel `[out, in, k..]` (`dims`
 /// spatial axes, `3` wide but for a shortcut's, a quant conv's, a Wan
