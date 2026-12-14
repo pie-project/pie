@@ -230,8 +230,13 @@ Pre-existing failure on main, not caused by the redesign:
 - **`step::dflash` is device-unverified.** It is a 1:1 port of compat's `speculative.rs` and
   still needs a byte-identity and tokens/s check on a block-drafter deployment. The smallest
   Qwen3.5 dflash spec is `qwen35-d9b`.
-- **Driver performance (open).** One single-launch bench measured chatml at about 9% under compat
-  (316 vs 347 tok/s). Run-to-run noise is about ±7%. An interleaved A/B bench is pending.
+- **Driver performance: matches compat.** An earlier single-launch bench put chatml about 9%
+  under compat, but it ran on a debug host and is not representative. The real cost was
+  `token_id` scanning the whole vocabulary for non-special literals such as `<think>`: 3–6 ms
+  per request. The fix tries specials, then a single-token encode, then the scan. After it,
+  release A/B over 5 interleaved launches each: plain 409.8 vs 410.1 tok/s, speculative
+  408.9 vs 409.5, streamed 409.8 vs 409.9, TTFT 49.5 vs 49.9 ms. All within noise.
+  **Rule:** compare performance on release builds (`PIE_E2E_RELEASE=1`).
 - **Checkpoint formats in new-style models.** `checkpoints(b, s)` may return a list of
   `checkpoint(name, recognizes=, extra = extra(b, s))`. The import picks with the existing
   `read_one`, which requires exactly one format to recognize the checkpoint. There are no
