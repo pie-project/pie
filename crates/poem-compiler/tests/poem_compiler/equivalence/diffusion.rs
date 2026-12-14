@@ -318,6 +318,21 @@ fn wan_vae_blocks(rules: &mut Vec<(String, String)>, a: &str, b: &str, mid: bool
     }
 }
 
+/// A Wan VAE resnet's weights under `a`, the original code's under `b`
+/// (`residual.{0,2,3,6}`, `shortcut`).
+fn resnet_stems(
+    exact: &mut Vec<(String, String)>,
+    stems: &mut Vec<(String, String)>,
+    a: &str,
+    b: &str,
+) {
+    exact.push((format!("{a}.norm1.w"), format!("{b}.residual.0.gamma")));
+    exact.push((format!("{a}.norm2.w"), format!("{b}.residual.3.gamma")));
+    stems.push((format!("{a}.conv1"), format!("{b}.residual.2")));
+    stems.push((format!("{a}.conv2"), format!("{b}.residual.6")));
+    stems.push((format!("{a}.shortcut"), format!("{b}.shortcut")));
+}
+
 fn resnet_rules(rules: &mut Vec<(String, String)>, a: &str, b: &str, n1: &str, n2: &str) {
     rules.push((format!("{a}.norm1.w"), format!("{b}.{n1}")));
     rules.push((format!("{a}.norm2.w"), format!("{b}.{n2}")));
@@ -891,6 +906,187 @@ pub fn kandinsky_sr_release(deployment: &str) -> Tensors {
     ];
     stems.extend_from_slice(VAE_KL);
     release(&params_of(deployment), kernels(by_names(&exact, &stems), 2))
+}
+
+/// The flat index the Wan-style VAE of `params` stores the stage `stage`'s
+/// `block` under (`vae.{side}.{list}.{index}`): each stage's resnets, then
+/// its resampler if it has one, numbered on (`res` its resnets' state
+/// field, `conv` its resamplers').
+fn flat_index(params: &Params, res: &str, conv: &str, stage: usize, block: Option<usize>) -> usize {
+    let blocks = |s: usize| {
+        (0..)
+            .take_while(|b| params.contains_key(&format!("vae.{res}.{s}.{b}.conv1.w")))
+            .count()
+    };
+    let resampled = |s: usize| params.contains_key(&format!("vae.{conv}.{s}.w"));
+    let before: usize = (0..stage)
+        .map(|s| blocks(s) + usize::from(resampled(s)))
+        .sum();
+    before + block.unwrap_or_else(|| blocks(stage))
+}
+
+/// A Krea 2 release (`dit.`, a Qwen3-VL text encoder under `te.`, its Wan
+/// VAE under `vae.` as the original code names it) of the deployment
+/// `deployment`'s widths: the text projector one `[taps]` vector, the VAE's
+/// `conv1` head storing the mean and log-variance rows both.
+pub fn krea2_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let fusion = |a: &str, b: &str| -> Vec<(String, String)> {
+        [
+            ("prenorm.w", "prenorm.scale"),
+            ("wq", "attn.wq.weight"),
+            ("wk", "attn.wk.weight"),
+            ("wv", "attn.wv.weight"),
+            ("q_norm.w", "attn.qknorm.qnorm.scale"),
+            ("k_norm.w", "attn.qknorm.knorm.scale"),
+            ("gate", "attn.gate.weight"),
+            ("wo", "attn.wo.weight"),
+            ("postnorm.w", "postnorm.scale"),
+            ("mlp.gate", "mlp.gate.weight"),
+            ("mlp.up", "mlp.up.weight"),
+            ("mlp.down", "mlp.down.weight"),
+        ]
+        .iter()
+        .map(|(x, y)| (format!("{a}.{x}"), format!("{b}.{y}")))
+        .collect()
+    };
+    let mut exact: Vec<(String, String)> = [
+        ("dit.blocks.{}.mod_lin", "dit.blocks.{}.mod.lin"),
+        ("dit.txtfusion.txt_norm.w", "dit.txtmlp.0.scale"),
+        ("dit.last_norm.w", "dit.last.norm.scale"),
+        ("dit.last_mod", "dit.last.modulation.lin"),
+        ("vae.denorm_bias", ""),
+        ("vae.denorm_scale", ""),
+        ("vae.z_mean", ""),
+        ("vae.z_rstd", ""),
+    ]
+    .iter()
+    .chain(QWEN3_TE)
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    exact.extend(fusion("dit.blocks.{}", "dit.blocks.{}"));
+    exact.extend(fusion(
+        "dit.txtfusion.layerwise.{}",
+        "dit.txtfusion.layerwise_blocks.{}",
+    ));
+    exact.extend(fusion(
+        "dit.txtfusion.refiners.{}",
+        "dit.txtfusion.refiner_blocks.{}",
+    ));
+    let mut stems: Vec<(String, String)> = [
+        ("dit.first", "dit.first"),
+        ("dit.tmlp_0", "dit.tmlp.0"),
+        ("dit.tmlp_2", "dit.tmlp.2"),
+        ("dit.tproj", "dit.tproj.1"),
+        ("dit.txtfusion.txt_fc1", "dit.txtmlp.1"),
+        ("dit.txtfusion.txt_fc2", "dit.txtmlp.3"),
+        ("dit.last_linear", "dit.last.linear"),
+        ("vae.post_quant_conv", "vae.conv2"),
+        ("vae.dec_in", "vae.decoder.conv1"),
+        ("vae.dec_out", "vae.decoder.head.2"),
+        ("vae.enc_in", "vae.encoder.conv1"),
+        ("vae.enc_out", "vae.encoder.head.2"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    for (side, name) in [("dec", "decoder"), ("enc", "encoder")] {
+        exact.push((
+            format!("vae.{side}_norm.w"),
+            format!("vae.{name}.head.0.gamma"),
+        ));
+        exact.push((
+            format!("vae.{side}_mid.norm.w"),
+            format!("vae.{name}.middle.1.norm.gamma"),
+        ));
+        stems.push((
+            format!("vae.{side}_mid.to_qkv"),
+            format!("vae.{name}.middle.1.to_qkv"),
+        ));
+        stems.push((
+            format!("vae.{side}_mid.proj"),
+            format!("vae.{name}.middle.1.proj"),
+        ));
+        for (r, at) in [("res0", 0), ("res1", 2)] {
+            resnet_stems(
+                &mut exact,
+                &mut stems,
+                &format!("vae.{side}_mid.{r}"),
+                &format!("vae.{name}.middle.{at}"),
+            );
+        }
+    }
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    let n_taps = (0..)
+        .take_while(|i| params.contains_key(&format!("dit.txtfusion.proj_w.{i}")))
+        .count() as u64;
+    release(
+        &params,
+        kernels(
+            |p, path, shape_| {
+                if path.starts_with("dit.txtfusion.proj_w.") {
+                    return vec![(
+                        "dit.txtfusion.projector.weight".to_string(),
+                        vec![1, n_taps],
+                    )];
+                }
+                if path == "dit.last_mod" {
+                    return vec![(
+                        "dit.last.modulation.lin".to_string(),
+                        vec![1, 2, shape_[0] / 2],
+                    )];
+                }
+                if let Some(leg) = path.strip_prefix("vae.quant_conv.") {
+                    let w = shape(p, "vae.quant_conv.w");
+                    let rows = 2 * w[0];
+                    return match leg {
+                        "w" => vec![(
+                            "vae.conv1.weight".to_string(),
+                            [&[rows][..], &w[1..]].concat(),
+                        )],
+                        _ => vec![("vae.conv1.bias".to_string(), vec![rows])],
+                    };
+                }
+                // A Wan VAE's resnets and resamplers, numbered on flat.
+                for (name, res, conv, sampler) in [
+                    ("decoder", "dec_up_res", "dec_up_conv", "upsamples"),
+                    ("encoder", "enc_dn_res", "enc_dn_conv", "downsamples"),
+                ] {
+                    let segs: Vec<&str> = path.split('.').collect();
+                    if segs.len() > 4 && segs[1] == res {
+                        let (s, b): (usize, usize) =
+                            (segs[2].parse().unwrap(), segs[3].parse().unwrap());
+                        let i = flat_index(p, res, conv, s, Some(b));
+                        let leaf = match segs[4..].join(".").as_str() {
+                            "norm1.w" => "residual.0.gamma",
+                            "conv1.w" => "residual.2.weight",
+                            "conv1.bias" => "residual.2.bias",
+                            "norm2.w" => "residual.3.gamma",
+                            "conv2.w" => "residual.6.weight",
+                            "conv2.bias" => "residual.6.bias",
+                            "shortcut.w" => "shortcut.weight",
+                            "shortcut.bias" => "shortcut.bias",
+                            _ => panic!("no rule names `{path}`"),
+                        };
+                        return vec![(format!("vae.{name}.{sampler}.{i}.{leaf}"), shape_.to_vec())];
+                    }
+                    if segs.len() == 4 && segs[1] == conv {
+                        let s: usize = segs[2].parse().unwrap();
+                        let i = flat_index(p, res, conv, s, None);
+                        let suffix = if segs[3] == "w" { "weight" } else { "bias" };
+                        return vec![(
+                            format!("vae.{name}.{sampler}.{i}.resample.1.{suffix}"),
+                            shape_.to_vec(),
+                        )];
+                    }
+                }
+                plain(p, path, shape_)
+            },
+            3,
+        ),
+    )
 }
 
 /// An SD3.5 diffusers pipeline (`dit.`, CLIP-L under `te.`, CLIP-G under
