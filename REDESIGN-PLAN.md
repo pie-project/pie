@@ -240,3 +240,15 @@ Pre-existing failure on main, not caused by the redesign:
   stored extent and fails at boot, naming the tensor. Values with no tensor shape (rope theta,
   eps) are what the entry file states, unchecked. Parts are collected per chosen format in
   `live_parts`.
+- **Shape checks.** `Program::import` checks whole-tensor raw reads against the stored
+  extents. Slice, concat and quantized-unpack reads are left to the plan-time
+  `verify::check_contract`, pending confirmation that it runs on every serving boot path
+  before the first forward.
+- **`//lib/` inside lib files.** While both styles coexist, files under `models/lib/` may
+  still `load("//lib/…")`. New-style entry and family files must use `./` or `../`.
+  **TODO at SPECS removal:** rewrite the six lib loads as relative paths in one go. This
+  changes old package digests, which no longer matter at that point.
+- **qwen35 transition layout.** The new family is `models/lib/qwen35.poem`, for the
+  transition only. Entries are top-level `models/qwen35_<size>.poem`, which the catalog
+  ignores. After the last spec moves, the old file is deleted and the family becomes
+  `models/qwen35.poem`.
