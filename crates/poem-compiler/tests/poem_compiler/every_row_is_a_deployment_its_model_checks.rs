@@ -67,6 +67,14 @@ fn a_deployment_is_checked_against_its_model() {
     .expect("a bf16 qwen36-27b serves its vision tower without a drafter");
     assert!(
         check(
+            "qwen38-27b",
+            deploy(&[Dtype::U4g64], 1, &["vision"], Some("dspark")),
+            Platform::Cuda
+        )
+        .is_err()
+    );
+    assert!(
+        check(
             "qwen36-27b",
             deploy(&[Dtype::Bf16], 1, &["selfcond"], None),
             Platform::Cuda

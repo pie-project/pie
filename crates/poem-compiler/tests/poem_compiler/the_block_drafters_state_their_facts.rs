@@ -37,14 +37,14 @@ fn top_k(op: &Operation) -> bool {
 
 #[test]
 fn the_block_drafters_state_their_facts_every_case() {
-    every_drafter_text_states_its_block();
+    every_drafter_states_its_block();
     a_plain_row_states_no_drafter();
     the_dflash2_plan_convolves_and_reads_its_block_out_once();
     the_dspark_plan_walks_a_bigram_from_the_anchor();
     a_drafter_head_reads_its_block_both_ways();
 }
 
-fn every_drafter_text_states_its_block() {
+fn every_drafter_states_its_block() {
     let drafter = |rows, mask_token, proposals_from| BlockDrafter {
         rows,
         mask_token,
@@ -54,6 +54,7 @@ fn every_drafter_text_states_its_block() {
         ("qwen36-27b-dflash-", drafter(16, 248_070, 1)),
         ("qwen36-35b-a3b-dflash-", drafter(16, 248_077, 1)),
         ("qwen38-27b-dflash2-", drafter(8, 248_070, 1)),
+        ("qwen38-27b-vision-dflash2-", drafter(8, 248_070, 1)),
         ("qwen36-35b-a3b-dflash2-", drafter(8, 248_077, 1)),
         ("qwen38-27b-dspark-", drafter(15, 248_200, 0)),
         ("gemma4-26b-a4b-dflash-", drafter(16, 4, 1)),
@@ -157,7 +158,7 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
     use ztensor::Leaf;
     use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
-    fn recorded_reads(trunk: &str, head: &str, weights: Dtype) -> Vec<String> {
+    fn recorded_reads(trunk: &str, head: &str, weights: Dtype, parts: &[&str]) -> Vec<String> {
         let package =
             poem_compiler::catalog::package_of("qwen38-27b").expect("qwen38-27b package exists");
         let deploy = poem::star::Deploy {
@@ -165,7 +166,7 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
             kv: Dtype::Bf16,
             tp: 1,
             ep: 1,
-            parts: Vec::new(),
+            parts: parts.iter().map(|part| (*part).into()).collect(),
             drafter: Some("dflash2".into()),
             yarn: None,
             tap: None,
@@ -356,7 +357,7 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
 
     // HF BF16 target (`is_mlx == false`): trunk norms are zero-centered as stored,
     // whereas DFlash2 auxiliary norms store direct multipliers and must subtract 1.0.
-    let hf_log = recorded_reads("model.language_model.", "lm_head.weight", Dtype::Bf16);
+    let hf_log = recorded_reads("model.language_model.", "lm_head.weight", Dtype::Bf16, &[]);
     assert!(
         !read_of(&hf_log, "final_norm.w").contains(&minus_one),
         "HF Qwen3.8 trunk norm is already zero-centered"
@@ -374,6 +375,10 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
         "language_model.model.",
         "language_model.lm_head.weight",
         Dtype::U4g64,
+        &["vision"],
+    );
+    assert!(
+        read_of(&mlx_log, "tower.patch_embed.w").contains("vision_tower.patch_embed.proj.weight")
     );
     assert!(
         read_of(&mlx_log, "final_norm.w").contains(&minus_one),
