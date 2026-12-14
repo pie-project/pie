@@ -1,0 +1,57 @@
+# Qwen 4 35B-A3B (`Qwen/Qwen4-35B-A3B`): hyper-connected streams over gated
+# delta-net layers, routed experts, an n-gram embedding, its MTP head and
+# vision tower.
+
+load("./lib/qwen4.poem", "qwen4")
+
+QWEN4_35B_A3B = struct(
+    layers = 40,
+    vocab = 248320,
+    hidden = 2048,
+    attn_every = 4,
+    q_heads = 16,
+    kv_heads = 2,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    yarn_native = 1048576,
+    mrope_sections = [11, 11, 10],
+    k_heads = 16,
+    v_heads = 32,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    streams = 4,
+    lowrank = 256,
+    experts = 256,
+    top_k = 8,
+    inter = 512,
+    shared_inter = 512,
+    ple_layer = 1,
+    ple_heads_per_ngram = 8,
+    ple_ngram = 3,
+    ple_base_vocab = 10000000,
+    ple_divisible_by = 512,
+    ple_split_parts = 128,
+    ple_seed = 1234,
+    ple_conv_kernel = 4,
+    index_heads = 4,
+    index_head_dim = 128,
+    index_budget = 2048,
+    index_ratio = 4,
+    draft_depth = 2,
+    eos = 248044,
+    norm_eps = 1e-6,
+    vision_depth = 27,
+    vision_hidden = 1152,
+    vision_heads = 16,
+    vision_inter = 4304,
+    vision_patch = 16,
+    vision_temporal = 2,
+    vision_merge = 2,
+    vision_grid_side = 48,
+    vision_theta = 10000.0,
+    vision_norm_eps = 1e-6,
+)
+
+MODEL = qwen4(QWEN4_35B_A3B)

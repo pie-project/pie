@@ -208,6 +208,15 @@ fn nvfp4(tensors: Vec<Held>, prefix: &str) -> Vec<Held> {
 /// at one dtype, imported to it as its target (`gate_by_target`): how many
 /// were gated each way. A model id no entry serves fails it.
 pub fn closure(package: &str, moved: &[(&str, &str)]) -> (usize, usize) {
+    closure_with(package, moved, None)
+}
+
+/// [`closure`], the media markers found at `ids`, the release tokenizer's.
+pub fn closure_with(
+    package: &str,
+    moved: &[(&str, &str)],
+    ids: Option<&super::Ids>,
+) -> (usize, usize) {
     let moved: std::collections::BTreeMap<&str, &str> = moved.iter().copied().collect();
     let (mut weighed, mut targeted) = (0, 0);
     for d in poem_compiler::catalog::repository()
@@ -218,10 +227,10 @@ pub fn closure(package: &str, moved: &[(&str, &str)]) -> (usize, usize) {
         let entry = moved
             .get(id)
             .unwrap_or_else(|| panic!("`{}`: no program serves `{id}`", d.name));
-        super::gate(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
+        super::gate(&d.name, entry, None, ids).unwrap_or_else(|e| panic!("{e}"));
         weighed += 1;
         if d.deploy.weights.len() == 1 {
-            super::gate_by_target(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
+            super::gate_by_target(&d.name, entry, None, ids).unwrap_or_else(|e| panic!("{e}"));
             targeted += 1;
         }
     }
@@ -290,6 +299,193 @@ pub fn bonsai_mlx(dir: &Path, c: &Bonsai, edit: impl FnOnce(&mut Vec<Held>)) -> 
         put("mlp.gate_proj.weight", vec![c.inter, c.hidden], "BF16");
         put("mlp.up_proj.weight", vec![c.inter, c.hidden], "BF16");
         put("mlp.down_proj.weight", vec![c.hidden, c.inter], "BF16");
+    }
+    edit(&mut tensors);
+    sparse_safetensors(&dir.join("model.safetensors"), tensors)
+}
+
+/// Qwen 4's dimensions, as its entries state them.
+pub struct Qwen4 {
+    pub layers: u64,
+    pub vocab: u64,
+    pub hidden: u64,
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub k_heads: u64,
+    pub v_heads: u64,
+    pub k_dim: u64,
+    pub v_dim: u64,
+    pub conv_kernel: u64,
+    pub streams: u64,
+    pub lowrank: u64,
+    pub experts: u64,
+    pub inter: u64,
+    pub shared_inter: u64,
+    pub ple_layer: u64,
+    pub ple_heads_per_ngram: u64,
+    pub ple_ngram: u64,
+    pub ple_base_vocab: u64,
+    pub ple_divisible_by: u64,
+    pub ple_split_parts: u64,
+    pub ple_conv_kernel: u64,
+    pub index_heads: u64,
+    pub index_head_dim: u64,
+    pub vision_depth: u64,
+    pub vision_hidden: u64,
+    pub vision_inter: u64,
+}
+
+impl Qwen4 {
+    /// The n-gram table's rows: a prime a head from the base vocabulary up,
+    /// summed and padded, as the checkpoint's own code derives them.
+    fn ple_rows(&self) -> u64 {
+        let is_prime = |v: u64| v >= 2 && (2..).take_while(|d| d * d <= v).all(|d| v % d != 0);
+        let heads = (self.ple_ngram - 1) * self.ple_heads_per_ngram;
+        let (mut total, mut prime) = (0, self.ple_base_vocab - 1);
+        for _ in 0..heads {
+            prime += 1;
+            while !is_prime(prime) {
+                prime += 1;
+            }
+            total += prime;
+        }
+        total.div_ceil(self.ple_divisible_by) * self.ple_divisible_by
+    }
+}
+
+/// A Qwen 4 checkpoint as Transformers stores it (bf16) under `dir`: the
+/// trunk under `model.language_model.`, each layer's routed experts fused
+/// (`gate_up_proj`), the n-gram table in `ple_split_parts` shards, with
+/// its MTP head (`mtp.`) and tower (`model.visual.`) where asked; its
+/// tensors changed by `edit` first.
+pub fn qwen4_hf(
+    dir: &Path,
+    c: &Qwen4,
+    mtp: bool,
+    tower: bool,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let sh = c.streams * c.hidden;
+    let qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim;
+    let v_w = c.v_heads * c.v_dim;
+    let mut tensors: Vec<Held> = Vec::new();
+    let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
+    let t = |leaf: &str| format!("model.language_model.{leaf}");
+    put(t("embed_tokens.weight"), vec![c.vocab, c.hidden]);
+    put("lm_head.weight".to_string(), vec![c.vocab, c.hidden]);
+    let mixer = |put: &mut dyn FnMut(String, Vec<u64>), site: &str, injects: bool| {
+        put(format!("{site}.hc_norm.weight"), vec![sh]);
+        put(format!("{site}.input_mix_weight_down.weight"), vec![c.lowrank, sh]);
+        put(format!("{site}.input_mix_weight_up.weight"), vec![sh, c.lowrank]);
+        if injects {
+            put(format!("{site}.block_inject_weight.weight"), vec![c.streams, sh]);
+        }
+    };
+    let attention = |put: &mut dyn FnMut(String, Vec<u64>), n: &dyn Fn(&str) -> String| {
+        let (q, kv) = (c.q_heads * c.head_dim, c.kv_heads * c.head_dim);
+        put(n("self_attn.q_proj.weight"), vec![2 * q, c.hidden]);
+        put(n("self_attn.k_proj.weight"), vec![kv, c.hidden]);
+        put(n("self_attn.v_proj.weight"), vec![kv, c.hidden]);
+        put(n("self_attn.o_proj.weight"), vec![c.hidden, q]);
+        put(n("self_attn.q_norm.weight"), vec![c.head_dim]);
+        put(n("self_attn.k_norm.weight"), vec![c.head_dim]);
+    };
+    let routed = |put: &mut dyn FnMut(String, Vec<u64>), n: &dyn Fn(&str) -> String| {
+        put(n("mlp.gate.weight"), vec![c.experts, c.hidden]);
+        put(n("mlp.experts.gate_up_proj"), vec![c.experts, 2 * c.inter, c.hidden]);
+        put(n("mlp.experts.down_proj"), vec![c.experts, c.hidden, c.inter]);
+        put(n("mlp.shared_expert.gate_proj.weight"), vec![c.shared_inter, c.hidden]);
+        put(n("mlp.shared_expert.up_proj.weight"), vec![c.shared_inter, c.hidden]);
+        put(n("mlp.shared_expert.down_proj.weight"), vec![c.hidden, c.shared_inter]);
+        put(n("mlp.shared_expert_gate.weight"), vec![1, c.hidden]);
+    };
+    for l in 0..c.layers {
+        let n = |leaf: &str| t(&format!("layers.{l}.{leaf}"));
+        if l % 4 == 3 {
+            attention(&mut put, &n);
+            let ihd = c.index_head_dim;
+            put(n("self_attn.indexer.index_qk_proj.weight"), vec![c.index_heads * ihd + ihd, c.hidden]);
+            put(n("self_attn.indexer.q_layernorm.weight"), vec![ihd]);
+            put(n("self_attn.indexer.k_layernorm.weight"), vec![ihd]);
+        } else {
+            put(n("linear_attn.in_proj_qkv.weight"), vec![qkv, c.hidden]);
+            put(n("linear_attn.in_proj_z.weight"), vec![v_w, c.hidden]);
+            put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
+            put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
+            put(n("linear_attn.conv1d.weight"), vec![qkv, 1, c.conv_kernel]);
+            put(n("linear_attn.dt_bias"), vec![c.v_heads]);
+            put(n("linear_attn.A_log"), vec![c.v_heads]);
+            put(n("linear_attn.norm.weight"), vec![c.v_dim]);
+            put(n("linear_attn.out_proj.weight"), vec![c.hidden, v_w]);
+        }
+        mixer(&mut put, &n("attn_hyper_connection"), true);
+        mixer(&mut put, &n("mlp_hyper_connection"), true);
+        routed(&mut put, &n);
+    }
+    let heads = (c.ple_ngram - 1) * c.ple_heads_per_ngram;
+    let p = |leaf: &str| t(&format!("layers.{}.ple.{leaf}", c.ple_layer));
+    for i in 0..c.ple_split_parts {
+        put(
+            p(&format!("ple_embedding.ngram_embedding.shard_{i}.weight")),
+            vec![c.ple_rows() / c.ple_split_parts, c.hidden / heads],
+        );
+    }
+    put(p("key_proj.weight"), vec![sh, c.hidden]);
+    put(p("value_proj.weight"), vec![c.hidden, c.hidden]);
+    for norm in ["norm_key", "norm_query", "norm_conv"] {
+        put(p(&format!("{norm}.weight")), vec![sh]);
+    }
+    put(p("conv1d.weight"), vec![sh, 1, c.ple_conv_kernel]);
+    mixer(&mut put, &t("hyper_connection_mixer"), false);
+    if mtp {
+        put("mtp.pre_fc_norm_embedding.weight".to_string(), vec![c.hidden]);
+        put("mtp.pre_fc_norm_hidden.weight".to_string(), vec![sh]);
+        put("mtp.fc_embedding.weight".to_string(), vec![c.hidden, c.hidden]);
+        put("mtp.fc_hidden.weight".to_string(), vec![c.hidden, c.hidden]);
+        let n = |leaf: &str| format!("mtp.layers.0.{leaf}");
+        attention(&mut put, &n);
+        mixer(&mut put, &n("attn_hyper_connection"), true);
+        mixer(&mut put, &n("mlp_hyper_connection"), true);
+        routed(&mut put, &n);
+        mixer(&mut put, "mtp.hyper_connection_mixer", false);
+    }
+    if tower {
+        let (th, ti) = (c.vision_hidden, c.vision_inter);
+        let v = |leaf: &str| format!("model.visual.{leaf}");
+        put(v("patch_embed.proj.weight"), vec![th, 3, 2, 16, 16]);
+        put(v("patch_embed.proj.bias"), vec![th]);
+        put(v("pos_embed.weight"), vec![48 * 48, th]);
+        for b in 0..c.vision_depth {
+            let n = |leaf: &str| v(&format!("blocks.{b}.{leaf}"));
+            for (leaf, shape) in [
+                ("norm1.weight", vec![th]),
+                ("norm1.bias", vec![th]),
+                ("attn.qkv.weight", vec![3 * th, th]),
+                ("attn.qkv.bias", vec![3 * th]),
+                ("attn.proj.weight", vec![th, th]),
+                ("attn.proj.bias", vec![th]),
+                ("norm2.weight", vec![th]),
+                ("norm2.bias", vec![th]),
+                ("mlp.linear_fc1.weight", vec![ti, th]),
+                ("mlp.linear_fc1.bias", vec![ti]),
+                ("mlp.linear_fc2.weight", vec![th, ti]),
+                ("mlp.linear_fc2.bias", vec![th]),
+            ] {
+                put(n(leaf), shape);
+            }
+        }
+        let merged = 4 * th;
+        for (leaf, shape) in [
+            ("merger.norm.weight", vec![th]),
+            ("merger.norm.bias", vec![th]),
+            ("merger.linear_fc1.weight", vec![merged, merged]),
+            ("merger.linear_fc1.bias", vec![merged]),
+            ("merger.linear_fc2.weight", vec![c.hidden, merged]),
+            ("merger.linear_fc2.bias", vec![c.hidden]),
+        ] {
+            put(v(leaf), shape);
+        }
     }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
