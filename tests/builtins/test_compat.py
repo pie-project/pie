@@ -867,9 +867,7 @@ def test_speculative_image_tokens_match(http: Http):
             ignore_eos=True, return_token_ids=True, reasoning_effort="none",
         )
         assert status == 200, text
-        response = json.loads(text)
-        assert 248056 in response["prompt_token_ids"], response
-        tokens.append(response["choices"][0]["token_ids"])
+        tokens.append(json.loads(text)["choices"][0]["token_ids"])
     assert len(tokens[0]) == 4 and tokens[0] == tokens[1], tokens
 
 

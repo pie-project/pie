@@ -69,6 +69,12 @@ fn every_drafter_states_its_block() {
                 seams.iter().any(|s| s.contains("mtp")),
                 "{prefix}* on {platform:?} plants no draft seam; seams are {seams:?}"
             );
+            for node in &trace.nodes {
+                if let Operation::Sampling(Sampling::SelectorWalk { unary, .. }) = node.op {
+                    let unmasked = |op: &Operation| matches!(op, Operation::Sampling(Sampling::TopK { values, .. }) if *values == unary);
+                    assert_eq!(count(&trace, unmasked) == 0, prefix.contains("-vision-"));
+                }
+            }
         }
     }
 }
