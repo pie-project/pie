@@ -161,3 +161,59 @@ fn acts_are_acted_precisions() {
         assert!(why.contains(says), "{stated}: {why}");
     }
 }
+
+#[test]
+fn a_model_states_it_group_by_group() {
+    let entry = ENTRY.replace(
+        "acts = [dtype.nvfp4a4]",
+        "acts = {\"proj\": dtype.nvfp4a4, \"mid\": [dtype.e4m3tile128a8, dtype.nvfp4a4]}",
+    );
+    let p = program(&entry).unwrap_or_else(|e| panic!("{e:#}"));
+    // Each group named as it is stored; the head, named by none, reads as
+    // it is.
+    assert_eq!(
+        p.stored_acts(&stored()).unwrap(),
+        [
+            ("mid".to_string(), ActQuant::Nvfp4),
+            ("proj".to_string(), ActQuant::Nvfp4),
+        ]
+        .into()
+    );
+    // A group stored otherwise than it is named at reads as it is.
+    let mut fp8 = stored();
+    fp8.insert("a".to_string(), Precision::of(Dtype::E4m3tile128));
+    fp8.insert("b".to_string(), Precision::of(Dtype::E4m3tile128));
+    assert_eq!(
+        p.stored_acts(&fp8).unwrap(),
+        [("mid".to_string(), ActQuant::E4m3 { gran: 128 })].into()
+    );
+    let knobs = Knobs {
+        precisions: stored(),
+        ..Knobs::default()
+    };
+    let trace = p
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        quantized(&trace),
+        [
+            ("a".to_string(), Some(ActQuant::Nvfp4)),
+            ("b".to_string(), Some(ActQuant::Nvfp4)),
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn a_group_by_group_statement_names_declared_groups_and_mixes_no_list() {
+    for (stated, says) in [
+        ("{\"nowhere\": dtype.nvfp4a4}", "names the group `nowhere`"),
+        ("{\"proj\": dtype.nvfp4}", "lists acted precisions"),
+        ("[{\"proj\": dtype.nvfp4a4}]", "lists acted precisions"),
+        ("{\"proj\": [dtype.nvfp4a4, dtype.nvfp4a4]}", "twice"),
+    ] {
+        let entry = ENTRY.replace("[dtype.nvfp4a4]", stated);
+        let why = format!("{:#}", program(&entry).unwrap_err());
+        assert!(why.contains(says), "{stated}: {why}");
+    }
+}

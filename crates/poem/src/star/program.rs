@@ -660,6 +660,19 @@ impl Program {
                     .collect()
             })
             .unwrap_or_default();
+        let frozen = model
+            .value()
+            .downcast_ref::<FrozenModel>()
+            .expect("a program's `MODEL` is a model");
+        if let Acts::ByGroup(by) = acts_of(frozen.acts.to_value())? {
+            let declared: BTreeSet<&String> = groups.values().collect();
+            if let Some(unknown) = by.keys().find(|g| !declared.contains(g)) {
+                anyhow::bail!(
+                    "`{key}`: `model(..., acts = ...)` names the group `{unknown}`, and the model \
+                     declares {declared:?}"
+                );
+            }
+        }
         let media = declared_media(&model);
         // TRANSITIONAL: a still's markers, which today's host splices, are
         // each one token of the model's tokenizer, pinned at its id.
@@ -772,8 +785,8 @@ impl Program {
     /// The quantization of the activations each group of weights reads,
     /// served as `precisions` (as stored) holds them: where every weight of
     /// the group `precisions` names is held at one dtype the model states
-    /// how it computes over (`model(..., acts = ...)`). A deployment's
-    /// `act` knob, where given, is that instead.
+    /// it computes over (`model(..., acts = ...)`), for every group or for
+    /// that one. A deployment's `act` knob, where given, is that instead.
     pub fn stored_acts(
         &self,
         precisions: &BTreeMap<String, crate::Precision>,
@@ -790,8 +803,11 @@ impl Program {
         }
         let mut stated = BTreeMap::new();
         for (group, dtypes) in by_group {
-            let acted: Vec<&(Dtype, poem_ir::ActQuant)> =
-                acts.iter().filter(|(d, _)| dtypes.contains(d)).collect();
+            let acted: Vec<&(Dtype, poem_ir::ActQuant)> = acts
+                .of(group)
+                .iter()
+                .filter(|(d, _)| dtypes.contains(d))
+                .collect();
             match (acted.as_slice(), dtypes.len()) {
                 ([], _) => {}
                 ([(_, act)], 1) => {
@@ -1693,32 +1709,71 @@ fn stated_of(
     Ok((tokenizers, parts))
 }
 
-/// The activations' quantization `acts` (`model(..., acts = ...)`) states
-/// for each stored dtype: a list of acted precisions, one a dtype.
-fn acts_of(acts: Value<'_>) -> anyhow::Result<Vec<(Dtype, poem_ir::ActQuant)>> {
+/// The acted precisions a model states it computes over
+/// (`model(..., acts = ...)`): each a stored dtype and the quantization of
+/// the activations a product over it reads.
+type Acted = Vec<(Dtype, poem_ir::ActQuant)>;
+
+/// What `model(..., acts = ...)` states: for every group alike (a list of
+/// acted precisions), or group by group (a dict of a group to one, or a
+/// list of them).
+enum Acts {
+    Every(Acted),
+    ByGroup(BTreeMap<String, Acted>),
+}
+
+impl Acts {
+    /// The acted precisions the group `group` computes over.
+    fn of(&self, group: &str) -> &[(Dtype, poem_ir::ActQuant)] {
+        match self {
+            Acts::Every(acted) => acted,
+            Acts::ByGroup(by) => by.get(group).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
+/// The acts `acts` (`model(..., acts = ...)`) states.
+fn acts_of(acts: Value<'_>) -> anyhow::Result<Acts> {
     let said = || {
         anyhow::anyhow!(
-            "`model(..., acts = ...)` lists acted precisions (`dtype.e4m3tile128a8`), not {acts}"
+            "`model(..., acts = ...)` lists acted precisions (`[dtype.e4m3tile128a8]`), or \
+             maps a group to one or a list of them (`{{\"experts\": dtype.nvfp4a4}}`), not {acts}"
         )
     };
-    let list = starlark::values::list::ListRef::from_value(acts).ok_or_else(said)?;
-    let mut by_dtype: Vec<(Dtype, poem_ir::ActQuant)> = Vec::new();
-    for item in list.iter() {
-        let Some(crate::Precision {
-            dtype,
-            act: Some(act),
-        }) = item
-            .downcast_ref::<crate::star::values::PrecisionValue>()
-            .map(|p| p.0)
-        else {
-            return Err(said());
+    // One acted precision, or a list of them, one a dtype.
+    let acted = |value: Value<'_>| -> anyhow::Result<Acted> {
+        let items: Vec<Value<'_>> = match starlark::values::list::ListRef::from_value(value) {
+            Some(list) => list.iter().collect(),
+            None => vec![value],
         };
-        if by_dtype.iter().any(|(d, _)| *d == dtype) {
-            anyhow::bail!("`model(..., acts = ...)` states {dtype:?}'s activations twice");
+        let mut by_dtype: Acted = Vec::new();
+        for item in items {
+            let Some(crate::Precision {
+                dtype,
+                act: Some(act),
+            }) = item
+                .downcast_ref::<crate::star::values::PrecisionValue>()
+                .map(|p| p.0)
+            else {
+                return Err(said());
+            };
+            if by_dtype.iter().any(|(d, _)| *d == dtype) {
+                anyhow::bail!("`model(..., acts = ...)` states {dtype:?}'s activations twice");
+            }
+            by_dtype.push((dtype, act));
         }
-        by_dtype.push((dtype, act));
+        Ok(by_dtype)
+    };
+    if starlark::values::list::ListRef::from_value(acts).is_some() {
+        return Ok(Acts::Every(acted(acts)?));
     }
-    Ok(by_dtype)
+    let entries = dict_entries(acts).ok_or_else(said)?;
+    let mut by_group = BTreeMap::new();
+    for (group, value) in entries {
+        let group = group.unpack_str().ok_or_else(said)?;
+        by_group.insert(group.to_string(), acted(value)?);
+    }
+    Ok(Acts::ByGroup(by_group))
 }
 
 /// The dtype `model` keeps its kv in, if it states one.
