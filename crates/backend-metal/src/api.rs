@@ -1180,7 +1180,11 @@ impl Engine for Metal {
             },
             has_lora: true,
             pages_per_lane: false,
-            hold_for_arrivals: false,
+            // A short prompt's fire costs its weights' read whatever its
+            // rows (every expert's, on a MoE): requests arriving together
+            // prefill in one fire, the later ones not waiting out the
+            // first one's (one frame of prompts goes at a time).
+            hold_for_arrivals: true,
             has_attn_page_mask: false,
             draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
             draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),

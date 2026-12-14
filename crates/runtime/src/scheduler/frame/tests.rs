@@ -48,6 +48,8 @@ fn frame_every_case() {
     a_parked_owner_s_complete_frame_goes_without_waiting_on_the_boundary();
     processes_over_the_execution_permits_joining_together_all_finish();
     joiners_waiting_on_a_claimant_s_prefix_hold_no_frame();
+    prompts_arriving_together_wait_for_each_other_on_an_idle_device();
+    a_lone_arrival_and_a_busy_device_hold_for_no_one();
 }
 
 /// More processes than execution permits arrive together (lanes would
@@ -1312,5 +1314,80 @@ fn consumed_release_leaves_no_phantom_hold_for_bystander() {
             FramePlan::Dispatch(_)
         ),
         "a drained release must not hold for a staged bystander"
+    );
+}
+
+/// Processes started together, with the device idle and no concurrency
+/// limit (so no execution gate says they came): the first one's prompt
+/// waits for the others' rather than going alone and holding theirs behind
+/// it, and once all are in they seal in one frame. An arrival that never
+/// fires holds the frame no longer than the hold.
+fn prompts_arriving_together_wait_for_each_other_on_an_idle_device() {
+    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let (a, b, c) = (pid(), pid(), pid());
+    for owner in [a, b, c] {
+        policy.on_process_arrived(owner);
+    }
+    let t0 = Instant::now();
+    policy.on_fire_enqueued(stamp(a, 0, 0, 1), Some(a), 10, 30, 1);
+    let queued: QueuedFireIds = [10].into_iter().collect();
+    assert!(
+        matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
+        "a's prompt waits for b's and c's"
+    );
+    policy.on_fire_enqueued(stamp(b, 0, 0, 1), Some(b), 11, 25, 1);
+    policy.on_fire_enqueued(stamp(c, 0, 0, 1), Some(c), 12, 40, 1);
+    let queued: QueuedFireIds = [10, 11, 12].into_iter().collect();
+    let mut sealed = fires(&plan(&mut policy, &queued, Instant::now()));
+    sealed.sort_unstable();
+    assert_eq!(sealed, vec![10, 11, 12], "all three prefill in one frame");
+
+    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let (d, never) = (pid(), pid());
+    policy.on_process_arrived(d);
+    policy.on_process_arrived(never);
+    policy.on_fire_enqueued(stamp(d, 0, 0, 1), Some(d), 20, 30, 1);
+    let queued: QueuedFireIds = [20].into_iter().collect();
+    let late = Instant::now() + Duration::from_micros(ARRIVAL_HOLD_US + 1);
+    assert_eq!(
+        fires(&plan(&mut policy, &queued, late)),
+        vec![20],
+        "an arrival that never fires holds no longer than the hold"
+    );
+}
+
+/// The hold costs a lone request nothing (its own fire is in), nor a
+/// prompt arriving beside a running decode (the device is busy), and an
+/// engine without it never holds.
+fn a_lone_arrival_and_a_busy_device_hold_for_no_one() {
+    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let alone = pid();
+    policy.on_process_arrived(alone);
+    policy.on_fire_enqueued(stamp(alone, 0, 0, 1), Some(alone), 30, 30, 1);
+    let queued: QueuedFireIds = [30].into_iter().collect();
+    assert_eq!(fires(&plan(&mut policy, &queued, Instant::now())), vec![30]);
+
+    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let (first, second) = (pid(), pid());
+    policy.on_process_arrived(first);
+    policy.on_process_arrived(second);
+    policy.on_fire_enqueued(stamp(first, 0, 0, 1), Some(first), 40, 30, 1);
+    let queued: QueuedFireIds = [40].into_iter().collect();
+    assert_eq!(
+        fires(&plan_in_flight(&mut policy, &queued, Instant::now())),
+        vec![40],
+        "a busy device does not hold"
+    );
+
+    let mut policy = FramePolicy::new(1, 64, 4096, None);
+    let (first, second) = (pid(), pid());
+    policy.on_process_arrived(first);
+    policy.on_process_arrived(second);
+    policy.on_fire_enqueued(stamp(first, 0, 0, 1), Some(first), 50, 30, 1);
+    let queued: QueuedFireIds = [50].into_iter().collect();
+    assert_eq!(
+        fires(&plan(&mut policy, &queued, Instant::now())),
+        vec![50],
+        "without the hold an arrival is not waited for"
     );
 }

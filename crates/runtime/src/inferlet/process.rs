@@ -1094,6 +1094,7 @@ impl Process {
             }),
         };
         crate::policy::report(crate::policy::Event::Arrived(process_id, arrival));
+        crate::scheduler::worker::notify_process_arrived(process_id);
         crate::store::waiting::arrived(
             process_id,
             &props,

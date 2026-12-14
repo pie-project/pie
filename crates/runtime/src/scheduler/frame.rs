@@ -781,6 +781,20 @@ impl FramePolicy {
         }
     }
 
+    /// A process just started, its instance and its first fire still to
+    /// come: under the arrival hold a frame with the device idle waits for
+    /// it ([`ARRIVAL_HOLD_US`] at most), so requests arriving together
+    /// prefill in one fire rather than the later ones waiting out the
+    /// first one's (one frame of prompts goes at a time). The execution
+    /// gate's grant says the same where a concurrency limit is set
+    /// ([`Self::on_execution_slot_consumed`]); with none, this is the only
+    /// word of an arrival.
+    pub fn on_process_arrived(&mut self, pid: ProcessId) {
+        if self.arrival_hold && !self.lanes.values().any(|lane| lane.owner == Some(pid)) {
+            self.arriving.entry(pid).or_insert_with(Instant::now);
+        }
+    }
+
     pub fn on_admission_queued(&mut self, pid: ProcessId) {
         if !self.admission_queue.contains(&pid) {
             self.admission_queue.push_back(pid);
