@@ -134,6 +134,44 @@ fn a_program_file_loads_only_by_a_relative_path() {
 }
 
 #[test]
+fn a_shared_helper_under_lib_loads_the_others_as_the_older_packages_do() {
+    // The models' own helpers: `nn.poem` loads `//lib/attn.poem` and more.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+    for entry in std::fs::read_dir(root.join("lib")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(
+            &path,
+            dir.path().join("lib").join(path.file_name().unwrap()),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.path().join("m.poem"),
+        entry(
+            "load(\"./lib/nn.poem\", \"rmsnorm\")",
+            "struct(norm = rmsnorm(16))",
+        ),
+    )
+    .unwrap();
+    let program = opened(&Source::dir(dir.path()), "m.poem");
+    assert!(program.files().any(|f| f == "lib/attn.poem"));
+
+    // A program's own file is held to relative loads, even naming a helper.
+    std::fs::write(
+        dir.path().join("m.poem"),
+        entry(
+            "load(\"//lib/nn.poem\", \"rmsnorm\")",
+            "struct(norm = rmsnorm(16))",
+        ),
+    )
+    .unwrap();
+    let why = refused(&Source::dir(dir.path()), "m.poem");
+    assert!(why.contains("starting `./` or `../`"), "{why}");
+}
+
+#[test]
 fn a_directory_is_read_as_the_map_is() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("models");

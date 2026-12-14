@@ -246,11 +246,21 @@ impl Evaluated {
                 .entry(file.to_string())
                 .or_default()
                 .extend(load.symbols.keys().map(|local| (*local).to_string()));
-            if strict && !(load.module_id.starts_with("./") || load.module_id.starts_with("../")) {
+            let relative = load.module_id.starts_with("./") || load.module_id.starts_with("../");
+            // The shared helpers under `lib/` load each other as the older
+            // packages do (`//lib/…`, `//pie/…`), so that their texts, and
+            // the older packages' digests with them, stay as they are while
+            // both styles are served. A program's own files load relatively.
+            // TODO: once no package of the older style is left, spell
+            // `lib/`'s loads relatively and drop this allowance.
+            let shared = is_library(file)
+                && (load.module_id.starts_with("//lib/") || load.module_id.starts_with("//pie/"));
+            if strict && !relative && !shared {
                 anyhow::bail!(
                     "`{label}/{file}` loads `{}`: a program's file loads by a path relative \
-                     to itself, starting `./` or `../` (`//lib/…`, `//pie/…` and bare names \
-                     are for the older packages only)",
+                     to itself, starting `./` or `../` (`//lib/…` and `//pie/…` are for the \
+                     shared helpers under `lib/` and the older packages; bare names for the \
+                     older packages only)",
                     load.module_id
                 );
             }
