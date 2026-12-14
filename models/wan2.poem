@@ -15,6 +15,7 @@ load(
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("//lib/norm.poem", "layernorm_no_scale", "standardize")
+load("//lib/schedules.poem", "shifted_flow_sigmas")
 
 TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(
@@ -660,10 +661,12 @@ def model(c, deploy):
 
     def forward(s, inputs):
         vae_readings = ["vae.decode", "vae.encode"] if s.vae != None else []
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings)
+        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings + ["schedule"])
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the flow schedule its fact states, a static shift.
+        shifted_flow_sigmas(reading("schedule"), 64, c.shift, 1000)
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))

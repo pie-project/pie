@@ -8,6 +8,7 @@
 load("//lib/elemwise.poem", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/schedules.poem", "shifted_flow_sigmas")
 
 TEMPLATE = template(
     "lines",
@@ -322,10 +323,14 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "image.in", "image.out"])
+        switch("reading", ["text", "denoise", "image.in", "image.out", "schedule"])
         s.image_in(inputs.on(fact.switch("reading", "image.in")))
         s.image_out(inputs.on(fact.switch("reading", "image.out")))
-        trunk_rows = inputs.on(~fact.switch("reading", "image.in") & ~fact.switch("reading", "image.out"))
+        # The flow schedule its fact states, a static shift. Between the image
+        # towers and the trunk: stated first, its row lane and the trunk's
+        # token unit would be split by the towers' units.
+        shifted_flow_sigmas(inputs.on(fact.switch("reading", "schedule")), 64, c.flow_shift, c.train_steps)
+        trunk_rows = inputs.on(~fact.switch("reading", "image.in") & ~fact.switch("reading", "image.out") & ~fact.switch("reading", "schedule"))
         s.trunk(trunk_rows)
 
     return module(s, forward)

@@ -1,0 +1,50 @@
+# Flow-matching sampling schedules a model computes in its `schedule` reading:
+# the lane binds one row, `steps` (the step count `n`) and `latent_cells`
+# (the latent's cell count), and reads out two rows, each `width` wide:
+# `sigmas`, whose first `n` columns are the schedule and whose columns from
+# `n` on are 0 (the terminal sigma), and `timesteps`, each sigma as the
+# denoiser reads its time (`sigma · train_steps`). A schedule of up to
+# `width - 1` steps reads whole from them.
+# The host never knows a schedule: a model states the arithmetic here.
+
+def _columns(arm, width):
+    """The lane's `steps` row and each column's index `i` of a `width` row."""
+    n = arm.input("steps", dtype.f32, "row", 1)
+    arm.input("latent_cells", dtype.f32, "row", 1)
+    return n, iota_like(n, width)
+
+def _schedule(n, i, sigma, train_steps):
+    """Outputs `sigma` over the first `n` columns, 0 past them, and each as
+    its timestep."""
+    sigmas = i.lt(n).select(sigma, 0.0 * i)
+    output("sigmas", sigmas)
+    output("timesteps", sigmas * float(max(train_steps, 1)))
+
+def shifted_flow_sigmas(arm, width, shift, train_steps):
+    """`shift · t / (1 + (shift - 1) · t)` on `t_i = 1 - i/n`
+    (`linspace(1, 1/n, n)`), whatever the latent's size: a static shift, `t`
+    itself where `shift` is 1."""
+    n, i = _columns(arm, width)
+    t = (i / n) * -1.0 + 1.0
+    sigma = t if shift == 1.0 else (t * shift) / (t * (shift - 1.0) + 1.0)
+    _schedule(n, i, sigma, train_steps)
+
+def pinned_flow_sigmas(arm, width, pinned, train_steps):
+    """The `pinned` sigmas resampled to `n` steps, each column `i` read at
+    `i · (len(pinned) - 1) / (max(n, 2) - 1)` between its two nearest pinned
+    values, linearly: `pinned` itself where `n` is its length."""
+    if len(pinned) < 2:
+        fail("a pinned schedule resamples two sigmas at least, not {}".format(len(pinned)))
+    n, i = _columns(arm, width)
+    last = float(len(pinned) - 1)
+    at = i * last / (n.max(2.0) - 1.0)
+    lo = at.floor()
+    frac = at - lo
+    hi = (lo + 1.0).min(last)
+    zero = 0.0 * i
+    low, high = zero, zero
+    for k, p in enumerate(pinned):
+        low = lo.eq(float(k)).select(zero + p, low)
+        high = hi.eq(float(k)).select(zero + p, high)
+    sigma = low * (frac * -1.0 + 1.0) + high * frac
+    _schedule(n, i, sigma, train_steps)
