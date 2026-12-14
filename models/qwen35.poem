@@ -156,10 +156,11 @@ SPECS = [
         tied = False,
         routed = False,
         inter = 17408,
-        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, pad_token = 248056),
         vision_with_mtp = True,
         dflash = {
             "dflash2": struct(
+                with_vision = True,
                 taps = [5, 19, 33, 47, 61],
                 windows = [2048, 2048, 2048, 2048, 2048],
                 q_heads = 32,
@@ -200,6 +201,7 @@ SPECS = [
             schema(weights = dtype.u4g64, kv = dtype.e4m3),
             schema(weights = dtype.bf16, kv = dtype.e4m3),
             schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dflash2", parts = ["vision"]),
             schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
         ],
     ),
@@ -1307,8 +1309,10 @@ def dflash_selector(hidden, vocab, readout, w):
         succ = weight([vocab, readout.rank]),
     )
 
-    def forward(s, dlogits, inputs, read, block_draft, proposals_from):
+    def forward(s, dlogits, inputs, read, block_draft, proposals_from, pad_token):
         unary, cand = ops.sampling.top_k(dlogits, readout.top_k)
+        if pad_token != None:
+            unary = cand.cast(dtype.f32).eq(pad_token).select(float("-inf"), unary)
         hb = read.on(block_draft)
         hp = s.hidden_projection(hb) if s.hidden_projection != None else None
         toks = ops.gather.rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
@@ -1354,7 +1358,8 @@ def model(c, deploy):
     elif len(ws) != 1:
         fail("{} stores its weights at one dtype, or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(c.id, ws))
 
-    if "vision" in deploy.parts and deploy.drafter in c.dflash:
+    dflash_cfg = c.dflash.get(deploy.drafter, None)
+    if "vision" in deploy.parts and dflash_cfg != None and not getattr(dflash_cfg, "with_vision", False):
         fail("{} does not ship {}".format(c.id, deploy))
     if mix != None and deploy.drafter != None:
         fail("{}: modelopt's export ships no draft head".format(c.id))
@@ -1381,7 +1386,6 @@ def model(c, deploy):
     scaling = yarn(deploy, 262144)
 
     build_tower = ("vision" in deploy.parts) and not (deploy.drafter == "mtp" and not c.vision_with_mtp)
-    dflash_cfg = c.dflash.get(deploy.drafter, None) if deploy.drafter != None else None
     has_mtp = deploy.drafter in ["mtp", "eagle"]
     ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
@@ -1448,7 +1452,8 @@ def model(c, deploy):
             )
             dlogits = logits.on(block_draft)
             output("mtp.logits", dlogits)
-            picks = dr.selector(dlogits, inputs, x, block_draft, dflash_cfg.proposals_from) if dr.selector != None else ops.sampling.argmax([dlogits])
+            pad_token = c.vision.pad_token if build_tower else None
+            picks = dr.selector(dlogits, inputs, x, block_draft, dflash_cfg.proposals_from, pad_token) if dr.selector != None else ops.sampling.argmax([dlogits])
             output("mtp.drafts", picks)
         if s.mtp != None:
             s.mtp(inputs, x, logits, s.embed, head)

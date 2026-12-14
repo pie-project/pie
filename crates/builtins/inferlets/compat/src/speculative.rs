@@ -13,8 +13,10 @@ use inferlet::eta::prelude::*;
 use inferlet::speculative::{SplitMix64, point_rows, verify_point_rows};
 use std::ops::ControlFlow;
 
+use crate::prompt::{Prompt, attach_images};
+
 enum Round<'a> {
-    Prompt(&'a [u32]),
+    Prompt(&'a Prompt),
     Draft,
     Verify(u32),
     /// One token, folding every buffered row.
@@ -121,8 +123,9 @@ async fn pass(
             ..StateGeometry::default()
         },
     )?;
-    if let Round::Prompt(ends) = round {
-        fwd.checkpoints(ends)?;
+    if let Round::Prompt(prompt) = round {
+        attach_images(&fwd, &prompt.images)?;
+        fwd.checkpoints(&prompt.ends)?;
     }
     fwd.epilogue(move || {
         if drafting {
@@ -271,8 +274,7 @@ fn rungs(widest: u32) -> Vec<u32> {
 /// or with `sampled`'s `(temperature, seed)` by speculative sampling.
 pub async fn generate(
     pipe: Pipeline,
-    prompt: &[u32],
-    ends: &[u32],
+    prompt: &Prompt,
     max_tokens: usize,
     draft: model::BlockDrafter,
     sampled: Option<(f32, u32)>,
@@ -285,7 +287,7 @@ pub async fn generate(
     let widest = block + 1 - from as u32;
     // Reused across requests within the tenant, as `generate`'s.
     let ws = WorkingSet::shared(ShareScope::Tenant)?;
-    let prompt: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+    let tokens: Vec<i32> = prompt.tokens.iter().map(|&t| t as i32).collect();
     let pick = sampled.map(|(temperature, seed)| Pick {
         temperature,
         vocab: model::output_vocab_size(),
@@ -295,7 +297,7 @@ pub async fn generate(
     // The acceptance draws, a stream apart from the device's noise.
     let mut uniform = SplitMix64::new(u64::from(sampled.map_or(0, |(_, seed)| seed)) ^ 0x5bec);
     let pick = pick.as_ref();
-    let mut anchor = pass(&pipe, &ws, &prompt, 0, Round::Prompt(ends), pick)
+    let mut anchor = pass(&pipe, &ws, &tokens, 0, Round::Prompt(prompt), pick)
         .await?
         .tokens[0];
     let mut generated = 1;
@@ -303,7 +305,7 @@ pub async fn generate(
         pipe.close();
         return Ok(generated);
     }
-    let mut held = prompt.len() as u32;
+    let mut held = tokens.len() as u32;
     let mut survivors = 0;
     let mut prices = Prices {
         draft: Vec::new(),

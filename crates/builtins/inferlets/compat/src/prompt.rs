@@ -8,6 +8,7 @@
 //! each as the span its handle spells.
 
 use crate::request::{Effort, Message, Request, Role, Thinking};
+use inferlet::eta::prelude::ForwardPass;
 use inferlet::pie::inferlet::tools;
 use inferlet::{chat, media, model};
 
@@ -16,6 +17,14 @@ pub struct Prompt {
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<media::Image>,
     pub ends: Vec<u32>,
+}
+
+pub(crate) fn attach_images(fwd: &ForwardPass, images: &[media::Image]) -> Result<(), String> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    let spans: Vec<_> = images.iter().map(media::Span::Image).collect();
+    fwd.media(0, &spans)
 }
 
 pub fn build(req: &Request) -> Result<Prompt, String> {

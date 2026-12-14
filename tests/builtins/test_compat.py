@@ -847,6 +847,30 @@ def test_chat_token_ids(http: Http):
     assert [c["prompt_token_ids"] for c in chunks if "prompt_token_ids" in c] == [whole["prompt_token_ids"]], chunks
 
 
+def test_speculative_image_tokens_match(http: Http):
+    status, text = http.get("/v1/models")
+    assert status == 200, text
+    if not any("qwen38-27b-vision-dflash2" in model["id"] for model in json.loads(text)["data"]):
+        raise Skip("requires the Qwen3.8-27B vision DFlash2 deployment")
+    red = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ"
+        "d1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    )
+    messages = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": red}},
+        {"type": "text", "text": "State the dominant color and explain your answer."},
+    ]}]
+    tokens = []
+    for speculative in (False, True):
+        status, _, text = chat(
+            http, messages=messages, speculative=speculative, max_tokens=4,
+            ignore_eos=True, return_token_ids=True, reasoning_effort="none",
+        )
+        assert status == 200, text
+        tokens.append(json.loads(text)["choices"][0]["token_ids"])
+    assert len(tokens[0]) == 4 and tokens[0] == tokens[1], tokens
+
+
 def test_logprobs_mode(http: Http):
     body = {
         "prompt": "Once upon a time",
@@ -1241,6 +1265,7 @@ TESTS = [
     test_chat_stop_reason,
     test_completions_token_ids,
     test_chat_token_ids,
+    test_speculative_image_tokens_match,
     test_logprobs_mode,
     test_official_openai_client_vllm_fields,
     test_tool_markup_is_content_without_callable_tools,
