@@ -811,7 +811,13 @@ impl ResidencyPlanner {
             // and is never failed for it (over-demand waits and is served
             // slower). The rise wakes the planner.
             let held_back = self.port.held_back();
-            if held_back > 0 {
+            // Or room the device budget the shard states holds back (a
+            // flexible memory mode): the stores under it are short what the
+            // pool past it has, and no one here holds what a move would
+            // give. The head waits on the budget's rise, which plans again
+            // ([`Self::budget_moved`]).
+            let budget = held_back == 0 && self.head_waits_on_budget();
+            if held_back > 0 || budget {
                 self.stats.target_waits.fetch_add(1, Ordering::Relaxed);
             }
             self.plan_ended(
@@ -820,6 +826,8 @@ impl ResidencyPlanner {
                     "every pick unhostable: the policy is asked"
                 } else if held_back > 0 {
                     "waits on the governor's target: room it holds back, the policy asked"
+                } else if budget {
+                    "waits on the device budget: room it holds back, the policy asked"
                 } else if blocked {
                     "every candidate blocked: its move found no room below or nothing to move"
                 } else {
