@@ -413,6 +413,10 @@ pub fn conversion_contract(
 ) -> Option<(String, ModelContract)> {
     let target = convert_target();
     let cat = catalog();
+    // A deployment that lands the checkpoint's own codes is preferred; one
+    // that re-quantizes some plane of it is taken only when none does (a
+    // quantized release at a grouping no deployment ships as stored).
+    let mut requantizing = None;
     for deployment in cat.candidates_of(source, platform) {
         let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
@@ -424,15 +428,22 @@ pub fn conversion_contract(
                 continue;
             }
         };
-        if let Some(plane) = poem_compiler::catalog::requantizes(&contract) {
+        let requantized = requantized_planes(&contract);
+        if requantized > 0 {
+            if requantizing
+                .as_ref()
+                .is_some_and(|(fewest, _, _)| *fewest <= requantized)
+            {
+                continue;
+            }
             tracing::debug!(
                 deployment = %deployment.name,
-                "identify: reads it only by re-quantizing `{plane}`; not by identification"
+                "identify: reads it only by re-quantizing {requantized} plane(s); kept as a fallback"
             );
-            continue;
         }
         match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) => return Some((deployment.name, contract)),
+            Ok(_) if requantized == 0 => return Some((deployment.name, contract)),
+            Ok(_) => requantizing = Some((requantized, deployment.name, contract)),
             Err(why) => {
                 tracing::debug!(
                     deployment = %deployment.name,
@@ -441,7 +452,31 @@ pub fn conversion_contract(
             }
         }
     }
-    None
+    requantizing.map(|(_, name, contract)| (name, contract))
+}
+
+/// How many of `contract`'s published planes are quantized from codes the
+/// checkpoint stores quantized otherwise: the fallback re-quantizing the
+/// fewest stays closest to the release.
+fn requantized_planes(contract: &ModelContract) -> usize {
+    use checkpoint::types::Encoding;
+    contract
+        .tensors
+        .iter()
+        .filter(|stored| {
+            stored.name.strip_suffix(".stored").is_some_and(|name| {
+                matches!(stored.encoding, Encoding::Quant(_))
+                    && contract
+                        .tensors
+                        .iter()
+                        .any(|t| t.name == name && matches!(t.encoding, Encoding::Quant(_)))
+            })
+        })
+        .count()
+        + usize::from(
+            poem_compiler::catalog::requantizes(contract).is_some()
+                && !contract.tensors.iter().any(|t| t.name.ends_with(".stored")),
+        )
 }
 
 fn convert_target() -> checkpoint::plan::StorageTarget {
