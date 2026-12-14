@@ -1374,7 +1374,7 @@ pub fn matmul_select_batched(
                 stated(op, y.width)?.arg(),
                 scratch.sums.arg(),
                 scratch.tile_expert.arg(),
-                ctx.absent()?,
+                scratch.perm.arg(),
                 ctx.absent()?,
                 ctx.absent()?,
                 ctx.absent()?,
