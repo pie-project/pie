@@ -451,6 +451,7 @@ impl Layout {
                 .collect(),
             rs_compact: false,
             rs_scratch_per_fire: false,
+            snapshots_per_lane: false,
             ring_grows: false,
             eager_rungs: Vec::new(),
             held_bytes: 0,

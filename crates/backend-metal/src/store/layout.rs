@@ -611,6 +611,10 @@ impl Layout {
             act_replay: Vec::new(),
             rs_compact: false,
             rs_scratch_per_fire: false,
+            // A fire's snapshot table is its lanes' (`serve::stage`: at most
+            // `RS_SNAPSHOTS` rows a lane), and a windowed snapshot its own
+            // copies after the forward.
+            snapshots_per_lane: true,
             ring_grows: false,
             eager_rungs: Vec::new(),
             held_bytes: 0,

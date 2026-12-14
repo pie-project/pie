@@ -1118,6 +1118,7 @@ impl VmPool {
             act_replay: self.facts.act_replay.clone(),
             rs_compact: self.facts.rs_compact,
             rs_scratch_per_fire: self.facts.rs_scratch_per_fire,
+            snapshots_per_lane: self.facts.snapshots_per_lane,
             ring_grows: self.facts.ring_grows,
             eager_rungs: self.facts.eager_rungs.clone(),
             held_bytes: 0,
