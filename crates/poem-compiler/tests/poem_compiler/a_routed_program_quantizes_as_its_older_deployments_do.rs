@@ -85,12 +85,14 @@ fn a_routed_program_declares_its_experts_and_projections_groups() {
     assert_eq!(groups["layers.0.gdn.in_qkv"], "proj");
     // The router and the shared expert's gate are the group `router`, the
     // recurrences' beta and alpha `ba`, the table `table`: an import lays
-    // them out apart. The shared expert and the norms are in none.
+    // them out apart; the shared expert is `shared`, its activations
+    // quantized apart from the routed experts'. The norms are in none.
     assert_eq!(groups["layers.0.mlp.router"], "router");
     assert_eq!(groups["layers.0.mlp.shared_gate"], "router");
     assert_eq!(groups["layers.0.gdn.in_b"], "ba");
     assert_eq!(groups["embed"], "table");
-    for ungrouped in ["layers.0.mlp.shared.gate", "final_norm.w"] {
+    assert_eq!(groups["layers.0.mlp.shared.gate"], "shared");
+    for ungrouped in ["final_norm.w", "layers.0.mixer_norm.w"] {
         assert!(!groups.contains_key(ungrouped), "{ungrouped}: {groups:?}");
     }
 }

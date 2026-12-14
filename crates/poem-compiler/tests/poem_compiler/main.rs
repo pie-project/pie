@@ -2,6 +2,7 @@
 
 mod a_score_output_states_its_heads_and_keys;
 mod common;
+mod each_size_reads_its_release_s_tokenizer;
 mod equivalence;
 mod flux_2_dims;
 mod hunyuan_image_3_dims;
@@ -72,6 +73,7 @@ mod the_ltx_2_vae_bakes;
 mod the_minimax_h3_import_reads_the_fl2va_index;
 mod the_minimax_h3_rows_bake;
 mod the_muse_spark_rows_bake;
+mod the_qwen35_family_serves_every_older_deployment;
 mod the_qwen4_text_reads_the_full_two_bit_flash;
 mod the_qwen_3_gguf_reads_gdn_heads_in_block_order;
 mod the_second_row_axis_costs_the_first_nothing;

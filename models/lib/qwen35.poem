@@ -28,42 +28,96 @@ load("./norm.poem", "rmsnorm_gated")
 load("./peft.poem", "residual_lora")
 load("./reads.poem", "flattened", "squeezed")
 load("./ssm.poem", "gdn_gates")
-load("./tokenizers.poem", "QWEN4_SPLIT_REGEX")
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX", "QWEN4_SPLIT_REGEX")
 
 # The Qwen 3.5 tokenizer: byte-level BPE, its 248044 merges' vocabulary
 # then 26 added tokens, each pinned where the release spells it. A driver
 # finds its markers (`<|im_end|>`, `<|vision_start|>`, ...) among these.
+QWEN35_SPECIALS = {
+    "<|endoftext|>": 248044,
+    "<|im_start|>": 248045,
+    "<|im_end|>": 248046,
+    "<|object_ref_start|>": 248047,
+    "<|object_ref_end|>": 248048,
+    "<|box_start|>": 248049,
+    "<|box_end|>": 248050,
+    "<|quad_start|>": 248051,
+    "<|quad_end|>": 248052,
+    "<|vision_start|>": 248053,
+    "<|vision_end|>": 248054,
+    "<|vision_pad|>": 248055,
+    "<|image_pad|>": 248056,
+    "<|video_pad|>": 248057,
+    "<tool_call>": 248058,
+    "</tool_call>": 248059,
+    "<|fim_prefix|>": 248060,
+    "<|fim_middle|>": 248061,
+    "<|fim_suffix|>": 248062,
+    "<|fim_pad|>": 248063,
+    "<|repo_name|>": 248064,
+    "<|file_sep|>": 248065,
+    "<tool_response>": 248066,
+    "</tool_response>": 248067,
+    "<think>": 248068,
+    "</think>": 248069,
+}
+
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 248070,
     split = QWEN4_SPLIT_REGEX,
     nfc = True,
+    specials = QWEN35_SPECIALS,
+)
+
+# Qwen 3.8's: Qwen 3.5's, and its audio tokens pinned after.
+QWEN38_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 248077,
+    split = QWEN4_SPLIT_REGEX,
+    nfc = True,
+    specials = dict(QWEN35_SPECIALS, **{
+        "<|audio_start|>": 248070,
+        "<|audio_end|>": 248071,
+        "<tts_pad>": 248072,
+        "<tts_text_bos>": 248073,
+        "<tts_text_eod>": 248074,
+        "<tts_text_bos_single>": 248075,
+        "<|audio_pad|>": 248076,
+    }),
+)
+
+# Qwen 3's, which Qwen 3.5 3B and Qwen3-Next keep: byte-level BPE, its
+# 151643 merges' vocabulary then 26 added tokens.
+QWEN3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
     specials = {
-        "<|endoftext|>": 248044,
-        "<|im_start|>": 248045,
-        "<|im_end|>": 248046,
-        "<|object_ref_start|>": 248047,
-        "<|object_ref_end|>": 248048,
-        "<|box_start|>": 248049,
-        "<|box_end|>": 248050,
-        "<|quad_start|>": 248051,
-        "<|quad_end|>": 248052,
-        "<|vision_start|>": 248053,
-        "<|vision_end|>": 248054,
-        "<|vision_pad|>": 248055,
-        "<|image_pad|>": 248056,
-        "<|video_pad|>": 248057,
-        "<tool_call>": 248058,
-        "</tool_call>": 248059,
-        "<|fim_prefix|>": 248060,
-        "<|fim_middle|>": 248061,
-        "<|fim_suffix|>": 248062,
-        "<|fim_pad|>": 248063,
-        "<|repo_name|>": 248064,
-        "<|file_sep|>": 248065,
-        "<tool_response>": 248066,
-        "</tool_response>": 248067,
-        "<think>": 248068,
-        "</think>": 248069,
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|object_ref_start|>": 151646,
+        "<|object_ref_end|>": 151647,
+        "<|box_start|>": 151648,
+        "<|box_end|>": 151649,
+        "<|quad_start|>": 151650,
+        "<|quad_end|>": 151651,
+        "<|vision_start|>": 151652,
+        "<|vision_end|>": 151653,
+        "<|vision_pad|>": 151654,
+        "<|image_pad|>": 151655,
+        "<|video_pad|>": 151656,
+        "<tool_call>": 151657,
+        "</tool_call>": 151658,
+        "<|fim_prefix|>": 151659,
+        "<|fim_middle|>": 151660,
+        "<|fim_suffix|>": 151661,
+        "<|fim_pad|>": 151662,
+        "<|repo_name|>": 151663,
+        "<|file_sep|>": 151664,
+        "<tool_response>": 151665,
+        "</tool_response>": 151666,
+        "<think>": 151667,
+        "</think>": 151668,
     },
 )
 
@@ -245,7 +299,7 @@ def decoder_layer(l, c):
             c.experts,
             min(c.top_k, c.experts),
             None,
-            shared = swiglu(c.hidden, c.shared_inter),
+            shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
             shared_gate = True,
             group = "experts",
             router_group = "router",
@@ -701,7 +755,7 @@ def qwen35(c, layers = None):
     # A dense model ending in an attention, drafting by itself, keeps the
     # rows a draft layer's keys and values would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None
-    fields["tokenizer"] = TOKENIZER
+    fields["tokenizer"] = getattr(c, "tokenizer", None) or TOKENIZER
     s = struct(**fields)
 
     def forward(s, inputs):
@@ -709,6 +763,8 @@ def qwen35(c, layers = None):
         dr = getattr(s, "dflash", None)
         if dr != None and vision:
             fail("a block drafter drafts over text alone: serve `dflash` without `vision`")
+        if vision and getattr(s, "mtp", None) != None and not getattr(c, "vision_with_mtp", True):
+            fail("this size's MTP head drafts over text alone: serve `mtp` without `vision`")
         block_draft = None
         if dr != None:
             switch("block_draft", ["off", "on"])
