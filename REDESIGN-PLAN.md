@@ -288,3 +288,12 @@ that behavior.
   - checkpoint: the mlx clippy lint is fixed, and the stale `quant_terms` test case now uses
     3-bit, since six-bit MLX is decoded since #1812.
   - The whole workspace is formatted with `cargo fmt`.
+- **W7 baselines where compat has nothing to replace.**
+  - embed: compared with the HF original in fp32 at cosine ≥ 0.999, and two driver runs are
+    byte-identical. Models: bge-small (CLS pooling), all-minilm-l6-v2 (mean pooling) and
+    qwen3-embedding-0.6b (last-token pooling). Pooling is graph math in `.poem`. Instruction
+    prefixes come from the request, never the model name.
+  - latent: PNGs are byte-identical to `examples/text-to-media` at the same seed and steps.
+    Model: flux2-klein-4b.
+  - deepseek: compared with compat on unlimited-ocr. Tool rendering is checked through
+    prompt token ids, and tool parsing through goldens recorded from compat's `deepseek.rs`.
