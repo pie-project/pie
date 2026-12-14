@@ -366,6 +366,7 @@ impl Inner {
         let mut changed = false;
         for (pid, proc) in self.procs.iter_mut().filter(|(pid, proc)| {
             !proc.holder
+                && !proc.snapshot
                 && only.is_none_or(|only| only.contains(&crate::policy::schedule::plex_id(**pid)))
         }) {
             let now = order_of(pid);

@@ -28,6 +28,8 @@ pub(super) struct Proc {
     pub(super) resident: Arc<AtomicBool>,
     /// A handle's stand-in: never ran, so its leaving is no completion.
     pub(super) holder: bool,
+    /// A saved load's queue entry has fixed priority below draws.
+    pub(super) snapshot: bool,
     /// Waiting on its client: a victim for anyone, however old it is.
     pub(super) idle: bool,
     /// Waiting at a bind for room (a commit, room given back, the planner's
@@ -254,6 +256,7 @@ impl Proc {
             signal: Arc::new(Notify::new()),
             resident: Arc::new(AtomicBool::new(true)),
             holder: false,
+            snapshot: false,
             idle: false,
             bind_waiting: false,
             rebind_waiting: None,

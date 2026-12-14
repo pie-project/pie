@@ -219,6 +219,71 @@ fn kv_shortage_reclaims_idle_recurrent_checkpoint() {
     });
     port.release_device(port.reserve_device(1).expect("checkpoint frees a KV page"));
     port.release_device(held);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::rt::block_on(snapshot_reclaims_idle_recurrent_checkpoint());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn snapshot_reclaims_idle_recurrent_checkpoint() {
+    use std::sync::Mutex;
+
+    use crate::store::registry::{EngineStores, get, register_model_with_chunks};
+    use crate::store::rs::RsGeometry;
+    use crate::store::shared::{SharedPool, tests::fixed_facts};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let shared = Arc::new(Mutex::new(SharedPool::new(&fixed_facts(), 256).unwrap()));
+    let model = register_model_with_chunks(
+        16,
+        &[EngineStores {
+            shared: Some(shared.clone()),
+            ..Default::default()
+        }],
+    );
+    let stores = get(model, 0);
+    let live = {
+        let mut rs = stores.rs.lock().unwrap();
+        let ws = rs.create_working_set(RsGeometry {
+            state_size: 1024,
+            buffer_page_tokens: 4,
+        });
+        let prepared = rs.prepare_group(ws, true, false, None, None, None).unwrap();
+        let epoch = rs.publish_prepared(prepared).unwrap();
+        rs.settle(epoch);
+        ws
+    };
+    let port = Arc::new(RegistryPool::new(model, 0, false));
+    let free_chunks = shared.lock().unwrap().pool().free_chunks();
+    let held = port
+        .reserve_device(port.chunks_as_pages(free_chunks - 1))
+        .unwrap();
+    let rs = RsUnits::of(1, 1);
+    let demand = Demand { kv_pages: 0, rs };
+    let planner = Arc::new(ResidencyPlanner::new(port.clone()));
+    assert!(port.rs_stats().0.covers(rs));
+    assert!(
+        planner
+            .acquire_snapshot(ProcessId::new_v4(), demand)
+            .await
+            .is_none()
+    );
+
+    {
+        let mut rs = stores.rs.lock().unwrap();
+        assert!(rs.checkpoint(live, [9; 32], None).unwrap());
+        rs.release_working_set(live);
+        rs.retire_idle();
+    }
+    planner.re_arm_idle_reclaim();
+    assert!(port.reserve_rs(rs).is_none());
+    let grant = planner
+        .acquire_snapshot(ProcessId::new_v4(), demand)
+        .await
+        .expect("the idle checkpoint makes room for the snapshot");
+    assert_eq!(grant.remaining_rs(), rs);
+    drop(grant);
+    port.release_device(held);
 }
 
 #[test]
