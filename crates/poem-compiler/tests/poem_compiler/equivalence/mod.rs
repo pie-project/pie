@@ -14,6 +14,7 @@
 
 pub mod audio;
 pub mod chatterbox;
+pub mod csm;
 pub mod f5_tts;
 pub mod kokoro;
 pub mod omnivoice;

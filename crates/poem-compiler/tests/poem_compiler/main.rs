@@ -62,6 +62,7 @@ mod the_block_drafters_state_their_facts;
 mod the_bonsai_forward_wires_the_hadamard_rotation;
 mod the_bonsai_rht_signs_ingest_is_value_exact;
 mod the_chatterbox_family_serves_every_older_deployment;
+mod the_csm_family_serves_every_older_deployment;
 mod the_dsv41_plan_is_the_published_one;
 mod the_f5_tts_family_serves_every_older_deployment;
 mod the_flux_2_import_reads_the_klein_snapshot;
