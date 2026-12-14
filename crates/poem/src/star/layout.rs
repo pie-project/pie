@@ -28,6 +28,10 @@ thread_local! {
     /// name: a program's, as its deployment states it.
     pub(crate) static PRECISIONS: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The precision each group of weights quantizes its activations to,
+    /// by the group's name: a program's, as its deployment states it.
+    pub(crate) static ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 #[starlark_module]

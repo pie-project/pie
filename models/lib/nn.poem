@@ -104,7 +104,8 @@ def moe(
         act = None,
         limit = None,
         shared = None,
-        shared_gate = None):
+        shared_gate = None,
+        group = None):
     """Routed gated-MLP mixture of experts (`module(s, forward)`).
 
     `experts_dt`: dtype of the routed expert banks (`s.gate`, `s.up`, `s.down`,
@@ -122,6 +123,8 @@ def moe(
     `shared_gate`: optional dtype (or `True` to reuse `router_dt`) for a scalar
         sigmoid gate `s.shared_gate = linear(hidden, 1, ...)` blended via
         `moe_sigmoid_gate_add`.
+    `group`: the group the expert banks are declared in, which a
+        deployment's `act` knob names.
     """
     rule = routing.softmax() if score == None else score
     gating_act = gating.swiglu() if act == None else act
@@ -130,11 +133,11 @@ def moe(
         bias = weight([experts], dtype.f32) if bias else None,
     )
     if packed:
-        fields["gate_up"] = expert_bank(experts, 2 * inter, hidden, experts_dt)
+        fields["gate_up"] = expert_bank(experts, 2 * inter, hidden, experts_dt, group = group)
     else:
-        fields["gate"] = expert_bank(experts, inter, hidden, experts_dt)
-        fields["up"] = expert_bank(experts, inter, hidden, experts_dt)
-    fields["down"] = expert_bank(experts, hidden, inter, experts_dt)
+        fields["gate"] = expert_bank(experts, inter, hidden, experts_dt, group = group)
+        fields["up"] = expert_bank(experts, inter, hidden, experts_dt, group = group)
+    fields["down"] = expert_bank(experts, hidden, inter, experts_dt, group = group)
     if shared != None:
         fields["shared"] = shared
     if shared_gate:

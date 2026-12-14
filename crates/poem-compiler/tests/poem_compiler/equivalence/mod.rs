@@ -51,6 +51,7 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
             .and_then(|stated| poem::compute_dtype(stated.dtype)),
         precisions,
         parts: Some(parts),
+        act: BTreeMap::new(),
     })
 }
 
