@@ -13,17 +13,20 @@
 # A part's weights are read through these, never by `b`'s own methods (nor
 # by a helper that asks the checkpoint, as `squeezed` does): while
 # `checkpoints(b, s)` is probed for which tensors each part reads, these note
-# them and read nothing.
+# them and read nothing. They note too the tensors each weight reads, by
+# which the dtypes a checkpoint stores its weights at are told
+# (`Program::stored_precisions`).
 #
 # They sit apart from `codec.poem` so that file, which every older package's
 # digest follows, stays as it is.
 
-load("./codec.poem", "bank", "stack", "stacked_bank", "weight")
+load("./codec.poem", "bank", "fused", "stack", "stacked_bank", "weight")
 
 def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
     """The weight `w` from its legs `names` (one name, or several joined
     along its rows): `codec.weight`."""
     if not b.reads_weights:
+        b.reads_leaf(w, names)
         if part != None:
             b.reads_part(part, names)
         return
@@ -34,6 +37,7 @@ def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
 def read_stack(b, w, legs, part = None):
     """The routed bank `w` from each expert's bf16 legs `legs[e]`: `codec.stack`."""
     if not b.reads_weights:
+        b.reads_leaf(w, legs)
         if part != None:
             b.reads_part(part, legs)
         return
@@ -44,6 +48,7 @@ def read_stack(b, w, legs, part = None):
 def read_bank(b, w, experts, part = None):
     """The routed bank `w` from each expert's legs `experts[e]`: `codec.bank`."""
     if not b.reads_weights:
+        b.reads_leaf(w, experts)
         if part != None:
             b.reads_part(part, experts, prefix = True)
         return
@@ -54,6 +59,7 @@ def read_bank(b, w, experts, part = None):
 def read_stacked_bank(b, w, stem, legs = None, part = None):
     """The routed bank `w` stored stacked under `stem`: `codec.stacked_bank`."""
     if not b.reads_weights:
+        b.reads_leaf(w, stem)
         if part != None:
             b.reads_part(part, stem, prefix = True)
         return
@@ -64,6 +70,7 @@ def read_stacked_bank(b, w, stem, legs = None, part = None):
 def read_tensor(b, w, name, part = None):
     """The weight `w` from the tensor `name` as it is stored: `b.read`."""
     if not b.reads_weights:
+        b.reads_leaf(w, name)
         if part != None:
             b.reads_part(part, name)
         return
@@ -76,9 +83,23 @@ def read_expr(b, w, names, expr, part = None):
     `expr()` reads them: `b.read_expr`. `expr` is called only when weights
     are read, so it may ask the checkpoint (`shape`, `has`) what it holds."""
     if not b.reads_weights:
+        b.reads_leaf(w, names)
         if part != None:
             b.reads_part(part, names)
         return
     if w == None and part != None:
         return
     b.read_expr(w, expr())
+
+def read_fused(b, legs, name, axis = 0, part = None):
+    """The weights `legs` from the one tensor `name` they are stored joined
+    in, along `axis`: `codec.fused`."""
+    if not b.reads_weights:
+        for w in legs:
+            b.reads_leaf(w, name)
+        if part != None:
+            b.reads_part(part, name)
+        return
+    if part != None and [w for w in legs if w == None]:
+        return
+    fused(b, legs, name, axis = axis)

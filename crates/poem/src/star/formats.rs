@@ -484,6 +484,47 @@ fn tensor<R>(
 /// (`true`) a bank's experts share.
 pub(crate) type PartReads = std::collections::BTreeMap<String, Vec<(String, bool)>>;
 
+/// The tensors each weight reads, by the weight's name: the weight, and the
+/// names, in the order read.
+pub(crate) type LeafReads = std::collections::BTreeMap<String, (Weight, Vec<String>)>;
+
+/// Notes, where the weights' reads are surveyed, that `w` reads `names`.
+pub(crate) fn note_leaf(w: &Weight, names: impl IntoIterator<Item = String>) {
+    LEAVES.with(|l| {
+        if let Some(leaves) = l.borrow_mut().as_mut() {
+            let (_, read) = leaves
+                .entry(w.name.clone())
+                .or_insert_with(|| (w.clone(), Vec::new()));
+            for name in names {
+                if !read.contains(&name) {
+                    read.push(name);
+                }
+            }
+        }
+    });
+}
+
+impl Read {
+    /// The weight this read lands and the checkpoint's tensors it reads,
+    /// where it lands one.
+    pub(crate) fn sources(&self) -> Option<(&Weight, Vec<String>)> {
+        let one = |n: &String| vec![n.clone()];
+        let of = |e: &Expr| e.sources().into_iter().map(str::to_string).collect();
+        Some(match self {
+            Read::One(w, n)
+            | Read::Columns(w, n, ..)
+            | Read::Rows(w, n, ..)
+            | Read::Gathered(w, n, _)
+            | Read::Scaled(w, n, _) => (w, one(n)),
+            Read::Over(w, n, _) => (w, one(n)),
+            Read::Concat(w, ns) | Read::ConcatPadded(w, ns) => (w, ns.clone()),
+            Read::Stack(w, rows) => (w, rows.iter().flatten().cloned().collect()),
+            Read::Expr(w, e) => (w, of(e)),
+            Read::Own(_) | Read::Push(_) | Read::Extend(_) => return None,
+        })
+    }
+}
+
 thread_local! {
     /// The reads the format reading a checkpoint states.
     pub(crate) static READS: RefCell<Vec<Read>> = const { RefCell::new(Vec::new()) };
@@ -500,12 +541,34 @@ thread_local! {
     /// While a program's `checkpoints(b, s)` is probed, no weight read: the
     /// tensors each part reads, by part (a name, or a prefix: `true`).
     pub(crate) static PROBING: RefCell<Option<PartReads>> = const { RefCell::new(None) };
+    /// While a program's `checkpoints(b, s)` is probed for the dtypes its
+    /// checkpoint stores its weights at: the tensors each weight reads, by
+    /// the weight's name.
+    pub(crate) static LEAVES: RefCell<Option<LeafReads>> = const { RefCell::new(None) };
     /// Set while a deployment's formats are recognized without its lowering
     /// (`Package::may_read`): whether anything read the lowering.
     pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Set whenever `joined(...)` is queried during an import probe so the
     /// caller knows whether the lowering's join list could affect source lookups.
     pub(crate) static JOINED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The names `v` holds: a name, or lists (or tuples) of them, flattened.
+fn flat_names(v: Value<'_>, out: &mut Vec<String>) -> anyhow::Result<()> {
+    if let Some(s) = v.unpack_str() {
+        out.push(s.to_string());
+        return Ok(());
+    }
+    let items = starlark::values::list::ListRef::from_value(v)
+        .map(|l| l.iter().collect::<Vec<_>>())
+        .or_else(|| {
+            starlark::values::tuple::TupleRef::from_value(v).map(|t| t.iter().collect::<Vec<_>>())
+        })
+        .ok_or_else(|| anyhow::anyhow!("a read names tensors by name, not {}", v.get_type()))?;
+    for item in items {
+        flat_names(item, out)?;
+    }
+    Ok(())
 }
 
 /// A read of the deployment's lowering: noted where a recognition runs
@@ -599,27 +662,8 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] names: Value<'v>,
         #[starlark(require = named, default = false)] prefix: bool,
     ) -> anyhow::Result<NoneType> {
-        fn flat(v: Value<'_>, out: &mut Vec<String>) -> anyhow::Result<()> {
-            if let Some(s) = v.unpack_str() {
-                out.push(s.to_string());
-                return Ok(());
-            }
-            let items = starlark::values::list::ListRef::from_value(v)
-                .map(|l| l.iter().collect::<Vec<_>>())
-                .or_else(|| {
-                    starlark::values::tuple::TupleRef::from_value(v)
-                        .map(|t| t.iter().collect::<Vec<_>>())
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!("a part reads tensors by name, not {}", v.get_type())
-                })?;
-            for item in items {
-                flat(item, out)?;
-            }
-            Ok(())
-        }
         let mut read = Vec::new();
-        flat(names, &mut read)?;
+        flat_names(names, &mut read)?;
         PROBING.with(|p| match p.borrow_mut().as_mut() {
             Some(parts) => {
                 parts
@@ -633,6 +677,26 @@ fn reads_methods(builder: &mut MethodsBuilder) {
                  weights by `read_weight(..., part = ...)`"
             ),
         })
+    }
+
+    /// Note that the weight `w` reads the checkpoint's tensors `names` (a
+    /// name, or lists of them): read only while the reads are probed, where
+    /// the dtypes the checkpoint stores its weights at are surveyed.
+    fn reads_leaf<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] names: Value<'v>,
+    ) -> anyhow::Result<NoneType> {
+        if PROBING.with(|p| p.borrow().is_none()) {
+            anyhow::bail!("`reads_leaf` notes a weight's tensors while the reads are probed");
+        }
+        if w.is_none() {
+            return Ok(NoneType);
+        }
+        let mut read = Vec::new();
+        flat_names(names, &mut read)?;
+        note_leaf(&weight(w)?, read);
+        Ok(NoneType)
     }
 
     /// Read a program's tokenizer `field` from the first of `paths` the

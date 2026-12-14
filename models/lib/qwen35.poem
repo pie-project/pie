@@ -17,8 +17,8 @@
 # projections) and `experts` (the routed banks) by its `act` knob.
 
 load("./attn.poem", "attend")
-load("./checkpoints.poem", "read_bank", "read_expr", "read_tensor", "read_weight")
-load("./codec.poem", "fused", "kept")
+load("./checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
+load("./codec.poem", "kept")
 load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./mlp.poem", "gelu_tanh")
 load("./nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
@@ -603,15 +603,18 @@ def read_routed(b, f, n, is_mlx):
         b.read(f.gate, n("mlp.switch_mlp.gate_proj.weight"))
         b.read(f.up, n("mlp.switch_mlp.up_proj.weight"))
         b.read(f.down, n("mlp.switch_mlp.down_proj.weight"))
-    elif kept(f.gate):
-        e = lambda i, leg: n("mlp.experts.{}.{}.weight".format(i, leg))
-        count = f.gate.shape[0]
-        read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
-        read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
-        read_bank(b, f.down, [[e(i, "down_proj")] for i in range(count)])
     else:
-        fused(b, [f.gate, f.up], n("mlp.experts.gate_up_proj"), axis = 1)
-        b.read(f.down, n("mlp.experts.down_proj"))
+        # While probed, both: the checkpoint holds one.
+        probing = not b.reads_weights
+        if probing or kept(f.gate):
+            e = lambda i, leg: n("mlp.experts.{}.{}.weight".format(i, leg))
+            count = f.gate.shape[0]
+            read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
+            read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
+            read_bank(b, f.down, [[e(i, "down_proj")] for i in range(count)])
+        if probing or not kept(f.gate):
+            read_fused(b, [f.gate, f.up], n("mlp.experts.gate_up_proj"), axis = 1)
+            read_tensor(b, f.down, n("mlp.experts.down_proj"))
     read_weight(b, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"), quantized = "read")
     read_weight(b, f.shared.up, n("mlp.shared_expert.up_proj.weight"), quantized = "read")
     read_weight(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
