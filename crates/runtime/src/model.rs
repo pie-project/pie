@@ -126,9 +126,10 @@ pub fn register(
         let contract = tokenizer::contract::Contract {
             markers: deployment.markers(),
             pinned: deployment.model.tokenizer.pinned.clone(),
+            split: deployment.model.tokenizer.split.clone(),
         };
         contract
-            .verify(&tokenizer)
+            .verify_for_load(&tokenizer, model_id)
             .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
         chat_template::build(&template_of(&deployment.model), tokenizer.clone())
             .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))?

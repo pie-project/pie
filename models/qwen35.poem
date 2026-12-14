@@ -50,12 +50,12 @@ TEMPLATE_NEXT = template(
     tools = True,
     stop = ["<|im_end|>", "<|endoftext|>"],
 )
-TOKENIZER = tokenizer(
-    markers = [["<|im_end|>", "<|endoftext|>"]],
-    parts = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]},
-)
+TOKENIZER_MARKERS = [["<|im_end|>", "<|endoftext|>"]]
+TOKENIZER_PARTS = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]}
+TOKENIZER_NEXT = tokenizer(markers = TOKENIZER_MARKERS, parts = TOKENIZER_PARTS)
+TOKENIZER = tokenizer(markers = TOKENIZER_MARKERS, parts = TOKENIZER_PARTS, split = "qwen35")
 TOKENIZER_38 = tokenizer(
-    markers = [["<|im_end|>", "<|endoftext|>"]],
+    markers = TOKENIZER_MARKERS,
     pinned = {
         "<|audio_start|>": 248070,
         "<|audio_end|>": 248071,
@@ -65,7 +65,8 @@ TOKENIZER_38 = tokenizer(
         "<tts_text_bos_single>": 248075,
         "<|audio_pad|>": 248076,
     },
-    parts = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]},
+    parts = TOKENIZER_PARTS,
+    split = "qwen35",
 )
 
 SPECS = [
@@ -620,7 +621,7 @@ SPECS = [
     spec(
         "qwen3-next-80b-a3b",
         template = TEMPLATE_NEXT,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_NEXT,
         arch = "qwen3_5",
         layers = 48,
         vocab = 151936,
@@ -659,7 +660,7 @@ SPECS = [
         "qwen3-next-80b-a3b-mini",
         mini = True,
         template = TEMPLATE_NEXT,
-        tokenizer = TOKENIZER,
+        tokenizer = TOKENIZER_NEXT,
         arch = "qwen3_5",
         layers = 8,
         vocab = 151936,

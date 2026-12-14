@@ -1,6 +1,7 @@
 use crate::common::{MergeFormat, TEXTS, byte_level_json, gemma_json};
 use serde_json::json;
 use tokenizer::canonical::{CanonicalTokenizer, VERSION};
+use tokenizer::contract::{Contract, Fault};
 use tokenizer::{Specials, Tokenizer};
 
 fn load(json: &serde_json::Value) -> Tokenizer {
@@ -9,6 +10,65 @@ fn load(json: &serde_json::Value) -> Tokenizer {
         .unwrap()
         .parse::<Tokenizer>()
         .unwrap()
+}
+
+const OLD_QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+fn legacy_thai_tokenizer() -> Tokenizer {
+    let mut source = byte_level_json(
+        json!({"type": "NFC"}),
+        &[OLD_QWEN_SPLIT],
+        false,
+        MergeFormat::String,
+        false,
+    );
+    source["model"]["vocab"].as_object_mut().unwrap().extend(
+        ["à¸", "à¸µ", "à¸Ķ", "à¸Ķà¸µ"]
+            .into_iter()
+            .zip(261..)
+            .map(|(token, id)| (token.into(), json!(id))),
+    );
+    source["model"]["merges"]
+        .as_array_mut()
+        .unwrap()
+        .extend(["à ¸", "à¸ µ", "à¸ Ķ", "à¸Ķ à¸µ"].map(|merge| json!(merge)));
+    load(&source)
+}
+
+#[test]
+fn qwen_legacy_artifact_loads_with_one_warning_and_can_be_repaired() {
+    let contract = Contract {
+        split: Some("qwen35".into()),
+        ..Default::default()
+    };
+    let mut canonical = legacy_thai_tokenizer().to_canonical().unwrap();
+    let old = Tokenizer::from_canonical(&canonical).unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        contract.verify_for_load(&old, "qwen35-0.8b").unwrap();
+    });
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("WARN") && log.contains("qwen35-0.8b"), "{log}");
+    assert!(
+        log.contains("Thai/Hindi combining marks may tokenize wrongly until it is re-imported"),
+        "{log}"
+    );
+    canonical.descriptor = contract
+        .repair_descriptor(&canonical.descriptor)
+        .unwrap()
+        .unwrap();
+    let repaired = Tokenizer::from_canonical(&canonical).unwrap();
+    assert_eq!(repaired.encode("ดี"), [264]);
+
+    let mut split = json!(r"\p{L}+");
+    assert!(
+        matches!(contract.repair_split(&mut split), Err(Fault::Split(_, found)) if found == r"\p{L}+")
+    );
 }
 
 fn assert_round_trips(original: &Tokenizer, what: &str) -> CanonicalTokenizer {

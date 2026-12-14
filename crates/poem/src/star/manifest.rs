@@ -59,6 +59,7 @@ pub struct Tokenizer {
     pub markers: Vec<Vec<String>>,
     pub pinned: Vec<(String, u32)>,
     pub parts: BTreeMap<String, Vec<Vec<String>>>,
+    pub split: Option<String>,
 }
 
 starlark_simple_value!(Tokenizer);
@@ -547,10 +548,12 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
         pinned: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         parts: UnpackDictEntries<String, UnpackList<UnpackList<String>>>,
+        #[starlark(require = named, default = NoneOr::None)] split: NoneOr<String>,
     ) -> anyhow::Result<Tokenizer> {
         Ok(Tokenizer {
             markers: markers.items.into_iter().map(|g| g.items).collect(),
             pinned: pinned.entries,
+            split: split.into_option(),
             parts: parts
                 .entries
                 .into_iter()

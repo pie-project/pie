@@ -6504,6 +6504,8 @@ dependencies = [
  "smallvec",
  "tempfile",
  "tokenizers",
+ "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
 ]
 

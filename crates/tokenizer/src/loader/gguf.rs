@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use anyhow::{Result, bail, ensure};
 
 use crate::bpe::BpeTable;
+use crate::loader::QWEN_SPLITS;
 use crate::{AddedToken, BpeMode, Pipeline, Splitter, Tokenizer};
 
 const NORMAL: i64 = 1;
@@ -97,21 +98,14 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
 
 fn pipeline_named(pre: Option<&str>) -> Result<Pipeline> {
     let pre = pre.unwrap_or_default();
-    let (pattern, nfc) = match pre {
-        "qwen2" => (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            true,
-        ),
-        "qwen35" => (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            true,
-        ),
-        "" => bail!(
+    let (pattern, nfc) = match (pre, QWEN_SPLITS.into_iter().find(|(name, _)| *name == pre)) {
+        (_, Some((_, pattern))) => (pattern, true),
+        ("", _) => bail!(
             "this GGUF names no tokenizer.ggml.pre, so its pre-tokenizer is \
              not recoverable -- llama.cpp writes the name of a hard-coded \
              splitter rather than its pattern"
         ),
-        other => bail!(
+        (other, _) => bail!(
             "unknown tokenizer.ggml.pre `{other}`; the pattern it stands for \
              is not in the file, and defaulting would silently pick a \
              different model's splitter"

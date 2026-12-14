@@ -273,7 +273,7 @@ pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> 
             .count(),
     );
 
-    let tokenizer = compile_tokenizer(&source, &metadata)?;
+    let tokenizer = compile_tokenizer(&source, &metadata, deployment)?;
     match &tokenizer {
         Some(canonical) => eprintln!(
             "convert: tokenizer compiled to {} ({} KiB)",
@@ -1486,6 +1486,7 @@ fn pinned_sibling(
             let contract = tokenizer::contract::Contract {
                 markers: other.markers(),
                 pinned: pins.clone(),
+                split: None,
             };
             contract.verify(&tokenizer).ok()?;
             if other.model.template.reasoning_effort
@@ -1758,12 +1759,26 @@ fn bundles_beside(path: &Path) -> Vec<String> {
 pub(crate) fn compile_tokenizer(
     source: &Source,
     metadata: &Metadata,
+    deployment: &str,
 ) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
+    let row = runtime::engine::load::deployment(deployment)?;
+    let contract = tokenizer::contract::Contract {
+        split: row.model.tokenizer.split,
+        ..Default::default()
+    };
     let Some(path) = tokenizer_path(source) else {
-        return gguf_tokenizer(source, metadata);
+        return gguf_tokenizer(source, metadata, &contract);
     };
 
-    let tokenizer = tokenizer::Tokenizer::from_file(&path).map_err(|err| {
+    let tokenizer = if contract.split.is_some() && path.ends_with("tokenizer.json") {
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let split = json.pointer_mut("/pre_tokenizer/pretokenizers/0/pattern/Regex");
+        contract.repair_split(split.unwrap_or(&mut serde_json::Value::Null))?;
+        tokenizer::loader::huggingface::from_slice(&serde_json::to_vec(&json)?)
+    } else {
+        tokenizer::Tokenizer::from_file(&path)
+    }
+    .map_err(|err| {
         anyhow!(
             "cannot compile {}: {err:#}\n\
              pie compiles every tokenizer into one of a small number of modern \
@@ -1772,6 +1787,7 @@ pub(crate) fn compile_tokenizer(
             path.display()
         )
     })?;
+    contract.verify(&tokenizer)?;
     tokenizer
         .to_canonical()
         .map(Some)
@@ -1781,6 +1797,7 @@ pub(crate) fn compile_tokenizer(
 fn gguf_tokenizer(
     source: &Source,
     metadata: &Metadata,
+    contract: &tokenizer::contract::Contract,
 ) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
     if !metadata
         .files
@@ -1800,9 +1817,13 @@ fn gguf_tokenizer(
         token_types: &tables.token_types,
         merges: &tables.merges,
     })
-    .and_then(|tokenizer| tokenizer.to_canonical());
+    .and_then(|tokenizer| {
+        contract.verify(&tokenizer)?;
+        tokenizer.to_canonical()
+    });
     match compiled {
         Ok(canonical) => Ok(Some(canonical)),
+        Err(why) if contract.split.is_some() => Err(why),
         Err(why) => {
             eprintln!("convert: WARNING - this GGUF's own tokenizer does not compile: {why:#}");
             Ok(None)

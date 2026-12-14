@@ -220,6 +220,27 @@ fn a_name_already_in_the_file_is_refused() {
     assert_eq!(Source::open(&path).unwrap().len(), 1);
 }
 
+#[test]
+fn replace_appends_new_bytes_for_an_existing_name() {
+    let path = tmp("append-replace.zt");
+    let mut w = Writer::create(&path).unwrap();
+    w.add("descriptor", [1u64], Leaf::U8, b"a").unwrap();
+    w.add("weights", [2u64], Leaf::U8, b"bc").unwrap();
+    w.finish().unwrap();
+    let weights_offset = offset_of(&Source::open(&path).unwrap(), "weights");
+
+    let mut w = Writer::append(&path).unwrap();
+    w.replace("descriptor", [3u64], Leaf::U8, b"def").unwrap();
+    w.finish().unwrap();
+
+    let src = Source::open(&path).unwrap();
+    let descriptor = src.tensor("descriptor").unwrap();
+    descriptor.verify().unwrap();
+    assert_eq!(descriptor.map().unwrap(), b"def");
+    assert_eq!(offset_of(&src, "weights"), weights_offset);
+    assert_eq!(src.tensor("weights").unwrap().map().unwrap(), b"bc");
+}
+
 fn canonical_form_cannot_be_appended_to() {
     let path = tmp("append-canonical.zt");
     let mut w = Writer::create(&path).unwrap();
