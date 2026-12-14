@@ -707,9 +707,7 @@ impl<I: PoolId> ShapePool<I> {
                 Backing::Shape(shared, shape),
             ) => {
                 let s = shared.lock().unwrap();
-                let partial = s.pool().partial_free(*shape);
-                let combined = partial
-                    .saturating_add(u64::from(s.shape_slots_fitting(*shape, s.state_room())));
+                let combined = s.state_refs_available(*shape, s.state_room());
                 raw.min(usize::try_from(combined).unwrap_or(usize::MAX))
             }
             _ => raw,
