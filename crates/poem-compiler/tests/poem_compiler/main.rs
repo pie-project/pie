@@ -75,6 +75,7 @@ mod the_ltx_2_vae_bakes;
 mod the_minimax_h3_import_reads_the_fl2va_index;
 mod the_minimax_h3_rows_bake;
 mod the_muse_spark_rows_bake;
+mod the_florence2_family_serves_every_older_deployment;
 mod the_granite_docling_family_serves_every_older_deployment;
 mod the_paddleocr_vl_family_serves_every_older_deployment;
 mod the_qwen25_vl_family_serves_every_older_deployment;

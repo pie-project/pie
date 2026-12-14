@@ -21,6 +21,7 @@ use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
 pub mod family;
+pub mod florence2;
 pub mod granite_docling;
 pub mod paddleocr_vl;
 pub mod qwen25_vl;
