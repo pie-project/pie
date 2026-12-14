@@ -144,6 +144,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         let declared = Declared::of(parts, exclusive)?;
+        declared.check_by_part(state)?;
         let media = media
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
@@ -235,6 +236,88 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             without: without.items,
         })
     }
+
+    /// A field of the state that one of several parts is, each its own
+    /// value: `by_part({"dflash": a, "dflash2": b})`, the parts `parts`
+    /// declares the field, one `exclusive` group's. Where one is served the
+    /// field is its value: two variants of one drafter, say, each its own
+    /// widths under one name.
+    fn by_part<'v>(
+        #[starlark(require = pos)] members: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        let entries = dict_entries(members).ok_or_else(|| {
+            anyhow::anyhow!(
+                "`by_part(...)` maps each part's name to its value, not {}",
+                members.get_type()
+            )
+        })?;
+        if entries.is_empty() {
+            anyhow::bail!("`by_part(...)` names a part at least");
+        }
+        let mut named = Vec::new();
+        for (part, value) in entries {
+            let Some(part) = part.unpack_str() else {
+                anyhow::bail!("`by_part(...)`: a part's name is a string, not {part}");
+            };
+            if by_part_members(value).is_some() {
+                anyhow::bail!("`by_part(...)`: the part `{part}`'s value is no `by_part`");
+            }
+            named.push((part.to_string(), value));
+        }
+        Ok(alloc_by_part(heap, named))
+    }
+}
+
+/// A field of the state that one of several parts is, each part its own
+/// value (`by_part({"dflash": ..., "dflash2": ...})`): where a part is
+/// served, the field is that part's value; where none is, `None`. While the
+/// reads are probed, each part's value is reached by `b.variant(field, part)`.
+#[derive(Debug, Clone, ProvidesStaticType, Trace, NoSerialize, Allocative, Coerce)]
+#[repr(C)]
+pub(crate) struct ByPartGen<V> {
+    /// Each part's value, by the part's name: a dict.
+    pub(crate) members: V,
+}
+
+impl<V: fmt::Display> fmt::Display for ByPartGen<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "by_part({})", self.members)
+    }
+}
+
+impl<'v> Freeze for ByPartGen<Value<'v>> {
+    type Frozen = ByPartGen<FrozenValue>;
+    fn freeze(self, freezer: &Freezer) -> FreezeResult<Self::Frozen> {
+        Ok(ByPartGen {
+            members: self.members.freeze(freezer)?,
+        })
+    }
+}
+
+starlark_complex_value!(pub(crate) ByPart);
+
+#[starlark_value(type = "by_part")]
+impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for ByPartGen<V> where Self: ProvidesStaticType<'v> {}
+
+/// Each part's value `v` holds, by the part's name, if `v` is a `by_part`.
+pub(crate) fn by_part_members<'v>(v: Value<'v>) -> Option<Vec<(String, Value<'v>)>> {
+    // Frozen or not: a complex value's `from_value` reads both.
+    let members = ByPart::from_value(v)?.members;
+    Some(
+        dict_entries(members)?
+            .into_iter()
+            .map(|(k, v)| (k.unpack_str().unwrap_or_default().to_string(), v))
+            .collect(),
+    )
+}
+
+/// A `by_part` of `members`, each part's value its own.
+pub(crate) fn alloc_by_part<'v>(heap: Heap<'v>, members: Vec<(String, Value<'v>)>) -> Value<'v> {
+    let members = heap.alloc(AllocDict(
+        members.into_iter().map(|(k, v)| (heap.alloc(k), v)),
+    ));
+    heap.alloc(ByPart { members })
 }
 
 /// A part's place in the state: its field, and the paths below the field
@@ -346,6 +429,67 @@ impl Declared {
         Ok(declared)
     }
 
+    /// Whether each `by_part` of `state` is one of its fields, its parts
+    /// those `parts` declares the field: every one of them, no other.
+    fn check_by_part(&self, state: Value<'_>) -> anyhow::Result<()> {
+        let fields = starlark::values::structs::StructRef::from_value(state);
+        let mut top = BTreeSet::new();
+        for (field, value) in fields.iter().flat_map(|s| s.iter()) {
+            let Some(members) = by_part_members(value) else {
+                continue;
+            };
+            let field = field.as_str();
+            top.insert(field.to_string());
+            let stated: BTreeSet<&str> = members.iter().map(|(p, _)| p.as_str()).collect();
+            let declared: BTreeSet<&str> = self
+                .parts
+                .iter()
+                .filter(|(_, place)| place.field == field)
+                .map(|(part, _)| part.as_str())
+                .collect();
+            if stated != declared {
+                anyhow::bail!(
+                    "`model(...)`: the field `{field}` is `by_part` of {stated:?}, and `parts` \
+                     declares {declared:?} the field: a `by_part` holds the value of each part \
+                     that is its field, and of no other"
+                );
+            }
+            if let Some((part, _)) = self
+                .parts
+                .iter()
+                .find(|(_, place)| place.field == field && !place.without.is_empty())
+            {
+                anyhow::bail!(
+                    "`model(...)`: the part `{part}` is `{field}` without some of it, and \
+                     `{field}` is `by_part`: each part's value is its own already"
+                );
+            }
+        }
+        // A `by_part` is a field of the state, nowhere below.
+        fn nested(value: Value<'_>, depth: usize) -> bool {
+            if depth != 1 && by_part_members(value).is_some() {
+                return true;
+            }
+            if let Some(m) = crate::star::module::Module::from_value(value) {
+                return nested(m.state, depth + 1);
+            }
+            if let Some(members) = by_part_members(value) {
+                return members.iter().any(|(_, v)| nested(*v, depth + 1));
+            }
+            if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+                return s.iter().any(|(_, v)| nested(v, depth + 1));
+            }
+            if let Some(l) = ListRef::from_value(value) {
+                return l.iter().any(|v| nested(v, depth + 1));
+            }
+            false
+        }
+        if nested(state, 0) {
+            anyhow::bail!("`model(...)`: a `by_part` is a field of the state, not below one");
+        }
+        Ok(())
+    }
+
     /// The `exclusive` group `part` is in, if any.
     fn group_of(&self, part: &str) -> Option<&Vec<String>> {
         self.exclusive.iter().find(|g| g.iter().any(|m| m == part))
@@ -372,6 +516,8 @@ pub struct Program {
     groups: BTreeMap<String, String>,
     /// The leaf weights stating no dtype, by path: those a deployment's
     /// precisions hold.
+    /// The fields of the state that are `by_part`.
+    by_part: BTreeSet<String>,
     unstated: BTreeSet<String>,
     media: BTreeMap<String, Media>,
 }
@@ -461,15 +607,43 @@ impl Program {
             .collect();
         let mut declared_leaves = Vec::new();
         leaves(state, "", &mut declared_leaves);
-        let groups = declared_leaves
-            .iter()
-            .filter_map(|(path, leaf)| leaf.group.clone().map(|g| (path.clone(), g)))
-            .collect();
+        let mut groups = BTreeMap::new();
+        for (path, leaf) in &declared_leaves {
+            let Some(group) = &leaf.group else { continue };
+            match groups.insert(path.clone(), group.clone()) {
+                Some(other) if other != *group => anyhow::bail!(
+                    "`{key}`: `{path}` is declared in the groups `{other}` and `{group}`; a \
+                     weight one `by_part` field's parts each hold is in one group"
+                ),
+                _ => {}
+            }
+        }
+        let shared: BTreeMap<&String, BTreeSet<Option<&String>>> =
+            declared_leaves
+                .iter()
+                .fold(BTreeMap::new(), |mut m, (path, leaf)| {
+                    m.entry(path).or_default().insert(leaf.group.as_ref());
+                    m
+                });
+        if let Some((path, _)) = shared.iter().find(|(_, g)| g.len() > 1) {
+            anyhow::bail!(
+                "`{key}`: `{path}` is in a group in one part's value of its `by_part` field and \
+                 in none in another's; a weight the parts each hold is in one group"
+            );
+        }
         let unstated = declared_leaves
             .iter()
             .filter(|(_, leaf)| leaf.dtype.is_none())
             .map(|(path, _)| path.clone())
             .collect();
+        let by_part = starlark::values::structs::StructRef::from_value(state)
+            .map(|s| {
+                s.iter()
+                    .filter(|(_, v)| by_part_members(*v).is_some())
+                    .map(|(k, _)| k.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         let media = declared_media(&model);
         Ok(Program {
             source: source.clone(),
@@ -483,6 +657,7 @@ impl Program {
             weightless,
             groups,
             unstated,
+            by_part,
             media,
         })
     }
@@ -549,6 +724,7 @@ impl Program {
         let knobs = self.resolved(knobs);
         self.acted(&knobs)?;
         let dead = self.dead(&knobs)?;
+        let served = self.served(&knobs)?;
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
         let policy = self.policy(&model, &knobs)?;
         let _held = Held::with(&knobs, policy);
@@ -557,7 +733,7 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
-            let state = without(state, &dead, heap)?;
+            let state = without(picked(state, &served, heap)?, &dead, heap)?;
             let root = heap.alloc(crate::star::module::Module {
                 state,
                 forward,
@@ -607,6 +783,7 @@ impl Program {
                 formats::TILED.with(|t| t.borrow_mut().clear());
                 formats::CUTS.with(|c| c.borrow_mut().clear());
                 formats::SOURCE.with(|s| *s.borrow_mut() = None);
+                formats::SERVED.with(|s| *s.borrow_mut() = None);
                 crate::star::tokenizers::IMPORTING.with(|i| *i.borrow_mut() = None);
             }
         }
@@ -614,6 +791,9 @@ impl Program {
         self.acted(&knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
         let dead = self.dead(&knobs).map_err(|e| illegible(format!("{e:#}")))?;
+        let served = self
+            .served(&knobs)
+            .map_err(|e| illegible(format!("{e:#}")))?;
         let (_, _, model) =
             evaluate(&self.source, &self.entry, &knobs).map_err(|e| illegible(format!("{e:#}")))?;
         let policy = self
@@ -627,6 +807,7 @@ impl Program {
         formats::TILED.with(|t| *t.borrow_mut() = lowering.tiled.clone());
         formats::CUTS.with(|c| *c.borrow_mut() = lowering.cuts.clone());
         formats::SOURCE.with(|s| *s.borrow_mut() = Some(formats::Snapshot::of(src)));
+        formats::SERVED.with(|s| *s.borrow_mut() = Some(served.clone()));
         crate::star::tokenizers::IMPORTING.with(|i| {
             *i.borrow_mut() = Some(crate::star::tokenizers::Importing {
                 fields,
@@ -640,7 +821,9 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
-            let state = without(state, &dead, heap).map_err(|e| illegible(format!("{e:#}")))?;
+            let state = picked(state, &served, heap)
+                .and_then(|state| without(state, &dead, heap))
+                .map_err(|e| illegible(format!("{e:#}")))?;
             let checkpoints = checkpoints_of(model);
             if checkpoints.is_none() {
                 return Err(illegible(
@@ -861,6 +1044,19 @@ impl Program {
                 .map(|(name, _)| name.as_str())
                 .collect();
             if missing.is_empty() {
+                // Two parts of one `by_part` field each held: the reads name
+                // one, by what the checkpoint holds.
+                let field = &self.declared.parts[part].field;
+                let other = live
+                    .iter()
+                    .find(|p| p.as_str() != part && self.declared.parts[*p].field == *field);
+                if let (true, Some(other)) = (self.by_part.contains(field), other) {
+                    anyhow::bail!(
+                        "`{}`: the checkpoint holds both `{other}` and `{part}`, parts of the \
+                         `by_part` field `{field}`; its reads name the one it holds",
+                        self.entry
+                    );
+                }
                 live.insert(part.clone());
             } else if missing.len() < reads.len() {
                 anyhow::bail!(
@@ -1031,7 +1227,31 @@ impl Program {
     /// part it does not serve, where no part it serves is that field, and the
     /// paths below a served part's field it is without.
     fn dead(&self, knobs: &Knobs) -> anyhow::Result<Vec<Vec<String>>> {
-        let served: BTreeSet<String> = match &knobs.parts {
+        let served = self.served(knobs)?;
+        let mut paths = Vec::new();
+        let fields: BTreeSet<&String> = self.declared.parts.values().map(|p| &p.field).collect();
+        for field in fields {
+            let owner = self
+                .declared
+                .parts
+                .iter()
+                .find(|(part, place)| place.field == *field && served.contains(*part));
+            match owner {
+                None => paths.push(vec![field.clone()]),
+                Some((_, place)) => paths.extend(place.without.iter().map(|path| {
+                    std::iter::once(field.clone())
+                        .chain(path.split('.').map(str::to_string))
+                        .collect()
+                })),
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The parts `knobs` serve: those they name, else every part and of
+    /// each `exclusive` group its first.
+    fn served(&self, knobs: &Knobs) -> anyhow::Result<BTreeSet<String>> {
+        Ok(match &knobs.parts {
             Some(served) => {
                 if let Some(stray) = served.iter().find(|p| !self.parts.contains_key(*p)) {
                     anyhow::bail!("`{}` has no part `{stray}` to serve", self.entry);
@@ -1061,25 +1281,7 @@ impl Program {
                 })
                 .cloned()
                 .collect(),
-        };
-        let mut paths = Vec::new();
-        let fields: BTreeSet<&String> = self.declared.parts.values().map(|p| &p.field).collect();
-        for field in fields {
-            let owner = self
-                .declared
-                .parts
-                .iter()
-                .find(|(part, place)| place.field == *field && served.contains(*part));
-            match owner {
-                None => paths.push(vec![field.clone()]),
-                Some((_, place)) => paths.extend(place.without.iter().map(|path| {
-                    std::iter::once(field.clone())
-                        .chain(path.split('.').map(str::to_string))
-                        .collect()
-                })),
-            }
-        }
-        Ok(paths)
+        })
     }
 
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
@@ -1432,6 +1634,9 @@ fn weightless(value: Value<'_>) -> bool {
     if let Some(m) = crate::star::module::Module::from_value(value) {
         return weightless(m.state);
     }
+    if let Some(members) = by_part_members(value) {
+        return members.into_iter().all(|(_, v)| weightless(v));
+    }
     if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
         return s.iter().all(|(_, v)| weightless(v));
     }
@@ -1458,6 +1663,9 @@ fn leaves<'v>(
         out.push((path.to_string(), leaf));
     } else if let Some(m) = crate::star::module::Module::from_value(value) {
         leaves(m.state, path, out);
+    } else if let Some(members) = by_part_members(value) {
+        // Each part's value under the one name.
+        members.into_iter().for_each(|(_, v)| leaves(v, path, out));
     } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
         s.iter().for_each(|(k, v)| leaves(v, &at(k.as_str()), out));
     } else if let Some(l) = ListRef::from_value(value) {
@@ -1499,6 +1707,35 @@ fn cleared<'v>(value: Value<'v>, path: &[String], heap: Heap<'v>) -> anyhow::Res
             Ok((k, v))
         })
         .collect::<anyhow::Result<Vec<(String, Value<'v>)>>>()?;
+    Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
+}
+
+/// `state` with each of its `by_part` fields the value of the part of it
+/// `served` names, or `None` where none is served.
+fn picked<'v>(
+    state: Value<'v>,
+    served: &BTreeSet<String>,
+    heap: Heap<'v>,
+) -> anyhow::Result<Value<'v>> {
+    let Some(s) = starlark::values::structs::StructRef::from_value(state) else {
+        return Ok(state);
+    };
+    if !s.iter().any(|(_, v)| by_part_members(v).is_some()) {
+        return Ok(state);
+    }
+    let fields = s
+        .iter()
+        .map(|(k, v)| {
+            let v = match by_part_members(v) {
+                None => v,
+                Some(members) => members
+                    .into_iter()
+                    .find(|(part, _)| served.contains(part))
+                    .map_or_else(Value::new_none, |(_, v)| v),
+            };
+            (k.as_str().to_string(), v)
+        })
+        .collect::<Vec<_>>();
     Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
 }
 
