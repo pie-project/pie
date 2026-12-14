@@ -19,6 +19,8 @@
 #   PIE_E2E_RECORD=out.jsonl ...             # also record tests/drivers/compare.py's replies
 #   PIE_E2E_BENCH=out.json ...               # also time greedy generation (compare.py bench)
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
+#   PIE_E2E_ARTIFACT=model.zt ...            # serve this artifact instead of Qwen3.5-0.8B
+#   PIE_E2E_INSTALL="name=file.wasm ..." ... # also install programs (system) under names
 #   PIE_E2E_SUITE=0 ...                      # skip the compat API suite
 #   PIE_E2E_RELEASE=1 ...                    # the daemons built --release (for timing)
 set -euo pipefail
@@ -57,12 +59,25 @@ if [ "$driver" != none ]; then
     echo "== $driver ($hash) installed as compat-openai, compat-anthropic, compat-gemini"
 fi
 
-snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
-artifact="$cache_root/Qwen--Qwen3.5-0.8B.cuda.zt"
-if [ ! -f "$snap/config.json" ]; then
-    uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
+for pair in ${PIE_E2E_INSTALL:-}; do
+    name=${pair%%=*}
+    wasm=${pair#*=}
+    hash=$(uv run -q --with blake3 python3 -c 'import sys, blake3; print(blake3.blake3(open(sys.argv[1], "rb").read()).hexdigest())' "$wasm")
+    mkdir -p "$work/inferlets/blobs" "$work/inferlets/system/$name"
+    cp "$wasm" "$work/inferlets/blobs/$hash.wasm"
+    date +%s > "$work/inferlets/system/$name/$hash"
+    echo "== $wasm ($hash) installed as $name"
+done
+
+artifact="${PIE_E2E_ARTIFACT:-}"
+if [ -z "$artifact" ]; then
+    snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
+    artifact="$cache_root/Qwen--Qwen3.5-0.8B.cuda.zt"
+    if [ ! -f "$snap/config.json" ]; then
+        uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
+    fi
+    [ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
 fi
-[ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
 
 cat > "$work/config.toml" <<TOML
 [server]
