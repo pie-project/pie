@@ -3,32 +3,45 @@
 # model's tokenizers are named (`b.reads_weights` is False then). A program
 # reads its weights through these, not through `b`'s own methods.
 #
+# A weight of a part (`part = "vision"`, the state's field `s.vision`) is read
+# only where the checkpoint holds the part: one holding none of its weights
+# serves without it, its field `None`, so `checkpoints(b, s)` and `forward`
+# read it under `if s.vision != None:`. One holding some of them is refused.
+#
 # They sit apart from `codec.poem` so that file, which every older package's
 # digest follows, stays as it is.
 
 load("./codec.poem", "bank", "stack", "stacked_bank", "weight")
 
-def read_weight(b, w, names, rows = None, quantized = "refuse"):
+def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
     """The weight `w` from its legs `names` (one name, or several joined
     along its rows): `codec.weight`."""
     if not b.reads_weights:
+        if part != None:
+            b.reads_part(part, names)
         return
     weight(b, w, names, rows = rows, quantized = quantized)
 
-def read_stack(b, w, legs):
+def read_stack(b, w, legs, part = None):
     """The routed bank `w` from each expert's bf16 legs `legs[e]`: `codec.stack`."""
     if not b.reads_weights:
+        if part != None:
+            b.reads_part(part, legs)
         return
     stack(b, w, legs)
 
-def read_bank(b, w, experts):
+def read_bank(b, w, experts, part = None):
     """The routed bank `w` from each expert's legs `experts[e]`: `codec.bank`."""
     if not b.reads_weights:
+        if part != None:
+            b.reads_part(part, experts, prefix = True)
         return
     bank(b, w, experts)
 
-def read_stacked_bank(b, w, stem, legs = None):
+def read_stacked_bank(b, w, stem, legs = None, part = None):
     """The routed bank `w` stored stacked under `stem`: `codec.stacked_bank`."""
     if not b.reads_weights:
+        if part != None:
+            b.reads_part(part, stem, prefix = True)
         return
     stacked_bank(b, w, stem, legs)

@@ -6,7 +6,7 @@
 //! may build its weights (`embed`, `linear`, `struct`, …) at its top, and they
 //! load each other only by paths relative to themselves (`./`, `../`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use allocative::Allocative;
@@ -141,6 +141,7 @@ pub struct Program {
     order: Vec<String>,
     model: OwnedFrozenValue,
     tokenizers: BTreeMap<String, (TokenizerSpec, Vec<String>)>,
+    parts: PartReads,
 }
 
 impl std::fmt::Debug for Program {
@@ -188,7 +189,7 @@ impl Program {
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, &Knobs::default())?;
-        let tokenizers = tokenizers_of(&key, &model)?;
+        let (tokenizers, parts) = stated_of(&key, &model)?;
         Ok(Program {
             source: source.clone(),
             entry: key,
@@ -196,6 +197,7 @@ impl Program {
             order,
             model,
             tokenizers,
+            parts,
         })
     }
 
@@ -259,6 +261,7 @@ impl Program {
     /// else bf16.
     pub fn trace(&self, name: &str, platform: Platform, knobs: &Knobs) -> anyhow::Result<Recorded> {
         let knobs = self.resolved(knobs);
+        let dead = self.dead(&knobs)?;
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
         let _held = Held::set(&knobs);
         Module::with_temp_heap(|module| {
@@ -266,6 +269,7 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
+            let state = without(state, &dead, heap)?;
             let root = heap.alloc(crate::star::module::Module {
                 state,
                 forward,
@@ -319,6 +323,7 @@ impl Program {
             }
         }
         let knobs = self.resolved(knobs);
+        let dead = self.dead(&knobs).map_err(|e| illegible(format!("{e:#}")))?;
         let (_, _, model) =
             evaluate(&self.source, &self.entry, &knobs).map_err(|e| illegible(format!("{e:#}")))?;
         let fields = tokenizer_fields(&model)
@@ -342,6 +347,7 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
+            let state = without(state, &dead, heap).map_err(|e| illegible(format!("{e:#}")))?;
             let checkpoints = checkpoints_of(model);
             if checkpoints.is_none() {
                 return Err(illegible(
@@ -395,6 +401,87 @@ impl Program {
         Ok(contract)
     }
 
+    /// The model's parts: the fields of its state a `read_*(..., part = ...)`
+    /// reads under.
+    pub fn parts(&self) -> impl Iterator<Item = &str> {
+        self.parts.keys().map(String::as_str)
+    }
+
+    /// The parts `src` holds: each whose every weight it holds. One holding
+    /// none of its weights is left out; one holding some, refused with
+    /// those it misses.
+    pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
+        let names: BTreeSet<&str> = src.names().collect();
+        let held = |(name, prefix): &(String, bool)| {
+            if *prefix {
+                names.iter().any(|n| n.starts_with(name.as_str()))
+            } else {
+                names.contains(name.as_str())
+            }
+        };
+        let mut live = BTreeSet::new();
+        for (part, reads) in &self.parts {
+            let missing: Vec<&str> = reads
+                .iter()
+                .filter(|read| !held(read))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if missing.is_empty() {
+                live.insert(part.clone());
+            } else if missing.len() < reads.len() {
+                anyhow::bail!(
+                    "`{}`: the checkpoint holds some of the part `{part}`'s weights and misses {}",
+                    self.entry,
+                    missing.join(", ")
+                );
+            }
+        }
+        Ok(live)
+    }
+
+    /// The parts a deployment serves from `src`: `wanted` (a config's
+    /// `parts`), each of which `src` must hold, or, `None`, every part it
+    /// holds.
+    pub fn serving_parts(
+        &self,
+        src: &ztensor::Source,
+        wanted: Option<&[String]>,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        let live = self.live_parts(src)?;
+        let Some(wanted) = wanted else {
+            return Ok(live);
+        };
+        for part in wanted {
+            if !self.parts.contains_key(part) {
+                anyhow::bail!("`{}` has no part `{part}`", self.entry);
+            }
+            if !live.contains(part) {
+                anyhow::bail!(
+                    "`{}`: the part `{part}` is asked for, and the checkpoint holds none of its \
+                     weights",
+                    self.entry
+                );
+            }
+        }
+        Ok(wanted.iter().cloned().collect())
+    }
+
+    /// The parts `knobs` cuts: those the model has and it does not serve.
+    fn dead(&self, knobs: &Knobs) -> anyhow::Result<BTreeSet<String>> {
+        let Some(served) = &knobs.parts else {
+            return Ok(BTreeSet::new());
+        };
+        if let Some(stray) = served.iter().find(|p| !self.parts.contains_key(*p)) {
+            anyhow::bail!("`{}` has no part `{stray}` to serve", self.entry);
+        }
+        Ok(self
+            .parts
+            .keys()
+            .filter(|p| !served.contains(*p))
+            .cloned()
+            .collect())
+    }
+
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
     fn resolved(&self, knobs: &Knobs) -> Knobs {
         Knobs {
@@ -413,56 +500,103 @@ impl Program {
 
 /// The tokenizers of the model `model` binds (the entry at `entry`): the
 /// fields of its state that hold one, and where its `checkpoints(b, s)` reads
-/// each from. Only `b.read_tokenizer` is answered while they are read.
-fn tokenizers_of(
-    entry: &str,
-    model: &OwnedFrozenValue,
-) -> anyhow::Result<BTreeMap<String, (TokenizerSpec, Vec<String>)>> {
+/// Tokenizers by field: their specs and the paths they are read from.
+type Tokenizers = BTreeMap<String, (TokenizerSpec, Vec<String>)>;
+/// The tensors each part reads, by part: a name, or a prefix (`true`).
+type PartReads = BTreeMap<String, Vec<(String, bool)>>;
+
+/// What `checkpoints(b, s)` of the model `model` binds (the entry at `entry`)
+/// states with no checkpoint at hand: its tokenizers, the fields of its state
+/// that hold one, and where it reads each from; and the tensors each of its
+/// parts reads, each part a field of its state.
+fn stated_of(entry: &str, model: &OwnedFrozenValue) -> anyhow::Result<(Tokenizers, PartReads)> {
     let frozen = model
         .value()
         .downcast_ref::<FrozenModel>()
         .expect("`open` checked `MODEL` is a model");
     let fields = tokenizer_fields(model);
-    let mut paths = BTreeMap::new();
-    if !frozen.checkpoints.is_none() && !fields.is_empty() {
+    let (mut paths, parts) = if frozen.checkpoints.is_none() {
+        (BTreeMap::new(), BTreeMap::new())
+    } else {
         let reads = Reads::new(fields.iter().map(|(n, v, _)| (n.clone(), *v)).collect());
-        paths = Module::with_temp_heap(|module| -> anyhow::Result<_> {
+        Module::with_temp_heap(|module| -> anyhow::Result<_> {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(model);
-            let model = model
-                .downcast_ref::<Model>()
-                .map(|m| (m.state, m.checkpoints))
-                .or_else(|| {
-                    model
-                        .downcast_ref::<FrozenModel>()
-                        .map(|m| (m.state.to_value(), m.checkpoints.to_value()))
-                })
-                .expect("`open` checked `MODEL` is a model");
+            let (state, _) = parts_of(model);
+            let checkpoints = checkpoints_of(model);
             let b = heap.alloc(reads);
             {
                 let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
                 let mut eval = Evaluator::new(&module);
-                eval.eval_function(model.1, &[b, model.0], &[])
+                eval.eval_function(checkpoints, &[b, state], &[])
                     .map_err(|e| {
                         anyhow::anyhow!(
-                            "`{entry}`: `checkpoints(b, s)` while its tokenizers are read (only \
-                             `b.read_tokenizer` is answered yet): {e}"
+                            "`{entry}`: `checkpoints(b, s)` with no checkpoint at hand (its \
+                             tokenizers and parts named, no weight read): {e}"
                         )
                     })?;
             }
             let reads = b
                 .downcast_ref::<Reads>()
                 .expect("the builder is the one allocated");
-            Ok(reads.take())
-        })?;
+            Ok((reads.take(), reads.take_parts()))
+        })?
+    };
+    let state_fields = state_fields_of(model);
+    for part in parts.keys() {
+        if !state_fields.iter().any(|f| f == part) {
+            anyhow::bail!(
+                "`{entry}`: the part `{part}` is no field of the model's state; a part is the \
+                 field `s.{part}` its weights hang under"
+            );
+        }
     }
-    Ok(fields
+    let tokenizers = fields
         .into_iter()
         .map(|(name, _, spec)| {
             let read = paths.remove(&name).unwrap_or_default();
             (name, (spec, read))
         })
-        .collect())
+        .collect();
+    Ok((tokenizers, parts))
+}
+
+/// The names of the fields of `model`'s state, when it is a struct.
+fn state_fields_of(model: &OwnedFrozenValue) -> Vec<String> {
+    let frozen = model
+        .value()
+        .downcast_ref::<FrozenModel>()
+        .expect("a program's `MODEL` is a model");
+    starlark::values::structs::FrozenStructRef::from_value(frozen.state)
+        .map(|s| s.iter().map(|(k, _)| k.as_str().to_string()).collect())
+        .unwrap_or_default()
+}
+
+/// `state` with each field of `dead` set to `None`: a part the checkpoint
+/// does not hold, served without.
+fn without<'v>(
+    state: Value<'v>,
+    dead: &BTreeSet<String>,
+    heap: Heap<'v>,
+) -> anyhow::Result<Value<'v>> {
+    if dead.is_empty() {
+        return Ok(state);
+    }
+    let s = starlark::values::structs::StructRef::from_value(state)
+        .ok_or_else(|| anyhow::anyhow!("a model with parts has a struct state"))?;
+    let fields: Vec<(String, Value<'v>)> = s
+        .iter()
+        .map(|(k, v)| {
+            let k = k.as_str().to_string();
+            let v = if dead.contains(&k) {
+                Value::new_none()
+            } else {
+                v
+            };
+            (k, v)
+        })
+        .collect();
+    Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
 }
 
 /// What a deployment states that a model's declarations read: the dtype its
@@ -475,6 +609,9 @@ pub struct Knobs {
     /// states none is held at, by its name; one not named computes at
     /// `compute`.
     pub precisions: BTreeMap<String, crate::Precision>,
+    /// The parts the deployment serves; `None` serves every part the model
+    /// has. A part not served is cut: its field of the state is `None`.
+    pub parts: Option<BTreeSet<String>>,
 }
 
 /// The dtypes a program's declarations read, set while it is evaluated or
