@@ -842,7 +842,7 @@ def _metal_residual_add_bf16(call, dev):
             block = _cols_bounded(w, _rows(call))[1],
             args = [
                 IN("y"),
-                IN("g", offset = not has_lanes),
+                IN_WIDE("g") if has_lanes else IN("g"),
                 IN("x"),
                 IN("lane_of_row") if has_lanes else NULL_PTR,
                 OUT("y_out"),
@@ -1364,7 +1364,7 @@ def _metal_modulate_bf16(call, dev):
         block = _cols_bounded(w, _rows(call))[1],
         args = [
             IN("x"),
-            IN("m", offset = not has_lanes),
+            IN_WIDE("m") if has_lanes else IN("m"),
             IN("lane_of_row") if has_lanes else NULL_PTR,
             OUT("y"),
             w,

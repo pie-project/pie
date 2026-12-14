@@ -954,7 +954,7 @@ def _residual_add_bf16(call, dev):
             args = [
                 IN("x"),
                 IN("y"),
-                IN("g", offset = not has_lanes),
+                IN_WIDE("g") if has_lanes else IN("g"),
                 IN("lane_of_row") if has_lanes else NULL_PTR,
                 OUT("y_out"),
                 WINDOW,
@@ -1660,7 +1660,7 @@ def _modulate_bf16(call, dev):
         block = [_block_for(w), 1, 1],
         args = [
             IN("x"),
-            IN("m", offset = not has_lanes),
+            IN_WIDE("m") if has_lanes else IN("m"),
             IN("lane_of_row") if has_lanes else NULL_PTR,
             OUT("y"),
             WINDOW,

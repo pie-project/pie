@@ -526,7 +526,7 @@ def _rocm_residual_add_bf16(call, dev):
             entry = "pie_gated_residual_add_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [_hip_block(w), 1, 1],
-            args = [IN("x"), IN("y"), IN("g", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, LIVE_ROWS, w, g_is_f32],
+            args = [IN("x"), IN("y"), IN_WIDE("g") if has_lanes else IN("g"), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, LIVE_ROWS, w, g_is_f32],
         )
     return launch(
         source = "elemwise_k2.hip",
@@ -1071,7 +1071,7 @@ def _rocm_modulate_bf16(call, dev):
         entry = "pie_modulate_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(w), 1, 1],
-        args = [IN("x"), IN("m", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y"), WINDOW, LIVE_ROWS, w, form, m_f32],
+        args = [IN("x"), IN_WIDE("m") if has_lanes else IN("m"), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y"), WINDOW, LIVE_ROWS, w, form, m_f32],
     )
 
 kernel(
