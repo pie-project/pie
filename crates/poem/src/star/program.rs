@@ -946,6 +946,7 @@ impl Program {
                 for t in &stated {
                     formats::Read::Push(t.clone()).onto(&mut built)?;
                 }
+                formats::yields_kept(&reads).map_err(&illegible)?;
                 for read in reads {
                     read.onto(&mut built)?;
                 }
@@ -956,6 +957,7 @@ impl Program {
                 None => illegible(format!("{e}")),
             };
             formats::READS.with(|r| r.borrow_mut().clear());
+            formats::YIELDED.with(|y| y.borrow_mut().clear());
             formats::missed();
             let b = heap.alloc(formats::ReadsHandle);
             let listed = eval
@@ -995,6 +997,7 @@ impl Program {
                         },
                         move || {
                             formats::READS.with(|r| r.borrow_mut().clear());
+                            formats::YIELDED.with(|y| y.borrow_mut().clear());
                             formats::missed();
                             let b = heap.alloc(formats::ReadsHandle);
                             eval.borrow_mut()
@@ -1081,9 +1084,16 @@ impl Program {
             );
         }
         let mut held = BTreeMap::new();
-        for (name, (w, names)) in leaves {
+        for (name, (w, names, yields)) in leaves {
             // A weight stating its dtype holds it, whatever is stored.
             if !self.unstated.contains(&name) {
+                continue;
+            }
+            // A read laying its planes out anew holds the dtype it yields.
+            if let Some(dtype) = yields {
+                if names.iter().any(|n| src.get(n).is_some()) {
+                    held.insert(name, crate::Precision::of(dtype));
+                }
                 continue;
             }
             let mut first: Option<(String, Dtype)> = None;
