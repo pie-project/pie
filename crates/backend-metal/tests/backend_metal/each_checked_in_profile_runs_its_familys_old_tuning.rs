@@ -190,7 +190,9 @@ fn assert_old_tuning(
         "{device}"
     );
     assert_eq!(t.qmm_splitk(), Some((fill_tg, 8)), "{device}");
-    assert_eq!(t.sdpa_tile_rows_per_request(), 32, "{device}");
+    // Apple10 tiles a prompt wave's short prompts from 16 rows a request (`apple10.toml`).
+    let tile_rows = if family == 10 { 16 } else { 32 };
+    assert_eq!(t.sdpa_tile_rows_per_request(), tile_rows, "{device}");
     assert!(t.sdpa_mma() && !t.kv_q8(), "{device}");
     // A verify's routed MLP runs on the register expert tiles on Apple9, as Splash's does.
     assert_eq!(t.moe_register(), family == 9, "{device}");

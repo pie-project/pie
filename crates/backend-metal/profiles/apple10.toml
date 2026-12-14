@@ -23,4 +23,8 @@ moe.tile_rows   = [
 sdpa.prefill    = "mpp"
 sdpa.split_bf16 = true
 sdpa.register  = true
+# A prompt wave of short prompts (32 chat turns of ~25 rows each) attends on the register-fed
+# tiles: one 16-row tile a lane's rows replaces the vector kernel's pass a row, which took 84 ms
+# of a 211 ms wave on gpt-oss.
+sdpa.tile_rows_per_request = 16
 gdn.scan        = { use = "staged", min_rows = 32 }
