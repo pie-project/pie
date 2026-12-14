@@ -416,3 +416,11 @@ that behavior.
     Proposals come after W8.
   - The new-style GGUF reader for qwen35 is in W8.
   - Fan-out order: S in parallel, then M by kind, then L, then XL one at a time.
+- **FLUX.2-klein is correct.** Compared stage by stage with diffusers, the graph, import and
+  backend sit at the bf16 floor (v0 rel 0.026, against 0.0145 for bf16 vs fp32 within
+  diffusers). The noise was the lane-table bug. The latent gate is now bit-exact. Open items:
+  - **Sigmas:** pinned at 1024², while diffusers derives μ from the actual token count. Fix:
+    a declarative schedule, with one shared `inferlet::latent` helper computing the sigmas.
+  - **Text padding:** diffusers pads to 512 rows. Match whatever BFL's official code does.
+  - **1024² default:** 4123 rows exceed max-pass-rows (4096) and return a 500. Fix: serve
+    the default size, and refuse an oversized request with a 400 that names the limit.
