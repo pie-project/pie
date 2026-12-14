@@ -832,3 +832,79 @@ fn a_pair_file_reads_the_config_beside_it() {
     let tok = Tokenizer::from_spec_pair(&spec, &v, &m).unwrap();
     assert_eq!(tok.encode("<|a|>1"), vec![261, u32::from(b'1')]);
 }
+
+/// A model config holding a character map under `"vocab"`: ids 1 to 5 of
+/// eight, 0, 6 and 7 unnamed.
+fn char_config() -> Value {
+    json!({
+        "n_token": 8,
+        "vocab": {";": 1, "a": 2, " ": 3, "ə": 4, "ˈ": 5},
+    })
+}
+
+fn char_map(spec: &TokenizerSpec, config: &Value, key: &str) -> anyhow::Result<Tokenizer> {
+    let file = serde_json::to_vec(config).unwrap();
+    Tokenizer::from_spec(spec, Source::CharMap { file: &file, key })
+}
+
+fn char_spec(unk_id: Option<u32>) -> TokenizerSpec {
+    spec(Kind::CharBpe { split: None, unk_id }, 8, &[])
+}
+
+#[test]
+fn a_character_map_spells_each_character_and_drops_the_rest() {
+    let tok = char_map(&char_spec(None), &char_config(), "vocab").unwrap();
+    assert_eq!(tok.vocab_size(), 8);
+    // A space is a character like any other; `z` and `中` are not held.
+    assert_eq!(tok.encode("aˈə z;中a"), vec![2, 5, 4, 3, 1, 2]);
+    // With an unk stated, an unheld character spells as it.
+    let tok = char_map(&char_spec(Some(7)), &char_config(), "vocab").unwrap();
+    assert_eq!(tok.encode("az"), vec![2, 7]);
+}
+
+#[test]
+fn a_character_map_read_otherwise_than_its_spec_is_refused() {
+    let err = refusal(char_map(&char_spec(None), &char_config(), "vocabulary"));
+    assert!(err.contains("no key \"vocabulary\""), "{err}");
+    let err = refusal(char_map(&char_spec(None), &char_config(), "n_token"));
+    assert!(err.contains("no JSON object"), "{err}");
+    let mut past = char_config();
+    past["vocab"]["b"] = json!(8);
+    let err = refusal(char_map(&char_spec(None), &past, "vocab"));
+    assert!(err.contains("past the spec's 8-token vocabulary"), "{err}");
+    let mut twice = char_config();
+    twice["vocab"]["b"] = json!(2);
+    let err = refusal(char_map(&char_spec(None), &twice, "vocab"));
+    assert!(err.contains("both map to id 2"), "{err}");
+    let mut long = char_config();
+    long["vocab"]["ab"] = json!(6);
+    let err = refusal(char_map(&char_spec(None), &long, "vocab"));
+    assert!(err.contains("no single character"), "{err}");
+    let err = refusal(char_map(
+        &spec(Kind::CharBpe { split: None, unk_id: None }, 8, &[(";", 2)]),
+        &char_config(),
+        "vocab",
+    ));
+    assert!(err.contains("\";\" at id 2"), "{err}");
+    let err = refusal(char_map(&spec(byte_bpe(Some(SPLIT)), 8, &[]), &char_config(), "vocab"));
+    assert!(err.contains("character by character"), "{err}");
+}
+
+#[test]
+fn a_character_map_is_one_candidate_of_a_file_and_a_key() {
+    assert_eq!(
+        Candidate::parse("config.json#vocab").unwrap(),
+        Candidate::CharMap {
+            file: "config.json",
+            key: "vocab"
+        }
+    );
+    for text in ["config.json#", "#vocab", "a.json#b#c", "../config.json#vocab"] {
+        refusal(Candidate::parse(text));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, serde_json::to_vec(&char_config()).unwrap()).unwrap();
+    let tok = Tokenizer::from_spec_char_map(&char_spec(None), &path, "vocab").unwrap();
+    assert_eq!(tok.encode("a;"), vec![2, 1]);
+}

@@ -9,7 +9,10 @@
 //!   the ids CLIP's `tokenizer.json` gives;
 //! - such a pair with the `tokenizer_config.json` beside it naming its added
 //!   tokens (Qwen3-TTS's), read as Qwen's byte-level spec states it, at the
-//!   ids Transformers' `Qwen2Tokenizer` (4.46.3) gives.
+//!   ids Transformers' `Qwen2Tokenizer` (4.46.3) gives;
+//! - a character map under a config's key (`config.json#vocab`, Kokoro's),
+//!   read as a character-level spec states it, at the ids its pipeline's
+//!   lookup gives (each held character's id, the rest dropped).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -213,5 +216,47 @@ fn a_pair_with_its_config_spells_as_its_release_s_reference() {
         for (text, ids) in QWEN3_TTS_IDS {
             assert_eq!(tok.encode(text), *ids, "{release}: {text:?}");
         }
+    }
+}
+
+/// Phoneme strings and the ids Kokoro's pipeline spells them at: each
+/// character `config.json`'s `vocab` holds, the rest (`中`) dropped.
+const KOKORO_IDS: &[(&str, &[u32])] = &[
+    (
+        "həlˈoʊ wˈɜːld!",
+        &[50, 83, 54, 156, 57, 135, 16, 65, 156, 87, 158, 54, 46, 5],
+    ),
+    (
+        "ðɪs ɪz ə tˈɛst.",
+        &[81, 102, 61, 16, 102, 68, 16, 83, 16, 62, 156, 86, 61, 62, 4],
+    ),
+    ("ʧˈaɪnə 中 ʤ…", &[133, 156, 43, 102, 56, 83, 16, 16, 82, 10]),
+    (
+        "kəkˈɔɹoʊ, “ˈʌn”?",
+        &[
+            53, 83, 53, 156, 76, 123, 57, 135, 3, 16, 14, 156, 138, 56, 15, 6,
+        ],
+    ),
+];
+
+#[test]
+#[ignore = "reads the releases' tokenizers from the end-to-end suite's sources"]
+fn a_character_map_spells_as_its_release_s_reference() {
+    let spec = TokenizerSpec {
+        kind: Kind::CharBpe {
+            split: None,
+            unk_id: None,
+        },
+        vocab: 178,
+        specials: BTreeMap::new(),
+        roles: BTreeMap::new(),
+    };
+    let Candidate::CharMap { file, key } = Candidate::parse("config.json#vocab").unwrap() else {
+        panic!("`config.json#vocab` is a character map candidate");
+    };
+    let path = sources().join("hexgrad--Kokoro-82M").join(file);
+    let tok = Tokenizer::from_spec_char_map(&spec, &path, key).unwrap();
+    for (text, ids) in KOKORO_IDS {
+        assert_eq!(tok.encode(text), *ids, "{text:?}");
     }
 }
