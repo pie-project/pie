@@ -186,3 +186,11 @@ Pre-existing failure on main, not caused by the redesign:
   is built on them.
 - **Phase 4 item.** The runtime boot log and `model.wit` `lane`/`switches` should expose the
   live parts that `Program::live_parts`/`serving_parts` compute.
+- **Prefix cache and determinism.** Requests whose prompts share a prefix share the tenant
+  prefix cache, and decoding over cached rows differs numerically from recomputing them.
+  compat is therefore not run-to-run reproducible across overlapping requests.
+  `tests/drivers/compare.py` isolates each case under its own `x-plex-tenant`. Pre-existing
+  behaviour, not a redesign regression.
+- **Watch item.** The RTX PRO 4500 saw one engine-creation failure, `cudaStreamSynchronize
+  answered 700`, before any inferlet ran; a retry was clean. It has not been reproduced on the
+  A40 (two clean driver-e2e runs at `52b335707`). Capture the log if it recurs.
