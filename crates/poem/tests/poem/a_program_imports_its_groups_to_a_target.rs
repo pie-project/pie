@@ -100,6 +100,64 @@ fn a_layout_that_is_no_function_is_refused() {
     );
 }
 
+/// Each product's activations' quantization in a trace, by its weight.
+fn acts(trace: &poem::Trace) -> Vec<(String, Option<poem_ir::ActQuant>)> {
+    let mut held: Vec<_> = trace
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.op {
+            poem_ir::Operation::Linear(poem_ir::Linear::Matmul { w, quant, .. }) => {
+                match trace.values[w.0 as usize].def {
+                    poem_ir::Def::Weight(at) => {
+                        Some((trace.params[at as usize].name.clone(), *quant))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    held.sort_by(|a, b| a.0.cmp(&b.0));
+    held
+}
+
+/// A release choosing its projections' precision layer by layer (ModelOpt's
+/// mixes) holds one group's members FP8 and bf16: the group's activations'
+/// quantization pairs with its quantized members, and a member at its
+/// compute dtype reads its activations as they are.
+#[test]
+fn a_group_s_activations_are_quantized_for_its_quantized_members_only() {
+    const MIXED: &str = r#"
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    output("logits", s.b(s.a(x)))
+
+MODEL = model(
+    struct(
+        embed = embed(256, 256, dtype.bf16),
+        a = linear(256, 256, group = "proj"),
+        b = linear(256, 256, group = "proj"),
+    ),
+    forward,
+)
+"#;
+    let program = Program::open(&Source::files([("m.poem", MIXED)]).unwrap(), "m.poem").unwrap();
+    let mut knobs = Knobs::default();
+    knobs
+        .precisions
+        .insert("a".to_string(), poem::Precision::of(Dtype::E4m3tile128));
+    knobs
+        .precisions
+        .insert("b".to_string(), poem::Precision::of(Dtype::Bf16));
+    let gran = poem_ir::ActQuant::E4m3 { gran: 128 };
+    knobs.act.insert("proj".to_string(), gran);
+    let trace = program.trace("m", Platform::Cuda, &knobs).unwrap();
+    assert_eq!(
+        acts(&trace),
+        [("a".to_string(), Some(gran)), ("b".to_string(), None)]
+    );
+}
+
 /// A leaf's group is keyed by the name its weight is materialized at: a
 /// biased linear's `.w`, and a wrapper's primary field (a LoRA's `base`)
 /// at the wrapper's own name.

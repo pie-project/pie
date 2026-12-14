@@ -61,11 +61,18 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
 
 /// `knobs` stating each weight's activations' quantization by its group, as
 /// a program is given it, where the older deployment stated it weight by
-/// weight: every weight of a group alike, and none outside a group.
+/// weight: every quantized weight of a group alike, and none outside a
+/// group (a weight at its compute dtype takes none of its group's).
 pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Result<(), String> {
     let mut by_group: BTreeMap<String, (String, Option<poem_ir::ActQuant>)> = BTreeMap::new();
     for (name, precision) in &mut knobs.precisions {
         let act = precision.act.take();
+        // A member at its compute dtype reads its activations as they are,
+        // whatever its group's quantization (a release's bf16 projection
+        // beside FP8 ones).
+        if act.is_none() && poem::compute_dtype(precision.dtype) == Some(precision.dtype) {
+            continue;
+        }
         let Some(group) = groups.get(name) else {
             if let Some(act) = act {
                 return Err(format!(
