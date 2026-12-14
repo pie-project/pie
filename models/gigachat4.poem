@@ -10,7 +10,7 @@ load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "causal_conv", "moe", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/ssm.poem", "gdn_gates")
-load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_fused = "fused", read_weight = "weight")
+load("//pie/codec.poem", "bank", "dequantized", "kept", "kind", "land", read_fused = "fused", read_weight = "weight")
 
 # Its own turns (`role<|role_sep|>\n...<|message_sep|>\n\n`), every assistant
 # turn carrying a thinking block; its calls (GCML) are not read yet.
@@ -41,6 +41,12 @@ SPECS = [
         qk_rope_head_dim = 64,
         v_head_dim = 128,
         theta = 100000.0,
+        rope_factor = 32.0,
+        rope_beta_fast = 32.0,
+        rope_beta_slow = 1.0,
+        rope_original_max_position = 32768,
+        # 0.1 * ln(32) + 1: YaRN's mscale at factor 32, mscale_all_dim 1.
+        attn_mscale = 1.3465735902799727,
         index_heads = 64,
         index_head_dim = 128,
         index_top_k = 2048,
@@ -81,6 +87,12 @@ SPECS = [
         qk_rope_head_dim = 64,
         v_head_dim = 128,
         theta = 100000.0,
+        rope_factor = 32.0,
+        rope_beta_fast = 32.0,
+        rope_beta_slow = 1.0,
+        rope_original_max_position = 32768,
+        # 0.1 * ln(32) + 1: YaRN's mscale at factor 32, mscale_all_dim 1.
+        attn_mscale = 1.3465735902799727,
         index_heads = 64,
         index_head_dim = 128,
         index_top_k = 2048,
@@ -122,6 +134,12 @@ SPECS = [
         qk_rope_head_dim = 64,
         v_head_dim = 128,
         theta = 100000.0,
+        rope_factor = 32.0,
+        rope_beta_fast = 32.0,
+        rope_beta_slow = 1.0,
+        rope_original_max_position = 32768,
+        # 0.1 * ln(32) + 1: YaRN's mscale at factor 32, mscale_all_dim 1.
+        attn_mscale = 1.3465735902799727,
         index_heads = 16,
         index_head_dim = 128,
         index_top_k = 512,
@@ -218,13 +236,20 @@ def mla_mixer(c, proj_dt, dense_dt, kv, ix):
     qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
     v_width = c.mla_heads * c.v_head_dim
     rope_dim = c.qk_rope_head_dim
-    sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
+    # YaRN's attention temperature, squared into the softmax scale as the
+    # release's attention does (mscale_all_dim 1 over factor 32).
+    sm_scale = f32((1.0 / f32(sqrt(qk_head_dim))) * c.attn_mscale * c.attn_mscale)
+    # The release scales each normed latent by sqrt(hidden / rank) before its
+    # up-projection (`use_mla_scaling_factor`): folded into the norms' gates,
+    # the query latent so scaled feeds the indexer too.
+    alpha_q = sqrt(c.hidden / c.q_lora_rank)
+    alpha_kv = sqrt(c.hidden / c.kv_lora_rank)
     s = struct(
         q_a_proj = linear(c.hidden, c.q_lora_rank, proj_dt),
-        q_a_norm = gated_norm(c.q_lora_rank, dense_dt, c.eps, c.gate_weight),
+        q_a_norm = gated_norm(c.q_lora_rank, dense_dt, c.eps, c.gate_weight * alpha_q),
         q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, proj_dt),
         kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, proj_dt),
-        kv_a_norm = gated_norm(c.kv_lora_rank, dense_dt, c.eps, c.gate_weight),
+        kv_a_norm = gated_norm(c.kv_lora_rank, dense_dt, c.eps, c.gate_weight * alpha_kv),
         kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), dense_dt),
         gate = linear(c.hidden, v_width, dense_dt),
         o_proj = linear(v_width, c.hidden, proj_dt),
@@ -233,6 +258,12 @@ def mla_mixer(c, proj_dt, dense_dt, kv, ix):
     )
 
     def forward(s, x, inputs, positions):
+        scaling = yarn(
+            factor = c.rope_factor,
+            beta_fast = c.rope_beta_fast,
+            beta_slow = c.rope_beta_slow,
+            original_max_position = c.rope_original_max_position,
+        )
         cached = s.indexer(x, inputs, positions)
         pages = inputs.kv(s.kv)
         write_page = inputs.write_page(s.kv)
@@ -242,10 +273,10 @@ def mla_mixer(c, proj_dt, dense_dt, kv, ix):
         kv_a = s.kv_a_proj(x)
         kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
-        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True, yarn = scaling))
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
         q_nope, q_pe = ops.attn.mla_split_q_b(s.q_b_proj(q_a), c.mla_heads, c.qk_nope_head_dim, rope_dim)
-        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True, yarn = scaling))
         ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
         scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale, selection = selection)
@@ -349,6 +380,12 @@ def checkpoints(m):
         "n_routed_experts": n_experts,
     }
 
+    v_g = (c.v_heads // c.k_heads) * c.v_dim
+    stride = 2 * c.k_dim + 2 * v_g
+    pick = lambda at, width: [h * stride + at + i for h in range(c.k_heads) for i in range(width)]
+    per = c.v_heads // c.k_heads
+    ba_pick = lambda at: [h * 2 * per + at + i for h in range(c.k_heads) for i in range(per)]
+
     def read_gn(reads, gn, stem):
         reads.read(gn.norm.w, stem + ".weight")
         reads.read(gn.gate_up, stem + ".gate_up_projection.weight")
@@ -381,21 +418,26 @@ def checkpoints(m):
                 reads.read(ix.k_norm.w, n("self_attn.indexer.k_norm.weight"))
             else:
                 g = w.mixer
+                # Stored a key head at a time, [q | k | v | z] within each
+                # (and [b | a] within each head of in_proj_ba); the model
+                # reads all q, then k, then v, as the conv's channels run.
                 qkvz = n("self_attn.in_proj_qkvz.weight")
-                qkvz_sc = n("self_attn.in_proj_qkvz.weight_scale_inv")
-                if g.in_qkv.dtype in [dtype.e4m3tile128, dtype.e4m3tile128a8] and has(qkvz_sc):
-                    at_row = 0
-                    for leg in [g.in_qkv, g.in_z]:
-                        h = leg.shape[0]
-                        k = leg.shape[1]
-                        reads.extend([
-                            tensor(leg.name, src(qkvz).slice(0, at_row, h), encoding(dtype.e4m3)),
-                            tensor(scales_name(leg.name), src(qkvz_sc).slice(0, at_row // 128, h // 128), encoding(dtype.f32), shape = [h // 128, (k + 127) // 128]),
-                        ])
-                        at_row += h
+                if kept(g.in_qkv) or kind(qkvz) == None:
+                    read_weight(reads, g.in_qkv, qkvz, rows = pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g), quantized = "widen")
+                    read_weight(reads, g.in_z, qkvz, rows = pick(2 * c.k_dim + v_g, v_g), quantized = "widen")
                 else:
-                    read_fused(reads, [g.in_qkv, g.in_z], qkvz)
-                read_fused(reads, [g.in_b, g.in_a], n("self_attn.in_proj_ba.weight"))
+                    # Widened whole first: a row gather lowers only over a
+                    # whole tensor, not over the widening's computed rows.
+                    # Each head's q, k, v and z rows start on a block row, so
+                    # each run widens as a slice of the source (a gather lowers
+                    # over a source, not over a widening's computed rows).
+                    runs = lambda at, width: [src(qkvz).slice(0, h * stride + at, width) for h in range(c.k_heads)]
+                    qkv = [r for at, width in [(0, c.k_dim), (c.k_dim, c.k_dim), (2 * c.k_dim, v_g)] for r in runs(at, width)]
+                    land(reads, g.in_qkv, concat(0, qkv))
+                    land(reads, g.in_z, concat(0, runs(2 * c.k_dim + v_g, v_g)))
+                ba = src(n("self_attn.in_proj_ba.weight"))
+                reads.read_expr(g.in_b, ba.gather(0, ba_pick(0)))
+                reads.read_expr(g.in_a, ba.gather(0, ba_pick(per)))
                 reads.read_expr(g.conv.w, src(n("self_attn.conv1d.weight")).transmute(g.conv.w.shape, stored(n("self_attn.conv1d.weight"))))
                 reads.read(g.dt_bias, n("self_attn.dt_bias"))
                 reads.read(g.a_log, n("self_attn.A_log"))
