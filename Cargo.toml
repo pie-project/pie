@@ -138,6 +138,7 @@ default-members = [
 ]
 exclude = [
     "examples",
+    "drivers",
     "crates/builtins/inferlets",
     "policies",
     ".claude",
