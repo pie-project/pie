@@ -308,3 +308,11 @@ that behavior.
     parsed output.
   - Candidate for GPU e2e: DeepSeek-R1-Distill-Qwen-1.5B (qwen2 graph with the deepseek turn
     protocol), being checked.
+- **latent baseline.** `text-to-media` itself is not byte-reproducible: across runs with
+  isolated caches, pixels differ by up to 22/255 (mean about 0.5). This adds a case to the
+  nondeterminism watch item. The baseline has two parts:
+  - The primary, deterministic check compares the inputs each implementation sends the host
+    (timesteps, sigmas, noise seed and shape, guidance, call order) byte for byte.
+  - A pixel check keeps every driver–text-to-media pair within text-to-media's own spread
+    over 5 runs: mean |Δ| at most 1.5× its worst, and PSNR at least its worst − 1 dB. A
+    seed+1 negative control is reported with it.
