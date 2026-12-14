@@ -1,0 +1,26 @@
+# Qwen 3.5 at a test fixture's miniature width (`scripts/tiny_qwen35.py`
+# writes its checkpoint): four layers, three gated-delta and one attention.
+
+load("./lib/qwen35.poem", "qwen35")
+
+TINY = struct(
+    vocab = 248320,
+    hidden = 256,
+    layers = 4,
+    attn_every = 4,
+    q_heads = 4,
+    kv_heads = 2,
+    head_dim = 64,
+    rotary_dim = 32,
+    theta = 10000000.0,
+    k_heads = 4,
+    v_heads = 8,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    norm_eps = 1e-6,
+    tied = True,
+    inter = 512,
+)
+
+MODEL = qwen35(TINY)

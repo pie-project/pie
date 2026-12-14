@@ -1,0 +1,203 @@
+# TRANSITION ONLY: the Qwen 3.5 family sits under `lib/` (the shared helpers' place) while `../qwen35.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/qwen35.poem`.
+#
+# The Qwen 3.5 / 3.6 family as a program: `qwen35(c)` is the model a size's
+# entry binds (`MODEL = qwen35(SIZE)`), `c` its dimensions. Its weights state
+# no dtype: the deployment's precisions hold them. Its kv rows are kept at the
+# deployment's kv dtype.
+#
+# Served so far: the dense trunk (gated attention every `attn_every` layers,
+# gated-delta recurrences between), self-drafting where it ends in an
+# attention, read from Hugging Face or MLX safetensors.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_weight")
+load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./norm.poem", "rmsnorm_gated")
+load("./peft.poem", "residual_lora")
+load("./reads.poem", "squeezed")
+load("./ssm.poem", "gdn_gates")
+
+def gated_attn(c, kv):
+    """Gated GQA with plus-one per-head q/k norms over paged `kv`."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
+        o_proj = linear(c.q_heads * hd, c.hidden),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, lanes = None):
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        pos = inputs.positions()
+        mode = rotary.partial(c.rotary_dim)
+        q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = rope_scaling(None))
+        ops.attn.kv_append(k, v, pages, write_page, write_offset)
+        o = attend(q, lanes, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def gdn(c, conv_state, delta_state):
+    """Gated-delta recurrence over depthwise causal conv and recurrent state."""
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
+    qkv = 2 * k_w + v_w
+    s = struct(
+        in_qkv = linear(c.hidden, qkv),
+        in_z = linear(c.hidden, v_w),
+        in_b = linear(c.hidden, c.v_heads),
+        in_a = linear(c.hidden, c.v_heads),
+        conv = causal_conv(qkv, c.conv_kernel),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden),
+        conv_state = conv_state,
+        delta_state = delta_state,
+    )
+
+    def forward(s, x, inputs):
+        conv_state = inputs.state(s.conv_state)
+        delta_state = inputs.state(s.delta_state)
+        qkv = s.in_qkv(x)
+        z = s.in_z(x)
+        # The gates read each v head's beta and alpha side by side.
+        ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        qkv = s.conv(qkv, conv_state)
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv, z, gates, delta_state, c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        o = rmsnorm_gated(core, z, s.norm, c.v_dim, c.norm_eps, "silu")
+        return s.out_proj(o)
+
+    return module(s, forward)
+
+def decoder_layer(l, c):
+    """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + dense MLP."""
+    is_attn = l % c.attn_every == c.attn_every - 1
+    qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
+    s = struct(
+        attn = gated_attn(c, state([tokens, 2, c.kv_heads, c.head_dim])) if is_attn else None,
+        gdn = None if is_attn else gdn(
+            c,
+            state([c.conv_kernel, qkv], dtype.bf16),
+            state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+        ),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = swiglu(c.hidden, c.inter),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, trunk_inputs):
+        x = s.mixer_norm(y)
+        o = s.attn(x, inputs, lanes = trunk_inputs) if s.attn != None else s.gdn(x, inputs)
+        o = s.lora(x, o)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# How a Qwen 3.5 checkpoint is laid out: Hugging Face safetensors (multimodal
+# or text-only) and MLX (norms stored less one).
+
+def read_attn(b, a, n, norm):
+    read_weight(b, a.qg_proj, n("self_attn.q_proj.weight"), quantized = "read")
+    read_weight(b, a.k_proj, n("self_attn.k_proj.weight"), quantized = "read")
+    read_weight(b, a.v_proj, n("self_attn.v_proj.weight"), quantized = "read")
+    read_weight(b, a.o_proj, n("self_attn.o_proj.weight"), quantized = "read")
+    b.read_expr(a.q_norm.w, norm(n("self_attn.q_norm.weight")))
+    b.read_expr(a.k_norm.w, norm(n("self_attn.k_norm.weight")))
+
+def read_gdn(b, g, n):
+    read_weight(b, g.in_qkv, n("linear_attn.in_proj_qkv.weight"), quantized = "read")
+    read_weight(b, g.in_z, n("linear_attn.in_proj_z.weight"), quantized = "read")
+    b.read(g.in_b, n("linear_attn.in_proj_b.weight"))
+    b.read(g.in_a, n("linear_attn.in_proj_a.weight"))
+    b.read_expr(g.conv.w, squeezed(n("linear_attn.conv1d.weight")))
+    b.read(g.dt_bias, n("linear_attn.dt_bias"))
+    b.read(g.a_log, n("linear_attn.A_log"))
+    b.read(g.norm, n("linear_attn.norm.weight"))
+    read_weight(b, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
+
+def read_safetensors(b, s, trunk, head_name, is_mlx):
+    norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
+    b.read(s.embed, trunk + "embed_tokens.weight")
+    b.read_expr(s.final_norm.w, norm(trunk + "norm.weight"))
+    if s.head != None:
+        b.read(s.head, head_name)
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+        b.read_expr(w.mixer_norm.w, norm(n("input_layernorm.weight")))
+        b.read_expr(w.mlp_norm.w, norm(n("post_attention_layernorm.weight")))
+        if w.attn != None:
+            read_attn(b, w.attn, n, norm)
+        else:
+            read_gdn(b, w.gdn, n)
+        b.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+        b.read(w.mlp.up, n("mlp.up_proj.weight"))
+        b.read(w.mlp.down, n("mlp.down_proj.weight"))
+
+# A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
+NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
+
+def checkpoints(b, s):
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not has(NEXT_QKVZ),
+            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False),
+        ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and not has(NEXT_QKVZ),
+            extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False),
+        ),
+        checkpoint(
+            "mlx",
+            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(NEXT_QKVZ),
+            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True),
+        ),
+    ]
+
+def qwen35(c, layers = None):
+    """The Qwen 3.5 model of dimensions `c`, `layers` deep (`c.layers` if
+    none: a miniature reads its checkpoint's first layers)."""
+    layers = layers or c.layers
+    ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = None if c.tied else linear(c.hidden, c.vocab),
+        layers = [decoder_layer(l, c) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        # A dense model ending in an attention, drafting by itself, keeps the
+        # rows a draft layer's keys and values would take.
+        draft_kv = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, inputs)
+        x = s.final_norm(y)
+        head = s.embed if s.head == None else s.head
+        x = ops.gather.rows(x, inputs.readout_rows())
+        logits = ops.linear.lm_head(x, head)
+        if s.layers[-1].attn != None:
+            proposal = logits.on(fact.drafts)
+            output("mtp.logits", proposal)
+            output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+            draft_depth(1)
+        output("logits", logits)
+
+    return model(s, forward, checkpoints = checkpoints)

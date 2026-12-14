@@ -1446,7 +1446,10 @@ mod lb1_tests {
                 );
                 continue;
             }
-            if path.extension().and_then(|e| e.to_str()) == Some("poem") {
+            // A program's entry is no package: the catalog reads it not.
+            if path.extension().and_then(|e| e.to_str()) == Some("poem")
+                && !poem::star::is_entry(&std::fs::read_to_string(&path).expect("read model file"))
+            {
                 files.push(path);
             }
         }

@@ -2,6 +2,7 @@
 
 mod a_score_output_states_its_heads_and_keys;
 mod common;
+mod equivalence;
 mod flux_2_dims;
 mod hunyuan_image_3_dims;
 mod ltx_2_dims;
@@ -23,6 +24,7 @@ mod a_miniature_cut_short_of_its_shared_tail_traces;
 mod a_miniature_cut_to_other_counts_is_read_at_them;
 mod a_named_run_lowers_to_its_region;
 mod a_pipeline_stage_reads_only_planes_the_whole_model_stores;
+mod a_program_serves_what_its_older_deployment_does;
 mod a_ptq1_0_trunk_traces_and_places;
 mod a_ragged_attention_over_two_arms_bakes_into_one_region;
 mod a_relative_bias_table_bakes_as_a_plan_constant;
