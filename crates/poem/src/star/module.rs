@@ -158,6 +158,9 @@ pub(crate) struct DeferredLeaf {
     pub(crate) as_linear: bool,
     #[allocative(skip)]
     pub(crate) turn: Option<Box<crate::Turn>>,
+    /// The group a deployment's activation knob (`Knobs::act`) names this
+    /// weight by, if any.
+    pub(crate) group: Option<String>,
 }
 
 starlark_simple_value!(DeferredLeaf);
@@ -236,6 +239,21 @@ impl DeferredLeaf {
                 }
             }
         };
+        let mut stated = stated;
+        if let Some(act) = self
+            .group
+            .as_ref()
+            .and_then(|g| crate::star::layout::ACT.with(|a| a.borrow().get(g).copied()))
+        {
+            if stated.act.is_some() {
+                anyhow::bail!(
+                    "`{name}` states its activations' quantization, and the knob `act` states it \
+                     for its group `{}` too",
+                    self.group.as_deref().unwrap_or_default()
+                );
+            }
+            stated.act = Some(act);
+        }
         let shape = self.kind.shape();
         if let Some(values) = &self.values {
             let held: u64 = shape.iter().product();
@@ -682,6 +700,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
             UnpackList<UnpackFloat>,
         >,
+        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("linear")?;
         let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
@@ -701,6 +720,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values,
             as_linear: false,
             turn,
+            group: group.into_option(),
         })
     }
 
@@ -715,6 +735,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
             UnpackList<UnpackFloat>,
         >,
+        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("embed")?;
         let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
@@ -733,6 +754,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values,
             as_linear: false,
             turn,
+            group: group.into_option(),
         })
     }
 
@@ -744,6 +766,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] in_dim: u64,
         #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("expert_bank")?;
         let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
@@ -763,6 +786,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values: None,
             as_linear: false,
             turn,
+            group: group.into_option(),
         })
     }
 }

@@ -351,6 +351,9 @@ pub struct Program {
     /// The parts whose field holds no weight (a drafter's rows alone):
     /// served whatever a checkpoint holds.
     weightless: BTreeSet<String>,
+    /// The group each weight declared in one (`linear(..., group = ...)`)
+    /// is in, by the weight's path: what a deployment's `act` knob names.
+    groups: BTreeMap<String, String>,
     media: BTreeMap<String, Media>,
 }
 
@@ -437,6 +440,8 @@ impl Program {
             .filter(|(_, place)| below(state, &[place.field.as_str()]).is_some_and(weightless))
             .map(|(part, _)| part.clone())
             .collect();
+        let mut groups = BTreeMap::new();
+        grouped(state, "", &mut groups);
         let media = declared_media(&model);
         Ok(Program {
             source: source.clone(),
@@ -448,6 +453,7 @@ impl Program {
             parts,
             declared,
             weightless,
+            groups,
             media,
         })
     }
@@ -512,6 +518,7 @@ impl Program {
     /// else bf16.
     pub fn trace(&self, name: &str, platform: Platform, knobs: &Knobs) -> anyhow::Result<Recorded> {
         let knobs = self.resolved(knobs);
+        self.acted(&knobs)?;
         let dead = self.dead(&knobs)?;
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
         let _held = Held::set(&knobs);
@@ -574,6 +581,8 @@ impl Program {
             }
         }
         let knobs = self.resolved(knobs);
+        self.acted(&knobs)
+            .map_err(|e| illegible(format!("{e:#}")))?;
         let dead = self.dead(&knobs).map_err(|e| illegible(format!("{e:#}")))?;
         let (_, _, model) =
             evaluate(&self.source, &self.entry, &knobs).map_err(|e| illegible(format!("{e:#}")))?;
@@ -775,6 +784,25 @@ impl Program {
     /// model's drafters, say.
     pub fn exclusive(&self) -> &[Vec<String>] {
         &self.declared.exclusive
+    }
+
+    /// The group each weight declared in one (`linear(..., group = ...)`)
+    /// is in, by the weight's path: what a deployment's `act` knob names.
+    pub fn groups(&self) -> &BTreeMap<String, String> {
+        &self.groups
+    }
+
+    /// Whether every group `knobs`' `act` names is one the model declares.
+    fn acted(&self, knobs: &Knobs) -> anyhow::Result<()> {
+        let declared: BTreeSet<&String> = self.groups.values().collect();
+        if let Some(unknown) = knobs.act.keys().find(|g| !declared.contains(g)) {
+            anyhow::bail!(
+                "`{}`: the knob `act` names the group `{unknown}`, and the model declares \
+                 {declared:?}",
+                self.entry,
+            );
+        }
+        Ok(())
     }
 
     /// The parts a deployment serves from `src`: `wanted` (a config's
@@ -1248,6 +1276,31 @@ fn weightless(value: Value<'_>) -> bool {
     false
 }
 
+/// The group of each weight below `value` (at `path`) declared in one, by
+/// the weight's path, into `out`.
+fn grouped(value: Value<'_>, path: &str, out: &mut BTreeMap<String, String>) {
+    let at = |key: &str| {
+        if path.is_empty() {
+            key.to_string()
+        } else {
+            format!("{path}.{key}")
+        }
+    };
+    if let Some(leaf) = value.downcast_ref::<crate::star::module::DeferredLeaf>() {
+        if let Some(group) = &leaf.group {
+            out.insert(path.to_string(), group.clone());
+        }
+    } else if let Some(m) = crate::star::module::Module::from_value(value) {
+        grouped(m.state, path, out);
+    } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        s.iter().for_each(|(k, v)| grouped(v, &at(k.as_str()), out));
+    } else if let Some(l) = ListRef::from_value(value) {
+        l.iter()
+            .enumerate()
+            .for_each(|(i, v)| grouped(v, &at(&i.to_string()), out));
+    }
+}
+
 /// `value` with the value at `path` `None`: a struct, or a module's state,
 /// rebuilt along the way.
 fn cleared<'v>(value: Value<'v>, path: &[String], heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
@@ -1307,6 +1360,10 @@ pub struct Knobs {
     /// The parts the deployment serves; `None` serves every part the model
     /// has. A part not served is cut: its field of the state is `None`.
     pub parts: Option<BTreeSet<String>>,
+    /// The precision each group of weights (`linear(..., group = ...)`)
+    /// quantizes its activations to; a group not named reads them as they
+    /// are. Every group named is one the model declares.
+    pub act: BTreeMap<String, poem_ir::ActQuant>,
 }
 
 /// The dtypes a program's declarations read, set while it is evaluated or
@@ -1315,6 +1372,7 @@ struct Held {
     compute: Option<Dtype>,
     kv: Option<Dtype>,
     precisions: BTreeMap<String, crate::Precision>,
+    act: BTreeMap<String, poem_ir::ActQuant>,
 }
 
 impl Held {
@@ -1326,6 +1384,7 @@ impl Held {
             kv: crate::star::layout::KV.with(|c| c.replace(Some(kv))),
             precisions: crate::star::layout::PRECISIONS
                 .with(|p| p.replace(knobs.precisions.clone())),
+            act: crate::star::layout::ACT.with(|a| a.replace(knobs.act.clone())),
         }
     }
 }
@@ -1336,6 +1395,7 @@ impl Drop for Held {
         crate::star::layout::KV.with(|c| c.set(self.kv));
         crate::star::layout::PRECISIONS
             .with(|p| *p.borrow_mut() = std::mem::take(&mut self.precisions));
+        crate::star::layout::ACT.with(|a| *a.borrow_mut() = std::mem::take(&mut self.act));
     }
 }
 
