@@ -175,3 +175,7 @@ Pre-existing failure on main, not caused by the redesign:
   which overrides bf16. This reproduces today's default, which is each model's first schema's
   kv: e4m3 for minimax-m25/m27 (and m25-mini) and nemotron3-super/ultra (and super-mini),
   bf16 elsewhere.
+- **`read_weight` placement.** The new-style `read_weight`/`read_stack`/`read_bank` wrappers live in
+  `models/lib/checkpoints.poem`, which loads `./codec.poem`. Editing `codec.poem` would
+  change every existing `.zt`'s package digest and force reimports, so it stays byte-identical
+  until Phase 2b removes stamps. Merging the two files can be reconsidered then.
