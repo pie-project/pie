@@ -6,7 +6,7 @@ use fabric::control::{Ack, PoolInfo, RoutingTable, WorkerInfo, WorkerStatus};
 use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
 use crate::state::Cluster;
-use crate::topology::{Topology, reassign, routing_only};
+use crate::topology::{Topology, routing_table, worker_topology};
 
 pub enum Command {
     RegisterWorker {
@@ -97,6 +97,7 @@ impl Actor {
                     } else {
                         Ack::ReRegister
                     };
+                    self.publish_routing();
                     let _ = reply.send(ack);
                 }
                 Command::ReportWorker { id, status } => self.report_worker(id, status),
@@ -118,7 +119,6 @@ impl Actor {
             worker.ep_group = info.ep_group;
         }
         self.cluster.worker_epoch += 1;
-        self.cluster.gateway_epoch += 1;
         self.replan_and_publish();
         id
     }
@@ -126,7 +126,6 @@ impl Actor {
     fn deregister_worker(&mut self, id: WorkerId) {
         if self.cluster.remove_worker(id) {
             self.cluster.worker_epoch += 1;
-            self.cluster.gateway_epoch += 1;
             self.replan_and_publish();
         }
     }
@@ -136,7 +135,6 @@ impl Actor {
     fn register_gateway(&mut self, addr: String, prior: Option<GatewayId>) -> GatewayId {
         let id = self.cluster.insert_gateway_as(prior, addr, Instant::now());
         self.cluster.worker_epoch += 1;
-        self.cluster.gateway_epoch += 1;
         self.replan_and_publish();
         id
     }
@@ -158,53 +156,82 @@ impl Actor {
     }
 
     fn report_worker(&mut self, id: WorkerId, status: WorkerStatus) {
-        if let Some(true) = self.cluster.report(id, status, Instant::now()) {
-            self.cluster.gateway_epoch += 1;
-            let _ = self.gateway_tx.send(routing_only(&self.cluster));
-        }
+        self.cluster.report(id, status, Instant::now());
+        self.publish_routing();
     }
 
     fn tick(&mut self) {
         let (workers_removed, gateways_removed, pools_removed) = self
             .cluster
             .evict_expired(Instant::now(), self.config.heartbeat_timeout);
-        let regraded = self
-            .cluster
+        self.cluster
             .grade(Instant::now(), self.config.heartbeat_timeout / 2);
         if workers_removed > 0 || gateways_removed > 0 || pools_removed > 0 {
             self.cluster.worker_epoch += 1;
-            if workers_removed > 0 || gateways_removed > 0 {
-                self.cluster.gateway_epoch += 1;
-            }
             self.replan_and_publish();
-        } else if regraded {
-            self.cluster.gateway_epoch += 1;
-            let _ = self.gateway_tx.send(routing_only(&self.cluster));
+        } else {
+            self.publish_routing();
         }
     }
 
-    fn replan_and_publish(&mut self) {
-        let (topology, routing) = reassign(&self.cluster);
-        let _ = self.worker_tx.send(topology);
-        let _ = self.gateway_tx.send(routing);
+    fn replan_and_publish(&self) {
+        let _ = self.worker_tx.send(worker_topology(&self.cluster));
+        self.publish_routing();
+    }
+
+    fn publish_routing(&self) {
+        let mut next = routing_table(&self.cluster);
+        self.gateway_tx.send_if_modified(|last| {
+            next.epoch = last.epoch;
+            if next == *last {
+                return false;
+            }
+            next.epoch += 1;
+            *last = next;
+            true
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabric::control::{EpGroupId, EpGroupMember, Health, Role};
 
-    fn actor() -> (Actor, watch::Receiver<RoutingTable>) {
-        let (_cmd, cmd_rx) = mpsc::channel(1);
+    fn actor(cmd_rx: mpsc::Receiver<Command>) -> (Actor, watch::Receiver<RoutingTable>) {
         let (worker_tx, _) = watch::channel(Topology::default());
         let (gateway_tx, gateway_rx) = watch::channel(crate::topology::empty_routing());
         let actor = Actor::new(cmd_rx, worker_tx, gateway_tx, ActorConfig::default());
         (actor, gateway_rx)
     }
 
+    fn decode_worker() -> WorkerInfo {
+        WorkerInfo {
+            role: Role::Decode,
+            model: "test".into(),
+            engine: "cpu".into(),
+            addr: "worker".into(),
+            prior: None,
+            ep_group: None,
+        }
+    }
+
+    async fn heartbeat(actor: Actor, cmd: mpsc::Sender<Command>, worker: WorkerId) {
+        let (reply, ack) = oneshot::channel();
+        cmd.try_send(Command::Heartbeat {
+            node: MemberId::Runtime(worker),
+            reply,
+        })
+        .unwrap();
+        drop(cmd);
+        actor.run().await;
+        assert_eq!(ack.await.unwrap(), Ack::Ok);
+    }
+
     #[test]
     fn the_lowest_live_gateway_authors_and_the_next_takes_over_when_it_is_evicted() {
-        let (mut actor, routing) = actor();
+        let (_cmd, cmd_rx) = mpsc::channel(1);
+        let (mut actor, routing) = actor(cmd_rx);
         assert_eq!(routing.borrow().author, None);
         let b = actor.register_gateway("b".into(), Some(GatewayId(4)));
         assert_eq!(routing.borrow().author, Some(b), "the only one");
@@ -222,5 +249,56 @@ mod tests {
         assert_eq!(routing.borrow().author, Some(b));
         assert!(routing.borrow().epoch > epoch, "gateways hear it");
         assert!(actor.cluster.gateways.contains_key(&c));
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_publishes_the_health_of_a_completed_ep_group() {
+        let (cmd, cmd_rx) = mpsc::channel(1);
+        let (mut actor, routing) = actor(cmd_rx);
+        let worker = |ep_rank| WorkerInfo {
+            addr: format!("worker-{ep_rank}"),
+            ep_group: Some(EpGroupMember {
+                group: EpGroupId(0),
+                ep_rank,
+                ep_size: 2,
+            }),
+            ..decode_worker()
+        };
+        let leader = actor.register_worker(worker(0));
+        actor.tick();
+        assert_eq!(actor.cluster.workers[&leader].health, Health::Unreachable);
+        actor.register_worker(worker(1));
+
+        heartbeat(actor, cmd, leader).await;
+        let health: Vec<_> = routing.borrow().workers.iter().map(|w| w.health).collect();
+        assert_eq!(health, [Health::Healthy; 2]);
+    }
+
+    #[test]
+    fn a_draining_workers_report_publishes_recovered_health() {
+        let (_cmd, cmd_rx) = mpsc::channel(1);
+        let (mut actor, routing) = actor(cmd_rx);
+        let id = actor.register_worker(decode_worker());
+        let status = WorkerStatus {
+            draining: true,
+            ..WorkerStatus::default()
+        };
+        actor.report_worker(id, status);
+        actor.cluster.workers.get_mut(&id).unwrap().health = Health::Unreachable;
+        actor.replan_and_publish();
+        assert_eq!(routing.borrow().workers[0].health, Health::Unreachable);
+
+        actor.report_worker(id, status);
+        assert_eq!(routing.borrow().workers[0].health, Health::Degraded);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_heartbeat_leaves_the_routing_epoch_unchanged() {
+        let (cmd, cmd_rx) = mpsc::channel(1);
+        let (mut actor, routing) = actor(cmd_rx);
+        let id = actor.register_worker(decode_worker());
+        let epoch = routing.borrow().epoch;
+        heartbeat(actor, cmd, id).await;
+        assert_eq!(routing.borrow().epoch, epoch);
     }
 }
