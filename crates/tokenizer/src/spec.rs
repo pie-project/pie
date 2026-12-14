@@ -352,13 +352,30 @@ impl Kind {
 
 impl TokenizerSpec {
     /// The vocabulary count and every pinned special.
+    ///
+    /// A source may spell more ids than the spec states, but only as added
+    /// tokens past them (a repack that appends tokens the model never
+    /// names): each id from the spec's count on must be an added token. They
+    /// are read as the source spells them and hold no role the spec states.
     pub fn verify(&self, tokenizer: &Tokenizer) -> Result<()> {
         let found = tokenizer.vocab_size();
+        let stated = self.vocab as usize;
         ensure!(
-            found == self.vocab as usize,
-            "the spec states a {}-token vocabulary and the tokenizer spells {found}",
-            self.vocab
+            found >= stated,
+            "the spec states a {stated}-token vocabulary and the tokenizer spells {found}"
         );
+        if found > stated {
+            let added: std::collections::HashSet<u32> =
+                tokenizer.added_tokens.iter().map(|t| t.id).collect();
+            if let Some(id) = (self.vocab..found as u32).find(|id| !added.contains(id)) {
+                bail!(
+                    "the spec states a {stated}-token vocabulary and the tokenizer spells \
+                     {found}; past the spec's ids only added tokens may follow, and id {id} \
+                     ({:?}) is of the base vocabulary",
+                    String::from_utf8_lossy(&tokenizer.id_to_token(id).unwrap_or_default())
+                );
+            }
+        }
         for (token, &want) in &self.specials {
             match tokenizer.token_to_id(token) {
                 Some(id) if id == want => {}

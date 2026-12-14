@@ -414,6 +414,79 @@ fn a_gguf_of_another_tokenizer_model_is_refused() {
 }
 
 #[test]
+fn added_tokens_past_the_specs_vocabulary_are_read_with_no_role() {
+    // A repack that appends added tokens the model never names.
+    let mut vocabulary = Vocabulary::new();
+    let spec = vocabulary.spec();
+    vocabulary.added.push(("<|audio_start|>", true));
+    vocabulary.added.push(("<tts_pad>", false));
+    let tokenizer = read(&spec, &vocabulary.json()).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(tokenizer.vocab_size(), spec.vocab as usize + 2);
+    let hello = tokenizer.encode("hello");
+    assert_eq!(hello.len(), 1);
+    assert_eq!(
+        tokenizer.encode("<|audio_start|>hello<tts_pad>"),
+        vec![spec.vocab, hello[0], spec.vocab + 1]
+    );
+    assert_eq!(
+        tokenizer.decode(&[spec.vocab, hello[0], spec.vocab + 1], Specials::Keep),
+        "<|audio_start|>hello<tts_pad>"
+    );
+    // The same from GGUF tables.
+    let (tokens, token_types) = vocabulary.gguf();
+    let merges = vocabulary.merge_strings();
+    let tables = Tables {
+        model: "gpt2",
+        pre: None,
+        tokens: &tokens,
+        token_types: &token_types,
+        merges: &merges,
+    };
+    Tokenizer::from_spec(&spec, Source::Gguf(tables)).unwrap();
+}
+
+#[test]
+fn a_base_token_past_the_specs_vocabulary_is_refused() {
+    // A merge the model does not state adds a base token, which pushes the
+    // added tokens past the spec's ids.
+    let mut vocabulary = Vocabulary::new();
+    let spec = vocabulary.spec();
+    vocabulary.merges.push((b"hello".to_vec(), b"!".to_vec()));
+    let why = refusal(read(&spec, &vocabulary.json()));
+    assert!(why.contains("the tokenizer holds it at"), "{why}");
+    // Where no added token follows the base, the id count alone refuses
+    // it: the extra id is of the base vocabulary.
+    let mut vocabulary = Vocabulary::new();
+    vocabulary.added.clear();
+    vocabulary.padding = 0;
+    let mut spec = vocabulary.spec();
+    spec.specials.clear();
+    read(&spec, &vocabulary.json()).unwrap();
+    vocabulary.merges.push((b"hello".to_vec(), b"!".to_vec()));
+    let why = refusal(read(&spec, &vocabulary.json()));
+    assert!(why.contains("only added tokens may follow"), "{why}");
+    let (tokens, token_types) = vocabulary.gguf();
+    let merges = vocabulary.merge_strings();
+    let why = refusal(Tokenizer::from_spec(
+        &spec,
+        Source::Gguf(Tables {
+            model: "gpt2",
+            pre: None,
+            tokens: &tokens,
+            token_types: &token_types,
+            merges: &merges,
+        }),
+    ));
+    assert!(why.contains("only added tokens may follow"), "{why}");
+    // Fewer ids than the spec states is refused as before.
+    let mut short = Vocabulary::new();
+    let spec = short.spec();
+    short.added.pop();
+    let why = refusal(read(&spec, &short.json()));
+    assert!(why.contains("-token vocabulary"), "{why}");
+}
+
+#[test]
 fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
     assert_eq!(
         Candidate::parse("gguf:tokenizer.ggml").unwrap(),
