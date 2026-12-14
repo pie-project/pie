@@ -481,3 +481,16 @@ that behavior.
   - Contract changes (media.audio, the TTS output contract, diffusion components) come to the
     coordinator as one consolidated proposal per group.
   - Old files stay until the serving switch lands.
+- **Serving switch (W8).**
+  - Internally, `Deployment` gets a source enum, Package | Program, so the ~40 existing call
+    sites keep their surface during the transition.
+  - There is no deployment table, in poem or in the catalog. A program is served from its
+    entry, its weights and runtime knobs (REDESIGN §3.1.4, §6.2).
+  - Where each fact comes from:
+    - tokenizer facts: the program;
+    - template: the driver config;
+    - parts and drafter: what the checkpoint holds, plus the default order of the exclusive
+      group.
+  - Config knobs are only kv_dtype and tp/pp/ep.
+  - Stamps hold the entry path and the transitive digest. This is transitional until Phase 2b.
+  - Slug parsing is deleted once the last family is converted.
