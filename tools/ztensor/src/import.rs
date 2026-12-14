@@ -1490,7 +1490,9 @@ fn pinned_sibling(
             contract.verify(&tokenizer).ok()?;
             if other.model.template.reasoning_effort
                 && !first.model.template.reasoning_effort
-                && shipped.as_deref().is_some_and(|t| !t.contains("reasoning_effort"))
+                && shipped
+                    .as_deref()
+                    .is_some_and(|t| !t.contains("reasoning_effort"))
             {
                 return None;
             }
