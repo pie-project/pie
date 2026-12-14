@@ -254,9 +254,8 @@ def checkpoints(m):
         patch_w = c.in_chans * c.tubelet_size * c.patch_size * c.patch_size
         reads.read_expr(
             enc.patch_embed.w,
-            src(pw)
-                .permute([c.hidden, c.in_chans, c.tubelet_size, c.patch_size, c.patch_size], [0, 2, 3, 4, 1], stored(pw))
-                .transmute([c.hidden, patch_w], stored(pw)),
+            # Patchify lays a patch out channel-major, as the conv stores it.
+            src(pw).transmute([c.hidden, patch_w], stored(pw)),
         )
         reads.read(enc.patch_embed.bias, "encoder.embeddings.patch_embeddings.proj.bias")
         for l, blk in enumerate(enc.layers):
