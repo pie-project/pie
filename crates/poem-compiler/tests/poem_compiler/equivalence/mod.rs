@@ -24,6 +24,7 @@ use serde_json::Value;
 pub mod altered;
 pub mod deepseek4;
 pub mod encoders;
+pub mod infix;
 pub mod minicpm5;
 pub mod nanbeige4;
 pub mod qwen;
