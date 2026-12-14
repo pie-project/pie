@@ -546,3 +546,15 @@ that behavior.
   - The chatml driver takes knobs `{preserve_thinking, xml_tools, reasoning_effort,
     think_cue}`.
   - FLUX.2 serves 1024² through chunk runs and the voxel floor.
+- **Drafter and act decisions for serving as stored.**
+  - Exclusive groups list weighted heads first and `self` last, so a checkpoint that ships a
+    head serves it by default. There is no drafter config key.
+  - A family states the act it computes for each stored weight dtype:
+    `model(acts = {stored dtype: act})`. It applies only to pairs in ACTED and only without
+    the `act` knob.
+  - `unless_part(part, value)` (haru, fish_drama3, zonos3): a field that exists only while a
+    part is cut.
+  - A group's act applies only to members whose dtype forms an ACTED pair with it.
+  - Canonical `same_lanes`: a switch whose arms one step reads together is left unpinned, and
+    both traces must agree on which switches those are (2a3d94382).
+  - Vocab served to guests is the logits width.
