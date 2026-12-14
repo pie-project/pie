@@ -409,3 +409,10 @@ that behavior.
 - **W8 (L40S peer):** finish the qwen35 family (every size as an entry, delete the old
   SPECS, serve the old names through the new path). Then write `PHASE3-PLAYBOOK.md` so
   family conversions can fan out.
+- **Phase 3 playbook approved** (`PHASE3-PLAYBOOK.md`, W8 branch). Inventory: 114 old
+  packages, 429 model ids, 1186 deployments, graded S 11 / M 30 / L 31 / XL 6 / B 36.
+  - B is blocked on contract features: `media.audio` (ASR), a TTS/audio-out contract,
+    diffusion components as parts, the tiktoken TokenizerSpec, and new-style GGUF readers.
+    Proposals come after W8.
+  - The new-style GGUF reader for qwen35 is in W8.
+  - Fan-out order: S in parallel, then M by kind, then L, then XL one at a time.
