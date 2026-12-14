@@ -840,16 +840,12 @@ impl Pools {
 
     /// Writes the buffers' address table where the range spans more than
     /// [`PoolParts::NAMED`](crate::device::library::PoolParts::NAMED)
-    /// buffers and pages a shape (kv list, window lists, rs list): kernels
-    /// reach the first four through load constants and the rest through
-    /// it. The table is fixed for the load, so it lies in a buffer of its
-    /// own, outside the pool: no write into the pool's chunks, stray or
-    /// not, can move a page.
+    /// buffers: kernels reach a page or a state segment in the first four
+    /// through load constants and the rest through it. The table is fixed
+    /// for the load, so it lies in a buffer of its own, outside the pool: no
+    /// write into the pool's chunks, stray or not, can move a page.
     fn write_parts_table(&mut self, device: &Context) -> Result<()> {
-        let paged = self.layout.list.is_some()
-            || self.layout.rs.is_some()
-            || (0..MAX_WINDOWS).any(|k| self.layout.window(k).is_some());
-        if self.pool.parts() <= crate::device::library::PoolParts::NAMED || !paged {
+        if self.pool.parts() <= crate::device::library::PoolParts::NAMED {
             return Ok(());
         }
         let words: Vec<u8> = self
@@ -909,9 +905,11 @@ impl Pools {
                 continue;
             };
             let element = u64::from(elem_size(dtype));
-            // A segment a buffer: each base is the buffer's first element
-            // from the first buffer's, where the bank is bound (wrapping, so
-            // a buffer below the first is a negative step).
+            // A segment a buffer: each base is the row's first element in
+            // its own buffer, from the bank's place there (the bank binds
+            // the first buffer from its start); a kernel reaches a segment
+            // past the first through that buffer's own address
+            // (`state_map.h`'s `pie_state_bank`).
             let parts = self.pool.parts();
             let map = StateMap {
                 slot_stride: fixed.slot_bytes / element,
@@ -924,14 +922,7 @@ impl Pools {
                 },
                 piece_atoms,
                 pieces: pieces.max(1),
-                bases: self
-                    .pool
-                    .deltas()
-                    .iter()
-                    .map(|&delta| {
-                        (((delta as i64) / element as i64) as u64).wrapping_add(offset / element)
-                    })
-                    .collect(),
+                bases: vec![offset / element; parts],
             };
             tables.extend(map.bytes());
         }
@@ -946,8 +937,8 @@ impl Pools {
 
     /// The tables run's bytes the state maps of `state_rows` state rows take
     /// where the range spans at most `parts` buffers: what a load counts into
-    /// the run before it lays it. (The buffers' delta table lies in a buffer
-    /// of its own, [`Pools::delta_table`].)
+    /// the run before it lays it. (The buffers' address table lies in a
+    /// buffer of its own, [`Pools::part_reach`].)
     #[must_use]
     pub fn map_bytes(state_rows: usize, parts: usize) -> u64 {
         match state_rows {
@@ -1727,10 +1718,10 @@ impl Pools {
             .collect()
     }
 
-    /// Each buffer's address less the first's ([`Pool::deltas`]).
+    /// Each buffer's GPU address, the first first ([`Pool::addresses`]).
     #[must_use]
-    pub fn deltas(&self) -> Vec<u64> {
-        self.pool.deltas()
+    pub fn addresses(&self) -> Vec<u64> {
+        self.pool.addresses()
     }
 
     /// How a page id names its slot ([`super::pool::PageIds`]).

@@ -188,7 +188,7 @@ inline device float* gdn_cells(
     device float* rstate, const device ulong* map, const device I* ids, int hv, int v_heads,
     int dv_base, int dk, int dv) {
   (void)v_heads;
-  return rstate + pie_state_atom(map, ids, uint(hv), ulong(dv) * ulong(dk)) +
+  return pie_state_atom(rstate, map, ids, uint(hv), ulong(dv) * ulong(dk)) +
          size_t(dv_base) * size_t(dk);
 }
 

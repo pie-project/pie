@@ -2242,9 +2242,9 @@ impl PreparedLoad<'_> {
             device.reach_indirectly(pools.part_slabs());
             if crate::diag::on().tier_trace {
                 eprintln!(
-                    "residency: the range spans {} buffers, each's address less the first's {:?}",
+                    "residency: the range spans {} buffers, at GPU addresses {:x?}",
                     pools.parts(),
-                    pools.deltas().iter().map(|&d| d as i64).collect::<Vec<_>>()
+                    pools.addresses()
                 );
             }
         }

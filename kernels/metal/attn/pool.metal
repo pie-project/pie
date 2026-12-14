@@ -601,7 +601,7 @@ constant int POOL_SELECTED_BLOCK = 256;
   if (mark == 0) {
     if (int(t) >= rows) return;
     const int slot = slots[t];
-    floors[t] = slot >= 0 ? state[pie_state_slot(map, uint(slot))] : 0;
+    floors[t] = slot >= 0 ? *pie_state_slot(state, map, uint(slot)) : 0;
     return;
   }
   if (int(t) >= lanes) return;
@@ -611,5 +611,5 @@ constant int POOL_SELECTED_BLOCK = 256;
   const int floor = positions[t0 + n - 1] + 1;
   for (int i = 0; i < n; ++i) floors[t0 + i] = floor;
   const int slot = slots[t0];
-  if (slot >= 0) state[pie_state_slot(map, uint(slot))] = floor;
+  if (slot >= 0) *pie_state_slot(state, map, uint(slot)) = floor;
 }

@@ -469,18 +469,6 @@ impl Pool {
             .map_or(u32::MAX, |part| (part.first + chunk) * per + index)
     }
 
-    /// Each buffer's address less the first's, in bytes (wrapping): what a
-    /// kernel adds to an address in the first to reach the same place in
-    /// another.
-    #[must_use]
-    pub fn deltas(&self) -> Vec<u64> {
-        let base = crate::device::alloc::slab_address(self.parts[0].view.slab());
-        self.parts
-            .iter()
-            .map(|part| crate::device::alloc::slab_address(part.view.slab()).wrapping_sub(base))
-            .collect()
-    }
-
     /// Each buffer's GPU address, lowest chunks first: what a kernel reaches
     /// a page in that buffer through (`kv_page.h`'s `pie_page`).
     #[must_use]
