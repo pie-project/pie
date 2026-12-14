@@ -259,7 +259,10 @@ Pre-existing failure on main, not caused by the redesign:
   ignores. After the last spec moves, the old file is deleted and the family becomes
   `models/qwen35.poem`.
 - **Parts are declared.** A model that reads any weight with `part=` declares
-  `model(…, parts = […])`, and an undeclared part is an open-time error. There is no fallback
+  `model(…, parts = {"vision": "tower"})`, which maps each part name to the state field that
+  holds it. Existing param names stay unchanged, which keeps the lanes and `.zt` names
+  equivalent. Every user of a part takes the part name: knobs, `read_*(part=)`, `exclusive`,
+  and `media = {"vision": media.image(…)}`. An undeclared part is an open-time error. There is no fallback
   to inferring parts by probing, because real `extra` functions need the checkpoint. Part
   weights are read only through `read_*(part=)` wrappers. `live_parts(src)` probes the
   recognized format: a declared part that format reads nothing for is cut, and a probed part
