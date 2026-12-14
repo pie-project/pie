@@ -134,3 +134,11 @@ Pre-existing failure on main, not caused by the redesign:
   The resolver's dev fallback bakes the checkout path in at compile time; a release binary
   finds `share/` first. The policy build still runs through `crates/builtins/build.rs`
   and must move when `crates/builtins` is deleted (Phase 5).
+- **inferlet-wire (W4) shape.** Streaming output needs per-stream state (OpenAI's first-delta
+  role, tool-call indices, Anthropic content-block indices, Responses sequence numbers), so
+  REDESIGN.md §7.2's stateless `sse_content(proto, id, text) -> String` becomes
+  `sse_content(&mut ChatStream, text) -> Vec<Frame>`. `ChatStream` is a plain data struct;
+  there are no traits or callbacks. The driver decodes token text and attaches continuations.
+  `seed: Option<u32>` (the driver draws one). `LogprobsMode` is duplicated as a plain enum,
+  with no eta-dsl dependency. Embedding and image request parsing are deferred to the
+  embed and latent drivers, since no endpoint exists today.
