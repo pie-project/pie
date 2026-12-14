@@ -648,6 +648,15 @@ pub fn matmul_select_tabled(
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "select_gemv" });
     debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
     let fan = selected(OP, x, routes, y)?;
+    // Whole eights of inputs, each row on 16 bytes: eight a load.
+    let entry = if x.width.is_multiple_of(8)
+        && fan.x_row_stride.is_multiple_of(8)
+        && fan.x_slot_stride.is_multiple_of(8)
+    {
+        "select_gemv8"
+    } else {
+        entry
+    };
     let (expert_at, pieces, piece_rows, hits, counting) = match experts {
         None => (ctx.absent()?, 0i32, 0i32, ctx.absent()?, 0i32),
         Some(table) => (
@@ -1462,21 +1471,44 @@ pub fn matmul_select_dense_batched(
     }
     let fan = selected(OP, x, routes, y)?;
     let pairs = y.rows;
-    let tile = tile_rows(pairs, experts, tuning).min(MOE_TILE_ROWS[2]);
-    if tile <= 1 || !y.width.is_multiple_of(BN) {
-        return Ok(false);
-    }
     // A column tile reads its expert's rows through its first row's piece,
     // so a cut table's pieces must hold whole tiles.
-    if experts_at.is_some_and(|table| {
-        table.pieces > 1 && table.piece_rows < y.width && !table.piece_rows.is_multiple_of(BN)
-    }) {
+    let pieces_hold = |bn: u32| {
+        !experts_at.is_some_and(|table| {
+            table.pieces > 1 && table.piece_rows < y.width && !table.piece_rows.is_multiple_of(bn)
+        })
+    };
+    let tile = tile_rows(pairs, experts, tuning);
+    let mpp = dense_mpp_point(x.width, y.width, tile, tuning).filter(|&(_, bn)| pieces_hold(bn));
+    let tile = if mpp.is_some() {
+        tile
+    } else {
+        tile.min(MOE_TILE_ROWS[2])
+    };
+    if tile <= 1 || !y.width.is_multiple_of(BN) || !pieces_hold(BN) {
         return Ok(false);
     }
-    let (entry, group) = match tile {
-        8 => ("dense_gemm_t_routed_bfloat16_bm_8_bk_64_bn_32", [32, 1, 2]),
-        16 => ("dense_gemm_t_routed_bfloat16_bm_16_bk_32_bn_32", [32, 1, 2]),
-        32 => ("dense_gemm_t_routed_bfloat16_bm_32_bk_32_bn_32", [32, 2, 2]),
+    let (fire, columns, group) = match (mpp, tile) {
+        (Some((bm, bn)), _) => (
+            dense_mpp_fire(bm, bn),
+            bn,
+            [32 * DENSE_MPP_SIMDGROUPS, 1, 1],
+        ),
+        (None, 8) => (
+            Fire::at(FILE, "dense_gemm_t_routed_bfloat16_bm_8_bk_64_bn_32"),
+            BN,
+            [32, 1, 2],
+        ),
+        (None, 16) => (
+            Fire::at(FILE, "dense_gemm_t_routed_bfloat16_bm_16_bk_32_bn_32"),
+            BN,
+            [32, 1, 2],
+        ),
+        (None, 32) => (
+            Fire::at(FILE, "dense_gemm_t_routed_bfloat16_bm_32_bk_32_bn_32"),
+            BN,
+            [32, 2, 2],
+        ),
         _ => return Ok(false),
     };
     let padded = stack_rows(pairs, experts, tile);
@@ -1556,8 +1588,12 @@ pub fn matmul_select_dense_batched(
         piece_rows.arg(),
     ]);
     ctx.fire(
-        Fire::at(FILE, entry).apply(Grid::of(
-            [(y.width / BN) * 32, (padded / tile) * group[1], group[2]],
+        fire.apply(Grid::of(
+            [
+                (y.width / columns) * group[0],
+                (padded / tile) * group[1],
+                group[2],
+            ],
             group,
         )),
         &args,
@@ -1574,6 +1610,39 @@ pub fn matmul_select_dense_batched(
         ],
     )?;
     Ok(true)
+}
+
+/// The simdgroups of the routed tensor-op tile (`dense_gemm_mpp_routed`).
+const DENSE_MPP_SIMDGROUPS: u32 = 4;
+
+/// The routed tensor-op tile `(rows, columns)` a dense (bf16) routed matmul
+/// over `width` inputs into `out` columns takes at `tile` rows an expert,
+/// where the GPU has tensor ops and the shape is whole 64-wide steps and
+/// tiles: the sorted tile's rows, 128 columns where they are whole 128s. On
+/// an M5 Max the simdgroup tiles it replaces run a prompt's routed experts at
+/// a quarter of the tensor ops' rate.
+fn dense_mpp_point(
+    width: u32,
+    out: u32,
+    tile: u32,
+    tuning: &crate::kernels_metal::Tuning,
+) -> Option<(u32, u32)> {
+    let fits = tuning.tensor_ops()
+        && MOE_TILE_ROWS[1..].contains(&tile)
+        && width.is_multiple_of(64)
+        && out.is_multiple_of(64);
+    fits.then(|| (tile, if out.is_multiple_of(128) { 128 } else { 64 }))
+}
+
+/// The routed tensor-op tile's pipeline for a `bm` x `bn` tile.
+fn dense_mpp_fire(bm: u32, bn: u32) -> Fire {
+    let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "dense_gemm_mpp_routed_m{bm}_n{bn}_s{DENSE_MPP_SIMDGROUPS}"
+    ));
+    let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "PIE_DENSE_MPP_ROUTED_POINT(\"{entry}\",{bm},{bn},{DENSE_MPP_SIMDGROUPS})"
+    ));
+    Fire::at("linear/gemm_mpp.metal", entry).stamp(stamp)
 }
 
 /// A pass whose input a chain left sorted cannot fall back to the per-route

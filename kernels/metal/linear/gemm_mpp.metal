@@ -4,6 +4,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 #include "../prim/mpp.h"
+#include "moe/expert_at.h"
 
 // `act . w^T` for bf16 activations and a bf16 weight of `N` rows of `K`, on the Metal 4
 // tensor-op matmul: qmm_mpp's core with the weight read as it lies in place of the dequantize.
@@ -162,3 +163,58 @@ dense_gemm_thin(const device bfloat *act [[buffer(0)]], const device bfloat *w [
   template [[host_name(name)]] [[kernel]] void dense_gemm_thin<um, un, sn, ks>(                    \
       const device bfloat *, const device bfloat *, device bfloat *, constant int &,               \
       constant int &, constant int &, uint3, ushort);
+
+// A routed bank's dense (bf16) experts over a sorted stack of routed rows, on the tensor-op
+// matmul: row tile `position.y` (whole, `M` rows) belongs to expert `tile_expert[position.y]`
+// (none past the stack's end), whose [N][K] plane sits in the contiguous bank or where its
+// table says; a threadgroup lands an `M` x `N` tile, the contraction walked 64 at a time
+// (whole 64-wide steps), and `N` is whole column tiles that each sit inside one table piece.
+// `dense_gemm_t_routed`'s arguments and grid, on the tensor ops.
+template <int M, int N, int S>
+[[kernel]] void dense_gemm_mpp_routed(const device bfloat *w [[buffer(0)]],
+                                      const device bfloat *act [[buffer(1)]],
+                                      device bfloat *y [[buffer(2)]],
+                                      const constant int &K [[buffer(3)]],
+                                      const constant int &columns [[buffer(4)]],
+                                      const device int *tile_expert [[buffer(12)]],
+                                      PIE_EXPERT_TABLE_ARGS,
+                                      uint3 position [[threadgroup_position_in_grid]]) {
+  const int e = tile_expert[position.y];
+  if (e < 0)
+    return;
+  const uint row = position.y * M, column = position.x * N;
+  const ulong row_bytes = ulong(K) * sizeof(bfloat);
+  const device bfloat *we = (const device bfloat *)expert_plane(
+      (const device char *)w, codes_at, pieces, piece_rows, ulong(columns) * row_bytes, row_bytes,
+      uint(e), column);
+  auto activations = tensor(const_cast<device bfloat *>(act) + ulong(row) * K,
+                            dextents<int, 2>{K, M}, array<int, 2>{1, K});
+  auto weights = tensor(const_cast<device bfloat *>(we) + ulong(column) * K,
+                        dextents<int, 2>{K, N}, array<int, 2>{1, K});
+  constexpr auto descriptor =
+      matmul2d_descriptor(M, N, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<S>> multiply;
+  auto a = activations.template slice<64, M>(0, 0);
+  auto b = weights.template slice<64, N>(0, 0);
+  auto total =
+      multiply.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+  const ulong valid_mask = mpp_valid_mask(total);
+  mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) { total[i] = 0; });
+  for (int k = 0; k < K; k += 64) {
+    auto lhs = activations.template slice<64, M>(k, 0);
+    auto rhs = weights.template slice<64, N>(k, 0);
+    multiply.run(lhs, rhs, total);
+  }
+  auto converted =
+      multiply.template get_destination_cooperative_tensor<decltype(a), decltype(b), bfloat>();
+  mpp_for_each(total, valid_mask,
+               [&](ushort i) __attribute__((always_inline)) { converted[i] = bfloat(total[i]); });
+  auto destination = tensor(y + ulong(row) * columns + column, dextents<int, 2>{columns, M},
+                            array<int, 2>{1, columns});
+  converted.store(destination.template slice<N, M>(0, 0));
+}
+
+#define PIE_DENSE_MPP_ROUTED_POINT(name, m, n, s)                                                  \
+  template [[host_name(name)]] [[kernel]] void dense_gemm_mpp_routed<m, n, s>(                     \
+      const device bfloat *, const device bfloat *, device bfloat *, const constant int &,         \
+      const constant int &, const device int *, PIE_EXPERT_TABLE_TYPES, uint3);
