@@ -46,6 +46,7 @@ pub mod beam;
 pub mod eta;
 /// The standard sampler's stage bodies ([`eta_dsl::sampler`]).
 pub use eta_dsl::sampler;
+pub mod demux;
 pub mod holdback;
 pub mod mask;
 pub mod speculative;
