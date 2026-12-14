@@ -55,4 +55,8 @@ impl pie::inferlet::tokenizer::Host for ProcessCtx {
     async fn special_tokens(&mut self) -> Result<Vec<pie::inferlet::tokenizer::Token>> {
         Ok(token_table(model::model().special_tokens()))
     }
+
+    async fn role(&mut self, name: String) -> Result<Option<u32>> {
+        Ok(model::model().role(&name))
+    }
 }

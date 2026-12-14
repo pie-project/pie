@@ -72,6 +72,7 @@ MODEL = model(s, forward, checkpoints = checkpoints)
                 ("<|im_start|>".to_string(), 151644),
                 ("<|im_end|>".to_string(), 151645),
             ]),
+            roles: BTreeMap::new(),
         }
     );
 }

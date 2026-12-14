@@ -27,6 +27,11 @@ pub struct TokenizerSpec {
     /// Tokens that must exist at exactly this id.
     #[serde(default)]
     pub specials: BTreeMap<String, u32>,
+    /// Roles the model gives single tokens (`"pad"` → `"<|endoftext|>"`):
+    /// an open set the host gives no meaning to, resolved to ids at load
+    /// ([`crate::contract::roles`]) and answered to a guest by name.
+    #[serde(default)]
+    pub roles: BTreeMap<String, String>,
 }
 
 /// The pipeline family and the parameters it needs.
@@ -457,6 +462,7 @@ mod tests {
             },
             vocab: 300,
             specials: BTreeMap::from([("<|end|>".to_string(), 299)]),
+            roles: BTreeMap::from([("pad".to_string(), "<|end|>".to_string())]),
         };
         let json = serde_json::to_string(&spec).unwrap();
         assert_eq!(serde_json::from_str::<TokenizerSpec>(&json).unwrap(), spec);

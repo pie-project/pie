@@ -92,11 +92,17 @@ impl<'v> StarlarkValue<'v> for Namespace {
     }
 }
 
-fn spec(vocab: u32, specials: UnpackDictEntries<String, u32>, kind: Kind) -> SpecValue {
+fn spec(
+    vocab: u32,
+    specials: UnpackDictEntries<String, u32>,
+    roles: UnpackDictEntries<String, String>,
+    kind: Kind,
+) -> SpecValue {
     SpecValue(TokenizerSpec {
         kind,
         vocab,
         specials: specials.entries.into_iter().collect(),
+        roles: roles.entries.into_iter().collect(),
     })
 }
 
@@ -112,6 +118,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] split: NoneOr<String>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = false)] prefer_whole_token: bool,
         #[starlark(require = named, default = false)] nfc: bool,
         #[starlark(require = named, default = false)] collapse_whitespace: bool,
@@ -121,6 +129,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         Ok(spec(
             vocab,
             specials,
+            roles,
             Kind::ByteBpe {
                 split: split.into_option(),
                 prefer_whole_token,
@@ -139,11 +148,14 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] split: NoneOr<String>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = NoneOr::None)] unk_id: NoneOr<u32>,
     ) -> anyhow::Result<SpecValue> {
         Ok(spec(
             vocab,
             specials,
+            roles,
             Kind::CharBpe {
                 split: split.into_option(),
                 unk_id: unk_id.into_option(),
@@ -159,11 +171,14 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
     ) -> anyhow::Result<SpecValue> {
         Ok(spec(
             vocab,
             specials,
+            roles,
             Kind::Unigram {
                 replacement,
                 prepend_always,
@@ -179,12 +194,15 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = "##".to_owned())] prefix: String,
         #[starlark(require = named, default = false)] lowercase: bool,
     ) -> anyhow::Result<SpecValue> {
         Ok(spec(
             vocab,
             specials,
+            roles,
             Kind::WordPiece {
                 prefix,
                 unk_id,
@@ -202,6 +220,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
     ) -> anyhow::Result<SpecValue> {
         let prepend = match prepend.as_str() {
@@ -216,6 +236,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         Ok(spec(
             vocab,
             specials,
+            roles,
             Kind::SentencePieceBpe {
                 replacement,
                 prepend,

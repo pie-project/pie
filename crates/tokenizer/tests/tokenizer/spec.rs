@@ -27,6 +27,7 @@ fn spec(kind: Kind, vocab: u32, specials: &[(&str, u32)]) -> TokenizerSpec {
             .iter()
             .map(|(token, id)| (token.to_string(), *id))
             .collect::<BTreeMap<_, _>>(),
+        roles: BTreeMap::new(),
     }
 }
 

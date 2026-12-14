@@ -8,7 +8,8 @@ load("//lib/norm.poem", "layernorm_no_scale", "standardize")
 
 TEMPLATE = template("chatml", thinking = True, generation_suffix = "<think>\n\n</think>\n\n", stop = ["<|im_end|>", "<|endoftext|>"])
 TEMPLATE_MISTRAL = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+# `pad`: the token BFL's reference pads a prompt with (Qwen3Embedder).
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]], roles = {"pad": "<|endoftext|>"})
 TOKENIZER_MISTRAL = tokenizer(markers = [["</s>", "<s>"]])
 
 SPECS = [
