@@ -131,7 +131,8 @@ pub fn compact(trace: &Trace) -> bool {
 
 /// The snapshot rows one lane lands in a fire (`Lane::rs_snapshots`):
 /// [`crate::kernels_metal::ssm::RS_SNAPSHOTS`] where every op that reads a
-/// state slot is a conv or gated-delta scan, whose prompt arms land them,
+/// state slot is a conv (Mamba-2's SiLU conv, or LFM2's plain short conv)
+/// or gated-delta scan, whose prompt arms land them,
 /// and where windowed attention keeps a ring, whose rows as of a snapshot
 /// the fire copies out before its fold (`Shell::window_snapshots`); else
 /// none, and a pass is cut at each. A load of windowed layers alone (Gemma,
@@ -139,8 +140,7 @@ pub fn compact(trace: &Trace) -> bool {
 /// to a page, then lands inside the prompt's fire rather than cutting off a
 /// tail of a few rows that reads every expert's weights again and attends
 /// the whole prompt a row at a time (30 to 40 ms on a 5k-token prompt). A
-/// load whose state some other op reads (LFM2's short conv, Mamba-2's scan)
-/// still cuts.
+/// load whose state some other op reads (Mamba-2's scan) still cuts.
 #[must_use]
 pub fn snapshots(trace: &Trace) -> u32 {
     use poem_ir::Operands;
@@ -165,6 +165,12 @@ pub fn snapshots(trace: &Trace) -> u32 {
             Operation::Ssm(
                 Ssm::CausalConv1d {
                     epilogue: poem_ir::ConvOut::Silu,
+                    ..
+                } | Ssm::CausalConv1d {
+                    epilogue: poem_ir::ConvOut::Residual,
+                    bias: None,
+                    coeff: None,
+                    dilation: 1,
                     ..
                 } | Ssm::GatedDelta { .. }
             )
