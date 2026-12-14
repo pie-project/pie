@@ -294,8 +294,8 @@ impl PoolShape {
         facts
     }
 
-    /// Registers the pool as a model of its own: its index and stores.
-    fn register(&self) -> (usize, Stores) {
+    /// Registers the pool on `engine` as a model of its own: its index and stores.
+    fn register(&self, engine: usize) -> (usize, Stores) {
         let facts = self.facts();
         let device = Arc::new(Mutex::new(
             crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
@@ -307,12 +307,13 @@ impl PoolShape {
                 self.total.div_ceil(self.segment),
             )));
         let tiers = crate::store::shared::Tiers::of(&facts).unwrap();
-        let engines = [crate::store::registry::EngineStores {
+        let mut engines = vec![crate::store::registry::EngineStores::default(); engine];
+        engines.push(crate::store::registry::EngineStores {
             pools: crate::store::chunks::StorePools::of(&facts).expect("shared facts"),
             max_context: self.most_pages() as usize * 16,
             shared: Some(device),
             tiers,
-        }];
+        });
         crate::store::registry::set_test_kv_seed(Some([7; 32]));
         let mut model = crate::store::registry::register_model_with_chunks(16, &engines);
         // Model 0's planner is the process-wide primary: never this one's.
@@ -320,7 +321,7 @@ impl PoolShape {
             model = crate::store::registry::register_model_with_chunks(16, &engines);
         }
         crate::store::registry::set_test_kv_seed(None);
-        (model, crate::store::registry::get(model, 0))
+        (model, crate::store::registry::get(model, engine))
     }
 }
 
@@ -3306,7 +3307,7 @@ fn run(workload: &Workload, keep: Option<&[usize]>) -> (Vec<Failure>, Coverage) 
 
 async fn drive(workload: &Workload, keep: Option<&[usize]>) -> (Vec<Failure>, Coverage) {
     let mut lane = TestLane::install(0);
-    let (model, stores) = workload.pool.register();
+    let (model, stores) = workload.pool.register(0);
     let bytes = Arc::new(Mutex::new(Bytes::default()));
     let engine = Arc::new(Mutex::new(SimEngine {
         programs: workload.pool.programs.clone(),
@@ -4094,6 +4095,8 @@ fn a_run_no_arrangement_opens_is_refused_by_name() {
 async fn a_first_ask_takes_room_the_walk_can_open() {
     use super::pool::PoolPort;
     use crate::governor::PoolTarget;
+
+    const ENGINE: usize = 1;
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let shape = PoolShape {
         total: 36,
@@ -4105,14 +4108,15 @@ async fn a_first_ask_takes_room_the_walk_can_open() {
         span_on_demand: false,
         act: vec![(256, 2)],
     };
-    let (model, stores) = shape.register();
+    let (model, stores) = shape.register(ENGINE);
     let shared = stores.shared.clone().expect("a shared pool");
-    let mut grow = crate::store::shared::SharedGrow::new(model, 0, shared).with_lane(|_| Ok(()));
+    let mut grow =
+        crate::store::shared::SharedGrow::new(model, ENGINE, shared).with_lane(|_| Ok(()));
     let _ = grow.retarget(3);
     grow.walk().await;
-    let port = Arc::new(RegistryPool::new(model, 0, false).with_shared_grow(grow.clone()));
+    let port = Arc::new(RegistryPool::new(model, ENGINE, false).with_shared_grow(grow.clone()));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
-    super::global::set_test_planner(model, 0, Some(planner.clone()));
+    super::global::set_test_planner(model, ENGINE, Some(planner.clone()));
     let (open, _) = port.device_stats();
     assert_eq!(port.commit_room(), 0, "nothing opens at the target");
     let ask = |pages: u32| {
@@ -4158,5 +4162,5 @@ async fn a_first_ask_takes_room_the_walk_can_open() {
     assert!(served.is_finished(), "the walk opens its room");
     assert!(matches!(served.await.unwrap(), Ok(Acquired::Granted(_))));
     assert_eq!(port.commit_room(), 0, "the target reached");
-    super::global::set_test_planner(model, 0, None);
+    super::global::set_test_planner(model, ENGINE, None);
 }
