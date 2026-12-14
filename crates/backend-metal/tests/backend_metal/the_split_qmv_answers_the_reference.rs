@@ -231,7 +231,9 @@ fn the_split_qmv_answers_the_reference() {
                             let err = (want - have).abs();
                             let allowed = BF16_ULP * want.abs().max(have.abs()) + ACCUM * c.mass[i];
                             checked += 1;
-                            if !(err <= allowed) && failures.len() < 16 {
+                            let outside_tolerance =
+                                err.partial_cmp(&allowed).is_none_or(|order| order.is_gt());
+                            if outside_tolerance && failures.len() < 16 {
                                 failures.push(format!(
                                     "b{bits} g{gs} n{n} k{k} {form:?} v{v} at {i}: want {want:.6} \
                                      got {have:.6}"

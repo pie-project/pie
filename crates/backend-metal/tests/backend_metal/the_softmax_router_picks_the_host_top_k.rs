@@ -131,14 +131,14 @@ fn the_softmax_router_picks_the_host_top_k() {
                             }
                             let got_id = ids[at];
                             let got_w = f64::from(weights[at]);
-                            if got_id != e as i32 || (got_w - want).abs() > 1e-4 * want.max(1e-3) {
-                                if failures.len() < 16 {
-                                    failures.push(format!(
-                                        "{entry} experts {experts} top {top_k} all {over_all} \
-                                         row {r} pick {j}: want {e} ({want:.6}) got {got_id} \
-                                         ({got_w:.6})"
-                                    ));
-                                }
+                            if (got_id != e as i32 || (got_w - want).abs() > 1e-4 * want.max(1e-3))
+                                && failures.len() < 16
+                            {
+                                failures.push(format!(
+                                    "{entry} experts {experts} top {top_k} all {over_all} \
+                                     row {r} pick {j}: want {e} ({want:.6}) got {got_id} \
+                                     ({got_w:.6})"
+                                ));
                             }
                         }
                     }
