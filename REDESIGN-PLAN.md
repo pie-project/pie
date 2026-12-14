@@ -155,3 +155,19 @@ Pre-existing failure on main, not caused by the redesign:
 - **Phase 3 equivalence gate unit.** The gate compares lane traces, not whole programs: an old
   deployment (drafter, parts) against the new program under the same switch selection, by
   lane trace hash. A normalized graph comparison is the fallback.
+- **W5 (chatml driver) decisions.**
+  - Special-token ids come from `special-tokens()` bytes through a guest helper until
+    Phase 4 adds `token-id`. Prompt text still goes through `encode`, so special-literal
+    injection stays exactly as compat has it until Phase 4's `encode-ordinary`.
+  - The driver is validated by `scripts/ci/driver-e2e.sh`, a temporary path until the
+    Phase 6 relay. It seeds `[runtime] inferlets_dir` with a system install named
+    `compat-openai` etc. pointing at `chatml.wasm`; system installs shadow builtins, so no
+    host change is needed.
+  - `inferlet::step`: `prefill`, a plain `Decode` state struct with `fire` (submit one) and
+    `take` (collect one token), plus one-round `step_mtp`/`step_dflash`/`verify_point_rows`.
+    The driver owns the run-ahead window loop.
+  - Model- and protocol-specific logic (ChatML rendering, `<think>`/`<tool_call>` parsing)
+    lives in the driver. Model-agnostic machinery (stop-string holdback, grammar-after-trigger,
+    samplers) is plain leaf code in `crates/inferlet`.
+  - Stages: A (OpenAI chat/completions basics), B (tool_choice and structured output),
+    C (logprobs), D (Anthropic/Gemini), E (MTP, images, continuation).
