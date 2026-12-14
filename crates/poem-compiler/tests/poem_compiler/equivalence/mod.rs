@@ -1014,8 +1014,9 @@ fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
     let mut out = Vec::new();
     for (name, shape, dtype) in tensors {
         let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
-        let routed = name.contains(".mlp.experts.") || name.contains(".mlp.shared_expert.");
-        if (routed || name == "lm_head.weight") && NVFP4.iter().any(|t| name.ends_with(t)) {
+        // The trunk's MLPs, routed or dense, and the head.
+        let mlp = name.starts_with("model.language_model.layers.") && name.contains(".mlp.");
+        if (mlp || name == "lm_head.weight") && NVFP4.iter().any(|t| name.ends_with(t)) {
             let (rows, cols) = (shape[0], shape[1]);
             out.push((name, vec![rows, cols / 2], "U8"));
             out.push((

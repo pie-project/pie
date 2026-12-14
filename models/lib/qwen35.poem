@@ -1036,10 +1036,6 @@ def qwen35(c, layers = None):
             draft_depth(1)
         output("logits", logits)
 
-    # Drafting by itself (where the model ends in an attention, its draft
-    # layer's rows alone) is a drafter too, first: what a deployment naming
-    # no drafter serves.
-    drafters = (["self"] if ends_in_attn else []) + drafters
     parts = {}
     media = {}
     if ends_in_attn:
@@ -1054,6 +1050,11 @@ def qwen35(c, layers = None):
     for v in variants:
         drafters.append(v.name)
         parts[v.name] = "dflash"
+    # Drafting by itself (where the model ends in an attention, its draft
+    # layer's rows alone) is a drafter too, last: a checkpoint shipping a
+    # trained head serves it, one shipping none drafts by itself.
+    if ends_in_attn:
+        drafters.append("self")
     # Imported to `target`, as the older package lays the family out: under
     # FP8 the table, the head, the router and the recurrences' beta and alpha
     # stay at the compute dtype; under 4-bit codes, the router 8-bit; the
@@ -1081,4 +1082,9 @@ def qwen35(c, layers = None):
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
         precisions = precisions,
+        # How a product computes over what a release stores: over block FP8,
+        # e4m3 activations in 1x128 blocks (W8A8, as vLLM serves Qwen's FP8
+        # releases). Not NVFP4: its W4A4 quantizes the routed experts' alone,
+        # the shared expert's NVFP4 reading bf16, which a dtype cannot tell.
+        acts = [dtype.e4m3tile128a8],
     )

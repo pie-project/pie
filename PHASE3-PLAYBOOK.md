@@ -68,9 +68,11 @@ Keep param names (state paths) **identical** to the old package. Lanes, canonica
    MTP/EAGLE/DFlash heads, MLM or ColBERT heads) form a part. Declare it:
    `model(…, parts = {"vision": "tower", …})`, mapping part name to state field. Read its
    weights only through `read_*(…, part = "vision")`. An undeclared part is an open error.
-2. **Drafters are an exclusive group**, in the old default order:
-   `exclusive = [["self", "mtp", "eagle", "dflash"]]`. With no `drafter=` knob, the first live
-   member wins. List only members the size has; skip `exclusive` when there is one member.
+2. **Drafters are an exclusive group**, weighted heads first and `self` last:
+   `exclusive = [["mtp", "eagle", "dflash", "self"]]`. There is no `drafter=` knob: the first
+   live member wins, so a checkpoint shipping a trained head serves it, and one shipping none
+   falls back to `self` (a guest that wants no drafting does not draft). List only members the
+   size has; skip `exclusive` when there is one member.
 3. **`self` (self-drafting)** is a weightless part mapping to the draft KV state field. Declare
    it only when the old package keeps `draft_kv` (dense trunk ending in attention). Weightless
    parts are always live unless a knob cuts them.

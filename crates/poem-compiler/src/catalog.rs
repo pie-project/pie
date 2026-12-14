@@ -81,7 +81,18 @@ impl Deployment {
             .filter(|p| !weightless.contains(*p))
             .cloned()
             .partition(|p| drafters.contains(p));
-        let mut stored: Vec<poem::Precision> = precisions.values().copied().collect();
+        // Its weights named with their activations' quantization, as the
+        // model computes over what it stores (`model(..., acts = ...)`):
+        // the program applies it, given no `act` knob.
+        let act = program.stored_acts(&precisions).map_err(|e| said(&e))?;
+        let groups = program.groups();
+        let mut stored: Vec<poem::Precision> = precisions
+            .iter()
+            .map(|(name, p)| poem::Precision {
+                act: groups.get(name).and_then(|g| act.get(g).copied()),
+                ..*p
+            })
+            .collect();
         stored.sort_by_key(|p| format!("{p:?}"));
         stored.dedup();
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);

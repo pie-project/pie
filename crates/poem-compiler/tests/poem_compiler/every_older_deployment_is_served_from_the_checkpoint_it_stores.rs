@@ -8,10 +8,12 @@
 //! does, traces as it does, reads the checkpoint as its contract does and
 //! stamps its artifact by its entry and digest, not the package's.
 //!
-//! What a checkpoint does not state, a program served as stored cannot be
-//! deployed otherwise: activations quantized beyond what the weights carry
-//! (`a4`, `a8`) are the older package's knob, not the checkpoint's; and no
-//! release stores 8-bit affine codes.
+//! A program served as stored computes over what its checkpoint stores as
+//! its model states (`model(..., acts = ...)`): Qwen's block FP8 against
+//! e4m3 activations in 1x128 blocks (`a8`). What neither states it cannot
+//! be deployed otherwise: NVFP4 activations for the routed experts alone
+//! (`nvfp4a4`, its shared expert's NVFP4 reading bf16) are the older
+//! package's knob; and no release stores 8-bit affine codes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -258,11 +260,13 @@ fn layout_of(d: &Deployment, next: bool) -> Option<Layout> {
     })
 }
 
-/// Whether `d`'s precisions quantize activations: a knob of the older
-/// package, which no checkpoint states.
-fn quantizes_activations(d: &Deployment) -> bool {
-    d.deploy.weights.iter().any(|p| p.act.is_some())
-}
+/// The older deployments quantizing activations as no model states of
+/// what it stores: the routed experts' NVFP4 against NVFP4, the shared
+/// expert's against bf16.
+const KNOBBED: [&str; 2] = [
+    "qwen36-35b-a3b-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+    "qwen36-35b-a3b-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+];
 
 /// What `d` and the program `entry` served from the checkpoint storing `d`
 /// differ in, if they do.
@@ -294,7 +298,8 @@ fn served(d: &Deployment, entry: &str) -> Result<Deployment, String> {
         program,
         stem,
         &src,
-        d.deploy.drafter.as_deref(),
+        // No drafter asked for: the head the checkpoint ships, else itself.
+        None,
         Some(d.deploy.kv),
         1,
         1,
@@ -383,19 +388,15 @@ const IMPORTED: [&str; 10] = [
 #[ignore = "builds and reads each of the 99 deployments' release-size checkpoints"]
 fn every_release_size_deployment_is_served_from_the_checkpoint_it_stores() {
     let moved: BTreeMap<&str, &str> = MOVED.into_iter().collect();
-    let imported: BTreeSet<&str> = IMPORTED.into_iter().collect();
+    let imported: BTreeSet<&str> = IMPORTED.into_iter().chain(KNOBBED).collect();
     let mut stamps: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
-    let (mut alike, mut knobbed, mut unstored) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut alike, mut unstored) = (Vec::new(), Vec::new());
     let mut differ = Vec::new();
     for d in repository()
         .deployments()
         .filter(|d| d.origin_name() == "qwen35")
     {
         let entry = moved[d.model.id.as_str()];
-        if quantizes_activations(d) {
-            knobbed.push(d.name.clone());
-            continue;
-        }
         if layout_of(d, entry.starts_with("qwen3_next")).is_none() {
             unstored.push(d.name.clone());
             continue;
@@ -425,13 +426,12 @@ fn every_release_size_deployment_is_served_from_the_checkpoint_it_stores() {
     }
     let digests: BTreeSet<&String> = stamps.values().flatten().map(|(_, d)| d).collect();
     assert_eq!(digests.len(), stamps.len());
-    // Of the 99: activations quantized by the package's knob (`a4`, `a8`)
-    // and 8-bit codes no release stores, beside those an import makes.
-    eprintln!("activations quantized by a knob: {knobbed:?}");
-    eprintln!("stored by no release: {unstored:?}");
+    // Of the 99: 8-bit codes no release stores, beside those an import
+    // makes and those the package's knob quantizes.
+    assert_eq!(unstored, ["qwen35-d0.8b-vision-u8g64-kv-bf16"]);
     assert_eq!(
-        (alike.len(), knobbed.len(), unstored.len(), IMPORTED.len()),
-        (72, 16, 1, 10),
+        (alike.len(), unstored.len(), IMPORTED.len(), KNOBBED.len()),
+        (86, 1, 10, 2),
         "alike {alike:?}"
     );
 }

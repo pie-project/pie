@@ -106,3 +106,80 @@ fn a_program_whose_checkpoint_holds_a_part_partly_is_refused() {
         .is_err()
     );
 }
+
+/// The 0.8B of `c` served as stored, against the older deployment `older`.
+fn served_as(c: &crate::equivalence::Qwen35, older: &str, tag: &str) -> Deployment {
+    let dir = Scratch::new(tag);
+    let src = qwen35_hf(dir.path(), c);
+    let served = Deployment::of_program(
+        program("qwen35_d0p8b.poem"),
+        "default",
+        &src,
+        None,
+        None,
+        1,
+        1,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let older = poem_compiler::catalog::deployment(older).expect("an older deployment");
+    let (was, is) = (
+        older.recorded(Platform::Cuda).unwrap(),
+        served.recorded(Platform::Cuda).unwrap(),
+    );
+    poem::star::same_lanes(&was, &is).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(poem_ir::canon::difference(&was, &is), None);
+    let (was, is) = (
+        older.contract(&src, Platform::Cuda).unwrap(),
+        served.contract(&src, Platform::Cuda).unwrap(),
+    );
+    assert_eq!(contract_difference(&was, &is), None);
+    served
+}
+
+#[test]
+fn a_checkpoint_shipping_a_trained_head_drafts_by_it_and_one_shipping_none_by_itself() {
+    use crate::a_program_serves_what_its_older_deployment_does::QWEN35_D0P8B;
+    // The 0.8B release, its MTP head held: served by default as `-mtp`.
+    let release = crate::equivalence::Qwen35 {
+        mtp: true,
+        ..QWEN35_D0P8B
+    };
+    let with_head = served_as(
+        &release,
+        "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
+        "served-head",
+    );
+    assert_eq!(with_head.deploy.drafter.as_deref(), Some("mtp"));
+    // Without a head: it drafts by itself, as the deployment naming none.
+    let by_itself = served_as(
+        &QWEN35_D0P8B,
+        "qwen35-d0.8b-vision-bf16-kv-bf16",
+        "served-self",
+    );
+    assert_eq!(by_itself.deploy.drafter, None);
+    let parts = by_itself.program().unwrap().knobs.parts.clone().unwrap();
+    assert!(parts.contains("self"), "{parts:?}");
+}
+
+/// Where the end-to-end suite's sources are at hand: the released 0.8B,
+/// which ships its MTP head, served by default by it.
+#[test]
+#[ignore = "reads the released checkpoint from the end-to-end suite's sources"]
+fn the_released_0p8b_serves_its_mtp_head_by_default() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let release = std::path::Path::new(&home).join(".cache/pie-e2e/sources/Qwen--Qwen3.5-0.8B");
+    let src = ztensor_compat::index(release.join("model.safetensors-00001-of-00001.safetensors"))
+        .unwrap();
+    let served = Deployment::of_program(
+        program("qwen35_d0p8b.poem"),
+        "default",
+        &src,
+        None,
+        None,
+        1,
+        1,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(served.deploy.drafter.as_deref(), Some("mtp"));
+    assert_eq!(served.deploy.parts, ["vision"]);
+}
