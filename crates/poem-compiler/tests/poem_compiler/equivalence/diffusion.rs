@@ -230,12 +230,217 @@ pub fn by_rules<'r>(
     }
 }
 
+/// A Qwen3 text encoder's weights under `te.`, as a Qwen3-VL release's
+/// `text_encoder/` stores them (`te.model.language_model.`).
+pub const QWEN3_TE: &[(&str, &str)] = &[
+    ("te.embed", "te.model.language_model.embed_tokens.weight"),
+    ("te.norm.w", "te.model.language_model.norm.weight"),
+    (
+        "te.layers.{}.attn_norm.w",
+        "te.model.language_model.layers.{}.input_layernorm.weight",
+    ),
+    (
+        "te.layers.{}.q",
+        "te.model.language_model.layers.{}.self_attn.q_proj.weight",
+    ),
+    (
+        "te.layers.{}.k",
+        "te.model.language_model.layers.{}.self_attn.k_proj.weight",
+    ),
+    (
+        "te.layers.{}.v",
+        "te.model.language_model.layers.{}.self_attn.v_proj.weight",
+    ),
+    (
+        "te.layers.{}.o",
+        "te.model.language_model.layers.{}.self_attn.o_proj.weight",
+    ),
+    (
+        "te.layers.{}.q_norm.w",
+        "te.model.language_model.layers.{}.self_attn.q_norm.weight",
+    ),
+    (
+        "te.layers.{}.k_norm.w",
+        "te.model.language_model.layers.{}.self_attn.k_norm.weight",
+    ),
+    (
+        "te.layers.{}.mlp_norm.w",
+        "te.model.language_model.layers.{}.post_attention_layernorm.weight",
+    ),
+    (
+        "te.layers.{}.mlp.gate",
+        "te.model.language_model.layers.{}.mlp.gate_proj.weight",
+    ),
+    (
+        "te.layers.{}.mlp.up",
+        "te.model.language_model.layers.{}.mlp.up_proj.weight",
+    ),
+    (
+        "te.layers.{}.mlp.down",
+        "te.model.language_model.layers.{}.mlp.down_proj.weight",
+    ),
+];
+
+/// A resnet's and a mid block's weights of a Wan-style VAE (`gamma` norms),
+/// each pattern's stem `{a}` and the release's `{b}`.
+fn wan_vae_blocks(rules: &mut Vec<(String, String)>, a: &str, b: &str, mid: bool) {
+    if mid {
+        resnet_rules(
+            rules,
+            &format!("{a}.res0"),
+            &format!("{b}.resnets.0"),
+            "norm1.gamma",
+            "norm2.gamma",
+        );
+        resnet_rules(
+            rules,
+            &format!("{a}.res1"),
+            &format!("{b}.resnets.1"),
+            "norm1.gamma",
+            "norm2.gamma",
+        );
+        rules.push((
+            format!("{a}.norm.w"),
+            format!("{b}.attentions.0.norm.gamma"),
+        ));
+        for leg in ["to_qkv", "proj"] {
+            rules.push((
+                format!("{a}.{leg}.w"),
+                format!("{b}.attentions.0.{leg}.weight"),
+            ));
+            rules.push((
+                format!("{a}.{leg}.bias"),
+                format!("{b}.attentions.0.{leg}.bias"),
+            ));
+        }
+    } else {
+        resnet_rules(rules, a, b, "norm1.gamma", "norm2.gamma");
+    }
+}
+
+fn resnet_rules(rules: &mut Vec<(String, String)>, a: &str, b: &str, n1: &str, n2: &str) {
+    rules.push((format!("{a}.norm1.w"), format!("{b}.{n1}")));
+    rules.push((format!("{a}.norm2.w"), format!("{b}.{n2}")));
+    for (leg, name) in [
+        ("conv1", "conv1"),
+        ("conv2", "conv2"),
+        ("shortcut", "conv_shortcut"),
+    ] {
+        rules.push((format!("{a}.{leg}.w"), format!("{b}.{name}.weight")));
+        rules.push((format!("{a}.{leg}.bias"), format!("{b}.{name}.bias")));
+    }
+}
+
 /// Owned rules as the borrowed pairs [`by_rules`] reads.
 pub fn borrowed(rules: &[(String, String)]) -> Vec<(&str, &str)> {
     rules
         .iter()
         .map(|(a, b)| (a.as_str(), b.as_str()))
         .collect()
+}
+
+/// A Qwen-Image 2.1 diffusers pipeline (`dit.`, `te.`, `vae.`) of the
+/// deployment `deployment`'s widths.
+pub fn qwen_image_release(deployment: &str) -> Tensors {
+    let mut rules: Vec<(String, String)> = [
+        ("dit.img_in", "dit.img_in.weight"),
+        ("dit.txt_norm.w", "dit.txt_in.text_norm.weight"),
+        ("dit.txt_in_1", "dit.txt_in.in_layer.weight"),
+        ("dit.txt_in_2", "dit.txt_in.out_layer.weight"),
+        (
+            "dit.t_embed.linear_1",
+            "dit.time_text_embed.timestep_embedder.linear_1.weight",
+        ),
+        (
+            "dit.t_embed.linear_2",
+            "dit.time_text_embed.timestep_embedder.linear_2.weight",
+        ),
+        ("dit.modulation", "dit.modulation.1.weight"),
+        (
+            "dit.blocks.{}.q",
+            "dit.transformer_blocks.{}.attn.to_q.weight",
+        ),
+        (
+            "dit.blocks.{}.k",
+            "dit.transformer_blocks.{}.attn.to_k.weight",
+        ),
+        (
+            "dit.blocks.{}.v",
+            "dit.transformer_blocks.{}.attn.to_v.weight",
+        ),
+        (
+            "dit.blocks.{}.q_norm.w",
+            "dit.transformer_blocks.{}.attn.norm_q.weight",
+        ),
+        (
+            "dit.blocks.{}.k_norm.w",
+            "dit.transformer_blocks.{}.attn.norm_k.weight",
+        ),
+        (
+            "dit.blocks.{}.out",
+            "dit.transformer_blocks.{}.attn.to_out.0.weight",
+        ),
+        (
+            "dit.blocks.{}.mlp_gate",
+            "dit.transformer_blocks.{}.img_mlp.gate_layer.weight",
+        ),
+        (
+            "dit.blocks.{}.mlp_up",
+            "dit.transformer_blocks.{}.img_mlp.proj.weight",
+        ),
+        (
+            "dit.blocks.{}.mlp_out",
+            "dit.transformer_blocks.{}.img_mlp.out.weight",
+        ),
+        ("dit.norm_out", "dit.norm_out.linear.weight"),
+        ("dit.proj_out", "dit.proj_out.weight"),
+        ("vae.dec_in.w", "vae.decoder.conv_in.weight"),
+        ("vae.dec_in.bias", "vae.decoder.conv_in.bias"),
+        ("vae.dec_norm.w", "vae.decoder.norm_out.gamma"),
+        ("vae.dec_out.w", "vae.decoder.conv_out.weight"),
+        ("vae.dec_out.bias", "vae.decoder.conv_out.bias"),
+        (
+            "vae.dec_up_conv.{}.w",
+            "vae.decoder.up_blocks.{}.upsampler.resample.1.weight",
+        ),
+        (
+            "vae.dec_up_conv.{}.bias",
+            "vae.decoder.up_blocks.{}.upsampler.resample.1.bias",
+        ),
+        ("vae.enc_in.w", "vae.encoder.conv_in.weight"),
+        ("vae.enc_in.bias", "vae.encoder.conv_in.bias"),
+        ("vae.enc_norm.w", "vae.encoder.norm_out.gamma"),
+        ("vae.enc_out.w", "vae.encoder.conv_out.weight"),
+        ("vae.enc_out.bias", "vae.encoder.conv_out.bias"),
+        (
+            "vae.enc_dn_conv.{}.w",
+            "vae.encoder.down_blocks.{}.downsampler.resample.1.weight",
+        ),
+        (
+            "vae.enc_dn_conv.{}.bias",
+            "vae.encoder.down_blocks.{}.downsampler.resample.1.bias",
+        ),
+    ]
+    .iter()
+    .chain(QWEN3_TE)
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    wan_vae_blocks(&mut rules, "vae.dec_mid", "vae.decoder.mid_block", true);
+    wan_vae_blocks(&mut rules, "vae.enc_mid", "vae.encoder.mid_block", true);
+    wan_vae_blocks(
+        &mut rules,
+        "vae.dec_up_res.{}.{}",
+        "vae.decoder.up_blocks.{}.resnets.{}",
+        false,
+    );
+    wan_vae_blocks(
+        &mut rules,
+        "vae.enc_dn_res.{}.{}",
+        "vae.encoder.down_blocks.{}.resnets.{}",
+        false,
+    );
+    let rules = borrowed(&rules);
+    release(&params_of(deployment), kernels(by_rules(&rules), 2))
 }
 
 /// The release's name of the weight at `path` by `stems`, rules on a

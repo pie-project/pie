@@ -1,0 +1,35 @@
+# Qwen-Image 2.1: a 32-layer single-stream image DiT, a Qwen3-VL 8B text
+# encoder and the AutoencoderKLQwenImage21 VAE.
+
+load("./lib/qwen_image.poem", "qwen_image")
+
+QWEN_IMAGE_2P1 = struct(
+    layers = 36,
+    vocab = 151936,
+    dim = 4096,
+    heads = 32,
+    head_dim = 128,
+    inter = 12288,
+    in_ch = 64,
+    context_in = 4096,
+    dit_layers = 32,
+    rope_dims = [16, 56, 56, 0],
+    rope_theta = 10000.0,
+    eps = 1e-6,
+    te_hidden = 4096,
+    te_vocab = 151936,
+    te_q_heads = 32,
+    te_kv_heads = 8,
+    te_head_dim = 128,
+    te_inter = 12288,
+    te_theta = 5000000.0,
+    te_eps = 1e-6,
+    te_layers = 36,
+    vae_dec_blocks = [1152, 1152, 576, 288, 144],
+    vae_enc_blocks = [96, 192, 384, 768, 768],
+    vae_dec_resnets = 3,
+    vae_enc_resnets = 2,
+    vae_img_ch = 4,
+)
+
+MODEL = qwen_image(QWEN_IMAGE_2P1)

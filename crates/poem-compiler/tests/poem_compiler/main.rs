@@ -117,3 +117,4 @@ mod the_kandinsky_sr_family_serves_every_older_deployment;
 mod the_sd35_family_serves_every_older_deployment;
 mod the_sd15_family_serves_every_older_deployment;
 mod the_sdxl_family_serves_every_older_deployment;
+mod the_qwen_image_family_serves_every_older_deployment;

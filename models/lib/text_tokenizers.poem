@@ -1,0 +1,59 @@
+# The tokenizers of the diffusion families' text encoders, as their releases
+# ship them (`tokenizer.json`): each the vocabulary it spells, the added
+# tokens a driver frames a prompt with pinned at their ids, and the
+# normalization its file must state. CLIP's are not here: its pipelines ship
+# `vocab.json` and `merges.txt`, no `tokenizer.json`, which no tokenizer
+# source reads yet.
+
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+# Qwen 3's and Qwen3-VL's (Z-Image's, FLUX.3's, Qwen-Image's, Krea-2's and
+# P-Image's encoders): byte-level BPE, its 151643 merges' vocabulary then
+# 26 added tokens.
+QWEN3_TEXT_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|vision_start|>": 151652,
+        "<|vision_end|>": 151653,
+        "<|image_pad|>": 151655,
+    },
+    roles = {"pad": "<|endoftext|>"},
+)
+
+# Llama 3's (HunyuanVideo's LLaVA-Llama-3 8B encoder): byte-level BPE, its
+# 128000 merges' vocabulary, Llama 3's 256 reserved tokens, then LLaVA's
+# `<unk>`, `<image>` and `<pad>`.
+LLAMA3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 128259,
+    specials = {
+        "<|begin_of_text|>": 128000,
+        "<|end_of_text|>": 128001,
+        "<|start_header_id|>": 128006,
+        "<|end_header_id|>": 128007,
+        "<|eot_id|>": 128009,
+        "<pad>": 128258,
+    },
+    roles = {"pad": "<pad>"},
+)
+
+# Gemma 3's (LTX-2's encoder): SentencePiece-style BPE, spaces as `▁`, bytes
+# it cannot spell as `<0xNN>` pieces, its 262144 pieces then the image soft
+# token.
+GEMMA3_TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 262145,
+    prepend = "none",
+    unk_id = 3,
+    specials = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<start_of_turn>": 105,
+        "<end_of_turn>": 106,
+    },
+    roles = {"pad": "<pad>"},
+)
