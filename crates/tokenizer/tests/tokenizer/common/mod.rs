@@ -41,7 +41,7 @@ pub enum MergeFormat {
     Tuple,
 }
 
-fn mapped(bytes: &[u8]) -> String {
+pub fn mapped(bytes: &[u8]) -> String {
     let alphabet = bytes_to_unicode();
     bytes.iter().map(|byte| alphabet[*byte as usize]).collect()
 }

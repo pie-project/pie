@@ -119,6 +119,48 @@ pub enum Source<'a> {
     Gguf(gguf::Tables<'a>),
 }
 
+/// The candidate that names a GGUF checkpoint's own tokenizer tables: the
+/// `tokenizer.ggml.*` metadata keys of the checkpoint file, not a file beside
+/// it.
+pub const GGUF_METADATA: &str = "gguf:tokenizer.ggml";
+
+/// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
+/// order: the first that exists is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Candidate<'a> {
+    /// A file, relative to the checkpoint's directory (`tokenizer.json`,
+    /// `tiktoken.model`, `tokenizer_2/tokenizer.json`).
+    File(&'a str),
+    /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
+    /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
+    GgufMetadata,
+}
+
+impl<'a> Candidate<'a> {
+    /// The candidate `text` spells. A `gguf:` prefix names GGUF metadata and
+    /// takes exactly [`GGUF_METADATA`]; anything else is a relative path.
+    pub fn parse(text: &'a str) -> Result<Self> {
+        if text == GGUF_METADATA {
+            return Ok(Self::GgufMetadata);
+        }
+        ensure!(
+            !text.starts_with("gguf:"),
+            "the tokenizer candidate {text:?} names GGUF metadata other than \
+             {GGUF_METADATA:?}, the only GGUF tables a tokenizer is read from"
+        );
+        ensure!(!text.is_empty(), "a tokenizer candidate names no file");
+        let path = Path::new(text);
+        ensure!(
+            path.is_relative()
+                && !path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "the tokenizer candidate {text:?} is not a path inside the checkpoint's directory"
+        );
+        Ok(Self::File(text))
+    }
+}
+
 impl Kind {
     fn name(&self) -> &'static str {
         match self {

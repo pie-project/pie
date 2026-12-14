@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use tokenizer::loader::gguf::Tables;
-use tokenizer::{Kind, Prepend, Source, Tokenizer, TokenizerSpec};
+use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Tokenizer, TokenizerSpec};
 
-use crate::common::{MergeFormat, byte_level_json, gemma_json, unigram_json};
+use crate::common::{MergeFormat, TEXTS, byte_level_json, gemma_json, mapped, unigram_json};
 
 const SPLIT: &str = r"\p{N}{1,3}| ?\p{L}+|\s+";
 
@@ -185,6 +185,254 @@ fn a_gguf_reads_with_the_specs_split() {
         Source::Gguf(tables),
     ));
     assert!(why.contains("split regex"), "{why}");
+}
+
+/// A byte-level vocabulary as both sources spell it: its merges (as byte
+/// strings), its added tokens (content, special), and the unused padding a
+/// GGUF appends past them.
+struct Vocabulary {
+    merges: Vec<(Vec<u8>, Vec<u8>)>,
+    added: Vec<(&'static str, bool)>,
+    padding: usize,
+}
+
+const ADDED_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+impl Vocabulary {
+    fn new() -> Self {
+        let mut merges = Vec::new();
+        // Each word, merged left to right from its bytes.
+        for word in [
+            "he",
+            "hello",
+            " world",
+            " the",
+            "the",
+            " quick",
+            "12",
+            "123",
+            " fn",
+            " main",
+            "  ",
+            "\n\n",
+            "caf\u{e9}",
+            "\u{4f60}\u{597d}",
+            "\u{65e5}\u{672c}",
+            " \u{43c}\u{438}\u{440}",
+            "ing",
+            " is",
+        ] {
+            let bytes = word.as_bytes();
+            for end in 2..=bytes.len() {
+                let pair = (bytes[..end - 1].to_vec(), bytes[end - 1..end].to_vec());
+                if !merges.contains(&pair) {
+                    merges.push(pair);
+                }
+            }
+        }
+        Self {
+            merges,
+            added: vec![
+                ("<|im_start|>", true),
+                ("<|im_end|>", true),
+                ("<tool_call>", false),
+            ],
+            padding: 3,
+        }
+    }
+
+    /// Every base token, by id: the 256 bytes, then each merge's product.
+    fn base(&self) -> Vec<String> {
+        (0u8..=255)
+            .map(|byte| mapped(&[byte]))
+            .chain(
+                self.merges
+                    .iter()
+                    .map(|(left, right)| mapped(&[left.as_slice(), right].concat())),
+            )
+            .collect()
+    }
+
+    fn merge_strings(&self) -> Vec<String> {
+        self.merges
+            .iter()
+            .map(|(left, right)| format!("{} {}", mapped(left), mapped(right)))
+            .collect()
+    }
+
+    fn json(&self) -> Value {
+        let base = self.base();
+        let vocab: serde_json::Map<String, Value> = base
+            .iter()
+            .enumerate()
+            .map(|(id, token)| (token.clone(), json!(id)))
+            .collect();
+        let added: Vec<Value> = self
+            .added
+            .iter()
+            .enumerate()
+            .map(|(i, (content, special))| {
+                json!({
+                    "id": base.len() + i, "content": content, "single_word": false,
+                    "lstrip": false, "rstrip": false, "normalized": false, "special": special
+                })
+            })
+            .collect();
+        json!({
+            "version": "1.0",
+            "added_tokens": added,
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": ADDED_SPLIT}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+            ]},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false},
+            "model": {
+                "type": "BPE", "dropout": null, "unk_token": null,
+                "continuing_subword_prefix": "", "end_of_word_suffix": "",
+                "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                "vocab": vocab, "merges": self.merge_strings()
+            }
+        })
+    }
+
+    /// `tokenizer.ggml.tokens` and `tokenizer.ggml.token_type`.
+    fn gguf(&self) -> (Vec<String>, Vec<i64>) {
+        let mut tokens = self.base();
+        let mut types = vec![1i64; tokens.len()];
+        for (content, special) in &self.added {
+            tokens.push(content.to_string());
+            types.push(if *special { 3 } else { 4 });
+        }
+        for pad in 0..self.padding {
+            tokens.push(format!("[PAD{}]", tokens.len() + pad));
+            types.push(5);
+        }
+        (tokens, types)
+    }
+
+    fn spec(&self) -> TokenizerSpec {
+        let vocab = (256 + self.merges.len() + self.added.len()) as u32;
+        TokenizerSpec {
+            kind: Kind::ByteBpe {
+                split: Some(ADDED_SPLIT.into()),
+                prefer_whole_token: false,
+                nfc: true,
+                collapse_whitespace: false,
+                lowercase: false,
+                end_of_word: None,
+            },
+            vocab,
+            specials: BTreeMap::from([
+                ("<|im_start|>".to_string(), vocab - 3),
+                ("<|im_end|>".to_string(), vocab - 2),
+            ]),
+        }
+    }
+}
+
+#[test]
+fn a_gguf_encodes_and_decodes_as_its_tokenizer_json_does() {
+    let vocabulary = Vocabulary::new();
+    let spec = vocabulary.spec();
+    let from_json = read(&spec, &vocabulary.json()).unwrap();
+    let (tokens, token_types) = vocabulary.gguf();
+    let merges = vocabulary.merge_strings();
+    let tables = Tables {
+        model: "gpt2",
+        // Names nothing this reads: the split is the spec's.
+        pre: Some("a-pre-tokenizer-name"),
+        tokens: &tokens,
+        token_types: &token_types,
+        merges: &merges,
+    };
+    let from_gguf = Tokenizer::from_spec(&spec, Source::Gguf(tables)).unwrap();
+    assert_eq!(from_gguf.vocab_size(), from_json.vocab_size());
+    assert_eq!(from_gguf.split_regex(), from_json.split_regex());
+
+    let mut texts: Vec<String> = TEXTS.iter().map(|t| t.to_string()).collect();
+    texts.extend(
+        [
+            "hello world, the quick 123 fn main",
+            "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n",
+            "<tool_call>{\"name\": \"f\"}</tool_call>",
+            "cafe\u{301} \u{4f60}\u{597d} \u{65e5}\u{672c} \u{43c}\u{438}\u{440}",
+            "    indented\n\n\n    code  \t",
+            "<|im_end|><|im_end|>the<|im_start",
+        ]
+        .map(str::to_string),
+    );
+    for text in &texts {
+        let ids = from_json.encode(text);
+        assert_eq!(from_gguf.encode(text), ids, "{text:?}");
+        for specials in [Specials::Keep, Specials::Skip] {
+            assert_eq!(
+                from_gguf.decode(&ids, specials),
+                from_json.decode(&ids, specials),
+                "{text:?} {specials:?}"
+            );
+        }
+    }
+    // The fixture exercises merges and added tokens, not only bytes.
+    let ids = from_gguf.encode("<|im_start|>hello world<tool_call>");
+    assert_eq!(ids.len(), 4, "{ids:?}");
+}
+
+#[test]
+fn a_gguf_of_another_tokenizer_model_is_refused() {
+    let vocabulary = Vocabulary::new();
+    let (tokens, token_types) = vocabulary.gguf();
+    let merges = vocabulary.merge_strings();
+    for model in ["llama", "t5", "bert", ""] {
+        let why = refusal(Tokenizer::from_spec(
+            &vocabulary.spec(),
+            Source::Gguf(Tables {
+                model,
+                pre: None,
+                tokens: &tokens,
+                token_types: &token_types,
+                merges: &merges,
+            }),
+        ));
+        assert!(why.contains("byte-level BPE (`gpt2`)"), "{model}: {why}");
+    }
+    // Unused tokens are padding: one in the middle is refused.
+    let mut holed = token_types.clone();
+    holed[10] = 5;
+    let why = refusal(Tokenizer::from_spec(
+        &vocabulary.spec(),
+        Source::Gguf(Tables {
+            model: "gpt2",
+            pre: None,
+            tokens: &tokens,
+            token_types: &holed,
+            merges: &merges,
+        }),
+    ));
+    assert!(why.contains("follows an unused token"), "{why}");
+}
+
+#[test]
+fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
+    assert_eq!(
+        Candidate::parse("gguf:tokenizer.ggml").unwrap(),
+        Candidate::GgufMetadata
+    );
+    assert_eq!(
+        Candidate::parse("tokenizer_2/tokenizer.json").unwrap(),
+        Candidate::File("tokenizer_2/tokenizer.json")
+    );
+    for (text, why) in [
+        ("gguf:tokenizer", "other than"),
+        ("gguf:", "other than"),
+        ("", "no file"),
+        ("/etc/tokenizer.json", "inside"),
+        ("../tokenizer.json", "inside"),
+    ] {
+        let err = refusal(Candidate::parse(text));
+        assert!(err.contains(why), "{text:?}: {err}");
+    }
 }
 
 #[test]
