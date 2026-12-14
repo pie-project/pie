@@ -1153,6 +1153,13 @@ mod tests {
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
                         call.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
                     }
+                    "gather.segment_pool" => {
+                        // 4 lanes' rows (csr `[lanes + 1]`) pooled to one f32 row a lane, by mean.
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "csr", Dtype::I32, 5, 1);
+                        set_slot(&mut call, "y", Dtype::F32, 4, 128);
+                        call.attrs.insert("pooling".into(), BoundAttr::U32(2));
+                    }
                     "gather.unpack_rows" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
                         set_slot(&mut call, "perm", Dtype::I32, 16, 1);

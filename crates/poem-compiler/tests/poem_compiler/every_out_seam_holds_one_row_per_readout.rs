@@ -5,7 +5,9 @@ use poem::{Dim, Platform, Ty};
 /// the fire's readouts, not its tokens. A tokens-shaped `out` therefore hands
 /// a prefill's `Readout::Last` row 0 of the plane, the prompt's first
 /// position. Every head reads its `readout_rows` before the `lm_head`, so the
-/// seam carries exactly one row per readout.
+/// seam carries exactly one row per readout, or pools each lane to one row
+/// first (a reranker's last token: `gather.segment_pool`), so it carries one
+/// row a lane, which the engine binds at the lane's index.
 #[test]
 fn every_out_seam_holds_one_row_per_readout() {
     every_out_seam_holds_one_row_per_readout_over(poem_compiler::catalog::sample());
@@ -33,12 +35,12 @@ fn every_out_seam_holds_one_row_per_readout_over(
                     Ty::Tensor { shape, .. } => shape.first().copied(),
                     Ty::Struct(_) => None,
                 };
-                if rows != Some(Dim::Readouts) {
+                if !matches!(rows, Some(Dim::Readouts | Dim::Lanes)) {
                     faults.push(format!(
                         "`{}` lands its `out` seam over {rows:?} rows: the engine reads \
                          that plane by readout index, so a prefill's last-token logits \
                          come from row 0; the head owes a `gather_rows` over \
-                         `readout_rows` first",
+                         `readout_rows` (or a pool to one row a lane) first",
                         row.name,
                     ));
                 }
