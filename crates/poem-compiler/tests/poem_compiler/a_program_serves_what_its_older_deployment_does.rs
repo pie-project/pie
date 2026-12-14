@@ -4,7 +4,8 @@
 //! that differs.
 
 use crate::equivalence::{
-    Qwen35, Scratch, added_tokens, contract_difference, gate, gate_with, qwen35_hf,
+    Layout, Qwen35, Scratch, added_tokens, contract_difference, gate, gate_with, qwen35_checkpoint,
+    qwen35_hf,
 };
 
 const QWEN35_TINY: Qwen35 = Qwen35 {
@@ -23,6 +24,8 @@ const QWEN35_TINY: Qwen35 = Qwen35 {
     inter: 512,
     tied: true,
     vision: None,
+    mtp: false,
+    eagle: false,
 };
 
 #[test]
@@ -101,6 +104,8 @@ const QWEN35_D0P8B: Qwen35 = Qwen35 {
     inter: 3584,
     tied: true,
     vision: Some((12, 768, 3072)),
+    mtp: false,
+    eagle: false,
 };
 
 #[test]
@@ -125,14 +130,15 @@ fn qwen35_0p8b_serves_as_its_older_deployments_do_with_its_tower_and_without() {
     .unwrap_or_else(|e| panic!("{e}"));
     assert!(vision.contract, "{vision:?}");
     assert_eq!(vision.media, ["vision"]);
-    // The checkpoint holds the tower: the program finds the part in it.
+    // The checkpoint holds the tower: the program finds the part in it, and
+    // drafting by itself, which holds no weight.
     let program = poem::star::Program::open(
         &poem::star::Source::dir(crate::equivalence::models()),
         "qwen35_d0p8b.poem",
     )
     .unwrap();
     let live = program.live_parts(&src).unwrap();
-    assert_eq!(live.into_iter().collect::<Vec<_>>(), ["vision"]);
+    assert_eq!(live.into_iter().collect::<Vec<_>>(), ["self", "vision"]);
 }
 
 #[test]
@@ -184,6 +190,26 @@ fn qwen35_0p8b_reads_its_release_as_its_older_deployment_does() {
     let src = ztensor_compat::index(release.join("model.safetensors-00001-of-00001.safetensors"))
         .unwrap();
     let ids = added_tokens("qwen35_added_tokens");
+    // The release ships its MTP head: drafting by it reads it.
+    for deployment in [
+        "qwen35-d0.8b-bf16-kv-bf16",
+        "qwen35-d0.8b-vision-bf16-kv-bf16",
+        "qwen35-d0.8b-mtp-bf16-kv-bf16",
+        "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
+    ] {
+        let alike = gate(deployment, "qwen35_d0p8b.poem", Some(&src), Some(&ids))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{deployment}: {alike:?}");
+    }
+}
+
+#[test]
+fn qwen35_0p8b_reads_an_mlx_checkpoint_as_its_older_deployments_do() {
+    // MLX's spelling: its norms stored less one, its tower's patch
+    // embedding channels last, read through a gather.
+    let dir = Scratch::new("qwen35-d0p8b-mlx");
+    let src = qwen35_checkpoint(dir.path(), &QWEN35_D0P8B, Layout::Mlx);
+    let ids = added_tokens("qwen35_added_tokens");
     for deployment in [
         "qwen35-d0.8b-bf16-kv-bf16",
         "qwen35-d0.8b-vision-bf16-kv-bf16",
@@ -192,4 +218,75 @@ fn qwen35_0p8b_reads_its_release_as_its_older_deployment_does() {
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract, "{deployment}: {alike:?}");
     }
+}
+
+#[test]
+fn qwen35_0p8b_drafts_as_its_older_deployments_do_by_itself_by_mtp_and_by_eagle() {
+    let ids = added_tokens("qwen35_added_tokens");
+    // The release holds the MTP head: drafting by itself or by it.
+    let dir = Scratch::new("qwen35-d0p8b-mtp");
+    let mtp = Qwen35 {
+        mtp: true,
+        ..QWEN35_D0P8B
+    };
+    let src = qwen35_hf(dir.path(), &mtp);
+    for deployment in [
+        "qwen35-d0.8b-bf16-kv-bf16",
+        "qwen35-d0.8b-mtp-bf16-kv-bf16",
+        "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
+    ] {
+        let alike = gate(deployment, "qwen35_d0p8b.poem", Some(&src), Some(&ids))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{deployment}: {alike:?}");
+    }
+    let program = poem::star::Program::open(
+        &poem::star::Source::dir(crate::equivalence::models()),
+        "qwen35_d0p8b.poem",
+    )
+    .unwrap();
+    assert_eq!(program.exclusive(), [vec!["self", "mtp", "eagle"]]);
+    let held = program.live_parts(&src).unwrap();
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        ["mtp", "self", "vision"]
+    );
+    // A deployment naming no drafter drafts by itself; one naming MTP, by it.
+    let served = program.serving_parts(&src, None, None).unwrap();
+    assert_eq!(served.into_iter().collect::<Vec<_>>(), ["self", "vision"]);
+    let served = program.serving_parts(&src, None, Some("mtp")).unwrap();
+    assert_eq!(served.into_iter().collect::<Vec<_>>(), ["mtp", "vision"]);
+
+    // An EAGLE head merged in under `aux.`.
+    let dir = Scratch::new("qwen35-d0p8b-eagle");
+    let eagle = Qwen35 {
+        eagle: true,
+        ..QWEN35_D0P8B
+    };
+    let src = qwen35_hf(dir.path(), &eagle);
+    for deployment in [
+        "qwen35-d0.8b-eagle-bf16-kv-bf16",
+        "qwen35-d0.8b-vision-eagle-bf16-kv-bf16",
+    ] {
+        let alike = gate(deployment, "qwen35_d0p8b.poem", Some(&src), Some(&ids))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{deployment}: {alike:?}");
+    }
+}
+
+#[test]
+fn a_program_drafting_otherwise_than_its_deployment_is_caught() {
+    // Served by itself where the deployment drafts by MTP.
+    let why = gate_with(
+        "qwen35-d0.8b-mtp-bf16-kv-bf16",
+        "qwen35_d0p8b.poem",
+        None,
+        None,
+        |knobs| {
+            let parts = knobs.parts.get_or_insert_with(Default::default);
+            parts.remove("mtp");
+            parts.insert("self".to_string());
+        },
+    )
+    .unwrap_err();
+    assert!(why.contains("differs"), "{why}");
 }

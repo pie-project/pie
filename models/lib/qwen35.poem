@@ -7,8 +7,10 @@
 #
 # Served so far: the dense trunk (gated attention every `attn_every` layers,
 # gated-delta recurrences between), self-drafting where it ends in an
-# attention, and the vision tower (the part `vision`, where `c.vision`
-# states one), read from Hugging Face or MLX safetensors.
+# attention, the vision tower (the part `vision`, where `c.vision` states
+# one), and the MTP or EAGLE draft head (the parts `mtp` and `eagle`, served
+# one at most, where `c.drafters` names them), read from Hugging Face or MLX
+# safetensors.
 
 load("./attn.poem", "attend")
 load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
@@ -163,7 +165,7 @@ def gated_attn(c, kv):
         kv = kv,
     )
 
-    def forward(s, x, inputs, lanes = None, vision = False):
+    def forward(s, x, inputs, lanes = None, vision = False, plan = None):
         pages = inputs.kv(s.kv)
         write_page = inputs.write_page(s.kv)
         write_offset = inputs.write_offset(s.kv)
@@ -175,7 +177,10 @@ def gated_attn(c, kv):
         mode = rotary.mrope([11, 11, 10], "interleaved", c.rotary_dim) if vision else rotary.partial(c.rotary_dim)
         q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = rope_scaling(None))
         ops.attn.kv_append(k, v, pages, write_page, write_offset)
-        o = attend(q, lanes, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        if plan != None:
+            o = ops.attn.paged(q, plan, pages, None, hd, c.kv_heads, sm_scale)
+        else:
+            o = attend(q, lanes, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
         return s.o_proj(gate_sigmoid_mul(o, gate))
 
     return module(s, forward)
@@ -237,6 +242,44 @@ def decoder_layer(l, c):
         o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def mtp_drafter(c, kv):
+    """Single-step MTP draft head over trunk hidden states and logits: the
+    part `mtp`; EAGLE's is it without `pre_fc` and `norm` (the part `eagle`)."""
+    s = struct(
+        pre_fc = struct(
+            embedding = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+            hidden = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        ),
+        fc_embed = linear(c.hidden, c.hidden),
+        fc_hidden = linear(c.hidden, c.hidden),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        attn = gated_attn(c, kv),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = swiglu(c.hidden, c.inter),
+        norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+    )
+
+    def forward(s, inputs, x, logits, embed, head):
+        input_draft = inputs.on(fact.drafts)
+        plan = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, None)
+        hidden = x.on(fact.drafts)
+        chosen = ops.sampling.argmax([logits.on(fact.drafts)])
+        e = embed(chosen)
+        if s.pre_fc != None:
+            e = s.pre_fc.embedding(e)
+            hidden = s.pre_fc.hidden(hidden)
+        dy = residual_add(s.fc_embed(e), s.fc_hidden(hidden))
+        o = s.attn(s.mixer_norm(dy), input_draft, plan = plan)
+        dy = residual_add(o, dy)
+        dy = residual_add(s.mlp(s.mlp_norm(dy)), dy)
+        read = s.norm(dy) if s.norm != None else dy
+        proposal = ops.linear.lm_head(read, head)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+        draft_depth(1)
 
     return module(s, forward)
 
@@ -307,6 +350,59 @@ def read_tower(b, t, prefix, channels_last):
     ]:
         tensor(w, name)
 
+def at(x, path):
+    """The value at the dotted `path` below `x`, `None` where any step is."""
+    for step in path.split("."):
+        x = getattr(x, step, None)
+    return x
+
+def read_head(b, d, part, p, mtp, hidden):
+    """A draft head read as the part `part` from the tensors under `p`:
+    MTP's (`mtp`), with its pre-fc norms and final norm, or EAGLE's."""
+    tensor = lambda path, name: read_tensor(b, at(d, path), name, part = part)
+    if mtp:
+        tensor("pre_fc.embedding.w", p + ".pre_fc_norm_embedding.weight")
+        tensor("pre_fc.hidden.w", p + ".pre_fc_norm_hidden.weight")
+    if has(p + ".fc_embed.weight"):
+        tensor("fc_embed", p + ".fc_embed.weight")
+        tensor("fc_hidden", p + ".fc_hidden.weight")
+    else:
+        fc = p + ".fc.weight"
+        read_expr(b, at(d, "fc_embed"), fc, lambda: src(fc).slice(1, 0, hidden), part = part)
+        read_expr(b, at(d, "fc_hidden"), fc, lambda: src(fc).slice(1, hidden, hidden), part = part)
+    n = lambda leaf: "{}.layers.0.{}".format(p, leaf)
+    for path, leaf in [
+        ("mixer_norm.w", "input_layernorm.weight"),
+        ("attn.qg_proj", "self_attn.q_proj.weight"),
+        ("attn.k_proj", "self_attn.k_proj.weight"),
+        ("attn.v_proj", "self_attn.v_proj.weight"),
+        ("attn.o_proj", "self_attn.o_proj.weight"),
+        ("attn.q_norm.w", "self_attn.q_norm.weight"),
+        ("attn.k_norm.w", "self_attn.k_norm.weight"),
+        ("mlp_norm.w", "post_attention_layernorm.weight"),
+        ("mlp.gate", "mlp.gate_proj.weight"),
+        ("mlp.up", "mlp.up_proj.weight"),
+        ("mlp.down", "mlp.down_proj.weight"),
+    ]:
+        tensor(path, n(leaf))
+    if mtp:
+        tensor("norm.w", p + ".norm.weight")
+
+def read_drafts(b, s, hidden):
+    """The draft head a checkpoint holds: MTP's under `mtp.` (or `aux.`,
+    where a head is shipped apart), EAGLE's under `aux.`. While the probe
+    runs, each one's names are noted; an import reads the one its state
+    holds, MTP's with its norms, EAGLE's without."""
+    if not hasattr(s, "mtp"):
+        return
+    d = s.mtp
+    aux = has("aux.fc.weight") or has("aux.fc_embed.weight")
+    probing = not b.reads_weights
+    if probing or (d != None and d.pre_fc != None):
+        read_head(b, d, "mtp", "aux" if aux else "mtp", True, hidden)
+    if probing or (d != None and d.pre_fc == None):
+        read_head(b, d, "eagle", "aux", False, hidden)
+
 def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
     norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
     b.read(s.embed, trunk + "embed_tokens.weight")
@@ -328,6 +424,7 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None):
     # (text-only) serves without it.
     if tower != None and hasattr(s, "tower"):
         read_tower(b, s.tower, tower, is_mlx)
+    read_drafts(b, s, s.final_norm.w.shape[0])
 
 # A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
 NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
@@ -359,6 +456,7 @@ def qwen35(c, layers = None):
     layers = layers or c.layers
     ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
     sees = getattr(c, "vision", None) != None
+    drafters = [d for d in getattr(c, "drafters", []) if d in ["mtp", "eagle"]]
     fields = dict(
         embed = embed(c.vocab, c.hidden),
         head = None if c.tied else linear(c.hidden, c.vocab),
@@ -367,8 +465,10 @@ def qwen35(c, layers = None):
     )
     if sees:
         fields["tower"] = vision_tower(c.vision, c.hidden)
+    if drafters:
+        fields["mtp"] = mtp_drafter(c, state([tokens, 2, c.kv_heads, c.head_dim]))
     # A dense model ending in an attention, drafting by itself, keeps the
-    # rows a draft layer's keys and values would take.
+    # rows a draft layer's keys and values would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None
     fields["tokenizer"] = TOKENIZER
     s = struct(**fields)
@@ -386,19 +486,35 @@ def qwen35(c, layers = None):
         head = s.embed if s.head == None else s.head
         x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, head)
-        if s.layers[-1].attn != None:
+        if getattr(s, "mtp", None) != None:
+            s.mtp(inputs, x, logits, s.embed, head)
+        elif s.draft_kv != None:
             proposal = logits.on(fact.drafts)
             output("mtp.logits", proposal)
             output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
             draft_depth(1)
         output("logits", logits)
 
-    if not sees:
-        return model(s, forward, checkpoints = checkpoints)
+    # Drafting by itself (where the model ends in an attention, its draft
+    # layer's rows alone) is a drafter too, first: what a deployment naming
+    # no drafter serves.
+    drafters = (["self"] if ends_in_attn else []) + drafters
+    parts = {}
+    media = {}
+    if ends_in_attn:
+        parts["self"] = "draft_kv"
+    if sees:
+        parts["vision"] = "tower"
+        media["vision"] = IMAGE
+    if "mtp" in drafters:
+        parts["mtp"] = "mtp"
+    if "eagle" in drafters:
+        parts["eagle"] = part("mtp", without = ["pre_fc", "norm"])
     return model(
         s,
         forward,
         checkpoints = checkpoints,
-        parts = {"vision": "tower"},
-        media = {"vision": IMAGE},
+        parts = parts,
+        media = media,
+        exclusive = [drafters] if len(drafters) > 1 else [],
     )

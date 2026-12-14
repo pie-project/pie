@@ -1,5 +1,6 @@
 # Qwen 3.5 0.8B: the dense family's smallest released size, its vision tower
-# a part a deployment may serve without.
+# a part a deployment may serve without, and its draft heads, MTP or EAGLE,
+# served one at most.
 
 load("./lib/qwen35.poem", "qwen35")
 
@@ -22,6 +23,7 @@ D0P8B = struct(
     tied = True,
     inter = 3584,
     vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072),
+    drafters = ["mtp", "eagle"],
 )
 
 MODEL = qwen35(D0P8B)

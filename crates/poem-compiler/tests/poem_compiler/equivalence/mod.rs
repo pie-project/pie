@@ -98,6 +98,14 @@ pub fn gate_with(
     let program = Program::open(&Source::dir(models()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
     let mut knobs = knobs(d)?;
+    // A deployment naming no drafter drafts by itself, where it can: the
+    // program's part `self`.
+    if d.deploy.drafter.is_none() && program.parts().any(|p| p == "self") {
+        knobs
+            .parts
+            .get_or_insert_with(Default::default)
+            .insert("self".to_string());
+    }
     knob(&mut knobs);
     let media = media_difference(d, &program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
@@ -325,6 +333,22 @@ pub struct Qwen35 {
     pub tied: bool,
     /// Its vision tower's depth, width, and MLP width, if it has one.
     pub vision: Option<(u64, u64, u64)>,
+    /// Whether its checkpoint holds the MTP head (`mtp.`).
+    pub mtp: bool,
+    /// Whether its checkpoint holds an EAGLE head (`aux.`), as a head
+    /// shipped apart is merged in.
+    pub eagle: bool,
+}
+
+/// How a checkpoint spells a Qwen 3.5 model's tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Transformers': `model.language_model.`, the tower `model.visual.`.
+    Hf,
+    /// MLX's: `language_model.model.`, the tower `vision_tower.`, its patch
+    /// embedding channels last and each depthwise convolution `[channels,
+    /// kernel, 1]`.
+    Mlx,
 }
 
 /// A tensor of a fixture checkpoint: its name, shape and dtype.
@@ -335,13 +359,29 @@ type Held = (String, Vec<u64>, &'static str);
 /// `model.visual.`), its values zero: what a contract reads is the tensors'
 /// names, extents and encodings.
 pub fn qwen35_hf(dir: &Path, c: &Qwen35) -> ztensor::Source {
-    let p = "model.language_model.";
+    qwen35_checkpoint(dir, c, Layout::Hf)
+}
+
+/// A Qwen 3.5 checkpoint of dimensions `c` laid out as `layout` spells it,
+/// its values zero.
+pub fn qwen35_checkpoint(dir: &Path, c: &Qwen35, layout: Layout) -> ztensor::Source {
+    let mlx = layout == Layout::Mlx;
+    let p = if mlx {
+        "language_model.model."
+    } else {
+        "model.language_model."
+    };
     let mut tensors: Vec<Held> = Vec::new();
     let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
     put(format!("{p}embed_tokens.weight"), vec![c.vocab, c.hidden]);
     put(format!("{p}norm.weight"), vec![c.hidden]);
     if !c.tied {
-        put("lm_head.weight".to_string(), vec![c.vocab, c.hidden]);
+        let head = if mlx {
+            "language_model.lm_head.weight"
+        } else {
+            "lm_head.weight"
+        };
+        put(head.to_string(), vec![c.vocab, c.hidden]);
     }
     let qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim;
     let mut f32s = Vec::new();
@@ -376,7 +416,12 @@ pub fn qwen35_hf(dir: &Path, c: &Qwen35) -> ztensor::Source {
             );
             put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
             put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
-            put(n("linear_attn.conv1d.weight"), vec![qkv, 1, c.conv_kernel]);
+            let conv = if mlx {
+                vec![qkv, c.conv_kernel, 1]
+            } else {
+                vec![qkv, 1, c.conv_kernel]
+            };
+            put(n("linear_attn.conv1d.weight"), conv);
             put(n("linear_attn.dt_bias"), vec![c.v_heads]);
             f32s.push((n("linear_attn.A_log"), vec![c.v_heads]));
             put(n("linear_attn.norm.weight"), vec![c.v_dim]);
@@ -391,8 +436,18 @@ pub fn qwen35_hf(dir: &Path, c: &Qwen35) -> ztensor::Source {
     }
     if let Some((depth, th, ti)) = c.vision {
         // 16-pixel patches two frames deep, a 48-square position grid, 2x2 merges.
-        let v = |leaf: &str| format!("model.visual.{leaf}");
-        put(v("patch_embed.proj.weight"), vec![th, 3, 2, 16, 16]);
+        let tower = if mlx {
+            "vision_tower."
+        } else {
+            "model.visual."
+        };
+        let v = |leaf: &str| format!("{tower}{leaf}");
+        let patch = if mlx {
+            vec![th, 2, 16, 16, 3]
+        } else {
+            vec![th, 3, 2, 16, 16]
+        };
+        put(v("patch_embed.proj.weight"), patch);
         put(v("patch_embed.proj.bias"), vec![th]);
         put(v("pos_embed.weight"), vec![48 * 48, th]);
         for l in 0..depth {
@@ -421,6 +476,42 @@ pub fn qwen35_hf(dir: &Path, c: &Qwen35) -> ztensor::Source {
         put(v("merger.linear_fc1.bias"), vec![merged]);
         put(v("merger.linear_fc2.weight"), vec![c.hidden, merged]);
         put(v("merger.linear_fc2.bias"), vec![c.hidden]);
+    }
+    let heads = [("mtp", c.mtp), ("aux", c.eagle)];
+    for (p, _) in heads.iter().filter(|(_, held)| *held) {
+        // As a release ships it: one fused `fc` over the embedding and the
+        // hidden state; MTP's with its norms, EAGLE's without.
+        let m = |leaf: &str| format!("{p}.{leaf}");
+        let l = |leaf: &str| m(&format!("layers.0.{leaf}"));
+        put(m("fc.weight"), vec![c.hidden, 2 * c.hidden]);
+        if *p == "mtp" {
+            put(m("pre_fc_norm_embedding.weight"), vec![c.hidden]);
+            put(m("pre_fc_norm_hidden.weight"), vec![c.hidden]);
+            put(m("norm.weight"), vec![c.hidden]);
+        }
+        put(l("input_layernorm.weight"), vec![c.hidden]);
+        put(l("post_attention_layernorm.weight"), vec![c.hidden]);
+        put(
+            l("self_attn.q_proj.weight"),
+            vec![2 * c.q_heads * c.head_dim, c.hidden],
+        );
+        put(
+            l("self_attn.k_proj.weight"),
+            vec![c.kv_heads * c.head_dim, c.hidden],
+        );
+        put(
+            l("self_attn.v_proj.weight"),
+            vec![c.kv_heads * c.head_dim, c.hidden],
+        );
+        put(
+            l("self_attn.o_proj.weight"),
+            vec![c.hidden, c.q_heads * c.head_dim],
+        );
+        put(l("self_attn.q_norm.weight"), vec![c.head_dim]);
+        put(l("self_attn.k_norm.weight"), vec![c.head_dim]);
+        put(l("mlp.gate_proj.weight"), vec![c.inter, c.hidden]);
+        put(l("mlp.up_proj.weight"), vec![c.inter, c.hidden]);
+        put(l("mlp.down_proj.weight"), vec![c.hidden, c.inter]);
     }
     tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, "F32")));
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
