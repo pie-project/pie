@@ -26,6 +26,7 @@ pub mod deepseek3;
 pub mod deepseek4;
 pub mod encoders;
 pub mod glm4;
+pub mod glm5;
 pub mod minimax_m2;
 pub mod minimax_m3;
 pub mod quant;

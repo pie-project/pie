@@ -1,0 +1,39 @@
+# GLM-5.3 (zai-org/GLM-5.3): 78 MLA layers, three dense, then 256 routed
+# experts beside a shared one; its MTP draft head the layer after the last.
+
+load("./lib/glm5.poem", "glm5")
+
+SIZE = struct(
+    layers = 78,
+    vocab = 154880,
+    hidden = 6144,
+    dense_layers = 3,
+    heads = 64,
+    q_lora_rank = 2048,
+    kv_lora_rank = 512,
+    qk_nope_head_dim = 192,
+    qk_rope_head_dim = 64,
+    v_head_dim = 256,
+    theta = 8000000.0,
+    interleaved = True,
+    index_heads = 32,
+    index_head_dim = 128,
+    index_top_k = 2048,
+    # Layers 0, 1, 2 rank, then every fourth from 6; the layers between
+    # read the selection of the last that ranked.
+    index_freq = 4,
+    index_offset = 3,
+    index_weights_from = "hidden",
+    index_norm_eps = 1e-6,
+    dense_inter = 12288,
+    experts = 256,
+    top_k = 8,
+    moe_inter = 2048,
+    shared_inter = 2048,
+    scaling = 2.5,
+    router_bias = True,
+    norm_weights = True,
+    norm_eps = 1e-5,
+    drafters = ["mtp"],)
+
+MODEL = glm5(SIZE)
