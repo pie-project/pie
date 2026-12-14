@@ -6,18 +6,25 @@ assumes = { family = 10 }
 [kernel]
 qmm = [
   { when = "rows >= 5 and rows <= 8", use = "staged" },
+  { when = "rows >= 64", use = "nax" },
   { when = "rows >= 8 and (rows > 16 or n >= 1024)", use = "mpp" },
   { when = "rows >= 5 and (bits == 2 or format == fp16)", use = "tiled", crossover_tg = 160 },
   { when = "rows >= 12", use = "tiled", crossover_tg = 160 },
   { use = "qmv", rows_max = 8, packs = 1, crossover_tg = 160 },
 ]
-moe.path        = "mpp"
+moe.path        = "nax"
 moe.tile_rows   = [
   { when = "per_expert < 2", value = 1 },
-  { when = "per_expert >= 64", value = 64 },
-  { when = "per_expert >= 32", value = 32 },
+  # The tensor-op routed kernel skips a tile's padding a 16-row block at a time, so it takes
+  # a 64-row tile from 32 routes an expert on; a kernel that cannot narrows it to 32.
+  { when = "per_expert >= 32", value = 64 },
   { value = 16 },
 ]
 sdpa.prefill    = "mpp"
 sdpa.split_bf16 = true
+sdpa.register  = true
+# A prompt wave of short prompts (32 chat turns of ~25 rows each) attends on the register-fed
+# tiles: one 16-row tile a lane's rows replaces the vector kernel's pass a row, which took 84 ms
+# of a 211 ms wave on gpt-oss.
+sdpa.tile_rows_per_request = 16
 gdn.scan        = { use = "staged", min_rows = 32 }

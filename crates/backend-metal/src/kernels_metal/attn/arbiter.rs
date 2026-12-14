@@ -56,11 +56,15 @@ pub enum PrefillForm {
 /// by the arbiter's own tests, so a load can say once which form its
 /// prompts take, and why a profile's `sdpa.prefill = "mpp"` is not it:
 /// the MPP kernel serves 64-, 128- and 256-wide heads over 16- and
-/// 32-token pages ([`MPP_PAGE_SIZES`]), and a pool of other pages falls
+/// 32-token pages ([`MPP_PAGE_SIZES`]), and where `sdpa.register` is on its
+/// register-fed kernel 512-wide ones too; a pool of other pages falls
 /// through to the next form.
 #[must_use]
 pub fn prefill_form(head_dim: u32, page_size: i32, tuning: &Tuning) -> PrefillForm {
-    if tuning.sdpa_mpp() && super::q8::mpp_serves(head_dim, page_size) {
+    if tuning.sdpa_mpp()
+        && (super::q8::mpp_serves(head_dim, page_size)
+            || super::q8::register_only(head_dim, page_size, tuning.sdpa_mpp_rows().register))
+    {
         PrefillForm::Mpp
     } else if should_mma(head_dim, tuning) {
         PrefillForm::Mma

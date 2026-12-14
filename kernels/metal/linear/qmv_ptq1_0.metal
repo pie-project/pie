@@ -142,6 +142,97 @@ inline float ptq1_0_dot(thread const ptq1_0_ts &ts, thread const ptq1_0_xs &xs) 
   return ts.d * (acc - xs.sum);
 }
 
+// One vector: the trits through their floors. A byte `b`'s trit `n` is
+// `F(n+1) - 3 F(n)`, `F(m) = floor(b 3^m / 256)` (the multiply-by-3 walk above
+// read as fixed point, `F(0) = 0`), so a byte's five weights against
+// activations `x_0..x_4` sum to `sum_m F(m) y_m` with `y_m = x_{m-1} - 3 x_m`
+// (`y_5 = x_4`): each weight one multiply, one floor and one fma, the
+// activations' `y` formed once a block and shared by the rows. `b 3^m / 256`
+// is exact in f32 (at most 255 * 243), so the floor is the integer walk's.
+// The trits' `-1` is the block's activation sum, as above.
+constant float PTQ1_0_POW3[6] = {
+    1.0f / 256.0f, 3.0f / 256.0f, 9.0f / 256.0f, 27.0f / 256.0f, 81.0f / 256.0f, 243.0f / 256.0f};
+
+// One lane's `y` in one block: qs word bytes `a[c]`, qs tail bytes `b[c]`,
+// the qh byte `c` (4 trits; zero for a lane past the two qh bytes).
+struct ptq1_0_ys {
+  float a[4][5];
+  float b[2][5];
+  float c[4];
+  float sum;
+};
+
+template <typename Ti>
+inline void ptq1_0_load_y(const device Ti *xb, int q, thread ptq1_0_ys &ys) {
+  float sum = 0.0f;
+  float4 v4[5];
+#pragma unroll
+  for (int n = 0; n < 5; n++) {
+    v4[n] = float4(*reinterpret_cast<const device vec<Ti, 4> *>(xb + 16 * n + 4 * q));
+    sum += v4[n].x + v4[n].y + v4[n].z + v4[n].w;
+  }
+#pragma unroll
+  for (int c = 0; c < 4; c++) {
+#pragma unroll
+    for (int m = 1; m < 5; m++)
+      ys.a[c][m - 1] = fma(-3.0f, v4[m][c], v4[m - 1][c]);
+    ys.a[c][4] = v4[4][c];
+  }
+  float2 v2[5];
+#pragma unroll
+  for (int n = 0; n < 5; n++) {
+    v2[n] = float2(*reinterpret_cast<const device vec<Ti, 2> *>(xb + 80 + 8 * n + 2 * q));
+    sum += v2[n].x + v2[n].y;
+  }
+#pragma unroll
+  for (int c = 0; c < 2; c++) {
+#pragma unroll
+    for (int m = 1; m < 5; m++)
+      ys.b[c][m - 1] = fma(-3.0f, v2[m][c], v2[m - 1][c]);
+    ys.b[c][4] = v2[4][c];
+  }
+  float v[4];
+#pragma unroll
+  for (int n = 0; n < 4; n++) {
+    v[n] = q < 2 ? float(xb[120 + 2 * n + q]) : 0.0f;
+    sum += v[n];
+  }
+#pragma unroll
+  for (int m = 1; m < 4; m++)
+    ys.c[m - 1] = fma(-3.0f, v[m], v[m - 1]);
+  ys.c[3] = v[3];
+  ys.sum = sum;
+}
+
+inline float ptq1_0_floors(float b, thread const float *y, int trits, float acc) {
+#pragma unroll
+  for (int m = 1; m <= 5; m++)
+    if (m <= trits)
+      acc = fma(floor(b * PTQ1_0_POW3[m]), y[m - 1], acc);
+  return acc;
+}
+
+// One lane's quarter of one block of one row against its `y`.
+inline float ptq1_0_row(const device uint8_t *blk, int q, thread const ptq1_0_ys &ys) {
+  const uint w0 = *reinterpret_cast<const device uint *>(blk + 4 * q);
+  const ushort w1 = *reinterpret_cast<const device ushort *>(blk + 16 + 2 * q);
+  const uint w2 = *reinterpret_cast<const device uint *>(blk + 24);
+  const float d = float(as_type<half>(ushort(w2 >> 16)));
+  const float4 b0 = float4(as_type<uchar4>(w0));
+  const float2 b1 = float2(as_type<uchar2>(w1));
+  // A lane past the two qh bytes reads a scale byte here; its `y` are 0.
+  const float bt = float((w2 >> (8 * (q & 1))) & 0xFFu);
+  float acc = 0.0f;
+  acc = ptq1_0_floors(b0.x, ys.a[0], 5, acc);
+  acc = ptq1_0_floors(b0.y, ys.a[1], 5, acc);
+  acc = ptq1_0_floors(b0.z, ys.a[2], 5, acc);
+  acc = ptq1_0_floors(b0.w, ys.a[3], 5, acc);
+  acc = ptq1_0_floors(b1.x, ys.b[0], 5, acc);
+  acc = ptq1_0_floors(b1.y, ys.b[1], 5, acc);
+  acc = ptq1_0_floors(bt, ys.c, 4, acc);
+  return d * (acc - ys.sum);
+}
+
 template <typename Ti, typename To, int NV>
 METAL_FUNC void ptq1_0_qmv_impl(
     const device uint8_t *w,
@@ -180,13 +271,11 @@ METAL_FUNC void ptq1_0_qmv_impl(
 
   for (int bk = slot; bk < num_blocks; bk += 8) {
     if (NV == 1) {
-      ptq1_0_xs xs;
-      ptq1_0_load_x<Ti>(x + long(v0) * in_vec_size + bk * PTQ1_0_BLOCK, q, xs);
+      ptq1_0_ys ys;
+      ptq1_0_load_y<Ti>(x + long(v0) * in_vec_size + bk * PTQ1_0_BLOCK, q, ys);
 #pragma unroll
       for (int r = 0; r < ROWS; r++) {
-        ptq1_0_ts ts;
-        ptq1_0_decode_quarter(rows[r] + bk * PTQ1_0_BLOCK_BYTES, q, ts);
-        result[r][0] += ptq1_0_dot(ts, xs);
+        result[r][0] += ptq1_0_row(rows[r] + bk * PTQ1_0_BLOCK_BYTES, q, ys);
       }
     } else {
 #pragma unroll

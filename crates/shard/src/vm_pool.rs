@@ -1118,6 +1118,7 @@ impl VmPool {
             act_replay: self.facts.act_replay.clone(),
             rs_compact: self.facts.rs_compact,
             rs_scratch_per_fire: self.facts.rs_scratch_per_fire,
+            snapshots_per_lane: self.facts.snapshots_per_lane,
             ring_grows: self.facts.ring_grows,
             eager_rungs: self.facts.eager_rungs.clone(),
             held_bytes: 0,
@@ -1258,20 +1259,61 @@ impl VmPool {
     #[must_use]
     pub fn target_kv_capacity_pages(&self) -> u32 {
         self.kv_shape.map_or(0, |kv| {
-            let chunks = self
-                .kv_chunks_capacity()
-                .saturating_sub(self.non_kv_slack_chunks() + self.non_kv_headroom_chunks());
+            // One walk of the open chunks for both tallies: the target is
+            // asked after every batch a shard applies, and a pool's open
+            // chunks run to tens of thousands.
+            let (guest, slack) = self.open_chunk_tallies(kv.id);
+            let capacity = self
+                .safe_state_chunks_capacity()
+                .saturating_sub(guest.max(self.guest_reserve_chunks()));
+            let chunks = capacity.saturating_sub(slack + self.headroom_of(capacity));
             u32::try_from(u64::from(chunks).saturating_mul(u64::from(kv.slots_per_chunk)))
                 .unwrap_or(u32::MAX)
         })
     }
 
+    /// [`Self::guest_chunks_used`], and the slack, in one walk of the open
+    /// chunks (`kv` the kv shape): the slack is
+    /// whole chunks' worth of free slots inside the chunks the state shapes
+    /// beside kv (records, rs and window buffers) hold open: room only that
+    /// shape can use. The runtime charges those shapes as if packed, so a
+    /// target that left this slack in would state kv room no slot backs, and
+    /// a fire granted against it would find no device slot.
+    fn open_chunk_tallies(&self, kv: ShapeId) -> (u32, u32) {
+        let mut guest = 0u32;
+        // (shape, free slots, slots a chunk): a pool holds a handful of
+        // shapes beside kv.
+        let mut free: Vec<(ShapeId, u64, u32)> = Vec::new();
+        for chunk in self.open_chunks.values() {
+            if chunk.shape == kv {
+                continue;
+            }
+            if !self.is_state_shape(chunk.shape) {
+                guest += 1;
+                continue;
+            }
+            let at = match free.iter().position(|(shape, _, _)| *shape == chunk.shape) {
+                Some(at) => at,
+                None => {
+                    free.push((chunk.shape, 0, chunk.slots_per_chunk.max(1)));
+                    free.len() - 1
+                }
+            };
+            free[at].1 += chunk.free_indices.len() as u64;
+        }
+        let slack = free
+            .iter()
+            .map(|&(_, slots, spc)| u32::try_from(slots / u64::from(spc)).unwrap_or(u32::MAX))
+            .sum();
+        (guest, slack)
+    }
+
     /// Chunks the kv target keeps back for slack the non-kv state shapes may
-    /// open later: kv granted against room that slack then takes has no
-    /// slot when its fire lands. Only on a pool that holds such shapes;
-    /// 4 chunks at most, and a pool keeps back one chunk in 64 of its kv
-    /// chunks at most.
-    fn non_kv_headroom_chunks(&self) -> u32 {
+    /// open later, given the kv chunks' capacity: kv granted against room
+    /// that slack then takes has no slot when its fire lands. Only on a pool
+    /// that holds such shapes; 4 chunks at most, and a pool keeps back one
+    /// chunk in 64 of its kv chunks at most.
+    fn headroom_of(&self, kv_capacity: u32) -> u32 {
         const HEADROOM: u32 = 4;
         let holds_non_kv = self.rs_buf_shape.is_some()
             || self.win_buf_shape.is_some()
@@ -1281,29 +1323,7 @@ impl VmPool {
         }
         // A small pool keeps back a share, not the whole headroom: one chunk
         // in 64 at most.
-        HEADROOM.min(self.kv_chunks_capacity() / 64)
-    }
-
-    /// Whole chunks' worth of free slots inside the chunks the state shapes
-    /// beside kv (records, rs and window buffers) hold open: room only that
-    /// shape can use. The runtime charges those shapes as if packed, so a
-    /// target that left this slack in would state kv room no slot backs, and
-    /// a fire granted against it would find no device slot.
-    fn non_kv_slack_chunks(&self) -> u32 {
-        let kv = self.kv_shape.map(|s| s.id);
-        let mut free: HashMap<ShapeId, (u64, u32)> = HashMap::new();
-        for chunk in self.open_chunks.values() {
-            if Some(chunk.shape) == kv || !self.is_state_shape(chunk.shape) {
-                continue;
-            }
-            let entry = free
-                .entry(chunk.shape)
-                .or_insert((0, chunk.slots_per_chunk.max(1)));
-            entry.0 += chunk.free_indices.len() as u64;
-        }
-        free.values()
-            .map(|&(slots, spc)| u32::try_from(slots / u64::from(spc)).unwrap_or(u32::MAX))
-            .sum()
+        HEADROOM.min(kv_capacity / 64)
     }
 
     #[must_use]
@@ -1359,6 +1379,98 @@ impl VmPool {
         engine.commit_segments(next)?;
         self.committed_segments = next;
         Ok(true)
+    }
+
+    /// Commits, in one growth, the segments a batch's new records and kv
+    /// pages lack of committed room: `records` records new to the pool and
+    /// `kv_pages` kv pages. Taken a slot at a time, the pool grows a segment
+    /// a call, and a segment's growth costs its residency commit and its
+    /// heaps' first touch once a call; a batch of records grows the
+    /// segments it needs together. What is committed is what the batch
+    /// takes, within the budget the pool would grow to anyway
+    /// ([`Self::try_commit_more_segments`]).
+    pub fn grow_ahead(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        records: u32,
+        kv_pages: u32,
+    ) -> Result<()> {
+        if !self.initialized
+            || !self.supports_pool
+            || self.facts.segments.growth == Growth::Fixed
+            || (records == 0 && kv_pages == 0)
+        {
+            return Ok(());
+        }
+        let max_segs = self
+            .state_phys_limit()
+            .div_ceil(self.segment_chunks)
+            .min(self.max_segments);
+        if self.committed_segments >= max_segs {
+            return Ok(());
+        }
+        // Each tally stops once it covers what the batch takes: a batch
+        // that fits, as most do, pays a few chunks' look, not a walk of a
+        // pool of thousands (it runs on every batch that allocates).
+        let limit = self.committed_phys_limit();
+        let below = |l: u32| self.table.physical(l).is_some_and(|p| p < limit);
+        let open_free = |shape: ShapeMeta, wanted: u64| -> u64 {
+            let mut free = 0u64;
+            if let Some(set) = self.non_full_chunks.get(&shape.id) {
+                for chunk in set
+                    .iter()
+                    .filter(|&&l| below(l))
+                    .filter_map(|l| self.open_chunks.get(l))
+                    .filter(|c| c.pinned_run.is_none())
+                {
+                    free += chunk.free_indices.len() as u64;
+                    if free >= wanted {
+                        break;
+                    }
+                }
+            }
+            free
+        };
+        let mut chunks = 0u64;
+        let mut want = |shape: ShapeMeta, slots: u64| {
+            let lacking = slots.saturating_sub(open_free(shape, slots));
+            chunks += lacking.div_ceil(u64::from(shape.slots_per_chunk.max(1)));
+        };
+        if records > 0 {
+            for meta in &self.record_shapes {
+                want(
+                    *meta,
+                    u64::from(self.pieces_of(*meta, Some(1))) * u64::from(records),
+                );
+            }
+        }
+        if kv_pages > 0
+            && let Some(kv) = self.kv_shape
+        {
+            want(kv, u64::from(kv_pages));
+        }
+        if chunks == 0 {
+            return Ok(());
+        }
+        let free = self
+            .free_logical
+            .iter()
+            .filter(|&&l| below(l))
+            .take(usize::try_from(chunks).unwrap_or(usize::MAX))
+            .count() as u64;
+        let short = chunks.saturating_sub(free);
+        if short == 0 {
+            return Ok(());
+        }
+        let segments = u32::try_from(short.div_ceil(u64::from(self.segment_chunks.max(1))))
+            .unwrap_or(u32::MAX);
+        let target = self
+            .committed_segments
+            .saturating_add(segments)
+            .min(max_segs);
+        engine.commit_segments(target)?;
+        self.committed_segments = target;
+        Ok(())
     }
 
     fn remove_open_chunk(&mut self, logical: u32) {

@@ -250,6 +250,7 @@ pub(crate) fn template_of(model: &poem::star::Model) -> chat_template::Spec {
         tools: t.tools,
         xml_tools: t.xml_tools,
         generation_suffix: t.generation_suffix.clone(),
+        quiet_suffix: t.quiet_suffix.clone(),
         identity: t.identity.clone(),
         stop: t.stop.clone(),
         bos: t.bos.clone(),
@@ -376,6 +377,10 @@ pub struct EtaCaps {
     pub adapter_attachments: bool,
     /// [`::engine::Capabilities::rs_snapshots`], the least of the engines'.
     pub rs_snapshots: u32,
+    /// The snapshots one step lands across its lanes: `rs_snapshots` where
+    /// an engine's bound is a whole fire's; 0, no bound, where every
+    /// engine's is a lane's alone (`ChunkFacts::snapshots_per_lane`).
+    pub step_snapshots: u32,
     /// What a guest program's registration binds within
     /// ([`eta_ir::validate::bind_within`]): the least of the engines'
     /// ([`guest_budget`]).

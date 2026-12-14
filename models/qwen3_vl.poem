@@ -336,14 +336,18 @@ def model(c, deploy):
     r = roles(deploy, "proj", "experts")
     proj_dt, experts_dt = r.proj, r.experts
     dense_dt = compute(proj_dt)
+    # The token table and head at the projections' 4-bit codes, as mlx_lm
+    # stores (and reads) them: widened to bf16 they would be the largest
+    # read of a decode step. A block FP8 release keeps its tables bf16.
+    table = proj_dt if proj_dt == dtype.u4g64 else dense_dt
     n_layers = deploy.layers or c.layers
     n_experts = (deploy.experts or c.experts) if c.routed else 0
     top_k = min(c.top_k, n_experts) if c.routed else 0
     build_tower = ("vision" in deploy.parts) and c.vision != None
 
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense_dt),
-        head = None if c.tied else linear(c.hidden, c.vocab, dense_dt),
+        embed = embed(c.vocab, c.hidden, table),
+        head = None if c.tied else linear(c.hidden, c.vocab, table),
         layers = [
             decoder_layer(c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv, build_tower)
             for _ in range(n_layers)

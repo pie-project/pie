@@ -98,10 +98,11 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
 }
 
 /// The snapshots one step lands where its body was recorded
-/// (`EtaCaps::rs_snapshots`); 0, no bound (a scheduler built in a test has
+/// (`EtaCaps::step_snapshots`); 0, no bound (an engine that stages each
+/// lane's snapshots in a table of its own; a scheduler built in a test has
 /// no model).
 fn snapshot_cap() -> usize {
-    crate::model::registered().map_or(0, |model| model.eta_caps().rs_snapshots as usize)
+    crate::model::registered().map_or(0, |model| model.eta_caps().step_snapshots as usize)
 }
 
 pub(crate) struct AdmissionLimits {

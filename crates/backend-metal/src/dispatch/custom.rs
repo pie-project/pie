@@ -304,15 +304,13 @@ impl DispatchFused for Run<'_> {
                         .map(|s| self.tensor(s))
                         .transpose()
                         .map_err(crate::error::kernel)?;
-                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
-                        .and_then(|()| {
-                            crate::kernels_metal::elemwise::pointwise::hadamard(
-                                self.ctx(),
-                                dst,
-                                block,
-                                signs_t,
-                            )
-                        });
+                    let r = crate::kernels_metal::elemwise::pointwise::hadamard_into(
+                        self.ctx(),
+                        src,
+                        dst,
+                        block,
+                        signs_t,
+                    );
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }

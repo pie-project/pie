@@ -50,8 +50,9 @@ pub fn matmul(act: &Value, w: &Weight) -> Value {
     y
 }
 
-/// `act` as `w` reads it: turned by `w`'s `H·S` on a copy every product
-/// stored against the same turn shares, `act` itself kept for its others.
+/// `act` as `w` reads it: turned by `w`'s `H·S` into a value every product
+/// stored against the same turn shares, `act` itself kept for its others
+/// (the turn reads it and lands apart).
 fn turned(act: &Value, w: &Weight) -> Value {
     let Some(t) = &w.turn else {
         return act.clone();
@@ -64,7 +65,7 @@ fn turned(act: &Value, w: &Weight) -> Value {
         t.block
     );
     act.rec().shared(key, || {
-        super::elemwise::hadamard_signed(&super::elemwise::copy(act), t.block, &t.signs)
+        super::elemwise::hadamard_signed(act, t.block, &t.signs)
     })
 }
 

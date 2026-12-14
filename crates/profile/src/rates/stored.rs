@@ -46,6 +46,16 @@ impl MeasuredBy {
         None
     }
 
+    /// Whether a kernel the measurement timed changed its code or left the
+    /// build under `now`: its figures then describe other code, and a choice
+    /// between kernels made by them would rank the new code by the old.
+    #[must_use]
+    pub fn code_moved(&self, now: &dyn Now) -> bool {
+        self.kernels
+            .iter()
+            .any(|(kernel, code)| now.code(kernel) != Some(*code))
+    }
+
     /// The key as the load log states it: `method v<n>, <kernel> <code>, ...`.
     #[must_use]
     pub fn said(&self) -> String {
@@ -166,6 +176,15 @@ impl Rates {
             for curve in curves {
                 match curve.by.stale(KERNEL_CURVES, now) {
                     None => kept.push(curve),
+                    // A curve of code that changed ranks the new code by the
+                    // old: not kept even as an estimate, so the shape is timed
+                    // again before ready.
+                    Some(why) if curve.by.code_moved(now) => {
+                        said.push(format!(
+                            "{what} curve {}: dropped, {why}; timed again",
+                            curve.name()
+                        ));
+                    }
                     Some(why) => {
                         said.push(format!(
                             "{what} curve {}: not taken as measured, {why}; kept as an estimate",

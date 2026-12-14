@@ -18,13 +18,14 @@ fn old(family: u32) -> (i64, u32, bool, bool, GdnScan) {
     }
 }
 
-/// The family's routed tile choice, the 64-row tile on Apple10.
+/// The family's routed tile choice, the 64-row tile on Apple10 from 32 pairs an expert on
+/// (its tensor-op kernel skips a tile's padding).
 fn old_tile(family: u32, pairs: u32, experts: u32) -> u32 {
     if experts == 0 || pairs < experts * 2 {
         return 1;
     }
     let per = pairs / experts;
-    if per >= 64 && family == 10 {
+    if per >= 32 && family == 10 {
         64
     } else if per >= 32 {
         32
@@ -51,6 +52,15 @@ fn old_qmm(family: u32, at: &QmmAt) -> Qmm {
         && at.n % 64 == 0
     {
         return Qmm::Staged;
+    }
+    if family == 10
+        && at.rows >= 64
+        && at.bits == 4
+        && at.group == 64
+        && at.n % 64 == 0
+        && at.k % 64 == 0
+    {
+        return Qmm::Nax;
     }
     if family == 9
         && (5..=8).contains(&at.rows)
@@ -180,7 +190,9 @@ fn assert_old_tuning(
         "{device}"
     );
     assert_eq!(t.qmm_splitk(), Some((fill_tg, 8)), "{device}");
-    assert_eq!(t.sdpa_tile_rows_per_request(), 32, "{device}");
+    // Apple10 tiles a prompt wave's short prompts from 16 rows a request (`apple10.toml`).
+    let tile_rows = if family == 10 { 16 } else { 32 };
+    assert_eq!(t.sdpa_tile_rows_per_request(), tile_rows, "{device}");
     assert!(t.sdpa_mma() && !t.kv_q8(), "{device}");
     // A verify's routed MLP runs on the register expert tiles on Apple9, as Splash's does.
     assert_eq!(t.moe_register(), family == 9, "{device}");

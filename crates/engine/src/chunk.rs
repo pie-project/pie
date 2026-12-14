@@ -90,6 +90,13 @@ pub struct ChunkFacts {
     /// ([`crate::fire::scratch_compact`]'s `per_fire`): Metal's.
     #[serde(default)]
     pub rs_scratch_per_fire: bool,
+    /// The engine's snapshot bound ([`crate::Capabilities::rs_snapshots`])
+    /// is a lane's alone: a fire stages each lane's snapshots in a table of
+    /// the lane's own (Metal's), so one step lands any number of them across
+    /// its lanes. `false`: the bound is a whole fire's too, a body recorded
+    /// with one fixed snapshot table (CUDA's), and a step lands no more.
+    #[serde(default)]
+    pub snapshots_per_lane: bool,
     /// The engine reads a record's ring by the pages its lanes' rows reach
     /// alone, ring page `n` of a lane's rows `[0, end)` at its record's
     /// piece `n` while they span no more than the ring: a record's ring may

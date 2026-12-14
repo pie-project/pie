@@ -178,12 +178,16 @@ instantiate_snake(float32, float)
 // width up to the threadgroup size) through threadgroup memory; the top stages
 // live entirely within a thread's own registers.
 
+// The block is read from `src` and written to `x`; a thread writes only the
+// elements it read, so `src` may be `x` itself (the turn in place).
+//
 // N <= 256: one simdgroup (32 lanes) owns one block, no threadgroup memory.
 template <typename T, int N>
 [[kernel]] void fwht_simd(
     device T* x                       [[buffer(0)]],
     const device T* signs             [[buffer(1)]],
     const constant uint& signs_width  [[buffer(2)]],
+    const device T* src               [[buffer(3)]],
     uint tgid                         [[threadgroup_position_in_grid]],
     uint lane                         [[thread_position_in_threadgroup]]) {
   constexpr int NW = 32;
@@ -191,15 +195,17 @@ template <typename T, int N>
   const float scale = 1.0f / sqrt(float(N));
   const size_t base = size_t(tgid) * size_t(N);
 
+  // The block's signs start at `base % signs_width`, in 32 bits (as below).
+  const uint sign_base = signs_width != 0u ? (tgid % (signs_width / uint(N))) * uint(N) : 0u;
   thread float reg[NE];
   for (int i = 0; i < NE; ++i) {
     const uint within = uint(i) * uint(NW) + lane;
     const size_t p = base + size_t(within);
     float s = 1.0f;
     if (signs_width != 0u) {
-      s = float(signs[uint(p % size_t(signs_width))]);
+      s = float(signs[sign_base + within]);
     }
-    reg[i] = float(x[p]) * s * scale;
+    reg[i] = float(src[p]) * s * scale;
   }
 
   for (uint b = 1u; b < uint(NW); b <<= 1) {
@@ -233,6 +239,7 @@ template <typename T, int N, int THREADS>
     device T* x                       [[buffer(0)]],
     const device T* signs             [[buffer(1)]],
     const constant uint& signs_width  [[buffer(2)]],
+    const device T* src               [[buffer(3)]],
     uint tgid                         [[threadgroup_position_in_grid]],
     uint tid                          [[thread_position_in_threadgroup]]) {
   constexpr int NW = 32;
@@ -241,15 +248,19 @@ template <typename T, int N, int THREADS>
   const size_t base = size_t(tgid) * size_t(N);
   threadgroup float shmem[N];
 
+  // The block's signs start at `base % signs_width`: the block index modulo
+  // the blocks a sign vector spans, in 32 bits (a 64-bit modulo an element
+  // cost the turn a third of its rate).
+  const uint sign_base = signs_width != 0u ? (tgid % (signs_width / uint(N))) * uint(N) : 0u;
   thread float reg[NE];
   for (int i = 0; i < NE; ++i) {
     const uint within = uint(i) * uint(THREADS) + tid;
     const size_t p = base + size_t(within);
     float s = 1.0f;
     if (signs_width != 0u) {
-      s = float(signs[uint(p % size_t(signs_width))]);
+      s = float(signs[sign_base + within]);
     }
-    reg[i] = float(x[p]) * s * scale;
+    reg[i] = float(src[p]) * s * scale;
   }
 
   for (uint b = 1u; b < uint(NW); b <<= 1) {
@@ -293,7 +304,7 @@ template <typename T, int N, int THREADS>
   template [[host_name("fwht_simd_" #name "_n_" #n)]]                \
   [[kernel]] void fwht_simd<itype, n>(                               \
       device itype*, const device itype*, const constant uint&,      \
-      uint, uint);
+      const device itype*, uint, uint);
 
 instantiate_fwht_simd(bfloat16, bfloat, 64)
 instantiate_fwht_simd(bfloat16, bfloat, 128)
@@ -306,7 +317,7 @@ instantiate_fwht_simd(float32, float, 256)
   template [[host_name("fwht_tg_" #name "_n_" #n)]]                   \
   [[kernel]] void fwht_tg<itype, n, threads>(                        \
       device itype*, const device itype*, const constant uint&,      \
-      uint, uint);
+      const device itype*, uint, uint);
 
 instantiate_fwht_tg(bfloat16, bfloat, 512, 256)
 instantiate_fwht_tg(bfloat16, bfloat, 1024, 256)
@@ -575,6 +586,19 @@ template <typename T>
 
 instantiate_mul_scalar_stated(bfloat16, bfloat)
 instantiate_mul_scalar_stated(float32, float)
+
+// `fused.add_scaled_rounded`: `x + y * s` by a constant `s`, the bf16 rows
+// read in f32 and the sum rounded once to bf16, what the f32 ops a model
+// states it through land (LFM2's short conv taking its input back off).
+[[kernel]] void add_scaled_stated_bfloat16(
+    const device bfloat* x           [[buffer(0)]],
+    const device bfloat* y           [[buffer(1)]],
+    device bfloat* o                 [[buffer(2)]],
+    const constant float& s          [[buffer(3)]],
+    uint gid                         [[thread_position_in_grid]]) {
+  const float t = static_cast<float>(y[gid]) * s;
+  o[gid] = static_cast<bfloat>(static_cast<float>(x[gid]) + t);
+}
 
 // `fused.silu_scaled`: `silu(x * s)` by a constant `s`, in f32, rounded to
 // `x`'s dtype.

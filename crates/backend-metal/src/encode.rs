@@ -171,18 +171,27 @@ impl Encode for Sink<'_> {
                 .at(self.device.device(), fire)
                 .map_err(|fault| Sink::refuse(fire, fault))?;
             if profiling() {
-                let refuse = |fault: Fault| Sink::refuse(fire, fault);
-                let own = self.device.frame().map_err(refuse)?;
-                {
-                    let encoder = own.encoder();
-                    encoder.setComputePipelineState(&pipeline);
-                    for (at, arg) in args.iter().enumerate() {
-                        self.bind(&encoder, fire, at, *arg)?;
-                    }
-                    self.dispatch(&encoder, &pipeline, fire)?;
+                // Timed in the frame's own order: the frame's work so far is
+                // committed ahead of it, its later work after. A buffer of
+                // its own, committed at once, would run ahead of what the
+                // frame encoded before it and read its inputs unwritten.
+                let (fired, seconds) = self
+                    .frame
+                    .timed(|| {
+                        let encoder = self.frame.encoder();
+                        encoder.setComputePipelineState(&pipeline);
+                        Ok((|| {
+                            for (at, arg) in args.iter().enumerate() {
+                                self.bind(&encoder, fire, at, *arg)?;
+                            }
+                            self.dispatch(&encoder, &pipeline, fire)
+                        })())
+                    })
+                    .map_err(|fault| Sink::refuse(fire, fault))?;
+                fired?;
+                if let Some(seconds) = seconds {
+                    record_kernel(&profile_key(fire.entrypoint, args), seconds);
                 }
-                let seconds = own.commit_timed().map_err(refuse)?;
-                record_kernel(&profile_key(fire.entrypoint, args), seconds);
                 return Ok(());
             }
             {

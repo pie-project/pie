@@ -575,6 +575,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             .map(|d| d.rs_snapshots)
             .min()
             .unwrap_or(0),
+        step_snapshots: if all(|d| d.chunks.snapshots_per_lane) {
+            0
+        } else {
+            engine_configs
+                .iter()
+                .map(|d| d.rs_snapshots)
+                .min()
+                .unwrap_or(0)
+        },
         budget: guest_budget(&engine_configs)?,
     };
     let facts = engine_configs

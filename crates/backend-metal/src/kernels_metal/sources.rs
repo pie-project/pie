@@ -45,6 +45,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/attn/q8_mpp.metal")),
     ),
     (
+        "attn/sdpa_nax.metal",
+        include_str!(concat!(source_root!(), "/attn/sdpa_nax.metal")),
+    ),
+    (
         "attn/q8_split.metal",
         include_str!(concat!(source_root!(), "/attn/q8_split.metal")),
     ),
@@ -221,6 +225,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/linear/moe/expert_at.h")),
     ),
     (
+        "linear/moe/qmm_nax.metal",
+        include_str!(concat!(source_root!(), "/linear/moe/qmm_nax.metal")),
+    ),
+    (
         "linear/moe/route.metal",
         include_str!(concat!(source_root!(), "/linear/moe/route.metal")),
     ),
@@ -235,6 +243,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "linear/qmm_mpp.metal",
         include_str!(concat!(source_root!(), "/linear/qmm_mpp.metal")),
+    ),
+    (
+        "linear/qmm_nax.metal",
+        include_str!(concat!(source_root!(), "/linear/qmm_nax.metal")),
     ),
     (
         "linear/qmm_ptq1_0.metal",
@@ -283,6 +295,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "prim/gemm_transforms.h",
         include_str!(concat!(source_root!(), "/prim/gemm_transforms.h")),
+    ),
+    (
+        "prim/nax_frag.h",
+        include_str!(concat!(source_root!(), "/prim/nax_frag.h")),
     ),
     (
         "prim/kv_page.h",
