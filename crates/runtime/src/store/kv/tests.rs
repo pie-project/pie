@@ -461,6 +461,27 @@ fn sealed(store: &mut KvStore, ws: WorkingSetId, tokens: &[u32]) {
     seal(store, ws, 0, tokens);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_snapshot_pin_does_not_keep_evicted_pages() {
+    let mut store = KvStore::new(16, h(19));
+    store.set_keeps(true);
+    let ws = store.create_shared_working_set();
+    let tokens = prompt(1, 1);
+    let keys = keys_ahead(&store, ws, 0, &tokens);
+    sealed(&mut store, ws, &tokens);
+    let (pin, saved) = store.export(ws).unwrap();
+    let KvPageBacking::Resident(page) = saved.pages[0].backing else {
+        unreachable!("test snapshot is resident");
+    };
+    store.release_reader(pin);
+    store.release_working_set(ws, store.current_epoch());
+    let (provisional, _) = store.attach_snapshot(&keys, &tokens).unwrap();
+    store.on_vm_evicted_pages(&[page.0]);
+    store.release_working_set(provisional, store.current_epoch());
+    assert!(store.cached_run(&keys).is_empty());
+}
+
 fn kept_and_gone(store: &mut KvStore, seed: u32, pages: u64, owner: ProcessId) -> Vec<u32> {
     let tokens = prompt(seed, pages);
     let ws = store.create_shared_working_set();

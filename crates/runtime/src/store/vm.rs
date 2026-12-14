@@ -1160,9 +1160,16 @@ mod tests {
             })
         }
         fn apply(&mut self, ops: Vec<ShardMutation>) -> Result<ApplyAck> {
-            for op in &ops {
+            let n = ops.len();
+            for op in ops {
                 if self.reject_pin.load(Ordering::Acquire)
-                    && matches!(op, ShardMutation::PinPages { .. })
+                    && matches!(
+                        op,
+                        ShardMutation::PinPages {
+                            kind: PageKind::Kv,
+                            ..
+                        }
+                    )
                 {
                     return Err(Error::Exhausted {
                         resource: "kv_pages",
@@ -1170,9 +1177,8 @@ mod tests {
                         available: 0,
                     });
                 }
+                self.seen.lock().unwrap().push(op);
             }
-            let n = ops.len();
-            self.seen.lock().unwrap().extend(ops);
             Ok(ApplyAck {
                 results: vec![ApplyResult::Unit; n],
             })
@@ -1225,6 +1231,42 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_pin_failure_releases_the_record_it_pinned_first() {
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group(true);
+        for kind in [PageKind::Record, PageKind::Kv] {
+            tracker.note_alloc(kind, &[1]);
+            tracker.note_unpin(kind, &[1], UnpinMode::Droppable);
+        }
+        tracker.flush_pending_ops(&mut engine).unwrap();
+        seen.lock().unwrap().clear();
+
+        let mut pins = tracker.try_repin_local_or_build_ops(PageKind::Record, &[1]);
+        pins.extend(tracker.try_repin_local_or_build_ops(PageKind::Kv, &[1]));
+        assert!(tracker.apply_vm_pins(&mut engine, pins).is_err());
+        assert!(matches!(
+            seen.lock().unwrap().as_slice(),
+            [ShardMutation::PinPages {
+                kind: PageKind::Record,
+                ..
+            }]
+        ));
+
+        tracker.note_unpin(PageKind::Record, &[1], UnpinMode::Droppable);
+        tracker.flush_pending_ops(&mut engine).unwrap();
+        assert!(
+            seen.lock().unwrap().iter().any(|op| matches!(
+                op,
+                ShardMutation::UnpinPages {
+                    kind: PageKind::Record,
+                    ..
+                }
+            )),
+            "a failed KV pin must leave the earlier record eligible to unpin"
+        );
+    }
+
+    #[test]
     fn evicted_droppable_invalidates_kv_store_prefix_cache_and_pin_failure_restores_state() {
         let kv = Arc::new(Mutex::new(KvStore::new(16, [7u8; 32])));
         let tracker = Arc::new(VmTracker::new(64));
@@ -1232,8 +1274,18 @@ mod tests {
         // Wire `VmTracker` eviction handler directly to `KvStore::on_vm_evicted_pages`
         // (same wiring as `runtime::bootstrap`).
         let kv_cb = Arc::clone(&kv);
+        let tracker_cb = Arc::downgrade(&tracker);
         tracker.set_eviction_handler(Arc::new(move |kind, pages| {
             if kind == PageKind::Kv {
+                assert_eq!(
+                    tracker_cb
+                        .upgrade()
+                        .unwrap()
+                        .try_repin_local_or_build_ops(kind, pages)
+                        .len(),
+                    1,
+                    "lookups still require a shard pin while eviction reaches the store",
+                );
                 kv_cb.lock().unwrap().on_vm_evicted_pages(pages);
             }
         }));
@@ -1285,6 +1337,8 @@ mod tests {
         // Track page in `VmTracker`, unpin as Droppable, then simulate `EvictedDroppable`.
         tracker.note_alloc(PageKind::Kv, &[page_id]);
         tracker.note_unpin(PageKind::Kv, &[page_id], UnpinMode::Droppable);
+        let (mut engine, _, _) = open_mock_vm_group(false);
+        tracker.flush_pending_ops(&mut engine).unwrap();
         tracker.on_evicted(PageKind::Kv, vec![page_id]);
 
         // Verify `KvStore::on_vm_evicted_pages` invalidated the stale prefix entry!
