@@ -133,13 +133,15 @@ fn qwen3_8b_drafts_by_itself_and_by_its_mtp_head_as_its_older_deployments_do() {
         ENTRY_8B,
     )
     .unwrap();
-    assert_eq!(program.exclusive(), [vec!["self", "mtp"]]);
+    // The weighted head first, drafting by itself last: a checkpoint that
+    // ships the head serves it unless a deployment asks otherwise.
+    assert_eq!(program.exclusive(), [vec!["mtp", "self"]]);
     let live = program.live_parts(&src).unwrap();
     assert_eq!(live.into_iter().collect::<Vec<_>>(), ["mtp", "self"]);
     let served = program.serving_parts(&src, None, None).unwrap();
-    assert_eq!(served.into_iter().collect::<Vec<_>>(), ["self"]);
-    let served = program.serving_parts(&src, None, Some("mtp")).unwrap();
     assert_eq!(served.into_iter().collect::<Vec<_>>(), ["mtp"]);
+    let served = program.serving_parts(&src, None, Some("self")).unwrap();
+    assert_eq!(served.into_iter().collect::<Vec<_>>(), ["self"]);
 }
 
 #[test]

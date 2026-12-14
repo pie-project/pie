@@ -9,8 +9,9 @@
 #
 # It drafts by itself (the part `self`: the rows a draft layer's keys and
 # values would take) or, where `c.drafters` names it, by its MTP head (the
-# part `mtp`), one at most. Read from Hugging Face safetensors as released
-# (bf16), as Qwen releases it in FP8 (128-square blocks), as
+# part `mtp`), one at most: the head where the checkpoint ships it, unless
+# a deployment asks otherwise. Read from Hugging Face safetensors as
+# released (bf16), as Qwen releases it in FP8 (128-square blocks), as
 # compressed-tensors stores it in per-channel FP8 (RedHatAI's
 # `*-FP8-dynamic`) or as ModelOpt exports it in NVFP4; a u4g64 import also
 # reads an AWQ or GPTQ int4 export, its codes moved as they are. A
@@ -269,6 +270,6 @@ def qwen3(c, layers = None, yarn = None):
         forward,
         checkpoints = checkpoints,
         parts = parts,
-        exclusive = [["self", "mtp"]] if drafts else [],
+        exclusive = [["mtp", "self"]] if drafts else [],
         precisions = precisions,
     )
