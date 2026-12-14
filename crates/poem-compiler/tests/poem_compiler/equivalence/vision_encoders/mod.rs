@@ -7,6 +7,7 @@ use std::path::Path;
 
 use super::{Held, sparse_safetensors};
 
+pub mod convnext;
 pub mod dino2;
 pub mod dino3;
 pub mod vit;
