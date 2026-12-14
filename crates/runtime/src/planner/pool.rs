@@ -2195,23 +2195,19 @@ impl PoolPort for RegistryPool {
                 };
             }
         }
-        let (pages, returning, reclaim_rs) = if short.kv_pages > 0 {
+        let (pages, returning) = if short.kv_pages > 0 {
             self.with_kv_tagged("planner-reclaim-idle", |kv| {
-                let earlier_returns = kv.reclaim_returning();
                 let pages =
                     kv.reclaim_cache(short.kv_pages as usize, crate::policy::retention::Installed);
-                // The new count already includes the pages freed but still
-                // returning. Only the earlier returns add to that coverage.
-                let reclaim_rs = kv.page_pool().is_shared()
-                    && pages + earlier_returns < short.kv_pages as usize;
-                (pages, kv.reclaim_returning(), reclaim_rs)
+                (pages, kv.reclaim_returning())
             })
         } else {
-            (0, 0, false)
+            (0, 0)
         };
         // On a shared pool state's chunks are kv's too: what kv's cache
         // left short, its checkpoints may give.
-        let slots = if short.rs || reclaim_rs {
+        let covered = pages.max(returning);
+        let slots = if short.rs || (self.shared.is_some() && covered < short.kv_pages as usize) {
             self.with_rs(|rs| rs.reclaim_cache(crate::policy::retention::Installed))
         } else {
             0
