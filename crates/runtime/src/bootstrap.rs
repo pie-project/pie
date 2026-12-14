@@ -1044,7 +1044,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             engine,
             kv_swap_capable || swap_pages > 0,
         )
-        .with_vm_swap_pages(swap_pages);
+        .with_vm_swap_pages(swap_pages)
+        .with_vm_tracker(vm_trackers.get(engine).cloned().flatten());
         crate::planner::init_planner(
             arena_model_idx,
             engine,
@@ -1053,8 +1054,14 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         if let Some(Some(tracker)) = vm_trackers.get(engine)
             && let Some(planner) = crate::planner::planner_for(arena_model_idx, engine)
         {
+            let moved = std::sync::Arc::clone(&planner);
             tracker.set_debt_handler(std::sync::Arc::new(move |debt, _update| {
                 let _ = planner.preempt_for_pin_debt(debt);
+            }));
+            // A head short under the budget is planned again as it moves:
+            // no pool event of the runtime's tells a pressure tick.
+            tracker.set_capacity_handler(std::sync::Arc::new(move |_update| {
+                moved.budget_moved();
             }));
         }
     }

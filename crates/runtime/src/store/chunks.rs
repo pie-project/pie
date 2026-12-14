@@ -747,6 +747,12 @@ impl<I: PoolId> ShapePool<I> {
         }
     }
 
+    /// Free ids past any budget the shard states: what the pool itself
+    /// holds free ([`Self::available`] is this under the budget).
+    pub fn unbudgeted_available(&self) -> usize {
+        self.raw_available()
+    }
+
     fn raw_available(&self) -> usize {
         match &self.slots {
             Backing::Own(pool) => pool.available(0) as usize,
