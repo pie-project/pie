@@ -982,7 +982,7 @@ pub(super) async fn evict(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
     // Shard-autonomous VM eviction (`Unpin(Preserve)`): release runtime device
     // credits while retaining logical IDs so `VmPool` swaps to HostPinned/LocalDisk
     // autonomously with zero `Tiers` calls from runtime.
-    if crate::store::vm::tracker(engine).is_some() {
+    if vm_backed(engine, &stores) {
         let freed = crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-evict", |kv| {
             let live: HashSet<WorkingSetId> = working_sets
                 .iter()
@@ -1368,7 +1368,7 @@ async fn restore(
     // Shard-autonomous VM restore (`PinPages` / `PinRecords`): transfer granted
     // device credits back onto the victim's saved logical IDs and pin them in
     // `VmPool` without any `Tiers` calls from runtime.
-    if crate::store::vm::tracker(engine).is_some() {
+    if vm_backed(engine, &stores) {
         let mut pin_ops = Vec::new();
         let resumed_kv = if !working_sets.is_empty() {
             let prepared =
@@ -1933,4 +1933,15 @@ mod abandon_tests {
             "still out of service"
         );
     }
+}
+
+/// Whether the engine's device pool is the shard's VM pool: a tracker
+/// registered for the engine, or one attached to its kv store's pool (the
+/// budget the stores hand out under). Its moves are the shard's own
+/// (`Unpin(Preserve)` out, `Pin` back), never the tiers'.
+fn vm_backed(engine: usize, stores: &crate::store::registry::Stores) -> bool {
+    crate::store::vm::tracker(engine).is_some()
+        || crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-backed", |kv| {
+            kv.page_pool().vm_tracker().is_some()
+        })
 }

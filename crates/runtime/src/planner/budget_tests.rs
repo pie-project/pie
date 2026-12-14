@@ -347,3 +347,133 @@ async fn a_departed_processs_waiting_ask_ends_cancelled() {
     assert!(planner.with_inner(|inner| inner.queue.is_empty()));
     port.release_device(held);
 }
+
+/// A process holding `pages` kv pages of its own (a working set its
+/// residency names), registered and admitted.
+fn kv_holder(
+    planner: &ResidencyPlanner,
+    model: usize,
+    pages: u64,
+) -> (ProcessId, Arc<Mutex<ProcessResidency>>) {
+    use crate::store::kv::working_set::KvSuspendHandle;
+    use crate::store::kv::write::PageCommit;
+
+    let stores = get(model, 0);
+    let ws = crate::store::registry::with_kv_lock(&stores.kv, "test-holder", |kv| {
+        let ws = kv.create_working_set();
+        kv.reserve(ws, pages).unwrap();
+        let indexes: Vec<u64> = (0..pages).collect();
+        let need = kv.write_demand(ws, &indexes).unwrap();
+        let mut granted = kv.reserve_device_pages(need).expect("under the budget");
+        let prepared = kv
+            .prepare_write_reserved(ws, &indexes, &mut granted)
+            .unwrap();
+        let commits: Vec<PageCommit> = (0..pages)
+            .map(|_| PageCommit {
+                token_hashes: Vec::new(),
+                page_hash: None,
+            })
+            .collect();
+        let published = kv.publish_prepared(prepared, &commits).unwrap();
+        kv.settle(published);
+        ws
+    });
+    let pid = ProcessId::new_v4();
+    let residency = Arc::new(Mutex::new(ProcessResidency::default()));
+    residency
+        .lock()
+        .unwrap()
+        .kv_working_sets
+        .insert((model, 0, ws), KvSuspendHandle::detached());
+    register_residency(pid, Arc::downgrade(&residency));
+    planner.register(pid);
+    assert!(planner.admit(pid).now_or_never().is_some(), "seated");
+    planner.note_admitted(pid);
+    planner.with_inner(|inner| inner.procs.get_mut(&pid).unwrap().seated = true);
+    (pid, residency)
+}
+
+/// The budget stays where it is. The head asks a record (two chunks); the
+/// budget leaves one empty, and a queued holder's kv fills the rest. The
+/// pool past the budget has many chunks, which are no room. Room is made
+/// under the budget: the holder's chunks are emptied (its kv moved off the
+/// device, the shard's own move), and the head is served with no rise. A
+/// waiting head with a holder to move never waits on the budget: the
+/// victim set reads the state it lacks as kv pages to move.
+#[tokio::test(flavor = "current_thread")]
+async fn a_head_short_under_a_fixed_budget_is_served_by_emptying_chunks_it_covers() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker);
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    tracker.on_capacity(stated(5));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    let (head, _head_residency) = process(&planner);
+    let (holder, _holder_residency) = kv_holder(&planner, model, u64::from(4 * LIST));
+    assert_eq!(port.budget_free_chunks(), Some(1), "one chunk left");
+    let (rs_free, _) = port.rs_stats();
+    assert_eq!(rs_free.slots, 0, "the budget leaves no record");
+    assert!(port.free_chunks() >= 2, "the pool past it has room");
+
+    let mut ask: Ask<'_> = Box::pin(planner.acquire(head, head, one_record()));
+    // The holder waits in the queue behind the head: no fire of its is on
+    // its way, and its chunks are the budget's room.
+    let mut holder_ask: Ask<'_> = Box::pin(planner.acquire(
+        holder,
+        holder,
+        Demand {
+            kv_pages: 1,
+            rs: RsUnits::default(),
+        },
+    ));
+    let mut served = None;
+    for _ in 0..64 {
+        if let Some(acquired) = ask.as_mut().now_or_never() {
+            served = Some(acquired);
+            break;
+        }
+        let _ = holder_ask.as_mut().now_or_never();
+        tokio::task::yield_now().await;
+        planner.tick();
+    }
+    let end = head_end(&planner);
+    let acquired = served
+        .unwrap_or_else(|| panic!("served under the fixed budget; the head's plan: {end}"))
+        .expect("granted");
+    assert!(matches!(acquired, Acquired::Granted(_)));
+    assert_eq!(
+        tracker.target_capacity_pages(),
+        5 * LIST,
+        "the budget never moved"
+    );
+}
+
+/// A lone lane under the budget: no other process holds anything, and the
+/// stores under the budget count the chunks kv holds as state out. Its ask
+/// is not refused as "state pool starved" (this process alone holds what
+/// the pool holds): it waits on the budget, and is served as it rises.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lone_lane_under_the_budget_is_not_failed_as_starved() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker);
+    let port = Arc::new(RegistryPool::new(model, 0, false));
+    tracker.on_capacity(stated(5));
+    let held = port.reserve_device(4 * LIST).expect("four chunks of kv");
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    let (pid, _residency) = process(&planner);
+    let mut ask = park(&planner, pid, one_record());
+    let end = head_end(&planner);
+    assert!(end.contains("waits on the device budget"), "{end}");
+
+    tracker.on_capacity(stated(7));
+    planner.tick();
+    let acquired = ask
+        .as_mut()
+        .now_or_never()
+        .expect("served on the risen budget")
+        .expect("granted");
+    assert!(matches!(acquired, Acquired::Granted(_)));
+    drop(acquired);
+    port.release_device(held);
+}

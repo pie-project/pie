@@ -1122,6 +1122,12 @@ pub trait PoolPort: Send + Sync + 'static {
     fn budget_holds_back(&self, _kv_pages: u32, _rs: RsUnits) -> bool {
         false
     }
+    /// The chunks the device budget the shard states leaves empty for
+    /// state to open: its chunks past every chunk opened now. `None` where
+    /// no budget is stated (the pool's own free chunks are the room).
+    fn budget_free_chunks(&self) -> Option<u32> {
+        None
+    }
     /// The device pool's count of room given back (a chunk opened for
     /// state, [`crate::store::slots::SlotPool::room_gives`]): moved since
     /// a read, room has come free since.
@@ -1883,6 +1889,16 @@ impl PoolPort for RegistryPool {
                 .room_gives()
                 .wrapping_add(u64::from(self.device_stats().0) << 32),
         })
+    }
+
+    fn budget_free_chunks(&self) -> Option<u32> {
+        let target = self.budget_pages();
+        if target == 0 {
+            return None;
+        }
+        let shared = crate::store::registry::try_get(self.model, self.engine)?.shared?;
+        let free = shared.lock().unwrap().vm_combined_free_chunks(target);
+        Some(free)
     }
 
     fn budget_holds_back(&self, kv_pages: u32, rs: RsUnits) -> bool {

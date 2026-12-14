@@ -420,6 +420,15 @@ impl ResidencyPlanner {
         if !self.is_wedged() || self.waits_on_policy() {
             return;
         }
+        // A head the device budget alone holds back (the pool past it has
+        // what it asks) waits on the budget, an outside event as the
+        // governor's target is: never starved for it. The stores under a
+        // budget count every opened chunk (kv's too) as state out, so a
+        // lone lane read "alone holds what the pool holds" and was failed
+        // for room the budget's rise gives back.
+        if self.head_waits_on_budget() {
+            return;
+        }
         // Idle cache on its way to the host is neither dropped nor swept
         // while it moves, and frees its device pages when it lands (which
         // pokes the planner): the pool is not starved, it is waiting.
