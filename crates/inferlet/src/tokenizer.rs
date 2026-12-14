@@ -10,18 +10,31 @@ use std::sync::OnceLock;
 
 /// The id of the one token that spells `literal` (`"<|im_start|>"`,
 /// `"<think>"`), if the model's tokenizer has one: a special token first,
-/// then any token of the vocabulary.
+/// then the one token the tokenizer encodes it to, then any token of the
+/// vocabulary (a scan of it: milliseconds on a large vocabulary, so last).
 #[must_use]
 pub fn token_id(literal: &str) -> Option<u32> {
-    special_id(literal).or_else(|| {
-        let candidates = crate::model::tokens_with_prefix(literal.as_bytes());
-        let bytes = crate::model::token_bytes(&candidates);
-        candidates
-            .into_iter()
-            .zip(bytes)
-            .find(|(_, b)| b.as_slice() == literal.as_bytes())
-            .map(|(id, _)| id)
-    })
+    special_id(literal)
+        .or_else(|| encoded_id(literal))
+        .or_else(|| {
+            let candidates = crate::model::tokens_with_prefix(literal.as_bytes());
+            let bytes = crate::model::token_bytes(&candidates);
+            candidates
+                .into_iter()
+                .zip(bytes)
+                .find(|(_, b)| b.as_slice() == literal.as_bytes())
+                .map(|(id, _)| id)
+        })
+}
+
+/// The token `literal` encodes to, where it encodes to one that spells it.
+fn encoded_id(literal: &str) -> Option<u32> {
+    match crate::model::encode(literal).as_slice() {
+        &[id] if crate::model::token_bytes(&[id]).first()?.as_slice() == literal.as_bytes() => {
+            Some(id)
+        }
+        _ => None,
+    }
 }
 
 /// The id of the special token that spells `literal`, if the model's
