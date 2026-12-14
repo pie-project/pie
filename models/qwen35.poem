@@ -1921,7 +1921,9 @@ def checkpoints(m):
         checkpoint(
             "gguf",
             map = [],
-            recognizes = lambda ckpt: text_attribute("general.architecture") != None,
+            # A Bonsai GGUF is Hadamard-rotated (`prism.hadamard.*`): read plainly
+            # it serves noise, so its own package reads it.
+            recognizes = lambda ckpt: text_attribute("general.architecture") != None and attribute_value("prism.hadamard.sign_values") == None,
             states = attributed(arch),
             extra = read_gguf,
         ),

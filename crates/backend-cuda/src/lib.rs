@@ -207,6 +207,25 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
+        every_site_a_retired_rule_fused_folds_into_a_region_over(
+            poem_compiler::catalog::deployment_sample(),
+        );
+    }
+
+    /// [`every_site_a_retired_rule_fused_folds_into_a_region`] over every deployment, not a sample of them.
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn every_site_a_retired_rule_fused_folds_into_a_region_every_row() {
+        every_site_a_retired_rule_fused_folds_into_a_region_over(
+            poem_compiler::catalog::deployments(),
+        );
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    fn every_site_a_retired_rule_fused_folds_into_a_region_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         use poem_ir::{Def, Dim, Dtype, Linear, Operation, Trace, Ty, ValueId};
         let mut wrong = Vec::new();
         let mut census = std::collections::BTreeMap::<&str, (usize, usize, usize)>::new();
@@ -240,68 +259,81 @@ mod tests {
                 })
                 .collect();
         let empty = std::collections::BTreeMap::new();
-        for row in poem_compiler::catalog::deployments() {
-            let Ok(trace) = row.try_trace(poem_ir::Platform::Cuda) else {
-                continue;
-            };
-            let covered = poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
-            let (anchored, _) = crate::synth::annotate_anchors(covered.clone());
-            let (folded, _) =
-                poem_compiler::fuse::cover::annotate_chains(anchored, &crate::synth::serves_region);
-            for (kernel, r_cat) in &retired {
-                let count_uncovered = |t: &Trace| {
-                    let probe =
-                        poem_compiler::fuse::select::annotate_specs(t.clone(), r_cat, &empty);
-                    let mut held = (0usize, 0usize);
-                    for c in &probe.covers {
-                        if !c.candidates.iter().any(|cand| {
-                            cand.call
-                                .as_ref()
-                                .is_some_and(|call| call.symbol == *kernel)
-                        }) {
-                            continue;
-                        }
-                        let already_synth = t.covers.iter().any(|existing| {
-                            existing.span.start <= c.span.start && c.span.end <= existing.span.end
-                        });
-                        if already_synth {
-                            continue;
-                        }
-                        let (fused_ok, thin) =
-                            match probe.nodes.get(c.span.start as usize).map(|n| &n.op) {
-                                Some(Operation::Linear(Linear::Matmul { act, w, y, .. }))
-                                    if matches!(
+        let swept =
+            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
+                let mut found = Vec::new();
+                let covered =
+                    poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
+                let (anchored, _) = crate::synth::annotate_anchors(covered.clone());
+                let (folded, _) = poem_compiler::fuse::cover::annotate_chains(
+                    anchored,
+                    &crate::synth::serves_region,
+                );
+                for (kernel, r_cat) in &retired {
+                    let count_uncovered = |t: &Trace| {
+                        let probe =
+                            poem_compiler::fuse::select::annotate_specs(t.clone(), r_cat, &empty);
+                        let mut held = (0usize, 0usize);
+                        for c in &probe.covers {
+                            if !c.candidates.iter().any(|cand| {
+                                cand.call
+                                    .as_ref()
+                                    .is_some_and(|call| call.symbol == *kernel)
+                            }) {
+                                continue;
+                            }
+                            let already_synth = t.covers.iter().any(|existing| {
+                                existing.span.start <= c.span.start
+                                    && c.span.end <= existing.span.end
+                            });
+                            if already_synth {
+                                continue;
+                            }
+                            let (fused_ok, thin) =
+                                match probe.nodes.get(c.span.start as usize).map(|n| &n.op) {
+                                    Some(Operation::Linear(Linear::Matmul {
+                                        act, w, y, ..
+                                    })) if matches!(
                                         *kernel,
                                         "fused.matmul_bias"
                                             | "fused.matmul_softcap"
                                             | "fused.matmul_glu"
                                     ) =>
-                                {
-                                    (bf16(&probe, *act) && bf16(&probe, *w), narrow(&probe, *y))
-                                }
-                                _ => (true, false),
-                            };
-                        if fused_ok {
-                            held.0 += 1;
-                            held.1 += usize::from(thin);
+                                    {
+                                        (bf16(&probe, *act) && bf16(&probe, *w), narrow(&probe, *y))
+                                    }
+                                    _ => (true, false),
+                                };
+                            if fused_ok {
+                                held.0 += 1;
+                                held.1 += usize::from(thin);
+                            }
                         }
-                    }
-                    held
-                };
-                let (here, _) = count_uncovered(&covered);
-                let (left, thin) = count_uncovered(&folded);
-                let held = census.entry(*kernel).or_default();
-                held.0 += here;
-                held.1 += usize::from(here > 0);
-                held.2 += thin;
-                if left > thin {
-                    wrong.push(format!(
-                        "{}: {} of {here} `{kernel}` sites left",
-                        row.name,
-                        left - thin
+                        held
+                    };
+                    let (here, _) = count_uncovered(&covered);
+                    let (left, thin) = count_uncovered(&folded);
+                    found.push((
+                        *kernel,
+                        here,
+                        thin,
+                        (left > thin).then(|| {
+                            format!(
+                                "{}: {} of {here} `{kernel}` sites left",
+                                row.name,
+                                left - thin
+                            )
+                        }),
                     ));
                 }
-            }
+                found
+            });
+        for (kernel, here, thin, left) in swept.into_iter().flatten() {
+            let held = census.entry(kernel).or_default();
+            held.0 += here;
+            held.1 += usize::from(here > 0);
+            held.2 += thin;
+            wrong.extend(left);
         }
         eprintln!("retired sites (fused, deployments, too narrow to fold): {census:?}");
         assert!(
@@ -320,10 +352,29 @@ mod tests {
     #[cfg(feature = "device")]
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
+        every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
+            poem_compiler::catalog::sample(),
+        );
+    }
+
+    /// [`every_unconditional_pack_cover_has_a_variant_for_its_dtypes`] over every row and split the catalog builds, not a sample of them.
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_every_row() {
+        every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
+            poem_compiler::catalog::every(),
+        );
+    }
+
+    #[cfg(feature = "device")]
+    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let unfit: Vec<String> =
-            poem_compiler::catalog::sweep(poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -400,10 +451,25 @@ mod tests {
     #[cfg(feature = "device")]
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
+        every_fused_op_its_rules_form_is_one_dispatch_fires_over(poem_compiler::catalog::sample());
+    }
+
+    /// [`every_fused_op_its_rules_form_is_one_dispatch_fires`] over every row and split the catalog builds, not a sample of them.
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn every_fused_op_its_rules_form_is_one_dispatch_fires_every_row() {
+        every_fused_op_its_rules_form_is_one_dispatch_fires_over(poem_compiler::catalog::every());
+    }
+
+    #[cfg(feature = "device")]
+    fn every_fused_op_its_rules_form_is_one_dispatch_fires_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let refused: std::collections::BTreeSet<String> =
-            poem_compiler::catalog::sweep(poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -682,74 +748,110 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
+        no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
+            poem_compiler::catalog::deployment_sample(),
+        );
+    }
+
+    /// [`no_region_of_a_catalog_deployment_lands_over_its_inputs`] over every deployment, not a sample of them.
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[test]
+    #[ignore = "every row: the nightly sweep"]
+    fn no_region_of_a_catalog_deployment_lands_over_its_inputs_every_row() {
+        no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
+            poem_compiler::catalog::deployments(),
+        );
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    fn no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
+        rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    ) {
         let (mut wrong, mut held, mut planned, mut unplanned) =
             (Vec::new(), 0usize, 0usize, Vec::new());
         let profile = poem_compiler::DeviceProfile::default();
         let catalog = poem_compiler::kernels::builtin_catalog("cuda");
         let empty = std::collections::BTreeMap::new();
-        for row in poem_compiler::catalog::deployments() {
-            let Ok(trace) = row.try_trace(poem_ir::Platform::Cuda) else {
-                continue;
-            };
-            let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
-            let (anchored, _) = crate::synth::annotate_anchors(covered);
-            let (folded, _) =
-                poem_compiler::fuse::cover::annotate_chains(anchored, &crate::synth::serves_region);
-            let regions: Vec<(Vec<poem_ir::ValueId>, Vec<poem_ir::ValueId>)> = folded
-                .covers
-                .iter()
-                .filter_map(|cover| {
-                    let is_synth = cover.candidates.iter().any(|c| {
-                        matches!(
-                            c.binding,
-                            poem_ir::Binding::SynthRegion(_)
-                                | poem_ir::Binding::SynthAnchored(_)
-                                | poem_ir::Binding::SynthEpilogue(_)
-                        )
-                    });
-                    is_synth.then(|| (cover.ins.clone(), cover.outs.clone()))
-                })
-                .collect();
-            if regions.is_empty() {
-                continue;
-            }
-            let load = engine::load::Budgets {
-                max_lanes: 4,
-                max_tokens: 2048,
-                ..engine::load::Budgets::default()
-            };
-            let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
-            if let Some(ladder) = crate::api::patch_ladder(&folded, &load) {
-                budgets = budgets.with_patches(ladder);
-            }
-            if let Some(ladder) =
-                poem_compiler::VoxelLadder::of(&folded, Some(4096), None, load.max_lanes)
-            {
-                budgets = budgets.with_voxels(ladder);
-            }
-            let Ok(compiled) = poem_compiler::compile_axes(&folded, &budgets, &profile) else {
-                unplanned.push(row.name.clone());
-                continue;
-            };
-            planned += 1;
-            let arena = &compiled.arena;
-            let fire = poem_compiler::FireRows::ceilings(&budgets);
-            for (ins, outs) in regions {
-                for out in &outs {
-                    for input in &ins {
-                        let shared = arena.root(*out) == arena.root(*input);
-                        let overlap = match (arena.window(*out, fire), arena.window(*input, fire)) {
-                            (Some(a), Some(b)) => {
-                                held += 1;
-                                a.offset < b.offset + b.bytes && b.offset < a.offset + a.bytes
+        // Each deployment's region reads the arena holds and those it lands
+        // over, or its name where it is not planned; none where no region.
+        let swept = poem_compiler::catalog::sweep_over(
+            rows,
+            poem_ir::Platform::Cuda,
+            |row, trace| -> Option<Result<(usize, Vec<String>), String>> {
+                let (mut held, mut wrong) = (0usize, Vec::new());
+                let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
+                let (anchored, _) = crate::synth::annotate_anchors(covered);
+                let (folded, _) = poem_compiler::fuse::cover::annotate_chains(
+                    anchored,
+                    &crate::synth::serves_region,
+                );
+                let regions: Vec<(Vec<poem_ir::ValueId>, Vec<poem_ir::ValueId>)> = folded
+                    .covers
+                    .iter()
+                    .filter_map(|cover| {
+                        let is_synth = cover.candidates.iter().any(|c| {
+                            matches!(
+                                c.binding,
+                                poem_ir::Binding::SynthRegion(_)
+                                    | poem_ir::Binding::SynthAnchored(_)
+                                    | poem_ir::Binding::SynthEpilogue(_)
+                            )
+                        });
+                        is_synth.then(|| (cover.ins.clone(), cover.outs.clone()))
+                    })
+                    .collect();
+                if regions.is_empty() {
+                    return None;
+                }
+                let load = engine::load::Budgets {
+                    max_lanes: 4,
+                    max_tokens: 2048,
+                    ..engine::load::Budgets::default()
+                };
+                let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
+                if let Some(ladder) = crate::api::patch_ladder(&folded, &load) {
+                    budgets = budgets.with_patches(ladder);
+                }
+                if let Some(ladder) =
+                    poem_compiler::VoxelLadder::of(&folded, Some(4096), None, load.max_lanes)
+                {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let Ok(compiled) = poem_compiler::compile_axes(&folded, &budgets, &profile) else {
+                    return Some(Err(row.name.clone()));
+                };
+                let arena = &compiled.arena;
+                let fire = poem_compiler::FireRows::ceilings(&budgets);
+                for (ins, outs) in regions {
+                    for out in &outs {
+                        for input in &ins {
+                            let shared = arena.root(*out) == arena.root(*input);
+                            let overlap =
+                                match (arena.window(*out, fire), arena.window(*input, fire)) {
+                                    (Some(a), Some(b)) => {
+                                        held += 1;
+                                        a.offset < b.offset + b.bytes
+                                            && b.offset < a.offset + a.bytes
+                                    }
+                                    _ => false,
+                                };
+                            if shared || overlap {
+                                wrong.push(format!("{}: {out:?} over {input:?}", row.name));
                             }
-                            _ => false,
-                        };
-                        if shared || overlap {
-                            wrong.push(format!("{}: {out:?} over {input:?}", row.name));
                         }
                     }
                 }
+                Some(Ok((held, wrong)))
+            },
+        );
+        for row in swept.into_iter().flatten() {
+            match row {
+                Ok((reads, over)) => {
+                    planned += 1;
+                    held += reads;
+                    wrong.extend(over);
+                }
+                Err(name) => unplanned.push(name),
             }
         }
         eprintln!(

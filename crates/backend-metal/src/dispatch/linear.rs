@@ -1494,6 +1494,26 @@ impl Run<'_> {
                         self.tensor(*y)?,
                     );
                 }
+                // A prefill's routes, sorted and batched a tile of rows an
+                // expert; a decode's few, a routed row at a time.
+                if let Some(scratch) = self.routed_rooms()?
+                    && linear::moe::matmul_select_dense_batched(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*bank)?,
+                        self.expert_table(*bank),
+                        self.tensor(*routes)?,
+                        self.experts(*routes),
+                        scratch,
+                        self.tensor(*y)?,
+                        self.tuning(),
+                    )?
+                {
+                    // The batched pass ran over the routed rooms, which the
+                    // precast room overlaps.
+                    self.knock_table();
+                    return Ok(());
+                }
                 linear::moe::matmul_select_tabled(
                     self.ctx(),
                     self.tensor(*x)?,

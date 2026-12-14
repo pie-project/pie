@@ -405,7 +405,19 @@ fn no_region_lands_an_output_over_its_input() {
 /// trace still checks.
 #[test]
 fn every_folded_catalog_trace_checks() {
-    let rows = poem_compiler::catalog::deployments();
+    every_folded_catalog_trace_checks_over(poem_compiler::catalog::deployment_sample());
+}
+
+/// [`every_folded_catalog_trace_checks`] over every deployment, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn every_folded_catalog_trace_checks_every_row() {
+    every_folded_catalog_trace_checks_over(poem_compiler::catalog::deployments());
+}
+
+fn every_folded_catalog_trace_checks_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let wrong = poem_compiler::catalog::sweep_over(rows, poem::Platform::Cuda, |row, t| {
         let mut wrong: Vec<String> = Vec::new();
         let (folded, bodies) = annotate_chains(t.clone(), SERVES);
@@ -430,7 +442,19 @@ fn every_folded_catalog_trace_checks() {
 /// the one before, and the row core schedules its region.
 #[test]
 fn every_catalog_chain_has_a_body() {
-    let rows = poem_compiler::catalog::deployments();
+    every_catalog_chain_has_a_body_over(poem_compiler::catalog::deployment_sample());
+}
+
+/// [`every_catalog_chain_has_a_body`] over every deployment, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn every_catalog_chain_has_a_body_every_row() {
+    every_catalog_chain_has_a_body_over(poem_compiler::catalog::deployments());
+}
+
+fn every_catalog_chain_has_a_body_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let each = poem_compiler::catalog::sweep_over(rows, poem::Platform::Cuda, |row, t| {
         let mut wrong: Vec<String> = Vec::new();
         let (mut formed, mut ops) = (0usize, 0usize);

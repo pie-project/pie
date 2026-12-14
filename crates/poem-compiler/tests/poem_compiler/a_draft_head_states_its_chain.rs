@@ -14,7 +14,14 @@ fn mtp_row(id: &str) -> &'static poem_compiler::catalog::Deployment {
 fn a_draft_head_states_its_chain_every_case() {
     one_unchained_layer_drafts_one();
     a_chained_head_drafts_its_chain();
-    every_head_output_states_a_depth();
+    every_head_output_states_a_depth(poem_compiler::catalog::deployment_sample());
+}
+
+/// [`a_draft_head_states_its_chain_every_case`]'s depths over every deployment, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn every_head_output_states_a_depth_every_row() {
+    every_head_output_states_a_depth(poem_compiler::catalog::deployments());
 }
 
 /// Qwen3.5's head is one MTP layer, not chained: its `mtp.drafts` holds four
@@ -36,9 +43,11 @@ fn a_chained_head_drafts_its_chain() {
 /// A text that reads `mtp.drafts` out from a head states the head's depth;
 /// a block drafter's block is its own fact, and nothing states a depth for
 /// an output it does not have.
-fn every_head_output_states_a_depth() {
+fn every_head_output_states_a_depth(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let mut heads = 0;
-    for row in poem_compiler::catalog::deployments() {
+    for row in rows {
         let Ok(trace) = row.try_trace(Platform::Cuda) else {
             continue;
         };

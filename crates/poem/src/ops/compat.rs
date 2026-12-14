@@ -402,20 +402,23 @@ pub(crate) mod elemwise {
             );
             cur = mul(&cur, s);
         }
+        // Spelled op for op as `models/lib/elemwise.poem`'s `hadamard`, the
+        // trace the backends' `fused.hadamard` cover is written against: each
+        // scalar a fill of its own beside the value it meets. A spelling that
+        // shares them lowers to the ~13 elementwise launches a butterfly stage
+        // is, every turn, instead of the one FWHT kernel.
         let cols = iota(x, w);
         let stages = block.trailing_zeros();
         for stage in 0..stages {
-            let half = 1u32 << stage;
-            let stride = half << 1;
-            let half_f = fill(x, half as f32);
-            let stride_f = fill(x, stride as f32);
-            let in_stride = mod_(&cols, &stride_f);
-            let upper = ge(&in_stride, &half_f);
-            let mate = select(&upper, &sub(&cols, &half_f), &add(&cols, &half_f));
-            let pv = peer(&cur, &mate);
+            let half = (1u32 << stage) as f32;
+            let in_stride = mod_(&cols, &fill(&cols, 2.0 * half));
+            let upper = ge(&in_stride, &fill(&in_stride, half));
+            let below = sub(&cols, &fill(&cols, half));
+            let above = add(&cols, &fill(&cols, half));
+            let pv = peer(&cur, &select(&upper, &below, &above));
             cur = select(&upper, &sub(&pv, &cur), &add(&cur, &pv));
         }
-        let inv = fill(x, 1.0 / (block as f32).sqrt());
+        let inv = fill(&cur, 1.0 / (block as f32).sqrt());
         cast(&mul(&cur, &inv), x.dtype())
     }
 

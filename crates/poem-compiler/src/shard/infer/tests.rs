@@ -184,10 +184,10 @@ fn a_resumed_walk_infers_as_a_fresh_one() {
         "kimik31-pro-bf16-mxfp4-kv-bf16",
         "kimik31-pro-bf16-mxfp4-kv-bf16-tp8",
     ];
+    // Each looked up by name: walking `splits()` to filter it builds all of them.
     resumed_walks_infer_as_fresh_ones(
-        crate::catalog::deployments()
-            .chain(crate::catalog::splits())
-            .filter(|row| rows.contains(&row.name.as_str())),
+        rows.iter()
+            .map(|name| crate::catalog::deployment(name).expect("a listed row")),
     );
 }
 
@@ -195,7 +195,5 @@ fn a_resumed_walk_infers_as_a_fresh_one() {
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn a_resumed_walk_infers_as_a_fresh_one_every_row() {
-    resumed_walks_infer_as_fresh_ones(
-        crate::catalog::deployments().chain(crate::catalog::splits()),
-    );
+    resumed_walks_infer_as_fresh_ones(crate::catalog::every());
 }

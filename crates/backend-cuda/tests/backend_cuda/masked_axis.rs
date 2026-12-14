@@ -50,8 +50,29 @@ fn unmaskable_arms(trace: &Trace) -> usize {
 /// carries no selection and no relative bias. What stays fixed is the
 /// families that must keep declaring it, the ones a kernel gap keeps from
 /// it, and that no row asks for a mask on an arm the kernel refuses one on.
+/// Over the catalog's sample, and [`MASKLESS_RIG`]'s row, which it names.
 #[test]
 fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
+    let rig = poem_compiler::catalog::deployment(MASKLESS_RIG);
+    let mut names = std::collections::BTreeSet::new();
+    the_masked_axis_over(
+        poem_compiler::catalog::sample()
+            .chain(rig)
+            .filter(|row| names.insert(row.name.clone())),
+    );
+}
+
+/// [`the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot`]
+/// over every row and split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn the_masked_axis_every_row() {
+    the_masked_axis_over(poem_compiler::catalog::every());
+}
+
+const MASKLESS_RIG: &str = "glm5-a12b-bf16-kv-bf16";
+
+fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
     const DECLARE: [&str; 22] = [
         "gemma4-",
         "diffusiongemma-",
@@ -77,22 +98,34 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
         "qwen38-",
     ];
     const GAPPED: [&str; 3] = ["dsv4-", "glm5-", "kimik3-"];
-    const MASKLESS_RIG: &str = "glm5-a12b-bf16-kv-bf16";
 
+    let rows: Vec<_> = rows.collect();
+    let swept =
+        poem_compiler::catalog::sweep_over(rows.iter().copied(), Platform::Cuda, |row, trace| {
+            (
+                row.name.clone(),
+                masked_arms(&trace),
+                unmaskable_arms(&trace) > 0,
+            )
+        });
+    if swept.len() < rows.len() {
+        for row in &rows {
+            if !swept.iter().any(|(name, ..)| *name == row.name) {
+                drop(row.trace(Platform::Cuda));
+            }
+        }
+    }
     let mut declaring: Vec<(String, usize)> = Vec::new();
     let mut maskless: Vec<String> = Vec::new();
     let mut unmaskable: Vec<String> = Vec::new();
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
-        let deployment = row.name.as_str();
-        let trace = row.trace(Platform::Cuda);
-        let arms = masked_arms(&trace);
-        if arms > 0 {
-            declaring.push((deployment.to_string(), arms));
-        } else {
-            maskless.push(deployment.to_string());
+    for (deployment, arms, refused) in swept {
+        if refused {
+            unmaskable.push(deployment.clone());
         }
-        if unmaskable_arms(&trace) > 0 {
-            unmaskable.push(deployment.to_string());
+        if arms > 0 {
+            declaring.push((deployment, arms));
+        } else {
+            maskless.push(deployment);
         }
     }
 

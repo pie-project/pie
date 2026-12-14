@@ -182,6 +182,11 @@ pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> 
         platform,
         &source.path,
     )?;
+    let (deployment, contract) = match args.deployment {
+        Some(_) => (deployment, contract),
+        None => pinned_sibling(&deployment, &source, &opened, &metadata, platform)
+            .unwrap_or((deployment, contract)),
+    };
     let deployment = deployment.as_str();
     drop(opened);
 
@@ -1342,8 +1347,11 @@ pub fn resolve_source(source: &str) -> Result<Source> {
             .unwrap_or("model")
             .to_string()
     };
+    // Absolute: the plan's shard paths already carry a relative source's
+    // directory, and the walk joins them onto `base()` again
+    // (`src/m/src/m/model.safetensors`).
     Ok(Source {
-        path: path.to_path_buf(),
+        path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
         name,
         origin: canonical.display().to_string(),
     })
@@ -1441,6 +1449,79 @@ fn choose_deployment(
     )
 }
 
+/// A sibling of `chosen` (the same deployment of another model) whose
+/// tokenizer contract pins markers this checkpoint's tokenizer holds at their
+/// ids, where `chosen` pins none: two releases whose weights and
+/// configuration match (Qwen3.6-27B and Qwen3.8-27B) are told apart by their
+/// tokenizers alone, and the one that pins its own is the more specific.
+fn pinned_sibling(
+    chosen: &str,
+    source: &Source,
+    opened: &ztensor::Source,
+    metadata: &Metadata,
+    platform: Platform,
+) -> Option<(String, ModelContract)> {
+    let first = runtime::catalog::deployment(chosen)?;
+    if !first.model.tokenizer.pinned.is_empty() {
+        return None;
+    }
+    let suffix = chosen.strip_prefix(first.model.id.as_str())?;
+    let tokenizer = tokenizer::Tokenizer::from_file(&tokenizer_path(source)?).ok()?;
+    // A release's own chat template, where it ships one: a sibling whose
+    // template takes a reasoning effort is not the release whose template
+    // takes none (mlx-community's Qwen3.6 conversions carry Qwen3.8's
+    // tokenizer, pins and all).
+    let shipped = shipped_chat_template(source);
+    runtime::catalog::deployments()
+        .into_iter()
+        .find_map(|other| {
+            let pins = &other.model.tokenizer.pinned;
+            if other.model.id == first.model.id
+                || pins.is_empty()
+                || other.model.arch != first.model.arch
+                || other.name.strip_prefix(other.model.id.as_str()) != Some(suffix)
+            {
+                return None;
+            }
+            let contract = tokenizer::contract::Contract {
+                markers: other.markers(),
+                pinned: pins.clone(),
+            };
+            contract.verify(&tokenizer).ok()?;
+            if other.model.template.reasoning_effort
+                && !first.model.template.reasoning_effort
+                && shipped.as_deref().is_some_and(|t| !t.contains("reasoning_effort"))
+            {
+                return None;
+            }
+            runtime::engine::load::conversion_contract_named(
+                opened,
+                metadata,
+                platform,
+                &other.name,
+            )
+            .ok()
+            .map(|(name, contract)| (name.to_string(), contract))
+        })
+}
+
+/// The chat template `source` ships: `chat_template.jinja`, or the
+/// `chat_template` string of its `tokenizer_config.json`.
+fn shipped_chat_template(source: &Source) -> Option<String> {
+    if source.path.is_file() {
+        return None;
+    }
+    if let Ok(text) = std::fs::read_to_string(source.path.join("chat_template.jinja")) {
+        return Some(text);
+    }
+    let config = std::fs::read_to_string(source.path.join("tokenizer_config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&config).ok()?;
+    config
+        .get("chat_template")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+}
+
 fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyhow::Error {
     anyhow!(
         "{}: no deployment this build ships claims this checkpoint, so nothing here can say \
@@ -1521,11 +1602,13 @@ fn decodes_a_packed_plane(expr: &Expr, checkpoint: &Metadata, contract: &ModelCo
             } => src,
             _ => return,
         };
-        if !matches!(
-            yields(operand, checkpoint, contract),
-            Some(Encoding::Raw(_))
-        ) {
-            decodes = true;
+        match yields(operand, checkpoint, contract) {
+            Some(Encoding::Raw(_)) => {}
+            // A self-contained block (K-quants, PTQ1_0) carries its own
+            // factors and decodes on its own: Bonsai's ternary token table is
+            // gathered whole, so it lands decoded beside layers kept as stored.
+            Some(Encoding::Quant(spec)) if spec.scheme.is_self_contained() => {}
+            _ => decodes = true,
         }
     });
     decodes
@@ -1586,8 +1669,15 @@ pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
         }
         let raw =
             std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        serde_json::from_slice::<serde_json::Value>(&raw)
-            .map_err(|err| anyhow!("cannot parse {}: {err}", path.display()))?;
+        if let Err(err) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            // Python's json writes `Infinity` and `NaN` bare; the carried
+            // config is spelled as JSON reads it.
+            let text = String::from_utf8_lossy(&raw);
+            let spelled = checkpoint::file::snapshot::python_literals(&text);
+            serde_json::from_str::<serde_json::Value>(&spelled)
+                .map_err(|_| anyhow!("cannot parse {}: {err}", path.display()))?;
+            return Ok(Some(spelled.into_bytes()));
+        }
         return Ok(Some(raw));
     }
     Ok(None)
