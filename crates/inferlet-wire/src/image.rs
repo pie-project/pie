@@ -38,9 +38,41 @@ pub fn base64(body: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Standard, padded base64.
+pub fn to_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_reads_back_what_it_writes() {
+        assert_eq!(to_base64(b""), "");
+        assert_eq!(to_base64(b"h"), "aA==");
+        assert_eq!(to_base64(b"he"), "aGU=");
+        assert_eq!(to_base64(b"hello"), "aGVsbG8=");
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(base64(&to_base64(&all)).unwrap(), all);
+    }
 
     #[test]
     fn a_data_url_decodes_and_a_remote_one_is_refused() {

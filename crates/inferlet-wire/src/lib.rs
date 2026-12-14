@@ -6,6 +6,7 @@
 //!   Anthropic message or a Gemini `generateContent`, as one
 //!   [`ChatRequest`] and the [`ChatProtocol`] it came in on; a request that
 //!   does not read is an [`ApiError`] in that API's shape.
+//! - [`images`]: OpenAI's `/v1/images/generations`, read and answered.
 //! - [`ChatStream`] and the `sse_*` functions: a streamed reply's
 //!   [`Frame`]s, fed what the generation produced. [`emit_json`]: an
 //!   unstreamed reply's body. [`emit_error`]: what a driver fails with.
@@ -24,6 +25,7 @@ pub mod error;
 pub mod frame;
 mod gemini;
 pub mod image;
+pub mod images;
 mod openai;
 pub mod reply;
 pub mod request;
