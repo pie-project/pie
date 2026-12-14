@@ -2660,6 +2660,55 @@ pub fn hunyuan3_image_release(deployment: &str) -> Tensors {
     })
 }
 
+/// A Muse Spark transformers release (its text model under
+/// `model.language_model.`) of the deployment `deployment`'s widths: each
+/// layer's routed experts' gate and up banks one `gate_up_proj` (rows
+/// joined), their down bank one `down_proj`.
+pub fn muse_spark_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let t = "model.language_model.";
+    let mut exact: Vec<(String, String)> = vec![
+        ("embed".into(), format!("{t}embed_tokens.weight")),
+        ("final_norm.w".into(), format!("{t}norm.weight")),
+        ("lm_head".into(), "lm_head.weight".into()),
+    ];
+    for (x, y) in [
+        ("attn_norm.w", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("g", "self_attn.gate_proj.weight"),
+        ("o_proj", "self_attn.o_proj.weight"),
+        ("attn_gate", "post_attention_residual_gate.gate"),
+        ("pre_ffw_norm.w", "pre_feedforward_layernorm.weight"),
+        ("post_ffw_scale", "post_feedforward_layernorm.weight"),
+        ("ffw_gate", "post_feedforward_residual_gate.gate"),
+        ("mlp.router", "mlp.gate.weight"),
+        ("mlp.router_bias", "mlp.gate.e_score_correction_bias"),
+        ("mlp.pool", "mlp.pre_expert_proj.weight"),
+        ("mlp.pool_norm.w", "mlp.pre_expert_norm.weight"),
+        ("mlp.expert_scale", "mlp.experts.post_expert_norm.weight"),
+        ("mlp.unpool", "mlp.post_expert_proj.weight"),
+        ("mlp.down", "mlp.experts.down_proj"),
+    ] {
+        exact.push((format!("layers.{{}}.{x}"), format!("{t}layers.{{}}.{y}")));
+    }
+    let exact_b = borrowed(&exact);
+    let plain = by_names(&exact_b, &[]);
+    release(&params, |p, path, at| {
+        let segs: Vec<&str> = path.split('.').collect();
+        if segs.len() == 4
+            && segs[0] == "layers"
+            && segs[2] == "mlp"
+            && (segs[3] == "gate" || segs[3] == "up")
+        {
+            let name = format!("{t}layers.{}.mlp.experts.gate_up_proj", segs[1]);
+            return vec![(name, vec![at[0], 2 * at[1], at[2]])];
+        }
+        plain(p, path, at)
+    })
+}
+
 /// What a family's minimum faults (the playbook's §8) are set against.
 pub struct Faults {
     /// A deployment storing bf16 alone and the entry serving it, whose
