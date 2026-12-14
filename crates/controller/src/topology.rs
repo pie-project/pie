@@ -38,13 +38,15 @@ fn pool_roster(cluster: &Cluster) -> Vec<PoolEndpoint> {
     pools
 }
 
-pub fn reassign(cluster: &Cluster) -> (Topology, RoutingTable) {
-    let topology = Topology {
+pub fn worker_topology(cluster: &Cluster) -> Topology {
+    Topology {
         epoch: cluster.worker_epoch,
         gateways: gateway_roster(cluster),
         pools: pool_roster(cluster),
-    };
+    }
+}
 
+pub fn routing_table(cluster: &Cluster) -> RoutingTable {
     let healthy_ep = cluster.healthy_ep_groups();
     let mut workers: Vec<RoutableWorker> = cluster
         .workers
@@ -67,17 +69,11 @@ pub fn reassign(cluster: &Cluster) -> (Topology, RoutingTable) {
         })
         .collect();
     workers.sort_unstable_by_key(|r| r.id.0);
-    let routing = RoutingTable {
-        epoch: cluster.gateway_epoch,
+    RoutingTable {
+        epoch: 0,
         workers,
         author: cluster.author(),
-    };
-
-    (topology, routing)
-}
-
-pub fn routing_only(cluster: &Cluster) -> RoutingTable {
-    reassign(cluster).1
+    }
 }
 
 pub fn empty_routing() -> RoutingTable {
@@ -110,7 +106,7 @@ mod tests {
         let w = cluster.insert_worker(Role::Decode, "m".into(), "10.0.0.1:7000".into(), now);
         let g = cluster.insert_gateway("10.0.0.9:8080".into(), now);
 
-        let (topology, _routing) = reassign(&cluster);
+        let topology = worker_topology(&cluster);
         assert_eq!(topology.gateways.len(), 1);
         assert_eq!(topology.gateways[0].id, g);
 
