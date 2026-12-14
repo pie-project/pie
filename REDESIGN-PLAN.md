@@ -232,3 +232,11 @@ Pre-existing failure on main, not caused by the redesign:
   Qwen3.5 dflash spec is `qwen35-d9b`.
 - **Driver performance (open).** One single-launch bench measured chatml at about 9% under compat
   (316 vs 347 tok/s). Run-to-run noise is about ±7%. An interleaved A/B bench is pending.
+- **Checkpoint formats in new-style models.** `checkpoints(b, s)` may return a list of
+  `checkpoint(name, recognizes=, extra = extra(b, s))`. The import picks with the existing
+  `read_one`, which requires exactly one format to recognize the checkpoint. There are no
+  `states=`: nothing is checked against config.json or GGUF attributes (REDESIGN §4).
+  `recognizes` tests tensor names only. `read_weight` checks each declared shape against the
+  stored extent and fails at boot, naming the tensor. Values with no tensor shape (rope theta,
+  eps) are what the entry file states, unchecked. Parts are collected per chosen format in
+  `live_parts`.
