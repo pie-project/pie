@@ -2191,6 +2191,7 @@ fn pattern_eval_globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         crate::star::package::base()
             .with(crate::star::manifest::manifest)
+            .with(crate::star::tokenizers::globals)
             .with(crate::star::layout::layout)
             .with(crate::star::module::globals)
             .with(crate::star::state::globals)

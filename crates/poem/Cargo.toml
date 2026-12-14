@@ -20,6 +20,7 @@ star = ["dep:starlark", "dep:allocative", "dep:starlark_derive"]
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 checkpoint = { path = "../checkpoint" }
 ztensor = { workspace = true }
+tokenizer = { path = "../tokenizer" }
 anyhow = "1"
 blake3 = "1.8"
 serde = { version = "1.0", features = ["derive"] }

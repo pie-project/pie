@@ -534,28 +534,6 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// `markers` the vocabulary must hold, `pinned` at the id given, and the
-    /// marker groups each of `parts` adds when served.
-    fn tokenizer<'v>(
-        #[starlark(require = named, default = UnpackList::default())] markers: UnpackList<
-            UnpackList<String>,
-        >,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        pinned: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        parts: UnpackDictEntries<String, UnpackList<UnpackList<String>>>,
-    ) -> anyhow::Result<Tokenizer> {
-        Ok(Tokenizer {
-            markers: markers.items.into_iter().map(|g| g.items).collect(),
-            pinned: pinned.entries,
-            parts: parts
-                .entries
-                .into_iter()
-                .map(|(part, groups)| (part, groups.items.into_iter().map(|g| g.items).collect()))
-                .collect(),
-        })
-    }
-
     /// The model specification `id`: metadata (`template`, `tokenizer`, `mini`,
     /// `parts`, `drafters`, `taps`, `arch`, `layers`, `vocab`, `schema`) plus
     /// arbitrary architecture hyperparameters `**arch_cfg` preserved as the
@@ -681,6 +659,33 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
                 layers: None,
                 experts: None,
             },
+        })
+    }
+}
+
+/// The older `tokenizer(markers = ..., pinned = ..., parts = ...)`, which the
+/// `tokenizer` global still answers when called.
+#[starlark_module]
+pub(crate) fn legacy_tokenizer(builder: &mut GlobalsBuilder) {
+    /// `markers` the vocabulary must hold, `pinned` at the id given, and the
+    /// marker groups each of `parts` adds when served.
+    fn tokenizer<'v>(
+        #[starlark(require = named, default = UnpackList::default())] markers: UnpackList<
+            UnpackList<String>,
+        >,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        pinned: UnpackDictEntries<String, u32>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        parts: UnpackDictEntries<String, UnpackList<UnpackList<String>>>,
+    ) -> anyhow::Result<Tokenizer> {
+        Ok(Tokenizer {
+            markers: markers.items.into_iter().map(|g| g.items).collect(),
+            pinned: pinned.entries,
+            parts: parts
+                .entries
+                .into_iter()
+                .map(|(part, groups)| (part, groups.items.into_iter().map(|g| g.items).collect()))
+                .collect(),
         })
     }
 }

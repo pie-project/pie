@@ -33,6 +33,7 @@ pub(crate) fn globals() -> &'static Globals {
             .with(crate::star::forward::ops)
             .with(crate::star::formats::formats)
             .with(crate::star::program::globals)
+            .with(crate::star::tokenizers::globals)
             .build()
     });
     &ALL

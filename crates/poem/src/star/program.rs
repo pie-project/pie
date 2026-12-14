@@ -24,6 +24,10 @@ use starlark_derive::{starlark_module, starlark_value};
 use crate::star::module::Stage;
 use crate::star::package::{Evaluated, top_level_bindings};
 use crate::star::source::Source;
+use crate::star::tokenizers::{Reads, SpecValue};
+use starlark::environment::Module;
+use starlark::eval::Evaluator;
+use tokenizer::TokenizerSpec;
 
 /// A program's model: its state, the forward it runs over it, and how its
 /// checkpoints are read onto it.
@@ -114,6 +118,7 @@ pub struct Program {
     modules: BTreeMap<String, FrozenModule>,
     order: Vec<String>,
     model: OwnedFrozenValue,
+    tokenizers: BTreeMap<String, (TokenizerSpec, Vec<String>)>,
 }
 
 impl std::fmt::Debug for Program {
@@ -155,11 +160,13 @@ impl Program {
                 model.value().get_type()
             );
         }
+        let tokenizers = tokenizers_of(&key, &model)?;
         Ok(Program {
             entry: key,
             modules,
             order,
             model,
+            tokenizers,
         })
     }
 
@@ -199,10 +206,79 @@ impl Program {
             .is_some_and(|m| m.names().any(|n| n.as_str() == name))
     }
 
+    /// The model's tokenizers: each field of its state that holds one, by the
+    /// field's name, with the paths `checkpoints(b, s)` reads it from (none
+    /// when it states none, so the checkpoint's source must be given apart).
+    #[must_use]
+    pub fn tokenizers(&self) -> &BTreeMap<String, (TokenizerSpec, Vec<String>)> {
+        &self.tokenizers
+    }
+
     fn frozen_model(&self) -> &FrozenModel {
         self.model
             .value()
             .downcast_ref::<FrozenModel>()
             .expect("`open` checked `MODEL` is a model")
     }
+}
+
+/// The tokenizers of the model `model` binds (the entry at `entry`): the
+/// fields of its state that hold one, and where its `checkpoints(b, s)` reads
+/// each from. Only `b.read_tokenizer` is answered while they are read.
+fn tokenizers_of(
+    entry: &str,
+    model: &OwnedFrozenValue,
+) -> anyhow::Result<BTreeMap<String, (TokenizerSpec, Vec<String>)>> {
+    let frozen = model
+        .value()
+        .downcast_ref::<FrozenModel>()
+        .expect("`open` checked `MODEL` is a model");
+    let mut fields: Vec<(String, FrozenValue, TokenizerSpec)> = Vec::new();
+    if let Some(s) = starlark::values::structs::FrozenStructRef::from_value(frozen.state) {
+        for (name, value) in s.iter() {
+            if let Some(spec) = value.to_value().downcast_ref::<SpecValue>() {
+                fields.push((name.as_str().to_string(), value, spec.0.clone()));
+            }
+        }
+    }
+    let mut paths = BTreeMap::new();
+    if !frozen.checkpoints.is_none() && !fields.is_empty() {
+        let reads = Reads::new(fields.iter().map(|(n, v, _)| (n.clone(), *v)).collect());
+        paths = Module::with_temp_heap(|module| -> anyhow::Result<_> {
+            let heap = module.heap();
+            let model = heap.access_owned_frozen_value(model);
+            let model = model
+                .downcast_ref::<Model>()
+                .map(|m| (m.state, m.checkpoints))
+                .or_else(|| {
+                    model
+                        .downcast_ref::<FrozenModel>()
+                        .map(|m| (m.state.to_value(), m.checkpoints.to_value()))
+                })
+                .expect("`open` checked `MODEL` is a model");
+            let b = heap.alloc(reads);
+            {
+                let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
+                let mut eval = Evaluator::new(&module);
+                eval.eval_function(model.1, &[b, model.0], &[])
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "`{entry}`: `checkpoints(b, s)` while its tokenizers are read (only \
+                             `b.read_tokenizer` is answered yet): {e}"
+                        )
+                    })?;
+            }
+            let reads = b
+                .downcast_ref::<Reads>()
+                .expect("the builder is the one allocated");
+            Ok(reads.take())
+        })?;
+    }
+    Ok(fields
+        .into_iter()
+        .map(|(name, _, spec)| {
+            let read = paths.remove(&name).unwrap_or_default();
+            (name, (spec, read))
+        })
+        .collect())
 }
