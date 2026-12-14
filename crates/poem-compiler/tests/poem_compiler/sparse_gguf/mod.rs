@@ -124,3 +124,32 @@ pub fn reads(dir: &Path, id: &str, w: poem::Dtype, kvs: &[(&str, Kv)]) -> Vec<St
         }
     }
 }
+
+/// The reads `import` asks of a GGUF stating `kvs`, as [`reads`] grows
+/// them: for a program, whose import is not a package's.
+pub fn reads_by<T>(
+    dir: &Path,
+    tag: &str,
+    kvs: &[(&str, Kv)],
+    import: impl Fn(&ztensor::Source) -> Result<T, poem::import::Error>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        let path = dir.join(format!("{tag}-{}.gguf", names.len()));
+        write(&path, kvs, &names);
+        let src = ztensor_compat::index(&path).unwrap();
+        let (read, log) = poem::import::recording(|| import(&src));
+        match read {
+            Ok(_) => return log,
+            Err(poem::import::Error::Missing(name)) => {
+                let first = name.split("` or `").next().unwrap().to_string();
+                assert!(
+                    !names.contains(&first),
+                    "`{first}` is named and still missing"
+                );
+                names.push(first);
+            }
+            Err(why) => panic!("`{tag}` does not read the GGUF: {why}"),
+        }
+    }
+}

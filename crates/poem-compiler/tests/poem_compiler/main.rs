@@ -77,6 +77,7 @@ mod the_minimax_h3_rows_bake;
 mod the_muse_spark_rows_bake;
 mod the_qwen25_family_serves_every_older_deployment;
 mod the_qwen35_family_serves_every_older_deployment;
+mod the_qwen36_bonsai_family_serves_every_older_deployment;
 mod the_qwen3_embed_family_serves_every_older_deployment;
 mod the_qwen3_family_serves_every_older_deployment;
 mod the_qwen3_moe_family_serves_every_older_deployment;

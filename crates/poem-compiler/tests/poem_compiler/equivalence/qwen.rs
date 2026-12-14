@@ -227,3 +227,70 @@ pub fn closure(package: &str, moved: &[(&str, &str)]) -> (usize, usize) {
     }
     (weighed, targeted)
 }
+
+/// Ternary-Bonsai 27B's dimensions: Qwen 3.6 27B's hybrid trunk.
+pub struct Bonsai {
+    pub layers: u64,
+    pub vocab: u64,
+    pub hidden: u64,
+    pub attn_every: u64,
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub k_heads: u64,
+    pub v_heads: u64,
+    pub k_dim: u64,
+    pub v_dim: u64,
+    pub conv_kernel: u64,
+    pub inter: u64,
+}
+
+/// A Ternary-Bonsai MLX pack (the vendor runtime's loaded weights saved
+/// whole, bf16) under `dir`, its tensors changed by `edit` first: the trunk
+/// under `language_model.model.`, each rotation's signs beside the first
+/// layer's projections it turns.
+pub fn bonsai_mlx(dir: &Path, c: &Bonsai, edit: impl FnOnce(&mut Vec<Held>)) -> ztensor::Source {
+    let t = |leaf: &str| format!("language_model.model.{leaf}");
+    let qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim;
+    let v_w = c.v_heads * c.v_dim;
+    let mut tensors: Vec<Held> = vec![
+        (t("embed_tokens.weight"), vec![c.vocab, c.hidden], "BF16"),
+        (t("norm.weight"), vec![c.hidden], "BF16"),
+        ("language_model.lm_head.weight".to_string(), vec![c.vocab, c.hidden], "BF16"),
+        (t("layers.0.linear_attn.in_proj_qkv.signs"), vec![c.hidden], "BF16"),
+        (t("layers.0.linear_attn.out_proj.signs"), vec![v_w], "BF16"),
+        (t("layers.0.mlp.down_proj.signs"), vec![c.inter], "BF16"),
+    ];
+    for l in 0..c.layers {
+        let n = |leaf: &str| t(&format!("layers.{l}.{leaf}"));
+        let mut put = |leaf: &str, shape: Vec<u64>, dtype: &'static str| {
+            tensors.push((n(leaf), shape, dtype));
+        };
+        put("input_layernorm.weight", vec![c.hidden], "BF16");
+        put("post_attention_layernorm.weight", vec![c.hidden], "BF16");
+        if l % c.attn_every == c.attn_every - 1 {
+            let (q, kv) = (c.q_heads * c.head_dim, c.kv_heads * c.head_dim);
+            put("self_attn.q_proj.weight", vec![2 * q, c.hidden], "BF16");
+            put("self_attn.k_proj.weight", vec![kv, c.hidden], "BF16");
+            put("self_attn.v_proj.weight", vec![kv, c.hidden], "BF16");
+            put("self_attn.o_proj.weight", vec![c.hidden, q], "BF16");
+            put("self_attn.q_norm.weight", vec![c.head_dim], "BF16");
+            put("self_attn.k_norm.weight", vec![c.head_dim], "BF16");
+        } else {
+            put("linear_attn.in_proj_qkv.weight", vec![qkv, c.hidden], "BF16");
+            put("linear_attn.in_proj_z.weight", vec![v_w, c.hidden], "BF16");
+            put("linear_attn.in_proj_b.weight", vec![c.v_heads, c.hidden], "BF16");
+            put("linear_attn.in_proj_a.weight", vec![c.v_heads, c.hidden], "BF16");
+            put("linear_attn.conv1d.weight", vec![qkv, c.conv_kernel, 1], "BF16");
+            put("linear_attn.dt_bias", vec![c.v_heads], "BF16");
+            put("linear_attn.A_log", vec![c.v_heads], "F32");
+            put("linear_attn.norm.weight", vec![c.v_dim], "F32");
+            put("linear_attn.out_proj.weight", vec![c.hidden, v_w], "BF16");
+        }
+        put("mlp.gate_proj.weight", vec![c.inter, c.hidden], "BF16");
+        put("mlp.up_proj.weight", vec![c.inter, c.hidden], "BF16");
+        put("mlp.down_proj.weight", vec![c.hidden, c.inter], "BF16");
+    }
+    edit(&mut tensors);
+    sparse_safetensors(&dir.join("model.safetensors"), tensors)
+}
