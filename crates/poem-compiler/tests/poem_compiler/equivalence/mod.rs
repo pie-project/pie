@@ -498,6 +498,19 @@ pub struct Dflash {
     pub kv_heads: u64,
     pub head_dim: u64,
     pub inter: u64,
+    /// DFlash2's dynamic convolution over each block's sublayers: its taps
+    /// and its group's width.
+    pub conv: Option<(u64, u64)>,
+    /// Its readout: DFlash2's candidate selector or DSpark's Markov head,
+    /// and its rank.
+    pub readout: Option<(Readout, u64)>,
+}
+
+/// A block drafter's readout past its plain argmax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readout {
+    Selector,
+    Markov,
 }
 
 /// How a checkpoint spells a Qwen 3.5 model's tensors.
@@ -760,6 +773,34 @@ pub fn qwen35_checkpoint_with(
             put(n("mlp.gate_proj.weight"), vec![d.inter, h]);
             put(n("mlp.up_proj.weight"), vec![d.inter, h]);
             put(n("mlp.down_proj.weight"), vec![h, d.inter]);
+            if let Some((taps, group)) = d.conv {
+                for which in ["attention_conv", "mlp_conv"] {
+                    put(n(&format!("{which}.base_kernel")), vec![2 * taps, h]);
+                    put(
+                        n(&format!("{which}.kernel_projection.weight")),
+                        vec![2 * taps * (h / group), h],
+                    );
+                }
+            }
+        }
+        match d.readout {
+            None => {}
+            Some((Readout::Selector, rank)) => {
+                let p = |leaf: &str| format!("aux.candidate_selector.{leaf}");
+                put(p("hidden_projection.weight"), vec![rank, h]);
+                put(p("predecessor_codebook"), vec![c.vocab, rank]);
+                put(p("successor_codebook"), vec![c.vocab, rank]);
+            }
+            Some((Readout::Markov, rank)) => {
+                put(
+                    "aux.markov_head.markov_w1.weight".to_string(),
+                    vec![c.vocab, rank],
+                );
+                put(
+                    "aux.markov_head.markov_w2.weight".to_string(),
+                    vec![c.vocab, rank],
+                );
+            }
         }
     }
     tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, "F32")));
