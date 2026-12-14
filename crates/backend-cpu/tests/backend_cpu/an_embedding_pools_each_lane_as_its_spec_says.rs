@@ -145,6 +145,7 @@ const SHIPPED: &[(&str, &str, Pooling)] = &[
     ("xlm-roberta-embed-mini", "embeddings", Pooling::First),
     ("modernbert-mini", "embeddings", Pooling::Mean),
     ("bge-reranker-v2-m3", "logits", Pooling::First),
+    ("qwen3-reranker-0.6b", "logits", Pooling::Last),
 ];
 
 #[test]

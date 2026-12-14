@@ -3,11 +3,12 @@
 # with per-head Q/K RMSNorm, full NeoX RoPE, and SwiGLU MLP. Embedding specs
 # emit each lane's L2-normalized last-token hidden state as `"embeddings"`, one
 # row a lane (`pooling = "last"`, the releases' sentence-transformers pooling);
-# reranker specs project readout states through `lm_head` as `"logits"`.
+# reranker specs project each lane's last-token state through `lm_head` as
+# `"logits"`, one row a lane (the row Qwen3-Reranker's yes/no score reads).
 
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "residual_lora")
-load("//lib/pool.poem", "pooled_embedding")
+load("//lib/pool.poem", "pooled", "pooled_embedding")
 load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("//lib/rope.poem", "yarn")
 
@@ -101,6 +102,7 @@ SPECS = [
         inter = 3072,
         tied = True,
         reranker = True,
+        pooling = "last",
         theta = 1000000.0,
         norm_eps = 1e-6,
         schema = [
@@ -124,6 +126,7 @@ SPECS = [
         inter = 9728,
         tied = True,
         reranker = True,
+        pooling = "last",
         theta = 1000000.0,
         norm_eps = 1e-6,
         schema = [
@@ -147,6 +150,7 @@ SPECS = [
         inter = 12288,
         tied = False,
         reranker = True,
+        pooling = "last",
         theta = 1000000.0,
         norm_eps = 1e-6,
         schema = [
@@ -235,9 +239,11 @@ def model(c, deploy):
             y = layer(y, inputs, positions, scaling)
         y = s.final_norm(y)
         if c.reranker:
-            x = ops.gather.rows(y, inputs.readout_rows())
-            logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
-            output("logits", logits)
+            # Qwen3-Reranker scores a pair by its last token's logits
+            # (`model(...).logits[:, -1, :]`, left-padded), whose "yes" and "no"
+            # entries the score is `softmax([no, yes])[1]` of: one row a lane.
+            x = pooled(y, inputs, c.pooling)
+            output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
         else:
             output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
