@@ -13,7 +13,7 @@ load("//lib/mlp.poem", "relu2")
 load("//lib/nn.poem", "causal_conv", "rmsnorm")
 load("//pie/codec.poem", released = "bank", read_weight = "weight")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, generation_suffix = "<think>\n", stop = ["<|im_end|>"])
+TEMPLATE = template("chatml", thinking = True, tools = True, generation_suffix = "<think>\n", quiet_suffix = "<think></think>", stop = ["<|im_end|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>"]])
 
 SPECS = [
@@ -427,17 +427,24 @@ def model(c, deploy):
     elif c.variant == "nano":
         r = roles(deploy, "proj", "experts")
         proj, experts_dt = r.proj, r.experts
-        kept = lambda l: c.pattern[l] == "*" or (l + 1 < len(c.pattern) and c.pattern[l + 1] == "*")
+        # NVIDIA's release keeps the attention layers and the Mamba layers
+        # before them bf16; mlx_lm's 4-bit cut quantizes every projection,
+        # the embedding and the head alike, and a deployment of it reads
+        # them as stored (widened to bf16 they were a third of a decode
+        # step's bytes).
+        mlx4 = proj == dtype.u4g64
+        kept = lambda l: not mlx4 and (c.pattern[l] == "*" or (l + 1 < len(c.pattern) and c.pattern[l + 1] == "*"))
         at = lambda l: dtype.bf16 if kept(l) else proj
-        embed_dt = None
-        head_dt = None
+        attn_dt = proj if mlx4 else dtype.bf16
+        embed_dt = proj if mlx4 else None
+        head_dt = proj if mlx4 else None
         layers = []
         for l in range(n_layers):
             kind = c.pattern[l]
             layers.append(hybrid_layer(
                 c,
                 mamba = mamba_mixer(c, at(l), at(l), None) if kind == "M" else None,
-                attn = nope_attention(c, dtype.bf16, dtype.bf16, deploy.kv) if kind == "*" else None,
+                attn = nope_attention(c, attn_dt, attn_dt, deploy.kv) if kind == "*" else None,
                 moe = moe_mixer(c, n_experts, top_k, None, experts_dt, proj, proj) if kind == "E" else None,
             ))
     else:

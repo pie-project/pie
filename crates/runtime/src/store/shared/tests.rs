@@ -84,7 +84,7 @@ pub(super) fn facts() -> ChunkFacts {
     facts
 }
 
-pub(super) fn pool() -> SharedPool {
+pub(crate) fn pool() -> SharedPool {
     SharedPool::new(&facts(), 256).unwrap()
 }
 

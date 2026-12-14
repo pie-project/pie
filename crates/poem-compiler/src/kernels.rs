@@ -592,7 +592,7 @@ mod tests {
         let pats = all_builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 72, "expected 72 unique symbols");
+        assert_eq!(unique_syms.len(), 75, "expected 75 unique symbols");
         for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
             assert!(
                 !builtin_patterns(target).is_empty(),
@@ -853,6 +853,16 @@ mod tests {
                 }
                 if spec.symbol == "fused.moe_sigmoid_gate_add" {
                     call.cols.insert("gate".into(), 1);
+                }
+                if matches!(
+                    spec.symbol.as_str(),
+                    "fused.mul_rounded" | "fused.add_scaled_rounded"
+                ) {
+                    for slot in ["a", "b"] {
+                        call.dtypes.insert(slot.into(), Dtype::Bf16);
+                        call.cols.insert(slot.into(), 128);
+                        call.rows.insert(slot.into(), 16);
+                    }
                 }
                 if spec.symbol == "fused.glu" {
                     call.dtypes.remove("weights");

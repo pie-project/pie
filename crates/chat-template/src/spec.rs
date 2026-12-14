@@ -46,6 +46,8 @@ pub struct Spec {
     pub tools: bool,
     pub xml_tools: bool,
     pub generation_suffix: String,
+    /// ChatML: the assistant header's tail when thinking is off.
+    pub quiet_suffix: String,
     /// MiniMax-M2: the identity its default system turn states.
     pub identity: String,
     /// ChatML, lines, raw.
@@ -84,6 +86,9 @@ impl Spec {
         if !self.generation_suffix.is_empty() {
             set.push("generation_suffix");
         }
+        if !self.quiet_suffix.is_empty() {
+            set.push("quiet_suffix");
+        }
         if !self.identity.is_empty() {
             set.push("identity");
         }
@@ -108,6 +113,7 @@ impl Spec {
                 "tools",
                 "xml_tools",
                 "generation_suffix",
+                "quiet_suffix",
                 "stop",
             ],
             "gemma" | "hy" => &["thinking"],
@@ -158,6 +164,7 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
                 tools: spec.tools,
                 xml_tools: spec.xml_tools,
                 generation_suffix: spec.generation_suffix.clone(),
+                quiet_suffix: spec.quiet_suffix.clone(),
                 stop_tokens: spec.stop.clone(),
             },
         )?),
