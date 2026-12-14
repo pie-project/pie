@@ -1,0 +1,44 @@
+# A Llama 4 miniature: four layers, eight experts in every other one, and a
+# two-block ViT, at a test fixture's widths.
+
+load("./lib/llama4.poem", "llama4")
+
+LLAMA4_MINI = struct(
+    layers = 4,
+    vocab = 32768,
+    hidden = 1024,
+    q_heads = 8,
+    kv_heads = 2,
+    head_dim = 128,
+    inter = 2048,
+    moe_inter = 1024,
+    shared_inter = 1024,
+    experts = 8,
+    top_k = 1,
+    moe_step = 2,
+    no_rope_every = 4,
+    use_qk_norm = True,
+    chunk_size = 512,
+    attn_scale = 0.1,
+    floor_scale = 512.0,
+    theta = 500000.0,
+    rope_factor = 16.0,
+    rope_low_freq_factor = 1.0,
+    rope_high_freq_factor = 1.0,
+    rope_original_max_position = 8192,
+    norm_eps = 1e-5,
+    vision = struct(
+        depth = 2,
+        hidden = 512,
+        heads = 8,
+        inter = 1024,
+        patch = 14,
+        image_size = 224,
+        merge = 2,
+        adapter_dim = 512,
+        theta = 10000.0,
+        norm_eps = 1e-5,
+    ),
+)
+
+MODEL = llama4(LLAMA4_MINI)

@@ -87,6 +87,7 @@ mod the_inkling_2_import_reads_the_release;
 mod the_inkling_2_rows_bake;
 mod the_inkling_small_import_reads_the_nvfp4_release;
 mod the_llama3_family_serves_every_older_deployment;
+mod the_llama4_family_serves_every_older_deployment;
 mod the_llama_family_serves_every_older_deployment;
 mod the_ltx_2_rows_bake;
 mod the_ltx_2_vae_bakes;
