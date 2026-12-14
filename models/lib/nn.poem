@@ -105,7 +105,8 @@ def moe(
         limit = None,
         shared = None,
         shared_gate = None,
-        group = None):
+        group = None,
+        router_group = None):
     """Routed gated-MLP mixture of experts (`module(s, forward)`).
 
     `experts_dt`: dtype of the routed expert banks (`s.gate`, `s.up`, `s.down`,
@@ -125,11 +126,13 @@ def moe(
         `moe_sigmoid_gate_add`.
     `group`: the group the expert banks are declared in, which a
         deployment's `act` knob names.
+    `router_group`: the group the router and the shared expert's gate are
+        declared in.
     """
     rule = routing.softmax() if score == None else score
     gating_act = gating.swiglu() if act == None else act
     fields = dict(
-        router = linear(hidden, experts, router_dt),
+        router = linear(hidden, experts, router_dt, group = router_group),
         bias = weight([experts], dtype.f32) if bias else None,
     )
     if packed:
@@ -142,7 +145,7 @@ def moe(
         fields["shared"] = shared
     if shared_gate:
         gate_dt = router_dt if shared_gate == True else shared_gate
-        fields["shared_gate"] = linear(hidden, 1, gate_dt)
+        fields["shared_gate"] = linear(hidden, 1, gate_dt, group = router_group)
     s = struct(**fields)
 
     def forward(s, x, hint = None):
