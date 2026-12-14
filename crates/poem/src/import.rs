@@ -1442,6 +1442,11 @@ fn affine_planes(
     parts: Vec<String>,
 ) -> Result<Vec<TensorContract>, Error> {
     let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
+    if parts.len() == 1 {
+        if let Some(group) = mlx_six(src, w, &parts[0])? {
+            return six_decoded(src, w, &parts[0], group);
+        }
+    }
     let stored = stored_affine(src, w, &parts[0], axis)?;
     if stored != w.dtype {
         return affine_reencoded(src, w, parts, axis, stored);
@@ -2075,6 +2080,94 @@ fn affine_reencoded(
             Expr::out(values).cast(grouped(w)),
             grouped(w),
         ),
+    ])
+}
+
+/// The grouping of `part`, where MLX stored it at six bits (a mixed
+/// recipe's embedding): no deployment serves six-bit codes, so they are
+/// read only decoded.
+fn mlx_six(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<u32>, Error> {
+    let Some(stem) = part.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let (Some(codes), Some(scales)) = (src.get(part), src.get(&crate::scales_name(stem))) else {
+        return Ok(None);
+    };
+    let (Some(&words), Some(&groups)) = (codes.shape().last(), scales.shape().last()) else {
+        return Ok(None);
+    };
+    let Some(&columns) = extents(w).last() else {
+        return Ok(None);
+    };
+    let (words, groups) = (
+        i64::try_from(words).expect("an extent inside i64"),
+        i64::try_from(groups).expect("an extent inside i64"),
+    );
+    if words * 32 != columns * 6 || groups <= 0 || columns % groups != 0 {
+        return Ok(None);
+    }
+    Ok(Some(u32::try_from(columns / groups).expect("a group inside u32")))
+}
+
+/// `part`'s six-bit MLX codes decoded to bf16, then brought to `w`'s dtype.
+fn six_decoded(
+    src: &ztensor::Source,
+    w: &Weight,
+    part: &str,
+    group: u32,
+) -> Result<Vec<TensorContract>, Error> {
+    let stem = part.strip_suffix(".weight").expect("MLX codes are named `.weight`");
+    let shape = extents(w);
+    let six = Encoding::Quant(QuantSpec {
+        scheme: QuantScheme::MlxAffineU4,
+        logical_dtype: DType::Bf16,
+        bits_per_element: 6,
+        group_size: group,
+        channel_axis: Some(Axis(channel_axis(w))),
+    });
+    let counted = divided(&shape, u32::from(channel_axis(w)), group, &w.name);
+    let stored = format!("{}.six", w.name);
+    let (scales, biases) = (format!("{stored}.scales"), format!("{stored}.biases"));
+    let (scaled, values) = (format!("{stored}.scaled"), format!("{stored}.values"));
+    let bf16 = encoding(Dtype::Bf16);
+    let want = encoding(w.dtype);
+    let landed = match want {
+        Encoding::Quant(_) => TensorContract::inferred(
+            w.name.clone(),
+            Expr::out(values.clone()).cast(grouped(w)),
+            grouped(w),
+        ),
+        Encoding::Raw(_) => TensorContract::new(
+            w.name.clone(),
+            ladder(&w.name, Expr::out(values.clone()), &bf16, &want)?,
+            shape.clone(),
+            want,
+        ),
+    };
+    Ok(vec![
+        TensorContract::inferred(
+            stored.clone(),
+            Expr::src(part.to_string()).transmute(TensorType::new(shape.clone(), six.clone())),
+            six,
+        )
+        .internal(),
+        factors(src, scales.clone(), &[crate::scales_name(stem)], counted.clone(), 0)?.internal(),
+        factors(src, biases.clone(), &[crate::biases_name(stem)], counted, 0)?.internal(),
+        TensorContract::new(
+            scaled.clone(),
+            Expr::out(stored).scale_per_block(Expr::out(scales)),
+            shape.clone(),
+            bf16.clone(),
+        )
+        .internal(),
+        TensorContract::new(
+            values,
+            Expr::out(scaled).bias_per_block(Expr::out(biases)),
+            shape,
+            bf16,
+        )
+        .internal(),
+        landed,
     ])
 }
 

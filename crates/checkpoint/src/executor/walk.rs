@@ -1635,13 +1635,15 @@ impl Walk<'_, '_> {
                     let total: i64 = self.buffer_shape(output)?.iter().product();
                     let total = usize::try_from(total)
                         .map_err(|_| invalid("per-block Scale output has a negative extent"))?;
-                    let bits = match (bytes.len() * 2 == total, bytes.len() == total) {
-                        (true, false) => 4,
-                        (false, true) => 8,
+                    let bits = match bytes.len() * 8 {
+                        n if n == total * 4 => 4,
+                        n if n == total * 8 => 8,
+                        n if n == total * 6 => 6,
+                        n if n == total * 2 => 2,
                         _ => {
                             return Err(invalid(format!(
                                 "{} bytes of MLX affine codes fill {total} elements at \
-                                 neither four nor eight bits",
+                                 neither two, four, six nor eight bits",
                                 bytes.len()
                             )));
                         }
