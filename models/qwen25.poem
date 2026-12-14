@@ -1,7 +1,8 @@
 # Qwen 2.5, dense and text-only (`Qwen/Qwen2.5-0.5B-Instruct` through
 # `Qwen/Qwen2.5-72B-Instruct`): full grouped-query attention in every layer
 # with Q/K/V projection biases and full RoPE, SwiGLU MLP, tied embeddings on
-# 0.5B/1.5B/3B and untied LM head on 7B/14B/32B/72B, plus a miniature slice.
+# 0.5B/1.5B/3B and untied LM head on 7B/14B/32B/72B, plus a miniature slice,
+# and `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` (untied, theta 1e4).
 
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "residual_lora")
@@ -52,6 +53,26 @@ SPECS = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.e4m3),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "r1-distill-qwen-1.5b",
+        # The Qwen 2 graph speaking DeepSeek's turn protocol, with its tokenizer.
+        template = template("deepseek"),
+        tokenizer = tokenizer(markers = [["<｜end▁of▁sentence｜>"]]),
+        arch = "qwen2",
+        layers = 28,
+        vocab = 151936,
+        hidden = 1536,
+        q_heads = 12,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 8960,
+        tied = False,
+        theta = 10000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
         ],
     ),
     spec(
