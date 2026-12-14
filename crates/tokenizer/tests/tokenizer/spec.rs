@@ -711,7 +711,11 @@ fn a_vocabulary_list_shifted_by_its_offset_reads_its_specials_past_it() {
             specials,
         )
     };
-    let tok = list(&shifted(&[("<filler>", 0), ("<eos>", 3), ("<mask>", 10)]), LIST).unwrap();
+    let tok = list(
+        &shifted(&[("<filler>", 0), ("<eos>", 3), ("<mask>", 10)]),
+        LIST,
+    )
+    .unwrap();
     assert_eq!(tok.vocab_size(), 11);
     assert_eq!(tok.encode("LZ<mask>"), [5, 4, 10]);
     assert_eq!(tok.token_to_id("<filler>"), Some(0));
