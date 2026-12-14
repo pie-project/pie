@@ -8,6 +8,7 @@ use std::path::Path;
 use super::{Held, sparse_safetensors};
 
 pub mod dino2;
+pub mod dino3;
 pub mod vit;
 
 /// The dtype a fixture stores its tensors at: a release's own (these
