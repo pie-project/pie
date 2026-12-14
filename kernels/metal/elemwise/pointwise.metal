@@ -576,6 +576,19 @@ template <typename T>
 instantiate_mul_scalar_stated(bfloat16, bfloat)
 instantiate_mul_scalar_stated(float32, float)
 
+// `fused.add_scaled_rounded`: `x + y * s` by a constant `s`, the bf16 rows
+// read in f32 and the sum rounded once to bf16, what the f32 ops a model
+// states it through land (LFM2's short conv taking its input back off).
+[[kernel]] void add_scaled_stated_bfloat16(
+    const device bfloat* x           [[buffer(0)]],
+    const device bfloat* y           [[buffer(1)]],
+    device bfloat* o                 [[buffer(2)]],
+    const constant float& s          [[buffer(3)]],
+    uint gid                         [[thread_position_in_grid]]) {
+  const float t = static_cast<float>(y[gid]) * s;
+  o[gid] = static_cast<bfloat>(static_cast<float>(x[gid]) + t);
+}
+
 // `fused.silu_scaled`: `silu(x * s)` by a constant `s`, in f32, rounded to
 // `x`'s dtype.
 template <typename T>
