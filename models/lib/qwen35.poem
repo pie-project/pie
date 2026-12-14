@@ -736,7 +736,53 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []
 # A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
 NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
 
-def checkpoints(b, s, variants = []):
+def read_qwen3_next(b, s, c):
+    """Qwen3-Next's release: each GDN's q, k, v and z fused head by head
+    (`in_proj_qkvz`), and its beta and alpha (`in_proj_ba`), gathered apart
+    into the scan's order; routed experts expert by expert. It ships no
+    vision tower and no head drafting here: those parts are not read."""
+    norm = lambda key: src(key)
+    b.read(s.embed, "model.embed_tokens.weight")
+    b.read_expr(s.final_norm.w, norm("model.norm.weight"))
+    if s.head != None:
+        b.read(s.head, "lm_head.weight")
+    k_w = c.k_dim
+    v_g = (c.v_heads // c.k_heads) * c.v_dim
+    stride = 2 * k_w + 2 * v_g
+    pick = lambda at, width: [h * stride + at + i for h in range(c.k_heads) for i in range(width)]
+    per = c.v_heads // c.k_heads
+    ba_pick = lambda at: [h * 2 * per + at + i for h in range(c.k_heads) for i in range(per)]
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        b.read_expr(w.mixer_norm.w, norm(n("input_layernorm.weight")))
+        b.read_expr(w.mlp_norm.w, norm(n("post_attention_layernorm.weight")))
+        if w.attn != None:
+            read_attn(b, w.attn, n, norm)
+        else:
+            g = w.gdn
+            qkvz = n("linear_attn.in_proj_qkvz.weight")
+            read_weight(b, g.in_qkv, qkvz, rows = pick(0, k_w) + pick(k_w, k_w) + pick(2 * k_w, v_g), quantized = "read")
+            read_weight(b, g.in_z, qkvz, rows = pick(2 * k_w + v_g, v_g), quantized = "read")
+            ba = n("linear_attn.in_proj_ba.weight")
+            b.read_expr(g.in_b, src(ba).gather(0, ba_pick(0)))
+            b.read_expr(g.in_a, src(ba).gather(0, ba_pick(per)))
+            b.read_expr(g.conv.w, squeezed(n("linear_attn.conv1d.weight")))
+            b.read(g.dt_bias, n("linear_attn.dt_bias"))
+            b.read(g.a_log, n("linear_attn.A_log"))
+            b.read(g.norm, n("linear_attn.norm.weight"))
+            read_weight(b, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
+        f = w.mlp
+        b.read(f.router, n("mlp.gate.weight"))
+        e = lambda i, leaf: n("mlp.experts.{}.{}.weight".format(i, leaf))
+        count = f.gate.shape[0]
+        for leg, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+            read_bank(b, leg, [[e(i, leaf)] for i in range(count)])
+        read_weight(b, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"), quantized = "read")
+        read_weight(b, f.shared.up, n("mlp.shared_expert.up_proj.weight"), quantized = "read")
+        read_weight(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
+        b.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
+
+def checkpoints(b, s, c, variants = []):
     """The formats a checkpoint of the family is read in; `variants` the
     block drafters of which it may hold one."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
@@ -755,6 +801,11 @@ def checkpoints(b, s, variants = []):
             "mlx",
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(NEXT_QKVZ),
             extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants),
+        ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has(NEXT_QKVZ),
+            extra = lambda b, s: read_qwen3_next(b, s, c),
         ),
     ]
 
@@ -883,7 +934,7 @@ def qwen35(c, layers = None):
     return model(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, variants),
+        checkpoints = lambda b, s: checkpoints(b, s, c, variants),
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],

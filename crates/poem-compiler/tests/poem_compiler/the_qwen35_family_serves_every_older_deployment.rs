@@ -1,14 +1,14 @@
 //! The Qwen 3.5 family's closure: every older deployment of the `qwen35`
 //! package is served by the program of its size, gated weight by weight
 //! (`gate`) and, where it states one dtype, imported to it as its target
-//! (`gate_by_target`); or it is named among the sizes not yet moved.
+//! (`gate_by_target`).
 
 use std::collections::BTreeMap;
 
 use crate::equivalence::{added_tokens, gate, gate_by_target};
 
 /// Each moved size's model id and the entry serving it.
-const MOVED: [(&str, &str); 21] = [
+const MOVED: [(&str, &str); 23] = [
     ("qwen35-tiny", "qwen35_tiny.poem"),
     ("qwen35-d0.8b", "qwen35_d0p8b.poem"),
     ("qwen35-d2b", "qwen35_d2b.poem"),
@@ -30,34 +30,23 @@ const MOVED: [(&str, &str); 21] = [
     ("ornith15-397b-mini", "ornith15_397b_mini.poem"),
     ("qwen38-max", "qwen38_max.poem"),
     ("qwen38-max-mini", "qwen38_max_mini.poem"),
-];
-
-/// The sizes not yet moved, and why.
-const PENDING: [(&str, &str); 2] = [
-    ("qwen3-next-80b-a3b", "Qwen3-Next's checkpoint layout"),
-    ("qwen3-next-80b-a3b-mini", "Qwen3-Next's checkpoint layout"),
+    ("qwen3-next-80b-a3b", "qwen3_next_80b_a3b.poem"),
+    ("qwen3-next-80b-a3b-mini", "qwen3_next_80b_a3b_mini.poem"),
 ];
 
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let ids = added_tokens("qwen35_added_tokens");
     let moved: BTreeMap<&str, &str> = MOVED.into_iter().collect();
-    let pending: BTreeMap<&str, &str> = PENDING.into_iter().collect();
-    let (mut weighed, mut targeted, mut waiting) = (0, 0, 0);
+    let (mut weighed, mut targeted) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
         .filter(|d| d.package.name() == "qwen35")
     {
         let id = d.model.id.as_str();
-        let Some(entry) = moved.get(id) else {
-            assert!(
-                pending.contains_key(id),
-                "`{}`: `{id}` is neither moved nor pending",
-                d.name
-            );
-            waiting += 1;
-            continue;
-        };
+        let entry = moved
+            .get(id)
+            .unwrap_or_else(|| panic!("`{}`: no program serves `{id}`", d.name));
         gate(&d.name, entry, None, Some(&ids)).unwrap_or_else(|e| panic!("{e}"));
         weighed += 1;
         if d.deploy.weights.len() == 1 {
@@ -65,9 +54,9 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
             targeted += 1;
         }
     }
-    // The older package's 99 deployments: those moved, gated both ways but
-    // for the mixes a release stores (served as stored, not by a target).
-    assert_eq!((weighed, targeted, waiting), (93, 85, 6));
+    // The older package's 99 deployments, gated both ways but for the
+    // mixes a release stores (served as stored, not by a target).
+    assert_eq!((weighed, targeted), (99, 91));
 }
 
 #[test]
