@@ -645,6 +645,22 @@ impl Program {
             })
             .unwrap_or_default();
         let media = declared_media(&model);
+        // TRANSITIONAL: a still's markers, which today's host splices, are
+        // each one token of the model's tokenizer, pinned at its id.
+        for (part, Media::Image(image)) in &media {
+            let Some(m) = &image.markers else { continue };
+            for marker in [&m.prefix, &m.placeholder, &m.suffix] {
+                if !tokenizers
+                    .values()
+                    .any(|(spec, _)| spec.specials.contains_key(marker))
+                {
+                    anyhow::bail!(
+                        "`{key}`: the part `{part}`'s media marks a still with {marker:?}, which \
+                         no tokenizer of the model pins as one token"
+                    );
+                }
+            }
+        }
         Ok(Program {
             source: source.clone(),
             entry: key,
@@ -672,6 +688,37 @@ impl Program {
     /// evaluated: once each, the entry last.
     pub fn files(&self) -> impl Iterator<Item = &str> {
         self.order.iter().map(String::as_str)
+    }
+
+    /// A digest of every file of the program (the files it loads among
+    /// them), each by its path: what an artifact records of what serves it.
+    pub fn digest(&self) -> anyhow::Result<String> {
+        let mut hasher = blake3::Hasher::new();
+        for file in &self.order {
+            hasher.update(&[0]);
+            hasher.update(file.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(self.source.read(file)?.as_bytes());
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    /// The parts whose field holds no weight (a drafter's rows alone),
+    /// served whatever a checkpoint holds.
+    #[must_use]
+    pub fn weightless(&self) -> &BTreeSet<String> {
+        &self.weightless
+    }
+
+    /// The model's depth: the length of its state's `layers`, where its
+    /// state holds a list so named.
+    #[must_use]
+    pub fn depth(&self) -> Option<u32> {
+        let model = self.frozen_model();
+        let state = starlark::values::structs::StructRef::from_value(model.state.to_value())?;
+        let (_, layers) = state.iter().find(|(k, _)| k.as_str() == "layers")?;
+        let n = starlark::values::list::ListRef::from_value(layers)?.len();
+        u32::try_from(n).ok()
     }
 
     /// The names of the fields of the model's state, when its state is a
