@@ -156,3 +156,157 @@ fn an_output_reads_as_the_hosts_decoders_read_it_in_every_variant() {
         assert!(!text.contains("<tool_call>"), "{variant}/{name}: {text:?}");
     }
 }
+
+/// Where the driver writes a prompt otherwise than a release's own chat
+/// template, by the release: no knob covers these.
+const DIFFERS: &[(&str, &[&str])] = &[
+    // The template opens on a system turn of its own where a request has none;
+    // past that it differs as the 2507 Instructs' does.
+    (
+        "qwen25",
+        &[
+            "plain",
+            "padded_system",
+            "history_with_reasoning",
+            "history_reasoning_inline",
+            "history_no_reasoning",
+            "thinking_off",
+            "thinking_off_history",
+            "effort_low",
+            "effort_medium",
+            "effort_none",
+            "tools_offered",
+            "tools_thinking_off",
+            "tool_round",
+            "tool_round_no_text",
+            "tool_round_no_text_reasoning",
+            "two_calls_two_results",
+            "earlier_loop_then_new_query",
+            "loop_continues",
+            "nested_args",
+        ],
+    ),
+    // The template keeps a message's own spaces.
+    ("qwen3", &["padded_system"]),
+    // The template knows no thinking: it writes no empty block for a request
+    // that turns it off, drops the current tool loop's reasoning, and leaves
+    // reasoning spelled inline in the content.
+    (
+        "qwen3_2507",
+        &[
+            "padded_system",
+            "history_reasoning_inline",
+            "thinking_off",
+            "thinking_off_history",
+            "effort_none",
+            "tools_thinking_off",
+            "tool_round",
+            "tool_round_no_text_reasoning",
+            "two_calls_two_results",
+            "loop_continues",
+        ],
+    ),
+    // As the 2507 Instructs'; and tools are each described in nested XML, behind
+    // the system message or one of the template's own.
+    (
+        "qwen3_coder",
+        &[
+            "padded_system",
+            "history_reasoning_inline",
+            "thinking_off",
+            "thinking_off_history",
+            "effort_none",
+            "tools_offered",
+            "tools_system",
+            "tools_empty_system",
+            "tools_effort_low",
+            "tools_thinking_off",
+            "tool_round",
+            "tool_round_no_text",
+            "tool_round_no_text_reasoning",
+            "two_calls_two_results",
+            "earlier_loop_then_new_query",
+            "loop_continues",
+            "nested_args",
+            "unicode",
+        ],
+    ),
+    // Reasoning is read from `reasoning_content` alone: spelled inline, it stays
+    // in the content behind an empty block.
+    ("qwen38_flash_next", &["history_reasoning_inline"]),
+    // As Qwen 3.8 Flash Next's, the same template.
+    ("bonsai_2p5", &["history_reasoning_inline"]),
+    // A protocol of its own: an effort line of its own in every conversation, a
+    // system message a turn after it, `<think>` with no newline, results in
+    // `tool` turns, tools described its own way.
+    (
+        "qwen4",
+        &[
+            "plain",
+            "system",
+            "empty_system",
+            "padded_system",
+            "two_systems",
+            "history_with_reasoning",
+            "history_reasoning_inline",
+            "history_no_reasoning",
+            "thinking_off",
+            "thinking_off_history",
+            "effort_low",
+            "effort_low_system",
+            "effort_low_empty_system",
+            "effort_none",
+            "tools_offered",
+            "tools_system",
+            "tools_empty_system",
+            "tools_effort_low",
+            "tools_thinking_off",
+            "tool_round",
+            "tool_round_no_text",
+            "tool_round_no_text_reasoning",
+            "two_calls_two_results",
+            "earlier_loop_then_new_query",
+            "loop_continues",
+            "nested_args",
+            "unicode",
+        ],
+    ),
+];
+
+/// Each release's template over the scenarios (`release.expected.json`,
+/// recorded by `harness/releases.py`) is the text of the driver's prompt with
+/// the knobs the release's programs state, except exactly where `DIFFERS` says.
+#[test]
+#[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
+fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
+    let scenarios = golden("render.scenario.json");
+    let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
+    let recorded = golden("release.expected.json");
+    for (release, differs) in DIFFERS {
+        let rows: Vec<&Value> = recorded
+            .iter()
+            .filter(|r| r["release"] == *release)
+            .collect();
+        assert_eq!(rows.len(), scenarios.len(), "{release}");
+        let mut found = Vec::new();
+        for want in rows {
+            // A conversation the template refuses has no text to compare.
+            let Some(text) = want["text"].as_str() else {
+                continue;
+            };
+            let name = want["name"].as_str().unwrap();
+            let variant = Variant::of_args(&want["driver_args"]).unwrap();
+            let t = Template::new(encode, specials, variant);
+            let scenario = scenarios.iter().find(|s| s["name"] == name).unwrap();
+            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
+                .unwrap_or_else(|e| panic!("{release}/{name}: {e:?}"));
+            let prompt = prompt::build(&req, &t).unwrap();
+            if tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep) != text {
+                found.push(name);
+            }
+        }
+        assert_eq!(found, *differs, "{release}");
+    }
+    assert_eq!(recorded.len(), DIFFERS.len() * scenarios.len());
+}
