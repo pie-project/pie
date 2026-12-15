@@ -1,4 +1,5 @@
 mod ctx;
+mod driver_args;
 pub(crate) mod gate;
 mod ordered;
 mod output;
@@ -755,6 +756,7 @@ fn spawn_inner(
     executors: Vec<String>,
     watch_departure: bool,
 ) -> Result<(ProcessId, Option<crate::planner::DepartureWatch>)> {
+    let input = driver_args::laid(input)?;
     let _weights = crate::model::reload::launching()?;
     let id = Uuid::new_v4();
     // Before anything is held under the id, so no departure is missed.
