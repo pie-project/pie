@@ -425,6 +425,10 @@ pub(crate) struct PendingFill {
     /// Whether the buffer the fence was encoded in faulted (it runs no
     /// further, so its await need not land).
     pub ended: Box<dyn Fn() -> bool + Send>,
+    /// What the reads of the fill's slots wait on, at the head of the
+    /// buffer after its await: released once the fill's host writes are
+    /// done, with its landing.
+    pub release: Option<crate::device::ctx::HostRelease>,
 }
 
 /// What a held fill's ids name of its param.
@@ -851,6 +855,9 @@ impl<'c> Run<'c> {
             }
             if seat && fault.is_none() && reached() {
                 fault = self.seat_held(&front).err();
+            }
+            if let Some(release) = &front.release {
+                release.release();
             }
             crate::device::host_service::land_word(front.landed.0, front.landed.1);
         }

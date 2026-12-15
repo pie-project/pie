@@ -135,6 +135,14 @@ pub struct Context {
     /// The thread that runs host-bridged collectives' exchanges
     /// ([`super::host_service`]), started on first use.
     host_service: std::cell::OnceCell<super::host_service::HostService>,
+    /// What a held fill's reads wait on at the head of the buffer after
+    /// its await, and the value it last handed out
+    /// ([`Frame::wait_host_fill`]): the host signals each value once the
+    /// fill's slot writes are done.
+    #[cfg(target_vendor = "apple")]
+    host_fills: std::cell::OnceCell<Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>>,
+    #[cfg(target_vendor = "apple")]
+    host_fills_value: std::cell::Cell<u64>,
     /// Buffers kernels reach through an address in another (the pool's
     /// buffers past the first): every compute pass declares them
     /// (`useResource`), so Metal orders their writes and reads as it does a
@@ -227,6 +235,8 @@ impl Context {
                 host_landed_value: std::cell::Cell::new(0),
                 host_filled_value: std::cell::Cell::new(0),
                 host_service: std::cell::OnceCell::new(),
+                host_fills: std::cell::OnceCell::new(),
+                host_fills_value: std::cell::Cell::new(0),
                 indirect: RefCell::new(Vec::new()),
                 empty: std::cell::OnceCell::new(),
             };
@@ -1091,6 +1101,35 @@ impl Frame {
         }
     }
 
+    /// Holds the GPU, at this point of the frame, until the host releases
+    /// the answer ([`HostRelease::release`]): the work encoded after it
+    /// reads what the host writes before then. Host writes reach the GPU's
+    /// reads through the shared event's signal, whether the buffer was
+    /// committed before them or not.
+    pub(crate) fn wait_host_fill(&self, context: &Context) -> Result<HostRelease> {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::MTLDevice as _;
+            if context.host_fills.get().is_none() {
+                let event = context.device().newSharedEvent().ok_or(Fault::Device {
+                    call: "newSharedEvent",
+                    why: "the device would not make a shared event".to_string(),
+                })?;
+                let _ = context.host_fills.set(event);
+            }
+            let event = context.host_fills.get().expect("seated above").clone();
+            let value = context.host_fills_value.get() + 1;
+            context.host_fills_value.set(value);
+            self.fence(ProtocolObject::from_ref(&*event), value, false)?;
+            Ok(HostRelease { event, value })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = context;
+            Err(Fault::Deviceless)
+        }
+    }
+
     /// Closes any open blit/compute pass and encodes a GPU-side
     /// `MTLSharedEvent` signal on the current command buffer (e.g., right after
     /// `Collective::Send` blit copies into unified staging), advancing `ev`.
@@ -1131,6 +1170,32 @@ impl Frame {
         {
             let _ = ev;
             Ok(())
+        }
+    }
+}
+
+/// A point of a frame the GPU waits at until the host releases it
+/// ([`Frame::wait_host_fill`]).
+pub struct HostRelease {
+    #[cfg(target_vendor = "apple")]
+    event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    #[cfg(target_vendor = "apple")]
+    value: u64,
+}
+
+// SAFETY: `MTLSharedEvent` is Metal's cross-thread event: its signaled
+// value is set from any thread.
+unsafe impl Send for HostRelease {}
+
+impl HostRelease {
+    /// Lets the GPU past the wait, once the host's writes its reads after
+    /// it take are done. Releases are made in the order the waits were
+    /// encoded (the value only rises).
+    pub(crate) fn release(&self) {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::MTLSharedEvent as _;
+            self.event.setSignaledValue(self.value);
         }
     }
 }

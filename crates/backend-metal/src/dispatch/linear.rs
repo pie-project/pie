@@ -1916,13 +1916,6 @@ impl Run<'_> {
         if bytes == 0 || self.seat_once(routes) {
             return Ok(());
         }
-        // This fill commits what is encoded so far, the reads of every
-        // earlier held fill's slots among it: each of those fills lands
-        // first. A slot's host writes reach the GPU's reads only in a
-        // command buffer committed after them; committed before, its reads
-        // (a ring slot refilled since an earlier layer read it) could see
-        // the slot's old bytes.
-        self.drain_fills(true)?;
         let device = self
             .host_staging_device()
             .ok_or_else(|| fault("no shared staging".to_string()))?;
@@ -1962,6 +1955,7 @@ impl Run<'_> {
             param,
             held,
             ended,
+            release: None,
         };
         if self.ctx().waits_each_fire() {
             // An encode that runs each dispatch as it fires (the kernel
@@ -1988,8 +1982,22 @@ impl Run<'_> {
             landed,
             landed_value,
         )?;
-        self.hold_fill(fill);
-        self.ctx().commit_ahead()
+        // The fill's slots are written on the host once the GPU reaches the
+        // fence, after the buffer holding their reads may be committed (the
+        // next fill's, or the frame's head flush): their reads wait at the
+        // head of the buffer after the await, on an event the fill's
+        // landing signals once its writes are done. A slot's host writes
+        // reach the GPU's reads past that wait, not past the spin alone: a
+        // ring slot refilled since an earlier layer read it was otherwise
+        // seen with its old bytes. Only the reads behind this fill wait; an
+        // unrelated later fill keeps overlapping.
+        self.ctx().commit_ahead()?;
+        let release = self.ctx().wait_host_fill()?;
+        self.hold_fill(crate::run::PendingFill {
+            release: Some(release),
+            ..fill
+        });
+        Ok(())
     }
 
     /// The await a ring-filled read is held behind ([`Run::hold_fill_on`]),

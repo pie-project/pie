@@ -284,15 +284,25 @@ impl Encode for Sink<'_> {
                 op: "collective.commit_ahead in a dry frame",
             });
         }
-        // A frame committed ahead has no head left to flush. A walk that
-        // commits ahead (a held fill) commits the reads of a fill only once
-        // the fill has landed; a head flush past it would commit them
-        // before.
-        self.flush_in.set(0);
         self.frame.commit_ahead().map_err(|fault| Error::Backend {
             op: "collective.commit_ahead",
             detail: fault.to_string(),
         })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn wait_host_fill(&self) -> Result<crate::device::ctx::HostRelease, Error> {
+        if self.dry {
+            return Err(Error::Unsupported {
+                op: "collective.wait_host_fill in a dry frame",
+            });
+        }
+        self.frame
+            .wait_host_fill(self.device)
+            .map_err(|fault| Error::Backend {
+                op: "collective.wait_host_fill",
+                detail: fault.to_string(),
+            })
     }
 
     fn sync_for_host(&self) -> Result<(), Error> {

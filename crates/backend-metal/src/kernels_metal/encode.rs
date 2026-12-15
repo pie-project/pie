@@ -128,6 +128,15 @@ pub trait Encode {
         })
     }
 
+    /// Holds the GPU here until the host releases it: the work encoded
+    /// after this reads what the host writes before the release. Only a
+    /// live encode can.
+    fn wait_host_fill(&self) -> Result<crate::device::ctx::HostRelease, Error> {
+        Err(Error::Unsupported {
+            op: "collective.wait_host_fill",
+        })
+    }
+
     /// Commits work encoded so far and waits for GPU completion so unified-memory
     /// host/SHM collectives see coherent bytes before continuing in a fresh command
     /// buffer.
