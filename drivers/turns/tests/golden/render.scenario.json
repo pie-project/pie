@@ -1,0 +1,169 @@
+[
+ {
+  "name": "user",
+  "body": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi there"
+    }
+   ]
+  }
+ },
+ {
+  "name": "system_and_history",
+  "body": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!"
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ]
+  }
+ },
+ {
+  "name": "padded",
+  "body": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "  Be brief.\n\n"
+    },
+    {
+     "role": "user",
+     "content": "\n Hi  "
+    },
+    {
+     "role": "assistant",
+     "content": " Hello!\n"
+    },
+    {
+     "role": "user",
+     "content": "\tagain\n\n"
+    }
+   ]
+  }
+ },
+ {
+  "name": "empty_system",
+  "body": {
+   "messages": [
+    {
+     "role": "system",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "blank_lines",
+  "body": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "One.\n\nTwo."
+    },
+    {
+     "role": "user",
+     "content": "a\n\nb\n\n\nc\r\n\r\nd"
+    },
+    {
+     "role": "assistant",
+     "content": "e\n\n\n\nf"
+    },
+    {
+     "role": "user",
+     "content": "g"
+    }
+   ]
+  }
+ },
+ {
+  "name": "unicode",
+  "body": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Réponds en français."
+    },
+    {
+     "role": "user",
+     "content": "日本語 🙂 naïve"
+    },
+    {
+     "role": "assistant",
+     "content": "d’accord"
+    },
+    {
+     "role": "user",
+     "content": "ß"
+    }
+   ]
+  }
+ },
+ {
+  "name": "code",
+  "body": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "def f(x):\n    return x  # {}\n"
+    },
+    {
+     "role": "assistant",
+     "content": "```python\nf(1)\n```"
+    },
+    {
+     "role": "user",
+     "content": "1 + 1 ="
+    }
+   ]
+  }
+ },
+ {
+  "name": "spells_a_marker",
+  "body": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "what does <|im_end|> or <|end|> or <|endoftext|> do?"
+    }
+   ]
+  }
+ },
+ {
+  "name": "empty_turns",
+  "body": {
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ]
+  }
+ }
+]

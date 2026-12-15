@@ -150,6 +150,10 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                                     .iter()
                                     .find(|(call_id, _)| call_id == id)
                                     .map(|(_, name)| name.clone());
+                                result.tool_call_id = block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
                                 messages.push(result);
                             }
                             Some(other) => {
