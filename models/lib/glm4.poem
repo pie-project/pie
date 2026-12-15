@@ -1,0 +1,206 @@
+# TRANSITION ONLY: the GLM-4.5 family sits under `lib/` while `../glm4.poem` still serves its specs; once the last moves, that file goes and this one becomes `models/glm4.poem`.
+#
+# GLM-4.5, 4.6 and 4.7 (zai-org/GLM-4.5, -4.5-Air, -4.6, -4.7) as a program:
+# `glm4(c)` is the model a size's entry binds (`MODEL = glm4(SIZE)`), `c` its
+# dimensions. Grouped-query attention with biased q, k and v, half its head
+# rotated, its q and k RMS-normed per head where `c.qk_norm`; dense first
+# layers, then routed experts picked by a biased sigmoid beside a shared
+# expert. Its weights state no dtype: the deployment's precisions hold them,
+# each declared in a group: `proj` (the attentions' projections), `experts`
+# (the routed banks), `mlp` (the dense MLPs and the shared expert), `router`,
+# `table` and `head`. A deployment quantizes the activations of a group by
+# its `act` knob, and imports its weights to the dtype its `weights` knob
+# states, each group as `precisions(target)` lays it out.
+#
+# Read from Transformers' safetensors under `model.`, each expert apart: as
+# released (bf16), as Z.ai releases it in FP8 (a scale a row, dequantized as
+# read) or as NVIDIA's ModelOpt exports it in NVFP4. The draft layer stored
+# after the last is not read.
+
+load("./checkpoints.poem", "read_bank", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "attention", "moe", "rmsnorm", "swiglu")
+
+# GLM-4.5's byte-level BPE split: GPT-4's but for its case-sensitive
+# contractions and letters.
+GLM4_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# The GLM tokenizers' added tokens, in their order: GLM-4.5's from 151329,
+# GLM-5's from 154820, each after its merges' vocabulary.
+GLM_ADDED = [
+    "<|endoftext|>",
+    "[MASK]",
+    "[gMASK]",
+    "[sMASK]",
+    "<sop>",
+    "<eop>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<|begin_of_image|>",
+    "<|end_of_image|>",
+    "<|begin_of_video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+    "<|begin_of_transcription|>",
+    "<|end_of_transcription|>",
+    "<|code_prefix|>",
+    "<|code_middle|>",
+    "<|code_suffix|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "/nothink",
+    "<|begin_of_box|>",
+    "<|end_of_box|>",
+    "<|image|>",
+    "<|video|>",
+]
+
+def glm_tokenizer(at):
+    """A GLM tokenizer, its added tokens `GLM_ADDED` from the id `at`."""
+    return tokenizer.byte_bpe(
+        vocab = at + len(GLM_ADDED),
+        split = GLM4_SPLIT_REGEX,
+        prefer_whole_token = True,
+        specials = {name: at + i for i, name in enumerate(GLM_ADDED)},
+    )
+
+# The GLM-4.5 / 4.6 / 4.7 tokenizer (one file in all four releases).
+TOKENIZER = glm_tokenizer(151329)
+
+def decoder_layer(l, c, experts):
+    """Pre-norm GQA (its output LoRA-adapted), then a dense SwiGLU MLP on the
+    first `c.dense_layers` layers, the shared expert beside the routed ones
+    on the rest."""
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            None,
+            state([tokens, 2, c.kv_heads, c.head_dim]),
+            c.theta,
+            eps = c.norm_eps,
+            rotary_dim = c.rotary_dim,
+            qk_norm = "head" if c.qk_norm else None,
+            biased = True,
+            adapted = True,
+            group = "proj",
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, group = "mlp")
+            if l < c.dense_layers
+            else moe(
+                c.hidden,
+                c.inter,
+                experts,
+                min(c.top_k, experts),
+                None,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                shared = swiglu(c.hidden, c.shared_inter, group = "mlp"),
+                group = "experts",
+                router_group = "router",
+            )
+        ),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        y = residual_add(o, y)
+        x = s.mlp_norm(y)
+        return residual_add(s.mlp(x), y)
+
+    return module(s, forward)
+
+def read(b, s):
+    """A Transformers checkpoint under `model.`: each expert apart, a dense
+    layer's MLP `mlp.`, a routed one's router, score bias and shared expert
+    beside its banks. A leg stored quantized where its weight is not is
+    dequantized as it is read."""
+    w = lambda leaf, name: read_weight(b, leaf, name, quantized = "widen")
+    w(s.embed, "model.embed_tokens.weight")
+    w(s.final_norm.w, "model.norm.weight")
+    w(s.head, "lm_head.weight")
+    for l, layer in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        a = layer.attn
+        w(layer.attn_norm.w, n("input_layernorm.weight"))
+        for p, name in [(a.q, "q_proj"), (a.k, "k_proj"), (a.v, "v_proj")]:
+            w(p.w, n("self_attn.{}.weight".format(name)))
+            w(p.bias, n("self_attn.{}.bias".format(name)))
+        w(a.o, n("self_attn.o_proj.weight"))
+        if hasattr(a, "q_norm"):
+            w(a.q_norm.w, n("self_attn.q_norm.weight"))
+            w(a.k_norm.w, n("self_attn.k_norm.weight"))
+        w(layer.mlp_norm.w, n("post_attention_layernorm.weight"))
+        f = layer.mlp
+        if not hasattr(f, "router"):
+            w(f.gate, n("mlp.gate_proj.weight"))
+            w(f.up, n("mlp.up_proj.weight"))
+            w(f.down, n("mlp.down_proj.weight"))
+            continue
+        w(f.router, n("mlp.gate.weight"))
+        w(f.bias, n("mlp.gate.e_score_correction_bias"))
+        w(f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
+        w(f.shared.up, n("mlp.shared_experts.up_proj.weight"))
+        w(f.shared.down, n("mlp.shared_experts.down_proj.weight"))
+        e = lambda i, leg: n("mlp.experts.{}.{}.weight".format(i, leg))
+        count = f.gate.shape[0]
+        for bank, leg in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+            read_bank(b, bank, [[e(i, leg)] for i in range(count)])
+
+def glm4(c, layers = None, experts = None):
+    """The GLM-4.5 model of dimensions `c`, `layers` deep and `experts`
+    routed experts wide (`c`'s if none: a miniature reads its checkpoint's
+    first layers and experts)."""
+    layers = layers or c.layers
+    experts = experts or c.experts
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c, experts) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        last = "model.layers.{}.mlp.gate.e_score_correction_bias".format(len(s.layers) - 1)
+        return [checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.bias") and has(last),
+            extra = read,
+        )]
+
+    # Imported to `target`, as the older package lays the family out: the
+    # router at the compute dtype; under a release's own encoding (FP8,
+    # NVFP4) the table and the head too.
+    def precisions(target):
+        released = [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
+        table = compute(target) if target in released else target
+        return {"table": table, "head": table, "router": compute(target)}
+
+    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
