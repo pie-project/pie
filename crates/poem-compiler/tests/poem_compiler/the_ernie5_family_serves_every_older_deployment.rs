@@ -7,12 +7,24 @@
 //! (`precisions(target)`: bf16, or the quantized dtype it lays on its
 //! projections, else on its experts), and the bf16 ones are served as their
 //! fixture stores them (`gate_as_stored`).
+//!
+//! Where the program reads what the release means and the older package
+//! drops, it diverges from the older deployments on purpose; each such
+//! divergence is a model fact its entries state (`FIDELITY`). The older
+//! deployments are gated against the entries with every one of them taken
+//! out, and each is shown the only way the program differs from them by
+//! gating with every other taken out, which fails.
 
-use crate::equivalence::altered::altered_gate;
+use poem::Platform;
+use poem::star::{Program, Source};
+
+use crate::equivalence::altered::{altered_gate, altered_models};
 use crate::equivalence::ernie5::{
     ernie5_checkpoint, ernie5_checkpoint_e8m0, ernie55_flash, ernie55_flash_mini,
 };
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
+use crate::equivalence::{
+    Scratch, acts_by_group, gate, gate_as_stored, gate_by_target, gate_with, knobs, models, within,
+};
 
 const ENTRY: &str = "ernie55_flash.poem";
 const MINI: &str = "ernie55_flash_mini.poem";
@@ -29,8 +41,108 @@ fn target(weights: &[poem::Dtype]) -> poem::Dtype {
     }
 }
 
+/// What the release means and the older package does not read, each the
+/// line of an entry stating it and that line with it taken out:
+///
+/// - `multimax`: the learned multimax over the logits
+///   (`model.lm_head.multimax_ranges`, `multimax_ts`).
+const FIDELITY: [(&str, &str); 1] = [("multimax = True", "multimax = False")];
+
+/// A models directory whose ERNIE entries state none of [`FIDELITY`] but
+/// `kept`: what the older package serves.
+fn older_but(kept: Option<&str>) -> Scratch {
+    let edits: Vec<(&str, &str, &str)> = [ENTRY, MINI]
+        .into_iter()
+        .flat_map(|entry| {
+            FIDELITY
+                .iter()
+                .filter(move |(is, _)| Some(*is) != kept)
+                .map(move |&(is, was)| (entry, is, was))
+        })
+        .collect();
+    altered_models(&[ENTRY, MINI], &edits)
+}
+
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
+    let older = older_but(None);
+    within(older.path(), every_older_deployment_gated);
+}
+
+/// Each of [`FIDELITY`] alone sets the program apart from an older
+/// deployment: its graph, not its lanes' count, differs.
+#[test]
+fn each_intended_divergence_is_one() {
+    for (fact, _) in FIDELITY {
+        let older = older_but(Some(fact));
+        let why = within(older.path(), || {
+            gate("ernie55-flash-mini-bf16-kv-bf16", MINI, None, None)
+        })
+        .expect_err(fact);
+        assert!(
+            why.contains(MINI) && !why.contains("does not open") && !why.contains("does not trace"),
+            "{fact}: {why}"
+        );
+    }
+}
+
+/// The entries as committed import the release's layout, the tensors the
+/// older package drops among them, and plan its load.
+#[test]
+fn the_entries_read_what_the_older_package_drops() {
+    for (deployment, entry, c, release) in [
+        (
+            "ernie55-flash-mini-bf16-kv-bf16",
+            MINI,
+            ernie55_flash_mini(),
+            false,
+        ),
+        (
+            "ernie55-flash-mini-bf16-mxfp4-kv-bf16",
+            MINI,
+            ernie55_flash_mini(),
+            true,
+        ),
+    ] {
+        let dir = Scratch::new("ernie5-fidelity");
+        let src = ernie5_checkpoint(dir.path(), &c, release, |_| {});
+        let is = imported(deployment, entry, &src);
+        let names: Vec<String> = serde_json::to_value(&is).unwrap()["tensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        for drop in ["multimax_ranges", "multimax_ts"] {
+            assert!(
+                names.iter().any(|n| n.contains(drop)),
+                "{deployment}: no {drop} in {names:?}"
+            );
+        }
+    }
+}
+
+/// The committed `entry`'s import contract of `src` under `deployment`'s
+/// knobs, its load planned over the checkpoint.
+fn imported(
+    deployment: &str,
+    entry: &str,
+    src: &ztensor::Source,
+) -> checkpoint::contract::ModelContract {
+    let d = poem_compiler::catalog::deployment(deployment).unwrap();
+    let program = Program::open(&Source::dir(models()), entry).unwrap();
+    let mut knobs = knobs(d).unwrap();
+    acts_by_group(&mut knobs, program.groups()).unwrap();
+    let is = program
+        .import(src, Platform::Cuda, &knobs)
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    let held = checkpoint::file::zt::describe(src).unwrap();
+    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    is
+}
+
+fn every_older_deployment_gated() {
     let mut gated = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
@@ -78,57 +190,82 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
 
 #[test]
 fn a_width_other_than_the_release_s_is_caught() {
-    let why = altered_gate("ernie55-flash-mini-bf16-kv-bf16", MINI, |text| {
-        text.replace("moe_latent = 1024", "moe_latent = 2048")
-    })
-    .unwrap_err();
-    assert!(why.contains(MINI), "{why}");
+    let older = older_but(None);
+    within(older.path(), || {
+        let why = altered_gate("ernie55-flash-mini-bf16-kv-bf16", MINI, |text| {
+            text.replace("moe_latent = 1024", "moe_latent = 2048")
+        })
+        .unwrap_err();
+        assert!(why.contains(MINI), "{why}");
+    });
 }
 
 #[test]
 fn mla_layers_other_than_the_release_s_are_caught() {
-    let why = altered_gate("ernie55-flash-mini-bf16-kv-bf16", MINI, |text| {
-        text.replace("mla_layers = [3]", "mla_layers = [2]")
-    })
-    .unwrap_err();
-    assert!(why.contains(MINI), "{why}");
+    let older = older_but(None);
+    within(older.path(), || {
+        let why = altered_gate("ernie55-flash-mini-bf16-kv-bf16", MINI, |text| {
+            text.replace("mla_layers = [3]", "mla_layers = [2]")
+        })
+        .unwrap_err();
+        assert!(why.contains(MINI), "{why}");
+    });
 }
 
 #[test]
 fn mxfp4_on_the_projections_is_caught() {
-    let why = gate_with("ernie55-flash-mini-bf16-mxfp4-kv-bf16", MINI, None, None, |knobs| {
-        for p in knobs.precisions.values_mut() {
-            if p.dtype == poem::Dtype::Bf16 {
-                p.dtype = poem::Dtype::Mxfp4;
-            }
-        }
-    })
-    .unwrap_err();
-    assert!(why.contains(MINI), "{why}");
+    let older = older_but(None);
+    within(older.path(), || {
+        let why = gate_with(
+            "ernie55-flash-mini-bf16-mxfp4-kv-bf16",
+            MINI,
+            None,
+            None,
+            |knobs| {
+                for p in knobs.precisions.values_mut() {
+                    if p.dtype == poem::Dtype::Bf16 {
+                        p.dtype = poem::Dtype::Mxfp4;
+                    }
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(why.contains(MINI), "{why}");
+    });
 }
 
 #[test]
 fn a_checkpoint_stored_at_other_extents_is_caught() {
-    for (name, shape) in [
-        ("model.layers.1.block_sparse_moe.experts.2.w1.weight", vec![256, 1024]),
-        ("model.mhc_contract.hc_head_fn", vec![4096, 4]),
-    ] {
-        let dir = Scratch::new("ernie5-misshapen");
-        let src = ernie5_checkpoint(dir.path(), &ernie55_flash_mini(), false, |tensors| {
-            tensors.iter_mut().find(|t| t.0 == name).unwrap().1 = shape.clone();
-        });
-        let why = gate("ernie55-flash-mini-bf16-kv-bf16", MINI, Some(&src), None).expect_err(name);
-        assert!(
-            why.contains("does not import") || why.contains("does not plan"),
-            "{name}: {why}"
-        );
-    }
+    let older = older_but(None);
+    within(older.path(), || {
+        for (name, shape) in [
+            (
+                "model.layers.1.block_sparse_moe.experts.2.w1.weight",
+                vec![256, 1024],
+            ),
+            ("model.mhc_contract.hc_head_fn", vec![4096, 4]),
+        ] {
+            let dir = Scratch::new("ernie5-misshapen");
+            let src = ernie5_checkpoint(dir.path(), &ernie55_flash_mini(), false, |tensors| {
+                tensors.iter_mut().find(|t| t.0 == name).unwrap().1 = shape.clone();
+            });
+            let why =
+                gate("ernie55-flash-mini-bf16-kv-bf16", MINI, Some(&src), None).expect_err(name);
+            assert!(
+                why.contains("does not import") || why.contains("does not plan"),
+                "{name}: {why}"
+            );
+        }
+    });
 }
 
 #[test]
 fn a_release_served_as_bf16_is_caught() {
-    let dir = Scratch::new("ernie5-stored-otherwise");
-    let src = ernie5_checkpoint(dir.path(), &ernie55_flash_mini(), true, |_| {});
-    let why = gate_as_stored("ernie55-flash-mini-bf16-kv-bf16", MINI, &src, None).unwrap_err();
-    assert!(why.contains(MINI), "{why}");
+    let older = older_but(None);
+    within(older.path(), || {
+        let dir = Scratch::new("ernie5-stored-otherwise");
+        let src = ernie5_checkpoint(dir.path(), &ernie55_flash_mini(), true, |_| {});
+        let why = gate_as_stored("ernie55-flash-mini-bf16-kv-bf16", MINI, &src, None).unwrap_err();
+        assert!(why.contains(MINI), "{why}");
+    });
 }

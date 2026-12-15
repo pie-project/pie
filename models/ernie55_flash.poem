@@ -44,6 +44,7 @@ ERNIE55_FLASH = struct(
     situ_beta = 4.0,
     situ_cap = 25.0,
     norm_eps = 1e-6,
+    multimax = True,
 )
 
 MODEL = ernie5(ERNIE55_FLASH)

@@ -393,6 +393,9 @@ def read_hf(b, s, c):
     read_tensor(b, s.embed, "model.embed_tokens.weight")
     read_tensor(b, s.final_norm.w, "model.norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
+    if c.multimax:
+        read_tensor(b, s.multimax_ranges, "model.lm_head.multimax_ranges")
+        read_tensor(b, s.multimax_ts, "model.lm_head.multimax_ts")
     # The streams' collapse before the final norm.
     hc = s.hc_out
     read_tensor(b, hc.base, "model.mhc_contract.hc_head_base")
@@ -430,6 +433,25 @@ def read_hf(b, s, c):
 
 # The weights and forward of ERNIE-5.5 Flash.
 
+def multimax(x, ranges, ts):
+    """ERNIE 5.5's learned multimax over its logits `x`, in f32 (its
+    reference's order): `x + t0·relu(r0 − x) + t1·relu(x − r1) +
+    t2·relu(r2 − x)² + t3·relu(x − r3)²`, `r` the four `ranges` and `t` the
+    four gains `ts`."""
+    xf = x.cast(dtype.f32)
+    zero = fill_like(xf, 0.0)
+    r_row, t_row = zero + ranges, zero + ts
+    r = [r_row.gather_cols(fill_like(xf, float(i))) for i in range(4)]
+    t = [t_row.gather_cols(fill_like(xf, float(i))) for i in range(4)]
+    a = (r[0] - xf).max(0.0)
+    b = (xf - r[1]).max(0.0)
+    lo = (r[2] - xf).max(0.0)
+    hi = (xf - r[3]).max(0.0)
+    y = xf + t[0] * a
+    y = y + t[1] * b
+    y = y + t[2] * (lo * lo)
+    return y + t[3] * (hi * hi)
+
 def ernie5(c):
     """The ERNIE-5.5 Flash model of dimensions `c`."""
     top_k = min(c.top_k, c.experts)
@@ -437,6 +459,8 @@ def ernie5(c):
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "dense"),
         head = linear(c.hidden, c.vocab, group = "dense"),
+        multimax_ranges = weight([4], dtype.f32) if c.multimax else None,
+        multimax_ts = weight([4], dtype.f32) if c.multimax else None,
         layers = [decoder_layer(l, c, top_k) for l in range(c.layers)],
         hc_out = hc_head(c),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
@@ -451,7 +475,10 @@ def ernie5(c):
             streams = layer(streams, inputs, positions, plan)
         y = s.hc_out(streams)
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.head))
+        logits = ops.linear.lm_head(x, s.head)
+        if c.multimax:
+            logits = multimax(logits, s.multimax_ranges, s.multimax_ts)
+        output("logits", logits)
 
     def checkpoints(b, s):
         if s.tokenizer != None:

@@ -125,6 +125,8 @@ pub fn ernie5_checkpoint(
     put("model.embed_tokens.weight".into(), vec![c.vocab, h], "BF16");
     put("model.norm.weight".into(), vec![h], "BF16");
     put("lm_head.weight".into(), vec![c.vocab, h], "BF16");
+    put("model.lm_head.multimax_ranges".into(), vec![4], "BF16");
+    put("model.lm_head.multimax_ts".into(), vec![4], "BF16");
     put("model.mhc_contract.hc_head_base".into(), vec![STREAMS], "F32");
     put("model.mhc_contract.hc_head_fn".into(), vec![STREAMS * h, STREAMS], "F32");
     put("model.mhc_contract.hc_head_scale".into(), vec![1], "F32");
