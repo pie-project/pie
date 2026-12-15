@@ -118,6 +118,10 @@ pub(crate) enum Pipeline {
         splitters: Vec<Splitter>,
         unk_token_id: Option<u32>,
         join_with_space: bool,
+        /// The token a space is spelled as (`[SPACE]`): each space of the
+        /// text encodes to it, and it decodes to a space, the pieces between
+        /// joined as they are.
+        space_id: Option<u32>,
     },
     ByteFallbackReplace {
         normalizer_from: String,
@@ -130,6 +134,10 @@ pub(crate) enum Pipeline {
         /// Cut before each marker, each piece merged alone (a `Metaspace`
         /// stating `split`).
         split_markers: bool,
+        /// Whether a piece of two CJK characters or more encodes as its
+        /// characters' own pieces, as a release masking multi-character
+        /// Chinese pieces encodes (VoxCPM's).
+        split_cjk: bool,
     },
     Unigram {
         scores: crate::unigram::UnigramScores,
@@ -194,6 +202,47 @@ impl Pipeline {
     }
 }
 
+/// Whether `c` is a CJK ideograph: the unified block, extension A, the
+/// compatibility block or extension B.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2a6df}')
+}
+
+/// Each piece of `bpe` a pipeline splitting CJK encodes as its characters'
+/// pieces: its text, the word marker dropped, two CJK characters or more,
+/// each a piece of its own.
+fn cjk_splits(bpe: &BpeTable, pipeline: &Pipeline) -> rustc_hash::FxHashMap<u32, Vec<u32>> {
+    let Pipeline::ByteFallbackReplace {
+        normalizer_to,
+        split_cjk: true,
+        ..
+    } = pipeline
+    else {
+        return Default::default();
+    };
+    let mut splits = rustc_hash::FxHashMap::default();
+    for id in 0..bpe.vocab_size() as u32 {
+        let Some(text) = bpe
+            .id_to_bytes(id)
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            continue;
+        };
+        let clean = text.replace(normalizer_to.as_str(), "");
+        if clean.chars().count() < 2 || !clean.chars().all(is_cjk) {
+            continue;
+        }
+        let chars: Option<Vec<u32>> = clean
+            .chars()
+            .map(|c| bpe.bytes_to_id(c.encode_utf8(&mut [0; 4]).as_bytes()))
+            .collect();
+        if let Some(chars) = chars {
+            splits.insert(id, chars);
+        }
+    }
+    splits
+}
+
 pub struct Tokenizer {
     bpe: BpeTable,
 
@@ -205,6 +254,9 @@ pub struct Tokenizer {
     /// ([`Tokenizer::match_after_normalizer`]).
     normalized_token_matcher: Option<AddedMatcher>,
     added_tokens: Vec<AddedToken>,
+    /// Each piece a [`Pipeline::ByteFallbackReplace`] splitting CJK encodes
+    /// as its characters' pieces, and those pieces.
+    cjk_splits: rustc_hash::FxHashMap<u32, Vec<u32>>,
 
     grammar: OnceLock<GrammarVocabulary>,
 }
@@ -272,6 +324,7 @@ impl Tokenizer {
 
         let added_token_matcher = AddedMatcher::of(&added_tokens, |_| true)?;
 
+        let cjk_splits = cjk_splits(&bpe, &pipeline);
         Ok(Tokenizer {
             bpe,
             pipeline,
@@ -279,6 +332,7 @@ impl Tokenizer {
             added_token_matcher,
             normalized_token_matcher: None,
             added_tokens,
+            cjk_splits,
             grammar: OnceLock::new(),
         })
     }
@@ -318,6 +372,77 @@ impl Tokenizer {
             .expect("raw vocabulary must produce a valid tokenizer")
     }
 
+    /// The tokenizer with every id `offset` higher, each id below it the
+    /// special of `specials` stated there.
+    pub(crate) fn offset_by(
+        self,
+        offset: u32,
+        specials: &std::collections::BTreeMap<String, u32>,
+    ) -> anyhow::Result<Self> {
+        let named: std::collections::BTreeMap<u32, &str> = specials
+            .iter()
+            .filter(|(_, id)| **id < offset)
+            .map(|(token, id)| (*id, token.as_str()))
+            .collect();
+        let mut below = Vec::with_capacity(offset as usize);
+        for id in 0..offset {
+            let token = named.get(&id).with_context(|| {
+                format!(
+                    "the spec shifts the source's ids by {offset} and names no special at id \
+                     {id}; each id below the shift is a special the spec states"
+                )
+            })?;
+            below.push(token.to_string());
+        }
+        let shift = |id: &mut Option<u32>| {
+            if let Some(id) = id {
+                *id += offset;
+            }
+        };
+        let after_normalizer: Vec<u32> = (self.matched_after_normalizer().iter())
+            .map(|id| id + offset)
+            .collect();
+        let mut pipeline = self.pipeline;
+        match &mut pipeline {
+            Pipeline::ByteLevelRegex { .. } => {}
+            Pipeline::CharBpe {
+                unk_token_id,
+                space_id,
+                ..
+            } => {
+                shift(unk_token_id);
+                shift(space_id);
+            }
+            Pipeline::ByteFallbackReplace { unk_token_id, .. } => shift(unk_token_id),
+            other => anyhow::bail!(
+                "the spec shifts the source's ids, which a BPE's are, and the source is a `{}`",
+                other.family()
+            ),
+        }
+        let bpe = self.bpe.shifted(
+            below
+                .iter()
+                .map(|token| token.as_bytes().to_vec())
+                .collect(),
+        )?;
+        let mut added_tokens: Vec<AddedToken> = below
+            .into_iter()
+            .enumerate()
+            .map(|(id, content)| AddedToken {
+                id: id as u32,
+                content,
+                special: true,
+                lstrip: false,
+                rstrip: false,
+            })
+            .collect();
+        added_tokens.extend(self.added_tokens.into_iter().map(|token| AddedToken {
+            id: token.id + offset,
+            ..token
+        }));
+        Self::new(bpe, pipeline, added_tokens)?.match_after_normalizer(&after_normalizer)
+    }
+
     pub fn from_file(path: &std::path::Path) -> anyhow::Result<Self> {
         loader::from_file(path)
     }
@@ -343,6 +468,20 @@ impl Tokenizer {
     }
 
     pub fn encode_into(&self, text: &str, ids: &mut Vec<u32>) {
+        if self.cjk_splits.is_empty() {
+            return self.encode_unsplit(text, ids);
+        }
+        let mut unsplit = Vec::with_capacity(text.len() / 3 + 1);
+        self.encode_unsplit(text, &mut unsplit);
+        for id in unsplit {
+            match self.cjk_splits.get(&id) {
+                Some(chars) => ids.extend_from_slice(chars),
+                None => ids.push(id),
+            }
+        }
+    }
+
+    fn encode_unsplit(&self, text: &str, ids: &mut Vec<u32>) {
         if text.is_empty() {
             return;
         }
@@ -469,11 +608,28 @@ impl Tokenizer {
                 };
                 self.split_regex_sequence(&text, splitters, ids);
             }
-            Pipeline::CharBpe { splitters, .. } => {
-                if splitters.is_empty() {
-                    self.encode_piece(text, ids);
-                } else {
-                    self.split_regex_sequence(text, splitters, ids);
+            Pipeline::CharBpe {
+                splitters,
+                space_id,
+                ..
+            } => {
+                let words = |text: &str, ids: &mut Vec<u32>| {
+                    if splitters.is_empty() {
+                        self.encode_piece(text, ids);
+                    } else {
+                        self.split_regex_sequence(text, splitters, ids);
+                    }
+                };
+                match space_id {
+                    Some(space) => {
+                        for (i, run) in text.split(' ').enumerate() {
+                            if i > 0 {
+                                ids.push(*space);
+                            }
+                            words(run, ids);
+                        }
+                    }
+                    None => words(text, ids),
                 }
             }
             Pipeline::WordPiece {
@@ -660,6 +816,14 @@ impl Tokenizer {
         }
     }
 
+    /// The token a [`Pipeline::CharBpe`] spells a space as, if any.
+    fn space_id(&self) -> Option<u32> {
+        match self.pipeline {
+            Pipeline::CharBpe { space_id, .. } => space_id,
+            _ => None,
+        }
+    }
+
     fn strips_decoder_marker(&self) -> bool {
         matches!(
             self.pipeline,
@@ -767,7 +931,12 @@ impl Tokenizer {
 
     fn decode_raw(&self, ids: &[u32], skip_special: bool) -> String {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
+        let space = self.space_id();
         for &id in ids {
+            if Some(id) == space {
+                bytes.push(b' ');
+                continue;
+            }
             if skip_special && self.special_token_ids.binary_search(&id).is_ok() {
                 continue;
             }
@@ -890,8 +1059,11 @@ impl Tokenizer {
         self.grammar.get_or_init(|| {
             let vocab_size = self.bpe.vocab_size();
             let mut token_bytes = Vec::with_capacity(vocab_size);
+            let space = self.space_id();
             for id in 0..vocab_size as u32 {
-                let bytes = if self.special_token_ids.binary_search(&id).is_ok() {
+                let bytes = if Some(id) == space {
+                    Some(Arc::from(&b" "[..]))
+                } else if self.special_token_ids.binary_search(&id).is_ok() {
                     None
                 } else {
                     match &self.pipeline {
@@ -990,7 +1162,13 @@ impl TokenizerDecoder {
             | Pipeline::CharBpe { .. }
             | Pipeline::RawChar
             | Pipeline::Unigram { .. } => {
+                let space = self.tokenizer.space_id();
                 for &id in ids {
+                    if Some(id) == space {
+                        self.pending_utf8.push(b' ');
+                        drain_utf8(&mut self.pending_utf8, &mut output, false);
+                        continue;
+                    }
                     if self.skip_special
                         && self.tokenizer.special_token_ids.binary_search(&id).is_ok()
                     {

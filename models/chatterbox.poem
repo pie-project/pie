@@ -7,6 +7,7 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add", "sinusoid")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
+load("//lib/audio_schedules.poem", "cosine_times")
 
 TEMPLATE = template("raw", stop = ["[STOP]"])
 TOKENIZER = tokenizer(markers = [["[START]", "[STOP]"]])
@@ -459,9 +460,11 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["s3gen.encode", "s3gen.cfm", "s3gen.vocoder", "t3.cond", "t3"])
+        switch("reading", ["s3gen.encode", "s3gen.cfm", "s3gen.vocoder", "t3.cond", "t3", "schedule"])
         switch("stream", ["speech", "text", "context"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The S3Gen CFM's cosine times, 64 wide.
+        cosine_times(reading("schedule"), 64)
         s.cond_enc(reading("t3.cond"))
         s.t3(reading("t3"))
         s.s3_enc(reading("s3gen.encode"))

@@ -1,0 +1,25 @@
+# F5-TTS v1 Base (`SWivid/F5-TTS`, `F5TTS_v1_Base/model_1250000.safetensors`):
+# a 22-layer DiT over 100-bin mel frames, its text read by character.
+
+load("./lib/f5_tts.poem", "f5_tts")
+
+BASE = struct(
+    layers = 22,
+    vocab = 2546,
+    mel_dim = 100,
+    text_dim = 512,
+    text_ffn = 1024,
+    text_layers = 4,
+    text_kernel = 7,
+    dim = 1024,
+    heads = 16,
+    head_dim = 64,
+    ffn = 2048,
+    conv_pos_kernel = 31,
+    conv_pos_groups = 16,
+    time_in = 256,
+    theta = 10000.0,
+    eps = 1e-6,
+)
+
+MODEL = f5_tts(BASE)

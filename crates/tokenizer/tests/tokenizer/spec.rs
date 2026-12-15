@@ -28,6 +28,7 @@ fn spec(kind: Kind, vocab: u32, specials: &[(&str, u32)]) -> TokenizerSpec {
             .map(|(token, id)| (token.to_string(), *id))
             .collect::<BTreeMap<_, _>>(),
         roles: BTreeMap::new(),
+        offset: 0,
     }
 }
 
@@ -158,6 +159,7 @@ fn a_sentencepiece_bpe_reads_as_the_spec_states_it() {
         replacement: "\u{2581}".into(),
         prepend,
         unk_id: 0,
+        split_cjk: false,
     };
     read(
         &spec(kind(Some(Prepend::None)), 263, &[("<special>", 262)]),
@@ -169,6 +171,149 @@ fn a_sentencepiece_bpe_reads_as_the_spec_states_it() {
         &gemma_json(),
     ));
     assert!(err.contains("prepend"), "{err}");
+}
+
+/// A char BPE split at word and punctuation runs, as Chatterbox's is: its
+/// spaces the token `[SPACE]`.
+fn spaced_char_bpe() -> Value {
+    let added = |id: u32, content: &str| {
+        json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+               "rstrip": false, "normalized": false, "special": true})
+    };
+    json!({
+        "version": "1.0",
+        "added_tokens": [added(0, "[STOP]"), added(1, "[UNK]"), added(2, "[SPACE]")],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": "[UNK]",
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+            "vocab": {"[STOP]": 0, "[UNK]": 1, "[SPACE]": 2, "h": 3, "i": 4, ".": 5, "hi": 6},
+            "merges": ["h i"]
+        }
+    })
+}
+
+#[test]
+fn a_char_bpe_spells_each_space_as_the_spec_states() {
+    let kind = |space_as: Option<&str>| Kind::CharBpe {
+        split: Some(r"\w+|[^\w\s]+".into()),
+        unk_id: Some(1),
+        space_as: space_as.map(str::to_string),
+    };
+    let spaced = read(
+        &spec(kind(Some("[SPACE]")), 7, &[("[SPACE]", 2)]),
+        &spaced_char_bpe(),
+    )
+    .unwrap();
+    // As the release encodes `" "` replaced by `"[SPACE]"` first.
+    assert_eq!(spaced.encode("hi  hi."), vec![6, 2, 2, 6, 5]);
+    assert_eq!(spaced.encode("[STOP]hi hi"), vec![0, 6, 2, 6]);
+    assert_eq!(spaced.decode(&[6, 2, 2, 6, 5], Specials::Skip), "hi  hi.");
+    let mut stream = std::sync::Arc::new(spaced).decoder(Specials::Skip);
+    assert_eq!(stream.feed(&[6, 2]) + &stream.feed(&[6, 5]), "hi hi.");
+    // Kept through the canonical form.
+    let rebuilt = read(&spec(kind(Some("[SPACE]")), 7, &[]), &spaced_char_bpe())
+        .and_then(|t| Tokenizer::from_canonical(&t.to_canonical()?))
+        .unwrap();
+    assert_eq!(rebuilt.encode("hi hi"), vec![6, 2, 6]);
+    // Without it, a space is a gap between words, and decodes as a join.
+    let plain = read(&spec(kind(None), 7, &[]), &spaced_char_bpe()).unwrap();
+    assert_eq!(plain.encode("hi  hi."), vec![6, 6, 5]);
+    let err = refusal(read(&spec(kind(Some("[GAP]")), 7, &[]), &spaced_char_bpe()));
+    assert!(err.contains("spells no such token"), "{err}");
+}
+
+/// Gemma's fixture, its pieces two CJK characters and the characters each
+/// alone too.
+fn cjk_sentencepiece() -> Value {
+    let mut json = gemma_json();
+    let vocab = json["model"]["vocab"].as_object_mut().unwrap();
+    for (token, id) in [("你", 263), ("好", 264), ("你好", 265), ("▁你好", 266)] {
+        vocab.insert(token.into(), json!(id));
+    }
+    let merges = json["model"]["merges"].as_array_mut().unwrap();
+    merges.push(json!(["你", "好"]));
+    merges.push(json!(["▁", "你好"]));
+    json
+}
+
+#[test]
+fn a_sentencepiece_bpe_splits_its_cjk_pieces_as_the_spec_states() {
+    let kind = |split_cjk| Kind::SentencePieceBpe {
+        replacement: "\u{2581}".into(),
+        prepend: Some(Prepend::None),
+        unk_id: 0,
+        split_cjk,
+    };
+    let whole = read(&spec(kind(false), 267, &[]), &cjk_sentencepiece()).unwrap();
+    assert_eq!(whole.encode("你好b"), vec![265, 3]);
+    assert_eq!(whole.encode(" 你好"), vec![266]);
+    // Each piece of CJK characters as its characters' pieces, the word
+    // marker dropped, as VoxCPM's release encodes.
+    let split = read(&spec(kind(true), 267, &[]), &cjk_sentencepiece()).unwrap();
+    assert_eq!(split.encode("你好b"), vec![263, 264, 3]);
+    assert_eq!(split.encode(" 你好"), vec![263, 264]);
+    assert_eq!(split.encode("a b"), whole.encode("a b"));
+    let rebuilt = Tokenizer::from_canonical(&split.to_canonical().unwrap()).unwrap();
+    assert_eq!(rebuilt.encode("<special>你好"), vec![262, 263, 264]);
+}
+
+#[test]
+fn a_spec_shifts_the_sources_ids_by_its_offset() {
+    let shifted = |specials: &[(&str, u32)]| TokenizerSpec {
+        offset: 2,
+        ..spec(byte_bpe(Some(SPLIT)), 263, specials)
+    };
+    let below = [("<pad>", 0), ("<bos>", 1), ("<|special|>", 262)];
+    let tokenizer = read(&shifted(&below), &byte_level()).unwrap();
+    // The source's ids two higher, the specials it does not hold below them.
+    assert_eq!(tokenizer.encode("1234"), vec![259, u32::from(b'4') + 2]);
+    assert_eq!(tokenizer.encode("<bos>1"), vec![1, u32::from(b'1') + 2]);
+    assert_eq!(tokenizer.decode(&[1, 259], Specials::Skip), "123");
+    assert_eq!(tokenizer.token_to_id("<|special|>"), Some(262));
+    let rebuilt = Tokenizer::from_canonical(&tokenizer.to_canonical().unwrap()).unwrap();
+    assert_eq!(
+        rebuilt.encode("<pad>1234"),
+        vec![0, 259, u32::from(b'4') + 2]
+    );
+    let err = refusal(read(&shifted(&[("<pad>", 0)]), &byte_level()));
+    assert!(err.contains("names no special at id 1"), "{err}");
+}
+
+#[test]
+fn a_shifted_tokenizer_still_matches_its_normalized_tokens_after_the_normalizer() {
+    let mut json = gemma_json();
+    json["added_tokens"].as_array_mut().unwrap().push(
+        json!({"id": 263, "content": "▁▁", "single_word": false, "lstrip": false,
+               "rstrip": false, "normalized": true, "special": false}),
+    );
+    let of = |offset, vocab, specials: &[(&str, u32)]| TokenizerSpec {
+        offset,
+        ..spec(
+            Kind::SentencePieceBpe {
+                replacement: "\u{2581}".into(),
+                prepend: Some(Prepend::None),
+                unk_id: 0,
+                split_cjk: false,
+            },
+            vocab,
+            specials,
+        )
+    };
+    let plain = read(&of(0, 264, &[]), &json).unwrap();
+    let shifted = read(&of(1, 265, &[("<filler>", 0)]), &json).unwrap();
+    // A typed space beside a literal marker is the token only once the
+    // normalizer has written the space as a marker.
+    for text in ["a  b", "a ▁b", "a▁▁b"] {
+        let ids = plain.encode(text);
+        assert!(ids.contains(&263), "{text:?}: {ids:?}");
+        let up: Vec<u32> = ids.iter().map(|id| id + 1).collect();
+        assert_eq!(shifted.encode(text), up, "{text:?}");
+    }
 }
 
 #[test]
@@ -201,6 +346,7 @@ fn an_unstated_prepend_is_the_file_s() {
         replacement: marker.into(),
         prepend,
         unk_id: 0,
+        split_cjk: false,
     };
     let files = [
         (gemma_json(), Prepend::None),
@@ -448,6 +594,7 @@ impl Vocabulary {
                 ("<|im_end|>".to_string(), vocab - 2),
             ]),
             roles: BTreeMap::new(),
+            offset: 0,
         }
     }
 }
@@ -683,6 +830,7 @@ fn list_spec(split: Option<&str>) -> TokenizerSpec {
         Kind::CharBpe {
             split: split.map(Into::into),
             unk_id: Some(3),
+            space_as: None,
         },
         10,
         &[
@@ -722,6 +870,34 @@ fn a_vocabulary_list_split_on_whitespace_drops_the_gaps() {
     // Unsplit, the space is a character the list does not hold.
     let tok = list(&list_spec(None), LIST).unwrap();
     assert_eq!(tok.encode("LA GV"), [4, 5, 3, 6, 7]);
+}
+
+#[test]
+fn a_vocabulary_list_shifted_by_its_offset_reads_its_specials_past_it() {
+    // F5-TTS's: the list's ids one higher, 0 the filler below them.
+    let shifted = |specials: &[(&str, u32)]| TokenizerSpec {
+        offset: 1,
+        ..spec(
+            Kind::CharBpe {
+                split: None,
+                unk_id: Some(3),
+                space_as: None,
+            },
+            11,
+            specials,
+        )
+    };
+    let tok = list(
+        &shifted(&[("<filler>", 0), ("<eos>", 3), ("<mask>", 10)]),
+        LIST,
+    )
+    .unwrap();
+    assert_eq!(tok.vocab_size(), 11);
+    assert_eq!(tok.encode("LZ<mask>"), [5, 4, 10]);
+    assert_eq!(tok.token_to_id("<filler>"), Some(0));
+    // A special is checked on the list's line, the shift below it.
+    let err = refusal(list(&shifted(&[("<filler>", 0), ("<eos>", 2)]), LIST));
+    assert!(err.contains("\"<eos>\" at id 1"), "{err}");
 }
 
 #[test]
@@ -995,6 +1171,7 @@ fn char_spec(unk_id: Option<u32>) -> TokenizerSpec {
         Kind::CharBpe {
             split: None,
             unk_id,
+            space_as: None,
         },
         8,
         &[],
@@ -1035,6 +1212,7 @@ fn a_character_map_read_otherwise_than_its_spec_is_refused() {
             Kind::CharBpe {
                 split: None,
                 unk_id: None,
+                space_as: None,
             },
             8,
             &[(";", 2)],

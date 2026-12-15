@@ -1,0 +1,24 @@
+# F5-TTS as a miniature: two DiT layers and narrow widths, for tests.
+
+load("./lib/f5_tts.poem", "f5_tts")
+
+MINI = struct(
+    layers = 2,
+    vocab = 2546,
+    mel_dim = 100,
+    text_dim = 128,
+    text_ffn = 256,
+    text_layers = 2,
+    text_kernel = 7,
+    dim = 256,
+    heads = 4,
+    head_dim = 64,
+    ffn = 512,
+    conv_pos_kernel = 7,
+    conv_pos_groups = 4,
+    time_in = 128,
+    theta = 10000.0,
+    eps = 1e-6,
+)
+
+MODEL = f5_tts(MINI)

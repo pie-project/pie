@@ -488,6 +488,11 @@ def model(c, deploy):
 # `talker.`, and the speech tokenizer's decoder under `decoder.` in its own
 # safetensors.
 
+def cast_to(expr, held, want):
+    """`expr`, held as `held`, read as `want`: cast only where they differ (a
+    cast to the encoding it is held in plans as no load)."""
+    return expr if held == want else expr.cast(want)
+
 def checkpoints(m):
     c = m.spec
     dec = "decoder."
@@ -551,13 +556,13 @@ def checkpoints(m):
         """`w` the checkpoint tensor `name` times the declared factor `by`."""
         reads.push(tensor(w.name + ".scaled", src(name).scale_by(by), stored(name), shape = w.shape, internal = True))
         want = encoding(w.dtype)
-        reads.push(tensor(w.name, out(w.name + ".scaled").cast(want), want, shape = w.shape))
+        reads.push(tensor(w.name, cast_to(out(w.name + ".scaled"), stored(name), want), want, shape = w.shape))
 
     def negated(reads, w, name):
         """`w` the checkpoint tensor `name` negated."""
         reads.push(tensor(w.name + ".negated", src(name).scale(-1.0), stored(name), shape = w.shape, internal = True))
         want = encoding(w.dtype)
-        reads.push(tensor(w.name, out(w.name + ".negated").cast(want), want, shape = w.shape))
+        reads.push(tensor(w.name, cast_to(out(w.name + ".negated"), stored(name), want), want, shape = w.shape))
 
     def factor(reads, name, shape):
         """The checkpoint tensor `name` read as `shape`, declared to scale by."""
@@ -583,7 +588,7 @@ def checkpoints(m):
             reads.push(tensor(name, out(name + ".half").scale_by(inv), stored(usage), shape = [c.codec_book, c.codec_dim], internal = True))
             parts.append(out(name))
         want = encoding(q.codes.dtype)
-        reads.push(tensor(q.codes.name, concat(0, parts).cast(want), want, shape = q.codes.shape))
+        reads.push(tensor(q.codes.name, cast_to(concat(0, parts), stored(books[0] + ".cluster_usage"), want), want, shape = q.codes.shape))
         first = dec + "quantizer.rvq_first.output_proj.weight"
         rest = dec + "quantizer.rvq_rest.output_proj.weight"
         reads.read_expr(q.project, concat(0, [as_plane(first, [c.codec_latent, c.codec_dim]), as_plane(rest, [c.codec_latent, c.codec_dim])]))

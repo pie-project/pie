@@ -900,13 +900,11 @@ mod tests {
             let source = open_source(dir.path()).expect("open the snapshot");
             let metadata = checkpoint_metadata(dir.path()).expect("read the snapshot");
 
-            let served = crate::catalog::identify_entry(
-                dir.path(),
-                &source,
-                &metadata,
-                Platform::Cuda,
-            )
-            .unwrap_or_else(|why| panic!("{layers} layers are read by no one entry: {why}"));
+            let served =
+                crate::catalog::identify_entry(dir.path(), &source, &metadata, Platform::Cuda)
+                    .unwrap_or_else(|why| {
+                        panic!("{layers} layers are read by no one entry: {why}")
+                    });
             assert_eq!(served.model.id, expected, "{layers} layers");
             let contract = served
                 .contract(&source, Platform::Cuda)

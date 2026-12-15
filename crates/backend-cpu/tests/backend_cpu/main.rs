@@ -7,6 +7,7 @@ mod a_cast_to_ints_lands_ints;
 mod a_head_mix_answers_what_numpy_answers;
 mod a_max_pool_keeps_each_blocks_largest;
 mod a_peft_adapted_group_answers_what_one_rank_answers;
+mod a_sampling_schedule_answers_its_reference;
 mod a_tensor_parallel_group_answers_what_one_rank_answers;
 mod a_tied_table_cut_by_its_rows_answers_what_one_rank_answers;
 mod a_windowed_attention_pools_its_queries;

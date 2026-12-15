@@ -226,6 +226,7 @@ mod tests {
                 .map(|(token, id)| (token.to_string(), *id))
                 .collect::<BTreeMap<_, _>>(),
             roles: BTreeMap::new(),
+            offset: 0,
         }
     }
 

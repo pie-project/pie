@@ -16,6 +16,18 @@
 //! what they read and serve ([`served`], [`loads`]) over checkpoints spelled
 //! as its releases spell them, and held by their pinned digests.
 
+pub mod audio;
+pub mod chatterbox;
+pub mod csm;
+pub mod f5_tts;
+pub mod fish_drama3;
+pub mod kokoro;
+pub mod omnivoice;
+pub mod qwen3_tts;
+pub mod stable_audio;
+pub mod voxcpm2;
+pub mod zonos3;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -27,7 +39,6 @@ use poem_compiler::catalog::{Deployment, Refused, one_rank};
 use serde_json::Value;
 
 pub mod altered;
-pub mod audio;
 pub mod conformer;
 pub mod deepseek3;
 pub mod deepseek4;
@@ -60,8 +71,8 @@ pub mod nanbeige4;
 pub mod nemotron_h;
 pub mod owl2;
 pub mod quant;
-pub mod qwen3_asr;
 pub mod qwen;
+pub mod qwen3_asr;
 pub mod vision_encoders;
 pub mod wav2vec2;
 pub mod whisper;
