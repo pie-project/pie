@@ -852,7 +852,29 @@ impl Run<'_> {
                 self.put(y, rows, vec![value; rows * width as usize])
             }
             Elemwise::Cast { x, y } => {
-                if let Ok(xs) = self.floats(x) {
+                let to_ints = matches!(
+                    self.trace.values[y.0 as usize].ty,
+                    Ty::Tensor {
+                        dtype: poem_ir::Dtype::I32
+                            | poem_ir::Dtype::I64
+                            | poem_ir::Dtype::U32
+                            | poem_ir::Dtype::U64,
+                        ..
+                    }
+                );
+                if to_ints {
+                    // floats to integers truncate toward zero, as a
+                    // device's conversion does; integers stay as they are
+                    let (rows, width, v) = match self.floats(x) {
+                        Ok(xs) => (xs.rows, xs.width, xs.v.iter().map(|&f| f as i32).collect()),
+                        Err(_) => {
+                            let xs = self.ints(x)?;
+                            (xs.rows, xs.width, xs.v.to_vec())
+                        }
+                    };
+                    self.put_ints(y, rows, width, v);
+                    Ok(())
+                } else if let Ok(xs) = self.floats(x) {
                     let rows = xs.rows;
                     let v = xs.v.to_vec();
                     self.put(y, rows, v)
@@ -1166,6 +1188,31 @@ impl Run<'_> {
 
     pub(super) fn attn_more(&mut self, op: &Attn) -> Result<(), String> {
         match *op {
+            // each segment's queries over its own keys and values: a ragged attention whose
+            // queries and keys share their bounds, a row outside every segment zero
+            Attn::Dense {
+                q,
+                k,
+                v,
+                segments,
+                head_dim,
+                sm_scale,
+                o,
+            } => {
+                let kv_heads = (self.floats(k)?.width / (head_dim as usize).max(1)) as u32;
+                self.attn_more(&Attn::Ragged {
+                    q,
+                    k,
+                    v,
+                    q_indptr: segments,
+                    kv_indptr: segments,
+                    mask: RaggedMask::None,
+                    head_dim,
+                    kv_heads,
+                    sm_scale,
+                    o,
+                })
+            }
             // each voxel row over its clip's (or its frames') rows: one head as wide as the row
             Attn::Voxel {
                 q,
@@ -1501,6 +1548,130 @@ impl Run<'_> {
                             out[(o.off + row) * c * rr + col] = xs.v[src * c + cin];
                         }
                     }
+                }
+                self.put(y, rows, out)
+            }
+            // each block's mean (`group` of its widened channels at a time) or, a max-down, each
+            // channel's largest value over it; a clip's time axis padded at its front to whole
+            // blocks, the padded frames read as nothing
+            Conv::AvgDown {
+                x,
+                grid,
+                factor,
+                group: _,
+                y_grid,
+                y,
+            }
+            | Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => {
+                let max = matches!(op, Conv::MaxDown { .. });
+                let group = match *op {
+                    Conv::AvgDown { group, .. } => group.max(1) as usize,
+                    _ => 1,
+                };
+                let xs = self.floats(x)?;
+                let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
+                let [r1, r2, r3] = factor.map(|v| v.max(1) as usize);
+                let rr = r1 * r2 * r3;
+                let c = xs.width;
+                let c_out = if max { c } else { c * rr / group };
+                let rows = total(&og);
+                let mut out = vec![0.0f32; rows * c_out];
+                let tap = |block: usize| (block / (r2 * r3), (block / r3) % r2, block % r3);
+                for (l, o) in og.iter().enumerate() {
+                    let i = ig[l];
+                    let pad_t = (r1 - i.t % r1) % r1;
+                    let at = |t: usize, h: usize, w: usize, block: usize| {
+                        let (i1, i2, i3) = tap(block);
+                        (t * r1 + i1)
+                            .checked_sub(pad_t)
+                            .map(|ti| i.ravel(ti, h * r2 + i2, w * r3 + i3))
+                    };
+                    for row in 0..o.rows() {
+                        let (t, h, w) = o.unravel(row);
+                        let dst = &mut out[(o.off + row) * c_out..(o.off + row + 1) * c_out];
+                        if max {
+                            for (cin, d) in dst.iter_mut().enumerate() {
+                                *d = (0..rr)
+                                    .filter_map(|block| at(t, h, w, block))
+                                    .map(|src| xs.v[src * c + cin])
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                            }
+                            continue;
+                        }
+                        for (n, d) in dst.iter_mut().enumerate() {
+                            let sum: f32 = (0..group)
+                                .filter_map(|j| {
+                                    let q = n * group + j;
+                                    at(t, h, w, q % rr).map(|src| xs.v[src * c + q / rr])
+                                })
+                                .sum();
+                            *d = sum / group as f32;
+                        }
+                    }
+                }
+                self.put(y, rows, out)
+            }
+            // each frame's windows in raster order, each window's rows in raster order, the
+            // padding rows zero; the windows' bounds beside them
+            Conv::Windows {
+                x,
+                grid,
+                tiling,
+                y,
+                indptr,
+            } => {
+                let xs = self.floats(x)?;
+                let g = clips(self.ints(grid)?.v);
+                let c = xs.width;
+                let (mut out, mut bounds) = (Vec::new(), vec![0i32]);
+                for clip in &g {
+                    let plane = [clip.h as u32, clip.w as u32];
+                    let [wh, ww] = tiling.window(plane).map(|n| n as usize);
+                    let [nh, nw] = tiling.across(plane).map(|n| n as usize);
+                    for t in 0..clip.t {
+                        for (a, b) in (0..nh).flat_map(|a| (0..nw).map(move |b| (a, b))) {
+                            for (i, j) in (0..wh).flat_map(|i| (0..ww).map(move |j| (i, j))) {
+                                let (h, w) = (a * wh + i, b * ww + j);
+                                if h < clip.h && w < clip.w {
+                                    out.extend_from_slice(xs.row(clip.ravel(t, h, w)));
+                                } else {
+                                    out.extend(std::iter::repeat_n(0.0, c));
+                                }
+                            }
+                            bounds.push((out.len() / c.max(1)) as i32);
+                        }
+                    }
+                }
+                let rows = out.len() / c.max(1);
+                self.put_ints(indptr, bounds.len(), 1, bounds);
+                self.put(y, rows, out)
+            }
+            // a window-major row back at its raster row, the padding dropped
+            Conv::Unwindows { x, grid, tiling, y } => {
+                let xs = self.floats(x)?;
+                let g = clips(self.ints(grid)?.v);
+                let c = xs.width;
+                let rows = total(&g);
+                let mut out = vec![0.0f32; rows * c];
+                let mut base = 0usize;
+                for clip in &g {
+                    let plane = [clip.h as u32, clip.w as u32];
+                    let [wh, ww] = tiling.window(plane).map(|n| n as usize);
+                    let [nh, nw] = tiling.across(plane).map(|n| n as usize);
+                    for r in 0..clip.rows() {
+                        let (t, h, w) = clip.unravel(r);
+                        let window = (t * nh + h / wh) * nw + w / ww;
+                        let src = base + window * wh * ww + (h % wh) * ww + w % ww;
+                        out[(clip.off + r) * c..(clip.off + r + 1) * c]
+                            .copy_from_slice(xs.row(src));
+                    }
+                    base += clip.t * nh * wh * nw * ww;
                 }
                 self.put(y, rows, out)
             }

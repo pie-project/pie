@@ -1,0 +1,17 @@
+[
+{"name": "bge_m3", "repo": "BAAI/bge-m3", "revision": "5617a9f61b028005a4858fdac845db406aefb181", "bos": "<s>", "eos": "</s>"},
+{"name": "snowflake_arctic_embed_l_v2p0", "repo": "Snowflake/snowflake-arctic-embed-l-v2.0", "revision": "ac6544c8a46e00af67e330e85a9028c66b8cfd9a", "bos": "<s>", "eos": "</s>"},
+{"name": "gte_multilingual_base", "repo": "Alibaba-NLP/gte-multilingual-base", "revision": "6dde5e2ebcac02a5459a3cf310346901fa1dc8ff", "bos": "<s>", "eos": "</s>"},
+{"name": "multilingual_e5_large", "repo": "intfloat/multilingual-e5-large", "revision": "3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3", "bos": "<s>", "eos": "</s>"},
+{"name": "qwen3_embedding_0p6b", "repo": "Qwen/Qwen3-Embedding-0.6B", "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3", "eos": "<|endoftext|>"},
+{"name": "qwen3_embedding_4b", "repo": "Qwen/Qwen3-Embedding-4B", "revision": "5cf2132abc99cad020ac570b19d031efec650f2b", "eos": "<|endoftext|>"},
+{"name": "qwen3_embedding_8b", "repo": "Qwen/Qwen3-Embedding-8B", "revision": "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af", "eos": "<|endoftext|>"},
+{"name": "all_minilm_l6_v2", "repo": "sentence-transformers/all-MiniLM-L6-v2", "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41", "bos": "[CLS]", "eos": "[SEP]"},
+{"name": "bge_small_en_v1p5", "repo": "BAAI/bge-small-en-v1.5", "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a", "bos": "[CLS]", "eos": "[SEP]"},
+{"name": "bge_base_en_v1p5", "repo": "BAAI/bge-base-en-v1.5", "revision": "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a", "bos": "[CLS]", "eos": "[SEP]"},
+{"name": "bge_large_en_v1p5", "repo": "BAAI/bge-large-en-v1.5", "revision": "d4aa6901d3a41ba39fb536a557fa166f842b0e09", "bos": "[CLS]", "eos": "[SEP]"},
+{"name": "nomic_embed_text_v1p5", "repo": "nomic-ai/nomic-embed-text-v1.5", "revision": "e9b6763023c676ca8431644204f50c2b100d9aab", "bos": "[CLS]", "eos": "[SEP]"},
+{"name": "modernbert_base", "repo": "answerdotai/ModernBERT-base", "revision": "8949b909ec900327062f0ebf497f51aef5e6f0c8", "bos": "[CLS]", "eos": "[SEP]"},
+{"name": "modernbert_large", "repo": "answerdotai/ModernBERT-large", "revision": "45bb4654a4d5aaff24dd11d4781fa46d39bf8c13", "bos": "[CLS]", "eos": "[SEP]"},
+{"name": "all_mpnet_base_v2", "repo": "sentence-transformers/all-mpnet-base-v2", "revision": "e8c3b32edf5434bc2275fc9bab85f82640a19130", "bos": "<s>", "eos": "</s>"}
+]

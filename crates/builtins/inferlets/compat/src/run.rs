@@ -103,6 +103,52 @@ impl Guide for Held {
     }
 }
 
+/// Take a continued turn past `tokens`, which its client was sent: each
+/// through the guide and then `read`, in the order a sampled token goes. The
+/// grammar goes on where the turn was cut; begun anew, it would hold the rest
+/// to a second answer, or wait for a thinking block to close that had. `Break`
+/// where one of them ended the turn: nothing follows it.
+fn replay(
+    tokens: &[u32],
+    mut guide: Option<&mut dyn Guide>,
+    mut read: impl FnMut(u32) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>, String> {
+    for &token in tokens {
+        if let Some(guide) = guide.as_deref_mut() {
+            guide
+                .accept(token)
+                .map_err(|e| format!("advance grammar: {e}"))?;
+        }
+        if read(token).is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(match guide {
+        Some(guide) if guide.is_terminated() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+}
+
+/// Whether the turn's `nth` token (from 1) ends it: how, and the stop token
+/// the request asked for if that did. `stops` are the model's own; `read`
+/// reads the token's text, and breaks where a stop sequence was in it.
+fn ends(
+    req: &Request,
+    stops: &[u32],
+    token: u32,
+    nth: usize,
+    read: impl FnOnce() -> ControlFlow<()>,
+) -> Option<(Finish, Option<u32>)> {
+    if stops.contains(&token) {
+        return (!req.ignore_eos && nth > req.min_tokens).then_some((Finish::Stop, None));
+    }
+    let asked = req.stop_token_ids.contains(&token) && nth > req.min_tokens;
+    if (!asked || req.include_stop_str_in_output) && read().is_break() {
+        return Some((Finish::StopSequence, None));
+    }
+    asked.then_some((Finish::StopSequence, Some(token)))
+}
+
 /// The constraint a request puts on the output, as a live guide.
 fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
     let forced = req.forces_tool_call();
@@ -218,6 +264,22 @@ impl Output {
     }
 }
 
+/// Whether `req`'s grammar waits for the thinking block its cue opened
+/// (`opened`) to close. One that holds from the first token (a forced call,
+/// a JSON response_format) does: the model reasons first, and the answer is
+/// held to the grammar after (as vLLM holds a guided answer past the
+/// reasoning). A structural tag waits for its own triggers, and a raw
+/// prompt has no cue, so nothing would ever close its block.
+fn past_reasoning(req: &Request, opened: bool) -> bool {
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
+    whole && opened && !raw
+}
+
 /// Run `req`, handing every event to `sink` as it happens.
 pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, String> {
     // The prompt's logprobs and the tokens' events both go out through it.
@@ -229,7 +291,7 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
         .map(|c| c.tokens)
         .unwrap_or_default();
     prompt.tokens.extend_from_slice(&continued);
-    let mut generated = continued.len() as u32;
+    let mut generated = 0;
     let mut guide = constraint(req)?;
     let stop_tokens = chat::stop_tokens();
     let callable = !req.callable_tools().is_empty();
@@ -241,18 +303,8 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }
-    // A grammar that holds from the first token (a forced call, a JSON
-    // response_format) under a cue that opened a thinking block: the model
-    // reasons first, and the answer is held to the grammar once the block
-    // closes (as vLLM holds a guided answer past the reasoning). A
-    // structural tag waits for its own triggers.
     let reasoning = Rc::new(Cell::new(demux.in_reasoning()));
-    let whole = req.forces_tool_call()
-        || matches!(
-            req.response_format,
-            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
-        );
-    if whole && reasoning.get() {
+    if past_reasoning(req, reasoning.get()) {
         guide = guide.map(|then| {
             Box::new(Held {
                 reasoning: reasoning.clone(),
@@ -275,16 +327,46 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     // What the client was sent already passes through the decoders, the
     // stop hold-back and the adapter's stream, whose frames the client has
     // (`crate::continuation`), so they all stand where they stood.
-    for &token in &continued {
+    let mut take = |token: u32| -> ControlFlow<()> {
+        generated += 1;
+        let ended = ends(req, &stop_tokens, token, generated, || {
+            match demux.feed(token) {
+                Ok(events) => {
+                    reasoning.set(demux.in_reasoning());
+                    out.deliver(events, &mut *sink.borrow_mut())
+                }
+                Err(e) => {
+                    error = Some(e);
+                    ControlFlow::Break(())
+                }
+            }
+        });
+        let Some((finish, stop_token)) = ended else {
+            return ControlFlow::Continue(());
+        };
+        out.finish = Some(finish);
+        out.stop_token = stop_token;
+        ControlFlow::Break(())
+    };
+    let replayed = guide.as_mut().map(|g| g.as_mut() as &mut dyn Guide);
+    let ended = replay(&continued, replayed, |token| {
         if ids {
             token_ids.push(token);
             if req.stream {
                 (sink.borrow_mut())(Event::Tokens(vec![token]));
             }
         }
-        if let Ok(events) = demux.feed(token) {
-            let _ = out.deliver(events, &mut *sink.borrow_mut());
-        }
+        take(token)
+    })?;
+    let budget = match ended {
+        ControlFlow::Break(()) => 0,
+        ControlFlow::Continue(()) => req.max_tokens.saturating_sub(continued.len()),
+    };
+    if budget == 0 && !continued.is_empty() && req.stream && req.sampling.prompt_logprobs.is_some()
+    {
+        // The client has its prompt's scores, whose frame is one of those
+        // dropped.
+        (sink.borrow_mut())(Event::PromptLogprobs(Vec::new()));
     }
 
     // A continued turn's own tokens are no part of the prompt it scores.
@@ -311,35 +393,7 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
             }
             logprobs.push((token, logprob));
         }
-        generated += 1;
-        if stop_tokens.contains(&token) {
-            if req.ignore_eos || generated as usize <= req.min_tokens {
-                return ControlFlow::Continue(());
-            }
-            out.finish = Some(Finish::Stop);
-            return ControlFlow::Break(());
-        }
-        let stop_token = req.stop_token_ids.contains(&token) && generated as usize > req.min_tokens;
-        if stop_token && !req.include_stop_str_in_output {
-            out.finish = Some(Finish::StopSequence);
-            out.stop_token = Some(token);
-            return ControlFlow::Break(());
-        }
-        let fed = demux.feed(token);
-        reasoning.set(demux.in_reasoning());
-        let flow = match fed {
-            Ok(events) => out.deliver(events, &mut *sink.borrow_mut()),
-            Err(e) => {
-                error = Some(e);
-                return ControlFlow::Break(());
-            }
-        };
-        if stop_token && flow.is_continue() {
-            out.finish = Some(Finish::StopSequence);
-            out.stop_token = Some(token);
-            return ControlFlow::Break(());
-        }
-        flow
+        take(token)
     };
     // Its passes state their rows final, stop sequences or
     // none: a stop sequence only cuts the output (`Output::deliver`), the
@@ -347,7 +401,7 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     let ran = generate(
         &prompt,
         req.sampling,
-        req.max_tokens.saturating_sub(continued.len()),
+        budget,
         guide.as_mut().map(|g| g.as_mut() as &mut dyn Guide),
         &mut on_prompt,
         &mut on_token,
@@ -360,7 +414,7 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
         Err(e) => match e.find(STOPPED) {
             Some(at) => {
                 stop_reason = Some(e[at + STOPPED.len()..].to_string());
-                generated as usize - continued.len()
+                generated - continued.len()
             }
             None => return Err(e),
         },
@@ -408,6 +462,139 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
 mod tests {
     use super::*;
 
+    /// A grammar of one answer, its tokens in order, the last a stop.
+    struct Spelled(&'static [u32], usize);
+
+    impl Guide for Spelled {
+        fn mask(&mut self) -> Vec<u32> {
+            self.0.get(self.1).map_or(vec![0], |t| vec![1 << t])
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            if self.0.get(self.1) != Some(&token) {
+                return Err(format!("token {token} rejected"));
+            }
+            self.1 += 1;
+            Ok(())
+        }
+
+        fn is_terminated(&self) -> bool {
+            self.1 == self.0.len()
+        }
+    }
+
+    const CLOSE: u32 = 9;
+    const MARKER: u32 = 8;
+    const ANSWER: &[u32] = &[MARKER, 1, 2, 1, 3];
+
+    /// The turn's guide, held past its reasoning where it has any, and
+    /// whether its demux reads reasoning.
+    fn held(thinks: bool) -> (Box<dyn Guide>, Rc<Cell<bool>>) {
+        let reasoning = Rc::new(Cell::new(thinks));
+        let then: Box<dyn Guide> = Box::new(Spelled(ANSWER, 0));
+        let guide = if thinks {
+            Box::new(Held {
+                reasoning: reasoning.clone(),
+                then,
+            })
+        } else {
+            then
+        };
+        (guide, reasoning)
+    }
+
+    /// `turn` cut after every one of its tokens: from there on, the run that
+    /// takes it up allows what the one never cut does, and ends where it does.
+    fn cut_anywhere(thinks: bool, turn: &[u32]) {
+        for cut in 0..=turn.len() {
+            let (mut whole, at_whole) = held(thinks);
+            let (mut taken_up, at_taken_up) = held(thinks);
+            let step = |guide: &mut Box<dyn Guide>, reasoning: &Cell<bool>, token| {
+                guide.accept(token).unwrap();
+                reasoning.set(reasoning.get() && token != CLOSE);
+            };
+            for &token in &turn[..cut] {
+                step(&mut whole, &at_whole, token);
+            }
+            let read = |token| {
+                at_taken_up.set(at_taken_up.get() && token != CLOSE);
+                ControlFlow::Continue(())
+            };
+            let ended = replay(&turn[..cut], Some(taken_up.as_mut()), read).unwrap();
+            assert_eq!(ended.is_break(), cut == turn.len(), "its stop was sent");
+            for at in cut..=turn.len() {
+                assert_eq!(
+                    (taken_up.mask(), taken_up.is_terminated()),
+                    (whole.mask(), whole.is_terminated()),
+                    "cut after {cut} of {turn:?}, at {at}"
+                );
+                if let Some(&token) = turn.get(at) {
+                    step(&mut whole, &at_whole, token);
+                    step(&mut taken_up, &at_taken_up, token);
+                }
+            }
+            assert!(taken_up.is_terminated());
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_anywhere_goes_on_under_its_grammar_where_it_stood() {
+        // The marker a call opens on and its arguments among the cuts.
+        cut_anywhere(false, ANSWER);
+    }
+
+    #[test]
+    fn a_turn_ends_where_its_stop_is_continued_or_sampled() {
+        const STOP: u32 = 2;
+        const ASKED: u32 = 7;
+        let mut req = Request::new(Vec::new());
+        req.stop_token_ids = vec![ASKED];
+        let ends = |req: &Request, token, nth, hit| {
+            let mut read = 0;
+            let ended = super::ends(req, &[STOP], token, nth, || {
+                read += 1;
+                if hit {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            (ended, read)
+        };
+        let asked = Some((Finish::StopSequence, Some(ASKED)));
+        assert_eq!(ends(&req, STOP, 1, false), (Some((Finish::Stop, None)), 0));
+        assert_eq!(ends(&req, ASKED, 1, false), (asked, 0));
+        assert_eq!(ends(&req, 5, 1, false), (None, 1));
+        assert_eq!(
+            ends(&req, 5, 1, true),
+            (Some((Finish::StopSequence, None)), 1)
+        );
+        // A stop continued ends the turn before anything after it is read.
+        let mut read = Vec::new();
+        let ended = replay(&[5, 6, STOP, 5], None, |token| {
+            read.push(token);
+            match ends(&req, token, read.len(), false).0 {
+                Some(_) => ControlFlow::Break(()),
+                None => ControlFlow::Continue(()),
+            }
+        });
+        assert_eq!(
+            (ended, read),
+            (Ok(ControlFlow::Break(())), vec![5, 6, STOP])
+        );
+        req.include_stop_str_in_output = true;
+        assert_eq!(ends(&req, ASKED, 1, false), (asked, 1));
+        req.min_tokens = 3;
+        assert_eq!(ends(&req, STOP, 3, false), (None, 0));
+        assert_eq!(ends(&req, ASKED, 3, false), (None, 1));
+        assert_eq!(ends(&req, STOP, 4, false), (Some((Finish::Stop, None)), 0));
+    }
+
+    #[test]
+    fn a_turn_cut_in_its_reasoning_or_past_it_is_held_past_it_alone() {
+        cut_anywhere(true, &[&[5, 1, MARKER, 5, CLOSE][..], ANSWER].concat());
+    }
+
     #[test]
     fn the_first_prompt_token_has_no_score_and_each_after_it_the_row_before_its() {
         let score = |logprob| Logprob {
@@ -420,6 +607,19 @@ mod tests {
             paired,
             vec![(10, None), (11, Some(score(-1.0))), (12, Some(score(-2.0)))]
         );
+    }
+
+    #[test]
+    fn a_raw_prompts_grammar_waits_for_no_reasoning() {
+        let mut req = Request::new(Vec::new());
+        req.response_format = ResponseFormat::JsonObject;
+        assert!(past_reasoning(&req, true), "the cue opened a block");
+        assert!(!past_reasoning(&req, false), "the cue opened none");
+        req.raw_prompt = Some("1 + 1 =".into());
+        assert!(!past_reasoning(&req, true), "a raw prompt has no cue");
+        req.raw_prompt = None;
+        req.prompt_tokens = Some(vec![1, 2]);
+        assert!(!past_reasoning(&req, true), "nor has a prompt of tokens");
     }
 
     fn stream(stop: &str, include: bool, pieces: &[&str]) -> (String, Option<String>) {

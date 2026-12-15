@@ -456,17 +456,26 @@ pub(super) fn prefill_share(page: u32, engine: usize) -> u32 {
 /// a few rows for each, so that a step's prompt work stays in proportion
 /// to the decode batch it holds up (a deep batch, already a long step,
 /// takes wide pieces; a shallow one, whose step is short, takes narrow
-/// ones), and never below [`MIXED_PIECE_FLOOR`]. A lone lane takes its
-/// whole share.
+/// ones), and never below [`MIXED_PIECE_FLOOR`]. A lone prompt takes
+/// [`LONE_PIECE_ROWS`].
 pub(super) fn mixed_piece(live: usize, page: u32) -> u32 {
-    if live <= 1 {
-        return u32::MAX;
-    }
-    let per_lane = MIXED_PIECE_PER_LANE;
     let page = page.max(1) as usize;
-    let rows = (live - 1).saturating_mul(per_lane).max(MIXED_PIECE_FLOOR);
+    let rows = if live <= 1 {
+        LONE_PIECE_ROWS as usize
+    } else {
+        (live - 1)
+            .saturating_mul(MIXED_PIECE_PER_LANE)
+            .max(MIXED_PIECE_FLOOR)
+    };
     u32::try_from(rows.div_ceil(page) * page).unwrap_or(u32::MAX)
 }
+
+/// The rows a piece of a lone prompt takes. What arrives while it runs waits
+/// for the piece in flight, so it is the narrowest the device still runs at
+/// nearly its full rate: narrower ones cost a larger model more of its rate
+/// than the turnaround between them does, which is why it is stated and not
+/// derived from the measured cover.
+pub(crate) const LONE_PIECE_ROWS: u32 = 4096;
 
 const MIXED_PIECE_PER_LANE: usize = 8;
 const MIXED_PIECE_FLOOR: usize = 1024;

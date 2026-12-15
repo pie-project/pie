@@ -1,0 +1,249 @@
+# Muse Spark Open as a program: `muse_spark(c)` is the model a size's entry
+# binds, `c` its dimensions; `layers` and `experts`, a miniature's depth and
+# expert count, read the first of each from the whole model's checkpoint.
+# Gated sliding-window attention (every fourth layer, from the second, full
+# and unrotated), sublayer outputs normed and joined to the stream through a
+# residual gate, and a mixture of experts at a pooled width.
+#
+# Its weights state no dtype: the deployment's precisions hold them. Groups:
+# `table` (the embedding), `head`, `proj` (every dense projection), `router`,
+# `experts` (the routed banks) and `dense` (the banks of the layers
+# `c.dense_experts` names, which a release keeps bf16). A deployment
+# quantizes the activations of `experts` by its `act` knob.
+#
+# Read from transformers' names (each layer's experts one stacked bank a leg:
+# bf16, or modelopt's NVFP4 under its scales), AMD Quark's MXFP4 release
+# (one plane an expert and leg) or mlx's 4-bit cut (each leg one stacked
+# bank of affine codes).
+
+load("./attn.poem", "attend", "logit_softcap")
+load("./checkpoints.poem", "read_fused", "read_stacked_bank", "read_tensor")
+load("./mlp.poem", "gating", "glu")
+load("./nn.poem", "rmsnorm")
+load("./norm.poem", "norm_gate", "rmsnorm_gated", "rmsnorm_no_scale")
+load("./peft.poem", "lora")
+load("./text_tokenizers.poem", "MUSE_SPARK_TOKENIZER")
+
+def pooled_moe(c, experts, bank):
+    """The routed experts at the pooled width: routed on the row, the row
+    pooled down and normed, each route's output normed under its scale, the
+    routes weighed and summed, and the sum unpooled."""
+    s = struct(
+        router = linear(c.hidden, experts, group = "router"),
+        router_bias = weight([experts], dtype.f32),
+        pool = linear(c.hidden, c.pooled, group = "proj"),
+        pool_norm = rmsnorm(c.pooled, eps = c.norm_eps, plus_one = True),
+        gate = expert_bank(experts, c.inter, c.pooled, group = bank),
+        up = expert_bank(experts, c.inter, c.pooled, group = bank),
+        down = expert_bank(experts, c.pooled, c.inter, group = bank),
+        expert_scale = weight([c.pooled]),
+        unpool = linear(c.pooled, c.hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        routes, weights = ops.linear.moe_route(
+            s.router(x),
+            experts,
+            c.top_k,
+            routing.sigmoid(renormalize = True, scaling = 1.0),
+            bias = s.router_bias,
+        )
+        h = s.pool_norm(s.pool(x))
+        gate = ops.linear.indexed_matmul(h, s.gate, routes, c.top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(h, s.up, routes, c.top_k))
+        out = norm_gate(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), s.expert_scale, None, None, c.post_norm_eps, 1.0)
+        return s.unpool(ops.linear.weighted_sum(out, weights))
+
+    return module(s, forward)
+
+def decoder_layer(l, c, experts):
+    # The full-attention (and NoPE) layers: every fourth, from the second.
+    is_full = l % 4 == 1
+    hd = c.head_dim
+    q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
+    sm_scale = f32(f32(c.qk_scale) / f32(sqrt(hd)))
+    bank = "dense" if l in c.dense_experts else "experts"
+    s = struct(
+        # q, k, v and the output gate `g`, each a projection of the normed row.
+        q = linear(c.hidden, q_w, group = "proj"),
+        k = linear(c.hidden, kv_w, group = "proj"),
+        v = linear(c.hidden, kv_w, group = "proj"),
+        g = linear(c.hidden, q_w, group = "proj"),
+        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
+        kv = state([tokens, 2, c.kv_heads, hd]),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        attn_gate = weight([c.hidden], dtype.f32),
+        pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        # `1 + w` as stored bf16: the scale a post norm's input takes.
+        post_ffw_scale = weight([c.hidden]),
+        ffw_gate = weight([c.hidden], dtype.f32),
+        mlp = pooled_moe(c, experts, bank),
+    )
+
+    def forward(s, carried, inputs, positions, windows, next_norm, next_plus_one):
+        y, normed = carried
+        win = windows[1 if is_full else 0]
+        pages = inputs.kv(s.kv)
+
+        q, k, v = s.q(normed), s.k(normed), s.v(normed)
+        gate = s.g(normed)
+        q = rmsnorm_no_scale(q, hd, c.norm_eps)
+        k = rmsnorm_no_scale(k, hd, c.norm_eps)
+        if not is_full:
+            q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+
+        # Each lane by its kind; a full layer's scores are read out.
+        a = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, window = win, mask = True, scores = is_full)
+
+        # Each head normed, then gated, in one pass.
+        a = rmsnorm_gated(a, gate, None, hd, c.norm_eps, "sigmoid")
+        o = s.o_proj(a)
+        y, x = norm_gate(o, None, y, s.attn_gate, c.post_norm_eps, c.gate_temperature, (s.pre_ffw_norm.w, c.norm_eps))
+
+        f = s.mlp(x)
+        return norm_gate(f, s.post_ffw_scale, y, s.ffw_gate, c.post_norm_eps, c.gate_temperature, (next_norm, c.norm_eps), next_plus_one)
+
+    return module(s, forward)
+
+def probed(b, w, names):
+    """Whether the reads are probed, `w`'s tensors `names` noted if so: a
+    reader below reads nothing then."""
+    if b.reads_weights:
+        return False
+    b.reads_leaf(w, names)
+    return True
+
+def read_over(b, w, name, over):
+    if not probed(b, w, name):
+        b.read_over(w, name, over)
+
+def quark_bank(b, w, planes):
+    """A bank `[experts, rows, cols]` from one plane an expert: bf16 rows
+    stacked, or MXFP4 codes with their exponents."""
+    if probed(b, w, planes):
+        return
+    rows, cols = w.shape[1], w.shape[2]
+    if w.dtype != dtype.mxfp4:
+        b.read_expr(w, concat(0, [src(p) for p in planes]).transmute(list(w.shape), encoding(dtype.bf16)))
+        return
+    codes = []
+    scales = []
+    for part in planes:
+        scale = part + "_scale"
+        if not has(scale):
+            fail("`{}`: `{}` holds MXFP4 codes and the checkpoint holds no `{}`".format(w.name, part, scale))
+        codes.append(src(part).transmute([1, rows, cols], encoding(dtype.mxfp4)))
+        scales.append(src(scale).transmute([1, rows, cols // 32], encoding(dtype.e8m0)))
+    counted = scales_shape(w)
+    b.extend([
+        tensor(w.name, concat(0, codes), encoding(dtype.mxfp4)),
+        tensor(scales_name(w.name), concat(0, scales), encoding(dtype.e8m0), shape = counted, scaling = w),
+    ])
+
+def read_spark(b, s, c):
+    trunk = "model.language_model."
+    probing = not b.reads_weights
+    at = lambda leaf: trunk + leaf
+    read_tensor(b, s.embed, at("embed_tokens.weight"))
+    # The head's input multiplier folded into the final norm's weight.
+    read_over(b, s.final_norm.w, at("norm.weight"), lambda x: x.scale(c.output_multiplier))
+    read_tensor(b, s.lm_head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+        read_tensor(b, w.attn_norm.w, n("input_layernorm.weight"))
+        read_tensor(b, w.q, n("self_attn.q_proj.weight"))
+        read_tensor(b, w.k, n("self_attn.k_proj.weight"))
+        read_tensor(b, w.v, n("self_attn.v_proj.weight"))
+        read_tensor(b, w.g, n("self_attn.gate_proj.weight"))
+        read_tensor(b, w.o_proj, n("self_attn.o_proj.weight"))
+        read_tensor(b, w.attn_gate, n("post_attention_residual_gate.gate"))
+        read_tensor(b, w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
+        # A post norm's scale is stored as its offset from one.
+        read_over(b, w.post_ffw_scale, n("post_feedforward_layernorm.weight"), lambda x: x.bias(1.0))
+        read_tensor(b, w.ffw_gate, n("post_feedforward_residual_gate.gate"))
+        f = w.mlp
+        # The router's output multiplier folded into its weight, as vLLM does.
+        read_over(b, f.router, n("mlp.gate.weight"), lambda x: x.scale(c.output_multiplier))
+        read_tensor(b, f.router_bias, n("mlp.gate.e_score_correction_bias"))
+        read_tensor(b, f.pool, n("mlp.pre_expert_proj.weight"))
+        read_tensor(b, f.pool_norm.w, n("mlp.pre_expert_norm.weight"))
+        read_over(b, f.expert_scale, n("mlp.experts.post_expert_norm.weight"), lambda x: x.bias(1.0))
+        read_tensor(b, f.unpool, n("mlp.post_expert_proj.weight"))
+        # Which layout the experts are stored in is chosen by what the
+        # checkpoint holds; probing, each is noted.
+        mlx = has(n("mlp.experts.gate_proj.weight"))
+        fused = has(n("mlp.experts.gate_up_proj"))
+        if mlx:
+            # mlx's 4-bit cut: each leg one stacked bank, as mlx-lm loads it
+            read_tensor(b, f.gate, n("mlp.experts.gate_proj.weight"))
+            read_tensor(b, f.up, n("mlp.experts.up_proj.weight"))
+            read_tensor(b, f.down, n("mlp.experts.down_proj.weight"))
+            continue
+        if not fused:
+            experts = f.gate.shape[0]
+            for bank, leg in [(f.gate, "gate"), (f.up, "up"), (f.down, "down")]:
+                quark_bank(b, bank, [n("mlp.experts.{}.{}_proj.weight".format(e, leg)) for e in range(experts)])
+            continue
+        gate_up, down = n("mlp.experts.gate_up_proj"), n("mlp.experts.down_proj")
+        if probing or f.down.dtype == dtype.bf16:
+            read_fused(b, [f.gate, f.up], gate_up, axis = 1)
+            read_tensor(b, f.down, down)
+        else:
+            read_stacked_bank(b, join([f.gate, f.up], joined(f.gate.name).name, axis = 1), gate_up, legs = 2)
+            read_stacked_bank(b, f.down, down)
+
+def muse_spark(c, layers = None, experts = None):
+    """The Muse Spark model of dimensions `c`, `layers` deep and `experts`
+    wide (`c.layers`, `c.experts` if none: a miniature reads its
+    checkpoint's first)."""
+    layers = layers or c.layers
+    experts = experts or c.experts
+    s = struct(
+        tokenizer = MUSE_SPARK_TOKENIZER,
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        lm_head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c, experts) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs):
+        windows = [c.window, None]
+        positions = inputs.positions()
+        y = rmsnorm_no_scale(s.embed(inputs.tokens()), c.hidden, c.norm_eps)
+
+        # Each residual gate lands the norm the next sublayer reads beside the
+        # stream: the attention's, the experts', the next layer's or the head's.
+        first = s.layers[0].attn_norm(y)
+
+        x = first
+        for l, layer in enumerate(s.layers):
+            last = l + 1 == len(s.layers)
+            next_norm = s.final_norm.w if last else s.layers[l + 1].attn_norm.w
+            y, x = layer((y, x), inputs, positions, windows, next_norm, not last)
+        x = ops.gather.rows(x, inputs.readout_rows())
+        output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
+
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [checkpoint(
+            "hf",
+            recognizes = lambda checkpoint: has("model.language_model.embed_tokens.weight"),
+            extra = lambda b, s: read_spark(b, s, c),
+        )]
+
+    # Imported to `target`, as the older package lays the family out: the
+    # router at the compute dtype; under mlx's 4-bit codes the head bf16
+    # too (mlx-lm casts the head's input to the head weight's dtype).
+    def precisions(target):
+        held = {"router": compute(target)}
+        if target == dtype.u4g64:
+            held["head"] = compute(target)
+        return held
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+    )

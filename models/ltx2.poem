@@ -15,6 +15,7 @@ load(
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
 load("//lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
+load("//lib/schedules.poem", "pinned_flow_sigmas")
 
 TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -590,10 +591,12 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + (["vae.decode"] if s.vae != None else []))
+        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + (["vae.decode"] if s.vae != None else []) + ["schedule"])
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the distilled sigmas its fact pins, resampled to the steps asked.
+        pinned_flow_sigmas(reading("schedule"), 64, distilled(), 1000)
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))
@@ -603,6 +606,10 @@ def model(c, deploy):
     return module(s, forward)
 
 # Domain metadata: latent geometry and distilled flow schedule.
+
+def distilled():
+    """The distilled model's eight sigmas."""
+    return [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875]
 
 def generative(m):
     c = m.spec
@@ -617,7 +624,7 @@ def generative(m):
             "flow",
             shift = 1.0,
             train_steps = 1000,
-            pinned_sigmas = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875],
+            pinned_sigmas = distilled(),
         ),
     )
 

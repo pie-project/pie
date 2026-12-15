@@ -151,6 +151,14 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                                 | RepackLayout::Transposed
                         )
                     })));
+        // A bicubic resize is arithmetic on a small table's values, as a
+        // bias is, and no relayout of a weight plane: it runs where the
+        // plan runs, whatever repacks the target advertises.
+        let supported = supported
+            || (*kind == TileMapKind::Repack
+                && transform
+                    .repack
+                    .is_some_and(|repack| matches!(repack.layout, RepackLayout::Bicubic { .. })));
         if !supported {
             if *kind == TileMapKind::Encode {
                 return Err(Error::Unsupported(format!(

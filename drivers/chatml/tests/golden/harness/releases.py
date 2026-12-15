@@ -106,7 +106,7 @@ def rendered(template, body):
 
 
 def main():
-    scenarios = json.load(open(f"{GOLDEN}/render.scenario.json"))
+    scenarios = [s for name in ("render", "release") for s in json.load(open(f"{GOLDEN}/{name}.scenario.json"))]
     rows = []
     for release, args, repos in RELEASES:
         read = {repo: template_of(repo) for repo in repos}

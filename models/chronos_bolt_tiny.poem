@@ -1,0 +1,24 @@
+# chronos-bolt-tiny: the release's dimensions.
+
+load("./lib/chronos.poem", "chronos")
+
+SIZE = struct(
+    layers = 4,
+    enc_layers = 4,
+    dec_layers = 4,
+    vocab = 2,
+    d_model = 256,
+    d_ff = 1024,
+    heads = 4,
+    head_dim = 64,
+    patch_size = 16,
+    pred_len = 64,
+    num_quantiles = 9,
+    rel_buckets = 32,
+    rel_max_dist = 128.0,
+    max_enc = 512,
+    max_dec = 64,
+    eps = 1e-6,
+)
+
+MODEL = chronos(SIZE)

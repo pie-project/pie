@@ -1,0 +1,25 @@
+# Kandinsky ImageSR 2.0's miniature: two narrow DiT layers over a narrow VAE.
+
+load("./lib/kandinsky_sr.poem", "kandinsky_sr")
+
+IMAGESR_2P0_MINI = struct(
+    layers = 2,
+    dim = 256,
+    heads = 2,
+    head_dim = 128,
+    ff_dim = 1024,
+    latent_ch = 16,
+    patch = 2,
+    n_baked = 26,
+    time_dim = 64,
+    rope_dims = [32, 48, 48, 0],
+    rope_theta = 10000.0,
+    eps = 1e-6,
+    vae_blocks = [32, 32, 32, 32],
+    vae_layers_per_block = 1,
+    vae_groups = 8,
+    vae_scale = 0.3611,
+    vae_shift = 0.1159,
+)
+
+MODEL = kandinsky_sr(IMAGESR_2P0_MINI)

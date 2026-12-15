@@ -232,6 +232,23 @@ pub fn gemma_json() -> Value {
     })
 }
 
+/// [`gemma_json`] as Llama 2 states it: a space put ahead of each text, and
+/// a text's first one dropped when decoded.
+pub fn llama2_json() -> Value {
+    let mut json = gemma_json();
+    json["normalizer"] = json!({
+        "type": "Sequence",
+        "normalizers": [
+            {"type": "Prepend", "prepend": "\u{2581}"},
+            {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}
+        ]
+    });
+    json["pre_tokenizer"] = Value::Null;
+    (json["decoder"]["decoders"].as_array_mut().unwrap())
+        .push(json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}));
+    json
+}
+
 pub fn unigram_json() -> Value {
     let vocab = json!([
         ["<pad>", 0.0],

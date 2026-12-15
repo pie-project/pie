@@ -1,0 +1,28 @@
+# timesfm-2.0-500m: the release's dimensions.
+
+load("./lib/timesfm2.poem", "timesfm2")
+
+SIZE = struct(
+    layers = 50,
+    hidden = 1280,
+    heads = 16,
+    head_dim = 80,
+    inter = 1280,
+    patch_len = 32,
+    horizon_len = 128,
+    num_quantiles = 10,
+    quantile_horizon_len = 0,
+    freq_size = 3,
+    qkv_packed = False,
+    attn_bias = True,
+    mlp_bias = True,
+    out_bias = True,
+    qk_norm = False,
+    post_norms = False,
+    mlp_layernorm = True,
+    rotary = False,
+    theta = 0.0,
+    eps = 1e-6,
+)
+
+MODEL = timesfm2(SIZE)

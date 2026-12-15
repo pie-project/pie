@@ -1,5 +1,6 @@
 //! poem's integration tests, one binary: each module was a test file.
 
+mod a_biased_linear_tells_the_dtype_its_checkpoint_stores;
 mod a_bidirectional_encoder_adds_a_relative_bias_per_layer;
 mod a_conv_decoder_traces_on_the_voxel_axis;
 mod a_custom_branch_reads_no_buffer_its_builtin_does_not_vouch_for;
@@ -25,9 +26,11 @@ mod a_program_s_turned_weights_name_their_signs;
 mod a_program_serves_each_lane_its_older_deployment_does;
 mod a_program_serves_one_drafter_of_a_group;
 mod a_program_serves_the_parts_its_checkpoint_holds;
+mod a_program_states_the_latent_space_it_denoises_in;
 mod a_program_traces_what_its_older_package_does;
 mod a_ragged_attention_joins_two_arms;
 mod a_read_laying_its_planes_anew_states_the_dtype_it_yields;
+mod a_read_resizes_a_table_as_torch_does;
 mod a_row_permutation_keeps_the_row_space;
 mod a_still_s_markers_are_tokens_its_tokenizer_pins;
 mod a_switch_whose_arms_one_step_reads_together_is_no_lane;

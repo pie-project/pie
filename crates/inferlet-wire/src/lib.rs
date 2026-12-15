@@ -42,6 +42,6 @@ pub use error::{ApiError, emit_error, is_emitted};
 pub use frame::Frame;
 pub use reply::{Finish, Finished, Host, Logprob, Token, call_id};
 pub use request::{
-    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, ResponseFormat, Role,
-    Sampling, StructuralTag, Structure, Thinking, ToolCall, ToolChoice,
+    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, Part, ResponseFormat,
+    Role, Sampling, StructuralTag, Structure, Thinking, ToolCall, ToolChoice,
 };

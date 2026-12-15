@@ -1,0 +1,28 @@
+# Muse Spark Open as a miniature: its widths at 4 layers and 16 experts,
+# reading the release's first.
+
+load("./lib/muse_spark.poem", "muse_spark")
+
+SPARK_OPEN_MINI = struct(
+    vocab = 202048,
+    hidden = 8192,
+    layers = 62,
+    q_heads = 128,
+    kv_heads = 16,
+    head_dim = 64,
+    window = 2048,
+    theta = 500000.0,
+    qk_scale = 5.4730064863875,
+    softcap = 20.0,
+    output_multiplier = 0.17677669529663687,
+    norm_eps = 1e-5,
+    post_norm_eps = 1e-8,
+    gate_temperature = 0.3,
+    pooled = 4096,
+    inter = 4096,
+    experts = 256,
+    top_k = 8,
+    dense_experts = [0, 61],
+)
+
+MODEL = muse_spark(SPARK_OPEN_MINI, layers = 4, experts = 16)

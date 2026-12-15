@@ -1,5 +1,7 @@
 //! The normalized chat request every protocol parses its wire format into.
 
+use crate::reply::Finish;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     System,
@@ -20,14 +22,27 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// One part of a message's content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// A picture: its index in [`Message::images`].
+    Image(usize),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: Role,
+    /// The content as the client sent it: its texts and pictures, in order.
+    /// `content` and `images` say the same without the order between them;
+    /// [`Message::push_text`] and [`Message::push_image`] keep all three.
+    pub parts: Vec<Part>,
+    /// The texts of `parts`, joined.
     pub content: String,
     /// The reasoning an assistant turn carried (`reasoning_content`), which a
     /// template that replays reasoning writes back inside its thinking block.
     pub reasoning: String,
-    /// Encoded pictures (PNG, JPEG, ...) a user turn carries ahead of its text.
+    /// The encoded pictures (PNG, JPEG, ...) of a user turn's `parts`.
     pub images: Vec<Vec<u8>>,
     /// Tool calls an assistant turn made (empty for every other role).
     pub tool_calls: Vec<ToolCall>,
@@ -39,16 +54,38 @@ pub struct Message {
 }
 
 impl Message {
-    pub fn text(role: Role, content: impl Into<String>) -> Self {
+    /// A message with no content yet.
+    pub fn new(role: Role) -> Self {
         Self {
             role,
-            content: content.into(),
+            parts: Vec::new(),
+            content: String::new(),
             reasoning: String::new(),
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
             tool_call_id: None,
         }
+    }
+
+    /// A message of one text.
+    pub fn text(role: Role, content: impl Into<String>) -> Self {
+        let mut message = Self::new(role);
+        message.push_text(content);
+        message
+    }
+
+    /// Appends a text part.
+    pub fn push_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.content.push_str(&text);
+        self.parts.push(Part::Text(text));
+    }
+
+    /// Appends an encoded picture.
+    pub fn push_image(&mut self, bytes: Vec<u8>) {
+        self.parts.push(Part::Image(self.images.len()));
+        self.images.push(bytes);
     }
 }
 
@@ -256,6 +293,28 @@ impl ChatRequest {
             choice: 0,
             options: Options::default(),
         }
+    }
+
+    /// Whether the turn's `nth` token (from 1), `id`, ends it: how, and the
+    /// stop token the request asked for if that did. `stops` are the model's
+    /// own; `read` reads the token's text and answers whether a stop
+    /// sequence was in it. A turn continued from elsewhere passes its tokens
+    /// so far here as it did the first time: one of them may have ended it.
+    pub fn read_token(
+        &self,
+        stops: &[u32],
+        id: u32,
+        nth: usize,
+        read: impl FnOnce() -> bool,
+    ) -> Option<(Finish, Option<u32>)> {
+        if stops.contains(&id) {
+            return (!self.ignore_eos && nth > self.min_tokens).then_some((Finish::Stop, None));
+        }
+        let asked = self.stop_token_ids.contains(&id) && nth > self.min_tokens;
+        if (!asked || self.include_stop_str_in_output) && read() {
+            return Some((Finish::StopSequence, None));
+        }
+        asked.then_some((Finish::StopSequence, Some(id)))
     }
 
     /// The request of the `index`-th choice: its own random stream. The
@@ -478,6 +537,58 @@ mod tests {
             ..Sampling::default()
         };
         assert!(sampling.validate().is_err());
+    }
+
+    #[test]
+    fn a_turn_ends_at_the_models_stop_the_one_asked_for_or_a_stop_sequence() {
+        const STOP: u32 = 2;
+        const ASKED: u32 = 7;
+        let mut req = ChatRequest::new(vec![]);
+        req.stop_token_ids = vec![ASKED];
+        let unread = || panic!("no part of the content");
+        assert_eq!(
+            req.read_token(&[STOP], STOP, 1, unread),
+            Some((Finish::Stop, None))
+        );
+        assert_eq!(
+            req.read_token(&[STOP], ASKED, 1, unread),
+            Some((Finish::StopSequence, Some(ASKED)))
+        );
+        assert_eq!(req.read_token(&[STOP], 5, 1, || false), None);
+        assert_eq!(
+            req.read_token(&[STOP], 5, 1, || true),
+            Some((Finish::StopSequence, None))
+        );
+
+        // Asked to be in the output, it is read first.
+        req.include_stop_str_in_output = true;
+        let mut read = 0;
+        let ended = req.read_token(&[STOP], ASKED, 1, || {
+            read += 1;
+            false
+        });
+        assert_eq!(
+            (ended, read),
+            (Some((Finish::StopSequence, Some(ASKED))), 1)
+        );
+    }
+
+    #[test]
+    fn a_stop_token_ends_nothing_short_of_the_tokens_asked_for() {
+        let mut req = ChatRequest::new(vec![]);
+        req.stop_token_ids = vec![7];
+        req.min_tokens = 3;
+        for nth in 1..=3 {
+            assert_eq!(
+                req.read_token(&[2], 2, nth, || panic!("a stop's text")),
+                None
+            );
+            assert_eq!(req.read_token(&[2], 7, nth, || false), None);
+        }
+        assert!(req.read_token(&[2], 2, 4, || false).is_some());
+        assert!(req.read_token(&[2], 7, 4, || false).is_some());
+        req.ignore_eos = true;
+        assert_eq!(req.read_token(&[2], 2, 4, || false), None);
     }
 
     #[test]

@@ -158,6 +158,8 @@ ws ::= [ \t\n\r]{{0,20}}"#
 
 #[cfg(test)]
 mod tests {
+    use inferlet::guide::{Guide, Hold, check_cuts};
+
     use super::*;
     use crate::demux::tests::MARKS as M;
 
@@ -201,6 +203,51 @@ mod tests {
         f.take(M.call, "f").unwrap();
         f.take(M.end, "{}").unwrap();
         assert_eq!(f.need(), Need::Nothing);
+    }
+
+    /// The frame by itself, the token 1 the name `g`, what it needs its mask.
+    struct Frame(Framing, String);
+
+    impl Hold for Frame {
+        fn mask(&self) -> Vec<u32> {
+            match self.0.need() {
+                Need::Tokens(allowed) => allowed,
+                Need::Text { what, until } => vec![
+                    until,
+                    match what {
+                        Held::Answer => 0,
+                        Held::Name => 1,
+                        Held::Call(at) => 2 + u32::try_from(at).unwrap(),
+                    },
+                ],
+                Need::Nothing => Vec::new(),
+            }
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            if matches!(self.0.need(), Need::Text { until, .. } if until != token) {
+                self.1.push(if token == 1 { 'g' } else { 'x' });
+                return Ok(());
+            }
+            self.0.take(token, &std::mem::take(&mut self.1))
+        }
+
+        fn ended(&self) -> bool {
+            self.0.need() == Need::Nothing
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_at_a_marker_or_within_a_message_goes_on_where_it_stood() {
+        let guide = |frame: Framing| Guide::by(Frame(frame, String::new()));
+        let call = [1, M.call, 2, 2, M.end];
+        check_cuts(|| guide(calls(true, true)), &call);
+        let turn = [&call[..], &[M.model], &call, &[M.end_sampling]].concat();
+        check_cuts(|| guide(calls(false, true)), &turn);
+        check_cuts(
+            || guide(Framing::new(M, Kind::Answer, false)),
+            &[M.model, M.text, 2, 2, M.end],
+        );
     }
 
     #[test]

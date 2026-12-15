@@ -6,7 +6,7 @@
 use inferlet::media;
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 
-use crate::template::{THINK_CLOSE, THINK_OPEN, Template};
+use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ToolSyntax};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
@@ -39,11 +39,15 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
     } else if let Some(raw) = &req.raw_prompt {
-        // ChatML has no prefix ahead of a raw prompt.
-        tokens.extend(t.encode(raw));
+        tokens.extend(t.raw(raw));
         ends.push(tokens.len() as u32);
     } else {
         let messages = &req.messages;
+        if t.variant.tools == ToolSyntax::HermesXml
+            && messages.iter().skip(1).any(|m| m.role == Role::System)
+        {
+            return Err("this model takes a system message only as the first".into());
+        }
         // The template opens on one system turn: the first system message
         // and the tools (described even under `tool_choice: none`, because
         // the conversation may replay calls to them).
@@ -73,16 +77,18 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             match m.role {
                 Role::System => tokens.extend(t.system(&m.content)),
                 Role::User => {
-                    let turn = t.user(&m.content);
-                    let text_at = text_at(t, &turn, &m.content);
-                    tokens.extend(&turn[..text_at]);
+                    let mut pictures = Vec::new();
                     for bytes in &m.images {
                         let image =
                             media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-                        tokens.extend(image.tokens());
+                        pictures.extend(image.tokens());
                         images.push(image);
                     }
-                    tokens.extend(&turn[text_at..]);
+                    tokens.extend(if pictures.is_empty() {
+                        t.user(&m.content)
+                    } else {
+                        t.user_with(&pictures, &m.content)
+                    });
                 }
                 Role::Assistant => {
                     let calls: Vec<(String, String)> = m
@@ -120,25 +126,6 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         ends,
         thinking,
     })
-}
-
-/// Where `text` begins in its rendered `turn`, so pictures sit inside the
-/// turn ahead of it; the turn's start if it cannot be found.
-fn text_at(t: &Template, turn: &[u32], text: &str) -> usize {
-    let find = |turn: &[u32], body: &[u32]| {
-        (!body.is_empty())
-            .then(|| turn.windows(body.len()).position(|w| w == body))
-            .flatten()
-    };
-    if let Some(at) = find(turn, &t.encode(text)) {
-        return at;
-    }
-    // An empty text: the turn ends with the closing a probe turn has after its text.
-    let probe = t.encode("x");
-    let probed = t.user("x");
-    find(&probed, &probe)
-        .map(|at| turn.len().saturating_sub(probed.len() - at - probe.len()))
-        .unwrap_or(0)
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside
@@ -183,5 +170,28 @@ mod tests {
         let mut tokens = asked();
         tokens.prompt_tokens = Some(vec![1, 2]);
         assert!(!thinking(&tokens), "nor a prompt of tokens");
+    }
+
+    #[test]
+    fn a_raw_prompt_opens_on_a_stated_bos_once() {
+        let specials = Specials {
+            im_start: 1000,
+            im_end: 1001,
+            endoftext: 1002,
+            think: Some((1003, 1004)),
+        };
+        let encode = |text: &str| text.bytes().map(u32::from).collect();
+        let mut t = Template::new(encode, specials, Variant::default()).unwrap();
+        let mut req = ChatRequest::new(Vec::new());
+        req.raw_prompt = Some("ab".into());
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        t.bos = Some(7);
+        assert_eq!(build(&req, &t).unwrap().tokens, [7, 97, 98]);
+        t.bos = Some(97);
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        // A prompt of tokens is the client's own.
+        req.prompt_tokens = Some(vec![5]);
+        t.bos = Some(7);
+        assert_eq!(build(&req, &t).unwrap().tokens, [5]);
     }
 }

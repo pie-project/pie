@@ -375,4 +375,12 @@ def gigachat4(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    chats = s.tokenizer != None
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "invoke" if chats else None,
+        driver_args = {"format": "gigachat"} if chats else None,
+    )

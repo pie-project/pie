@@ -299,4 +299,9 @@ def ergo(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    return model(s, forward, checkpoints = checkpoints)
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        driver = "ergo" if s.tokenizer != None else None,
+    )

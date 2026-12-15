@@ -1,0 +1,26 @@
+# siglip2-base-patch16-224: the release's dimensions.
+
+load("./lib/siglip2.poem", "siglip2")
+
+SIZE = struct(
+    layers = 12,
+    vocab = 256000,
+    v_hidden = 768,
+    v_inter = 3072,
+    v_heads = 12,
+    v_head_dim = 64,
+    v_layers = 12,
+    patch = 16,
+    image_size = 224,
+    grid_side = 14,
+    t_hidden = 768,
+    t_inter = 3072,
+    t_heads = 12,
+    t_head_dim = 64,
+    t_layers = 12,
+    max_pos = 64,
+    proj_dim = 768,
+    eps = 1e-6,
+)
+
+MODEL = siglip2(SIZE)

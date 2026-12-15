@@ -1,0 +1,264 @@
+# SigLIP 2 and SigLIP as a program: `siglip2(c)` is the model a size's entry
+# binds (`MODEL = siglip2(SIZE)`), `c` its dimensions. A dual encoder: a
+# pre-LayerNorm ViT (gelu_tanh MLPs, learned positions over its patches, a
+# Multihead Attention Pooling head) and a bidirectional pre-LayerNorm text
+# encoder with a linear head, each emitting L2-normalized `embeddings`, read
+# from Hugging Face `SiglipModel` safetensors. Its tokenizer is the one
+# `c.tokenizer` states: Gemma's BPE for SigLIP 2, a SentencePiece unigram
+# for SigLIP.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The
+# encoders' projections are the group `proj`, or `dense` where their width
+# is no multiple of 64; the patch embedding, the pooling head and the text
+# head are `dense` and the token table `table`, both held at the compute
+# dtype whatever the import's target. The driver hands it pixels; it states
+# no media.
+
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "gelu_tanh")
+load("./nn.poem", "layernorm")
+load("./norm.poem", "l2_normalize")
+load("./reads.poem", "flattened")
+
+# SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
+# spaces (each a `▁`), no prefix space, bytes falling back.
+GEMMA_TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 256000,
+    prepend = "none",
+    unk_id = 3,
+    specials = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+    },
+    # Its post-processor ends a text with `<eos>` and begins it with nothing.
+    roles = {"eos": "<eos>"},
+)
+# SigLIP's tokenizer: a SentencePiece unigram, a prefix space always, a
+# character no piece spells falling back to its bytes. Its normalizer
+# (lowercase, punctuation dropped, whitespace collapsed and stripped, the
+# precompiled charsmap) is the release's, read from its tokenizer.json.
+SIGLIP_TOKENIZER = tokenizer.unigram(
+    vocab = 32000,
+    prepend_always = True,
+    unk_id = 2,
+    byte_fallback = True,
+    specials = {
+        "<pad>": 0,
+        "</s>": 1,
+        "<unk>": 2,
+    },
+    # Its post-processor ends a text with `</s>` and begins it with nothing.
+    roles = {"eos": "</s>"},
+)
+
+def siglip_layer(dim, inter, hd, eps):
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    # A width the 64-wide codes do not tile computes as it is.
+    attn = "proj" if dim % 64 == 0 else "dense"
+    ffn = "proj" if dim % 64 == 0 and inter % 64 == 0 else "dense"
+    s = struct(
+        ln1 = layernorm(dim, eps = eps),
+        q = linear(dim, dim, bias = True, group = attn),
+        k = linear(dim, dim, bias = True, group = attn),
+        v = linear(dim, dim, bias = True, group = attn),
+        o = linear(dim, dim, bias = True, group = attn),
+        ln2 = layernorm(dim, eps = eps),
+        fc1 = linear(dim, inter, bias = True, group = ffn),
+        fc2 = linear(inter, dim, bias = True, group = ffn),
+    )
+
+    def forward(s, y, perm, segs):
+        n = s.ln1(y)
+        q, k, v = s.q(n), s.k(n), s.v(n)
+        if perm != None:
+            o = ops.attn.dense(
+                ops.gather.pack_rows(q, perm),
+                ops.gather.pack_rows(k, perm),
+                ops.gather.pack_rows(v, perm),
+                segs,
+                hd,
+                sm_scale,
+            )
+            o = ops.gather.unpack_rows(o, perm)
+        else:
+            o = ops.attn.dense(q, k, v, segs, hd, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.fc2(gelu_tanh(s.fc1(s.ln2(y)))), y)
+
+    return module(s, forward)
+
+def map_head(dim, inter, hd, eps):
+    """SigLIP Multihead Attention Pooling head with learned query `probe`."""
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        probe = weight([dim]),
+        q = linear(dim, dim, bias = True, group = "dense"),
+        k = linear(dim, dim, bias = True, group = "dense"),
+        v = linear(dim, dim, bias = True, group = "dense"),
+        o = linear(dim, dim, bias = True, group = "dense"),
+        ln = layernorm(dim, eps = eps),
+        fc1 = linear(dim, inter, bias = True, group = "dense"),
+        fc2 = linear(inter, dim, bias = True, group = "dense"),
+    )
+
+    def forward(s, y, segs):
+        probe_rows = (fill_like(y, 0.0) + s.probe).cast(y.dtype)
+        a = ops.attn.dense(s.q(probe_rows), s.k(y), s.v(y), segs, hd, sm_scale)
+        h = residual_add(s.o(a), probe_rows)
+        return residual_add(s.fc2(gelu_tanh(s.fc1(s.ln(h)))), h)
+
+    return module(s, forward)
+
+def vision_encoder(c, n_layers):
+    patch_w = 3 * c.patch * c.patch
+    positions = c.grid_side * c.grid_side
+    patch = [1, c.patch, c.patch]
+    s = struct(
+        patch_embed = linear(patch_w, c.v_hidden, bias = True, group = "dense"),
+        pos_embed = weight([positions, c.v_hidden]),
+        layers = [
+            siglip_layer(c.v_hidden, c.v_inter, c.v_head_dim, c.eps)
+            for _ in range(n_layers)
+        ],
+        post_ln = layernorm(c.v_hidden, eps = c.eps),
+        head = map_head(c.v_hidden, c.v_inter, c.v_head_dim, c.eps),
+    )
+
+    def forward(s, arm):
+        grid, tgrid = arm.grid(), arm.token_grid(patch)
+        segs = arm.lane_indptr()
+        pixels = arm.input("pixels", dtype.bf16, "voxel", 3)
+        y = s.patch_embed(ops.conv.patchify(pixels, grid, patch, tgrid))
+        y = residual_add(ops.gather.embed(arm.positions(), s.pos_embed, positions), y)
+        for layer in s.layers:
+            y = layer(y, None, segs)
+        h = s.head(s.post_ln(y), segs)
+        out = ops.gather.rows(h, arm.readout_rows())
+        output("embeddings", l2_normalize(out))
+        return out
+
+    return module(s, forward)
+
+def text_encoder(c, n_layers):
+    s = struct(
+        tok_embed = embed(c.vocab, c.t_hidden, group = "table"),
+        pos_embed = weight([c.max_pos, c.t_hidden]),
+        layers = [
+            siglip_layer(c.t_hidden, c.t_inter, c.t_head_dim, c.eps)
+            for _ in range(n_layers)
+        ],
+        final_ln = layernorm(c.t_hidden, eps = c.eps),
+        head = linear(c.t_hidden, c.proj_dim, bias = True, group = "dense"),
+    )
+
+    def forward(s, arm):
+        perm = arm.row_permutation()
+        segs = arm.lane_indptr()
+        y = residual_add(
+            s.tok_embed(arm.tokens()),
+            ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
+        )
+        for layer in s.layers:
+            y = layer(y, perm, segs)
+        x = ops.gather.rows(s.final_ln(y), arm.readout_rows())
+        out = l2_normalize(s.head(x))
+        output("embeddings", out)
+        return out
+
+    return module(s, forward)
+
+def read_ln(b, ln, stem):
+    b.read(ln.w, stem + ".weight")
+    b.read(ln.bias, stem + ".bias")
+
+def read_b(b, proj, stem):
+    b.read(proj.w, stem + ".weight")
+    b.read(proj.bias, stem + ".bias")
+
+def read_encoder_layers(b, layers, prefix):
+    for l, w in enumerate(layers):
+        bp = "{}.encoder.layers.{}.".format(prefix, l)
+        read_ln(b, w.ln1, bp + "layer_norm1")
+        read_b(b, w.q, bp + "self_attn.q_proj")
+        read_b(b, w.k, bp + "self_attn.k_proj")
+        read_b(b, w.v, bp + "self_attn.v_proj")
+        read_b(b, w.o, bp + "self_attn.out_proj")
+        read_ln(b, w.ln2, bp + "layer_norm2")
+        read_b(b, w.fc1, bp + "mlp.fc1")
+        read_b(b, w.fc2, bp + "mlp.fc2")
+
+def read_hf(b, s, c):
+    """Transformers' `SiglipModel`: `text_model.` (its `head`) and
+    `vision_model.` (its pooling `head`, q, k and v one `in_proj`)."""
+    t = s.text
+    b.read(t.tok_embed, "text_model.embeddings.token_embedding.weight")
+    b.read(t.pos_embed, "text_model.embeddings.position_embedding.weight")
+    read_encoder_layers(b, t.layers, "text_model")
+    read_ln(b, t.final_ln, "text_model.final_layer_norm")
+    read_b(b, t.head, "text_model.head")
+    v = s.vision
+    b.read_expr(v.patch_embed.w, flattened("vision_model.embeddings.patch_embedding.weight", v.patch_embed.w.shape))
+    b.read(v.patch_embed.bias, "vision_model.embeddings.patch_embedding.bias")
+    b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
+    read_encoder_layers(b, v.layers, "vision_model")
+    read_ln(b, v.post_ln, "vision_model.post_layernorm")
+    h = v.head
+    b.read_expr(h.probe, flattened("vision_model.head.probe", [c.v_hidden]))
+    in_w = "vision_model.head.attention.in_proj_weight"
+    in_b = "vision_model.head.attention.in_proj_bias"
+    d = c.v_hidden
+    b.read_expr(h.q.w, src(in_w).slice(0, 0, d))
+    b.read_expr(h.q.bias, src(in_b).slice(0, 0, d))
+    b.read_expr(h.k.w, src(in_w).slice(0, d, d))
+    b.read_expr(h.k.bias, src(in_b).slice(0, d, d))
+    b.read_expr(h.v.w, src(in_w).slice(0, 2 * d, d))
+    b.read_expr(h.v.bias, src(in_b).slice(0, 2 * d, d))
+    read_b(b, h.o, "vision_model.head.attention.out_proj")
+    read_ln(b, h.ln, "vision_model.head.layernorm")
+    read_b(b, h.fc1, "vision_model.head.mlp.fc1")
+    read_b(b, h.fc2, "vision_model.head.mlp.fc2")
+
+def siglip2(c, layers = None):
+    """The SigLIP of dimensions `c`, each encoder `layers` deep (its own
+    depth if none)."""
+    if c.v_heads * c.v_head_dim != c.v_hidden:
+        fail("SigLIP2 vision: v_heads * v_head_dim must equal v_hidden")
+    if c.t_heads * c.t_head_dim != c.t_hidden:
+        fail("SigLIP2 text: t_heads * t_head_dim must equal t_hidden")
+    s = struct(
+        text = text_encoder(c, layers or c.t_layers),
+        vision = vision_encoder(c, layers or c.v_layers),
+        tokenizer = getattr(c, "tokenizer", None) or GEMMA_TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "vision"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.text(reading("text"))
+        s.vision(reading("vision"))
+
+    def precisions(target):
+        return {"table": compute(target), "dense": compute(target)}
+
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [
+            checkpoint(
+                "hf",
+                recognizes = lambda ckpt: (
+                    has("vision_model.head.probe")
+                    and has("vision_model.embeddings.patch_embedding.weight")
+                    and has("text_model.head.weight")
+                ),
+                extra = lambda b, s: read_hf(b, s, c),
+            ),
+        ]
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+    )

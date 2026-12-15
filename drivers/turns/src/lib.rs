@@ -18,7 +18,8 @@ pub mod template;
 use std::cell::RefCell;
 
 use inferlet::eta::Pipeline;
-use inferlet::grammar::{Grammar, Matcher};
+use inferlet::grammar::Grammar;
+use inferlet::guide::Guide;
 use inferlet::holdback::HoldBack;
 use inferlet::step;
 use inferlet::tokenizer::TextDecoder;
@@ -158,64 +159,6 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
     }
 }
 
-/// What holds the output, fire by fire: a grammar's matcher, or a grammar
-/// that holds only after a trigger (a structural tag), free stretches and
-/// all, so it goes a fire at a time throughout.
-enum Guide {
-    /// A grammar over the whole answer. It ends at a stop token, which its
-    /// mask allows once the grammar could end: a grammar that could end may
-    /// also go on (`1`, of an integer, to `12`), and which is the model's
-    /// choice.
-    Matcher {
-        matcher: Matcher,
-        stops: Vec<u32>,
-        ended: bool,
-    },
-    Trigger(Trigger),
-}
-
-impl Guide {
-    fn whole(matcher: Matcher, stops: Vec<u32>) -> Self {
-        Self::Matcher {
-            matcher,
-            stops,
-            ended: false,
-        }
-    }
-
-    /// The tokens allowed next as a packed bitmask, empty for any.
-    fn mask(&self) -> Vec<u32> {
-        match self {
-            Self::Matcher { matcher, .. } => matcher.mask(),
-            Self::Trigger(t) => trigger::mask(t),
-        }
-    }
-
-    fn accept(&mut self, token: u32) -> Result<(), String> {
-        match self {
-            Self::Matcher {
-                matcher,
-                stops,
-                ended,
-            } => matcher
-                .accept_tokens(&[token])
-                .map(|()| *ended = stops.contains(&token))
-                .map_err(|e| format!("token {token} rejected: {e:?}")),
-            Self::Trigger(t) => trigger::accept(t, token),
-        }
-        .map_err(|e| format!("advance grammar: {e}"))
-    }
-
-    /// The grammar ended the turn, a stop token accepted: nothing may follow
-    /// it, whatever the request does with stops (a trigger's never does).
-    fn is_terminated(&self) -> bool {
-        match self {
-            Self::Matcher { ended, .. } => *ended,
-            Self::Trigger(_) => false,
-        }
-    }
-}
-
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, stops: &[u32]) -> Result<Option<Guide>, String> {
     let grammar = match &req.response_format {
@@ -236,16 +179,13 @@ fn guide(req: &ChatRequest, stops: &[u32]) -> Result<Option<Guide>, String> {
             let mut ends = stops.to_vec();
             ends.extend(stops);
             let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::Trigger(tag)));
+            return Ok(Some(Guide::by(tag)));
         }
         ResponseFormat::JsonObject => Grammar::json(),
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Guide::whole(
-        Matcher::new(&grammar, stops),
-        stops.to_vec(),
-    )))
+    Ok(Some(Guide::whole(&grammar, stops)))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.
@@ -263,6 +203,9 @@ enum Generation {
 /// Content on its way out passes the stop-sequence filter; what the filter
 /// lets through is the content.
 struct Output {
+    /// The bytes a token stands for, each kept: a completion's first space
+    /// parts it from its prompt, where a tokenizer's decode may drop it.
+    bytes: fn(u32) -> Vec<u8>,
     decoder: TextDecoder,
     /// Drop the whitespace a chat's answer opens on: the cue ends where the
     /// model writes it. A completion keeps its own.
@@ -297,8 +240,9 @@ impl Sink<'_> {
 }
 
 impl Output {
-    fn new(req: &ChatRequest) -> Self {
+    fn new(req: &ChatRequest, bytes: fn(u32) -> Vec<u8>) -> Self {
         Self {
+            bytes,
             decoder: TextDecoder::new(),
             strip_leading: req.raw_prompt.is_none() && req.prompt_tokens.is_none(),
             stops: HoldBack::new(req.stop.clone()),
@@ -313,8 +257,27 @@ impl Output {
     /// One token's text out through the stop filter: whether a stop
     /// sequence ended the content.
     fn feed(&mut self, token: u32, sink: &mut Sink) -> bool {
-        let text = self.decoder.feed(&[token]);
+        let text = self.decoder.feed_bytes(&(self.bytes)(token));
         self.deliver(&text, sink)
+    }
+
+    /// The turn's `nth` token, sampled here or continued from where it ran:
+    /// whether it ended the turn.
+    fn token(
+        &mut self,
+        id: u32,
+        nth: usize,
+        req: &ChatRequest,
+        stops: &[u32],
+        sink: &mut Sink,
+    ) -> bool {
+        let Some((finish, stop_token)) = req.read_token(stops, id, nth, || self.feed(id, sink))
+        else {
+            return false;
+        };
+        self.finish = Some(finish);
+        self.stop_token = stop_token;
+        true
     }
 
     fn deliver(&mut self, text: &str, sink: &mut Sink) -> bool {
@@ -387,8 +350,10 @@ async fn generate(
     }
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
-    let mut generated = continued.len();
-    let mut out = Output::new(&req);
+    let mut generated = 0;
+    let mut out = Output::new(&req, |token| {
+        inferlet::model::token_bytes(&[token]).concat()
+    });
     let ids = req.return_token_ids;
     let prompt_token_ids = if ids {
         prompt.tokens[..prompt_len].to_vec()
@@ -399,9 +364,15 @@ async fn generate(
         sse_prompt_tokens(s, &prompt_token_ids);
     }
     let mut token_ids: Vec<u32> = Vec::new();
+    // The guide stands where the turn stood, or its grammar would begin again
+    // in the middle of the answer.
+    if let Some(guide) = matcher.as_mut() {
+        guide.replay(continued)?;
+    }
     // What the client was sent passes through the decoders, the stop filter
     // and the stream again, whose frames the client has (the relay drops
     // them), so they all stand where they stood.
+    let mut ended = false;
     for &token in continued {
         if ids {
             token_ids.push(token);
@@ -409,15 +380,30 @@ async fn generate(
                 sse_tokens(s, &[token]);
             }
         }
-        out.feed(token, &mut sink);
+        generated += 1;
+        ended = out.token(token, generated, &req, &model.stops, &mut sink);
+        if ended {
+            break;
+        }
     }
+    ended |= matcher.as_ref().is_some_and(Guide::is_terminated);
 
     let mut prompt_logprobs = Vec::new();
     let mut logprobs: Vec<(Token, Logprob)> = Vec::new();
     let budget = req.max_tokens.saturating_sub(continued.len());
     let mut sampled = 0usize;
     let ran: Result<(), String> = async {
-        if budget == 0 {
+        // Nothing is left of it: it ends as it would have where it ran.
+        if ended || budget == 0 {
+            // The client has its prompt's scores, whose frame is one of those
+            // the relay drops.
+            if !continued.is_empty()
+                && req.sampling.prompt_logprobs.is_some()
+                && let Some(s) = sink.stream.as_mut()
+            {
+                let frames = sse_prompt_logprobs(s, &[]);
+                sink.send(frames);
+            }
             return Ok(());
         }
         let s = sampling(&req);
@@ -525,28 +511,7 @@ async fn generate(
                     logprobs.push(step);
                 }
                 generated += 1;
-                let ended = 'token: {
-                    if model.stops.contains(&id) {
-                        if req.ignore_eos || generated <= req.min_tokens {
-                            break 'token false;
-                        }
-                        out.finish = Some(Finish::Stop);
-                        break 'token true;
-                    }
-                    let stop_token = req.stop_token_ids.contains(&id) && generated > req.min_tokens;
-                    if stop_token && !req.include_stop_str_in_output {
-                        out.finish = Some(Finish::StopSequence);
-                        out.stop_token = Some(id);
-                        break 'token true;
-                    }
-                    let hit = out.feed(id, &mut sink);
-                    if stop_token && !hit {
-                        out.finish = Some(Finish::StopSequence);
-                        out.stop_token = Some(id);
-                        break 'token true;
-                    }
-                    hit
-                };
+                let ended = out.token(id, generated, &req, &model.stops, &mut sink);
                 // A drafted generation keeps its own count of the budget.
                 let spent = matches!(generation, Generation::Drafted { .. }) && sampled == budget;
                 if ended || spent || matcher.as_ref().is_some_and(Guide::is_terminated) {
@@ -630,8 +595,12 @@ mod golden;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
+    use inferlet_wire::{Message, Role};
     use serde_json::{Value, json};
+    use tokenizer::{Specials, Tokenizer};
 
     /// The answer to `body` at `path`, under `driver_args`: the error's
     /// status and message, or none.
@@ -674,5 +643,63 @@ mod tests {
             let body = json!({"prompt": "hi", "stream": stream});
             assert_eq!(answer(&base, "/v1/completions", body), None);
         }
+    }
+
+    /// A vocabulary in Llama 2's style, whose decode drops a text's first
+    /// space: `<unk>`, the 256 bytes, then these.
+    fn llama2() -> Tokenizer {
+        let bytes = (0..=255u8).map(|b| format!("<0x{b:02X}>"));
+        let pieces = ["\u{2581}Paris", "\u{2581}is", "\u{2581}"].map(String::from);
+        let vocab: serde_json::Map<_, _> = (["<unk>".to_string()].into_iter())
+            .chain(bytes)
+            .chain(pieces)
+            .enumerate()
+            .map(|(id, piece)| (piece, json!(id)))
+            .collect();
+        let replace = |from: &str, to: &str| json!({"type": "Replace", "pattern": {"String": from}, "content": to});
+        json!({
+            "added_tokens": [{"id": 0, "content": "<unk>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true}],
+            "normalizer": {"type": "Sequence", "normalizers": [
+                {"type": "Prepend", "prepend": "\u{2581}"}, replace(" ", "\u{2581}")]},
+            "pre_tokenizer": null,
+            "decoder": {"type": "Sequence", "decoders": [replace("\u{2581}", " "),
+                {"type": "ByteFallback"}, {"type": "Fuse"},
+                {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+            "model": {"type": "BPE", "unk_token": "<unk>", "fuse_unk": true,
+                "byte_fallback": true, "vocab": vocab, "merges": []}
+        })
+        .to_string()
+        .parse()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_completion_keeps_its_first_space_and_a_chat_answer_opens_on_its_word() {
+        static T: LazyLock<Tokenizer> = LazyLock::new(llama2);
+        let content = |req: &ChatRequest, ids: &[u32]| {
+            let mut out = Output::new(req, |id| T.id_to_text(id).unwrap().into_owned());
+            let relay = RefCell::new(Relay::new(false, None, "id".into()));
+            let mut sink = Sink {
+                stream: None,
+                relay: &relay,
+            };
+            for &id in ids {
+                out.feed(id, &mut sink);
+            }
+            out.end(&mut sink);
+            out.content
+        };
+        let byte = |b: u8| 1 + u32::from(b);
+        let ids = [257, 258, 259, byte(0xC3), byte(0xA9)];
+        assert_eq!(T.decode(&ids, Specials::Keep), "Paris is \u{e9}");
+        let chat = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        assert_eq!(content(&chat, &ids), "Paris is \u{e9}");
+        let mut raw = ChatRequest::new(Vec::new());
+        raw.raw_prompt = Some("The capital of France is".into());
+        assert_eq!(content(&raw, &ids), " Paris is \u{e9}");
+        let mut tokens = ChatRequest::new(Vec::new());
+        tokens.prompt_tokens = Some(vec![1, 2]);
+        assert_eq!(content(&tokens, &ids), " Paris is \u{e9}");
     }
 }

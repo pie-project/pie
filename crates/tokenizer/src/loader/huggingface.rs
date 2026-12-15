@@ -902,6 +902,17 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     };
 
     let decoder = hf.decoder.as_ref().context("missing byte-level decoder")?;
+    // Alone, or the one step of a `Sequence`: the same decoder.
+    let decoder = match node_type(decoder) {
+        "Sequence" => match sequence_children(decoder, "decoders")?[..] {
+            [only] => only,
+            ref steps => bail!(
+                "byte-level profile requires one ByteLevel decoder, not {} steps",
+                steps.len()
+            ),
+        },
+        _ => decoder,
+    };
     ensure!(
         node_type(decoder) == "ByteLevel",
         "byte-level profile requires ByteLevel decoder"

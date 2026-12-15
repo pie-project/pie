@@ -31,10 +31,15 @@ async fn main(input: String) -> Result<String> {
     ))
 }
 
-/// Each input's ids: a text encoded and wrapped in the model's `bos` and
-/// `eos` (where it states them), a request's ids as sent.
-fn tokens(req: &EmbeddingRequest) -> Vec<Vec<u32>> {
-    let (bos, eos) = (model::role("bos"), model::role("eos"));
+/// Each input's ids: a text (after the request's prefix) encoded whole by
+/// `encode` and wrapped in the model's `bos` and `eos` (where it states
+/// them), a request's ids as sent.
+fn tokens(
+    req: &EmbeddingRequest,
+    encode: impl Fn(&str) -> Vec<u32>,
+    bos: Option<u32>,
+    eos: Option<u32>,
+) -> Vec<Vec<u32>> {
     req.inputs
         .iter()
         .map(|input| match input {
@@ -44,10 +49,7 @@ fn tokens(req: &EmbeddingRequest) -> Vec<Vec<u32>> {
                     Some(prefix) => format!("{prefix}{text}"),
                     None => text.clone(),
                 };
-                bos.into_iter()
-                    .chain(model::encode(&text))
-                    .chain(eos)
-                    .collect()
+                bos.into_iter().chain(encode(&text)).chain(eos).collect()
             }
         })
         .collect()
@@ -91,7 +93,7 @@ async fn embed(req: &EmbeddingRequest) -> Result<(Vec<Vec<f32>>, u64)> {
         .map(|o| o.width)
         .ok_or("this model reads out no `embeddings`; the embed driver serves embedders")?;
     embeddings::dimensions_fit(req.dimensions, width).map_err(emit_error)?;
-    let ids = tokens(req);
+    let ids = tokens(req, model::encode, model::role("bos"), model::role("eos"));
     let seat = model::max_sequence_tokens();
     for (i, ids) in ids.iter().enumerate() {
         embeddings::input_fits(i, ids.len() as u32, seat).map_err(emit_error)?;
@@ -139,3 +141,6 @@ async fn embed(req: &EmbeddingRequest) -> Result<(Vec<Vec<f32>>, u64)> {
     }
     Ok((vectors, used))
 }
+
+#[cfg(test)]
+mod golden;
