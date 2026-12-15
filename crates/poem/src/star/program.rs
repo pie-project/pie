@@ -62,6 +62,10 @@ pub(crate) struct ModelGen<V> {
     /// precisions (`dtype.e4m3tile128a8`), each a stored dtype and the
     /// quantization of the activations a product over it reads.
     pub(crate) acts: V,
+    /// The driver a host runs its turns by (`"chatml"`), or `None`.
+    pub(crate) driver: V,
+    /// The knobs the driver reads (`{"xml_tools": True}`), or `None`.
+    pub(crate) driver_args: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -83,6 +87,8 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             exclusive: self.exclusive.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
             acts: self.acts.freeze(freezer)?,
+            driver: self.driver.freeze(freezer)?,
+            driver_args: self.driver_args.freeze(freezer)?,
         })
     }
 }
@@ -105,6 +111,8 @@ where
             "exclusive" => Some(self.exclusive.to_value()),
             "precisions" => Some(self.precisions.to_value()),
             "acts" => Some(self.acts.to_value()),
+            "driver" => Some(self.driver.to_value()),
+            "driver_args" => Some(self.driver_args.to_value()),
             _ => None,
         }
     }
@@ -113,6 +121,8 @@ where
         vec![
             "acts".into(),
             "checkpoints".into(),
+            "driver".into(),
+            "driver_args".into(),
             "exclusive".into(),
             "forward".into(),
             "kv".into(),
@@ -134,8 +144,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// media by the part's name (`{"vision": media.image(...)}`); `acts`,
     /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
-    /// blocks), which a checkpoint served as stored takes. A program's
-    /// entry binds one as `MODEL`.
+    /// blocks), which a checkpoint served as stored takes; `driver`, the
+    /// driver a host runs its turns by (`"chatml"`), and `driver_args`, the
+    /// knobs it reads, each a bool, an int or a string. A program's entry
+    /// binds one as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -146,6 +158,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] driver: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] driver_args: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -219,6 +233,22 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         acts_of(acts)?;
+        let driver = driver.into_option().unwrap_or_else(Value::new_none);
+        if !driver.is_none() && driver.unpack_str().is_none_or(str::is_empty) {
+            anyhow::bail!(
+                "`model(..., driver = ...)`: `driver` names a driver (`\"chatml\"`), not {}",
+                driver.get_type()
+            );
+        }
+        let driver_args = driver_args.into_option().unwrap_or_else(Value::new_none);
+        if !driver_args.is_none() {
+            if driver.is_none() {
+                anyhow::bail!(
+                    "`model(..., driver_args = ...)`: knobs of no driver; state `driver`"
+                );
+            }
+            args_of(driver_args)?;
+        }
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -229,6 +259,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             exclusive,
             precisions,
             acts,
+            driver,
+            driver_args,
         }))
     }
 
@@ -822,6 +854,22 @@ impl Program {
             }
         }
         Ok(stated)
+    }
+
+    /// The driver a host runs the model's turns by and the knobs it reads
+    /// (`model(..., driver = ..., driver_args = ...)`), where it states one;
+    /// its knobs an object, empty where it states none.
+    #[must_use]
+    pub fn driver(&self) -> Option<(String, serde_json::Value)> {
+        let model = self.frozen_model();
+        let driver = model.driver.to_value().unpack_str()?.to_string();
+        let args = model.driver_args.to_value();
+        let args = if args.is_none() {
+            serde_json::Map::new()
+        } else {
+            args_of(args).expect("checked when the model was made")
+        };
+        Some((driver, serde_json::Value::Object(args)))
     }
 
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
@@ -2297,4 +2345,36 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
         }
     }
     Ok(picks.len())
+}
+
+/// A driver's knobs (`model(..., driver_args = ...)`): a dict of names to
+/// plain values, each a bool, an int or a string.
+fn args_of(v: Value<'_>) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let entries = dict_entries(v).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`model(..., driver_args = ...)` maps each knob's name to its value, not {}",
+            v.get_type()
+        )
+    })?;
+    let mut args = serde_json::Map::new();
+    for (key, value) in entries {
+        let key = key.unpack_str().ok_or_else(|| {
+            anyhow::anyhow!("`model(..., driver_args = ...)`: a knob is named, not {key}")
+        })?;
+        let plain = if let Some(b) = value.unpack_bool() {
+            serde_json::Value::Bool(b)
+        } else if let Some(i) = value.unpack_i32() {
+            serde_json::Value::from(i)
+        } else if let Some(text) = value.unpack_str() {
+            serde_json::Value::String(text.to_string())
+        } else {
+            anyhow::bail!(
+                "`model(..., driver_args = ...)`: the knob `{key}` is a bool, an int or a \
+                 string, not {}",
+                value.get_type()
+            );
+        };
+        args.insert(key.to_string(), plain);
+    }
+    Ok(args)
 }
