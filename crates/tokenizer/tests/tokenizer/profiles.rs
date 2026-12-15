@@ -60,6 +60,7 @@ fn profiles_every_case() {
     glm_and_nemotron_ignore_merges_are_exact();
     deepseek_multi_regex_profile_is_exact();
     gpt2_standalone_byte_level_and_legacy_model_type_are_exact();
+    byte_fallback_over_a_complete_byte_level_vocabulary_is_exact();
     a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
     falcon_punctuation_digits_byte_level_profile_is_exact();
     clip_end_of_word_suffix_and_normalizer_profile_is_exact();
@@ -122,6 +123,41 @@ fn deepseek_multi_regex_profile_is_exact() {
         true,
     );
     assert_exact(&tokenizer, &["abc", "1234", "你好1234", "<|special|>abc"]);
+}
+
+fn byte_fallback_over_a_complete_byte_level_vocabulary_is_exact() {
+    // Every byte's symbol is a token, so fallback never fires: the flag reads
+    // as Hugging Face reads it, changing nothing.
+    let mut tokenizer = byte_level_json(
+        json!({"type": "Sequence", "normalizers": []}),
+        &[r"\p{N}{1,3}|[^\p{N}]+"],
+        false,
+        MergeFormat::Tuple,
+        false,
+    );
+    tokenizer["model"]["byte_fallback"] = json!(true);
+    assert_exact(
+        &tokenizer,
+        &["abc", "1234", "héllo wörld 🙂", "abc<|special|>"],
+    );
+
+    // One byte's symbol gone: fallback could fire, and it is refused by name.
+    let a = crate::common::mapped(b"a");
+    tokenizer["model"]["vocab"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&a);
+    let Err(why) = serde_json::to_string(&tokenizer)
+        .unwrap()
+        .parse::<Tokenizer>()
+    else {
+        panic!("a byte_fallback over an incomplete byte-level vocabulary is read");
+    };
+    let why = format!("{why:#}");
+    assert!(
+        why.contains("byte_fallback") && why.contains("0x61"),
+        "{why}"
+    );
 }
 
 fn gpt2_standalone_byte_level_and_legacy_model_type_are_exact() {
