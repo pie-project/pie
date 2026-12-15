@@ -4,6 +4,7 @@
 mod norm_plane;
 
 mod a_peft_adapted_group_answers_what_one_rank_answers;
+mod a_sampling_schedule_answers_its_reference;
 mod a_tensor_parallel_group_answers_what_one_rank_answers;
 mod a_tied_table_cut_by_its_rows_answers_what_one_rank_answers;
 mod an_arctangent_answers_the_host_s;
