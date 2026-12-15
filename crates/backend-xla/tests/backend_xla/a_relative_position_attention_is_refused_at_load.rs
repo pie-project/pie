@@ -58,6 +58,6 @@ fn a_relative_position_attention_is_refused_at_load() {
         None,
         false,
     );
-    let why = refused.err().expect("the load is refused").to_string();
+    let why = refused.expect_err("the load is refused").to_string();
     assert!(why.contains("attn.rel_pos"), "{why}");
 }
