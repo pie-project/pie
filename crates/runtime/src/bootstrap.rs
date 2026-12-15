@@ -124,6 +124,7 @@ pub fn reset() {
     crate::store::reset();
     model::reset();
     let _ = crate::catalog::set_overlay_dir(None);
+    crate::catalog::clear_program();
     engine::backend::reset();
     RUNTIME_ACTIVE.store(false, Ordering::Release);
 }

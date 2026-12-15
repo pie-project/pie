@@ -3,6 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use poem_ir::Operands;
 use poem_ir::Platform;
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 const PLATFORM: Platform = Platform::Cuda;
 
 const SHELL: &str = "backend-cuda";
@@ -126,6 +132,7 @@ fn every_catalog_deployment_dispatches_every_case() {
         .filter_map(|(name, _)| poem_compiler::catalog::deployment(name));
     every_catalog_deployment_dispatches_over(
         poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
             .chain(exempted)
             .filter(|row| names.insert(row.name.clone())),
     );
@@ -136,7 +143,9 @@ fn every_catalog_deployment_dispatches_every_case() {
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_catalog_deployment_dispatches_every_row() {
-    every_catalog_deployment_dispatches_over(poem_compiler::catalog::every());
+    every_catalog_deployment_dispatches_over(
+        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 fn every_catalog_deployment_dispatches_over(

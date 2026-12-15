@@ -271,10 +271,11 @@ fn tool_names(tools: &[String]) -> Option<String> {
 }
 
 /// The grammar a forced call is held to: one or more calls to the tools.
-pub fn tool_call_grammar(tools: &[String]) -> Option<String> {
+pub fn tool_call_grammar(tools: &[String], one: bool) -> Option<String> {
     let alternatives = tool_names(tools)?;
+    let more = if one { "" } else { "+" };
     Some(format!(
-        r#"root ::= "<｜tool▁calls▁begin｜>" tool-call+ "<｜tool▁calls▁end｜>"
+        r#"root ::= "<｜tool▁calls▁begin｜>" tool-call{more} "<｜tool▁calls▁end｜>"
 tool-call ::= "<｜tool▁call▁begin｜>" "function" "<｜tool▁sep｜>" tool-name "\n```json\n" json-object "\n```" "<｜tool▁call▁end｜>"
 tool-name ::= {alternatives}
 {JSON_GRAMMAR}"#
@@ -408,9 +409,15 @@ mod tests {
 
     #[test]
     fn a_forced_call_names_the_tools() {
-        let g =
-            tool_call_grammar(&[r#"{"type":"function","function":{"name":"f"}}"#.into()]).unwrap();
+        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
+        let g = tool_call_grammar(&tools, false).unwrap();
         assert!(g.contains("tool-name ::= \"f\"\n"));
-        assert_eq!(tool_call_grammar(&["x".into()]), None);
+        assert!(g.contains(" tool-call+ "));
+        assert!(
+            !tool_call_grammar(&tools, true)
+                .unwrap()
+                .contains("tool-call+")
+        );
+        assert_eq!(tool_call_grammar(&["x".into()], false), None);
     }
 }

@@ -193,7 +193,10 @@ async fn main(input: Input) -> Result<String> {
         m
     };
     let ws = WorkingSet::new();
-    let constraint = Matcher::new(&Grammar::from_json_schema(&input.schema)?);
+    let constraint = Matcher::new(
+        &Grammar::from_json_schema(&input.schema)?,
+        &chat::stop_tokens(),
+    );
 
     let mut prompt = if let Some(toks) = input.prompt_tokens {
         toks

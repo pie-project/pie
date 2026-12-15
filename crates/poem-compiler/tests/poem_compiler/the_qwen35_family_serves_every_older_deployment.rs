@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crate::equivalence::{added_tokens, gate, gate_by_target};
 
 /// Each moved size's model id and the entry serving it.
-const MOVED: [(&str, &str); 23] = [
+pub(crate) const MOVED: [(&str, &str); 23] = [
     ("qwen35-tiny", "qwen35_tiny.poem"),
     ("qwen35-d0.8b", "qwen35_d0p8b.poem"),
     ("qwen35-d2b", "qwen35_d2b.poem"),
@@ -41,7 +41,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "qwen35")
+        .filter(|d| d.origin_name() == "qwen35")
     {
         let id = d.model.id.as_str();
         let entry = moved

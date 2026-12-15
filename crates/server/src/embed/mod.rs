@@ -47,6 +47,9 @@ pub struct Settings {
     /// Optional derived-cache directory override (essential on sandboxed hosts
     /// such as Android where OS cache detection has no `$HOME`).
     pub cache_dir: Option<PathBuf>,
+    /// See [`crate::config::ModelConfig::spec`]: the model entry serving the
+    /// artifact as stored, where a program's target was imported to it.
+    pub spec: Option<String>,
 }
 
 impl Default for Settings {
@@ -63,6 +66,7 @@ impl Default for Settings {
             measure: true,
             verbose: false,
             cache_dir: None,
+            spec: None,
         }
     }
 }
@@ -92,6 +96,9 @@ impl Settings {
                 .ok_or_else(|| anyhow!("{} is not UTF-8", artifact.display()))?
                 .into(),
         );
+        if let Some(spec) = &self.spec {
+            model.insert("spec".into(), spec.as_str().into());
+        }
         let mut engine = toml::Table::new();
         engine.insert("type".into(), kind.as_str().into());
         let device = match kind {

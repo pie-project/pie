@@ -58,6 +58,14 @@ pub(crate) struct ModelGen<V> {
     /// `precisions(target)`: the dtype each group of weights is imported
     /// to where a deployment imports them to `target`, or `None`.
     pub(crate) precisions: V,
+    /// How it computes over the dtypes it stores: a list of acted
+    /// precisions (`dtype.e4m3tile128a8`), each a stored dtype and the
+    /// quantization of the activations a product over it reads.
+    pub(crate) acts: V,
+    /// The driver a host runs its turns by (`"chatml"`), or `None`.
+    pub(crate) driver: V,
+    /// The knobs the driver reads (`{"xml_tools": True}`), or `None`.
+    pub(crate) driver_args: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -78,6 +86,9 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
+            acts: self.acts.freeze(freezer)?,
+            driver: self.driver.freeze(freezer)?,
+            driver_args: self.driver_args.freeze(freezer)?,
         })
     }
 }
@@ -99,13 +110,19 @@ where
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
             "precisions" => Some(self.precisions.to_value()),
+            "acts" => Some(self.acts.to_value()),
+            "driver" => Some(self.driver.to_value()),
+            "driver_args" => Some(self.driver_args.to_value()),
             _ => None,
         }
     }
 
     fn dir_attr(&self) -> Vec<String> {
         vec![
+            "acts".into(),
             "checkpoints".into(),
+            "driver".into(),
+            "driver_args".into(),
             "exclusive".into(),
             "forward".into(),
             "kv".into(),
@@ -125,9 +142,15 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// (`{"vision": "tower"}`), a path to one below a field
     /// (`{"vision": "vlm.tower"}`), or the fields, cut and probed together
     /// (`{"audio": ["codec_dec", "codec_q"]}`), which a deployment may serve
-    /// without, its weights read by `read_*(..., part = "vision")`; `media`, each part's
-    /// media by the part's name (`{"vision": media.image(...)}`). A
-    /// program's entry binds one as `MODEL`.
+    /// without, its weights read by `read_*(..., part = "vision")`; `media`,
+    /// each part's media by the part's name (`{"vision":
+    /// media.image(...)}`); `acts`,
+    /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
+    /// a product over block-FP8 codes reads e4m3 activations in 1x128
+    /// blocks), which a checkpoint served as stored takes; `driver`, the
+    /// driver a host runs its turns by (`"chatml"`), and `driver_args`, the
+    /// knobs it reads, each a bool, an int or a string. A program's entry
+    /// binds one as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -137,6 +160,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] driver: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] driver_args: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -206,6 +232,26 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 precisions.get_type()
             );
         }
+        let acts = acts
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
+        acts_of(acts)?;
+        let driver = driver.into_option().unwrap_or_else(Value::new_none);
+        if !driver.is_none() && driver.unpack_str().is_none_or(str::is_empty) {
+            anyhow::bail!(
+                "`model(..., driver = ...)`: `driver` names a driver (`\"chatml\"`), not {}",
+                driver.get_type()
+            );
+        }
+        let driver_args = driver_args.into_option().unwrap_or_else(Value::new_none);
+        if !driver_args.is_none() {
+            if driver.is_none() {
+                anyhow::bail!(
+                    "`model(..., driver_args = ...)`: knobs of no driver; state `driver`"
+                );
+            }
+            args_of(driver_args)?;
+        }
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -215,6 +261,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             media,
             exclusive,
             precisions,
+            acts,
+            driver,
+            driver_args,
         }))
     }
 
@@ -872,7 +921,36 @@ impl Program {
                     .collect()
             })
             .unwrap_or_default();
+        let frozen = model
+            .value()
+            .downcast_ref::<FrozenModel>()
+            .expect("a program's `MODEL` is a model");
+        if let Acts::ByGroup(by) = acts_of(frozen.acts.to_value())? {
+            let declared: BTreeSet<&String> = groups.values().collect();
+            if let Some(unknown) = by.keys().find(|g| !declared.contains(g)) {
+                anyhow::bail!(
+                    "`{key}`: `model(..., acts = ...)` names the group `{unknown}`, and the model \
+                     declares {declared:?}"
+                );
+            }
+        }
         let media = declared_media(&model);
+        // TRANSITIONAL: a still's markers, which today's host splices, are
+        // each one token of the model's tokenizer, pinned at its id.
+        for (part, Media::Image(image)) in &media {
+            let Some(m) = &image.markers else { continue };
+            for marker in [&m.prefix, &m.placeholder, &m.suffix] {
+                if !tokenizers
+                    .values()
+                    .any(|(spec, _)| spec.specials.contains_key(marker))
+                {
+                    anyhow::bail!(
+                        "`{key}`: the part `{part}`'s media marks a still with {marker:?}, which \
+                         no tokenizer of the model pins as one token"
+                    );
+                }
+            }
+        }
         Ok(Program {
             source: source.clone(),
             entry: key,
@@ -900,6 +978,37 @@ impl Program {
     /// evaluated: once each, the entry last.
     pub fn files(&self) -> impl Iterator<Item = &str> {
         self.order.iter().map(String::as_str)
+    }
+
+    /// A digest of every file of the program (the files it loads among
+    /// them), each by its path: what an artifact records of what serves it.
+    pub fn digest(&self) -> anyhow::Result<String> {
+        let mut hasher = blake3::Hasher::new();
+        for file in &self.order {
+            hasher.update(&[0]);
+            hasher.update(file.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(self.source.read(file)?.as_bytes());
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    /// The parts whose field holds no weight (a drafter's rows alone),
+    /// served whatever a checkpoint holds.
+    #[must_use]
+    pub fn weightless(&self) -> &BTreeSet<String> {
+        &self.weightless
+    }
+
+    /// The model's depth: the length of its state's `layers`, where its
+    /// state holds a list so named.
+    #[must_use]
+    pub fn depth(&self) -> Option<u32> {
+        let model = self.frozen_model();
+        let state = starlark::values::structs::StructRef::from_value(model.state.to_value())?;
+        let (_, layers) = state.iter().find(|(k, _)| k.as_str() == "layers")?;
+        let n = starlark::values::list::ListRef::from_value(layers)?.len();
+        u32::try_from(n).ok()
     }
 
     /// The names of the fields of the model's state, when its state is a
@@ -934,6 +1043,64 @@ impl Program {
         &self.tokenizers
     }
 
+    /// The quantization of the activations each group of weights reads,
+    /// served as `precisions` (as stored) holds them: where every weight of
+    /// the group `precisions` names is held at one dtype the model states
+    /// it computes over (`model(..., acts = ...)`), for every group or for
+    /// that one. A deployment's `act` knob, where given, is that instead.
+    pub fn stored_acts(
+        &self,
+        precisions: &BTreeMap<String, crate::Precision>,
+    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
+        let acts = acts_of(self.frozen_model().acts.to_value())?;
+        let mut by_group: BTreeMap<&str, Vec<Dtype>> = BTreeMap::new();
+        for (name, group) in &self.groups {
+            if let Some(p) = precisions.get(name) {
+                let dtypes = by_group.entry(group).or_default();
+                if !dtypes.contains(&p.dtype) {
+                    dtypes.push(p.dtype);
+                }
+            }
+        }
+        let mut stated = BTreeMap::new();
+        for (group, dtypes) in by_group {
+            let acted: Vec<&(Dtype, poem_ir::ActQuant)> = acts
+                .of(group)
+                .iter()
+                .filter(|(d, _)| dtypes.contains(d))
+                .collect();
+            match (acted.as_slice(), dtypes.len()) {
+                ([], _) => {}
+                ([(_, act)], 1) => {
+                    stated.insert(group.to_string(), *act);
+                }
+                _ => anyhow::bail!(
+                    "`{}`: the group `{group}` is stored at {dtypes:?}, and reads its \
+                     activations one way: the model states how it computes over {:?}",
+                    self.entry,
+                    acted.iter().map(|(d, _)| d).collect::<Vec<_>>()
+                ),
+            }
+        }
+        Ok(stated)
+    }
+
+    /// The driver a host runs the model's turns by and the knobs it reads
+    /// (`model(..., driver = ..., driver_args = ...)`), where it states one;
+    /// its knobs an object, empty where it states none.
+    #[must_use]
+    pub fn driver(&self) -> Option<(String, serde_json::Value)> {
+        let model = self.frozen_model();
+        let driver = model.driver.to_value().unpack_str()?.to_string();
+        let args = model.driver_args.to_value();
+        let args = if args.is_none() {
+            serde_json::Map::new()
+        } else {
+            args_of(args).expect("checked when the model was made")
+        };
+        Some((driver, serde_json::Value::Object(args)))
+    }
+
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
     #[must_use]
     pub fn kv(&self) -> Option<Dtype> {
@@ -955,6 +1122,7 @@ impl Program {
         let served = self.served(&knobs)?;
         let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
         let policy = self.policy(&model, &knobs)?;
+        let _facts = Facts::set(self.facts(&knobs, &policy)?);
         let _held = Held::with(&knobs, policy);
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
@@ -963,6 +1131,7 @@ impl Program {
             let (state, forward) = parts_of(model);
             let state = unless_decided(state, Some(&served), heap);
             let state = without(picked(state, &served, heap)?, &dead, heap)?;
+            let state = cut(state, knobs.layers, heap)?;
             let root = heap.alloc(crate::star::module::Module {
                 state,
                 forward,
@@ -974,7 +1143,9 @@ impl Program {
                 crate::star::paths::named(heap, root)?
             };
             let states = crate::star::state::declared(m);
-            crate::star::run::traced_root(name, states, &mut eval, m, platform)
+            let traced = crate::star::run::traced_root(name, states, &mut eval, m, platform)?;
+            unstretched(&self.entry, knobs.yarn)?;
+            Ok(traced)
         })
     }
 
@@ -1028,6 +1199,10 @@ impl Program {
         let policy = self
             .policy(&model, &knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
+        let _facts = Facts::set(
+            self.facts(&knobs, &policy)
+                .map_err(|e| illegible(format!("{e:#}")))?,
+        );
         let fields = tokenizer_fields(&model)
             .into_iter()
             .map(|(name, value, _)| (name, value))
@@ -1053,6 +1228,7 @@ impl Program {
             let state = unless_decided(state, Some(&served), heap);
             let state = picked(state, &served, heap)
                 .and_then(|state| without(state, &dead, heap))
+                .and_then(|state| cut(state, knobs.layers, heap))
                 .map_err(|e| illegible(format!("{e:#}")))?;
             let checkpoints = checkpoints_of(model);
             if checkpoints.is_none() {
@@ -1257,7 +1433,9 @@ impl Program {
 
     /// The parts `src` holds: each whose every weight it holds, and each
     /// holding no weight at all. One holding none of its weights is left
-    /// out; one holding some, refused with those it misses.
+    /// out; one holding some, refused with those it misses, unless another
+    /// part of its field is held whole (EAGLE's head is MTP's without its
+    /// norms: a checkpoint of it holds some of MTP's).
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
         // The tensors each part reads in the format that recognizes `src`.
         let (_, parts) = stated_of(&self.entry, &self.model, Some(src))?;
@@ -1272,6 +1450,7 @@ impl Program {
         // A part holding no weight (a drafter's rows alone) is served
         // whatever the checkpoint holds.
         let mut live = self.weightless.clone();
+        let mut partial = Vec::new();
         for part in self.parts.keys() {
             // A part its format reads nothing of is not in that format's
             // checkpoints: served without.
@@ -1300,14 +1479,58 @@ impl Program {
                 }
                 live.insert(part.clone());
             } else if missing.len() < reads.len() {
+                partial.push((part, missing.join(", ")));
+            }
+        }
+        for (part, missing) in partial {
+            let field = &self.declared.parts[part].field;
+            if !live
+                .iter()
+                .any(|p| p != part && self.declared.parts[p].field == *field)
+            {
                 anyhow::bail!(
-                    "`{}`: the checkpoint holds some of the part `{part}`'s weights and misses {}",
-                    self.entry,
-                    missing.join(", ")
+                    "`{}`: the checkpoint holds some of the part `{part}`'s weights and misses \
+                     {missing}",
+                    self.entry
                 );
             }
         }
         Ok(live)
+    }
+
+    /// The field of the state the part `part` is, where the model declares it.
+    #[must_use]
+    pub fn field_of(&self, part: &str) -> Option<&str> {
+        self.declared.parts.get(part).map(|p| p.field.as_str())
+    }
+
+    /// What an artifact's planes state the model's weights are stored at,
+    /// by the weight's name: each object's format (`formats`, by the
+    /// object's name), held by the weight it is or by each leg of the join
+    /// it is (`joins`), its tiling the lowering's, not the weight's. A
+    /// weight stating its own dtype, which it holds whatever is stored, is
+    /// left out, as [`Program::stored_precisions`] leaves it.
+    #[must_use]
+    pub fn artifact_precisions(
+        &self,
+        formats: &BTreeMap<String, Dtype>,
+        joins: &[crate::Join],
+    ) -> BTreeMap<String, crate::Precision> {
+        let mut held = BTreeMap::new();
+        for (object, dtype) in formats {
+            let dtype = match dtype {
+                Dtype::U4g64tiled => Dtype::U4g64,
+                other => *other,
+            };
+            let legs = joins
+                .iter()
+                .find(|j| j.name == *object)
+                .map_or_else(|| vec![object.clone()], |j| j.legs.clone());
+            for leg in legs.into_iter().filter(|l| self.unstated.contains(l)) {
+                held.insert(leg, crate::Precision::of(dtype));
+            }
+        }
+        held
     }
 
     /// The groups of parts the model serves one of at most
@@ -1545,6 +1768,48 @@ impl Program {
     }
 
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
+    /// The activations' quantization the model states of what `knobs`
+    /// holds as stored, group by group: none where the knob `act` is given.
+    /// The quantization of the activations each group of weights reads
+    /// under `knobs` (held as stored, or imported to a target), as the model
+    /// states it computes over what it holds: none where the knob `act` is
+    /// given.
+    pub fn target_acts(
+        &self,
+        knobs: &Knobs,
+    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
+        let knobs = self.resolved(knobs);
+        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
+        let policy = self.policy(&model, &knobs)?;
+        self.facts(&knobs, &policy)
+    }
+
+    /// Held as stored (`knobs.precisions`) or imported to a target, each
+    /// group at what `policy` (`precisions(target)`) lays it out at, else at
+    /// the target.
+    fn facts(
+        &self,
+        knobs: &Knobs,
+        policy: &BTreeMap<String, crate::Precision>,
+    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
+        if !knobs.act.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut held = knobs.precisions.clone();
+        if let Some(target) = knobs.weights {
+            for (name, group) in &self.groups {
+                if self.unstated.contains(name) && !held.contains_key(name) {
+                    let at = policy
+                        .get(group)
+                        .copied()
+                        .unwrap_or_else(|| crate::Precision::of(target));
+                    held.insert(name.clone(), at);
+                }
+            }
+        }
+        self.stored_acts(&held)
+    }
+
     fn resolved(&self, knobs: &Knobs) -> Knobs {
         Knobs {
             kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
@@ -1825,6 +2090,73 @@ fn stated_of(
     Ok((tokenizers, parts))
 }
 
+/// The acted precisions a model states it computes over
+/// (`model(..., acts = ...)`): each a stored dtype and the quantization of
+/// the activations a product over it reads.
+type Acted = Vec<(Dtype, poem_ir::ActQuant)>;
+
+/// What `model(..., acts = ...)` states: for every group alike (a list of
+/// acted precisions), or group by group (a dict of a group to one, or a
+/// list of them).
+enum Acts {
+    Every(Acted),
+    ByGroup(BTreeMap<String, Acted>),
+}
+
+impl Acts {
+    /// The acted precisions the group `group` computes over.
+    fn of(&self, group: &str) -> &[(Dtype, poem_ir::ActQuant)] {
+        match self {
+            Acts::Every(acted) => acted,
+            Acts::ByGroup(by) => by.get(group).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
+/// The acts `acts` (`model(..., acts = ...)`) states.
+fn acts_of(acts: Value<'_>) -> anyhow::Result<Acts> {
+    let said = || {
+        anyhow::anyhow!(
+            "`model(..., acts = ...)` lists acted precisions (`[dtype.e4m3tile128a8]`), or \
+             maps a group to one or a list of them (`{{\"experts\": dtype.nvfp4a4}}`), not {acts}"
+        )
+    };
+    // One acted precision, or a list of them, one a dtype.
+    let acted = |value: Value<'_>| -> anyhow::Result<Acted> {
+        let items: Vec<Value<'_>> = match starlark::values::list::ListRef::from_value(value) {
+            Some(list) => list.iter().collect(),
+            None => vec![value],
+        };
+        let mut by_dtype: Acted = Vec::new();
+        for item in items {
+            let Some(crate::Precision {
+                dtype,
+                act: Some(act),
+            }) = item
+                .downcast_ref::<crate::star::values::PrecisionValue>()
+                .map(|p| p.0)
+            else {
+                return Err(said());
+            };
+            if by_dtype.iter().any(|(d, _)| *d == dtype) {
+                anyhow::bail!("`model(..., acts = ...)` states {dtype:?}'s activations twice");
+            }
+            by_dtype.push((dtype, act));
+        }
+        Ok(by_dtype)
+    };
+    if starlark::values::list::ListRef::from_value(acts).is_some() {
+        return Ok(Acts::Every(acted(acts)?));
+    }
+    let entries = dict_entries(acts).ok_or_else(said)?;
+    let mut by_group = BTreeMap::new();
+    for (group, value) in entries {
+        let group = group.unpack_str().ok_or_else(said)?;
+        by_group.insert(group.to_string(), acted(value)?);
+    }
+    Ok(Acts::ByGroup(by_group))
+}
+
 /// The dtype `model` keeps its kv in, if it states one.
 fn frozen_kv(model: &FrozenModel) -> Option<Dtype> {
     model.kv.downcast_ref::<DtypeValue>().map(|d| d.0)
@@ -1990,6 +2322,53 @@ fn cleared<'v>(value: Value<'v>, path: &[String], heap: Heap<'v>) -> anyhow::Res
     Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
 }
 
+/// A stretch (`knobs.yarn`) no rope the model states took: refused.
+fn unstretched(entry: &str, yarn: Option<u32>) -> anyhow::Result<()> {
+    match yarn {
+        Some(factor) if !crate::star::layout::STRETCHED.with(std::cell::Cell::get) => {
+            anyhow::bail!(
+                "`{entry}` states no rope a stretch applies to (`stretched(native)`): it \
+                 serves no `-yarn{factor}`"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `state` with its `layers` cut to the first `layers`, fewer than it
+/// holds; as it is given none.
+fn cut<'v>(state: Value<'v>, layers: Option<u32>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+    let Some(keep) = layers else {
+        return Ok(state);
+    };
+    let s = starlark::values::structs::StructRef::from_value(state)
+        .ok_or_else(|| anyhow::anyhow!("a cut to {keep} layers of a state with no `layers`"))?;
+    let mut found = false;
+    let fields = s
+        .iter()
+        .map(|(k, v)| {
+            if k.as_str() != "layers" {
+                return Ok((k.as_str().to_string(), v));
+            }
+            found = true;
+            let all = ListRef::from_value(v)
+                .ok_or_else(|| anyhow::anyhow!("the state's `layers` is no list"))?;
+            let depth = all.len();
+            if keep == 0 || keep as usize >= depth {
+                anyhow::bail!(
+                    "a cut to {keep} layers of a model {depth} deep: a cut keeps fewer, and one"
+                );
+            }
+            let kept: Vec<Value<'v>> = all.iter().take(keep as usize).collect();
+            Ok(("layers".to_string(), heap.alloc(kept)))
+        })
+        .collect::<anyhow::Result<Vec<(String, Value<'v>)>>>()?;
+    if !found {
+        anyhow::bail!("a cut to {keep} layers of a state with no `layers`");
+    }
+    Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
+}
+
 /// `state` with each of its `by_part` fields the value of the part of it
 /// `served` names, or `None` where none is served.
 fn picked<'v>(
@@ -2052,6 +2431,32 @@ pub struct Knobs {
     /// quantizes its activations to; a group not named reads them as they
     /// are. Every group named is one the model declares.
     pub act: BTreeMap<String, poem_ir::ActQuant>,
+    /// The model cut to its first so many layers: its state's `layers`
+    /// that many long, fewer than the model's depth.
+    pub layers: Option<u32>,
+    /// The factor the deployment stretches the model's rope by (YaRN,
+    /// `-yarn{f}`): applied to each rope the model states may be stretched
+    /// (`stretched(native)`); refused where it states none.
+    pub yarn: Option<u32>,
+}
+
+/// The activations' quantization a model states of what it stores, set
+/// while it is traced or imported, and cleared after.
+struct Facts;
+
+impl Facts {
+    fn set(acts: BTreeMap<String, poem_ir::ActQuant>) -> Facts {
+        crate::star::layout::FACT_ACT.with(|a| *a.borrow_mut() = acts);
+        crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().clear());
+        Facts
+    }
+}
+
+impl Drop for Facts {
+    fn drop(&mut self) {
+        crate::star::layout::FACT_ACT.with(|a| a.borrow_mut().clear());
+        crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().clear());
+    }
 }
 
 /// The dtypes a program's declarations read, set while it is evaluated or
@@ -2063,6 +2468,8 @@ struct Held {
     act: BTreeMap<String, poem_ir::ActQuant>,
     target: Option<Dtype>,
     policy: BTreeMap<String, crate::Precision>,
+    stretch: Option<u32>,
+    stretched: bool,
 }
 
 impl Held {
@@ -2083,6 +2490,8 @@ impl Held {
             act: crate::star::layout::ACT.with(|a| a.replace(knobs.act.clone())),
             target: crate::star::layout::TARGET.with(|t| t.replace(knobs.weights)),
             policy: crate::star::layout::POLICY.with(|p| p.replace(policy)),
+            stretch: crate::star::layout::STRETCH.with(|s| s.replace(knobs.yarn)),
+            stretched: crate::star::layout::STRETCHED.with(|s| s.replace(false)),
         }
     }
 }
@@ -2096,6 +2505,8 @@ impl Drop for Held {
         crate::star::layout::ACT.with(|a| *a.borrow_mut() = std::mem::take(&mut self.act));
         crate::star::layout::TARGET.with(|t| t.set(self.target));
         crate::star::layout::POLICY.with(|p| *p.borrow_mut() = std::mem::take(&mut self.policy));
+        crate::star::layout::STRETCH.with(|s| s.set(self.stretch));
+        crate::star::layout::STRETCHED.with(|s| s.set(self.stretched));
     }
 }
 
@@ -2243,4 +2654,36 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
         }
     }
     Ok(picks.len())
+}
+
+/// A driver's knobs (`model(..., driver_args = ...)`): a dict of names to
+/// plain values, each a bool, an int or a string.
+fn args_of(v: Value<'_>) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let entries = dict_entries(v).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`model(..., driver_args = ...)` maps each knob's name to its value, not {}",
+            v.get_type()
+        )
+    })?;
+    let mut args = serde_json::Map::new();
+    for (key, value) in entries {
+        let key = key.unpack_str().ok_or_else(|| {
+            anyhow::anyhow!("`model(..., driver_args = ...)`: a knob is named, not {key}")
+        })?;
+        let plain = if let Some(b) = value.unpack_bool() {
+            serde_json::Value::Bool(b)
+        } else if let Some(i) = value.unpack_i32() {
+            serde_json::Value::from(i)
+        } else if let Some(text) = value.unpack_str() {
+            serde_json::Value::String(text.to_string())
+        } else {
+            anyhow::bail!(
+                "`model(..., driver_args = ...)`: the knob `{key}` is a bool, an int or a \
+                 string, not {}",
+                value.get_type()
+            );
+        };
+        args.insert(key.to_string(), plain);
+    }
+    Ok(args)
 }

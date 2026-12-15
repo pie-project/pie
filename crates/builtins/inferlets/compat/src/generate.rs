@@ -112,6 +112,46 @@ impl Guide for Matcher {
     }
 }
 
+/// A grammar over the whole answer. It ends at a stop token, which its mask
+/// allows once the grammar could end: a grammar that could end may also go
+/// on (`1`, of an integer, to `12`), and which is the model's choice. Given no
+/// stops (a raw template has none), it ends as soon as it could.
+pub struct Whole {
+    matcher: Matcher,
+    stops: Vec<u32>,
+    ended: bool,
+}
+
+impl Whole {
+    pub fn new(matcher: Matcher, stops: Vec<u32>) -> Self {
+        Self {
+            matcher,
+            stops,
+            ended: false,
+        }
+    }
+}
+
+impl Guide for Whole {
+    fn mask(&mut self) -> Vec<u32> {
+        self.matcher.mask()
+    }
+
+    fn accept(&mut self, token: u32) -> Result<()> {
+        self.matcher
+            .accept_tokens(&[token])
+            .map_err(|e| format!("token {token} rejected: {e:?}"))?;
+        self.ended = self.stops.contains(&token);
+        Ok(())
+    }
+
+    // Nothing may follow an accepted stop, whatever the request does with
+    // stops.
+    fn is_terminated(&self) -> bool {
+        self.ended || (self.stops.is_empty() && self.matcher.is_terminated())
+    }
+}
+
 /// What [`generate`] did: how many tokens it sampled and, where asked, the
 /// logprob of every prompt token after the first.
 #[derive(Clone, Debug, Default)]

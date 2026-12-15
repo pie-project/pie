@@ -1,6 +1,12 @@
 use poem::Platform;
 use poem_ir::{Attn, Operation, Trace};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 fn carries_a_head(deployment: &str) -> bool {
     poem_compiler::catalog::repository()
         .published()
@@ -57,6 +63,7 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     let mut names = std::collections::BTreeSet::new();
     the_masked_axis_over(
         poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
             .chain(rig)
             .filter(|row| names.insert(row.name.clone())),
     );
@@ -67,13 +74,15 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn the_masked_axis_every_row() {
-    the_masked_axis_over(poem_compiler::catalog::every());
+    the_masked_axis_over(
+        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 const MASKLESS_RIG: &str = "glm5-a12b-bf16-kv-bf16";
 
 fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
-    const DECLARE: [&str; 22] = [
+    const DECLARE: [&str; 27] = [
         "gemma4-",
         "diffusiongemma-",
         "glm45-",
@@ -96,6 +105,12 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "qwen35-",
         "qwen36-",
         "qwen38-",
+        // The programs, by their entries.
+        "ornith15_",
+        "qwen3_next_",
+        "qwen35_",
+        "qwen36_",
+        "qwen38_",
     ];
     const GAPPED: [&str; 3] = ["dsv4-", "glm5-", "kimik3-"];
 

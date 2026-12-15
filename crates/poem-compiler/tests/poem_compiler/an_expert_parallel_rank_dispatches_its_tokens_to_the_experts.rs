@@ -7,6 +7,12 @@
 use poem::Platform;
 use poem_ir::{Collective, Def, Dim, Linear, Operands, Operation, Trace, Ty};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 /// Rows of three routed forms: plain selects (qwen3), a quantized down bank
 /// with a bias sum after (gpt-oss) and route weights the experts read
 /// (deepseek v4).
@@ -139,7 +145,7 @@ fn one_expert_rank_is_the_trace_as_written() {
 /// A trace with no routed experts runs as written on every rank.
 #[test]
 fn a_dense_trace_dispatches_nothing() {
-    let row = poem_compiler::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16").expect("listed");
+    let row = poem_compiler::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16").expect("listed");
     let trace = row.trace(Platform::Cuda);
     assert_eq!(
         poem_compiler::expert::lower(trace.clone(), EP, 0).unwrap(),
@@ -151,14 +157,18 @@ fn a_dense_trace_dispatches_nothing() {
 /// combine, and the rank's trace checks.
 #[test]
 fn every_moe_row_dispatches_every_layer() {
-    every_moe_row_dispatches_every_layer_over(poem_compiler::catalog::deployment_sample());
+    every_moe_row_dispatches_every_layer_over(
+        poem_compiler::catalog::deployment_sample().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 /// [`every_moe_row_dispatches_every_layer`] over every deployment, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_moe_row_dispatches_every_layer_every_row() {
-    every_moe_row_dispatches_every_layer_over(poem_compiler::catalog::deployments());
+    every_moe_row_dispatches_every_layer_over(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 fn every_moe_row_dispatches_every_layer_over(

@@ -664,13 +664,19 @@ mod tests {
         );
     }
 
+    /// The formats each program is swept at.
+    const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+        (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+        (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+    ];
+
     #[test]
     fn star_catalog_annotates_laminar_bound_calls_across_all_packages() {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments() {
-            let name = row.package.name();
+        for row in crate::catalog::deployments().chain(crate::catalog::targets(TARGETS)) {
+            let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {
@@ -734,8 +740,8 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments() {
-            let name = row.package.name();
+        for row in crate::catalog::deployments().chain(crate::catalog::targets(TARGETS)) {
+            let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {
@@ -3598,7 +3604,7 @@ kernel(
 
         let deployments = [
             "qwen3-0.6b-bf16-kv-bf16",
-            "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
+            "qwen35_d0p8b-vision-mtp-bf16-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
             "gptoss-20b-u4g64-mxfp4-kv-bf16",
             "gptoss-20b-bf16-kv-bf16",

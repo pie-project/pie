@@ -3,9 +3,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use poem::import::Error;
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 #[test]
 fn every_deployment_ships_whole_every_case() {
-    every_import_row_reads_the_checkpoint_it_is_handed(poem_compiler::catalog::sample());
+    every_import_row_reads_the_checkpoint_it_is_handed(
+        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 /// [`every_deployment_ships_whole_every_case`] over every split the catalog
@@ -13,7 +21,9 @@ fn every_deployment_ships_whole_every_case() {
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_deployment_ships_whole_every_row() {
-    every_import_row_reads_the_checkpoint_it_is_handed(poem_compiler::catalog::every());
+    every_import_row_reads_the_checkpoint_it_is_handed(
+        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 fn every_import_row_reads_the_checkpoint_it_is_handed(

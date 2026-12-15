@@ -205,7 +205,7 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
     catalog
         .models()
         .filter_map(|(package, model)| {
-            crate::model::template_of(model).check().err().map(|why| {
+            crate::model::template_of(model)?.check().err().map(|why| {
                 Refused(format!(
                     "`{}` in the package `{}`: {why}",
                     model.id,
@@ -222,11 +222,181 @@ pub fn catalog() -> Arc<Catalog> {
 
 #[must_use]
 pub fn deployment(name: &str) -> Option<Deployment> {
+    if let Some(served) = served_program().filter(|d| d.name == name) {
+        return Some(served);
+    }
     catalog().deployment(name).cloned()
 }
 
 pub fn deployments() -> Vec<Deployment> {
     catalog().deployments().cloned().collect()
+}
+
+/// The deployment a program serves, where the boot names one (`[model]
+/// spec`): what every lookup of a deployment by its name finds first.
+static PROGRAM: RwLock<Option<Deployment>> = RwLock::new(None);
+
+/// The program `spec` names, as `[model] spec` (or the CLI's `<spec>`)
+/// states it: a path where it holds a `/` or ends `.poem`, opened as it is;
+/// else an entry's stem, `<exe>/../share/pie/models/<stem>.poem`, or, in a
+/// workspace build, `<exe>/../../models/<stem>.poem`.
+pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
+    // An entry is served bare: `{entry}-{deploy}` is the catalog's test
+    // spelling of a target, not a name a server serves.
+    if !spec.contains('/')
+        && !spec.ends_with(".poem")
+        && let Some((entry, _)) = spec.split_once('-')
+    {
+        return Err(Refused(format!(
+            "`{spec}` spells a deployment, the catalog's test spelling of a target: serve the \
+             bare entry `{entry}` with the checkpoint it serves"
+        )));
+    }
+    let path = if spec.contains('/') || spec.ends_with(".poem") {
+        PathBuf::from(spec)
+    } else {
+        let exe = std::env::current_exe()
+            .map_err(|e| Refused(format!("`{spec}`: where this executable is: {e}")))?;
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        let file = format!("{spec}.poem");
+        let candidates = [
+            dir.join("../share/pie/models").join(&file),
+            dir.join("../../models").join(&file),
+        ];
+        match candidates.iter().find(|p| p.is_file()) {
+            Some(path) => path.clone(),
+            // A host with no models beside it (a browser's) opens the
+            // entry this build embeds.
+            None => {
+                return embedded_entry(spec).unwrap_or_else(|| {
+                    Err(Refused(format!(
+                        "`{spec}` names no model entry: none of {candidates:?} is a file, and \
+                         this build embeds none so named"
+                    )))
+                });
+            }
+        }
+    };
+    let root = path.parent().unwrap_or(Path::new("."));
+    let entry = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .ok_or_else(|| Refused(format!("`{spec}` names no file")))?;
+    poem::star::Program::open(&poem::star::Source::dir(root), entry)
+        .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
+}
+
+/// The entry `stem` this build embeds (`models/<stem>.poem`), opened over
+/// the libraries it embeds; none where it embeds no entry so named.
+fn embedded_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
+    let file = format!("{stem}.poem");
+    let (_, files) = embedded::PACKAGES
+        .iter()
+        .find(|(name, files)| *name == stem && files.len() == 1 && files[0].0 == file)?;
+    let library = embedded::LIBRARY
+        .iter()
+        .map(|(f, s)| (f.strip_prefix("//").unwrap_or(f), *s));
+    let opened = poem::star::Source::files(files.iter().copied().chain(library))
+        .and_then(|source| poem::star::Program::open(&source, &file))
+        .map_err(|e| Refused(format!("`{stem}` (embedded): {e:#}")));
+    Some(opened)
+}
+
+/// Serves the program `spec` names over the checkpoint at `checkpoint`
+/// (a directory, a GGUF, or an artifact a program's target was imported
+/// to), as the checkpoint stores it, its kv at `kv`, else the model's own:
+/// the deployment every lookup by its name finds from now on. An artifact
+/// is lowered for `platform`, else the backend its stamp names; one a
+/// package's deployment was imported to serves by its stamp, not so, and
+/// one stating another program's entry is refused by name.
+pub fn serve_program(
+    spec: &str,
+    checkpoint: &Path,
+    kv: Option<poem::Dtype>,
+    platform: Option<poem::Platform>,
+) -> Result<Deployment, Refused> {
+    let stamp = checkpoint::file::serve::stamp_of(checkpoint).ok().flatten();
+    if let Some(stamp) = &stamp
+        && !stamp.package.ends_with(".poem")
+    {
+        return Err(Refused(format!(
+            "`{spec}` serves a checkpoint (a directory, a GGUF, or an artifact a program's \
+             target was imported to); {checkpoint:?} is a package's artifact, which serves by \
+             its stamp: state no spec to serve it"
+        )));
+    }
+    let program = open_spec(spec)?;
+    if let Some(stamp) = &stamp
+        && stamp.package != program.entry()
+    {
+        return Err(Refused(format!(
+            "`{spec}` is the entry `{}`, and {checkpoint:?} was imported from the entry `{}`",
+            program.entry(),
+            stamp.package
+        )));
+    }
+    let src = checkpoint::file::snapshot::open(checkpoint)
+        .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
+    let name = Path::new(program.entry())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(spec)
+        .to_string();
+    let formats = poem_compiler::catalog::artifact_formats(&src)
+        .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
+    let deployment = match formats {
+        Some(formats) => {
+            let platform = platform
+                .or_else(|| {
+                    let backend = stamp.as_ref()?.backend.as_str();
+                    [
+                        poem::Platform::Cuda,
+                        poem::Platform::Metal,
+                        poem::Platform::Wgpu,
+                        poem::Platform::Vulkan,
+                        poem::Platform::Xla,
+                        poem::Platform::Cerebras,
+                    ]
+                    .into_iter()
+                    .find(|p| p.backend() == backend)
+                })
+                .ok_or_else(|| {
+                    Refused(format!(
+                        "{checkpoint:?} is an artifact, its planes lowered for one platform, \
+                         and neither the boot nor its stamp names which"
+                    ))
+                })?;
+            Deployment::of_artifact(program, &name, &src, &formats, None, kv, 1, 1, platform)?
+        }
+        None => Deployment::of_program(program, &name, &src, None, kv, 1, 1)?,
+    };
+    serve(deployment.clone());
+    Ok(deployment)
+}
+
+/// Serves `deployment`, a program's, in place of the one served: what a
+/// load composes of it under the config.
+pub fn serve(deployment: Deployment) {
+    debug_assert!(deployment.program().is_some());
+    *PROGRAM
+        .write()
+        .expect("the served program's lock is poisoned") = Some(deployment);
+}
+
+/// The deployment a program serves, where one is served.
+#[must_use]
+pub fn served_program() -> Option<Deployment> {
+    PROGRAM
+        .read()
+        .expect("the served program's lock is poisoned")
+        .clone()
+}
+
+/// Serves no program: lookups find the catalog's deployments alone.
+pub fn clear_program() {
+    *PROGRAM
+        .write()
+        .expect("the served program's lock is poisoned") = None;
 }
 
 #[cfg(test)]

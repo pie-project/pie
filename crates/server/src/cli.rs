@@ -141,6 +141,8 @@ pub fn default_engine_name() -> &'static str {
 #[derive(Debug, Clone, Default)]
 pub struct CommonOverrides {
     pub model: Option<String>,
+    /// The program serving `model` (`<spec> <weights>` on the CLI).
+    pub spec: Option<String>,
     pub listen: Option<SocketAddr>,
     pub engine: Option<String>,
     pub devices: Vec<String>,
@@ -176,6 +178,10 @@ pub fn synthesize_toml(common: &CommonOverrides, source: &str) -> Result<String>
     let mut model = toml::Table::new();
     model.insert("name".into(), toml::Value::String(source.to_string()));
     model.insert("source".into(), toml::Value::String(source.to_string()));
+    if let Some(spec) = &common.spec {
+        model.insert("name".into(), toml::Value::String(spec.clone()));
+        model.insert("spec".into(), toml::Value::String(spec.clone()));
+    }
 
     let mut eng = toml::Table::new();
     eng.insert("type".into(), toml::Value::String(engine.to_string()));
@@ -351,6 +357,9 @@ pub fn apply_common_overrides(cfg: &mut Config, common: &CommonOverrides) -> Res
         if cfg.model.name.is_empty() {
             cfg.model.name = model.clone();
         }
+    }
+    if let Some(spec) = &common.spec {
+        cfg.model.spec = Some(spec.clone());
     }
     if let Some(engine) = &common.engine {
         cfg.engine.kind = toml::Value::String(engine.clone())

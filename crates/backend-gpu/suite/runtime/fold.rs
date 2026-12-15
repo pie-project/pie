@@ -39,7 +39,7 @@ use super::slots::Slots;
 use crate::backend;
 use crate::model_logits::{fixture, word};
 
-const MODEL: &str = "qwen35-tiny";
+const MODEL: &str = "qwen35_tiny";
 
 /// The slots each buffering fire's fold freezes.
 const N: u32 = 4;

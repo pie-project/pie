@@ -88,7 +88,7 @@ fn qwen35_9b_drafts_as_its_older_deployments_do() {
 #[test]
 fn a_block_drafter_joins_the_drafters_one_of_which_is_served() {
     let program = program();
-    assert_eq!(program.exclusive(), [vec!["self", "mtp", "dflash"]]);
+    assert_eq!(program.exclusive(), [vec!["mtp", "dflash", "self"]]);
     let dir = Scratch::new("qwen35-d9b-parts");
     let src = qwen35_checkpoint(dir.path(), &D9B, Layout::Hf);
     // The DFlash head under `aux.` is no EAGLE head, though it holds the

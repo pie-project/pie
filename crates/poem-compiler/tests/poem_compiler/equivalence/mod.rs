@@ -40,7 +40,8 @@ pub fn models() -> PathBuf {
 /// quantization with it), and the parts it serves, its drafter among them.
 pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
     let precisions = d
-        .package
+        .package()
+        .unwrap()
         .precisions(&d.model.id, &d.deploy)
         .map_err(|e| format!("`{}`: its precisions: {e:#}", d.name))?;
     let mut parts: BTreeSet<String> = d.deploy.parts.iter().cloned().collect();
@@ -56,6 +57,8 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
         parts: Some(parts),
         act: BTreeMap::new(),
         weights: None,
+        layers: None,
+        yarn: d.deploy.yarn,
     })
 }
 
@@ -153,12 +156,20 @@ pub fn gate_with(
     ids: Option<&Ids>,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    gated(deployment, entry, checkpoint, ids, Precisions::Older, knob)
+    gated(
+        deployment,
+        entry,
+        checkpoint,
+        ids,
+        Precisions::Older,
+        false,
+        knob,
+    )
 }
 
 /// Where the gate's program takes each weight's precision from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Precisions {
+pub enum Precisions {
     /// The older deployment's, weight by weight.
     Older,
     /// What the checkpoint stores ([`Program::stored_precisions`]).
@@ -184,6 +195,7 @@ pub fn gate_by_target(
         checkpoint,
         ids,
         Precisions::Target,
+        false,
         |_| {},
     )
 }
@@ -204,16 +216,41 @@ pub fn gate_as_stored(
         Some(checkpoint),
         ids,
         Precisions::Stored,
+        false,
         |_| {},
     )
 }
 
+/// [`gate`] (or [`gate_by_target`]) over a checkpoint that names its
+/// tensors without holding them (a sparse GGUF): each import run in
+/// recording mode, the program asking of every builder what the older
+/// deployment asks, which builds the same contract of any checkpoint
+/// holding them ([`poem::import::recording`]).
+pub fn gate_reads(
+    deployment: &str,
+    entry: &str,
+    checkpoint: &ztensor::Source,
+    precisions: Precisions,
+) -> Result<Alike, String> {
+    gated(
+        deployment,
+        entry,
+        Some(checkpoint),
+        None,
+        precisions,
+        true,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gated(
     deployment: &str,
     entry: &str,
     checkpoint: Option<&ztensor::Source>,
     ids: Option<&Ids>,
     precisions: Precisions,
+    recorded: bool,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
     let d = poem_compiler::catalog::deployment(deployment)
@@ -255,7 +292,8 @@ fn gated(
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let platform = Platform::Cuda;
     let old = d
-        .package
+        .package()
+        .unwrap()
         .trace(&d.model.id, &d.deploy, &d.name, platform)
         .map_err(|e| format!("`{deployment}` does not trace: {e:#}"))?;
     let new = program
@@ -275,8 +313,37 @@ fn gated(
             media,
         });
     };
+    if recorded {
+        let (was, was_log) = poem::import::recording(|| {
+            d.package()
+                .unwrap()
+                .import(&d.model.id, &d.deploy, src, platform)
+        });
+        was.map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
+        if was_log.is_empty() {
+            return Err(format!("`{deployment}` records no read of the checkpoint"));
+        }
+        let (is, is_log) = poem::import::recording(|| program.import(src, platform, &knobs));
+        is.map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
+        if let Some(at) =
+            (0..was_log.len().max(is_log.len())).find(|&i| was_log.get(i) != is_log.get(i))
+        {
+            return Err(format!(
+                "`{entry}` reads the checkpoint otherwise than `{deployment}`: its read {at} is \
+                 {:?}, the older one {:?}",
+                is_log.get(at),
+                was_log.get(at)
+            ));
+        }
+        return Ok(Alike {
+            lanes,
+            contract: true,
+            media,
+        });
+    }
     let was = d
-        .package
+        .package()
+        .unwrap()
         .import(&d.model.id, &d.deploy, src, platform)
         .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
     let is = program
@@ -334,7 +401,8 @@ fn media_difference(
     ids: Option<&Ids>,
 ) -> Result<Vec<String>, String> {
     let was = d
-        .package
+        .package()
+        .unwrap()
         .image(&d.model.id, &d.deploy)
         .map_err(|e| format!("the deployment's image: {e:#}"))?;
     let is = program.media(knobs);
@@ -360,7 +428,8 @@ fn media_difference(
             }
             for (h, w) in FRAMED {
                 let old = d
-                    .package
+                    .package()
+                    .unwrap()
                     .frame(&d.model.id, &d.deploy, h, w, "still")
                     .map_err(|e| format!("{e:#}"));
                 let new = is.resize.frame(h, w).map_err(|e| format!("{e:#}"));
@@ -565,6 +634,14 @@ pub enum Layout {
     /// `.weight_scale_inv` factors a 128-square block; `in_proj_ba`, the
     /// router and the shared expert's gate bf16.
     NextFp8,
+    /// [`Layout::Next`] as mlx-community's 4-bit recipe stores it
+    /// ([`Layout::MlxU4`]'s codes under the release's names).
+    NextMlxU4,
+    /// Transformers' names as Qwen's FP8 releases store them: each
+    /// attention and recurrence projection, expert, shared expert and
+    /// dense MLP e4m3 beside f32 `.weight_scale_inv` factors a 128-square
+    /// block, as [`Layout::NextFp8`]; the rest bf16.
+    HfFp8,
 }
 
 /// A tensor of a fixture checkpoint: its name, shape and dtype.
@@ -594,7 +671,12 @@ pub fn qwen35_checkpoint_with(
 ) -> ztensor::Source {
     let mlx = matches!(layout, Layout::Mlx | Layout::MlxU4);
     let modelopt = layout == Layout::ModelOpt;
-    let next = matches!(layout, Layout::Next | Layout::NextFp8);
+    let next = matches!(layout, Layout::Next | Layout::NextFp8 | Layout::NextMlxU4);
+    // MLX's shapes (its convolutions channels last, its experts banked),
+    // under whichever names.
+    let mlx_shaped = mlx || layout == Layout::NextMlxU4;
+    // Expert by expert, as a quantizer of each linear stores them.
+    let by_expert = modelopt || next || layout == Layout::HfFp8;
     let p = if mlx {
         "language_model.model."
     } else if next {
@@ -658,7 +740,7 @@ pub fn qwen35_checkpoint_with(
                 put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
                 put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
             }
-            let conv = if mlx {
+            let conv = if mlx_shaped {
                 vec![qkv, c.conv_kernel, 1]
             } else {
                 vec![qkv, 1, c.conv_kernel]
@@ -680,12 +762,12 @@ pub fn qwen35_checkpoint_with(
             }
             Some((experts, shared)) => {
                 put(n("mlp.gate.weight"), vec![experts, c.hidden]);
-                if mlx {
+                if mlx_shaped {
                     let e = |leg: &str| n(&format!("mlp.switch_mlp.{leg}.weight"));
                     put(e("gate_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("up_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("down_proj"), vec![experts, c.hidden, c.inter]);
-                } else if modelopt || next {
+                } else if by_expert {
                     // Expert by expert, as ModelOpt exports them.
                     for i in 0..experts {
                         let e = |leg: &str| n(&format!("mlp.experts.{i}.{leg}.weight"));
@@ -853,11 +935,14 @@ pub fn qwen35_checkpoint_with(
     if modelopt {
         tensors = modelopt_quantized(tensors);
     }
-    if layout == Layout::MlxU4 {
+    if matches!(layout, Layout::MlxU4 | Layout::NextMlxU4) {
         tensors = mlx_quantized(tensors);
     }
     if layout == Layout::NextFp8 {
-        tensors = block_fp8(tensors);
+        tensors = block_fp8(tensors, "model.layers.");
+    }
+    if layout == Layout::HfFp8 {
+        tensors = block_fp8(tensors, "model.language_model.layers.");
     }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
@@ -873,7 +958,9 @@ fn mlx_quantized(tensors: Vec<Held>) -> Vec<Held> {
             && shape.len() >= 2
             && !name.contains("norm")
             && !name.contains("conv1d")
-            && !name.starts_with("vision_tower.");
+            && !name.starts_with("vision_tower.")
+            // A draft head merged in, as its maker ships it: bf16.
+            && !name.starts_with("aux.");
         if !matrix {
             out.push((name, shape, dtype));
             continue;
@@ -904,15 +991,17 @@ fn mlx_quantized(tensors: Vec<Held>) -> Vec<Held> {
 /// and recurrence projection FP8 (e4m3 under a scalar `.weight_scale`, and
 /// `.input_scale`); the rest as they were.
 /// The release's block FP8, as Qwen's FP8 releases store it: each
-/// projection e4m3 beside an f32 `.weight_scale_inv` factor a 128-square
-/// block.
-fn block_fp8(tensors: Vec<Held>) -> Vec<Held> {
-    const FP8: [&str; 9] = [
+/// projection of the trunk (its tensors under `prefix`) e4m3 beside an f32
+/// `.weight_scale_inv` factor a 128-square block.
+fn block_fp8(tensors: Vec<Held>, prefix: &str) -> Vec<Held> {
+    const FP8: [&str; 11] = [
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
         "self_attn.v_proj.weight",
         "self_attn.o_proj.weight",
         "linear_attn.in_proj_qkvz.weight",
+        "linear_attn.in_proj_qkv.weight",
+        "linear_attn.in_proj_z.weight",
         "linear_attn.out_proj.weight",
         ".gate_proj.weight",
         ".up_proj.weight",
@@ -920,7 +1009,7 @@ fn block_fp8(tensors: Vec<Held>) -> Vec<Held> {
     ];
     let mut out = Vec::new();
     for (name, shape, dtype) in tensors {
-        if name.starts_with("model.layers.") && FP8.iter().any(|t| name.ends_with(t)) {
+        if name.starts_with(prefix) && FP8.iter().any(|t| name.ends_with(t)) {
             let blocks = vec![shape[0].div_ceil(128), shape[1].div_ceil(128)];
             out.push((format!("{name}_scale_inv"), blocks, "F32"));
             out.push((name, shape, "F8_E4M3"));
@@ -950,8 +1039,9 @@ fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
     let mut out = Vec::new();
     for (name, shape, dtype) in tensors {
         let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
-        let routed = name.contains(".mlp.experts.") || name.contains(".mlp.shared_expert.");
-        if (routed || name == "lm_head.weight") && NVFP4.iter().any(|t| name.ends_with(t)) {
+        // The trunk's MLPs, routed or dense, and the head.
+        let mlp = name.starts_with("model.language_model.layers.") && name.contains(".mlp.");
+        if (mlp || name == "lm_head.weight") && NVFP4.iter().any(|t| name.ends_with(t)) {
             let (rows, cols) = (shape[0], shape[1]);
             out.push((name, vec![rows, cols / 2], "U8"));
             out.push((

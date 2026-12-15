@@ -238,6 +238,29 @@ def test_forced_tool_call(http: Http):
     assert "<tool_call>" not in (choice["message"]["content"] or ""), choice
 
 
+def test_forced_tool_call_while_thinking(http: Http):
+    # The model reasons first; the call is held to its grammar once the
+    # thinking block closes, and comes back parsed, not as reasoning.
+    status, _, text = chat(
+        http,
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+        tools=[WEATHER_TOOL],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        max_tokens=2048,
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    assert status == 200, text
+    choice = json.loads(text)["choices"][0]
+    message = choice["message"]
+    assert message.get("reasoning_content"), choice
+    assert "<tool_call>" not in message["reasoning_content"], choice
+    assert choice["finish_reason"] == "tool_calls", choice
+    calls = message["tool_calls"]
+    assert calls and calls[0]["function"]["name"] == "get_weather", choice
+    assert "city" in json.loads(calls[0]["function"]["arguments"]), calls
+    assert "<tool_call>" not in (message["content"] or ""), choice
+
+
 def test_named_tool_call_streaming(http: Http):
     status, _, resp = chat(
         http,
@@ -262,6 +285,22 @@ def test_named_tool_call_streaming(http: Http):
     assert "city" in json.loads(calls[0]["function"]["arguments"]), calls
     finishes = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"]]
     assert finishes[-1] == "tool_calls", finishes
+
+
+def test_named_tool_is_called_once(http: Http):
+    # The question asks for three calls; a choice that names the tool makes one.
+    status, _, text = chat(
+        http,
+        messages=[{"role": "user", "content": "Get the weather in Tokyo, in Paris and in London."}],
+        tools=[WEATHER_TOOL],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        max_tokens=256,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert status == 200, text
+    choice = json.loads(text)["choices"][0]
+    assert len(choice["message"]["tool_calls"]) == 1, choice
+    assert choice["finish_reason"] == "tool_calls", choice
 
 
 def test_tool_result_round_trip(http: Http):
@@ -309,6 +348,63 @@ def test_json_schema(http: Http):
     content = json.loads(text)["choices"][0]["message"]["content"]
     parsed = json.loads(content)
     assert isinstance(parsed["city"], str) and isinstance(parsed["population"], int), parsed
+
+
+def test_json_schema_top_level_number(http: Http):
+    # Such a grammar could end after any digit and could go on as well: the
+    # answer ends where the model stops, not at the first digit.
+    for kind, number in (("integer", "48151623"), ("number", "2718.28")):
+        status, _, text = chat(
+            http,
+            messages=[{"role": "user", "content": f"Repeat this number exactly, and nothing else: {number}"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": kind}}},
+            max_tokens=32,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        assert status == 200, text
+        choice = json.loads(text)["choices"][0]
+        assert choice["message"]["content"] == number, choice
+        assert choice["finish_reason"] == "stop", choice
+
+
+def test_json_schema_while_thinking(http: Http):
+    # The model reasons first; the answer is held to the schema once the
+    # thinking block closes, and parses against it. The question names no
+    # format (asked for JSON, a small model reasons past any budget about how
+    # to write it), and it is sampled as the release recommends for thinking:
+    # greedy, a small model's reasoning loops. Even sampled, a seed now and
+    # then reasons past the budget, schema or none, so a few seeds are tried:
+    # every answer that ends parses, and one must end.
+    schema = {
+        "type": "object",
+        "properties": {"capital": {"type": "string"}},
+        "required": ["capital"],
+        "additionalProperties": False,
+    }
+    finished = []
+    for seed in (2, 1, 3):
+        status, _, text = chat(
+            http,
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "capital", "schema": schema}},
+            max_tokens=4096,
+            temperature=0.6,
+            top_p=0.95,
+            seed=seed,
+            chat_template_kwargs={"enable_thinking": True},
+        )
+        assert status == 200, text
+        choice = json.loads(text)["choices"][0]
+        message = choice["message"]
+        assert message.get("reasoning_content"), choice
+        if choice["finish_reason"] != "stop":
+            assert choice["finish_reason"] == "length" and not message["content"], choice
+            continue
+        value = json.loads(message["content"])
+        assert set(value) == {"capital"} and isinstance(value["capital"], str), value
+        finished.append(value)
+        break
+    assert finished, "every seed reasoned past the budget"
 
 
 def test_json_object(http: Http):
@@ -1265,9 +1361,13 @@ TESTS = [
     test_reasoning_content,
     test_stop_sequence,
     test_forced_tool_call,
+    test_forced_tool_call_while_thinking,
     test_named_tool_call_streaming,
+    test_named_tool_is_called_once,
     test_tool_result_round_trip,
     test_json_schema,
+    test_json_schema_top_level_number,
+    test_json_schema_while_thinking,
     test_json_object,
     test_structural_tag,
     test_bad_requests,

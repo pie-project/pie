@@ -1,8 +1,9 @@
 # Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
 
-load("./lib/qwen35.poem", "qwen35")
+load("./lib/qwen35.poem", "qwen35", "CHAT_INTERLEAVED")
 
 ORNITH = struct(
+    chat = CHAT_INTERLEAVED,
     layers = 60,
     vocab = 248320,
     hidden = 4096,

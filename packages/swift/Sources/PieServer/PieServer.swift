@@ -31,6 +31,10 @@ public final class PieServer: Sendable {
         public var maxConcurrentProcesses: Int? = 4
         /// Optional derived-cache directory override; nil uses the OS cache directory.
         public var cacheDirectory: URL? = nil
+        /// The model entry (`qwen35_d0p8b`) serving the artifact as stored,
+        /// where it was imported with `ztensor import --spec`; nil serves an
+        /// artifact by its stamp.
+        public var spec: String? = nil
 
         public init() {}
 
@@ -40,6 +44,7 @@ public final class PieServer: Sendable {
             case sandboxMemoryMB = "sandbox_memory_mb"
             case maxConcurrentProcesses = "max_concurrent_processes"
             case cacheDirectory = "cache_dir"
+            case spec
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -49,6 +54,7 @@ public final class PieServer: Sendable {
             try c.encode(sandboxMemoryMB, forKey: .sandboxMemoryMB)
             try c.encodeIfPresent(maxConcurrentProcesses, forKey: .maxConcurrentProcesses)
             try c.encodeIfPresent(cacheDirectory?.path(percentEncoded: false), forKey: .cacheDirectory)
+            try c.encodeIfPresent(spec, forKey: .spec)
         }
     }
 

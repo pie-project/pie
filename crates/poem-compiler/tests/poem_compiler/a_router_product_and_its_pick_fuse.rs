@@ -51,7 +51,7 @@ fn a_router_product_and_its_pick_fuse() {
     let mut widest = 0;
     for package in ["deepseek4", "qwen3_moe", "kimi_k3"] {
         let mut rows = 0;
-        for d in poem_compiler::catalog::deployments().filter(|d| d.package.name() == package) {
+        for d in poem_compiler::catalog::deployments().filter(|d| d.origin_name() == package) {
             let Ok(trace) = d.try_trace(Platform::Cuda) else {
                 continue;
             };

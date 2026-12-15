@@ -3120,7 +3120,7 @@ mod tests {
                 assert!(is_stated_eager_group([a, b], &grouped), "c{a}+c{b}");
             }
         }
-        let text = compiled("qwen35-d0.8b-bf16-kv-bf16");
+        let text = compiled("qwen35_d0p8b-bf16-kv-bf16");
         assert!(text.is_empty(), "a text model joins no classes: {text:?}");
         assert!(!is_stated_eager_group([0, 1], &text));
     }

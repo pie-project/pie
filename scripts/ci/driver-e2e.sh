@@ -21,6 +21,8 @@
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
 #   PIE_E2E_BOOT_SECS=900 ...               # wait longer for the server to come up (default 240)
 #   PIE_E2E_ARTIFACT=model.zt ...            # serve this artifact instead of Qwen3.5-0.8B
+#   PIE_E2E_SPEC=qwen35_d0p8b ...            # serve Qwen3.5-0.8B's checkpoint by this program
+#                                            # (`[model] spec`), not its imported artifact
 #   PIE_E2E_INSTALL="name=file.wasm ..." ... # also install programs (system) under names
 #   PIE_E2E_SUITE=0 ...                      # skip the compat API suite
 #   PIE_E2E_RELEASE=1 ...                    # the daemons built --release (for timing)
@@ -71,6 +73,7 @@ for pair in ${PIE_E2E_INSTALL:-}; do
     echo "== $wasm ($hash) installed as $name"
 done
 
+spec="${PIE_E2E_SPEC:-}"
 artifact="${PIE_E2E_ARTIFACT:-}"
 if [ -z "$artifact" ]; then
     snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
@@ -78,7 +81,17 @@ if [ -z "$artifact" ]; then
     if [ ! -f "$snap/config.json" ]; then
         uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
     fi
-    [ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
+    if [ -n "$spec" ]; then
+        # A program serves the checkpoint itself, as stored.
+        artifact="$snap"
+    else
+        [ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
+    fi
+fi
+model_spec=""
+if [ -n "$spec" ]; then
+    model_spec="spec = \"$spec\""
+    echo "== serving $artifact by the program $spec"
 fi
 
 cat > "$work/config.toml" <<TOML
@@ -87,6 +100,7 @@ listen = "127.0.0.1:$port"
 [model]
 name = "default"
 source = "$artifact"
+$model_spec
 [runtime]
 cache_dir = "$work/cache"
 inferlets_dir = "$work/inferlets"

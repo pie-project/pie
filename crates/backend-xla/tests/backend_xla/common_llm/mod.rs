@@ -273,18 +273,16 @@ impl Model {
     ) -> Model {
         // A deployment named: its model at its dtypes (gpt-oss's experts in
         // mxfp4 beside bf16 weights); a model named: every plane in bf16.
-        let (package, model_id, base) = match poem_compiler::catalog::deployment(name) {
-            Some(d) => (&d.package, d.model.id.as_str(), d.deploy.clone()),
+        let (model_id, base) = match poem_compiler::catalog::deployment(name) {
+            Some(d) => (d.model.id.as_str(), d.deploy.clone()),
             None => (
-                poem_compiler::catalog::package_of(name).expect("the model is listed"),
                 name,
                 poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
             ),
         };
         let deploy = poem::star::Deploy { layers, ..base };
-        let trace = package
-            .trace(model_id, &deploy, name, Platform::Xla)
-            .unwrap_or_else(|why| panic!("`{name}` traces: {why:#}"));
+        let trace = poem_compiler::catalog::traced(model_id, &deploy, name, Platform::Xla)
+            .unwrap_or_else(|why| panic!("`{name}` traces: {}", why.0));
         sweep_fixtures();
         let dir = std::env::temp_dir().join(format!(
             "pie-xla-llm-{name}-{}-{}",

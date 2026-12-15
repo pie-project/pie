@@ -1,5 +1,11 @@
 use poem::{Def, Dim, Linear, Operation, Platform, Trace, Ty, ValueId};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 fn width(trace: &Trace, v: ValueId) -> Option<u64> {
     match &trace.values[v.0 as usize].ty {
         Ty::Tensor { shape, .. } => match shape.last() {
@@ -19,14 +25,18 @@ fn declared(trace: &Trace, v: ValueId) -> Option<Vec<u64>> {
 
 #[test]
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads() {
-    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::sample());
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
+        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 /// [`a_routed_bank_is_the_rectangle_the_grouped_leg_reads`] over every row and split the catalog builds, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_every_row() {
-    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::every());
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
+        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(

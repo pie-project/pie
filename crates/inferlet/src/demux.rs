@@ -43,6 +43,11 @@ pub struct Protocol {
     /// The text that opens and closes one call.
     pub call_open: String,
     pub call_close: String,
+    /// A call's body is JSON: its close is the first one outside a JSON
+    /// string, so an argument that spells it does not cut the call short
+    /// (Hermes calls). An XML call's values are bare text, where a quote
+    /// opens no string.
+    pub quoted: bool,
     /// A call's name and arguments from the text between its open and close.
     pub parse: fn(&str) -> Option<(String, String)>,
     /// Content held back where tools can be called, so a call's opening
@@ -147,6 +152,7 @@ struct Calls {
     decoder: Text,
     open: String,
     close: String,
+    quoted: bool,
     parse: fn(&str) -> Option<(String, String)>,
     accumulated: String,
     inside: bool,
@@ -160,7 +166,12 @@ impl Calls {
         self.accumulated.push_str(&text);
         loop {
             if self.inside {
-                let Some(at) = self.accumulated.find(&self.close) else {
+                let close = if self.quoted {
+                    outside_string(&self.accumulated, &self.close)
+                } else {
+                    self.accumulated.find(&self.close)
+                };
+                let Some(at) = close else {
                     break;
                 };
                 let call = self.accumulated[..at].to_string();
@@ -180,6 +191,24 @@ impl Calls {
         }
         self.pending.pop_front().flatten()
     }
+}
+
+/// The first `closer` in `text` that is not inside a JSON string.
+fn outside_string(text: &str, closer: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let closer = closer.as_bytes();
+    let mut at = 0;
+    let mut in_string = false;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if in_string => at += 1,
+            b'"' => in_string = !in_string,
+            _ if !in_string && bytes[at..].starts_with(closer) => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 pub struct Demux {
@@ -228,6 +257,7 @@ impl Demux {
                 decoder: text(),
                 open: protocol.call_open,
                 close: protocol.call_close,
+                quoted: protocol.quoted,
                 parse: protocol.parse,
                 accumulated: String::new(),
                 inside: false,
@@ -362,6 +392,7 @@ mod tests {
             7 => "</call>",
             8 => " <ca",
             9 => "\n",
+            10 => " g(\"a </call> b\") ",
             _ => "",
         };
         text.as_bytes().to_vec()
@@ -380,6 +411,7 @@ mod tests {
             starts_inside: inside,
             call_open: "<call>".into(),
             call_close: "</call>".into(),
+            quoted: false,
             parse,
             hold: vec!["<call>".into()],
         }
@@ -410,6 +442,33 @@ mod tests {
             ]
         );
         assert_eq!(d.reasoning_text, "hello");
+    }
+
+    #[test]
+    fn a_quoted_call_closes_past_a_closer_inside_its_strings() {
+        let call = |quoted| {
+            let mut d = Demux::new(
+                || Text::new(bytes),
+                Protocol {
+                    quoted,
+                    ..protocol(vec![1], false)
+                },
+                true,
+            );
+            run(&mut d, &[5, 10, 7])
+                .into_iter()
+                .filter(|e| matches!(e, Event::ToolCall { .. }))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            call(true),
+            vec![Event::ToolCall {
+                name: "g".into(),
+                arguments: "\"a </call> b\"".into()
+            }]
+        );
+        // Unquoted, the call ends at the closer its argument spells.
+        assert_ne!(call(false), call(true));
     }
 
     #[test]

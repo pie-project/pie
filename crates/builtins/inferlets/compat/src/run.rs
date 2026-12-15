@@ -2,18 +2,19 @@
 //! classified event stream — with stop tokens, stop sequences and the
 //! token budget applied.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use inferlet::chat;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::pie::inferlet::tools;
 
 use crate::demux::{Demux, Event};
-use crate::generate::{Guide, Logprob, generate};
+use crate::generate::{Guide, Logprob, Whole, generate};
 use crate::holdback::HoldBack;
 use crate::prompt;
-use crate::request::{Request, ResponseFormat, ToolCall};
+use crate::request::{Request, ResponseFormat, ToolCall, ToolChoice};
 use crate::trigger::{self, Triggered};
 
 /// Why generation ended.
@@ -70,6 +71,38 @@ fn pair_prompt(tokens: &[u32], scored: &[Logprob]) -> Vec<(u32, Option<Logprob>)
         .collect()
 }
 
+/// A guide that holds only once the thinking block closes: free while the
+/// demux reads reasoning (`reasoning`, which it sets as it reads each
+/// token), then `then` from the token after the block's close on.
+struct Held {
+    reasoning: Rc<Cell<bool>>,
+    then: Box<dyn Guide>,
+}
+
+impl Guide for Held {
+    fn mask(&mut self) -> Vec<u32> {
+        if self.reasoning.get() {
+            Vec::new()
+        } else {
+            self.then.mask()
+        }
+    }
+
+    // The guide is advanced ahead of the demux: the token that closes the
+    // block is accepted while it still reads as reasoning, and passes.
+    fn accept(&mut self, token: u32) -> Result<(), String> {
+        if self.reasoning.get() {
+            Ok(())
+        } else {
+            self.then.accept(token)
+        }
+    }
+
+    fn is_terminated(&self) -> bool {
+        !self.reasoning.get() && self.then.is_terminated()
+    }
+}
+
 /// The constraint a request puts on the output, as a live guide.
 fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
     let forced = req.forces_tool_call();
@@ -87,7 +120,16 @@ fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
         // A model with no tool-call syntax cannot be held to one.
         let grammar = tools::format(&callable)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        return Ok(Some(Box::new(Matcher::new(&grammar))));
+        // A tool named is called once, so the answer ends as soon as the
+        // grammar could; `required` may call several times, to a stop.
+        let stops = match req.tool_choice {
+            ToolChoice::Named(_) => Vec::new(),
+            _ => chat::stop_tokens(),
+        };
+        return Ok(Some(Box::new(Whole::new(
+            Matcher::new(&grammar, &chat::stop_tokens()),
+            stops,
+        ))));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -100,7 +142,10 @@ fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Box::new(Matcher::new(&grammar))))
+    Ok(Some(Box::new(Whole::new(
+        Matcher::new(&grammar, &chat::stop_tokens()),
+        chat::stop_tokens(),
+    ))))
 }
 
 /// Content on its way to the sink passes the stop-sequence filter; what the
@@ -189,6 +234,25 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }
+    // A grammar that holds from the first token (a forced call, a JSON
+    // response_format) under a cue that opened a thinking block: the model
+    // reasons first, and the answer is held to the grammar once the block
+    // closes (as vLLM holds a guided answer past the reasoning). A
+    // structural tag waits for its own triggers.
+    let reasoning = Rc::new(Cell::new(demux.in_reasoning()));
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    if whole && reasoning.get() {
+        guide = guide.map(|then| {
+            Box::new(Held {
+                reasoning: reasoning.clone(),
+                then,
+            }) as Box<dyn Guide>
+        });
+    }
     let mut out = Output::new(req);
     let mut error: Option<String> = None;
     let ids = req.return_token_ids;
@@ -254,7 +318,9 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
             out.stop_token = Some(token);
             return ControlFlow::Break(());
         }
-        let flow = match demux.feed(token) {
+        let fed = demux.feed(token);
+        reasoning.set(demux.in_reasoning());
+        let flow = match fed {
             Ok(events) => out.deliver(events, &mut *sink.borrow_mut()),
             Err(e) => {
                 error = Some(e);

@@ -10,6 +10,12 @@ export interface MergedGrid {
   w: number,
 }
 
+/**
+* A host-side handle to a preprocessed audio clip. `from-bytes` decodes the
+* container, resamples, and computes the model's log-mel features; the
+* engine's audio encoder + projector turn them into soft-token KV. Like
+* `image`, an encoded clip becomes ordinary context KV.
+*/
 export class Audio {
   /**
    * This type does not have a public constructor.
@@ -20,6 +26,8 @@ export class Audio {
   * the model's rate, and computes its log-mel features
   * (Gemma4AudioFeatureExtractor). Errors if the model has no audio
   * front-end or the bytes don't decode.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromBytes(bytes: Uint8Array): Audio;
   /**
@@ -55,6 +63,12 @@ export class Audio {
   suffixTokens(): Uint32Array;
 }
 
+/**
+* A host-side handle to a cut still image (also used for one decoded
+* video frame). `from-bytes` decodes, frames and cuts it as the bound
+* model's package states, so the layout queries below are answerable
+* synchronously, before the span is ever fed to a forward pass.
+*/
 export class Image {
   /**
    * This type does not have a public constructor.
@@ -64,12 +78,16 @@ export class Image {
   * Encoded still image (PNG / JPEG / …). The host decodes it, frames
   * it by the package's `frame` and cuts it into patch rows. Errors if
   * the model reads no stills or the bytes don't decode.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromBytes(bytes: Uint8Array): Image;
   /**
   * A one-frame `frames` as `from-bytes` reads an encoded still: pixels
   * a process made, or a client uploaded, go on to a model with no
   * codec between. Errors on more than one frame.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromFrames(f: Frames): Image;
   /**
@@ -127,6 +145,12 @@ export class Image {
   suffixTokens(): Uint32Array;
 }
 
+/**
+* A host-side handle to a decoded + sampled video clip. The host demuxes an
+* animated container (e.g. GIF), uniformly samples up to `max-frames`
+* frames, and sizes each frame at the model's per-frame soft-token budget.
+* Each frame is an ordinary `image` span; the inferlet library splices them in order.
+*/
 export class Video {
   /**
    * This type does not have a public constructor.
@@ -137,6 +161,8 @@ export class Video {
   * uniformly samples `<= max-frames`, and preprocesses each per the bound
   * model. Errors if the model has no vision front-end or the bytes don't
   * decode as an animation.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromBytes(bytes: Uint8Array, maxFrames: number): Video;
   /**
@@ -145,6 +171,8 @@ export class Video {
   frameCount(): number;
   /**
   * The `index`-th sampled frame as an owned `image` span.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   frame(index: number): Image;
   /**

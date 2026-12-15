@@ -1102,7 +1102,7 @@ _case("short_conv_coeff", lambda p: p.export("out", ops.ssm.short_conv(p.rows("x
 fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
     let deployment_ids: [&str; 10] = [
         "qwen3-0.6b-bf16-kv-bf16",
-        "qwen35-d0.8b-bf16-kv-bf16",
+        "qwen35_d0p8b-bf16-kv-bf16",
         "gemma4-e2b-bf16-kv-bf16",
         "gptoss-20b-u4g64-mxfp4-kv-bf16",
         "dsv41-flash-mini-bf16-mxfp4-kv-bf16",

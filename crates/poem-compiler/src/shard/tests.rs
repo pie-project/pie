@@ -49,7 +49,7 @@ fn score_reductions(trace: &poem_ir::Trace) -> usize {
 /// added.
 #[test]
 fn a_split_row_reduces_each_projection_once() {
-    let deployment = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let trace = deployment.trace(Platform::Cuda);
     let count = |op: &str| {
@@ -70,7 +70,7 @@ fn a_split_row_reduces_each_projection_once() {
         1,
         "the tied head's logits, once"
     );
-    let whole = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16")
+    let whole = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16")
         .expect("the one-rank row")
         .trace(Platform::Cuda);
     assert_eq!(trace.nodes.len(), whole.nodes.len() + 48 + 1 + 1 + 1);
@@ -226,7 +226,7 @@ fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
 /// split names.
 #[test]
 fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
-    let trace = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16-tp4")
+    let trace = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16-tp4")
         .expect("the catalog ships the row")
         .trace(Platform::Cuda);
     let mut splits = 0;
@@ -488,17 +488,9 @@ fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
 /// after, and holds the reduced projections' outputs as partial sums.
 #[test]
 fn the_distribution_names_the_collectives_the_rewrite_lands() {
-    let deployment = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
-    let mut trace = deployment
-        .package
-        .trace(
-            &deployment.model.id,
-            &deployment.deploy,
-            &deployment.name,
-            Platform::Cuda,
-        )
-        .expect("traces");
+    let mut trace = deployment.recorded(Platform::Cuda).expect("traces");
     let shape = crate::pack::shape(&trace);
     super::infer::resolve(&mut trace, 2);
     let trace = crate::pack::pack_as(trace, &shape);
@@ -638,7 +630,8 @@ fn deepseek_v4_cut_by_its_experts_reduces_each_moe_once() {
     let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
     for platform in [Platform::Metal, Platform::Cuda] {
         let whole = dep
-            .package
+            .package()
+            .unwrap()
             .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
             .expect("traces");
         let project = |mesh: MeshPlan| {
@@ -783,7 +776,8 @@ fn a_dspark_head_is_cut_by_its_vocabulary() {
     const ROW: &str = "dsv41-flash-mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
     let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
     let whole = dep
-        .package
+        .package()
+        .unwrap()
         .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
         .expect("traces");
     let split = project_all_stages(

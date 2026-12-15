@@ -279,6 +279,14 @@ impl DeferredLeaf {
                 );
             }
             stated.act = Some(act);
+        } else if stated.act.is_none()
+            && let Some(act) = self
+                .group
+                .as_ref()
+                .and_then(|g| crate::star::layout::FACT_ACT.with(|a| a.borrow().get(g).copied()))
+        {
+            stated.act = Some(act);
+            crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().insert(name.clone()));
         }
         let shape = self.kind.shape();
         if let Some(values) = &self.values {

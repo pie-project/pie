@@ -47,6 +47,14 @@ export type ImageFormat = "png" | "jpeg" | "webp" | "raw-rgb8" | "y4m" | "mp4-h2
  */
 export type AudioFormat = "wav" | "raw-f32";
 
+/**
+* A host-side handle to decoded pixels: `count` frames of `width` x
+* `height` interleaved RGB8, in presentation order.
+* 
+* Self-describing: the guest never hardcodes a model's
+* latent geometry or frame rate, it asks. A still image is a handle with
+* `count() == 1`; `fps()` is then meaningless and reads 0.
+*/
 export class Frames {
   /**
    * This type does not have a public constructor.
@@ -60,6 +68,8 @@ export class Frames {
   * This is the constructor that lets a test, or a guest holding pixels
   * it made itself, reach the encoders before a VAE decode pass
   * exists to produce a handle the other way.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromRgb8(bytes: Blob, width: number, height: number, count: number, fps: number): Frames;
   /**
@@ -81,6 +91,8 @@ export class Frames {
   * fire. It blocks on an empty cell under the same discipline as
   * `channel.take-blocking` — the guest's task waits for the fire that
   * fills it, and a poisoned channel surfaces that fire's failure.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromChannel(ch: Channel, width: number, height: number, count: number, fps: number): Frames;
   /**
@@ -98,11 +110,15 @@ export class Frames {
   * 
   * Errors, by name and with the byte count, when the bytes decode to
   * nothing. A picture that did not decode is not a black picture.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static decode(bytes: Blob): Frames;
   /**
   * Join `parts`, in order, into one handle host-side; parts must share
   * width, height and fps, and an empty list is refused.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static concat(parts: Array<Frames>): Frames;
   /**
@@ -122,6 +138,8 @@ export class Frames {
   * channel a pass binds as an INPUT, seeded exactly once, and not
   * one an epilogue writes. A channel whose declared shape is not
   * this many f32 is refused by name with both figures.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   toChannel(ch: Channel): void;
   /**
@@ -148,10 +166,18 @@ export class Frames {
   * 
   * Errors: a still format against a multi-frame handle, `mp4-h264`
   * without an NVIDIA encoder, or an encoder failure — each by name.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   encode(format: ImageFormat): Blob;
 }
 
+/**
+* A host-side handle to decoded audio: interleaved f32 samples in
+* [-1, 1] at `rate` Hz. The audio half of the same statute — the samples
+* stay host-side and `session.send-pcm` streams the encoded file out
+* without them entering linear memory.
+*/
 export class Pcm {
   /**
    * This type does not have a public constructor.
@@ -160,6 +186,8 @@ export class Pcm {
   /**
   * Build a handle from interleaved f32 samples. `channels` must divide
   * the sample count.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromF32(samples: Float32Array, rate: number, channels: number): Pcm;
   /**

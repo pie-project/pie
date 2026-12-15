@@ -893,8 +893,7 @@ mod tests {
     use crate::kernels_cerebras::compile::stream::build::Program;
 
     fn decode_units(model: &str) -> Program {
-        let t = poem_compiler::catalog::repository()
-            .parse(model)
+        let t = poem_compiler::catalog::parse(model)
             .unwrap_or_else(|| panic!("{model}"))
             .trace(poem_ir::Platform::Cerebras);
         let classes = poem_compiler::spatial::layer::stream::decode_classes(&t, 1);

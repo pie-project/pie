@@ -39,6 +39,9 @@ pub struct ImportOptions {
     pub source: String,
     pub aux: Option<String>,
     pub deployment: Option<String>,
+    /// A program imported to a target (`--spec`), in place of a deployment
+    /// named.
+    pub spec: Option<SpecTarget>,
     pub out: Option<PathBuf>,
     pub dry_run: bool,
     pub force: bool,
@@ -105,7 +108,53 @@ fn should_consume_source(args: &ImportOptions) -> bool {
     !args.keep_source && !args.delete_source && args.consume_source
 }
 
-pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
+/// A program, by its entry, imported to the target its flags state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecTarget {
+    pub entry: String,
+    pub weights: String,
+    pub kv: Option<String>,
+    pub parts: Vec<String>,
+    pub drafter: Option<String>,
+}
+
+/// The program `spec` names imported to its target (`Deployment::of_target`),
+/// served by this process so the import finds it by its name: that name.
+fn serve_spec(spec: &SpecTarget) -> Result<String> {
+    let entry = &spec.entry;
+    let weights = poem::star::precision_of(&spec.weights)
+        .ok_or_else(|| anyhow!("--weights {}: no precision is so spelled", spec.weights))?;
+    let kv = match &spec.kv {
+        Some(kv) => {
+            poem::star::dtype_of(kv).ok_or_else(|| anyhow!("--kv {kv}: no dtype is so spelled"))?
+        }
+        None => poem::Dtype::Bf16,
+    };
+    let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("--spec {}", why.0))?;
+    let deploy = poem::star::Deploy {
+        weights: vec![weights],
+        parts: spec.parts.clone(),
+        drafter: spec.drafter.clone(),
+        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, kv)
+    };
+    let deployment = runtime::catalog::Deployment::of_target(program, deploy)
+        .map_err(|why| anyhow!("--spec {entry}: {}", why.0))?;
+    let name = deployment.name.clone();
+    runtime::catalog::serve(deployment);
+    Ok(name)
+}
+
+pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
+    // The entry as `--spec` names it (a stem or a path), what the import's
+    // own check serves the artifact by again.
+    let mut spec_entry = None;
+    if let Some(spec) = args.spec.take() {
+        if args.deployment.is_some() {
+            bail!("--spec and --deployment each name what to import to: give one");
+        }
+        args.deployment = Some(serve_spec(&spec)?);
+        spec_entry = Some(spec.entry);
+    }
     if let Some(name) = args.deployment.as_deref() {
         runtime::engine::load::deployment(name)
             .map_err(|why| anyhow!("--deployment {name}: {why:#}"))?;
@@ -492,6 +541,9 @@ pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> 
             )
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     }
+    for (name, plane_of) in planes_of(&trace) {
+        writer.plane_of(name, plane_of);
+    }
     if consume {
         eprintln!(
             "import: consuming the source as it is read; the source files will not survive this run"
@@ -527,7 +579,12 @@ pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> 
             return Err(err);
         }
     };
-    if let Err(why) = runtime::engine::load::verify_artifact(&staging_out, platform) {
+    let verified = if let Some(entry) = spec_entry.as_deref() {
+        round_trips(deployment, entry, &staging_out, platform)
+    } else {
+        runtime::engine::load::verify_artifact(&staging_out, platform).map(drop)
+    };
+    if let Err(why) = verified {
         let removed = std::fs::remove_file(&staging_out).is_ok();
         bail!(
             "{}: this import wrote an artifact no boot on this box can load ({why:#}).{}",
@@ -792,6 +849,9 @@ fn overlay_onto_artifact(
                     group.tiled,
                 )
                 .map_err(|err| anyhow!("cannot append to the artifact: {err}"))?;
+        }
+        for (name, plane_of) in planes_of(&trace) {
+            writer.plane_of(name, plane_of);
         }
         let written = write_artifact(
             &mut writer,
@@ -1365,10 +1425,67 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The stamp an artifact of `deployment` is written with.
 fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoint::serving::Stamp> {
     let row = runtime::engine::load::deployment(deployment)?;
+    // A program's target is served as stored, by the entry the boot names:
+    // its stamp names that entry, a hint a mismatched spec is refused by,
+    // and no deployment.
+    if let Some(served) = row.program() {
+        return Ok(checkpoint::serving::Stamp::of(&backend_word(platform), "")
+            .with_package(served.program.entry(), ""));
+    }
     Ok(
         checkpoint::serving::Stamp::of(&backend_word(platform), deployment)
-            .with_package(row.package.name(), &row.package.digest()),
+            .with_package(row.origin_name(), &row.digest()),
     )
+}
+
+/// Whether the artifact at `artifact`, a program's target imported to
+/// `deployment`, serves as that target: the program `entry` names (as
+/// `--spec` names it) serving it as stored (`Deployment::of_artifact`)
+/// lands its planes as the target does.
+fn round_trips(deployment: &str, entry: &str, artifact: &Path, platform: Platform) -> Result<()> {
+    let target = runtime::engine::load::deployment(deployment)?;
+    let src = checkpoint::file::snapshot::open(artifact)
+        .map_err(|e| anyhow!("open {artifact:?}: {e}"))?;
+    let wanted = target
+        .try_trace(platform)
+        .map_err(|why| anyhow!("`{deployment}` does not build on {platform:?}: {}", why.0))?;
+    let wanted = poem::import::own_contract(&src, &wanted.params, target.deploy.tp, platform)
+        .map_err(|why| anyhow!("it does not hold every plane of `{deployment}`: {why}"))?;
+    let formats = poem_compiler::catalog::artifact_formats(&src)
+        .map_err(|why| anyhow!("{why}"))?
+        .ok_or_else(|| anyhow!("it states no plane's format"))?;
+    if target.program().is_none() {
+        bail!("`{deployment}` is no program's target");
+    }
+    let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("{}", why.0))?;
+    let stored = runtime::catalog::Deployment::of_artifact(
+        program,
+        &target.name,
+        &src,
+        &formats,
+        target.deploy.drafter.as_deref(),
+        Some(target.deploy.kv),
+        target.deploy.tp,
+        target.deploy.ep,
+        platform,
+    )
+    .map_err(|why| anyhow!("its entry does not serve it as stored: {}", why.0))?;
+    let got = stored
+        .contract(&src, platform)
+        .map_err(|why| anyhow!("served as stored, it does not land: {why}"))?;
+    if got != wanted {
+        bail!(
+            "served as stored, it lands otherwise than `{deployment}` does (its parts {:?}, \
+             drafter {:?}, weights {:?}; the target's {:?}, {:?}, {:?})",
+            stored.deploy.parts,
+            stored.deploy.drafter,
+            stored.deploy.weights,
+            target.deploy.parts,
+            target.deploy.drafter,
+            target.deploy.weights
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn default_out_path(name: &str) -> PathBuf {
@@ -1488,8 +1605,14 @@ fn pinned_sibling(
                 pinned: pins.clone(),
             };
             contract.verify(&tokenizer).ok()?;
-            if other.model.template.reasoning_effort
-                && !first.model.template.reasoning_effort
+            let effort = |d: &runtime::catalog::Deployment| {
+                d.model
+                    .template
+                    .as_ref()
+                    .is_some_and(|t| t.reasoning_effort)
+            };
+            if effort(&other)
+                && !effort(&first)
                 && shipped
                     .as_deref()
                     .is_some_and(|t| !t.contains("reasoning_effort"))
@@ -1821,6 +1944,12 @@ fn staleness(
         Ok(None) => return Some("it carries no serving stamp".to_string()),
         Err(err) => return Some(format!("its serving stamp does not read back: {err}")),
     };
+    if stamp.deployment.is_empty() {
+        return Some(format!(
+            "it was imported to a target of the entry `{}`, which its stamp does not record",
+            stamp.package
+        ));
+    }
     if let Some(asked) = asked.filter(|asked| *asked != stamp.deployment) {
         return Some(format!(
             "it serves `{}` and `--deployment {asked}` was asked for",
@@ -1874,6 +2003,36 @@ struct Group {
     object: String,
     planes: Vec<String>,
     tiled: bool,
+}
+
+/// What each plane the trace reads stands for in its weight: the param's
+/// format by its dtype's spelling, and the plane's role in it. A companion
+/// plane a trace also reads as a param of its own keeps its role.
+fn planes_of(
+    trace: &runtime::engine::load::Trace,
+) -> BTreeMap<String, ztensor::format::plane_of::PlaneOf> {
+    use ztensor::format::plane_of::{PlaneOf, Role};
+    let mut planes = BTreeMap::new();
+    let of = |param: &poem::Param, role| PlaneOf {
+        format: param.dtype.spelling().to_string(),
+        role,
+    };
+    for param in &trace.params {
+        for (name, role) in [
+            (poem::scales_name(&param.name), Role::Scales),
+            (poem::biases_name(&param.name), Role::Biases),
+            (poem::global_scales_name(&param.name), Role::GlobalScales),
+            (poem::input_scales_name(&param.name), Role::InputScales),
+        ] {
+            planes.insert(name, of(param, role));
+        }
+    }
+    for param in &trace.params {
+        planes
+            .entry(param.name.clone())
+            .or_insert_with(|| of(param, Role::Codes));
+    }
+    planes
 }
 
 fn groups_of(plan: &LoadPlan, trace: &runtime::engine::load::Trace) -> Result<Vec<Group>> {
@@ -2700,5 +2859,99 @@ mod tests {
             !artifact.exists(),
             "the refusal has to come before the write, not after it"
         );
+    }
+
+    /// A program imported to a target (`--spec`) writes an artifact its
+    /// entry serves as stored: each object states its format, the stamp
+    /// names the entry alone, and the import's own check is that round trip.
+    #[test]
+    fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
+        let home = tempfile::tempdir().expect("home");
+        let lib = home.path().join("lib");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::write(
+            lib.join("checkpoints.poem"),
+            include_str!("../../../models/lib/checkpoints.poem"),
+        )
+        .expect("checkpoints.poem");
+        std::fs::write(
+            lib.join("codec.poem"),
+            include_str!("../../../models/lib/codec.poem"),
+        )
+        .expect("codec.poem");
+        let entry = home.path().join("tiny_lm.poem");
+        std::fs::write(
+            &entry,
+            r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
+
+MODEL = model(
+    struct(embed = embed(64, 16), head = linear(16, 64), layers = [1, 2, 3]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+        let snapshot = home.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).expect("snapshot");
+        let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,16],"data_offsets":[0,2048]},"head.weight":{"dtype":"BF16","shape":[64,16],"data_offsets":[2048,4096]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend(std::iter::repeat_n(0u8, 4096));
+        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+
+        let artifact = home.path().join("tiny.zt");
+        run(
+            ImportOptions {
+                source: snapshot.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    entry: entry.to_string_lossy().into_owned(),
+                    weights: "bf16".to_string(),
+                    kv: None,
+                    parts: Vec::new(),
+                    drafter: None,
+                }),
+                out: Some(artifact.clone()),
+                platform: PlatformChoice::Explicit(Platform::Cuda),
+                ..ImportOptions::default()
+            },
+            &mut NoopObserver,
+        )
+        .unwrap_or_else(|why| panic!("{why:#}"));
+
+        let stamp = checkpoint::file::serve::stamp_of(&artifact)
+            .expect("stamp")
+            .expect("a stamp");
+        assert_eq!(stamp.package, "tiny_lm.poem");
+        assert_eq!(stamp.deployment, "");
+        assert_eq!(stamp.package_digest, "");
+        let src = checkpoint::file::snapshot::open(&artifact).expect("open");
+        let formats = poem_compiler::catalog::artifact_formats(&src)
+            .expect("formats")
+            .expect("stated");
+        assert_eq!(
+            formats.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["embed", "head"]
+        );
+        let served = runtime::catalog::serve_program(
+            &entry.to_string_lossy(),
+            &artifact,
+            None,
+            Some(Platform::Cuda),
+        )
+        .unwrap_or_else(|why| panic!("{}", why.0));
+        assert_eq!(
+            served.deploy.weights,
+            vec![poem::Precision::from(poem::Dtype::Bf16)]
+        );
+        runtime::catalog::clear_program();
     }
 }

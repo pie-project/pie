@@ -143,7 +143,7 @@ fn ready_gdn() -> Option<Shell> {
         return None;
     }
     let fixture: &'static _ = Box::leak(Box::new(
-        super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen35-tiny", None),
+        super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen35_tiny", None),
     ));
     let shell = load(fixture.trace.clone(), &fixture.contract, &fixture.container);
     Some(serving(shell, fixture.trace.clone()))

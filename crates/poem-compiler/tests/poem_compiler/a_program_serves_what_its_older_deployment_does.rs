@@ -248,14 +248,16 @@ fn qwen35_0p8b_drafts_as_its_older_deployments_do_by_itself_by_mtp_and_by_eagle(
         "qwen35_d0p8b.poem",
     )
     .unwrap();
-    assert_eq!(program.exclusive(), [vec!["self", "mtp", "eagle"]]);
+    assert_eq!(program.exclusive(), [vec!["mtp", "eagle", "self"]]);
     let held = program.live_parts(&src).unwrap();
     assert_eq!(
         held.into_iter().collect::<Vec<_>>(),
         ["mtp", "self", "vision"]
     );
-    // A deployment naming no drafter drafts by itself; one naming MTP, by it.
+    // A checkpoint shipping MTP's head drafts by it; one asked to, by itself.
     let served = program.serving_parts(&src, None, None).unwrap();
+    assert_eq!(served.into_iter().collect::<Vec<_>>(), ["mtp", "vision"]);
+    let served = program.serving_parts(&src, None, Some("self")).unwrap();
     assert_eq!(served.into_iter().collect::<Vec<_>>(), ["self", "vision"]);
     let served = program.serving_parts(&src, None, Some("mtp")).unwrap();
     assert_eq!(served.into_iter().collect::<Vec<_>>(), ["mtp", "vision"]);

@@ -41,7 +41,7 @@ describe('grammar', () => {
   it('walks and terminates', () => {
     const g = grammar.Grammar.fromJsonSchema('{"type":"object"}');
     expect(g.toString()).toBe('{"type":"object"}');
-    const m = new grammar.Matcher(g);
+    const m = new grammar.Matcher(g, [7, 9]);
     expect(Array.from(m.mask())).toEqual([0b101]);
     m.acceptTokens([1, 2]);
     expect(m.isTerminated()).toBe(false);
@@ -53,9 +53,16 @@ describe('grammar', () => {
     expect(m.rollbackCapacity()).toBe(1);
   });
 
+  it('hands the host its stop tokens, and wants them stated', () => {
+    const made = new grammar.Matcher(grammar.Grammar.json(), [7, 9]) as unknown as { inner: { stopTokens: Uint32Array } };
+    expect(Array.from(made.inner.stopTokens)).toEqual([7, 9]);
+    // @ts-expect-error a script may leave them out
+    expect(() => new grammar.Matcher(grammar.Grammar.json())).toThrow(/stop tokens/);
+  });
+
   it('surfaces host refusals as GrammarError', () => {
     expect(() => grammar.Grammar.fromJsonSchema('bad')).toThrow(grammar.GrammarError);
-    const m = new grammar.Matcher(grammar.Grammar.json());
+    const m = new grammar.Matcher(grammar.Grammar.json(), []);
     expect(() => m.acceptTokens([999])).toThrow(/999/);
   });
 });
