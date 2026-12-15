@@ -408,11 +408,48 @@ impl Shell {
     }
 }
 
-/// The spatial block (`[1, h, w]`) every grid rule of `trace` admits: over
-/// each rule's chain back to the fire's grid, the product of each spatial
-/// axis's stride or factor where a rule divides that axis's rows; the most
-/// any chain needs.
+/// The spatial block (`[1, h, w]`) every grid rule of `trace` admits
+/// ([`grid_block`]) and every window tiling holds: a tiling that would pad a
+/// clip of that block past its share (the rows its planes are carved at) has
+/// the block hold whole windows of it, so that it pads nothing.
 pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
+    use poem_ir::{Conv, Operation};
+
+    let lcm = |a: u32, b: u32| {
+        let (mut x, mut y) = (a, b);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        (a / x.max(1)).saturating_mul(b)
+    };
+    let mut block = grid_block(trace);
+    for node in &trace.nodes {
+        let Operation::Conv(
+            Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+        ) = &node.op
+        else {
+            continue;
+        };
+        let [h, w] = grid_factors(trace, *grid).map(|factor| factor.max(1));
+        let plane = [block[1] / h, block[2] / w];
+        // (a block grown after this still holds it: a whole multiple of a
+        // plane pads to no larger a share)
+        if !tiling.admits([1, plane[0], plane[1]]) {
+            let [wh, ww] = tiling.window(plane);
+            block = [
+                1,
+                lcm(block[1], h.saturating_mul(wh)),
+                lcm(block[2], w.saturating_mul(ww)),
+            ];
+        }
+    }
+    block
+}
+
+/// The factors of the grid rules between the fire's grid and the grid `at`:
+/// the product of each spatial axis's stride or factor where a rule divides
+/// that axis's rows.
+fn grid_factors(trace: &poem_ir::Trace, mut at: poem_ir::ValueId) -> [u32; 2] {
     use poem_ir::{Conv, Def, GridRule, Operation, RuntimeInput};
 
     let factor = |rule: GridRule| -> [u32; 2] {
@@ -441,30 +478,34 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
             _ => None,
         })
     };
+    let mut chain = [1u32, 1];
+    // (a chain is no longer than the values it runs over)
+    for _ in 0..trace.values.len() {
+        let def = &trace.values[at.0 as usize].def;
+        if matches!(def, Def::Input(RuntimeInput::Grid)) {
+            break;
+        }
+        let Some((from, rule)) = made_by(at) else {
+            break;
+        };
+        let f = factor(rule);
+        chain = [chain[0].saturating_mul(f[0]), chain[1].saturating_mul(f[1])];
+        at = from;
+    }
+    chain
+}
+
+/// The spatial block (`[1, h, w]`) every grid rule of `trace` admits: the
+/// most any rule's factors back to the fire's grid ([`grid_factors`]) need.
+fn grid_block(trace: &poem_ir::Trace) -> [u32; 3] {
+    use poem_ir::{Conv, Operation};
+
     let mut block = [1u32, 1, 1];
     for node in &trace.nodes {
-        let Operation::Conv(Conv::Grid { y, .. }) = &node.op else {
-            continue;
-        };
-        let mut chain = [1u32, 1];
-        let mut at = *y;
-        let mut steps = 0;
-        while !matches!(
-            trace.values[at.0 as usize].def,
-            Def::Input(RuntimeInput::Grid)
-        ) {
-            let Some((from, rule)) = made_by(at) else {
-                break;
-            };
-            let f = factor(rule);
-            chain = [chain[0].saturating_mul(f[0]), chain[1].saturating_mul(f[1])];
-            at = from;
-            steps += 1;
-            if steps > trace.values.len() {
-                break;
-            }
+        if let Operation::Conv(Conv::Grid { y, .. }) = &node.op {
+            let [h, w] = grid_factors(trace, *y);
+            block = [1, block[1].max(h), block[2].max(w)];
         }
-        block = [1, block[1].max(chain[0]), block[2].max(chain[1])];
     }
     // A convolution padded by its whole kernel makes an extent its stride
     // does not divide (128 bands to 65, 33, 17), so strides and factors do
