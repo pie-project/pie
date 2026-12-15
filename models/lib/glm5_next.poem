@@ -40,26 +40,29 @@ MEAN = [0.48145466, 0.4578275, 0.40821073]
 STD = [0.26862954, 0.26130258, 0.27577711]
 
 def image(c):
-    """A still as the older package reads it: Qwen's smart resize to whole
-    merged patches, between 16 and 8000 tokens.
-
-    The release's processor frames otherwise: each side up to whole merged
-    patches, the still scaled to fit, its aspect kept, and the rest padded
-    black. Until a resize states that, no `markers` are stated here
-    (<|begin_of_image|>, <|image|>, <|end_of_image|>), so the host reads no
-    still, and the glm driver refuses them."""
-    per_token = c.vision_patch * c.vision_patch * c.vision_merge * c.vision_merge
+    """A still as the release's processor reads it: each side up to whole
+    merged patches, between 16 and 8000 tokens of them; the still at its own
+    size at the top left, or scaled, aspect kept, where it is too small or
+    too large; the rest black."""
+    block = c.vision_patch * c.vision_merge
+    least = 16 * block * block
     return media.image(
         patch = c.vision_patch,
         block = c.vision_merge,
         mrope = False,
-        resize = resize.smart(
-            factor = c.vision_patch * c.vision_merge,
-            min_pixels = 16 * per_token,
-            max_pixels = 8000 * per_token,
+        resize = resize.pad(
+            canvas = resize.ceil(factor = block, min_pixels = least, max_pixels = 8000 * block * block),
+            enlarge_below = least,
+            place = "start",
+            fill = [0, 0, 0],
+            round = "down",
+            filter = "bicubic",
         ),
         mean = MEAN,
         std = STD,
+        # TRANSITIONAL: the tokens today's host splices a still between and
+        # fills it with; Phase 4 deletes them.
+        markers = ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"],
     )
 
 # The dtype the layers compute at: every deployment's.

@@ -44,11 +44,9 @@ tests alone.
   are written as such, and any other as `Max`, as the template does.
 - **Thinking cannot be turned off on GLM-5.3 or 5.3-Flash**: their template
   has no form for it, so a request for none is answered with thinking.
-- GLM-5.3-Flash takes pictures, and the driver refuses them with a 400 for
-  now. The release's processor rounds each side up to 28 pixels, scales the
-  picture to fit and pads the rest; the host rounds to nearest and stretches.
-  A 480 x 640 picture is 414 tokens to the release and 391 to the host. GLM-5.3
-  reads the template's words in a picture's place.
+- GLM-5.3-Flash's pictures go ahead of their message's text, the host
+  spelling each one's tokens. GLM-5.3 reads the template's words in a
+  picture's place, and the releases before it refuse one.
 - GLM-4.5's cue opens no thinking block (the model does), so a grammar there
   holds from the first token, and a forced call has no reasoning before it.
 - A call's values are bare text: the driver reads each by its tool's schema,

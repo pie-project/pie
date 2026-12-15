@@ -48,7 +48,7 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
     for Row { release, req, want } in rows() {
         let variant = Variant::of_args(&release["driver_args"]).unwrap();
         let at = format!("{}/{}", want["release"], want["name"]);
-        let written = variant.write(&req);
+        let written = variant.write(&req, &[]);
         if want["refused"].is_string() {
             assert!(written.is_err(), "{at}: {}", want["refused"]);
             continue;
@@ -84,7 +84,7 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
             *TOKENIZER.write().unwrap() = Some(t);
             loaded = release["name"].clone();
         }
-        let prompt = variant.write(&req).unwrap().encode(encode);
+        let prompt = variant.write(&req, &[]).unwrap().encode(encode);
         assert_eq!(
             json!(prompt.tokens),
             want["tokens"],

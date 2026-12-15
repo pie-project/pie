@@ -33,8 +33,8 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         }
         .to_string());
     };
-    let framed = m
-        .frame(rgb.h, rgb.w, budget.word())
+    let how = m
+        .laid(rgb.h, rgb.w, budget.word())
         .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())?;
     let image = media::front::Image {
         patch: spec.patch,
@@ -44,7 +44,7 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         ..media::front::Image::default()
     };
     let mut span = image
-        .encode(rgb, framed, decode::resize_exact)
+        .encode(&decode::laid(rgb, &how), how.canvas, decode::resize_exact)
         .map_err(|fault| fault.to_string())?;
     spell(&mut span, &spec.prefix, &spec.placeholder, &spec.suffix)?;
     Ok(span)

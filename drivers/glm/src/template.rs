@@ -48,9 +48,7 @@ pub enum Format {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
-    /// The release takes pictures (GLM-5.3-Flash). This driver refuses them
-    /// for now: the host does not frame one as the release's processor does,
-    /// so the prompt would not be the release's.
+    /// The release takes pictures (GLM-5.3-Flash).
     pub vision: bool,
 }
 
@@ -116,13 +114,12 @@ impl Variant {
     }
 
     /// The conversation and the cue, or why the template cannot hold it.
-    pub fn write(&self, req: &ChatRequest) -> Result<Pieces, String> {
-        if !self.reminds() && req.messages.iter().any(|m| !m.images.is_empty()) {
-            return Err(if self.vision {
-                "pictures are not served for this model yet".into()
-            } else {
-                "this model takes no pictures".into()
-            });
+    /// `spans` are each message's pictures, as tokens, each written where its
+    /// message holds it; only a `vision` release is given any.
+    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Vec<u32>>]) -> Result<Pieces, String> {
+        let pictured = req.messages.iter().any(|m| !m.images.is_empty());
+        if pictured && !self.vision && !self.reminds() {
+            return Err("this model takes no pictures".into());
         }
         // What GLM-4.5 puts between parts, later releases having nothing.
         let line = if self.format == Format::Glm45 {
@@ -171,12 +168,21 @@ impl Variant {
                 }
                 Role::User => {
                     p.control("<|user|>").control(line);
+                    let mut seen = spans.get(first).into_iter().flatten();
                     for part in &m.parts {
                         match part {
-                            Part::Text(text) => p.data(text),
+                            Part::Text(text) => {
+                                p.data(text);
+                            }
+                            Part::Image(_) if self.vision => {
+                                let span = seen.next().ok_or("a picture came with no tokens")?;
+                                p.tokens(span.clone());
+                            }
                             // Refused above where the release writes no words for one.
-                            Part::Image(_) => p.control(NO_PICTURES),
-                        };
+                            Part::Image(_) => {
+                                p.control(NO_PICTURES);
+                            }
+                        }
                     }
                     if self.format == Format::Glm45
                         && req.thinking == Thinking::Disabled
@@ -556,21 +562,28 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_is_words_where_the_release_writes_them_and_else_refused() {
+    fn a_picture_is_its_span_or_words_or_refused_as_the_release_takes_it() {
         let mut m = Message::text(Role::User, "what?");
         m.push_image(vec![0]);
         m.push_text(" and this?");
         let req = ChatRequest::new(vec![m]);
-        let blind = variant("glm53").write(&req).unwrap().text();
+        let blind = variant("glm53").write(&req, &[]).unwrap().text();
         assert!(blind.contains("<|user|>what?<reminder>You are unable to process this image"));
         assert!(blind.contains("</reminder> and this?"));
-        let refused = |v: Variant| v.write(&req).unwrap_err();
         let sees = Variant {
             vision: true,
             ..variant("glm53")
         };
-        assert!(refused(sees).contains("not served"), "{}", refused(sees));
-        assert!(refused(variant("glm47")).contains("no pictures"));
+        let seen = sees.write(&req, &[vec![vec![901, 902]]]).unwrap();
+        assert!(!seen.text().contains("reminder"));
+        let tokens = seen.encode(|t| t.bytes().map(u32::from).collect()).tokens;
+        let at = tokens.iter().position(|&t| t == 901).unwrap();
+        assert_eq!(
+            tokens[at - 1..at + 3],
+            [u32::from(b'?'), 901, 902, u32::from(b' ')]
+        );
+        let refused = variant("glm47").write(&req, &[]).unwrap_err();
+        assert!(refused.contains("no pictures"), "{refused}");
     }
 
     #[test]
