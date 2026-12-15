@@ -367,6 +367,26 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
         | Pipeline::RawChar => {}
     }
 
+    // A token stated `normalized` is matched in what the normalizer makes of
+    // the text, which tells where it may make the token's own characters: a
+    // `Replace` of spaces by a marker, over tokens that are runs of markers.
+    // Elsewhere the match is the same either way.
+    let after_normalizer: Vec<u32> = match &profile.pipeline {
+        Pipeline::ByteFallbackReplace {
+            normalizer_to,
+            dummy_prefix: DummyPrefix::None,
+            ..
+        } if hf.normalizer.as_ref().is_some_and(|n| !n.is_null()) => {
+            let normalized = || hf.added_tokens.iter().filter(|token| token.normalized);
+            if normalized().any(|token| token.content.contains(normalizer_to.as_str())) {
+                normalized().map(|token| token.id).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+
     let mut hf_added_tokens = hf.added_tokens;
     hf_added_tokens.sort_by_key(|token| token.id);
     let mut added_tokens = Vec::with_capacity(hf_added_tokens.len());
@@ -423,7 +443,7 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
         });
     }
 
-    Tokenizer::new(bpe, profile.pipeline, added_tokens)
+    Tokenizer::new(bpe, profile.pipeline, added_tokens)?.match_after_normalizer(&after_normalizer)
 }
 
 fn validate_model_basics(model: &HfModel) -> Result<()> {

@@ -62,6 +62,7 @@ fn profiles_every_case() {
     gpt2_standalone_byte_level_and_legacy_model_type_are_exact();
     byte_fallback_over_a_complete_byte_level_vocabulary_is_exact();
     a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
+    a_normalized_marker_token_matches_what_the_normalizer_writes();
     falcon_punctuation_digits_byte_level_profile_is_exact();
     clip_end_of_word_suffix_and_normalizer_profile_is_exact();
     chatterbox_whitespace_char_bpe_profile_is_exact();
@@ -404,6 +405,41 @@ fn a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact() {
     let mut tokenizer = gemma_json();
     tokenizer["pre_tokenizer"] = serde_json::Value::Null;
     assert_exact(&tokenizer, &["a b", "a  b ", "叫", "<special>a b"]);
+}
+
+fn a_normalized_marker_token_matches_what_the_normalizer_writes() {
+    // `▁▁` is added, `normalized`: spaces and literal markers are one run to
+    // it, where a token matched in the text as given would take the literal
+    // pair alone.
+    let mut tokenizer = gemma_json();
+    tokenizer["pre_tokenizer"] = serde_json::Value::Null;
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    let id = vocab.len() as u32;
+    vocab.insert("▁▁".into(), json!(id));
+    let token = |normalized: bool| {
+        json!({"id": id, "content": "▁▁", "single_word": false, "lstrip": false,
+               "rstrip": false, "normalized": normalized, "special": false})
+    };
+    let texts = [
+        "a  b",
+        "a ▁▁ b",
+        "a▁ b",
+        "▁▁",
+        " ▁",
+        "<special>  a",
+        "a   b",
+    ];
+    for normalized in [true, false] {
+        let mut tokenizer = tokenizer.clone();
+        (tokenizer["added_tokens"].as_array_mut().unwrap()).push(token(normalized));
+        assert_exact(&tokenizer, &texts);
+
+        let read: Tokenizer = tokenizer.to_string().parse().unwrap();
+        let kept = Tokenizer::from_canonical(&read.to_canonical().unwrap()).unwrap();
+        for text in texts {
+            assert_eq!(kept.encode(text), read.encode(text), "{text:?}");
+        }
+    }
 }
 
 fn grammar_bytes_are_decoder_aware_and_exclude_specials() {
