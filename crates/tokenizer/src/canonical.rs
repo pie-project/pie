@@ -110,6 +110,7 @@ enum DummyPrefixDescriptor {
     #[default]
     None,
     EverySegment,
+    EveryUnmarkedSegment,
     FirstSegment,
 }
 
@@ -141,6 +142,12 @@ enum PipelineDescriptor {
         dummy_prefix: DummyPrefixDescriptor,
         #[serde(default)]
         strip_decoder_marker: bool,
+        /// The normalizer's steps before spaces become markers; an artifact
+        /// baked before they were kept ran none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        normalizers: Vec<crate::normalize::StepDescriptor>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_markers: bool,
     },
     Unigram {
         replacement: String,
@@ -343,6 +350,8 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            normalizers,
+            split_markers,
         } => PipelineDescriptor::ByteFallbackReplace {
             normalizer_from: normalizer_from.clone(),
             normalizer_to: normalizer_to.clone(),
@@ -350,9 +359,15 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             dummy_prefix: match dummy_prefix {
                 DummyPrefix::None => DummyPrefixDescriptor::None,
                 DummyPrefix::EverySegment => DummyPrefixDescriptor::EverySegment,
+                DummyPrefix::EveryUnmarkedSegment => DummyPrefixDescriptor::EveryUnmarkedSegment,
                 DummyPrefix::FirstSegment => DummyPrefixDescriptor::FirstSegment,
             },
             strip_decoder_marker: *strip_decoder_marker,
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::describe)
+                .collect(),
+            split_markers: *split_markers,
         },
         Pipeline::RawChar => PipelineDescriptor::RawChar,
     }
@@ -543,6 +558,8 @@ fn rebuild_pipeline(
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            normalizers,
+            split_markers,
         } => Pipeline::ByteFallbackReplace {
             normalizer_from,
             normalizer_to,
@@ -550,9 +567,15 @@ fn rebuild_pipeline(
             dummy_prefix: match dummy_prefix {
                 DummyPrefixDescriptor::None => DummyPrefix::None,
                 DummyPrefixDescriptor::EverySegment => DummyPrefix::EverySegment,
+                DummyPrefixDescriptor::EveryUnmarkedSegment => DummyPrefix::EveryUnmarkedSegment,
                 DummyPrefixDescriptor::FirstSegment => DummyPrefix::FirstSegment,
             },
             strip_decoder_marker,
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::rebuild)
+                .collect::<Result<Vec<_>>>()?,
+            split_markers,
         },
         PipelineDescriptor::WordPiece {
             prefix,

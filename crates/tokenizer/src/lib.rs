@@ -44,7 +44,11 @@ impl BpeMode {
 pub(crate) enum DummyPrefix {
     #[default]
     None,
+    /// A marker before every segment (a `Prepend` normalizer).
     EverySegment,
+    /// A marker before every segment that starts with none (a `Metaspace`
+    /// prepending `always`).
+    EveryUnmarkedSegment,
     FirstSegment,
 }
 
@@ -121,6 +125,11 @@ pub(crate) enum Pipeline {
         unk_token_id: Option<u32>,
         dummy_prefix: DummyPrefix,
         strip_decoder_marker: bool,
+        /// The normalizer's steps before spaces become markers.
+        normalizers: Vec<normalize::Step>,
+        /// Cut before each marker, each piece merged alone (a `Metaspace`
+        /// stating `split`).
+        split_markers: bool,
     },
     Unigram {
         scores: crate::unigram::UnigramScores,
@@ -435,16 +444,34 @@ impl Tokenizer {
                 normalizer_from,
                 normalizer_to,
                 dummy_prefix,
+                normalizers,
+                split_markers,
                 ..
             } => {
+                let text = if normalizers.is_empty() {
+                    Cow::Borrowed(text)
+                } else {
+                    Cow::Owned(normalize::normalize(normalizers, text))
+                };
+                if text.is_empty() {
+                    return;
+                }
                 let text = if text.contains(normalizer_from.as_str()) {
                     Cow::Owned(text.replace(normalizer_from.as_str(), normalizer_to.as_str()))
                 } else {
-                    Cow::Borrowed(text)
+                    text
+                };
+                let encode = |text: &str, ids: &mut Vec<u32>| {
+                    if *split_markers {
+                        self.encode_marked_pieces(text, normalizer_to, ids);
+                    } else {
+                        self.encode_piece(text, ids);
+                    }
                 };
                 let prepend = match dummy_prefix {
                     DummyPrefix::None => false,
                     DummyPrefix::EverySegment => true,
+                    DummyPrefix::EveryUnmarkedSegment => !text.starts_with(normalizer_to.as_str()),
                     DummyPrefix::FirstSegment => {
                         starts_input && !text.starts_with(normalizer_to.as_str())
                     }
@@ -453,9 +480,9 @@ impl Tokenizer {
                     let mut prefixed = String::with_capacity(normalizer_to.len() + text.len());
                     prefixed.push_str(normalizer_to);
                     prefixed.push_str(&text);
-                    self.encode_piece(&prefixed, ids);
+                    encode(&prefixed, ids);
                 } else {
-                    self.encode_piece(&text, ids);
+                    encode(&text, ids);
                 }
             }
             Pipeline::Unigram {
@@ -497,21 +524,25 @@ impl Tokenizer {
                         if normalized.is_empty() {
                             return;
                         }
-                        let spaced = prefixed(&normalized);
-                        // Each replacement starts a piece (`MergedWithNext`).
-                        let mut start = 0;
-                        for (at, _) in spaced.match_indices(replacement.as_str()) {
-                            if at > start {
-                                self.encode_piece(&spaced[start..at], ids);
-                                start = at;
-                            }
-                        }
-                        self.encode_piece(&spaced[start..], ids);
+                        self.encode_marked_pieces(&prefixed(&normalized), replacement, ids);
                     }
                 }
             }
             Pipeline::RawChar => self.encode_piece(text, ids),
         }
+    }
+
+    /// `text` cut before each `marker` (`MergedWithNext`), each piece
+    /// encoded alone.
+    fn encode_marked_pieces(&self, text: &str, marker: &str, ids: &mut Vec<u32>) {
+        let mut start = 0;
+        for (at, _) in text.match_indices(marker) {
+            if at > start {
+                self.encode_piece(&text[start..at], ids);
+                start = at;
+            }
+        }
+        self.encode_piece(&text[start..], ids);
     }
 
     fn split_regex_sequence(&self, text: &str, splitters: &[Splitter], ids: &mut Vec<u32>) {
