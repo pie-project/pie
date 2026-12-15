@@ -50,7 +50,9 @@ functions call it), and records both sets:
 ## Releases
 
 `release.expected.json` is what each Qwen text release's own chat template
-writes for the same requests, read from its public repository and rendered by
+writes for the same requests and for those of `release.scenario.json` (a call's
+arguments as a client sends them, compact, which the host wrote as they came and
+a release's template writes again), read from its public repository and rendered by
 `harness/releases.py` (which names every repository and the knobs its programs
 state). `src/golden.rs` holds the driver to it, and lists where the two are
 known to differ. It compares text over Qwen3.5's tokenizer, not each
@@ -58,3 +60,11 @@ release's own.
 
     pip install jinja2
     python3 harness/releases.py
+
+A number in a call's arguments is written as serde_json writes it. An integer
+of 64 bits, signed or not, keeps its digits (`compact_args`). Two kinds differ
+from a release's `tojson`, in every driver that writes arguments again: a
+longer integer becomes a float (Python keeps its digits), and a float written
+with an exponent is spelled otherwise (`1e-7` for `1e-07`, `1e16` for
+`1e+16`). serde_json's `arbitrary_precision` keeps the first but also leaves
+`1.50` and `1E5` as they came, which `tojson` writes `1.5` and `100000.0`.

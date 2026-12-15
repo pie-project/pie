@@ -524,11 +524,13 @@ impl Template {
         block
     }
 
-    /// One call in the template's syntax.
+    /// One call in the template's syntax, its arguments written as `tojson`
+    /// writes them however the client spaced them.
     fn call_text(&self, name: &str, arguments: &str) -> String {
         match self.variant.tools {
             ToolSyntax::Json => format!(
-                "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {arguments}}}\n</tool_call>"
+                "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {}}}\n</tool_call>",
+                retojson(arguments)
             ),
             ToolSyntax::Xml => xml_call_text(name, arguments, tojson),
             ToolSyntax::Coder => xml_call_text(name, arguments, coder_value),

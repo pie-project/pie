@@ -171,13 +171,15 @@ const DIFFERS: &[(&str, &[&str])] = &[
     ("bonsai_2p5", &["history_reasoning_inline"]),
 ];
 
-/// Each release's template over the scenarios (`release.expected.json`,
+/// Each release's template over the scenarios, and over those only a release
+/// answers for (`release.scenario.json`): its text (`release.expected.json`,
 /// recorded by `harness/releases.py`) is the text of the driver's prompt with
 /// the knobs the release's programs state, except exactly where `DIFFERS` says.
 #[test]
 #[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
 fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
-    let scenarios = golden("render.scenario.json");
+    let mut scenarios = golden("render.scenario.json");
+    scenarios.extend(golden("release.scenario.json"));
     let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
     let recorded = golden("release.expected.json");
     for (release, differs) in DIFFERS {
