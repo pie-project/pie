@@ -1990,6 +1990,86 @@ async fn a_bind_suspended_once_for_room_waits_parked_when_short_again() {
     assert_eq!(binds.get(), 4);
 }
 
+/// The engine's own takes for a bind's guest state (the shard's pool lays
+/// them at the bind, past the roles) refused short of chunks: the bind
+/// waits in the planner for every chunk they open, and binds once that
+/// room is made, never failed for it (Qwen3-30B-A3B on Metal under a 2 GiB
+/// budget: "register+bind: chunks exhausted: wanted 1, 0 available", a 500
+/// while fires short of room waited). A need the device never holds is
+/// the planner's refusal by name.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_the_engine_refuses_short_of_chunks_waits_for_them() {
+    use crate::planner::BindRoomWait;
+    use std::cell::{Cell, RefCell};
+    let exhausted = || {
+        anyhow::Error::from(::engine::Error::Exhausted {
+            resource: "chunks",
+            wanted: 3,
+            available: 0,
+        })
+    };
+    let binds = Cell::new(0u32);
+    let asked = RefCell::new(Vec::new());
+    let bound = super::bind_when_resident(
+        holder(7),
+        || {
+            binds.set(binds.get() + 1);
+            std::future::ready(if binds.get() == 1 {
+                Err(exhausted())
+            } else {
+                Ok(())
+            })
+        },
+        || std::future::ready(Ok::<(), String>(())),
+        |_, _| std::future::ready(Ok::<(), String>(())),
+        || None,
+        |_, _, _| false,
+        |_, _, _| std::future::ready(Ok(BindRoomWait::IdleOut)),
+        |_, _, _| false,
+        |run, pieces, singles| {
+            asked.borrow_mut().push((run, pieces, singles));
+            std::future::ready(Ok::<_, String>(BindRoomWait::Served))
+        },
+        || {},
+        |_| {},
+        || std::future::ready(()),
+    )
+    .await;
+    assert!(bound.is_ok(), "waits, never refused: {bound:?}");
+    assert_eq!(binds.get(), 2, "sent again once its room is made");
+    assert_eq!(
+        asked.into_inner(),
+        [(1, 3, 0)],
+        "the planner is asked for every chunk the takes open"
+    );
+
+    let never = super::bind_when_resident(
+        holder(8),
+        || std::future::ready(Err::<(), _>(exhausted())),
+        || std::future::ready(Ok::<(), String>(())),
+        |_, _| std::future::ready(Ok::<(), String>(())),
+        || None,
+        |_, _, _| false,
+        |_, _, _| std::future::ready(Ok(BindRoomWait::IdleOut)),
+        |_, _, _| false,
+        |_, _, _| {
+            std::future::ready(Err::<BindRoomWait, _>(
+                "device memory can never hold this need".to_string(),
+            ))
+        },
+        || {},
+        |_| {},
+        || std::future::ready(()),
+    )
+    .await
+    .expect_err("past the device");
+    let text = format!("{never:#}");
+    assert!(
+        text.contains("can never hold this need"),
+        "refused by the planner's name: {text}"
+    );
+}
+
 /// Shape E's stall (Metal, unified, every segment committed to kv early):
 /// kv pages fill every committed segment, so a bind needing a run of 3
 /// whole `Instance` chunks finds none and waits for room

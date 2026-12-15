@@ -3884,6 +3884,132 @@ impl VmPool {
         })
     }
 
+    /// The most chunks [`Self::prepare_channel`] opens for `reg`: its ring
+    /// laid in chunks of its own, none in room an open chunk has left.
+    pub fn channel_chunks_most(
+        &self,
+        engine: &mut dyn DeviceDriver,
+        reg: &ChannelRegistration,
+    ) -> Result<u32> {
+        if !self.initialized || !reg.slots.is_empty() || reg.chunks.is_some() {
+            return Ok(0);
+        }
+        let Some(meta) = self.channel_shape else {
+            return Ok(0);
+        };
+        Ok(engine
+            .ring_facts(reg)?
+            .map_or(0, |facts| footprint_chunks(meta, facts.footprint)))
+    }
+
+    /// The most chunks [`Self::prepare_instance`] opens for `binding`: each
+    /// part it takes (tables, rings, adapter, scratch, the pair's state)
+    /// laid in chunks of its own, none in room an open chunk has left. A
+    /// bind refused short of chunks waits for this many: what one of its
+    /// parts lacked when the take stopped is not what the bind needs, for
+    /// the parts taken before it went back with the refusal. A ring of a
+    /// channel `opening` names is that channel's, opened beside the bind.
+    pub fn instance_chunks_most(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        binding: &InstanceBinding,
+        opening: &[ChannelId],
+    ) -> Result<u32> {
+        if !self.initialized {
+            return Ok(0);
+        }
+        let pfacts = if let Some(cached) = self.program_facts_cache.get(&binding.program) {
+            cached.clone()
+        } else {
+            let fetched = engine.program_facts(binding.program)?;
+            self.program_facts_cache
+                .insert(binding.program, fetched.clone());
+            fetched
+        };
+        let state_key = (binding.program, binding.extents, binding.geometry);
+        let gstate = if let Some(&cached) = self.guest_state_cache.get(&state_key) {
+            cached
+        } else {
+            let fetched =
+                engine.guest_state(binding.program, &binding.extents, binding.geometry)?;
+            self.guest_state_cache.insert(state_key, fetched);
+            fetched
+        };
+        let mut chunks = 0u32;
+        if binding.instance_slots.is_empty()
+            && let Some(meta) = self.instance_shape
+        {
+            chunks = chunks.saturating_add(footprint_chunks(meta, pfacts.instance));
+        }
+        if binding.ring_slots.is_empty()
+            && let Some(meta) = self.channel_shape
+        {
+            for ring in &pfacts.rings {
+                let held = binding
+                    .channels
+                    .get(ring.channel as usize)
+                    .is_some_and(|id| {
+                        opening.contains(id)
+                            || self.guest_channels.contains_key(id)
+                            || self.guest_channel_runs.contains_key(id)
+                    });
+                if !held {
+                    chunks = chunks.saturating_add(footprint_chunks(meta, ring.footprint));
+                }
+            }
+        }
+        if binding.adapter_slots.is_empty()
+            && let Some(meta) = self.adapter_shape
+        {
+            let mut adapter_channels: Vec<ChannelId> = pfacts
+                .adapter_channels
+                .iter()
+                .filter_map(|&ch| binding.channels.get(ch as usize).copied())
+                .collect();
+            adapter_channels.sort_unstable();
+            adapter_channels.dedup();
+            let shared = !adapter_channels.is_empty()
+                && self
+                    .shared_adapters
+                    .contains_key(&(adapter_channels, pfacts.adapter.slots));
+            if !shared {
+                chunks = chunks.saturating_add(footprint_chunks(meta, pfacts.adapter));
+            }
+        }
+        if matches!(binding.scratch, ScratchPlace::None) {
+            chunks = chunks.saturating_add(
+                self.scratch_chunks(gstate.instance_bytes(), gstate.chunks_a_piece()),
+            );
+        }
+        if matches!(binding.pair, ScratchPlace::None)
+            && !self
+                .guest_pairs
+                .contains_key(&(binding.program, binding.extents, binding.geometry))
+        {
+            chunks = chunks
+                .saturating_add(self.scratch_chunks(gstate.per_pair, gstate.chunks_a_piece()));
+        }
+        Ok(chunks)
+    }
+
+    /// The chunks [`Self::alloc_scratch_place`] opens for `bytes` laid in
+    /// runs of `run_chunks`: one where a chunk's slots hold it, else its
+    /// pieces' runs.
+    fn scratch_chunks(&self, bytes: u64, run_chunks: u32) -> u32 {
+        let Some(meta) = self.instance_shape.filter(|_| bytes > 0) else {
+            return 0;
+        };
+        if run_chunks <= 1
+            && meta.slot_bytes > 0
+            && bytes.div_ceil(meta.slot_bytes) <= u64::from(meta.slots_per_chunk)
+        {
+            return 1;
+        }
+        let run = run_chunks.max(1);
+        let pieces = bytes.div_ceil(u64::from(run).saturating_mul(self.facts.chunk_bytes.max(1)));
+        u32::try_from(pieces.saturating_mul(u64::from(run))).unwrap_or(u32::MAX)
+    }
+
     pub fn track_channel(&mut self, id: ChannelId, alloc: ChannelAlloc) {
         if !alloc.slots.is_empty() {
             self.guest_channels.insert(id, alloc.slots);
@@ -4434,6 +4560,17 @@ impl VmPool {
 /// Splits `spare` chunks across caches that want `(chunks, bytes)` each: in
 /// proportion to their bytes, none past its chunks, what a capped one leaves
 /// shared again among the rest.
+/// The chunks a guest part of footprint `fp` opens in shape `meta` at
+/// most: its slots laid from fresh chunks (one where they lie in one run of
+/// a chunk, the run of chunks where they lie past one, a chunk for each
+/// chunk's worth of single slots).
+fn footprint_chunks(meta: ShapeMeta, fp: Footprint) -> u32 {
+    if fp.slots == 0 {
+        return 0;
+    }
+    fp.slots.div_ceil(meta.slots_per_chunk.max(1))
+}
+
 fn split_lend(spare: u32, wants: &[(u32, u128)]) -> Vec<u32> {
     let mut given = vec![0u32; wants.len()];
     let mut spare = u128::from(spare);
@@ -4727,6 +4864,68 @@ mod tests {
                 assert!(events.is_empty());
             }
         }
+    }
+
+    /// A bind whose parts take chunks one after another, refused at a later
+    /// part: the refusal names what that part lacked, while the bind needs
+    /// every chunk its parts open, the earlier ones having gone back with
+    /// the refusal. That whole need is what the bind waits for
+    /// (`instance_chunks_most`, the shard core's refusal of it): room for
+    /// the part alone stands at once and the bind is short again.
+    #[test]
+    fn a_bind_refused_at_a_later_part_needs_every_part_s_chunks() {
+        let (mut pool, mut eng) = init_pool(8, 0, 0, false);
+        let mut events = Vec::new();
+        // Five of eight chunks held by pinned kv (two pages a chunk).
+        let pages: Vec<u32> = (1..=10).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut events)
+            .unwrap();
+        let binding = InstanceBinding::default();
+        pool.program_facts_cache.insert(
+            binding.program,
+            engine::ProgramFacts {
+                instance: Footprint {
+                    bytes: 2048,
+                    slots: 2,
+                    contiguous: true,
+                },
+                ..Default::default()
+            },
+        );
+        // Tables a chunk, then scratch of two runs of two chunks.
+        pool.guest_state_cache.insert(
+            (binding.program, binding.extents, binding.geometry),
+            engine::GuestState {
+                scratch: 4 * pool.facts.chunk_bytes,
+                run: 2,
+                ..Default::default()
+            },
+        );
+        let most = pool.instance_chunks_most(&mut eng, &binding, &[]).unwrap();
+        assert_eq!(most, 5, "a chunk of tables and two runs of two");
+        let refused = pool.prepare_instance(&mut eng, &mut binding.clone(), &mut events);
+        let Err(Error::Exhausted {
+            resource: "chunks",
+            wanted,
+            ..
+        }) = refused
+        else {
+            panic!("short of chunks: {:?}", refused.err());
+        };
+        assert!(
+            u64::from(most) > wanted,
+            "the part it stopped at ({wanted}) is not the bind's need ({most})"
+        );
+        assert!(
+            pool.open_chunks
+                .iter()
+                .all(|(_, chunk)| { Some(chunk.shape) == pool.kv_shape.map(|kv| kv.id) })
+        );
+        assert_eq!(
+            pool.instance_chunks_most(&mut eng, &binding, &[]).unwrap(),
+            most,
+            "the parts went back: the need stands"
+        );
     }
 
     #[test]

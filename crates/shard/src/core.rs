@@ -232,6 +232,34 @@ impl<D: DeviceDriver> ShardCore<D> {
         push_event(&self.sink, &self.events, event);
     }
 
+    /// [`crate::vm_pool::VmPool::channel_chunks_most`] and
+    /// [`crate::vm_pool::VmPool::instance_chunks_most`] over `mutations`:
+    /// the chunks its guest takes open at most.
+    fn guest_chunks_most(&mut self, mutations: &[ShardMutation]) -> Result<u32> {
+        let opening: Vec<engine::ChannelId> = mutations
+            .iter()
+            .filter_map(|m| match m {
+                ShardMutation::OpenChannel(reg) => Some(reg.id),
+                _ => None,
+            })
+            .collect();
+        let mut chunks = 0u32;
+        for m in mutations {
+            let more = match m {
+                ShardMutation::OpenChannel(reg) => {
+                    self.vm_pool.channel_chunks_most(&mut self.driver, reg)?
+                }
+                ShardMutation::BindInstance(binding) => {
+                    self.vm_pool
+                        .instance_chunks_most(&mut self.driver, binding, &opening)?
+                }
+                _ => 0,
+            };
+            chunks = chunks.saturating_add(more);
+        }
+        Ok(chunks)
+    }
+
     fn run_vm<T>(
         &mut self,
         f: impl FnOnce(
@@ -1073,6 +1101,22 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                 self.run_vm(|vm, d, _| vm.grow_ahead(d, records, kv_pages))?;
             }
         }
+        // What the batch's guest takes (rings of the channels it opens, an
+        // instance it binds) open at most, read before any is taken: a take
+        // refused short of chunks is refused for all of them
+        // ([`guest_short`]). Where it cannot be read yet (a program
+        // the batch registers first), the take's own refusal stands.
+        let guest_most = if self.vm_pool.is_initialized()
+            && mutations.iter().any(|m| {
+                matches!(
+                    m,
+                    ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
+                )
+            }) {
+            self.guest_chunks_most(&mutations).ok()
+        } else {
+            None
+        };
         let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
         for m in mutations {
             match m {
@@ -1090,7 +1134,14 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         prewarm_batch.clear();
                         results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
                     }
-                    let result = self.apply_one(other);
+                    let takes_guest = matches!(
+                        other,
+                        ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
+                    );
+                    let result = self.apply_one(other).map_err(|err| match guest_most {
+                        Some(most) if takes_guest => guest_short(err, most),
+                        _ => err,
+                    });
                     match result {
                         Ok(res) => results.push(res),
                         Err(err) => {
@@ -1200,6 +1251,27 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     }
 
     fn set_piggyback_channels(&mut self, _enabled: bool) {}
+}
+
+/// A guest take refused short of chunks (`Exhausted` of "chunks") is
+/// refused for `most`, every chunk its batch's guest takes open at most,
+/// not the part it stopped at: the parts taken before that went back
+/// with the refusal, and the runtime waits for room for the whole bind
+/// before it sends it again. Room for the part alone stands at once and
+/// is short again at the next part. Any other refusal stands as it is.
+fn guest_short(err: Error, most: u32) -> Error {
+    match err {
+        Error::Exhausted {
+            resource: "chunks",
+            wanted,
+            available,
+        } => Error::Exhausted {
+            resource: "chunks",
+            wanted: wanted.max(u64::from(most)),
+            available,
+        },
+        err => err,
+    }
 }
 
 #[cfg(test)]
@@ -1602,5 +1674,44 @@ mod tests {
             }]
         );
         assert_eq!(live.tallied(engine::live::Tally::FiresFolds), 1);
+    }
+
+    /// A batch's guest take refused short of chunks is refused for every
+    /// chunk the batch's takes open: the bind waits for that, not for the
+    /// part it stopped at. Any other refusal stands.
+    #[test]
+    fn a_guest_take_short_of_chunks_is_refused_for_the_whole_batch() {
+        let short = |wanted| Error::Exhausted {
+            resource: "chunks",
+            wanted,
+            available: 0,
+        };
+        assert!(matches!(
+            super::guest_short(short(1), 5),
+            Error::Exhausted {
+                resource: "chunks",
+                wanted: 5,
+                available: 0,
+            }
+        ));
+        assert!(matches!(
+            super::guest_short(short(7), 5),
+            Error::Exhausted { wanted: 7, .. }
+        ));
+        assert!(matches!(
+            super::guest_short(
+                Error::Exhausted {
+                    resource: "kv_pages",
+                    wanted: 1,
+                    available: 0,
+                },
+                5
+            ),
+            Error::Exhausted { wanted: 1, .. }
+        ));
+        assert!(matches!(
+            super::guest_short(Error::Invalid("no".into()), 5),
+            Error::Invalid(_)
+        ));
     }
 }

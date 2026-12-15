@@ -242,6 +242,17 @@ pub enum RolesError {
         "no chunk has {slots} adjacent free {role:?} slots for an item that must lie in one run"
     )]
     NoRun { role: SlotRole, slots: u32 },
+    /// The engine took a bind's guest state itself (its tables, rings,
+    /// adapter and scratch, laid by the shard's pool at the bind) and found
+    /// no free chunk for it: `chunks`, every chunk those takes open at most,
+    /// of which `free` stood free. Short of room as a take of the roles' own
+    /// is ([`Self::room_runs`]): the bind waits for that many chunks
+    /// ([`bind_when_resident`]), and only a need past the whole device is
+    /// refused ([`crate::planner::PlannerError::PastDevice`]).
+    #[error(
+        "the engine's guest state for this bind opens up to {chunks} chunks, and {free} stand free"
+    )]
+    EngineShort { chunks: u32, free: u32 },
     #[error(
         "a {role:?} item must lie in one run of {slots} adjacent slots of {slot_bytes} bytes, \
          and a chunk holds {per_chunk} of them: its cell is larger than a chunk, which the \
@@ -281,6 +292,9 @@ impl RolesError {
                 Some((run, pieces, room.singles()))
             }
             Self::Short { .. } | Self::NoRun { .. } => Some((1, 1, 0)),
+            // Runs of one chunk: the need counts each part in chunks of
+            // its own.
+            Self::EngineShort { chunks, .. } => Some((1, *chunks, 0)),
             _ => None,
         }
     }
