@@ -32,6 +32,8 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<start_of_turn>": 106,
         "<end_of_turn>": 107,
     },
+    # its post-processor puts `<bos>` first
+    roles = {"bos": "<bos>"},
 )
 
 def geglu(hidden, inter):
