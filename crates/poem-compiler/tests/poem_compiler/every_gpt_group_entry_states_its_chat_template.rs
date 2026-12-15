@@ -1,0 +1,37 @@
+//! Each GPT-group entry states its driver, and the knobs its release's
+//! goldens are recorded under (the driver's `releases.json`): a deployment is
+//! served the prompt its release's template writes.
+
+use serde_json::Value;
+
+/// The `driver_args` the driver `driver` holds `release`'s goldens to.
+fn golden(driver: &str, release: &str) -> Value {
+    let path = crate::equivalence::models()
+        .join(format!("../drivers/{driver}/tests/golden/releases.json"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+    let row = rows.iter().find(|r| r["name"] == release);
+    row.unwrap_or_else(|| panic!("no `{release}`"))["driver_args"].clone()
+}
+
+fn states(entry: &str, driver: &str, args: &Value) {
+    let source = poem::star::Source::dir(crate::equivalence::models());
+    let program = poem::star::Program::open(&source, &format!("{entry}.poem"))
+        .unwrap_or_else(|e| panic!("`{entry}`: {e:#}"));
+    let (stated, knobs) = program
+        .driver()
+        .unwrap_or_else(|| panic!("`{entry}` states none"));
+    assert_eq!((stated.as_str(), &knobs), (driver, args), "`{entry}`");
+}
+
+#[test]
+fn every_gpt_oss_entry_states_its_chat_template() {
+    for (entry, release) in [
+        ("gpt_oss_20b", "gpt_oss_20b"),
+        ("gpt_oss_20b_mini", "gpt_oss_20b"),
+        ("gpt_oss_120b", "gpt_oss_120b"),
+        ("gpt_oss_120b_mini_e64", "gpt_oss_120b"),
+    ] {
+        states(entry, "harmony", &golden("harmony", release));
+    }
+}

@@ -186,6 +186,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony"
+version = "0.1.0"
+dependencies = [
+ "grammar",
+ "inferlet",
+ "inferlet-wire",
+ "serde_json",
+ "tokenizer",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

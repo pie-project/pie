@@ -433,4 +433,5 @@ def gpt_oss(c, layers = None, experts = None):
         checkpoints = checkpoints,
         parts = {"dflash": "dflash"} if d != None else {},
         precisions = precisions,
+        driver = "harmony",
     )
