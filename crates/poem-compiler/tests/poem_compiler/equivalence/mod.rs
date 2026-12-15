@@ -28,6 +28,7 @@ pub mod paddleocr_vl;
 pub mod pi0;
 pub mod qwen25_vl;
 pub mod qwen3_vl;
+pub mod smolvla;
 
 /// What the gate found alike: the lanes it compared, whether it read a
 /// checkpoint's contract, and the parts whose media it compared.
