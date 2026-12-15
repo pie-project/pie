@@ -680,7 +680,7 @@ mod tests {
 
     #[test]
     fn a_class_attending_both_ways_under_one_mask_is_refused() {
-        let mut trace = poem_compiler::catalog::deployment("qwen35-d9b-dflash-u4g64-kv-bf16")
+        let mut trace = poem_compiler::catalog::deployment("qwen35_d9b-dflash-u4g64-kv-bf16")
             .expect("the catalog ships the drafter row")
             .trace(poem::Platform::Cuda);
         let compile = |trace: &Trace| {

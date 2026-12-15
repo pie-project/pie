@@ -301,12 +301,9 @@ def checkpoints(m):
 
         v = m.vision
         pw = "owlv2.vision_model.embeddings.patch_embedding.weight"
-        reads.read_expr(
-            v.patch_embed,
-            src(pw)
-                .permute([c.v_hidden, 3, c.patch, c.patch], [0, 2, 3, 1], stored(pw))
-                .transmute([c.v_hidden, 3 * c.patch * c.patch], stored(pw)),
-        )
+        # `patchify` lays a patch's columns channel-major, as the conv's
+        # `[out, c, p, p]` weight is stored: read flattened as it is.
+        reads.read_expr(v.patch_embed, flattened(pw, v.patch_embed.shape))
         reads.read(v.class_embed, "owlv2.vision_model.embeddings.class_embedding")
         pos_w = "owlv2.vision_model.embeddings.position_embedding.weight"
         n_patches = c.grid_side * c.grid_side

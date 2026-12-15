@@ -624,10 +624,15 @@ impl Forward {
                     v.len()
                 ));
             }
+            // A plane declared f32 is read at f32; any other at bf16.
+            let v = match param.dtype {
+                Dtype::F32 => v,
+                _ => v.into_iter().map(bf16).collect(),
+            };
             weights[id] = Some(Held::Floats {
                 rows,
                 width: each,
-                v: std::sync::Arc::new(laid(param.layout, v.into_iter().map(bf16).collect())),
+                v: std::sync::Arc::new(laid(param.layout, v)),
             });
         }
         let mut pre_allreduce = vec![false; trace.values.len()];
@@ -2028,6 +2033,46 @@ impl Run<'_> {
                                 acc += a_h[ki] * w_val;
                             }
                             out.push(acc);
+                        }
+                    }
+                }
+                let rows = a.rows;
+                self.put(y, rows, out)
+            }
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => {
+                let (a, wb) = (self.floats(act)?, self.floats(w)?);
+                let (h_cnt, n_len, d_len) = (heads as usize, n as usize, d as usize);
+                if a.width != h_cnt * d_len || wb.v.len() != h_cnt * n_len {
+                    return Err(format!(
+                        "mix_heads: act {} wide and weight {} long, not {h_cnt} heads x {d_len} \
+                         and {n_len} x {h_cnt}",
+                        a.width,
+                        wb.v.len()
+                    ));
+                }
+                let mut out = vec![0.0f32; a.rows * n_len * d_len];
+                for t in 0..a.rows {
+                    let a_row = a.row(t);
+                    let y_row = &mut out[t * n_len * d_len..(t + 1) * n_len * d_len];
+                    for o in 0..n_len {
+                        let y_o = &mut y_row[o * d_len..(o + 1) * d_len];
+                        for h in 0..h_cnt {
+                            let w_val = if w_transposed {
+                                wb.v[o * h_cnt + h]
+                            } else {
+                                wb.v[h * n_len + o]
+                            };
+                            for (yi, ai) in y_o.iter_mut().zip(&a_row[h * d_len..(h + 1) * d_len]) {
+                                *yi += w_val * ai;
+                            }
                         }
                     }
                 }

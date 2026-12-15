@@ -1,0 +1,38 @@
+# InfiX-V1's miniature: four layers at narrower widths, the first full
+# attention and dense, the rest sliding over sixteen routed experts, eight a
+# token, the last clamped. Its checkpoint is synthetic: it ships no
+# tokenizer of its own vocabulary.
+
+load("./lib/infix.poem", "infix")
+
+INFIX_V1_MINI = struct(
+    vocab = 32768,
+    hidden = 2048,
+    layers = 4,
+    q_heads = 16,
+    kv_heads = 4,
+    head_dim = 128,
+    swa_q_heads = 16,
+    swa_kv_heads = 4,
+    swa_qk_dim = 192,
+    swa_v_dim = 128,
+    swa_padded = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    swa_theta = 50000.0,
+    window = 512,
+    full_layers = [0],
+    dense_layers = 1,
+    dense_inter = 4096,
+    experts = 16,
+    top_k = 8,
+    moe_inter = 512,
+    shared_inter = 512,
+    scaling = 2.0,
+    limit_from_layer = 3,
+    swiglu_limit = 16.0,
+    eps = 1e-5,
+    tokenizer = None,
+)
+
+MODEL = infix(INFIX_V1_MINI)

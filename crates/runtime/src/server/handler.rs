@@ -2,6 +2,7 @@ use bytes::Bytes;
 use client::message::ServerMessage;
 
 use crate::inferlet::ProcessId;
+use crate::inferlet::driver;
 use crate::inferlet::process;
 use crate::inferlet::program;
 use crate::inferlet::program::{Namespace, ProgramRef};
@@ -602,7 +603,13 @@ impl Session {
     async fn launchable(&self, inferlet: &str) -> anyhow::Result<program::Program> {
         let reference = ProgramRef::parse(inferlet)?;
         let t0 = crate::rt::Instant::now();
-        let program = program::resolve(Some(&self.tenant), &reference).await?;
+        let program = match program::resolve(Some(&self.tenant), &reference).await {
+            Ok(program) => program,
+            Err(why) => match driver::undriven().filter(|_| driver::serves_a_route(inferlet)) {
+                Some(entry) => anyhow::bail!("{}", driver::refusal(&entry, inferlet)),
+                None => return Err(why),
+            },
+        };
         let resolved = t0.elapsed();
         program::load(&program).await?;
         tracing::debug!(

@@ -2545,13 +2545,7 @@ mod held_tables {
             .or_else(|| poem_compiler::catalog::repository().parse(NAME))
             .unwrap_or_else(|| panic!("no package spells `{NAME}`"));
         let whole = dep
-            .package
-            .trace(
-                &dep.model.id,
-                &dep.deploy,
-                &dep.name,
-                poem_ir::Platform::Metal,
-            )
+            .recorded(poem_ir::Platform::Metal)
             .expect("the miniature traces");
         let one = project_all_stages(&whole, &MeshPlan::new(1, 1, 1)).expect("one rank");
         let two = project_all_stages(&whole, &MeshPlan::new(1, 2, 1)).expect("two ranks");

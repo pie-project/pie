@@ -1,0 +1,63 @@
+# DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`): CSA2, Single-Pass mHC, Engram
+# and a causal encoder-decoder, and DSpark's block draft head a checkpoint may
+# ship beside it.
+
+load("./lib/deepseek4.poem", "deepseek4")
+
+SIZE = struct(
+    drafters = ["dspark"],
+    layers = 40,
+    vocab = 129280,
+    variant = "v41",
+    hidden = 5120,
+    heads = 64,
+    head_dim = 512,
+    q_lora = 1280,
+    kv_latent = 512,
+    o_groups = 8,
+    o_lora = 1024,
+    rope_dim = 64,
+    theta = 10000.0,
+    compress_theta = 160000.0,
+    window = 128,
+    index_heads = 32,
+    index_head_dim = 128,
+    index_top_k = 512,
+    streams = 4,
+    gate_eps = 1e-6,
+    alpha = 2.0,
+    sinkhorn = 20,
+    experts = 384,
+    top_k = 6,
+    moe_inter = 2304,
+    shared_inter = 2304,
+    renorm = True,
+    scaling = 1.5,
+    swiglu_limit = 10.0,
+    norm_eps = 1e-20,
+    ratios = [0, 0] + [2] * 18 + [1] * 20,
+    kv_sources = [2, 8, 14, 20],
+    index_sources = [2, 8, 14, 20, 24, 28, 32, 36],
+    engram_layers = [1, 14],
+    engram_ngram = 4,
+    engram_heads = 8,
+    engram_head_dim = 256,
+    engram_base_vocab = 16000000,
+    engram_compressed_vocab = 99092,
+    engram_pad = 2,
+    # First decoder layer of the Causal Encoder-Decoder, whose pool and index
+    # keys (projected from the encoder's last hidden states) the decoder reads.
+    decoder = 20,
+    # DSpark: three draft stages over a block of five rows (an anchor and four
+    # noise tokens), each stage's 128 experts taken three a row, and a rank-256
+    # Markov head over the drafts.
+    dspark_targets = [37, 38, 39],
+    dspark_stages = 3,
+    dspark_block = 5,
+    dspark_noise = 128799,
+    dspark_experts = 128,
+    dspark_top_k = 3,
+    dspark_rank = 256,
+)
+
+MODEL = deepseek4(SIZE)

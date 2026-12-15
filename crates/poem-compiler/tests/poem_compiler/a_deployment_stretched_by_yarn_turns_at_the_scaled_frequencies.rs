@@ -111,16 +111,14 @@ fn stated_forms(trace: &poem_ir::Trace) -> Vec<&'static str> {
 /// none.
 #[test]
 fn qwen_3_5_and_later_stretch_their_partial_rotation() {
-    let catalog = poem_compiler::catalog::repository();
     let slowest = 10_000_000f64.powf(-62.0 / 64.0) / 4.0;
     for (name, form) in [
-        ("qwen35-d0.8b-bf16-kv-bf16", "partial"),
-        ("qwen35-d0.8b-vision-bf16-kv-bf16", "mrope"),
+        ("qwen35_d0p8b-bf16-kv-bf16", "partial"),
+        ("qwen35_d0p8b-vision-bf16-kv-bf16", "mrope"),
         ("qwen38-flash-next-mini-bf16-kv-bf16", "partial"),
     ] {
         let stretched = format!("{name}-yarn4");
-        let deployment = catalog
-            .parse(&stretched)
+        let deployment = poem_compiler::catalog::parse(&stretched)
             .unwrap_or_else(|| panic!("{stretched} parses"));
         assert_eq!(deployment.name, stretched);
         let trace = deployment.trace(Platform::Cuda);
@@ -145,9 +143,7 @@ fn qwen_3_5_and_later_stretch_their_partial_rotation() {
             table.inv_freq[31]
         );
 
-        let native = catalog
-            .parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"));
+        let native = poem_compiler::catalog::parse(name).unwrap_or_else(|| panic!("{name} parses"));
         assert!(tables(&native.trace(Platform::Cuda)).is_empty(), "{name}");
     }
 }

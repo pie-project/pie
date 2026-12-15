@@ -26,13 +26,14 @@ impl ApiError {
         )
     }
 
-    /// A server-side failure in OpenAI's error shape: a 503 where the
-    /// engine's guest-state pool had no room for the request's state just
-    /// now (engine `Error::Exhausted` on `chunks`: memory pressure, worth a
-    /// retry), else a 500.
+    /// A server-side failure in OpenAI's error shape: a 503 where a pool
+    /// had no room for the request just now (every capacity refusal reads
+    /// `<resource> exhausted:`: engine `Error::Exhausted` on `chunks`, the
+    /// kv pool, a region's local memory; memory pressure, worth a retry),
+    /// else a 500.
     pub fn openai_server(message: impl Into<String>) -> Self {
         let message = message.into();
-        let (status, kind) = if message.contains("chunks exhausted:") {
+        let (status, kind) = if message.contains(" exhausted: ") {
             (503, "overloaded_error")
         } else {
             (500, "server_error")
@@ -87,6 +88,12 @@ mod tests {
     fn a_full_state_pool_is_a_503_and_anything_else_a_500() {
         let busy = ApiError::openai_server("pipeline: chunks exhausted: wanted 2, 0 available");
         assert_eq!(busy.status, 503);
+        let spill = ApiError::openai_server(
+            "pipeline: register+bind: program: loading `ptir_fused`: local memory exhausted: \
+             `ptir_fused` spills 3496 bytes a thread to it",
+        );
+        assert_eq!(spill.status, 503);
+        assert!(String::from(spill).contains("spills 3496 bytes"));
         assert_eq!(
             ApiError::openai_server("pipeline: forward failed").status,
             500

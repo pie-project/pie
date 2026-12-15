@@ -7,6 +7,24 @@
 use poem::Platform;
 use poem_ir::{Collective, Def, Dim, Linear, Operands, Operation, Trace, Ty};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
+/// A split, a part and each kind of drafter, each on a small program that
+/// has it.
+const PROGRAM_ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+    "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+    "qwen38_27b-dspark-u4g64-kv-bf16",
+];
+
 /// Rows of three routed forms: plain selects (qwen3), a quantized down bank
 /// with a bias sum after (gpt-oss) and route weights the experts read
 /// (deepseek v4).
@@ -139,7 +157,7 @@ fn one_expert_rank_is_the_trace_as_written() {
 /// A trace with no routed experts runs as written on every rank.
 #[test]
 fn a_dense_trace_dispatches_nothing() {
-    let row = poem_compiler::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16").expect("listed");
+    let row = poem_compiler::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16").expect("listed");
     let trace = row.trace(Platform::Cuda);
     assert_eq!(
         poem_compiler::expert::lower(trace.clone(), EP, 0).unwrap(),
@@ -151,14 +169,22 @@ fn a_dense_trace_dispatches_nothing() {
 /// combine, and the rank's trace checks.
 #[test]
 fn every_moe_row_dispatches_every_layer() {
-    every_moe_row_dispatches_every_layer_over(poem_compiler::catalog::deployment_sample());
+    every_moe_row_dispatches_every_layer_over(
+        poem_compiler::catalog::deployment_sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(PROGRAM_ROWS)),
+    );
 }
 
 /// [`every_moe_row_dispatches_every_layer`] over every deployment, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_moe_row_dispatches_every_layer_every_row() {
-    every_moe_row_dispatches_every_layer_over(poem_compiler::catalog::deployments());
+    every_moe_row_dispatches_every_layer_over(
+        poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(PROGRAM_ROWS)),
+    );
 }
 
 fn every_moe_row_dispatches_every_layer_over(

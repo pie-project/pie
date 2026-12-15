@@ -142,6 +142,18 @@ pub(crate) fn load_model_engines(
         },
     )
     .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    let backend = if is_cpu { "cuda" } else { flavor.as_str() };
+    let platform = [
+        poem_ir::Platform::Cuda,
+        poem_ir::Platform::Metal,
+        poem_ir::Platform::Wgpu,
+        poem_ir::Platform::Vulkan,
+        poem_ir::Platform::Xla,
+        poem_ir::Platform::Cerebras,
+    ]
+    .into_iter()
+    .find(|p| p.backend() == backend);
+    served_program(m, resolved_model.path(), &base_overrides, platform)?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -441,9 +453,12 @@ fn load_without_engine(
     let metadata = resolved
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-    let deployment = checkpoint::file::serve::stamp_of(&artifact)?
-        .map(|stamp| stamp.deployment)
-        .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?;
+    let deployment = match served_program(m, &artifact, &m.overrides()?, None)? {
+        Some(name) => name,
+        None => checkpoint::file::serve::stamp_of(&artifact)?
+            .map(|stamp| stamp.deployment)
+            .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?,
+    };
     let config =
         translate::build_without_engine(user_cfg, builtins, &artifact, &deployment, metadata)
             .context("translating to bootstrap::Config")?;
@@ -464,6 +479,80 @@ fn load_without_engine(
         },
         config,
     })
+}
+
+/// Serves a program over the checkpoint at `checkpoint` (an artifact's
+/// planes lowered for `platform`, the boot's backend): the one `[model] spec`
+/// names, else the one an artifact's stamp names or a checkpoint is read by.
+/// Its deployment's name. None where a package serves: by the artifact's
+/// stamp, or because no entry reads the checkpoint.
+fn served_program(
+    m: &config::ModelConfig,
+    checkpoint: &Path,
+    overrides: &runtime::engine::load::Overrides,
+    platform: Option<poem_ir::Platform>,
+) -> Result<Option<String>> {
+    runtime::catalog::clear_program();
+    let said = |why: &dyn std::fmt::Display| anyhow!("model {:?}: {why}", m.name);
+    let spec = match &m.spec {
+        Some(spec) => spec.clone(),
+        None => {
+            let Some(entry) = unnamed_entry(checkpoint, platform).map_err(|why| said(&why))? else {
+                return Ok(None);
+            };
+            m.refuse_unserved_keys(&entry)?;
+            entry
+        }
+    };
+    let served = runtime::catalog::serve_program(&spec, checkpoint, overrides.kv, platform)
+        .map_err(|why| said(&why))?;
+    // A driver this build has not is refused before any weight is read.
+    if let Some(program) = served.program().map(|s| &s.program)
+        && let Some((driver, _)) = program.driver()
+    {
+        runtime::inferlet::driver::find(program.entry(), &driver, &translate::drivers())
+            .map_err(|why| said(&why))?;
+    }
+    tracing::info!(
+        model = m.name,
+        entry = served.origin_name(),
+        deployment = served.name,
+        parts = ?served.deploy.parts,
+        drafter = ?served.deploy.drafter,
+        weights = ?served.deploy.weights,
+        "a program serves the checkpoint as stored"
+    );
+    Ok(Some(served.name))
+}
+
+/// The entry serving `checkpoint`, no `spec` naming one: the one an
+/// artifact's stamp names, or the one that reads a checkpoint
+/// ([`runtime::catalog::identify_entry`]); none where a package serves it.
+fn unnamed_entry(checkpoint: &Path, platform: Option<poem_ir::Platform>) -> Result<Option<String>> {
+    use runtime::catalog::Unidentified;
+    use runtime::engine::load;
+    if let Some(stamp) = checkpoint::file::serve::stamp_of(checkpoint)? {
+        // An entry this build embeds. Another's (a path's) is the config's
+        // to name: the load says so.
+        return Ok(stamp
+            .package
+            .strip_suffix(".poem")
+            .filter(|stem| runtime::catalog::entries().contains(stem))
+            .map(str::to_string));
+    }
+    let Some(platform) = platform else {
+        return Ok(None);
+    };
+    let source = load::open_source(checkpoint)?;
+    let metadata = load::checkpoint_metadata(checkpoint)?;
+    match runtime::catalog::identify_entry(checkpoint, &source, &metadata, platform) {
+        Ok(served) => Ok(Some(served.name)),
+        Err(several @ Unidentified::Several { .. }) => Err(anyhow!("{checkpoint:?}: {several}")),
+        Err(none) => {
+            tracing::info!(?checkpoint, "{none}; trying the catalog's packages");
+            Ok(None)
+        }
+    }
 }
 
 fn artifact_name(path: &Path) -> String {

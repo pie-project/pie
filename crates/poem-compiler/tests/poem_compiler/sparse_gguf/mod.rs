@@ -68,6 +68,44 @@ fn write(path: &Path, kvs: &[(&str, Kv)], names: &[String]) {
         .unwrap();
 }
 
+/// Writes a GGUF at `path` holding `tensors` (name, shape slowest axis
+/// first, whether bf16 or f32) as a hole: a checkpoint read by its names,
+/// shapes and types, its bytes never read.
+pub fn sized(path: &Path, tensors: &[(String, Vec<u64>, bool)]) -> ztensor::Source {
+    fn s(out: &mut Vec<u8>, x: &str) {
+        out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+        out.extend_from_slice(x.as_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let mut at = 0u64;
+    for (name, shape, bf16) in tensors {
+        s(&mut out, name);
+        out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for n in shape.iter().rev() {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        let (kind, width) = if *bf16 { (30u32, 2) } else { (0, 4) };
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&at.to_le_bytes());
+        at += (shape.iter().product::<u64>() * width).next_multiple_of(32);
+    }
+    while !out.len().is_multiple_of(32) {
+        out.push(0);
+    }
+    let len = out.len() as u64 + at;
+    std::fs::write(path, &out).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    ztensor_compat::index(path).unwrap()
+}
+
 /// A scratch directory, removed when dropped.
 pub struct Scratch(pub PathBuf);
 
@@ -86,32 +124,48 @@ impl Drop for Scratch {
     }
 }
 
-/// The reads the deployment `id` (weights `w`, one rank) asks of a GGUF
-/// stating `kvs`: grown, name by name, until its import asks for no tensor
-/// the GGUF does not name.
+/// The reads the older package's model `id` (weights `w`, one rank) asks of
+/// a GGUF stating `kvs`, as [`sparse_by`] grows it.
 pub fn reads(dir: &Path, id: &str, w: poem::Dtype, kvs: &[(&str, Kv)]) -> Vec<String> {
     let package = poem_compiler::catalog::package_of(id).expect("a package holds the model");
     let deploy = poem::star::Deploy {
         weights: vec![w.into()],
-        kv: poem::Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: Vec::new(),
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
+        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
     };
-    let mut names: Vec<String> = Vec::new();
+    reads_by(dir, id, kvs, |src| {
+        package.import(id, &deploy, src, poem::Platform::Metal)
+    })
+}
+
+/// The reads `import` asks of a GGUF stating `kvs`, as [`sparse_by`] grows
+/// it.
+pub fn reads_by<T>(
+    dir: &Path,
+    tag: &str,
+    kvs: &[(&str, Kv)],
+    import: impl Fn(&ztensor::Source) -> Result<T, poem::import::Error>,
+) -> Vec<String> {
+    sparse_by(dir, tag, kvs, &[], import).1
+}
+
+/// A GGUF stating `kvs`, `seed` named first (a spelling of several `import`
+/// would take), grown name by name until `import` asks for no tensor it does
+/// not name: its path, and the reads asked of it.
+pub fn sparse_by<T>(
+    dir: &Path,
+    tag: &str,
+    kvs: &[(&str, Kv)],
+    seed: &[String],
+    import: impl Fn(&ztensor::Source) -> Result<T, poem::import::Error>,
+) -> (PathBuf, Vec<String>) {
+    let mut names: Vec<String> = seed.to_vec();
     loop {
-        let path = dir.join(format!("{id}-{}.gguf", names.len()));
+        let path = dir.join(format!("{tag}-{}.gguf", names.len()));
         write(&path, kvs, &names);
         let src = ztensor_compat::index(&path).unwrap();
-        let (read, log) =
-            poem::import::recording(|| package.import(id, &deploy, &src, poem::Platform::Metal));
+        let (read, log) = poem::import::recording(|| import(&src));
         match read {
-            Ok(_) => return log,
+            Ok(_) => return (path, log),
             Err(poem::import::Error::Missing(name)) => {
                 let first = name.split("` or `").next().unwrap().to_string();
                 assert!(
@@ -120,7 +174,7 @@ pub fn reads(dir: &Path, id: &str, w: poem::Dtype, kvs: &[(&str, Kv)]) -> Vec<St
                 );
                 names.push(first);
             }
-            Err(why) => panic!("`{id}` does not read the GGUF: {why}"),
+            Err(why) => panic!("`{tag}` does not read the GGUF: {why}"),
         }
     }
 }

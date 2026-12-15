@@ -46,7 +46,7 @@ fn each_vision_language_size_states_what_its_release_s_tokenizer_json_does() {
                     assert_eq!(release["kind"], "byte_bpe", "{at}");
                     // A spec stating no split takes the file's.
                     if let Some(split) = split {
-                        assert_eq!(json!(split), release["split"], "{at}: split");
+                        assert_eq!(json!(split.one()), release["split"], "{at}: split");
                     }
                     assert_eq!(
                         json!(prefer_whole_token),
@@ -60,7 +60,7 @@ fn each_vision_language_size_states_what_its_release_s_tokenizer_json_does() {
                 } => {
                     assert_eq!(release["kind"], "sentencepiece_bpe", "{at}");
                     assert_eq!(release["prepend"], "none", "{at}");
-                    assert_eq!(*prepend, Prepend::None, "{at}: prepend");
+                    assert_eq!(*prepend, Some(Prepend::None), "{at}: prepend");
                     assert_eq!(json!(unk_id), release["unk"], "{at}: unknown");
                 }
                 other => panic!("{at}: {other:?}"),

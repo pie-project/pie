@@ -121,7 +121,7 @@ fn a_masked_prompt_runs_the_ladders_programs() {
         2, 3, 5, 7, 8, 14, 15, 16, 17, 29, 30, 31, 32, 63, 64, 100, 127,
     ];
     let rules = engine::StepRules::runtime();
-    let mut shell = shell_of("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", Some(&rules));
+    let mut shell = shell_of("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", Some(&rules));
     shell
         .warm_maintenance()
         .expect("the maintenance programs lay");
@@ -250,7 +250,7 @@ fn a_masked_prompt_runs_the_ladders_programs() {
 
 #[test]
 fn prompts_of_nearby_lengths_trace_no_new_program() {
-    let mut shell = shell("qwen35-d0.8b-bf16-kv-bf16");
+    let mut shell = shell("qwen35_d0p8b-bf16-kv-bf16");
     prefill(&mut shell, 551);
     let first = shell.device().dry_texts().len();
     // A tail of one row is a decode fire, which runs the decode programs.
@@ -268,7 +268,7 @@ fn prompts_of_nearby_lengths_trace_no_new_program() {
 
 #[test]
 fn the_slots_a_request_lands_in_trace_no_new_program() {
-    let mut shell = shell("qwen35-d0.8b-bf16-kv-bf16");
+    let mut shell = shell("qwen35_d0p8b-bf16-kv-bf16");
     let facts = shell.chunk_facts();
     let mut refs = Refs::of_facts(facts.clone());
     let kv = facts.shapes[0].id;
@@ -366,7 +366,7 @@ fn decode_text(shell: &mut Shell, lanes: u32) -> usize {
 
 #[test]
 fn a_hybrid_decode_program_does_not_grow_with_its_lanes() {
-    let mut shell = shell("qwen35-d0.8b-bf16-kv-bf16");
+    let mut shell = shell("qwen35_d0p8b-bf16-kv-bf16");
     let at_32 = decode_text(&mut shell, 32);
     let at_64 = decode_text(&mut shell, 64);
     // Unrolled, each round of 16 lanes added its gather, step and scatter to

@@ -45,7 +45,7 @@ pub fn closure(
     };
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == package)
+        .filter(|d| d.package().is_some_and(|p| p.name() == package))
     {
         let id = d.model.id.as_str();
         let entry = sizes
@@ -127,7 +127,8 @@ pub fn lanes_against(program: &Program, deployment: &str) -> Result<usize, Strin
     let mut knobs = knobs(d)?;
     acts_by_group(&mut knobs, program.groups())?;
     let old = d
-        .package
+        .package()
+        .unwrap()
         .trace(&d.model.id, &d.deploy, &d.name, Platform::Cuda)
         .map_err(|e| format!("`{deployment}` does not trace: {e:#}"))?;
     let new = program

@@ -1,0 +1,37 @@
+# The small DeepSeek-V4 base: six bf16 layers, the first dense, its first
+# three pooling at 1, 2 and 4 without a compressor, the rest routed among 64
+# experts; read from transformers' deepseek-v3 names or GGUF's. No public
+# release of it is named, and its tokenizer, DeepSeek-V4's, is unverified
+# against one.
+
+load("./lib/deepseek4.poem", "deepseek4")
+
+SIZE = struct(
+    layers = 6,
+    vocab = 129280,
+    variant = "v4_base",
+    hidden = 2048,
+    dense_layers = 1,
+    pool = [1, 2, 4, None, None, None],
+    heads = 16,
+    head_dim = 128,
+    q_lora = 768,
+    o_lora = 512,
+    rope_dim = 64,
+    theta = 10000.0,
+    window = 2048,
+    streams = 4,
+    gate_eps = 1e-6,
+    alpha = 2.0,
+    sinkhorn = 20,
+    dense_inter = 5632,
+    experts = 64,
+    top_k = 6,
+    moe_inter = 1024,
+    renorm = False,
+    scaling = 2.5,
+    swiglu_limit = 7.0,
+    norm_eps = 1e-5,
+)
+
+MODEL = deepseek4(SIZE)

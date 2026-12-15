@@ -228,7 +228,7 @@ const ROWS: [&str; 11] = [
     "minimax-m3-mini-bf16-kv-bf16",
     "nemotron3-nano-mini-bf16-kv-bf16",
     "qwen3-30b-a3b-mini-bf16-kv-bf16",
-    "qwen35-d0.8b-bf16-kv-bf16",
+    "qwen35_d0p8b-bf16-kv-bf16",
     "dots3-note-mini-bf16-kv-bf16",
     "inkling-mini-l7-e8-bf16-kv-bf16",
 ];
@@ -277,11 +277,8 @@ fn a_joined_projection_answers_what_its_legs_answer() {
 fn check(name: &str) {
     let row =
         poem_compiler::catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
-    let mut unjoined = row
-        .package
-        .trace(&row.model.id, &row.deploy, &row.name, Platform::Cuda)
-        .expect("the row traces");
-    // A package leaving its cuts to the compiler states them once they are
+    let mut unjoined = row.recorded(Platform::Cuda).expect("the row traces");
+    // A model leaving its cuts to the compiler states them once they are
     // inferred, as the lowering does before it joins.
     poem_compiler::shard::infer::resolve(&mut unjoined, row.deploy.tp);
     let joins = poem_compiler::pack::joins(&unjoined);

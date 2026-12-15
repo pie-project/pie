@@ -1,5 +1,6 @@
-//! The ChatML driver: Qwen 3.5 / 3.6 chat over the OpenAI, Anthropic and
-//! Gemini APIs.
+//! The ChatML driver: Qwen 3.5–3.8 and Qwen3-Next chat over the OpenAI,
+//! Anthropic and Gemini APIs. Where those releases' templates differ, the
+//! deployment's `driver_args` name the variant ([`template::Variant`]).
 //!
 //! `main` reads the gateway's envelope into a request ([`inferlet_wire`]),
 //! renders its prompt with the ChatML template ([`template`], [`prompt`]),
@@ -22,14 +23,14 @@ use inferlet::step;
 use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
-    Logprob, LogprobsMode, ResponseFormat, Token, emit_error, emit_json, parse_chat, sse_content,
-    sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
-    sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
+    Logprob, LogprobsMode, ResponseFormat, Token, ToolChoice, emit_error, emit_json, parse_chat,
+    sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens,
+    sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 
 use crate::demux::{Demux, Event, Text};
 use crate::relay::Relay;
-use crate::template::{Specials, Template, tool_call_grammar};
+use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar};
 
 /// How a fire refused because the host stopped the process reads: this,
 /// then the reason. The runtime's `policy::STOPPED`.
@@ -61,7 +62,10 @@ async fn main(input: String) -> Result<String, String> {
         (envelope.continuable, envelope.continuation.clone())
     };
     let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
-    let template = Template::new(inferlet::model::encode, Specials::of_model()?);
+    // The deployment's variant of the template: its config, never the model.
+    let template = Variant::of_args(&envelope.driver_args)
+        .and_then(|variant| Template::new(inferlet::model::encode, Specials::of_model()?, variant))
+        .map_err(|e| emit_error(ApiError::openai_server(e)))?;
     let continued = continues.map(|c| c.tokens).unwrap_or_default();
 
     let outcomes = join_all((0..n).map(|index| {
@@ -122,40 +126,81 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
 /// that holds only after a trigger (a structural tag), free stretches and
 /// all, so it goes a fire at a time throughout.
 enum Guide {
-    Matcher(Matcher),
+    /// A grammar over the whole answer. It ends at a stop token, which its
+    /// mask allows once the grammar could end: a grammar that could end may
+    /// also go on (`1`, of an integer, to `12`), and which is the model's
+    /// choice.
+    Matcher {
+        matcher: Matcher,
+        stops: [u32; 2],
+        ended: bool,
+    },
     Trigger(Trigger),
+    /// A grammar that holds only once the thinking block the cue opened
+    /// closes (on `close`): a forced call is the answer after the
+    /// reasoning, not the reasoning itself.
+    Held {
+        close: u32,
+        then: Box<Guide>,
+    },
 }
 
 impl Guide {
+    fn whole(matcher: Matcher, stops: [u32; 2]) -> Self {
+        Self::Matcher {
+            matcher,
+            stops,
+            ended: false,
+        }
+    }
+
     /// The tokens allowed next as a packed bitmask, empty for any.
     fn mask(&self) -> Vec<u32> {
         match self {
-            Self::Matcher(m) => m.mask(),
+            Self::Matcher { matcher, .. } => matcher.mask(),
             Self::Trigger(t) => trigger::mask(t),
+            Self::Held { .. } => Vec::new(),
         }
     }
 
-    fn accept(&mut self, token: u32) -> Result<(), String> {
+    /// The guide after `token`: a held grammar holds from past the token
+    /// that closes the block on.
+    fn accept(self, token: u32) -> Result<Self, String> {
         match self {
-            Self::Matcher(m) => m
-                .accept_tokens(&[token])
-                .map_err(|e| format!("token {token} rejected: {e:?}")),
-            Self::Trigger(t) => trigger::accept(t, token),
+            Self::Held { close, then } => Ok(if token == close {
+                *then
+            } else {
+                Self::Held { close, then }
+            }),
+            Self::Matcher { matcher, stops, .. } => {
+                matcher
+                    .accept_tokens(&[token])
+                    .map_err(|e| format!("advance grammar: token {token} rejected: {e:?}"))?;
+                Ok(Self::Matcher {
+                    matcher,
+                    stops,
+                    ended: stops.contains(&token),
+                })
+            }
+            Self::Trigger(mut t) => {
+                trigger::accept(&mut t, token).map_err(|e| format!("advance grammar: {e}"))?;
+                Ok(Self::Trigger(t))
+            }
         }
-        .map_err(|e| format!("advance grammar: {e}"))
     }
 
-    /// The grammar ended the turn (a trigger's never does).
+    /// The grammar ended the turn, a stop token accepted: nothing may follow
+    /// it, whatever the request does with stops (a trigger's never does).
     fn is_terminated(&self) -> bool {
         match self {
-            Self::Matcher(m) => m.is_terminated(),
-            Self::Trigger(_) => false,
+            Self::Matcher { ended, .. } => *ended,
+            Self::Trigger(_) | Self::Held { .. } => false,
         }
     }
 }
 
 /// The grammar a request holds the output to, live.
-fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
+fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>, String> {
     let forced = req.forces_tool_call();
     let formatted = req.response_format != ResponseFormat::Text;
     if forced && formatted {
@@ -168,10 +213,12 @@ fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
         if callable.is_empty() {
             return Err("tool_choice names a tool that is not in `tools`".into());
         }
-        let source = tool_call_grammar(&callable)
+        // A tool named is called once; `required` may call several times.
+        let one = matches!(req.tool_choice, ToolChoice::Named(_));
+        let source = tool_call_grammar(&callable, xml, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Guide::Matcher(Matcher::new(&grammar))));
+        return Ok(Some(Guide::whole(Matcher::new(&grammar, &stops), stops)));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -197,7 +244,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Guide::Matcher(Matcher::new(&grammar))))
+    Ok(Some(Guide::whole(Matcher::new(&grammar, &stops), stops)))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.
@@ -315,6 +362,11 @@ async fn generate(
     continued: &[u32],
 ) -> Result<Finished, String> {
     let streaming = protocol.streams(&req);
+    // Ahead of the stream's first frame: a grammar that cannot be built is
+    // the request's mistake, a 400 in its protocol's shape.
+    let stops = t.specials.stops();
+    let mut matcher = guide(&req, stops, t.variant.tools.xml_calls())
+        .map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
@@ -328,18 +380,39 @@ async fn generate(
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
-    let stops = t.specials.stops();
-    let mut matcher = guide(&req, stops)?;
-    let thinking = prompt::thinks(&req);
+    // A grammar that holds from the first token (a forced call, a JSON
+    // response_format) under a cue that opened a thinking block: the model
+    // reasons first, and the answer is held to the grammar once the block
+    // closes (as vLLM holds a guided answer past the reasoning). A raw
+    // prompt has no cue, so its grammar holds from the first token. A
+    // structural tag waits for its own triggers.
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    if whole
+        && prompt.thinking
+        && let Some((_, close)) = t.think
+    {
+        matcher = matcher.map(|then| Guide::Held {
+            close,
+            then: Box::new(then),
+        });
+    }
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
-        (t.specials.think_open, t.specials.think_close),
-        thinking,
+        t.think,
+        prompt.thinking,
         host.short_id.clone(),
         req.choice,
         callable,
+        t.variant.tools.xml_calls(),
     );
+    if t.variant.tools == ToolSyntax::Coder {
+        demux.python(&req.callable_tools());
+    }
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }
@@ -463,8 +536,8 @@ async fn generate(
             };
             for (id, lp) in batch {
                 sampled += 1;
-                if let Some(m) = matcher.as_mut() {
-                    m.accept(id)?;
+                if let Some(m) = matcher.take() {
+                    matcher = Some(m.accept(id)?);
                 }
                 // One token's turn: named, counted, ended on a stop, classified.
                 relay.borrow_mut().note(id);
@@ -588,3 +661,6 @@ async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) 
     .await;
     outputs.into_iter().flatten().collect()
 }
+
+#[cfg(test)]
+mod golden;

@@ -1,5 +1,3 @@
-# TRANSITION ONLY: the Qwen 3.5 family sits under `lib/` (the shared helpers' place) while `../qwen35.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/qwen35.poem`.
-#
 # The Qwen 3.5 / 3.6 family as a program: `qwen35(c)` is the model a size's
 # entry binds (`MODEL = qwen35(SIZE)`), `c` its dimensions. Its weights state
 # no dtype: the deployment's precisions hold them. Its kv rows are kept at the
@@ -70,19 +68,21 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 # Qwen 3.8's: Qwen 3.5's, and its audio tokens pinned after.
+QWEN38_SPECIALS = dict(QWEN35_SPECIALS, **{
+    "<|audio_start|>": 248070,
+    "<|audio_end|>": 248071,
+    "<tts_pad>": 248072,
+    "<tts_text_bos>": 248073,
+    "<tts_text_eod>": 248074,
+    "<tts_text_bos_single>": 248075,
+    "<|audio_pad|>": 248076,
+})
+
 QWEN38_TOKENIZER = tokenizer.byte_bpe(
     vocab = 248077,
     split = QWEN4_SPLIT_REGEX,
     nfc = True,
-    specials = dict(QWEN35_SPECIALS, **{
-        "<|audio_start|>": 248070,
-        "<|audio_end|>": 248071,
-        "<tts_pad>": 248072,
-        "<tts_text_bos>": 248073,
-        "<tts_text_eod>": 248074,
-        "<tts_text_bos_single>": 248075,
-        "<|audio_pad|>": 248076,
-    }),
+    specials = QWEN38_SPECIALS,
 )
 
 # Qwen 3's, which Qwen 3.5 3B and Qwen3-Next keep: byte-level BPE, its
@@ -210,6 +210,10 @@ IMAGE = media.image(
     resize = resize.smart(factor = PATCH * MERGE, min_pixels = 65536, max_pixels = 16777216),
     mean = MEAN,
     std = STD,
+    # TRANSITIONAL: the tokens today's host splices a still between and
+    # fills it with; Phase 4 (media.wit, a driver assembling a still's
+    # tokens) deletes them.
+    markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
 )
 
 def gated_attn(c, kv):
@@ -236,7 +240,9 @@ def gated_attn(c, kv):
         # A model reading stills places each token by M-RoPE.
         pos = inputs.mrope_positions() if vision else inputs.positions()
         mode = rotary.mrope([11, 11, 10], "interleaved", c.rotary_dim) if vision else rotary.partial(c.rotary_dim)
-        q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = rope_scaling(None))
+        # A deployment may stretch it by YaRN over the native 262144 tokens
+        # (the cards: factor 4 toward a million).
+        q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = stretched(262144))
         ops.attn.kv_append(k, v, pages, write_page, write_offset)
         if plan != None:
             o = ops.attn.paged(q, plan, pages, None, hd, c.kv_heads, sm_scale)
@@ -665,11 +671,12 @@ def read_head(b, d, part, p, mtp, hidden):
     if mtp:
         tensor("norm.w", p + ".norm.weight")
 
-def read_drafts(b, s, hidden):
+def read_drafts(b, s, hidden, eagle):
     """The draft head a checkpoint holds: MTP's under `mtp.` (or `aux.`,
-    where a head is shipped apart), EAGLE's under `aux.`. While the probe
-    runs, each one's names are noted; an import reads the one its state
-    holds, MTP's with its norms, EAGLE's without."""
+    where a head is shipped apart), EAGLE's under `aux.` where the model
+    drafts by one (`eagle`). While the probe runs, each one's names are
+    noted; an import reads the one its state holds, MTP's with its norms,
+    EAGLE's without."""
     if not hasattr(s, "mtp"):
         return
     d = s.mtp
@@ -680,7 +687,7 @@ def read_drafts(b, s, hidden):
     probing = not b.reads_weights
     if probing or (d != None and d.pre_fc != None):
         read_head(b, d, "mtp", "aux" if aux else "mtp", True, hidden)
-    if (probing and not dflash) or (d != None and d.pre_fc == None):
+    if (probing and eagle and not dflash) or (d != None and d.pre_fc == None):
         read_head(b, d, "eagle", "aux", False, hidden)
 
 def read_routed(b, f, n, is_mlx):
@@ -709,7 +716,7 @@ def read_routed(b, f, n, is_mlx):
     read_weight(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
     b.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
 
-def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []):
+def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = [], eagle = False):
     norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
     b.read(s.embed, trunk + "embed_tokens.weight")
     b.read_expr(s.final_norm.w, norm(trunk + "norm.weight"))
@@ -733,7 +740,7 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []
     # (text-only) serves without it.
     if tower != None and hasattr(s, "tower"):
         read_tower(b, s.tower, tower, is_mlx)
-    read_drafts(b, s, s.final_norm.w.shape[0])
+    read_drafts(b, s, s.final_norm.w.shape[0], eagle)
     read_dflash(b, s, s.final_norm.w.shape[0], variants)
 
 # A Qwen3-Next checkpoint fuses its GDN's q, k, v and z: another family's.
@@ -785,32 +792,183 @@ def read_qwen3_next(b, s, c):
         read_weight(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
         b.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
 
+def spelled(names):
+    """The first of `names` the checkpoint holds, or `None`."""
+    for name in names:
+        if has(name):
+            return name
+    return None
+
+def held(names):
+    """The first of `names` the checkpoint holds; it holds one."""
+    name = spelled(names)
+    if name == None:
+        shape("` or `".join(names))
+    return name
+
+def v_head_order(prefix, heads, width, k_heads, rep):
+    """The rows taking a v-head-indexed tensor from llama.cpp's tiled order
+    (ggml's broadcast) to the blocks the scan pairs by, past `prefix` rows
+    kept as they are."""
+    idx = list(range(prefix))
+    for p in range(heads):
+        base = prefix + ((p % rep) * k_heads + p // rep) * width
+        idx.extend(range(base, base + width))
+    return idx
+
+def read_gguf(b, s, c):
+    """A GGUF, as llama.cpp's converters spell the family: its norms stored
+    `1 + w` (read less one), its GDN's v-heads tiled where the architecture
+    is `qwen35` or `qwen35moe` (or a v-grouped output says so), each reordered
+    to the scan's blocks. No GGUF spelling of a tower or an MTP head is
+    settled: those parts are not read, and serving one from a GGUF is
+    refused."""
+    less_one = lambda e: e.bias(-1.0)
+    out_grouped = attribute_value("prism.hadamard.gdn_v_grouped") == True
+    tiled = out_grouped or text_attribute("general.architecture") in ["qwen35", "qwen35moe"]
+
+    b.read(s.embed, "token_embd.weight")
+    b.read_over(s.final_norm.w, "output_norm.weight", less_one)
+    if s.head != None:
+        b.read(s.head, held(["output.weight", "token_embd.weight"]))
+
+    k_w = 2 * c.k_heads * c.k_dim
+    heads = c.v_heads
+    width = c.v_dim
+    rep = heads // c.k_heads
+    untile = tiled and rep > 1
+    sigma = lambda prefix, w: v_head_order(prefix, heads, w, c.k_heads, rep)
+
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "blk.{}.{}".format(l, leaf)
+        b.read_over(w.mixer_norm.w, n("attn_norm.weight"), less_one)
+        b.read_over(w.mlp_norm.w, held([n("ffn_norm.weight"), n("post_attention_norm.weight")]), less_one)
+        if w.attn != None:
+            a = w.attn
+            b.read(a.qg_proj, n("attn_q.weight"))
+            b.read(a.k_proj, n("attn_k.weight"))
+            b.read(a.v_proj, n("attn_v.weight"))
+            b.read(a.o_proj, n("attn_output.weight"))
+            b.read_over(a.q_norm.w, n("attn_q_norm.weight"), less_one)
+            b.read_over(a.k_norm.w, n("attn_k_norm.weight"), less_one)
+        else:
+            g = w.gdn
+            fused = spelled([n("ssm_in.weight")])
+            z_base = k_w + heads * width
+            if fused != None and untile:
+                rows = sigma(k_w, width) + [z_base + i for i in sigma(0, width)]
+                read_fused(b, [g.in_qkv, g.in_z], fused, rows = rows)
+            elif fused != None:
+                read_fused(b, [g.in_qkv, g.in_z], fused)
+            elif untile:
+                b.read_expr(g.in_qkv, src(n("attn_qkv.weight")).gather(0, sigma(k_w, width)))
+                b.read_expr(g.in_z, src(n("attn_gate.weight")).gather(0, sigma(0, width)))
+            else:
+                b.read(g.in_qkv, n("attn_qkv.weight"))
+                b.read(g.in_z, n("attn_gate.weight"))
+
+            fused = spelled([n("ssm_beta_alpha.weight")])
+            idx = sigma(0, 1)
+            if fused != None and untile:
+                read_fused(b, [g.in_b, g.in_a], fused, rows = idx + [len(idx) + i for i in idx])
+            elif fused != None:
+                read_fused(b, [g.in_b, g.in_a], fused)
+            else:
+                for leg, name in [(g.in_b, n("ssm_beta.weight")), (g.in_a, n("ssm_alpha.weight"))]:
+                    if untile:
+                        b.read_expr(leg, src(name).gather(0, idx))
+                    else:
+                        b.read(leg, name)
+
+            if untile:
+                b.read_expr(g.conv.w, src(n("ssm_conv1d.weight")).gather(0, sigma(k_w, width)))
+                b.read_expr(g.dt_bias, src(n("ssm_dt.bias")).gather(0, sigma(0, 1)))
+            else:
+                b.read(g.conv.w, n("ssm_conv1d.weight"))
+                b.read(g.dt_bias, n("ssm_dt.bias"))
+
+            logarithm = spelled([n("ssm_a_log")])
+            if logarithm != None and untile:
+                b.read_expr(g.a_log, src(logarithm).gather(0, sigma(0, 1)))
+            elif logarithm != None:
+                b.read(g.a_log, logarithm)
+            elif has(n("ssm_a")):
+                a_ = src(n("ssm_a"))
+                if untile:
+                    a_ = a_.gather(0, sigma(0, 1))
+                b.read_expr(g.a_log, a_.unary("neg_ln"))
+            else:
+                held([n("ssm_a_log")])
+
+            b.read(g.norm, n("ssm_norm.weight"))
+            if untile and not out_grouped:
+                b.read_expr(g.out_proj, src(n("ssm_out.weight")).gather(1, sigma(0, width)))
+            else:
+                b.read(g.out_proj, n("ssm_out.weight"))
+
+        f = w.mlp
+        if hasattr(f, "router"):
+            b.read(f.router, n("ffn_gate_inp.weight"))
+            b.read(f.gate, n("ffn_gate_exps.weight"))
+            b.read(f.up, n("ffn_up_exps.weight"))
+            b.read(f.down, n("ffn_down_exps.weight"))
+            b.read(f.shared.gate, n("ffn_gate_shexp.weight"))
+            b.read(f.shared.up, n("ffn_up_shexp.weight"))
+            b.read(f.shared.down, n("ffn_down_shexp.weight"))
+            b.read(f.shared_gate, n("ffn_gate_inp_shexp.weight"))
+        else:
+            b.read(f.gate, n("ffn_gate.weight"))
+            b.read(f.up, n("ffn_up.weight"))
+            b.read(f.down, n("ffn_down.weight"))
+
 def checkpoints(b, s, c, variants = []):
     """The formats a checkpoint of the family is read in; `variants` the
     block drafters of which it may hold one."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    eagle = "eagle" in getattr(c, "drafters", [])
     return [
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants),
+            extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants),
+            extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants, eagle = eagle),
         ),
         checkpoint(
             "mlx",
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(NEXT_QKVZ),
-            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants),
+            extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has(NEXT_QKVZ),
             extra = lambda b, s: read_qwen3_next(b, s, c),
         ),
+        checkpoint(
+            "gguf",
+            # A Bonsai GGUF is Hadamard-rotated (`prism.hadamard.*`): read
+            # plainly it serves noise, so its own package reads it.
+            recognizes = lambda ckpt: text_attribute("general.architecture") != None and attribute_value("prism.hadamard.sign_values") == None,
+            extra = lambda b, s: read_gguf(b, s, c),
+        ),
     ]
+
+# The chatml driver's knobs, each family's chat template's: whether a
+# turn's thinking is kept in the history it replays (`preserve_thinking`),
+# the syntax its tools are written in (`tools`), a thinking request's system turn
+# opens with a reasoning-effort instruction (`reasoning_effort`), and the
+# prompt ends inside an open `<think>` (`think_cue`). A config states one
+# as `chat`, else Qwen 3.5's.
+CHAT_QWEN35 = {"preserve_thinking": False, "tools": "xml", "reasoning_effort": False, "think_cue": True}
+# Interleaved thinking: each turn's kept in the history.
+CHAT_INTERLEAVED = {"preserve_thinking": True, "tools": "json", "reasoning_effort": False, "think_cue": True}
+CHAT_QWEN38 = {"preserve_thinking": True, "tools": "xml", "reasoning_effort": True, "think_cue": True}
+# Qwen3-Next's Instruct and Thinking releases share one configuration; its
+# Instruct template's cue opens no thinking block.
+CHAT_NEXT = {"preserve_thinking": False, "tools": "json", "reasoning_effort": False, "think_cue": False}
 
 def qwen35(c, layers = None):
     """The Qwen 3.5 model of dimensions `c`, `layers` deep (`c.layers` if
@@ -898,10 +1056,6 @@ def qwen35(c, layers = None):
             draft_depth(1)
         output("logits", logits)
 
-    # Drafting by itself (where the model ends in an attention, its draft
-    # layer's rows alone) is a drafter too, first: what a deployment naming
-    # no drafter serves.
-    drafters = (["self"] if ends_in_attn else []) + drafters
     parts = {}
     media = {}
     if ends_in_attn:
@@ -916,6 +1070,11 @@ def qwen35(c, layers = None):
     for v in variants:
         drafters.append(v.name)
         parts[v.name] = "dflash"
+    # Drafting by itself (where the model ends in an attention, its draft
+    # layer's rows alone) is a drafter too, last: a checkpoint shipping a
+    # trained head serves it, one shipping none drafts by itself.
+    if ends_in_attn:
+        drafters.append("self")
     # Imported to `target`, as the older package lays the family out: under
     # FP8 the table, the head, the router and the recurrences' beta and alpha
     # stay at the compute dtype; under 4-bit codes, the router 8-bit; the
@@ -935,6 +1094,10 @@ def qwen35(c, layers = None):
             held["tower"] = compute(target)
         return held
 
+    acts = {"proj": dtype.e4m3tile128a8}
+    if routed(c):
+        acts["experts"] = [dtype.e4m3tile128a8, dtype.nvfp4a4]
+        acts["shared"] = dtype.e4m3tile128a8
     return model(
         s,
         forward,
@@ -943,4 +1106,11 @@ def qwen35(c, layers = None):
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
         precisions = precisions,
+        # How a product computes over what a release stores: over block FP8,
+        # e4m3 activations in 1x128 blocks (W8A8, as vLLM serves Qwen's FP8
+        # releases); over ModelOpt's NVFP4, the routed experts' NVFP4 (W4A4),
+        # the shared expert's NVFP4 reading bf16.
+        acts = acts,
+        driver = "chatml",
+        driver_args = getattr(c, "chat", CHAT_QWEN35),
     )

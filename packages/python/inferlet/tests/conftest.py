@@ -558,8 +558,9 @@ class GrammarStub:
 
 
 class MatcherStub:
-    def __init__(self, grammar) -> None:
+    def __init__(self, grammar, stop_tokens) -> None:
         self.grammar = grammar
+        self.stop_tokens = stop_tokens
         self.accepted: list[int] = []
 
     def accept_tokens(self, ids) -> None:
@@ -577,7 +578,7 @@ class MatcherStub:
         self.accepted.clear()
 
     def fork(self):
-        m = MatcherStub(self.grammar)
+        m = MatcherStub(self.grammar, self.stop_tokens)
         m.accepted = list(self.accepted)
         return m
 

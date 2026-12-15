@@ -15,7 +15,9 @@
 
   try {
     await loadRuntime(params);
-    await pie.bootLazy(modelUrl, "engine = false\n");
+    // `spec`: the model entry serving an artifact a program's target was imported to.
+    const spec = params.get("spec");
+    await pie.bootLazy(modelUrl, `engine = false\n${spec ? `spec = ${JSON.stringify(spec)}\n` : ""}`);
     const r = {};
 
     {

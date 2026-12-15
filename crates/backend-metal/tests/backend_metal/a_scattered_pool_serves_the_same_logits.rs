@@ -278,14 +278,12 @@ fn fixture(model: &str) -> Fixture {
 
 /// The model's fixture, cut to `layers` where stated.
 pub(super) fn fixture_of(model: &str, layers: Option<u32>) -> Fixture {
-    let package = poem_compiler::catalog::package_of(model).expect("the model is listed");
     let deploy = poem::star::Deploy {
         layers,
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
-    let trace = package
-        .trace(model, &deploy, model, Platform::Metal)
-        .unwrap_or_else(|why| panic!("`{model}` traces: {why:#}"));
+    let trace = poem_compiler::catalog::traced(model, &deploy, model, Platform::Metal)
+        .unwrap_or_else(|why| panic!("`{model}` traces: {}", why.0));
     fixture_from(trace, &format!("{model}-{}", layers.unwrap_or(0)))
 }
 
@@ -885,7 +883,7 @@ fn a_refused_evacuation_moves_nothing() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    for model in ["qwen3-micro-text", "qwen35-tiny"] {
+    for model in ["qwen3-micro-text", "qwen35_tiny"] {
         let fixture = fixture(model);
         const STEPS: usize = 8;
         let profiles = Profiles::new(&format!("refused-evacuation-{model}"));
@@ -964,7 +962,7 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen35-tiny", true);
+    check("qwen35_tiny", true);
 }
 
 /// Caps each buffer of a pool loaded while it lives at one segment, so a
@@ -995,7 +993,7 @@ fn a_pool_over_buffers_serves_the_same_logits() {
     }
     let _over = OverBuffers::cap();
     check("qwen3-micro-text", false);
-    check("qwen35-tiny", true);
+    check("qwen35_tiny", true);
 }
 
 /// A gated-delta hybrid's record cut into pieces on device: its chunk aimed
@@ -1010,7 +1008,7 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let model = "qwen35-tiny";
+    let model = "qwen35_tiny";
     const CHUNK: u64 = 256 << 10;
     let pieces = load_near(&fixture(model), CONTEXT, Some(CHUNK))
         .pool_layout()

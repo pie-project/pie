@@ -264,7 +264,7 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
             .cloned()
             .collect()
     };
-    let plain = trace_of("qwen36-27b", Dtype::Bf16, Dtype::Bf16, Platform::Metal);
+    let plain = trace_of("qwen36_27b", Dtype::Bf16, Dtype::Bf16, Platform::Metal);
     assert!(
         signs(&plain).is_empty(),
         "a plain qwen36-27b arms no rotation and reads no signs",
@@ -305,7 +305,7 @@ fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(
     rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
 ) {
     for platform in [Platform::Metal, Platform::Cuda] {
-        let trace = trace_of("qwen36-27b", Dtype::Bf16, Dtype::Bf16, platform);
+        let trace = trace_of("qwen36_27b", Dtype::Bf16, Dtype::Bf16, platform);
         let (total, ..) = tally(&trace);
         assert_eq!(
             total, 0,

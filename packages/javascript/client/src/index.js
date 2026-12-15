@@ -837,6 +837,10 @@ export class PieClient {
     /**
      * A matcher at the start of one grammar, or of any JSON given none. The
      * grammar compiles where a process binds it, and an error fails that launch.
+     * It ends at the stop tokens the model's template states; a model served
+     * by a program states none, so its guest must check that the matcher is
+     * terminated before asking for a mask, which traps once nothing more may
+     * come.
      * @param {{jsonSchema?: string, regex?: string, ebnf?: string}} [grammar]
      */
     async matcher({ jsonSchema, regex, ebnf } = {}) {

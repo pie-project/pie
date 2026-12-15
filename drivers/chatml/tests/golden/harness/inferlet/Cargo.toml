@@ -1,0 +1,7 @@
+[package]
+name = "inferlet"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+chat-template = { path = "../../../../../../crates/chat-template" }
+tokenizer = { path = "../../../../../../crates/tokenizer" }

@@ -32,9 +32,30 @@ pub fn read_all(
         .collect()
 }
 
+/// Whether the checkpoint at `weights` ships a tokenizer `program`'s
+/// statement of its own refuses: its size, its split or a special it pins.
+/// One shipping none is refused by no statement.
+#[must_use]
+pub fn refuses(program: &poem::star::Program, weights: &Path) -> bool {
+    program
+        .tokenizers()
+        .values()
+        .any(|(spec, candidates)| held(spec, candidates, weights).is_err())
+}
+
 /// The tokenizer `spec` states, read from the first of `candidates` the
 /// checkpoint at `weights` holds.
 pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<Tokenizer> {
+    held(spec, candidates, weights)?.ok_or_else(|| {
+        anyhow!(
+            "the checkpoint at {} holds none of the tokenizer candidates {candidates:?}",
+            weights.display()
+        )
+    })
+}
+
+/// [`read`], none where the checkpoint holds no candidate.
+fn held(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<Option<Tokenizer>> {
     if candidates.is_empty() {
         bail!(
             "the model's `checkpoints(b, s)` names no candidate to read it from \
@@ -51,8 +72,33 @@ pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Resu
             Candidate::File(relative) => {
                 let path = dir.join(relative);
                 if path.is_file() {
-                    return Tokenizer::from_spec_file(spec, &path);
+                    return Tokenizer::from_spec_file(spec, &path).map(Some);
                 }
+            }
+            Candidate::VocabMerges { vocab, merges } => {
+                let (vocab, merges) = (dir.join(vocab), dir.join(merges));
+                if vocab.is_file() && merges.is_file() {
+                    return Tokenizer::from_spec_pair(spec, &vocab, &merges).map(Some);
+                }
+            }
+            Candidate::CharMap { file, key } => {
+                let path = dir.join(file);
+                if path.is_file() {
+                    return Tokenizer::from_spec_char_map(spec, &path, key).map(Some);
+                }
+            }
+            Candidate::GgufJson(key) => {
+                let Some(gguf) = gguf_of(weights)? else {
+                    continue;
+                };
+                let attributes = checkpoint::file::zt::parse_attributes(&gguf)
+                    .map_err(|why| anyhow!("reading {}: {why}", gguf.display()))?;
+                let Some(json) = attributes.text(key) else {
+                    continue;
+                };
+                return Tokenizer::from_spec(spec, Source::HfJson(json.as_bytes()))
+                    .map(Some)
+                    .with_context(|| format!("reading {}'s {key}", gguf.display()));
             }
             Candidate::GgufMetadata => {
                 let Some(gguf) = gguf_of(weights)? else {
@@ -73,14 +119,12 @@ pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Resu
                         merges: &tables.merges,
                     }),
                 )
-                .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display()));
+                .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display()))
+                .map(Some);
             }
         }
     }
-    bail!(
-        "the checkpoint at {} holds none of the tokenizer candidates {candidates:?}",
-        weights.display()
-    )
+    Ok(None)
 }
 
 /// The GGUF file whose metadata `weights` carries: `weights` itself when it
@@ -237,6 +281,27 @@ mod tests {
         out
     }
 
+    /// A GGUF v3 with no tensors whose metadata holds `json` as a string
+    /// under `key`.
+    fn gguf_holding(key: &str, json: &[u8]) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, s: &[u8]) {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s);
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.extend(2u64.to_le_bytes());
+        string(&mut out, b"general.architecture");
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, b"test");
+        string(&mut out, key.as_bytes());
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, json);
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out
+    }
+
     fn candidates(list: &[&str]) -> Vec<String> {
         list.iter().map(|c| c.to_string()).collect()
     }
@@ -325,7 +390,7 @@ mod tests {
         // where the file normalizes.
         let spec_of = |nfc| TokenizerSpec {
             kind: Kind::ByteBpe {
-                split: from_json.split_regex().map(str::to_string),
+                split: from_json.split_regex().map(Into::into),
                 prefer_whole_token: false,
                 nfc,
                 collapse_whitespace: false,
@@ -468,5 +533,110 @@ mod tests {
             texts.push(format!("  {a}  "));
         }
         texts
+    }
+
+    #[test]
+    fn a_tokenizer_json_under_a_gguf_key_reads_as_the_file_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.gguf");
+        std::fs::write(
+            &file,
+            gguf_holding("test.tokenizer.json", &tokenizer_json()),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), tokenizer_json()).unwrap();
+        let held = read(
+            &spec(),
+            &candidates(&["gguf-json:test.tokenizer.json"]),
+            &file,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let json = read(&spec(), &candidates(&["tokenizer.json"]), &file).unwrap();
+        for text in ["abc ab<|end|>", "cab  ba 12!", ""] {
+            assert_eq!(held.encode(text), json.encode(text), "{text:?}");
+        }
+        // A key the metadata does not hold is passed over, and so is a
+        // checkpoint that is no GGUF.
+        let order = candidates(&["gguf-json:other.tokenizer.json", "tokenizer.json"]);
+        read(&spec(), &order, &file).unwrap();
+        let st = dir.path().join("model.safetensors");
+        std::fs::write(&st, b"not a gguf").unwrap();
+        read(&spec(), &order, &st).unwrap();
+        let why = format!(
+            "{:#}",
+            read(
+                &spec(),
+                &candidates(&["gguf-json:other.tokenizer.json"]),
+                &file
+            )
+            .err()
+            .expect("refused")
+        );
+        assert!(
+            why.contains("holds none of the tokenizer candidates"),
+            "{why}"
+        );
+        assert!(Candidate::parse("gguf-json:").is_err());
+    }
+
+    /// `PIE_GGUF_JSON_CHECK` names a released `tokenizer.json`: held under a
+    /// GGUF key, it spells every text as the file does.
+    #[test]
+    #[ignore = "reads the tokenizer.json `PIE_GGUF_JSON_CHECK` names"]
+    fn a_released_tokenizer_json_under_a_gguf_key_reads_as_the_file_does() {
+        let named = std::env::var("PIE_GGUF_JSON_CHECK").expect("PIE_GGUF_JSON_CHECK");
+        let bytes = std::fs::read(&named).unwrap();
+        let from_file = Tokenizer::from_file(Path::new(&named)).unwrap();
+        let spec = TokenizerSpec {
+            kind: Kind::ByteBpe {
+                split: None,
+                prefer_whole_token: false,
+                nfc: false,
+                collapse_whitespace: false,
+                lowercase: false,
+                end_of_word: None,
+            },
+            vocab: from_file.vocab_size() as u32,
+            specials: BTreeMap::new(),
+            roles: BTreeMap::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.gguf");
+        std::fs::write(&file, gguf_holding("arch.tokenizer.json", &bytes)).unwrap();
+        let held = read(
+            &spec,
+            &candidates(&["gguf-json:arch.tokenizer.json"]),
+            &file,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(held.vocab_size(), from_file.vocab_size());
+        for text in released_texts() {
+            assert_eq!(held.encode(&text), from_file.encode(&text), "{text:?}");
+        }
+    }
+
+    /// A program whose one tokenizer states `vocab` ids and pins `<|end|>`
+    /// at `end`, read from `tokenizer.json`.
+    fn program(vocab: u32, end: u32) -> poem::star::Program {
+        let entry = format!(
+            "def read(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\"])\n\
+             MODEL = model(struct(tok = tokenizer.byte_bpe(split = {SPLIT:?}, vocab = {vocab}, \
+             specials = {{\"<|end|>\": {end}}})), lambda s, inputs: None, checkpoints = read)\n"
+        );
+        let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
+        poem::star::Program::open(&source, "entry.poem").unwrap_or_else(|e| panic!("{e:#}"))
+    }
+
+    #[test]
+    fn a_program_is_ruled_out_by_a_tokenizer_its_statement_refuses() {
+        let dir = std::env::temp_dir().join(format!("pie-tok-refuses-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Shipping none refuses none.
+        assert!(!refuses(&program(300, 258), &dir));
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_json()).unwrap();
+        assert!(!refuses(&program(259, 258), &dir));
+        assert!(refuses(&program(300, 258), &dir), "a larger vocabulary");
+        assert!(refuses(&program(259, 257), &dir), "a special elsewhere");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

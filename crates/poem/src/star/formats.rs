@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::Weight;
 use crate::import::format::{Stated, attribute, config};
@@ -439,15 +440,26 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     /// A checkpoint holding nothing: what a program's formats are probed
     /// over before one is at hand.
-    pub(crate) fn empty() -> Snapshot {
-        Snapshot {
+    pub(crate) fn empty() -> Arc<Snapshot> {
+        Arc::new(Snapshot {
             names: std::collections::HashSet::new(),
             tensors: std::collections::HashMap::new(),
             attributes: None,
-        }
+        })
     }
 
-    pub(crate) fn of(src: &ztensor::Source) -> Snapshot {
+    /// `src`'s headers: the one copy of them while they are [`Shared`].
+    pub(crate) fn of(src: &ztensor::Source) -> Arc<Snapshot> {
+        let shared = SHARED.with(|s| {
+            s.borrow()
+                .as_ref()
+                .filter(|(of, _)| std::ptr::eq(*of, src))
+                .map(|(_, snapshot)| snapshot.clone())
+        });
+        shared.unwrap_or_else(|| Arc::new(Snapshot::copied(src)))
+    }
+
+    fn copied(src: &ztensor::Source) -> Snapshot {
         let tensors = src
             .names()
             .filter_map(|name| {
@@ -463,6 +475,101 @@ impl Snapshot {
             attributes: src.attributes().cloned(),
         }
     }
+}
+
+/// While held, every program read over `src` on this thread reads one copy of
+/// its headers: a release stored expert by expert names some 200,000 tensors,
+/// and trying many programs over it would copy them many times.
+pub struct Shared<'a> {
+    was: Option<(*const ztensor::Source, Arc<Snapshot>)>,
+    _src: std::marker::PhantomData<&'a ztensor::Source>,
+}
+
+impl<'a> Shared<'a> {
+    #[must_use]
+    pub fn over(src: &'a ztensor::Source) -> Shared<'a> {
+        let snapshot = Snapshot::of(src);
+        Shared {
+            was: SHARED.with(|s| s.borrow_mut().replace((std::ptr::from_ref(src), snapshot))),
+            _src: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for Shared<'_> {
+    fn drop(&mut self) {
+        SHARED.with(|s| *s.borrow_mut() = self.was.take());
+    }
+}
+
+/// The reads a program states that the checkpoint being probed cannot fill:
+/// each weight's name and why, the first ending the probe where it `stops`.
+#[derive(Default)]
+pub(crate) struct Fitting {
+    pub(crate) stops: bool,
+    pub(crate) unfit: Vec<(String, String)>,
+}
+
+/// Why `read`, one a program states by `b`'s own methods (which read no
+/// part's weights, so the model needs it), cannot be read of the checkpoint
+/// being probed: a tensor it lacks, or, where the read lands one tensor as it
+/// is stored, one of another shape. Only what an import would refuse too;
+/// what else it checks is not told here.
+fn unfit(read: &Read) -> Option<String> {
+    let (w, names) = read.sources()?;
+    source(|src| {
+        if let Some(name) = names.iter().find(|n| !src.names.contains(*n)) {
+            return Some(format!("it misses `{}` (no tensor `{name}`)", w.name));
+        }
+        let name = match read {
+            Read::One(_, name) => name,
+            Read::Expr(_, Expr::Src(name)) => name,
+            _ => return None,
+        };
+        let (shape, encoding) = src.tensors.get(name)?;
+        let count = |shape: &[u64]| shape.iter().product::<u64>();
+        // Packed codes' last axis counts words or bytes, not columns.
+        let plain = matches!(
+            encoding,
+            Ok(Encoding::Raw(
+                checkpoint::types::DType::F32
+                    | checkpoint::types::DType::F16
+                    | checkpoint::types::DType::Bf16
+            ))
+        );
+        let rows = shape.len() > 1 && w.shape.len() > 1 && shape[0] != w.shape[0];
+        (rows || (plain && count(shape) != count(&w.shape))).then(|| {
+            format!(
+                "its `{}` is {:?}, and the tensor `{name}` is {shape:?}",
+                w.name, w.shape
+            )
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+/// States `read`, refusing one the checkpoint cannot fill where a program is
+/// only asked whether it fits ([`FITTING`]).
+fn state(read: Read) -> anyhow::Result<NoneType> {
+    let stop = FITTING.with(|f| match f.borrow_mut().as_mut() {
+        Some(fitting) => match unfit(&read) {
+            Some(why) => {
+                let weight = read
+                    .sources()
+                    .map_or_else(String::new, |(w, _)| w.name.clone());
+                fitting.unfit.push((weight, why));
+                fitting.stops
+            }
+            None => false,
+        },
+        None => false,
+    });
+    if stop {
+        anyhow::bail!("the checkpoint is another model's");
+    }
+    READS.with(|r| r.borrow_mut().push(read));
+    Ok(NoneType)
 }
 
 /// A tensor a format asked of a checkpoint that does not hold it.
@@ -649,7 +756,12 @@ thread_local! {
     /// The reads the format reading a checkpoint states.
     pub(crate) static READS: RefCell<Vec<Read>> = const { RefCell::new(Vec::new()) };
     /// The checkpoint a format is recognizing or reading.
-    pub(crate) static SOURCE: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
+    pub(crate) static SOURCE: RefCell<Option<Arc<Snapshot>>> = const { RefCell::new(None) };
+    /// The one copy of a checkpoint's headers, while [`Shared`] holds it.
+    static SHARED: RefCell<Option<(*const ztensor::Source, Arc<Snapshot>)>> =
+        const { RefCell::new(None) };
+    /// Set while a program is asked how it fits a checkpoint.
+    pub(crate) static FITTING: RefCell<Option<Fitting>> = const { RefCell::new(None) };
     /// The tensor a format asked for and the checkpoint does not hold.
     static MISSED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The weights whose readers stated, while a checkpoint is read, the
@@ -903,8 +1015,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] name: String,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::One(w, name)));
-        Ok(NoneType)
+        state(Read::One(w, name))
     }
 
     /// `w` lands columns `start .. start + len` (the last axis) of the
@@ -917,8 +1028,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] len: i64,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Columns(w, name, start, len)));
-        Ok(NoneType)
+        state(Read::Columns(w, name, start, len))
     }
 
     /// `w` lands rows `start .. start + len` (the first axis) of the
@@ -931,8 +1041,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] len: i64,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Rows(w, name, start, len)));
-        Ok(NoneType)
+        state(Read::Rows(w, name, start, len))
     }
 
     /// `w` lands the rows `rows` (the first axis, in that order) of the
@@ -944,8 +1053,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] rows: UnpackList<i64>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Gathered(w, name, rows.items)));
-        Ok(NoneType)
+        state(Read::Gathered(w, name, rows.items))
     }
 
     /// `w` lands the checkpoint's tensor `name` times `factor`: packed
@@ -958,8 +1066,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
         let factor = factor.0 as f32;
-        READS.with(|r| r.borrow_mut().push(Read::Scaled(w, name, factor)));
-        Ok(NoneType)
+        state(Read::Scaled(w, name, factor))
     }
 
     /// `w` lands what `expr` computes.
@@ -969,8 +1076,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] expr: Value<'v>,
     ) -> anyhow::Result<NoneType> {
         let (w, expr) = (weight(w)?, expr_of(expr)?);
-        READS.with(|r| r.borrow_mut().push(Read::Expr(w, expr)));
-        Ok(NoneType)
+        state(Read::Expr(w, expr))
     }
 
     /// `w` lands what `over(src(name))` computes of the tensor `name`, as
@@ -988,8 +1094,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
             .eval_function(over, &[from], &[])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let expr = expr_of(expr)?;
-        READS.with(|r| r.borrow_mut().push(Read::Over(w, name, expr)));
-        Ok(NoneType)
+        state(Read::Over(w, name, expr))
     }
 
     /// `w` lands its rows from `rows`, each row's tensors joined.
@@ -1000,8 +1105,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
         let rows = rows.items.into_iter().map(|r| r.items).collect();
-        READS.with(|r| r.borrow_mut().push(Read::Stack(w, rows)));
-        Ok(NoneType)
+        state(Read::Stack(w, rows))
     }
 
     /// The contract states `tensor` as it is.
@@ -1046,8 +1150,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] names: UnpackList<String>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Concat(w, names.items)));
-        Ok(NoneType)
+        state(Read::Concat(w, names.items))
     }
 
     /// `w` lands the checkpoint's tensors `names`, joined along its first
@@ -1058,8 +1161,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] names: UnpackList<String>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::ConcatPadded(w, names.items)));
-        Ok(NoneType)
+        state(Read::ConcatPadded(w, names.items))
     }
 }
 
@@ -1187,7 +1289,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             .map(|leg| crate::star::values::weight(*leg).map(resolved))
             .collect::<anyhow::Result<Vec<_>>>()?;
         crate::Weight::joined_along(name, &legs, Some(axis))
-            .map(crate::star::values::WeightValue)
+            .map(crate::star::values::WeightValue::new)
             .map_err(|why| anyhow::anyhow!("{why}"))
     }
 

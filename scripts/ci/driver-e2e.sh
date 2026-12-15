@@ -3,24 +3,28 @@
 # (tests/builtins/test_compat.py) run against the driver in place of the
 # built-in compat inferlets.
 #
-# A STOPGAP UNTIL PHASE 6. The gateway still routes the API paths to the
-# built-in names (`COMPAT_ROUTES`: compat-openai, compat-anthropic,
-# compat-gemini). A program the operator installs under a name shadows the
-# built-in of that name (system installs resolve ahead of built-ins), so the
-# worker runs with an on-disk `inferlets_dir` seeded, before it starts, with
-# the driver's component installed under all three names. No host code
-# changes. Phase 6's generic relay to `[model] driver` replaces all of this.
+# A model whose program states a driver (`model(..., driver = "chatml")`) is
+# served by it with no script: pie embeds `drivers/*`, and the API routes'
+# names (compat-openai, compat-anthropic, compat-gemini) run it. This script
+# runs any driver over any model instead, such as one its program does not
+# state, or over a package: a program the operator installs under a name
+# shadows the built-in of that name, so the worker runs with an on-disk
+# `inferlets_dir` seeded, before it starts, with the driver's component
+# installed under all three names. With PIE_DRIVER=none nothing is installed,
+# and the routes run what pie itself routes them to.
 #
 # The host cover's warm run launches `compat-openai` too, so it runs the
-# driver: a plain chat completion, which a chat driver serves.
+# driver: a raw completion of token ids, or an estimate where it serves none.
 #
 #   bash scripts/ci/driver-e2e.sh            # the chatml driver
-#   PIE_DRIVER=none bash scripts/ci/driver-e2e.sh   # the built-ins, for comparison
+#   PIE_DRIVER=none bash scripts/ci/driver-e2e.sh   # what pie routes to by itself
 #   PIE_E2E_RECORD=out.jsonl ...             # also record tests/drivers/compare.py's replies
 #   PIE_E2E_BENCH=out.json ...               # also time greedy generation (compare.py bench)
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
 #   PIE_E2E_BOOT_SECS=900 ...               # wait longer for the server to come up (default 240)
 #   PIE_E2E_ARTIFACT=model.zt ...            # serve this artifact instead of Qwen3.5-0.8B
+#   PIE_E2E_SPEC=qwen35_d0p8b ...            # serve Qwen3.5-0.8B's checkpoint by this program
+#                                            # (`[model] spec`), not its imported artifact
 #   PIE_E2E_INSTALL="name=file.wasm ..." ... # also install programs (system) under names
 #   PIE_E2E_SUITE=0 ...                      # skip the compat API suite
 #   PIE_E2E_RELEASE=1 ...                    # the daemons built --release (for timing)
@@ -71,6 +75,7 @@ for pair in ${PIE_E2E_INSTALL:-}; do
     echo "== $wasm ($hash) installed as $name"
 done
 
+spec="${PIE_E2E_SPEC:-}"
 artifact="${PIE_E2E_ARTIFACT:-}"
 if [ -z "$artifact" ]; then
     snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
@@ -78,7 +83,17 @@ if [ -z "$artifact" ]; then
     if [ ! -f "$snap/config.json" ]; then
         uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
     fi
-    [ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
+    if [ -n "$spec" ]; then
+        # A program serves the checkpoint itself, as stored.
+        artifact="$snap"
+    else
+        [ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
+    fi
+fi
+model_spec=""
+if [ -n "$spec" ]; then
+    model_spec="spec = \"$spec\""
+    echo "== serving $artifact by the program $spec"
 fi
 
 cat > "$work/config.toml" <<TOML
@@ -87,6 +102,7 @@ listen = "127.0.0.1:$port"
 [model]
 name = "default"
 source = "$artifact"
+$model_spec
 [runtime]
 cache_dir = "$work/cache"
 inferlets_dir = "$work/inferlets"

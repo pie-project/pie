@@ -23,6 +23,11 @@ pub struct FireRequest {
     /// summed over every lane, a decode lane's included: what the engine's
     /// stated [`::engine::FireLimits::replayed_rows`] bounds a step by.
     pub replayed: u32,
+    /// A wide piece of a prompt with more of it queued behind
+    /// ([`crate::pipeline::fire::WIDE_PIECE_ROWS`]): nothing goes to the engine
+    /// behind its frame until that lands, so what follows stays where the
+    /// scheduler can drop it.
+    pub more_behind: bool,
     /// Its rs scratch is compact ([`::engine::fire::scratch_compact`], as
     /// the runtime evaluated it from what it puts in the fire).
     pub scratch_compact: bool,

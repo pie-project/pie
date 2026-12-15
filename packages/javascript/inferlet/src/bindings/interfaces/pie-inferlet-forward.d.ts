@@ -33,6 +33,8 @@
  * submits of it error with the root cause. End-of-stream is a PIPELINE
  * event, not a fire attribute: call `pipeline.close` after the last
  * submit.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function submit(on: Pipeline, slots: Array<ForwardPass | undefined>): void;
 /**
@@ -71,6 +73,17 @@ export type WorkingSet = import('./pie-inferlet-working-set.js').WorkingSet;
 export type Pipeline = import('./pie-inferlet-pipeline.js').Pipeline;
 export type Image = import('./pie-inferlet-media.js').Image;
 export type Audio = import('./pie-inferlet-media.js').Audio;
+/**
+ * The rows one fire of a pass binds, as `program` and the engine count
+ * them: `total` against `model.max-pass-rows()`, `widest-lane` (the
+ * most rows any one lane binds) against `model.max-sequence-tokens()`,
+ * a lane's seat. `widest-lane` is none for a pass that embeds tokens:
+ * its lanes' spans are the guest's own `indptr`.
+ */
+export interface PassRows {
+  total: number,
+  widestLane?: number,
+}
 /**
  * One attached media span, borrowed: the pass reads the payload out and
  * the guest keeps its handle, so one decoded image may feed two passes.
@@ -112,17 +125,6 @@ export interface MediaSpanAudio {
  *   a beam leaves the set folded past its prompt. A guest that wants the
  *   prompt state back forks the set before the search.
  */
-/**
-* The rows one fire of a pass binds, as `program` and the engine count
-* them: `total` against `model.max-pass-rows()`, `widest-lane` (the
-* most rows any one lane binds) against `model.max-sequence-tokens()`,
-* a lane's seat. `widest-lane` is none for a pass that embeds tokens:
-* its lanes' spans are the guest's own `indptr`.
-*/
-export interface PassRows {
-  total: number,
-  widestLane?: number,
-}
 export interface StateGeometry {
   positions?: Channel,
   slots?: Channel,
@@ -137,12 +139,20 @@ export interface StateGeometry {
   parentsEnd?: number,
 }
 
+/**
+* A forward-pass builder. Construction is empty; descriptor resources are
+* attached explicitly, then `program` supplies the traced container.
+* A verb taking `lane` binds that lane; row data (`embed`,
+* `state-geometry`, `readout`, `mask`) is the pass's, lane after lane.
+*/
 export class ForwardPass {
   constructor()
   /**
   * One working set per lane, in lane order; lanes sharing one state
   * their slots. Required on a lane `model.lane` says binds `state`,
   * refused on any other.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   state(lanes: Array<WorkingSet>, geom: StateGeometry): void;
   /**
@@ -150,6 +160,8 @@ export class ForwardPass {
   * same tokens resumes there: one in the scope its working set shares
   * in (`working-set.share`). Nothing on a model without one. Refused
   * on a lane whose set shares nothing, which no pass could resume.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   checkpoints(slots: Uint32Array): void;
   /**
@@ -165,30 +177,40 @@ export class ForwardPass {
   * (`ForwardPass::retractable`), so final is the inferlet's default.
   * `pipeline.retract` over a final fire is refused by name. Set
   * before `program`; refused on a pass binding `parents`.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   finalRows(): void;
   /**
   * Bind embedding token ids and CSR row indptr. Both are channels.
   * Required on a lane that embeds tokens (`model.lane`'s `embeds`),
   * refused on one that does not.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   embed(tokens: Channel, indptr: Channel): void;
   /**
   * Set lane `lane`'s model switch `name` (`model.switches()`) to
   * `value`; an unset switch takes its first declared value. Set
   * before `program`.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   "switch"(lane: number, name: string, value: string): void;
   /**
   * Bind lane `lane`'s model input `name` (`model.lane`) to `ch`, whose
   * committed cell is read at every submit: `[width]`, `[rows, width]`
   * or one `[t?, h, w, width]` clip. A lane binds exactly what it reads.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   input(lane: number, name: string, ch: Channel): void;
   /**
   * Put lane `lane` in this pass's attention group `id`: lanes naming
   * one group attend each other's rows; a lane naming none attends its
   * own. Set before `program`.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   group(lane: number, id: number): void;
   /**
@@ -198,6 +220,8 @@ export class ForwardPass {
   * page list names them (its recurrent rows too, on a hybrid); the
   * other beams' pages are let go. Later passes bind the set as any
   * (no `parents`). The pass must bind `parents`.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   adoptBeam(beam: number, end: number): void;
   /**
@@ -209,22 +233,30 @@ export class ForwardPass {
   * bounds. A row attends no row of its lane after it, whatever its
   * bits say. Where lanes read no kv: per row, its attention group's
   * rows in lane order. Set before `program`.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   mask(rows: Channel): void;
   /**
   * Bind an optional readout-index channel separately from embedding.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   readout(indices: Channel): void;
   /**
   * The payloads of the media spans lane `lane`'s tokens carry, in
   * placeholder order; a count or run length that disagrees is refused
   * at `submit`.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   media(lane: number, spans: Array<MediaSpan>): void;
   /**
   * Attach canonical ETA bytes and channel handles in dense declaration
   * order. Validation checks the program against what each lane reads
   * out and rejects any stage this interface does not admit.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   program(containerBytes: Data, channels: Array<Channel>): void;
   /**
@@ -235,6 +267,8 @@ export class ForwardPass {
   * `program` and refuses a request too large for them by the
   * figures. Refused while a lane's switches or inputs leave its rows
   * unstated.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   rows(): PassRows;
 }

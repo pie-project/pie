@@ -32,7 +32,7 @@ const STEPS: u32 = 30;
 const PROMPT: u32 = 37;
 
 /// The model: Qwen3.5's miniature (gated delta, 128-wide heads).
-const MODEL: &str = "qwen35-tiny";
+const MODEL: &str = "qwen35_tiny";
 
 struct Served {
     steps: Vec<Vec<f32>>,

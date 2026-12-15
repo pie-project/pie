@@ -111,7 +111,7 @@ fn sizes(package: &str) -> BTreeMap<&'static str, (&'static str, UnlimitedOcr)> 
 fn deployments(package: &str) -> Vec<(String, String, bool, bool, bool)> {
     poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == package)
+        .filter(|d| d.package().is_some_and(|p| p.name() == package))
         .map(|d| {
             (
                 d.name.clone(),

@@ -29,9 +29,15 @@ struct Cli {
     #[command(flatten)]
     global: daemon::GlobalArgs,
 
-    /// Model path (`.zt` serving artifact or local checkpoint directory).
+    /// Model path (`.zt` serving artifact or local checkpoint directory);
+    /// or, followed by `<weights>`, the program serving them: an entry's
+    /// stem (`qwen35_d0p8b`) or a path to one (`./my_model.poem`).
     /// Optional when `--config <path>` is provided.
     model: Option<String>,
+
+    /// The checkpoint the program `<model>` names serves (a directory or a
+    /// GGUF), as it is stored.
+    weights: Option<String>,
 
     /// Client HTTP/WebSocket listen address (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
@@ -77,7 +83,8 @@ struct Cli {
 impl Cli {
     fn common_overrides(&self) -> CommonOverrides {
         CommonOverrides {
-            model: self.model.clone(),
+            model: self.weights.clone().or_else(|| self.model.clone()),
+            spec: self.weights.as_ref().and(self.model.clone()),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -317,5 +324,20 @@ mod tests {
             cfg.runtime.cache_dir.as_deref(),
             Some(Path::new("/tmp/isolated-cache"))
         );
+    }
+
+    #[test]
+    fn a_spec_and_its_weights_serve_a_program() {
+        let cli = Cli::try_parse_from(["pie-server", "qwen35_d0p8b", "/tmp/Qwen3.5-0.8B"]).unwrap();
+        let common = cli.common_overrides();
+        assert_eq!(common.model.as_deref(), Some("/tmp/Qwen3.5-0.8B"));
+        assert_eq!(common.spec.as_deref(), Some("qwen35_d0p8b"));
+        let cfg = build_config("", None, &common).expect("valid config");
+        assert_eq!(cfg.model.source, "/tmp/Qwen3.5-0.8B");
+        assert_eq!(cfg.model.spec.as_deref(), Some("qwen35_d0p8b"));
+        assert_eq!(cfg.model.name, "qwen35_d0p8b");
+        // One positional is a model path, as before.
+        let cli = Cli::try_parse_from(["pie-server", "/tmp/qwen3.zt"]).unwrap();
+        assert_eq!(cli.common_overrides().spec, None);
     }
 }

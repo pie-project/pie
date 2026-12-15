@@ -56,8 +56,22 @@ export class Grammar {
 export class Matcher {
   private readonly inner: _grammar.Matcher;
 
-  constructor(grammar: Grammar | _grammar.Matcher) {
-    this.inner = grammar instanceof Grammar ? new _grammar.Matcher(grammar.inner) : grammar;
+  /**
+   * `stopTokens` end the output, allowed exactly where the grammar could end:
+   * the model's, as `chat.stopTokens()` answers them. With none, nothing ends
+   * it in-grammar: check `isTerminated()` before `mask()`, which traps once
+   * nothing more may come. An id past the tokenizer's vocabulary traps.
+   */
+  constructor(grammar: Grammar, stopTokens: ArrayLike<number>);
+  /** @internal A handle the host already holds. */
+  constructor(handle: _grammar.Matcher);
+  constructor(grammar: Grammar | _grammar.Matcher, stopTokens?: ArrayLike<number>) {
+    if (!(grammar instanceof Grammar)) {
+      this.inner = grammar;
+      return;
+    }
+    if (stopTokens === undefined) throw new TypeError('Matcher: state its stop tokens (chat.stopTokens(), or [] for none)');
+    this.inner = new _grammar.Matcher(grammar.inner, Uint32Array.from(stopTokens));
   }
 
   /** The handle the launch moved in under `name`, once. */
@@ -82,6 +96,7 @@ export class Matcher {
     return this.inner.mask();
   }
 
+  /** Whether the output could end here, not whether it must. */
   isTerminated(): boolean {
     return this.inner.isTerminated();
   }

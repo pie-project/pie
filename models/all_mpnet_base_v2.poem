@@ -1,0 +1,23 @@
+# all-mpnet-base-v2 (`sentence-transformers/all-mpnet-base-v2`): twelve
+# MPNet layers at 768 wide, relative buckets for positions beside learned ones
+# offset past its padding id, no token types, its rows mean-pooled.
+
+load("./lib/bert.poem", "bert", "MPNET_TOKENIZER")
+
+MPNET_BASE = struct(
+    layers = 12,
+    vocab = 30527,
+    hidden = 768,
+    heads = 12,
+    head_dim = 64,
+    inter = 3072,
+    max_pos = 514,
+    pos_offset = 2,
+    rel_buckets = 32,
+    token_type = False,
+    eps = 1e-5,
+    pooling = "mean",
+    tokenizer = MPNET_TOKENIZER,
+)
+
+MODEL = bert(MPNET_BASE)

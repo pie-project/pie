@@ -1,0 +1,19 @@
+# An XLM-RoBERTa embedder at a test fixture's miniature width: two layers, a
+# 4096-id table, pooled at `<s>`.
+
+load("./lib/xlm_roberta.poem", "xlm_roberta")
+
+MINI = struct(
+    layers = 2,
+    vocab = 4096,
+    hidden = 256,
+    heads = 4,
+    head_dim = 64,
+    inter = 512,
+    max_pos = 514,
+    pos_offset = 2,
+    eps = 1e-5,
+    pooling = "cls",
+)
+
+MODEL = xlm_roberta(MINI)

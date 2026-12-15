@@ -9,7 +9,7 @@ fn test_slots() -> backend_cuda::window::Slots {
     backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
 }
 
-const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
+const DEPLOYMENT: &str = "qwen35_d0p8b-bf16-kv-bf16";
 
 const CORRECTION: &str = "fused.lora_shrink_expand";
 

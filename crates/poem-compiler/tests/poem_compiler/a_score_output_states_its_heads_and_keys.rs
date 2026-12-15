@@ -9,7 +9,7 @@
 
 use poem::{Attn, Dim, Operation, Platform, Ty};
 
-const ROWS: [&str; 2] = ["qwen3-0.6b-bf16-kv-bf16", "qwen35-d0.8b-bf16-kv-bf16"];
+const ROWS: [&str; 2] = ["qwen3-0.6b-bf16-kv-bf16", "qwen35_d0p8b-bf16-kv-bf16"];
 
 fn shape_of(trace: &poem::Trace, name: &str) -> Vec<Dim> {
     let outputs: Vec<_> = trace

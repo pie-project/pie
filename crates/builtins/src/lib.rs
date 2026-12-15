@@ -1,5 +1,6 @@
 //! The built-in inferlets: what serves pie's OpenAI / Anthropic / Gemini
-//! interface they were built against. With `test-policies`, also the
+//! interface they were built against. With them, the drivers of `drivers/`,
+//! which serve those routes for a model whose program names one. With `test-policies`, also the
 //! policies of `policies/`, for tests.
 //!
 //! `build.rs` does the compiling; this crate only holds the bytes.
@@ -21,6 +22,12 @@ pub fn all() -> &'static [Builtin] {
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
     ALL.iter().find(|b| b.name == name)
+}
+
+/// Every driver of `drivers/`: what runs the API routes' turns for a model
+/// whose program names it (`model(..., driver = "chatml")`).
+pub fn drivers() -> &'static [Builtin] {
+    DRIVERS
 }
 
 /// Every policy of `policies/`, `test-*` ones included, with the
@@ -57,5 +64,15 @@ mod tests {
             "every built-in states the source fingerprint"
         );
         assert!(find("nobody").is_none());
+        assert!(DRIVERS.iter().any(|b| b.name == "chatml"));
+        for b in DRIVERS {
+            assert!(
+                b.component.starts_with(b"\0asm"),
+                "{}: component is not wasm",
+                b.name
+            );
+            assert_eq!(b.source, DRIVER_SOURCE);
+            assert!(find(b.name).is_none(), "{} is no API route's name", b.name);
+        }
     }
 }

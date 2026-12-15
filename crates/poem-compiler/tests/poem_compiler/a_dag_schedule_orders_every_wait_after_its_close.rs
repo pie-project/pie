@@ -72,7 +72,7 @@ fn a_dag_schedule_orders_every_wait_after_its_close() {
         "a fire ends on the main stream"
     );
 
-    let vlm = poem_compiler::catalog::deployment("qwen35-d0.8b-vision-bf16-kv-bf16")
+    let vlm = poem_compiler::catalog::deployment("qwen35_d0p8b-vision-bf16-kv-bf16")
         .expect("the vision row is in the catalog");
     let vlm_compiled =
         bake_with(&vlm.trace(poem::Platform::Cuda), &profile).expect("the vision trace bakes");

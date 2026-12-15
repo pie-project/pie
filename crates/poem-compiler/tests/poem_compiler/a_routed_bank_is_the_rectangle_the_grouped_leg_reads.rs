@@ -1,5 +1,23 @@
 use poem::{Def, Dim, Linear, Operation, Platform, Trace, Ty, ValueId};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
+/// A split, a part and each kind of drafter, each on a small program that
+/// has it.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+    "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+    "qwen38_27b-dspark-u4g64-kv-bf16",
+];
+
 fn width(trace: &Trace, v: ValueId) -> Option<u64> {
     match &trace.values[v.0 as usize].ty {
         Ty::Tensor { shape, .. } => match shape.last() {
@@ -19,14 +37,22 @@ fn declared(trace: &Trace, v: ValueId) -> Option<Vec<u64>> {
 
 #[test]
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads() {
-    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::sample());
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
+        poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
+    );
 }
 
 /// [`a_routed_bank_is_the_rectangle_the_grouped_leg_reads`] over every row and split the catalog builds, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_every_row() {
-    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::every());
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
+        poem_compiler::catalog::every()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
+    );
 }
 
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(

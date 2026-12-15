@@ -66,6 +66,7 @@ pub const ENTRIES: &[EntryInfo] = &[
     entry("fused.lora_shrink_expand", Reads::Rows),
     entry("linear.rel_bias", Reads::Rows),
     entry("linear.batched_matmul", Reads::Rows),
+    entry("linear.mix_heads", Reads::Rows),
 ];
 
 #[must_use]

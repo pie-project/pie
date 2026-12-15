@@ -6,7 +6,7 @@
 use inferlet::media;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 
-use crate::template::{THINK_CLOSE, THINK_OPEN, Template};
+use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
@@ -14,18 +14,40 @@ pub struct Prompt {
     pub images: Vec<media::Image>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
+    /// It ends inside a thinking block the cue opened.
+    pub thinking: bool,
 }
 
-/// Whether `req` asks for a thinking answer. The cue is the same either
-/// way; the model opens its own block.
-pub fn thinks(req: &ChatRequest) -> bool {
-    req.thinking != Thinking::Disabled
+/// Whether `req` asks for a thinking answer or for none, where it says.
+fn asked(req: &ChatRequest) -> Option<bool> {
+    match req.thinking {
+        Thinking::ModelDefault => None,
+        Thinking::Enabled => Some(true),
+        Thinking::Disabled => Some(false),
+    }
+}
+
+/// Refuses tools, and a conversation holding calls or their results, for a
+/// model whose release writes them in a syntax this driver does not.
+pub fn tools_written(req: &ChatRequest, t: &Template) -> Result<(), String> {
+    let holds = |m: &Message| m.role == Role::Tool || !m.tool_calls.is_empty();
+    if t.variant.tools == ToolSyntax::None
+        && (!req.tools.is_empty() || req.messages.iter().any(holds))
+    {
+        return Err(
+            "this model's tools are not supported: its release writes tool calls in a syntax \
+             the DeepSeek driver does not"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     let mut tokens = Vec::new();
     let mut images = Vec::new();
     let mut ends = Vec::new();
+    let mut thinking = false;
     if let Some(ids) = &req.prompt_tokens {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
@@ -91,7 +113,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
                         .iter()
                         .map(|c| (c.name.clone(), c.arguments.clone()))
                         .collect();
-                    tokens.extend(t.assistant_calls(&assistant_body(m), &calls));
+                    tokens.extend(t.assistant_calls(&assistant_body(m, t), &calls));
                 }
                 Role::Tool => {
                     // Consecutive results, one block each.
@@ -107,7 +129,10 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             ends.push(tokens.len() as u32);
             at += 1;
         }
-        tokens.extend(t.cue());
+        let answered = messages.last().is_some_and(|m| m.role == Role::Tool);
+        let (cue, opens) = t.cue(asked(req), answered);
+        tokens.extend(cue);
+        thinking = opens;
     }
     // The prefill needs at least one token.
     if tokens.is_empty() {
@@ -117,6 +142,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens,
         images,
         ends,
+        thinking,
     })
 }
 
@@ -140,9 +166,11 @@ fn text_at(t: &Template, turn: &[u32], text: &str) -> usize {
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside
-/// the thinking block the template drops.
-fn assistant_body(m: &Message) -> String {
-    if m.reasoning.trim().is_empty() {
+/// the thinking block the template drops. A release that switches its cue
+/// reads the text alone.
+fn assistant_body(m: &Message, t: &Template) -> String {
+    let switches = matches!(t.variant.think_cue, ThinkCue::Switch { .. });
+    if switches || m.reasoning.trim().is_empty() {
         m.content.clone()
     } else {
         format!(

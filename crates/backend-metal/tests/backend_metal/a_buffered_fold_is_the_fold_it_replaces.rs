@@ -135,7 +135,7 @@ fn load(
     .expect("the micro shell loads")
 }
 
-/// A Qwen3.5 shell (`qwen35-tiny`: gated-delta layers and attention, no
+/// A Qwen3.5 shell (`qwen35_tiny`: gated-delta layers and attention, no
 /// PLE) over its own synthetic checkpoint.
 fn ready_gdn() -> Option<Shell> {
     if !backend_metal::device::present() {
@@ -143,7 +143,7 @@ fn ready_gdn() -> Option<Shell> {
         return None;
     }
     let fixture: &'static _ = Box::leak(Box::new(
-        super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen35-tiny", None),
+        super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen35_tiny", None),
     ));
     let shell = load(fixture.trace.clone(), &fixture.contract, &fixture.container);
     Some(serving(shell, fixture.trace.clone()))

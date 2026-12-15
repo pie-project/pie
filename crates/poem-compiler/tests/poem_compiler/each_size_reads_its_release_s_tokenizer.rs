@@ -1,4 +1,4 @@
-//! Each Qwen 3.5 family size states the tokenizer its release ships: every
+//! Each size states the tokenizer its release ships: every
 //! id it spells, its added tokens pinned where the release pins them, the
 //! split it pre-tokenizes by and its normalization, as the release's
 //! `tokenizer.json` states them (kept as fixtures of those facts).
@@ -42,9 +42,15 @@ fn assert_states(entry: &str, release: &Value) {
     let Kind::ByteBpe { split, nfc, .. } = &spec.kind else {
         panic!("{entry}: a byte-level BPE");
     };
+    // A release splitting in steps states them as a list.
+    let steps: Option<Vec<&str>> = match &release["split"] {
+        Value::String(one) => Some(vec![one.as_str()]),
+        Value::Array(steps) => Some(steps.iter().map(|s| s.as_str().unwrap()).collect()),
+        _ => None,
+    };
     assert_eq!(
-        split.as_deref(),
-        release["split"].as_str(),
+        split.as_ref().map(tokenizer::Split::steps),
+        steps,
         "{entry}: the split"
     );
     assert_eq!(*nfc, release["nfc"].as_bool().unwrap(), "{entry}: NFC");
@@ -69,9 +75,37 @@ fn qwen_3_8_s_tokenizer_pins_its_audio_tokens() {
 }
 
 #[test]
+fn minicpm_5_s_tokenizer_splits_in_two_steps() {
+    let release = released("minicpm5_tokenizer");
+    for entry in ["minicpm5_15b_a2p5b.poem", "minicpm5_15b_a2p5b_mini.poem"] {
+        assert_states(entry, &release);
+    }
+}
+
+#[test]
+fn infix_s_tokenizer_splits_in_three_steps() {
+    assert_states("infix_v1.poem", &released("infix_tokenizer"));
+}
+
+#[test]
 fn qwen_3_5_s_tokenizer_pins_its_added_tokens() {
     let spec = stated("qwen35_d0p8b.poem");
     let ids = crate::equivalence::added_tokens("qwen35_added_tokens");
     assert_eq!(spec.specials, ids.into_iter().collect::<BTreeMap<_, _>>());
     assert_eq!(spec.vocab, 248_070);
+}
+
+#[test]
+fn the_family_reads_its_tokenizer_from_a_release_s_json_else_a_gguf_s_tables() {
+    let program = crate::equivalence::program("qwen35_d2b.poem");
+    let candidates: Vec<&Vec<String>> = (program.tokenizers().values())
+        .map(|(_, read)| read)
+        .collect();
+    assert_eq!(
+        candidates,
+        [&vec![
+            "tokenizer.json".to_string(),
+            "gguf:tokenizer.ggml".to_string()
+        ]]
+    );
 }

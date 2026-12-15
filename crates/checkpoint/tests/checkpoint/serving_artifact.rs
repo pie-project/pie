@@ -638,3 +638,16 @@ fn rename(attributes: &mut Value, from: &str, to: &str) {
         }
     }
 }
+
+#[test]
+fn a_stamp_naming_a_programs_entry_alone_states_no_deployment_to_differ_by() {
+    let wanted = Stamp::of("cuda", "tiny_lm");
+    let entry = Stamp::of("cuda", "").with_package("tiny_lm.poem", "");
+    assert_eq!(entry.check(&wanted), Ok(()));
+    // What it does state is still checked.
+    let elsewhere = entry.check(&Stamp::of("metal", "tiny_lm")).unwrap_err();
+    assert_eq!(elsewhere.field, Field::Backend);
+    // A stamp naming neither is no program's.
+    let unnamed = Stamp::of("cuda", "").check(&wanted).unwrap_err();
+    assert_eq!(unnamed.field, Field::Deployment);
+}

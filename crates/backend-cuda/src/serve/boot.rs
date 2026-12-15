@@ -80,6 +80,11 @@ pub struct QueueMasks {
     pub global_cu_mask: Option<String>,
 }
 
+/// The local memory a kernel thread may spill that a load reserves unless
+/// told otherwise: a fused region of 32 lanes (1464 bytes a thread on
+/// bge-small) fits it.
+pub const SPILL_PER_THREAD: u64 = 2048;
+
 #[derive(Debug, Clone, Default)]
 pub struct Knobs {
     pub diagnostics: Diagnostics,
@@ -106,6 +111,10 @@ pub struct Knobs {
     pub expert_load_window: Option<u32>,
     pub expert_rebalance_moves: Option<u32>,
     pub expert_rebalance_gain: Option<f64>,
+    /// The bytes of local memory a kernel thread may spill, reserved for
+    /// every thread the device holds at once before the pool sizes
+    /// (`[engine] spill_per_thread`); none, [`SPILL_PER_THREAD`].
+    pub spill_per_thread: Option<u64>,
     /// The work queues a device's context feeds its streams through, as
     /// the process started CUDA with them (`CUDA_DEVICE_MAX_CONNECTIONS`;
     /// none, CUDA's default): an expert-parallel group whose ranks share a

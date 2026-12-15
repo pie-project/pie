@@ -91,9 +91,10 @@ def read_expr(b, w, names, expr, part = None):
         return
     b.read_expr(w, expr())
 
-def read_fused(b, legs, name, axis = 0, part = None):
+def read_fused(b, legs, name, axis = 0, rows = None, part = None):
     """The weights `legs` from the one tensor `name` they are stored joined
-    in, along `axis`: `codec.fused`."""
+    in, along `axis` (or that axis's indices `rows`, in the order the legs
+    take them): `codec.fused`."""
     if not b.reads_weights:
         for w in legs:
             b.reads_leaf(w, name)
@@ -102,4 +103,4 @@ def read_fused(b, legs, name, axis = 0, part = None):
         return
     if part != None and [w for w in legs if w == None]:
         return
-    fused(b, legs, name, axis = axis)
+    fused(b, legs, name, axis = axis, rows = rows)

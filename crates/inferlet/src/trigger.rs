@@ -20,7 +20,6 @@
 //! ([`scan`], [`narrow`]); the matchers are the host's.
 
 use crate::grammar::{Grammar, Matcher};
-use crate::mask::bit_allowed;
 
 /// One structure a trigger may open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,8 +57,8 @@ enum Phase {
 pub struct Trigger {
     structures: Vec<Structure>,
     triggers: Vec<String>,
-    /// The tokens a matcher allows exactly where its grammar could end (the
-    /// model's stop tokens).
+    /// The tokens its matchers allow exactly where their grammar could end
+    /// (the model's stop tokens).
     stops: Vec<u32>,
     phase: Phase,
 }
@@ -130,7 +129,7 @@ pub fn accept(t: &mut Trigger, token: u32) -> Result<(), String> {
         }
         Phase::Schema { structure, matcher } => {
             take(&matcher, token)?;
-            if complete(&t.stops, &matcher) {
+            if matcher.is_terminated() {
                 end(t, structure)?
             } else {
                 Phase::Schema { structure, matcher }
@@ -138,7 +137,7 @@ pub fn accept(t: &mut Trigger, token: u32) -> Result<(), String> {
         }
         Phase::End { matcher } => {
             take(&matcher, token)?;
-            if complete(&t.stops, &matcher) {
+            if matcher.is_terminated() {
                 Phase::Free {
                     tail: String::new(),
                 }
@@ -230,7 +229,7 @@ fn begin(t: &Trigger, candidates: Vec<(usize, String)>) -> Result<Phase, String>
     }
     let rests: Vec<&str> = candidates.iter().map(|(_, rest)| rest.as_str()).collect();
     Ok(Phase::Begin {
-        matcher: literal(&rests)?,
+        matcher: literal(&rests, &t.stops)?,
         candidates,
         tokens: Vec::new(),
     })
@@ -241,7 +240,7 @@ fn schema(t: &Trigger, structure: usize) -> Result<Phase, String> {
         .map_err(|e| format!("structural tag schema: {e:?}"))?;
     Ok(Phase::Schema {
         structure,
-        matcher: Matcher::new(&grammar),
+        matcher: Matcher::new(&grammar, &t.stops),
     })
 }
 
@@ -254,28 +253,22 @@ fn end(t: &Trigger, structure: usize) -> Result<Phase, String> {
         });
     }
     Ok(Phase::End {
-        matcher: literal(&[end.as_str()])?,
+        matcher: literal(&[end.as_str()], &t.stops)?,
     })
 }
 
-/// A matcher over exactly one of `alternatives`.
-fn literal(alternatives: &[&str]) -> Result<Matcher, String> {
+/// A matcher over exactly one of `alternatives`, which `stops` end.
+fn literal(alternatives: &[&str], stops: &[u32]) -> Result<Matcher, String> {
     let body: Vec<String> = alternatives.iter().map(|a| ebnf_literal(a)).collect();
     let grammar = Grammar::from_ebnf(&format!("root ::= {}", body.join(" | ")))
         .map_err(|e| format!("structural tag literal: {e:?}"))?;
-    Ok(Matcher::new(&grammar))
+    Ok(Matcher::new(&grammar, stops))
 }
 
 fn take(matcher: &Matcher, token: u32) -> Result<(), String> {
     matcher
         .accept_tokens(&[token])
         .map_err(|e| format!("token {token} rejected: {e:?}"))
-}
-
-/// Whether `matcher`'s grammar could end here.
-fn complete(stops: &[u32], matcher: &Matcher) -> bool {
-    let mask = matcher.mask();
-    stops.iter().any(|&stop| bit_allowed(&mask, stop as usize))
 }
 
 fn decode(tokens: &[u32]) -> String {

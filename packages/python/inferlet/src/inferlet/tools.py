@@ -7,7 +7,7 @@ calls, parse the calls back out, and answer them::
     from inferlet import chat, grammar, tools
 
     prompt = chat.open("...", [spec_json, ...]) + chat.user(...)
-    matcher = grammar.Matcher(tools.format([spec_json, ...]))
+    matcher = grammar.Matcher(tools.format([spec_json, ...]), chat.stop_tokens())
     ...
     match tools.Decoder().feed(tokens):
         case tools.Event.Call(call=c): ...

@@ -17,7 +17,11 @@ load("//lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("//lib/norm.poem", "layernorm_no_scale", "standardize")
 
 TEMPLATE = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["</s>", "<pad>", "<unk>"]], pinned = {"<pad>": 0, "</s>": 1, "<unk>": 3})
+TOKENIZER = tokenizer(
+    markers = [["</s>", "<pad>", "<unk>"]],
+    pinned = {"<pad>": 0, "</s>": 1, "<unk>": 3},
+    roles = {"eos": "</s>"},
+)
 
 SPECS = [
     spec(

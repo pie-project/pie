@@ -420,8 +420,7 @@ fn compile(cfg: &Config, cache: &Cache, trace: &Trace, plan: &Plan, levers: &str
 
 /// The steps a request of `trace`'s generative schedule denoises over (1 where it pins none).
 fn schedule_steps(trace: &Trace) -> u32 {
-    poem_compiler::catalog::repository()
-        .parse(&trace.name)
+    poem_compiler::catalog::parse(&trace.name)
         .and_then(|m| m.try_generative().ok().flatten())
         .and_then(|g| g.schedule)
         .map_or(1, |s| {

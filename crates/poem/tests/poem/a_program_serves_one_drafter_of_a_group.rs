@@ -56,7 +56,7 @@ MODEL = model(
         "eagle": part("mtp", without = ["norm"]),
         "dflash": "dflash",
     },
-    exclusive = [["self", "mtp", "eagle", "dflash"]],
+    exclusive = [["mtp", "eagle", "dflash", "self"]],
 )
 "#;
 
@@ -111,7 +111,7 @@ fn set(parts: &[&str]) -> BTreeSet<String> {
 #[test]
 fn a_part_sharing_a_field_is_served_without_what_it_lacks() {
     let p = program(ENTRY).unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(p.exclusive(), [vec!["self", "mtp", "eagle", "dflash"]]);
+    assert_eq!(p.exclusive(), [vec!["mtp", "eagle", "dflash", "self"]]);
     let mtp = params(&p, &["mtp"]);
     assert!(
         mtp.contains(&"mtp.fc".to_string()) && mtp.contains(&"mtp.norm".to_string()),
@@ -148,7 +148,7 @@ fn a_checkpoint_serves_the_drafter_asked_for_else_the_first_it_holds() {
     let p = program(ENTRY).unwrap();
 
     // Drafting by itself holds no weight: every checkpoint holds it, and,
-    // first of its group, a deployment naming no drafter serves it.
+    // last of its group, a checkpoint shipping no head serves it.
     let dir = tempfile::tempdir().unwrap();
     let text = checkpoint(dir.path(), &TEXT);
     assert_eq!(p.live_parts(&text).unwrap(), set(&["self"]));
@@ -157,7 +157,8 @@ fn a_checkpoint_serves_the_drafter_asked_for_else_the_first_it_holds() {
     let dir = tempfile::tempdir().unwrap();
     let mtp = checkpoint(dir.path(), &[&TEXT[..], &MTP[..]].concat());
     assert_eq!(p.live_parts(&mtp).unwrap(), set(&["self", "mtp"]));
-    assert_eq!(p.serving_parts(&mtp, None, None).unwrap(), set(&["self"]));
+    // One shipping a trained head serves it.
+    assert_eq!(p.serving_parts(&mtp, None, None).unwrap(), set(&["mtp"]));
     assert_eq!(
         p.serving_parts(&mtp, None, Some("mtp")).unwrap(),
         set(&["mtp"])
@@ -184,7 +185,7 @@ fn a_checkpoint_serves_the_drafter_asked_for_else_the_first_it_holds() {
     let dir = tempfile::tempdir().unwrap();
     let both = checkpoint(dir.path(), &[&TEXT[..], &MTP[..], &EAGLE[..]].concat());
     assert_eq!(p.live_parts(&both).unwrap(), set(&["self", "mtp", "eagle"]));
-    assert_eq!(p.serving_parts(&both, None, None).unwrap(), set(&["self"]));
+    assert_eq!(p.serving_parts(&both, None, None).unwrap(), set(&["mtp"]));
     assert_eq!(
         p.serving_parts(&both, None, Some("eagle")).unwrap(),
         set(&["eagle"])
@@ -212,8 +213,8 @@ fn a_group_and_a_shared_field_are_declared_as_they_must_be() {
     };
     // A field two parts share, outside one group.
     refused(
-        "exclusive = [[\"self\", \"mtp\", \"eagle\", \"dflash\"]]",
-        "exclusive = [[\"self\", \"mtp\", \"dflash\"]]",
+        "exclusive = [[\"mtp\", \"eagle\", \"dflash\", \"self\"]]",
+        "exclusive = [[\"mtp\", \"dflash\", \"self\"]]",
         "the parts `eagle` and `mtp` are both the field `mtp`",
     );
     // A path it is without, below its field.
@@ -224,14 +225,14 @@ fn a_group_and_a_shared_field_are_declared_as_they_must_be() {
     );
     // A group's parts, declared.
     refused(
-        "[[\"self\", \"mtp\", \"eagle\", \"dflash\"]]",
+        "[[\"mtp\", \"eagle\", \"dflash\", \"self\"]]",
         "[[\"self\", \"mtp\", \"eagle\", \"dflash\", \"medusa\"]]",
         "`medusa` is no part `parts` names",
     );
     // A part in one group at most.
     refused(
-        "[[\"self\", \"mtp\", \"eagle\", \"dflash\"]]",
-        "[[\"self\", \"mtp\", \"eagle\", \"dflash\"], [\"dflash\", \"mtp\"]]",
+        "[[\"mtp\", \"eagle\", \"dflash\", \"self\"]]",
+        "[[\"mtp\", \"eagle\", \"dflash\", \"self\"], [\"dflash\", \"mtp\"]]",
         "in one group at most",
     );
 }

@@ -1,0 +1,22 @@
+# Qwen 3 235B-A22B 2507 as a miniature: its first four layers and sixteen
+# of its experts, at the release's widths.
+
+load("./lib/qwen3.poem", "CHAT_2507")
+load("./lib/qwen3_moe.poem", "qwen3_moe")
+
+QWEN3_235B_A22B_2507_MINI = struct(
+    layers = 4,
+    vocab = 151936,
+    hidden = 4096,
+    q_heads = 64,
+    kv_heads = 4,
+    head_dim = 128,
+    experts = 16,
+    top_k = 8,
+    inter = 1536,
+    theta = 5000000.0,
+    eps = 1e-6,
+    chat = CHAT_2507,
+)
+
+MODEL = qwen3_moe(QWEN3_235B_A22B_2507_MINI)
