@@ -112,6 +112,46 @@ fn glm53_flash_serves_its_tower_and_draft_head_where_its_checkpoint_holds_them()
 }
 
 #[test]
+fn glm53_flash_reads_its_fp8_release_its_tower_and_draft_head_too() {
+    let whole = Glm5Next {
+        layers: 45,
+        experts: 288,
+        vision: true,
+        mtp: true,
+    };
+    let dir = Scratch::new("glm5-next-flash-fp8");
+    let src = glm5_next_checkpoint(dir.path(), &whole, Glm5NextLayout::Fp8);
+    let ids = added_tokens("glm5_added_tokens");
+    for kv in ["bf16", "e4m3"] {
+        let deployment = format!("glm53-flash-e4m3tile128a8-e4m3tile128a8-kv-{kv}");
+        let alike =
+            gate(&deployment, FLASH, Some(&src), Some(&ids)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{deployment}: {alike:?}");
+    }
+    // The older package reads the draft head as mlx's codes whatever its
+    // checkpoint, so none of its drafting rows imports the release. The
+    // program does, its load planned over the checkpoint.
+    let flash = program(FLASH);
+    let knobs = poem::star::Knobs {
+        precisions: flash.stored_precisions(&src).unwrap(),
+        ..poem::star::Knobs::default()
+    };
+    let is = flash.import(&src, poem::Platform::Cuda, &knobs).unwrap();
+    let held = checkpoint::file::zt::describe(&src).unwrap();
+    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default()).unwrap();
+    let read = serde_json::to_value(&is).unwrap();
+    let names: Vec<&str> = read["tensors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for part in ["mtp.mlp.gate", "tower.blocks."] {
+        assert!(names.iter().any(|n| n.starts_with(part)), "{part}");
+    }
+}
+
+#[test]
 fn a_part_served_otherwise_than_the_deployment_is_caught() {
     let ids = added_tokens("glm5_added_tokens");
     for (deployment, part) in [
