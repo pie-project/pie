@@ -544,7 +544,9 @@ impl Kind {
                 if let Some(prepend) = prepend {
                     let file_prepend = match dummy_prefix {
                         DummyPrefix::None => Prepend::None,
-                        DummyPrefix::EverySegment => Prepend::Always,
+                        DummyPrefix::EverySegment | DummyPrefix::EveryUnmarkedSegment => {
+                            Prepend::Always
+                        }
                         DummyPrefix::FirstSegment => Prepend::First,
                     };
                     same("prepend", prepend, &file_prepend)?;

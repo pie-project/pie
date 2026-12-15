@@ -394,6 +394,9 @@ impl<B: GpuApi> Run<'_, B> {
                     page_size,
                 )
             }
+            // No Slang kernel runs relative-position attention yet: refused by name, never
+            // read as a plain attention over the clip.
+            Attn::RelPos { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::Voxel {
                 q,
                 k,

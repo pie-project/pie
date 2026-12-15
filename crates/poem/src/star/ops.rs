@@ -724,6 +724,54 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
+        name: "rel_pos",
+        params: &[
+            "q",
+            "k",
+            "v",
+            "grid",
+            "rel_k",
+            "bias_u",
+            "bias_v",
+            "sm_scale",
+            "chunk",
+            "left_chunks",
+            "base",
+        ],
+        call: |a, heap| {
+            let q: Value = a.next()?;
+            let k: Value = a.next()?;
+            let v: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let rel_k: Weight = a.next()?;
+            let bias_u: Weight = a.next()?;
+            let bias_v: Weight = a.next()?;
+            let sm_scale: f32 = a.next()?;
+            let chunk: Option<u32> = a.next()?;
+            let left_chunks: Option<u32> = a.next()?;
+            let base: Option<f32> = a.next()?;
+            result(
+                heap,
+                dsl("attn.rel_pos", || {
+                    ops::attn::rel_pos(
+                        &q,
+                        &k,
+                        &v,
+                        &grid,
+                        &rel_k,
+                        &bias_u,
+                        &bias_v,
+                        sm_scale,
+                        chunk,
+                        left_chunks,
+                        base,
+                    )
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
         name: "capture_scores",
         params: &[
             "q", "inputs", "kv", "q_heads", "kv_heads", "head_dim", "sm_scale", "observe",

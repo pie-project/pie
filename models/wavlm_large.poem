@@ -1,0 +1,27 @@
+# WavLM large (`microsoft/wavlm-large`): pre-LN, a relative bucket bias, no CTC head.
+
+load("./lib/wav2vec2.poem", "wav2vec2")
+
+SIZE = struct(
+    layers = 24,
+    vocab = 32,
+    hidden = 1024,
+    heads = 16,
+    head_dim = 64,
+    ffn = 4096,
+    conv_dims = [512, 512, 512, 512, 512, 512, 512],
+    conv_kernels = [10, 3, 3, 3, 3, 2, 2],
+    conv_strides = [5, 2, 2, 2, 2, 2, 2],
+    conv_bias = False,
+    feat_norm = "layer",
+    conv_pos_kernel = 128,
+    conv_pos_groups = 16,
+    stable_ln = True,
+    rel_buckets = 320,
+    max_rel_dist = 800.0,
+    max_rel_pos = 1500,
+    has_ctc_head = False,
+    eps = 1e-5,
+)
+
+MODEL = wav2vec2(SIZE)

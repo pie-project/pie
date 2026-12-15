@@ -1,0 +1,19 @@
+# Whisper small (`openai/whisper-small`).
+
+load("./lib/whisper.poem", "whisper")
+
+SIZE = struct(
+    vocab = 51865,
+    d_model = 768,
+    heads = 12,
+    ffn = 3072,
+    enc_layers = 12,
+    dec_layers = 12,
+    mel_bins = 80,
+    max_src = 1500,
+    max_tgt = 448,
+    eps = 1e-5,
+    tokenizer_vocab = 51865,
+)
+
+MODEL = whisper(SIZE)

@@ -763,7 +763,15 @@ pub(crate) fn bpe_encode_chars(
     while i < n {
         if initial_ids[i] == TokenId::MAX {
             let span = &bytes[offsets[i]..offsets[i + 1]];
-            fallback_into(span, bpe, byte_fallback, unk_token_id, out);
+            // A byte-fallback profile fuses its unknowns (`fuse_unk`): a run
+            // of characters with no token and no byte tokens is one unknown.
+            let fused = byte_fallback
+                && !bpe.has_complete_byte_fallback()
+                && i > 0
+                && initial_ids[i - 1] == TokenId::MAX;
+            if !fused {
+                fallback_into(span, bpe, byte_fallback, unk_token_id, out);
+            }
             i += 1;
         } else {
             let start = i;

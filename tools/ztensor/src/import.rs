@@ -12,7 +12,9 @@ use checkpoint::file::read::{parse_attributes, parse_metadata};
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
-use checkpoint::types::{CheckpointFormat, Encoding, FileId, TensorDecl, TensorId, Visibility};
+use checkpoint::types::{
+    CheckpointFormat, DType, Encoding, FileId, TensorDecl, TensorId, Visibility,
+};
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
 
@@ -1854,6 +1856,7 @@ fn yields<'a>(
             .map(|declared| &declared.encoding),
         Expr::Fill { ty, .. } | Expr::Const { ty, .. } => Some(&ty.encoding),
         Expr::Cast { to, .. } => Some(to),
+        Expr::Sum { .. } => Some(&Encoding::Raw(DType::F32)),
         Expr::Transmute { to, .. } | Expr::Repack { to, .. } => Some(&to.encoding),
         Expr::Slice { src, .. }
         | Expr::Stride { src, .. }

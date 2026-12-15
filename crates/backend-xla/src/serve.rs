@@ -669,6 +669,10 @@ impl Shell {
         device: Device,
         sized: bool,
     ) -> Result<Shell> {
+        // No kernel here runs relative-position attention: refused by name before anything loads.
+        poem_exec::refuse_ops(&boot.trace, |op| {
+            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+        })?;
         let pass = std::time::Instant::now();
         let staging = if sized {
             Shell::staging_of(&boot, voxels.clone())?

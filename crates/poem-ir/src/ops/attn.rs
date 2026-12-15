@@ -107,6 +107,38 @@ pub enum Attn {
         #[output]
         o: ValueId,
     },
+    /// Transformer-XL relative-position attention within each clip of
+    /// `grid` (i32), all heads in one: `q`, `k` and `v` are `[voxels, H·d]`,
+    /// `bias_u` and `bias_v` `[H, d]` f32 and `rel_k` `[H·d, H·d]` (out, in).
+    /// A row's position is its raster offset in its clip, and row `i`
+    /// scores key `j` as `sm_scale · ((q_i + u)·k_j + (q_i + v)·R(i − j))`
+    /// per head, where `R(r) = rel_k · P(r)` and `P(r)` is the interleaved
+    /// sinusoid of `r` (`[sin(r·f_m), cos(r·f_m)]`, `f_m = base^(−2m/(H·d))`):
+    /// NeMo's `RelPositionMultiHeadAttention`, its `rel_shift` included.
+    /// With `chunks`, a row reads only the keys of its own chunk and the
+    /// `left` chunks before it.
+    RelPos {
+        #[input]
+        q: ValueId,
+        #[input]
+        k: ValueId,
+        #[input]
+        v: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        #[input]
+        rel_k: ValueId,
+        #[input(F32)]
+        bias_u: ValueId,
+        #[input(F32)]
+        bias_v: ValueId,
+        heads: u32,
+        sm_scale: f32,
+        base: f32,
+        chunks: Option<Chunks>,
+        #[output]
+        o: ValueId,
+    },
     /// Each capturing lane's attention mass a key of the load's context
     /// ([`crate::Dim::ContextTimes`]`(1)`), averaged over its last `observe`
     /// query rows and over every query head, added to `into` (an earlier
@@ -402,6 +434,31 @@ pub struct Relative {
     pub extent: u32,
     pub log_floor: u32,
     pub log_alpha: f32,
+}
+
+/// The keys [`Attn::RelPos`] reads with chunks: a row's own chunk of
+/// `size` positions and the `left` chunks before it, chunks counted from
+/// the clip's first row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Chunks {
+    pub size: u32,
+    pub left: u32,
+}
+
+impl Chunks {
+    /// The keys `[begin, end)` of a clip of `rows` the row at offset `row`
+    /// reads, or the whole clip without chunks.
+    #[must_use]
+    pub fn bounds(chunks: Option<Chunks>, rows: u32, row: u32) -> (u32, u32) {
+        match chunks {
+            None => (0, rows),
+            Some(Chunks { size, left }) => {
+                let c = row / size.max(1);
+                let begin = c.saturating_sub(left) * size;
+                (begin, ((c + 1) * size).min(rows))
+            }
+        }
+    }
 }
 
 /// How `attn.index_topk` scores a block of keys.

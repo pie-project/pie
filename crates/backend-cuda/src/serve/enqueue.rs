@@ -1380,7 +1380,15 @@ impl FireCtx<'_> {
                 if pixels.is_none() && p.composition.voxel_rows() > 0 {
                     pixels = Some(super::settle::PixelsReadback {
                         plane,
-                        grid: plane_of(grid, &out.decl.name)?,
+                        // (the fire's own clip grid is an input, carved nowhere: the host's
+                        // table is it)
+                        grid: match plane_of(grid, &out.decl.name) {
+                            Ok(written) => super::settle::ClipGrid::Device(written),
+                            Err(unbound) => super::settle::ClipGrid::Host(
+                                crate::voxels::host_grid(self.trace, &p.voxel_tables.grid, grid)
+                                    .ok_or(unbound)?,
+                            ),
+                        },
                         lane_clips: lane_clips.clone(),
                     });
                 }

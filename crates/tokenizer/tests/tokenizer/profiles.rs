@@ -64,6 +64,7 @@ fn profiles_every_case() {
     an_interval_a_plus_follows_repeats_as_oniguruma_reads_it();
     a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
     a_normalized_marker_token_matches_what_the_normalizer_writes();
+    a_metaspace_bpe_normalizes_splits_and_fuses_its_unknowns_as_hugging_face_does();
     falcon_punctuation_digits_byte_level_profile_is_exact();
     clip_end_of_word_suffix_and_normalizer_profile_is_exact();
     chatterbox_whitespace_char_bpe_profile_is_exact();
@@ -456,6 +457,58 @@ fn a_normalized_marker_token_matches_what_the_normalizer_writes() {
         let kept = Tokenizer::from_canonical(&read.to_canonical().unwrap()).unwrap();
         for text in texts {
             assert_eq!(kept.encode(text), read.encode(text), "{text:?}");
+        }
+    }
+}
+
+/// A SentencePiece BPE holding no byte pieces (NeMo's ASR vocabularies).
+fn metaspace_bpe_json(prepend: &str, split: bool) -> serde_json::Value {
+    let mut tokenizer = gemma_json();
+    tokenizer["model"]["vocab"] = json!({
+        "<unk>": 0, "a": 1, "▁": 2, "b": 3, "a▁": 4, "a▁b": 5, "▁▁": 6, "▁a": 7, "<special>": 8
+    });
+    tokenizer["model"]["merges"] = json!([["▁", "▁"], ["▁", "a"], ["a", "▁"], ["a▁", "b"]]);
+    tokenizer["added_tokens"][0]["id"] = json!(8);
+    tokenizer["normalizer"] = json!({"type": "Sequence", "normalizers": [
+        {"type": "Replace", "pattern": {"String": "B"}, "content": "b"},
+    ]});
+    let metaspace = json!({
+        "type": "Metaspace", "replacement": "▁", "prepend_scheme": prepend, "split": split
+    });
+    tokenizer["pre_tokenizer"] = metaspace.clone();
+    tokenizer["decoder"] = metaspace;
+    tokenizer
+}
+
+fn a_metaspace_bpe_normalizes_splits_and_fuses_its_unknowns_as_hugging_face_does() {
+    let texts = [
+        "",
+        " ",
+        "a",
+        "a b",
+        "aB",
+        "  a  b",
+        "▁a ▁▁ b",
+        "叫叫a叫",
+        "叫 叫叫",
+        "a<special>a 叫",
+        "<special> a",
+    ];
+    for prepend in ["always", "first"] {
+        for split in [true, false] {
+            let json = metaspace_bpe_json(prepend, split).to_string();
+            let hf = HfTokenizer::from_bytes(json.as_bytes()).unwrap();
+            let pie: Tokenizer = json.parse().unwrap();
+            let kept = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
+            for text in texts {
+                let want = hf.encode(text, false).unwrap().get_ids().to_vec();
+                assert_eq!(pie.encode(text), want, "{prepend} {split}: {text:?}");
+                assert_eq!(
+                    kept.encode(text),
+                    want,
+                    "baked, {prepend} {split}: {text:?}"
+                );
+            }
         }
     }
 }
