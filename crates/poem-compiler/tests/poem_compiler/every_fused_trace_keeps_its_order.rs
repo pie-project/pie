@@ -2,19 +2,29 @@ use std::collections::BTreeMap;
 
 use poem_ir::{Fault, Platform};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 /// Every built-in pattern run over every catalog trace leaves a trace whose
 /// values are each written by the op that claims them, read only after it, and
 /// whose laminar cover tree verifies cleanly.
 #[test]
 fn every_fused_trace_keeps_its_order() {
-    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::sample());
+    every_fused_trace_keeps_its_order_over(
+        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 /// [`every_fused_trace_keeps_its_order`] over every row and split the catalog builds, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_fused_trace_keeps_its_order_every_row() {
-    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::every());
+    every_fused_trace_keeps_its_order_over(
+        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 fn every_fused_trace_keeps_its_order_over(

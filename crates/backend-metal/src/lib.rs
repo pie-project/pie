@@ -92,13 +92,21 @@ pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
 
 #[cfg(test)]
 mod tests {
+    /// The formats each program is swept at.
+    const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+        (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+        (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+    ];
+
     /// Every cover symbol this backend's catalog forms on a catalog deployment is
     /// one its dispatch fires.
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
         let catalog = super::catalog();
-        for row in poem_compiler::catalog::deployments() {
+        for row in
+            poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS))
+        {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;
             };

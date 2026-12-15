@@ -1,5 +1,11 @@
 use poem::Platform;
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 fn mtp_row(id: &str) -> &'static poem_compiler::catalog::Deployment {
     poem_compiler::catalog::deployments()
         .find(|row| {
@@ -14,14 +20,18 @@ fn mtp_row(id: &str) -> &'static poem_compiler::catalog::Deployment {
 fn a_draft_head_states_its_chain_every_case() {
     one_unchained_layer_drafts_one();
     a_chained_head_drafts_its_chain();
-    every_head_output_states_a_depth(poem_compiler::catalog::deployment_sample());
+    every_head_output_states_a_depth(
+        poem_compiler::catalog::deployment_sample().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 /// [`a_draft_head_states_its_chain_every_case`]'s depths over every deployment, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_head_output_states_a_depth_every_row() {
-    every_head_output_states_a_depth(poem_compiler::catalog::deployments());
+    every_head_output_states_a_depth(
+        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 /// Qwen3.5's head is one MTP layer, not chained: its `mtp.drafts` holds four

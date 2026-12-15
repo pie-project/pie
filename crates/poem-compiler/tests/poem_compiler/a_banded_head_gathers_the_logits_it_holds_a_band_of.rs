@@ -1,5 +1,11 @@
 use poem::{Collective, Def, Dim, Linear, Operation, Platform, Split, Trace, Ty, ValueId};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 fn banded(trace: &Trace, w: ValueId) -> bool {
     match trace.values[w.0 as usize].def {
         Def::Weight(at) => matches!(trace.params[at as usize].shard, Split::Cut { axis: 0, .. }),
@@ -19,7 +25,7 @@ fn readouts(trace: &Trace, v: ValueId) -> bool {
 /// a single rank owes none.
 #[test]
 fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case() {
-    gathers(poem_compiler::catalog::sample());
+    gathers(poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)));
 }
 
 /// [`a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case`] over
@@ -27,7 +33,7 @@ fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_case() {
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn a_banded_head_gathers_the_logits_it_holds_a_band_of_every_row() {
-    gathers(poem_compiler::catalog::every());
+    gathers(poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)));
 }
 
 fn gathers(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {

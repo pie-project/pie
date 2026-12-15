@@ -84,3 +84,26 @@ fn a_target_s_layers_cut_its_model_short_and_no_further() {
         assert!(why.0.contains("a cut keeps fewer"), "{}", why.0);
     }
 }
+
+#[test]
+fn every_program_is_an_entry_a_sweep_reaches() {
+    let entries = catalog::entries();
+    for (stem, is) in [
+        ("qwen35_d0p8b", true),
+        // A package, and no file of the library.
+        ("qwen3", false),
+        ("codec", false),
+    ] {
+        assert_eq!(entries.iter().any(|e| e == stem), is, "`{stem}`");
+    }
+    let formats = [(Dtype::Bf16, Dtype::Bf16), (Dtype::U4g64, Dtype::Bf16)];
+    let targets: Vec<&Deployment> = catalog::targets(&formats).collect();
+    for stem in entries {
+        assert!(targets.iter().any(|d| d.model.id == *stem), "`{stem}`");
+    }
+    for d in targets {
+        // Found by the name a sweep reports it under.
+        let found = catalog::deployment(&d.name).expect("a target is spelled");
+        assert!(std::ptr::eq(found, d), "{}", d.name);
+    }
+}

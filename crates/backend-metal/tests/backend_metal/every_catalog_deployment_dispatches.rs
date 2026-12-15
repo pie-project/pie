@@ -5,6 +5,12 @@ use poem_ir::Platform;
 
 const PLATFORM: Platform = Platform::Metal;
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 const SHELL: &str = "backend-metal";
 
 struct Refusal {
@@ -51,7 +57,8 @@ fn refused() -> BTreeMap<&'static str, &'static Refusal> {
 fn stopped() -> BTreeMap<String, BTreeSet<String>> {
     let refused = refused();
     let mut stopped = BTreeMap::new();
-    for row in poem_compiler::catalog::deployments() {
+    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS))
+    {
         let blocked: BTreeSet<String> = ops_of(&row.name)
             .into_iter()
             .filter(|op| refused.contains_key(op.as_str()))
@@ -118,7 +125,8 @@ fn every_refusal_is_still_carried() {
 
 fn every_catalog_deployment_traces() {
     let mut empty = Vec::new();
-    for row in poem_compiler::catalog::deployments() {
+    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS))
+    {
         let trace = row.trace(PLATFORM);
         if trace.nodes.is_empty() {
             empty.push(row.name.clone());

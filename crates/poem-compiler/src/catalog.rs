@@ -1681,15 +1681,15 @@ pub fn deployment(name: &str) -> Option<&'static Deployment> {
         .or_else(|| spelled(name))
 }
 
+static SPELLED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, &'static Deployment>>> =
+    LazyLock::new(Default::default);
+
 /// The test spelling of a target, not a slug: `{entry stem}-{deploy}`, the
 /// repository's program `models/{entry stem}.poem` imported to the
 /// [`Deploy`] its [`Display`](std::fmt::Display) spells
 /// ([`Deployment::of_target`]), under that name. For a caller naming a
 /// traced model by a string; a server serves a bare entry, never this.
 fn spelled(name: &str) -> Option<&'static Deployment> {
-    static SPELLED: LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, &'static Deployment>>,
-    > = LazyLock::new(Default::default);
     if let Some(d) = SPELLED
         .lock()
         .expect("the spellings' lock is poisoned")
@@ -1703,19 +1703,96 @@ fn spelled(name: &str) -> Option<&'static Deployment> {
         return None;
     }
     let deploy = spelled_deploy(stem, rest)?;
-    let d = target(stem, deploy)
-        .unwrap_or_else(|why| panic!("`{name}` spells a target its program refuses: {}", why.0));
+    Some(
+        spelled_target(name, stem, deploy).unwrap_or_else(|why| {
+            panic!("`{name}` spells a target its program refuses: {}", why.0)
+        }),
+    )
+}
+
+/// [`target`] under its test spelling, `name`, once a process.
+fn spelled_target(name: &str, stem: &str, deploy: Deploy) -> Result<&'static Deployment, Refused> {
+    if let Some(d) = SPELLED
+        .lock()
+        .expect("the spellings' lock is poisoned")
+        .get(name)
+    {
+        return Ok(d);
+    }
+    let d = target(stem, deploy)?;
     let d: &'static Deployment = Box::leak(Box::new(Deployment {
         name: name.to_string(),
         ..d.clone()
     }));
-    Some(
-        SPELLED
-            .lock()
-            .expect("the spellings' lock is poisoned")
-            .entry(name.to_string())
-            .or_insert(d),
-    )
+    Ok(*SPELLED
+        .lock()
+        .expect("the spellings' lock is poisoned")
+        .entry(name.to_string())
+        .or_insert(d))
+}
+
+/// The programs `models/` holds, each by its entry's stem, in order: every
+/// file at its top that binds a `MODEL`.
+pub fn entries() -> &'static [String] {
+    static ENTRIES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+        let tree = Tree::read(Path::new(&dir))
+            .unwrap_or_else(|why| panic!("the models under {dir}: {}", why.0));
+        tree.packages
+            .into_iter()
+            .filter(|(_, files)| is_program(files))
+            .map(|(stem, _)| stem)
+            .collect()
+    });
+    &ENTRIES
+}
+
+/// Each of [`entries`] imported to each of `formats` (its weights' one dtype
+/// and its kv), one rank and no part, under its test spelling
+/// ([`deployment`]): what a sweep checks of the programs, which no catalog
+/// row lists. A format a program refuses is left out, its reason printed; a
+/// program that admits none of them panics, since the sweep would pass over
+/// it unseen.
+pub fn targets(formats: &[(Dtype, Dtype)]) -> impl Iterator<Item = &'static Deployment> + use<> {
+    let entries = entries();
+    let slots: Vec<std::sync::Mutex<Vec<&'static Deployment>>> = entries
+        .iter()
+        .map(|_| std::sync::Mutex::default())
+        .collect();
+    let refused = std::sync::Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(entries.len(), || {
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(stem) = entries.get(at) else { break };
+            let mut admitted = Vec::new();
+            for &(weights, kv) in formats {
+                let deploy = one_rank(weights, kv);
+                let name = format!("{stem}-{deploy}");
+                match spelled_target(&name, stem, deploy) {
+                    Ok(d) => admitted.push(d),
+                    Err(why) => eprintln!("no target `{name}`: {}", why.0),
+                }
+            }
+            if admitted.is_empty() {
+                refused
+                    .lock()
+                    .expect("the refusals' lock is poisoned")
+                    .push(stem.as_str());
+            }
+            *slots[at].lock().expect("target slot") = admitted;
+        }
+    });
+    let refused = refused
+        .into_inner()
+        .expect("the refusals' lock is poisoned");
+    assert!(
+        refused.is_empty(),
+        "these programs admit none of {formats:?}, so a sweep passes over them: {refused:?}"
+    );
+    slots
+        .into_iter()
+        .flat_map(|slot| slot.into_inner().expect("target slot"))
 }
 
 /// The [`Deploy`] `rest` spells of the program `stem`, by its model's parts

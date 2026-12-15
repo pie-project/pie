@@ -664,12 +664,18 @@ mod tests {
         );
     }
 
+    /// The formats each program is swept at.
+    const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+        (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+        (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+    ];
+
     #[test]
     fn star_catalog_annotates_laminar_bound_calls_across_all_packages() {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments() {
+        for row in crate::catalog::deployments().chain(crate::catalog::targets(TARGETS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
@@ -734,7 +740,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments() {
+        for row in crate::catalog::deployments().chain(crate::catalog::targets(TARGETS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)

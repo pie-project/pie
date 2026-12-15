@@ -5,6 +5,12 @@ use poem_compiler::{
 use crate::common::{PLATFORMS, bake_with, states};
 use poem_ir::{RowAxis, Trace};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
 fn forced() -> DeviceProfile {
     DeviceProfile {
         fat_region_us: 0.0,
@@ -51,14 +57,18 @@ fn admits(trace: &Trace, compiled: &CompiledModel, at: usize, profile: &DevicePr
 /// not, and no collective is elided.
 #[test]
 fn every_row_bakes_on_every_platform() {
-    every_row_bakes_on_every_platform_over(poem_compiler::catalog::sample());
+    every_row_bakes_on_every_platform_over(
+        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 /// [`every_row_bakes_on_every_platform`] over every row and split the catalog builds, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_row_bakes_on_every_platform_every_row() {
-    every_row_bakes_on_every_platform_over(poem_compiler::catalog::every());
+    every_row_bakes_on_every_platform_over(
+        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+    );
 }
 
 fn every_row_bakes_on_every_platform_over(
