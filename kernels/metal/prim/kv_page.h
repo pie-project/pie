@@ -1,6 +1,18 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// An attention's window word: `extent` where its rows are causal (0: no
+// window), else `-1 - (extent | (ahead + 1) << 16)`, the high half 0 where a
+// row reads every key its lane holds past its own.
+inline int pie_window_extent(int word) { return word < 0 ? ((-1 - word) & 0xffff) : word; }
+
+// The last key the row at `pos` reads, of a lane whose last is `held`, where
+// the row reads past its own.
+inline int pie_window_last(int word, int pos, int held) {
+  const int ahead = word < 0 ? ((-1 - word) >> 16) : 0;
+  return ahead > 0 ? min(held, pos + ahead - 1) : held;
+}
+
 // Where a paged kv plane keeps token `off` of page `page`:
 //
 //   plane + page * page_stride + off * row                   (bytes)

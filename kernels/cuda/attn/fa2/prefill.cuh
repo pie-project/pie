@@ -2913,16 +2913,22 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
       // PIE: a request's custom-mask rows are causal unless they read both
       // ways (its word's wide bit): their keys past the diagonal are never
       // read, and its diagonal tiles mask as the causal arm's do.
+      // A two-sided window bounds them the same way, `window_right` past it.
       bool causal_bound = MASK_MODE == MaskMode::kCausal;
       if constexpr (MASK_MODE == MaskMode::kCustom) {
         causal_bound = !variant.mask_wide;
       }
+      static_assert(!AttentionVariant::bounds_ahead || MASK_MODE == MaskMode::kCausal ||
+                        MASK_MODE == MaskMode::kCustom,
+                    "a two-sided window masks the tiles past its end");
+      constexpr uint32_t window_right = AttentionVariant::window_right;
       if constexpr (MASK_MODE != MaskMode::kMultiItemScoring) {
         num_iterations = ceil_div(
             (causal_bound
                  ? min(chunk_size,
                        sub_if_greater_or_zero(
-                           kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
+                           kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size) +
+                               window_right,
                            chunk_start))
                  : chunk_size),
             CTA_TILE_KV);
@@ -2962,7 +2968,8 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           (causal_bound || MASK_MODE == MaskMode::kMultiItemScoring
                ? min(chunk_size,
                      sub_if_greater_or_zero(
-                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size) - qo_len,
+                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size) - qo_len +
+                             window_right,
                          chunk_start))
                : chunk_size) /
           CTA_TILE_KV;
@@ -3168,7 +3175,9 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
       finalize_m<KTraits>(variant, m);
 
       const uint32_t num_kv_chunks =
-          ceil_div(min(kv_len_safe, window_left + CTA_TILE_Q), kv_chunk_size);
+          ceil_div(AttentionVariant::open_ahead ? kv_len_safe
+                                                : min(kv_len_safe, window_left + CTA_TILE_Q),
+                   kv_chunk_size);
 
       if constexpr (KTraits::USE_VO_SPLIT) {
         if (params.maybe_sinks != nullptr && !partition_kv)

@@ -252,6 +252,8 @@ def _rocm_paged_attn(call, dev):
     window_len = call.attr("window", 0)
     causal_bool = call.attr("causal", True)
     causal = 1 if causal_bool else 0
+    # The keys a row reads past its own, where not causal and bounded there.
+    ahead = call.attr("ahead", -1)
     sm_scale = call.attr("sm_scale", 0.08838835)
     softcap = call.attr("softcap", 0.0)
     max_lanes = call.attr("max_lanes", 256)
@@ -344,7 +346,8 @@ def _rocm_paged_attn(call, dev):
         # (`paged_prefill_unmasked_of` + `paged_prefill_masked` +
         # `merge_partials`, main's) serves the shape. The wide family
         # (head_dim 64 / 512) keeps its MFMA path.
-        if (hd == 128 or hd == 256) and call.bucket_rows * group < _ROCM_PREFILL_SPLIT_ROWS:
+        # (a window that ends ahead of a row is this kernel's alone)
+        if (hd == 128 or hd == 256) and call.bucket_rows * group < _ROCM_PREFILL_SPLIT_ROWS and ahead < 0:
             return None
         # A masked head-512 prefill (Gemma 4's global layers) on the wide MFMA
         # kernel holds 256 VGPRs and spills 20-28 B/lane at 512 threads, so the
@@ -369,7 +372,7 @@ def _rocm_paged_attn(call, dev):
         )
         work = launch(
             source = "paged_k1.hip",
-            entry = "::pie::attn::{}<{}, {}, {}, {}>".format(family, hd, hnd_str, eff_causal, mask_str),
+            entry = "::pie::attn::{}<{}, {}, {}, {}{}>".format(family, hd, hnd_str, eff_causal, mask_str, ", {}".format(ahead) if ahead >= 0 else ""),
             grid = [max_work_items, kvh, 1],
             block = [512, 1, 1],
             args = [
@@ -395,13 +398,13 @@ def _rocm_paged_attn(call, dev):
     plan_bytes = 16 + max_work_items * 32
     scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
     prep = launch(
-        key = "rocm_paged_attn_plan_w{}_c{}".format(window_len, causal),
+        key = "rocm_paged_attn_plan_w{}_c{}_a{}".format(window_len, causal, ahead),
         source = "paged_k1.hip",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR],
     )
     work = launch(
         source = "paged_k1.hip",

@@ -51,6 +51,7 @@ mod a_router_product_and_its_pick_fuse;
 mod a_stamped_artifact_lands_by_its_package;
 mod a_target_is_spelled_by_its_deploy;
 mod a_trace_is_the_same_whatever_order_it_was_recorded_in;
+mod a_two_sided_window_is_stated_where_a_model_has_one;
 mod a_u4_trunk_projection_decodes_on_the_tiled_arm;
 mod a_width_the_ranks_cannot_split_lands_padded_with_zeros;
 mod an_elementwise_chain_lowers_to_one_region;

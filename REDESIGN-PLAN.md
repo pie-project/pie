@@ -579,3 +579,6 @@ that behavior.
 - Checkpoint exprs gain `.sum(axes)` (keepdim, f32 accumulation) for weight-norm (wav2vec2, HiFi-GAN vocoders).
 - Pre-existing fidelity bugs get fixed after the family commit and are checked against HF; the old gate rows are marked intended divergences.
 - Machine rules: no pattern kills; full-release tests run under /root/pie-targets/bigmem.lock (shared 50 GB cgroup).
+- **Open: two window differences from the references, left as they are.**
+  - DFlash: SGLang keeps the keys at a distance `<= W` behind a row; ours keeps `<= W - 1`.
+  - DiffusionGemma: in Transformers every canvas row reads the same last `W - 1` cached keys and the whole canvas; in ours the window slides with each row.

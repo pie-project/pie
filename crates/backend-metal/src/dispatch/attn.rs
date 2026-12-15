@@ -205,6 +205,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ahead: None,
                 // The fire's masks, as its decode plan binds them
                 // (`attn.plan`): each row's word, a lane stating none reading
                 // every key.
@@ -269,6 +270,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -334,6 +336,7 @@ impl Run<'_> {
             // landed where the row's sinks read it (Inkling 2's), else not
             // (Inkling 1's).
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -368,6 +371,7 @@ impl Run<'_> {
                 lse.map(|lse| self.tensor(lse)).transpose()?,
             ),
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -446,6 +450,7 @@ impl Run<'_> {
                 self.tensor(*o)?,
             ),
             Attn::Paged {
+                ahead: None,
                 // A selection's arm reads no per-lane mask: a lane stating
                 // one on a class reading it in no other arm is refused
                 // (`Fault::MaskUnread`).
@@ -479,6 +484,7 @@ impl Run<'_> {
                 self.tensor(*o)?,
             ),
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 selection: Some(selection),
@@ -547,6 +553,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ahead,
                 kv_heads: _,
                 causal,
                 q,
@@ -572,7 +579,7 @@ impl Run<'_> {
                 self.cut_rows(self.mask_bits(*mask)?)?,
                 self.pool(*cache)?,
                 *window,
-                *causal,
+                attn::Front::of(*causal, *ahead),
                 *head_dim,
                 *sm_scale,
                 self.tensor(*o)?,
@@ -581,6 +588,7 @@ impl Run<'_> {
                 &|rows, width| self.partials_for(rows, width),
             ),
             Attn::Paged {
+                ahead: None,
                 // The fire's masks, as its decode plan binds them
                 // (`attn.plan`): each row's word, a lane stating none reading
                 // every key.
@@ -634,6 +642,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ahead,
                 kv_heads: _,
                 causal,
                 q,
@@ -659,7 +668,7 @@ impl Run<'_> {
                 self.cut_rows(self.mask_bits(*mask)?)?,
                 self.pool(*cache)?,
                 *window,
-                *causal,
+                attn::Front::of(*causal, *ahead),
                 *head_dim,
                 *sm_scale,
                 self.tensor(*o)?,
@@ -668,6 +677,7 @@ impl Run<'_> {
                 self.tuning(),
             ),
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
