@@ -1,0 +1,46 @@
+# Gemma 4 31B (`google/gemma-4-31b-it`): its vision tower and its MTP
+# assistant.
+
+load("./lib/gemma4.poem", "gemma4")
+
+D31B = struct(
+    layers = 60,
+    vocab = 262144,
+    hidden = 5376,
+    q_heads = 32,
+    kv_heads = 16,
+    global_kv_heads = 4,
+    inter = 21504,
+    window = 1024,
+    full_every = 6,
+    head_dim = 256,
+    global_head_dim = 512,
+    global_rotary_dim = 128,
+    theta_local = 10000.0,
+    theta_global = 1000000.0,
+    sm_scale = 1.0,
+    softcap = 30.0,
+    norm_eps = 1e-6,
+    vision = struct(
+        depth = 27,
+        hidden = 1152,
+        heads = 16,
+        inter = 4304,
+        clipped = False,
+        standardize = True,
+        patch = 16,
+        pool = 3,
+        soft_tokens = 280,
+        positions = 10240,
+        theta = 100.0,
+        norm_eps = 1e-6,
+        sm_scale = 1.0,
+    ),
+    assistant = struct(
+        hidden = 1024,
+        inter = 8192,
+        readings = ["sliding", "sliding", "sliding", "global"],
+    ),
+)
+
+MODEL = gemma4(D31B)
