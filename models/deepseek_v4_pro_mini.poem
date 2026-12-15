@@ -1,6 +1,7 @@
-# A miniature of DeepSeek-V4-Pro: source layers 0-4, the two hash-routed
-# layers pooling at 128, the third hash-routed layer with its indexer, then a
-# bias-routed layer of each ratio; sixteen experts.
+# A miniature of DeepSeek-V4-Pro (`deepseek-ai/DeepSeek-V4-Pro`): source
+# layers 0-4, the two hash-routed layers pooling at 128, the third hash-routed
+# layer with its indexer, then a bias-routed layer of each ratio; sixteen
+# experts.
 
 load("./lib/deepseek4.poem", "deepseek4")
 

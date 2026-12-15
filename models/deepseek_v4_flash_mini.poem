@@ -1,4 +1,5 @@
-# A miniature of DeepSeek-V4-Flash: five layers, sixteen experts.
+# A miniature of DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`): five
+# layers, sixteen experts.
 
 load("./lib/deepseek4.poem", "deepseek4")
 

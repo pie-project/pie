@@ -1,5 +1,5 @@
-# DeepSeek-V4.1-Flash truncated to its first eight layers, every expert and
-# Engram table as released.
+# DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`) truncated to its
+# first eight layers, every expert and Engram table as released.
 
 load("./lib/deepseek4.poem", "deepseek4")
 

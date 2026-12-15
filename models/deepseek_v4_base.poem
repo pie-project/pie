@@ -1,6 +1,8 @@
 # The small DeepSeek-V4 base: six bf16 layers, the first dense, its first
 # three pooling at 1, 2 and 4 without a compressor, the rest routed among 64
-# experts; read from transformers' deepseek-v3 names or GGUF's.
+# experts; read from transformers' deepseek-v3 names or GGUF's. No public
+# release of it is named, and its tokenizer, DeepSeek-V4's, is unverified
+# against one.
 
 load("./lib/deepseek4.poem", "deepseek4")
 

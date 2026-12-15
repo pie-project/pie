@@ -1,6 +1,7 @@
-# A miniature of DeepSeek-V4.1-Flash: source layers 0,1,2,3,20,21,24,25 of
-# the release, so every layer kind is present once, with 16 of the 384 experts
-# and an Engram table hashed at base 20 000 instead of 16 000 000.
+# A miniature of DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`):
+# source layers 0,1,2,3,20,21,24,25 of the release, so every layer kind is
+# present once, with 16 of the 384 experts and an Engram table hashed at base
+# 20 000 instead of 16 000 000.
 
 load("./lib/deepseek4.poem", "deepseek4")
 
