@@ -53,6 +53,8 @@ fn assert_exact(json: &serde_json::Value, texts: &[&str]) {
 
 #[test]
 fn profiles_every_case() {
+    a_unigram_falls_back_to_bytes_and_fuses_its_unknowns_as_hugging_face_does();
+    a_unigram_normalizes_and_splits_as_hugging_face_does();
     qwen3_profile_is_exact();
     qwen36_string_merges_are_exact();
     glm_and_nemotron_ignore_merges_are_exact();
@@ -397,6 +399,113 @@ fn a_unigram_walks_and_wraps_exactly_as_hugging_face_does() {
     }
 }
 
+/// [`unigram_json`] with `byte_fallback`, the `<0xNN>` pieces, and the
+/// normalizer and pre-tokenizer `edit` gives it.
+fn unigram_variant(edit: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
+    let mut json = unigram_json();
+    let vocab = json["model"]["vocab"].as_array_mut().unwrap();
+    vocab.extend((0..=255u8).map(|b| json!([format!("<0x{b:02X}>"), -20.0])));
+    json["model"]["byte_fallback"] = json!(true);
+    edit(&mut json);
+    json
+}
+
+fn a_unigram_falls_back_to_bytes_and_fuses_its_unknowns_as_hugging_face_does() {
+    let texts = [
+        "ab",
+        "a red",
+        "",
+        "aQb",
+        "a\u{4e16}\u{4e17}b",
+        "QQ a",
+        "  a  b  ",
+        "re\u{e9}d",
+    ];
+    // Byte fallback: an unknown run as the bytes of its characters.
+    let json = unigram_variant(|_| {});
+    let bytes = serde_json::to_vec(&json).unwrap();
+    let pie: Tokenizer = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+    let hf = HfTokenizer::from_bytes(&bytes).unwrap();
+    for text in texts {
+        let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+        assert_eq!(pie.encode(text), hf_ids, "encoding {text:?}");
+    }
+    // A run of unknowns fused into one `unk` without it.
+    let mut fused = unigram_json();
+    fused["model"]["vocab"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["q", -1.0]));
+    let bytes = serde_json::to_vec(&fused).unwrap();
+    let pie: Tokenizer = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+    let hf = HfTokenizer::from_bytes(&bytes).unwrap();
+    for text in texts {
+        let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+        assert_eq!(pie.encode(text), hf_ids, "encoding {text:?}");
+        assert_eq!(
+            pie.decode(&hf_ids, Specials::Skip),
+            hf.decode(&hf_ids, true).unwrap(),
+            "decoding {text:?}"
+        );
+    }
+}
+
+/// SigLIP's punctuation, which its normalizer drops.
+const SIGLIP_PUNCT: &str = r#"[!"\#\$%\&'\(\)\*\+,\-\.:;=\?@\[\\]\^_`\{\|\}\~]"#;
+
+fn a_unigram_normalizes_and_splits_as_hugging_face_does() {
+    let texts = [
+        "ab",
+        "A Red!",
+        "",
+        "  a,  b.  ",
+        "a\tre\nd",
+        "RE-D a",
+        "a\u{4e16}b",
+    ];
+    // SigLIP's normalizer: lowercase, punctuation dropped, whitespace
+    // collapsed and stripped, runs of spaces collapsed.
+    let siglip = unigram_variant(|json| {
+        json["normalizer"] = json!({"type": "Sequence", "normalizers": [
+            {"type": "Lowercase"},
+            {"type": "Replace", "pattern": {"Regex": SIGLIP_PUNCT}, "content": ""},
+            {"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "},
+            {"type": "Strip", "strip_left": true, "strip_right": true},
+            {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "},
+        ]});
+    });
+    // T5's: words split on whitespace, each prefixed.
+    let t5 = unigram_variant(|json| {
+        json["normalizer"] = serde_json::Value::Null;
+        json["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
+            {"type": "WhitespaceSplit"},
+            {"type": "Metaspace", "replacement": "\u{2581}", "add_prefix_space": true},
+        ]});
+    });
+    // A Metaspace that does not split, and one that never prefixes.
+    let whole = unigram_variant(|json| {
+        json["pre_tokenizer"]["split"] = json!(false);
+        json["normalizer"] = json!({"type": "Replace", "pattern": {"String": "e"}, "content": "E"});
+    });
+    let never = unigram_variant(|json| {
+        json["pre_tokenizer"]["prepend_scheme"] = json!("never");
+    });
+    for json in [siglip, t5, whole, never] {
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let pie: Tokenizer = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+        let hf = HfTokenizer::from_bytes(&bytes).unwrap();
+        for text in texts {
+            let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+            assert_eq!(
+                pie.encode(text),
+                hf_ids,
+                "encoding {text:?} by {}",
+                json["normalizer"]
+            );
+        }
+    }
+}
+
 fn a_unigram_survives_being_baked_and_read_back() {
     let bytes = serde_json::to_vec(&unigram_json()).unwrap();
     let pie = std::str::from_utf8(&bytes)
@@ -440,4 +549,59 @@ fn a_bpe_tokenizer_writes_no_score_plane() {
     let baked = pie.to_canonical().expect("a BPE bakes");
     assert!(baked.unigram_scores.is_none());
     assert_eq!(baked.objects().len(), tokenizer::canonical::OBJECTS.len());
+}
+
+/// `PIE_TOKENIZER_JSON_CHECK` names released `tokenizer.json` files,
+/// separated by `:`: each spells every text as Hugging Face's `tokenizers`
+/// does, baked and read back as well, and decodes back as it does wherever
+/// no piece fell back to bytes.
+#[test]
+#[ignore = "reads the tokenizer.json files `PIE_TOKENIZER_JSON_CHECK` names"]
+fn released_tokenizer_jsons_encode_as_hugging_face_does() {
+    let named = std::env::var("PIE_TOKENIZER_JSON_CHECK").expect("PIE_TOKENIZER_JSON_CHECK");
+    let mut texts: Vec<String> = crate::common::TEXTS.iter().map(|t| t.to_string()).collect();
+    texts.extend(
+        [
+            "A photo of TWO dogs, playing fetch!",
+            "Ünïcödé ﬁ ① ｆｕｌｌｗｉｄｔｈ ﬀ",
+            "translate English to German: The house is wonderful.",
+            "e\u{301} \u{1e9b}\u{323} Å Å",
+            "tabs\tand\nnew  lines\r\n end ",
+            "\u{378}\u{379} unknown, \u{e000} private",
+            "日本語 中文 한국어 ไทย العربية",
+            "   ",
+        ]
+        .map(str::to_string),
+    );
+    for path in named.split(':') {
+        let pie = Tokenizer::from_file(std::path::Path::new(path)).unwrap();
+        let baked = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
+        let hf = HfTokenizer::from_file(path).unwrap();
+        for text in &texts {
+            // The ids with the one special a `[sequence, special]` template
+            // appends, which the tokenizer appends too; a template wrapping
+            // the sequence is the prompt's to write, not the tokenizer's.
+            let bare = hf.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+            let wrapped = hf.encode(text.as_str(), true).unwrap().get_ids().to_vec();
+            let hf_ids = if wrapped.len() == bare.len() + 1 && wrapped.starts_with(&bare) {
+                wrapped
+            } else {
+                bare
+            };
+            assert_eq!(pie.encode(text), hf_ids, "{path}: encoding {text:?}");
+            assert_eq!(
+                baked.encode(text),
+                hf_ids,
+                "{path}: baked, encoding {text:?}"
+            );
+            let hf_text = hf.decode(&hf_ids, true).unwrap();
+            if !hf_text.contains("<0x") {
+                assert_eq!(
+                    pie.decode(&hf_ids, Specials::Skip),
+                    hf_text,
+                    "{path}: decoding {text:?}"
+                );
+            }
+        }
+    }
 }

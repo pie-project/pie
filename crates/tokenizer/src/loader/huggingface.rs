@@ -75,8 +75,16 @@ pub fn from_file(path: &Path) -> Result<Tokenizer> {
 pub fn from_slice(json: &[u8]) -> Result<Tokenizer> {
     let probe: serde_json::Value =
         serde_json::from_slice(json).context("parsing tokenizer JSON")?;
-    match probe
-        .get("model")
+    let model = probe.get("model");
+    // A model that names no type is a Unigram when its vocabulary is a list
+    // of `[piece, score]` pairs (as older T5 files write it).
+    let untyped_unigram = model.is_some_and(|m| {
+        m.get("type").is_none() && m.get("vocab").is_some_and(serde_json::Value::is_array)
+    });
+    if untyped_unigram {
+        return unigram_from_value(&probe);
+    }
+    match model
         .and_then(|m| m.get("type"))
         .and_then(serde_json::Value::as_str)
     {
@@ -182,14 +190,10 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
     let model = root
         .get("model")
         .context("tokenizer JSON states no model")?;
-    ensure!(
-        model
-            .get("byte_fallback")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true),
-        "a Unigram with byte fallback is unsupported: a character outside the vocabulary \
-         would have to spell as `<0xNN>` pieces, and this reads it as `unk`"
-    );
+    let byte_fallback = model
+        .get("byte_fallback")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let unk_id = model
         .get("unk_id")
         .and_then(serde_json::Value::as_u64)
@@ -200,7 +204,7 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
         .get("vocab")
         .and_then(serde_json::Value::as_array)
         .context("a Unigram's `vocab` is an array of `[piece, score]`")?;
-    let mut pieces: Vec<(String, f32)> = Vec::with_capacity(entries.len());
+    let mut pieces: Vec<(String, f64)> = Vec::with_capacity(entries.len());
     let mut vocab: HashMap<String, u32> = HashMap::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let pair = entry
@@ -214,13 +218,14 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
             .as_f64()
             .with_context(|| format!("vocab entry {index}'s score is not a number"))?;
         let id = u32::try_from(index).context("Unigram vocabulary is too large")?;
-        pieces.push((piece.to_string(), score as f32));
+        pieces.push((piece.to_string(), score));
         vocab.entry(piece.to_string()).or_insert(id);
     }
 
-    let replacement = unigram_metaspace(root)?;
+    let (replacement, prepend_always, split) = unigram_metaspace(root)?;
+    let normalizers = crate::normalize::steps_of(root.get("normalizer"))?;
     let eos_id = unigram_template_tail(root, &vocab)?;
-    let scores = crate::unigram::UnigramScores::new(&pieces, unk_id)?;
+    let scores = crate::unigram::UnigramScores::new(&pieces, unk_id, byte_fallback)?;
 
     let bpe = BpeTable::from_vocab_and_merges(&vocab, &[], false)?;
     let added_tokens = added_tokens_of(root)?;
@@ -229,17 +234,24 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
         Pipeline::Unigram {
             scores,
             replacement,
-            prepend_always: true,
+            prepend_always,
             eos_id,
+            normalizers,
+            split,
         },
         added_tokens,
     )
 }
 
-fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
+/// A Unigram's `Metaspace` pre-tokenizer, alone or after a
+/// `WhitespaceSplit`: its replacement, whether it prefixes every piece with
+/// one (`prepend_scheme` `always`, not `never`), and how it cuts the text.
+fn unigram_metaspace(root: &serde_json::Value) -> Result<(String, bool, crate::UnigramSplit)> {
     let pre = root
         .get("pre_tokenizer")
         .context("a Unigram tokenizer states a Metaspace pre-tokenizer")?;
+    let mut whitespace_split = false;
+    let mut words = false;
     let meta = if node_type(pre) == "Metaspace" {
         pre
     } else if node_type(pre) == "Sequence" {
@@ -250,6 +262,8 @@ fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
                 && node_type(nodes[1]) == "Metaspace",
             "unsupported Unigram pre-tokenizer Sequence"
         );
+        whitespace_split = true;
+        words = node_type(nodes[0]) == "Whitespace";
         nodes[1]
     } else {
         bail!(
@@ -259,27 +273,46 @@ fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
                 .unwrap_or("(none)")
         );
     };
-    let prepend_always = meta
+    // As `tokenizers` reads it: `always` unless stated otherwise, a legacy
+    // `add_prefix_space = false` meaning `never`.
+    let scheme = meta
         .get("prepend_scheme")
         .and_then(serde_json::Value::as_str)
-        == Some("always")
-        || (meta.get("prepend_scheme").is_none()
-            && meta
-                .get("add_prefix_space")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true));
-    ensure!(
-        prepend_always,
-        "only `prepend_scheme = \"always\"` (or legacy `add_prefix_space = true`) is served; \
-         this states prepend_scheme={:?} add_prefix_space={:?}",
-        meta.get("prepend_scheme"),
-        meta.get("add_prefix_space")
-    );
-    Ok(meta
+        .unwrap_or("always");
+    let scheme = match meta
+        .get("add_prefix_space")
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(false) => "never",
+        _ => scheme,
+    };
+    let prepend_always = match scheme {
+        "always" => true,
+        "never" => false,
+        other => bail!(
+            "a Unigram's Metaspace `prepend_scheme = {other:?}` is unsupported (only \
+             `always` and `never`)"
+        ),
+    };
+    let split = meta
+        .get("split")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let split = if words {
+        crate::UnigramSplit::Words
+    } else if whitespace_split {
+        crate::UnigramSplit::Whitespace
+    } else if split {
+        crate::UnigramSplit::Metaspace
+    } else {
+        crate::UnigramSplit::Whole
+    };
+    let replacement = meta
         .get("replacement")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("\u{2581}")
-        .to_string())
+        .to_string();
+    Ok((replacement, prepend_always, split))
 }
 
 fn unigram_template_tail(
