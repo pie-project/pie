@@ -88,7 +88,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
                         .map(|c| (c.name.clone(), c.arguments.clone()))
                         .collect();
                     let current = last_query.is_some_and(|q| at > q);
-                    tokens.extend(t.assistant_calls(&assistant_body(m), &calls, current));
+                    tokens.extend(t.assistant_calls(&assistant_body(m, t), &calls, current));
                 }
                 Role::Tool => {
                     // The template writes consecutive results in one turn.
@@ -137,9 +137,10 @@ fn text_at(t: &Template, turn: &[u32], text: &str) -> usize {
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside
-/// the thinking block the template splits it back out of.
-fn assistant_body(m: &Message) -> String {
-    if m.reasoning.trim().is_empty() {
+/// the thinking block the template splits it back out of; the text alone
+/// where the template knows no block.
+fn assistant_body(m: &Message, t: &Template) -> String {
+    if t.think.is_none() || m.reasoning.trim().is_empty() {
         m.content.clone()
     } else {
         format!(

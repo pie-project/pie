@@ -8,7 +8,8 @@
 //! host boundary stubbed: the generation replays the script, and every
 //! frame `session.send` would have sent is recorded. This replays the same
 //! script through this crate, the way a driver would, and expects the same
-//! frames, the same body or error, and the same parsed request per choice.
+//! frames, the same body or error, and the same parsed request per choice:
+//! to the byte, but for how an `f32` is spelled ([`respelled`]).
 
 use std::path::{Path, PathBuf};
 
@@ -290,6 +291,134 @@ fn serve(scenario: &Scenario) -> Value {
     })
 }
 
+/// Whether the number at `path` (the keys down to it, `[]` for an array) is
+/// an `f32` in the wire types: a request's sampling knobs and a logprob, in
+/// each shape a reply lists them.
+fn is_f32(path: &[String]) -> bool {
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    match path.as_slice() {
+        [
+            ..,
+            "sampling",
+            "temperature" | "top_p" | "min_p" | "presence_penalty" | "frequency_penalty"
+            | "repetition_penalty",
+        ] => true,
+        [.., "logprob"] | [.., "token_logprobs", "[]"] => true,
+        // The legacy completions' maps from a token to its logprob.
+        [.., "top_logprobs", "[]", _] => true,
+        _ => false,
+    }
+}
+
+/// JSON `text` with its `f32`s respelled and every other byte kept. An `f32`
+/// in a `Value` is written widened to an `f64` (`0.8999999761581421`), or as
+/// itself (`0.9`) where another crate of the build turns on serde_json's
+/// `arbitrary_precision`.
+fn respelled(text: &str) -> String {
+    let mut out = String::new();
+    let mut path: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let len = match c {
+            '"' => {
+                let mut escaped = false;
+                let close = rest[1..].find(|c| {
+                    let closes = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    closes
+                });
+                close.map_or(rest.len(), |at| at + 2)
+            }
+            '-' | '0'..='9' => rest
+                .find(|c: char| !matches!(c, '-' | '+' | '.' | 'e' | 'E' | '0'..='9'))
+                .unwrap_or(rest.len()),
+            _ => c.len_utf8(),
+        };
+        let (token, after) = rest.split_at(len);
+        rest = after;
+        match c {
+            '{' => path.push(String::new()),
+            '[' => path.push("[]".into()),
+            '}' | ']' => {
+                path.pop();
+            }
+            '"' if rest.starts_with(':') => {
+                if let Some(key) = path.last_mut() {
+                    *key = token.trim_matches('"').to_string();
+                }
+            }
+            '-' | '0'..='9' if is_f32(&path) => {
+                out.push_str(&format!("{:?}", token.parse::<f32>().unwrap()));
+                continue;
+            }
+            _ => {}
+        }
+        out.push_str(token);
+    }
+    out
+}
+
+/// What is compared of a scenario's `key`: its text (each frame's, the
+/// body's, the requests'), [`respelled`].
+fn comparable(key: &str, v: &Value) -> Value {
+    let text = |v: &Value| match v {
+        Value::String(s) => json!(respelled(s)),
+        other => other.clone(),
+    };
+    match (key, v) {
+        ("requests", v) => json!(respelled(&v.to_string())),
+        (_, Value::Array(frames)) => frames.iter().map(text).collect(),
+        (_, Value::Object(result)) => {
+            Value::Object(result.iter().map(|(k, v)| (k.clone(), text(v))).collect())
+        }
+        (_, other) => other.clone(),
+    }
+}
+
+#[test]
+fn only_an_f32_may_be_spelled_two_ways() {
+    let same = |a: &str, b: &str| respelled(a) == respelled(b);
+    for (a, b) in [
+        (
+            r#"[{"sampling":{"top_p":0.8999999761581421,"top_k":4}}]"#,
+            r#"[{"sampling":{"top_p":0.9,"top_k":4}}]"#,
+        ),
+        (
+            r#"{"token":"!","logprob":-0.10000000149011612,"bytes":[33]}"#,
+            r#"{"token":"!","logprob":-0.1,"bytes":[33]}"#,
+        ),
+        (
+            r#"{"token_logprobs":[null,-0.10000000149011612],"top_logprobs":[null,{"é\"":-0.10000000149011612}]}"#,
+            r#"{"token_logprobs":[null,-0.1],"top_logprobs":[null,{"é\"":-0.1}]}"#,
+        ),
+    ] {
+        assert!(same(a, b), "{a}\n{b}");
+    }
+    for (a, b) in [
+        // Another f32.
+        (r#"{"logprob":-0.1}"#, r#"{"logprob":-0.10000002}"#),
+        (r#"{"logprob":-0.1}"#, r#"{"logprob":null}"#),
+        // Not an f32: a number, however near, and a string that spells one.
+        (r#"{"created":1758400000}"#, r#"{"created":1758400001}"#),
+        (r#"{"created":1.0}"#, r#"{"created":1}"#),
+        (r#"{"rank":1}"#, r#"{"rank":2}"#),
+        (r#"{"token_ids":[9]}"#, r#"{"token_ids":[10]}"#),
+        (
+            r#"{"top_logprobs":[{"token":"a","logprob":-1.0,"bytes":[97]}]}"#,
+            r#"{"top_logprobs":[{"token":"a","logprob":-1.0,"bytes":[98]}]}"#,
+        ),
+        (
+            r#"{"text":"\"logprob\":0.8999999761581421"}"#,
+            r#"{"text":"\"logprob\":0.9"}"#,
+        ),
+        // Spacing and order.
+        (r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#),
+        (r#"{"a":1}"#, r#"{"a": 1}"#),
+    ] {
+        assert!(!same(a, b), "{a}\n{b}");
+    }
+}
+
 #[test]
 fn every_reply_is_the_compat_inferlets_byte_for_byte() {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(golden_dir())
@@ -310,7 +439,7 @@ fn every_reply_is_the_compat_inferlets_byte_for_byte() {
         let got = serve(&Scenario { raw });
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         for key in ["frames", "result", "requests"] {
-            if got[key] != expected[key] {
+            if comparable(key, &got[key]) != comparable(key, &expected[key]) {
                 failures.push(format!(
                     "{name}: {key} differs\n  want {}\n  got  {}",
                     expected[key], got[key]

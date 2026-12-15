@@ -476,6 +476,39 @@ def test_bad_requests(http: Http):
     assert status == 400 and json.loads(text)["error"]["param"] == "tool_choice", text
 
 
+def test_a_grammar_that_cannot_be_built_is_a_bad_request(http: Http):
+    # The request's mistake, so a 400 with its reason, streamed or not.
+    unread = {"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": "nonsense"}}}
+    for body, why in (
+        ({"response_format": unread}, "nonsense"),
+        (
+            {"response_format": {"type": "json_object"}, "tools": [WEATHER_TOOL], "tool_choice": "required"},
+            "cannot both",
+        ),
+        (
+            {"tools": [WEATHER_TOOL], "tool_choice": {"type": "function", "function": {"name": "nope"}}},
+            "not in `tools`",
+        ),
+    ):
+        for stream in (False, True):
+            status, _, text = chat(http, stream=stream, **body)
+            text = text if isinstance(text, str) else text.read().decode()
+            assert status == 400, (status, text)
+            error = json.loads(text)["error"]
+            assert error["type"] == "invalid_request_error" and why in error["message"], text
+    status, _, text = http.post(
+        "/v1/messages",
+        {
+            "model": "pie",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "tool", "name": "nope"},
+        },
+    )
+    assert status == 400 and json.loads(text)["type"] == "error", (status, text)
+
+
 def test_official_openai_client(http: Http):
     client = official("openai").OpenAI(base_url=http.base_url + "/v1", api_key="unused")
     models = client.models.list()
@@ -1371,6 +1404,7 @@ TESTS = [
     test_json_object,
     test_structural_tag,
     test_bad_requests,
+    test_a_grammar_that_cannot_be_built_is_a_bad_request,
     test_official_openai_client,
     test_anthropic_non_streaming,
     test_anthropic_streaming,

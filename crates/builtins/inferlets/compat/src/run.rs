@@ -148,6 +148,13 @@ fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
     ))))
 }
 
+/// Whether the grammar `req` holds its answer to can be built; else why not,
+/// the request's mistake. An adapter asks before its stream's first frame
+/// and answers a 400 in its API's shape; [`run`] builds it again.
+pub fn check(req: &Request) -> Result<(), String> {
+    constraint(req).map(drop)
+}
+
 /// Content on its way to the sink passes the stop-sequence filter; what the
 /// filter lets through is the content. Every other event goes straight out.
 struct Output {

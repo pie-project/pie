@@ -9,10 +9,10 @@ use serde_json::json;
 
 #[test]
 fn every_qwen35_entry_states_its_chat_template() {
-    let qwen35 = json!({"preserve_thinking": false, "xml_tools": true, "reasoning_effort": false, "think_cue": true});
-    let interleaved = json!({"preserve_thinking": true, "xml_tools": false, "reasoning_effort": false, "think_cue": true});
-    let qwen38 = json!({"preserve_thinking": true, "xml_tools": true, "reasoning_effort": true, "think_cue": true});
-    let next = json!({"preserve_thinking": false, "xml_tools": false, "reasoning_effort": false, "think_cue": false});
+    let qwen35 = json!({"preserve_thinking": false, "tools": "xml", "reasoning_effort": false, "think_cue": true});
+    let interleaved = json!({"preserve_thinking": true, "tools": "json", "reasoning_effort": false, "think_cue": true});
+    let qwen38 = json!({"preserve_thinking": true, "tools": "xml", "reasoning_effort": true, "think_cue": true});
+    let next = json!({"preserve_thinking": false, "tools": "json", "reasoning_effort": false, "think_cue": false});
     let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let source = poem::star::Source::dir(&models);
     for (entry, knobs) in [

@@ -39,23 +39,26 @@ pub struct Demux {
 }
 
 impl Demux {
-    /// `think` is the block's opening tokens and its closing one; `tools`
+    /// `think` is the block's opening tokens and its closing one, none where
+    /// the tokenizer has none; `inside` whether the cue opened one; `tools`
     /// whether the request's tools can be called, and `calls` whether the
     /// model calls any (where it does not, no call is read, but the content
     /// is held back as the host's demux held it).
     pub fn new(
         text: fn() -> Text,
-        think: (Vec<u32>, u32),
+        think: Option<(Vec<u32>, u32)>,
+        inside: bool,
         short_id: String,
         choice: u32,
         tools: bool,
         calls: bool,
     ) -> Self {
+        // With no tokens to open a block, none is ever closed either.
+        let think = think.unwrap_or_default();
         let protocol = Protocol {
             think_open: think.0,
             think_close: think.1,
-            // The cue opens no block: the model does.
-            starts_inside: false,
+            starts_inside: inside,
             call_open: TOOL_CALL_BEGIN.into(),
             call_close: TOOL_CALL_END.into(),
             quoted: false,

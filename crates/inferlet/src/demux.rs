@@ -35,7 +35,8 @@ pub enum Event {
 #[derive(Clone, Debug)]
 pub struct Protocol {
     /// The tokens that open a thinking block, in order (`<think>` alone, or
-    /// `<think>` and a newline), and the one that closes it.
+    /// `<think>` and a newline), and the one that closes it. None open a
+    /// block for a model with no thinking tokens: every token is content.
     pub think_open: Vec<u32>,
     pub think_close: u32,
     /// The generation starts inside a thinking block: the cue opened one.
@@ -125,7 +126,7 @@ impl Thinking {
             } else {
                 content.push(token);
             }
-        } else if token == self.open[self.matched] {
+        } else if self.open.get(self.matched) == Some(&token) {
             self.matched += 1;
             if self.matched == self.open.len() {
                 self.matched = 0;
@@ -239,8 +240,8 @@ impl Demux {
     #[must_use]
     pub fn new(text: fn() -> Text, protocol: Protocol, tools: bool) -> Self {
         assert!(
-            !protocol.think_open.is_empty(),
-            "a thinking block that opens with nothing is a block that never opens"
+            !protocol.think_open.is_empty() || !protocol.starts_inside,
+            "a generation cannot start inside a thinking block nothing opens"
         );
         let hold = if tools { protocol.hold } else { Vec::new() };
         Self {
@@ -423,6 +424,18 @@ mod tests {
         events.extend(d.finish());
         events.retain(|e| *e != Event::Text(String::new()));
         events
+    }
+
+    #[test]
+    fn with_no_tokens_to_open_a_block_every_token_is_content() {
+        // `close` (2) among them: nothing was opened for it to close.
+        let mut d = Demux::new(|| Text::new(bytes), protocol(Vec::new(), false), false);
+        let events = run(&mut d, &[3, 2, 4]);
+        assert!(
+            events.iter().all(|e| matches!(e, Event::Text(_))),
+            "{events:?}"
+        );
+        assert!(d.reasoning_text.is_empty());
     }
 
     #[test]
