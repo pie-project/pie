@@ -54,9 +54,11 @@ fn tokens(req: &EmbeddingRequest) -> Vec<Vec<u32>> {
 
 /// The most lanes one pass binds. A pass's epilogue reads each lane's row
 /// as its own output, so its program grows with its lanes and is built anew
-/// for each count it has not seen: passes of 16, 8, 4, 2 or 1 lanes keep
-/// both bounded (at most five programs, each warm after its first fire).
-const MOST_LANES: usize = 16;
+/// for each count it has not seen: passes of 64, 32, 16, 8, 4, 2 or 1 lanes
+/// keep both bounded (at most seven programs, each warm after its first
+/// fire; the compiler cuts an epilogue past 32 lanes into regions that
+/// launch in turn).
+const MOST_LANES: usize = 64;
 
 /// The inputs split into passes, in order: each the largest power of two
 /// of lanes, at most [`MOST_LANES`], whose rows one fire carries (`max`).
