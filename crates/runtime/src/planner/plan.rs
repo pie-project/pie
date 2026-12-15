@@ -829,7 +829,7 @@ impl ResidencyPlanner {
         });
         if forced_here {
             if !self.force_moves.load(Ordering::Acquire) {
-                self.end_stall(pid, kv_missing);
+                self.end_stall(key, pid, kv_missing);
             }
             return;
         }
@@ -850,7 +850,7 @@ impl ResidencyPlanner {
     /// any room already on its way back. A normal allocation then ends by
     /// name. Binds and restores can need runs of chunks, and rises need
     /// room for a rung. Those waits keep the sole-holder check.
-    fn end_stall(self: &Arc<Self>, pid: ProcessId, kv_missing: u32) {
+    fn end_stall(self: &Arc<Self>, key: EntryKey, pid: ProcessId, kv_missing: u32) {
         let short = IdleShort {
             kv_pages: kv_missing.max(self.port.chunks_as_pages(1)).max(1),
             rs: true,
@@ -893,6 +893,9 @@ impl ResidencyPlanner {
             cause,
             state: (!rs_free.covers(rs)).then_some((rs, rs_free, rs_total)),
         };
+        if !self.end_process(pid, error, Some(key)) {
+            return;
+        }
         tracing::warn!(
             %pid,
             ?cause,
@@ -904,7 +907,6 @@ impl ResidencyPlanner {
             "planner: the head is unserved with nothing in flight and no step: its process \
              fails by name, never left waiting"
         );
-        self.end_process(pid, error);
     }
 
     /// The governor's target rose past what the pool maps: a commit can

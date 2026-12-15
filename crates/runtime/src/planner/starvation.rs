@@ -134,7 +134,7 @@ impl ResidencyPlanner {
             "planner: tiers_full census: the victim's move against each tier's room"
         );
         let head = self.with_inner(|inner| inner.unmet_head().map(|(_, head)| head.pid));
-        if !self.end_process(victim, tiers) {
+        if !self.end_process(victim, tiers, None) {
             return false;
         }
         tracing::warn!(pid = %victim, head = ?head, reason = %tiers.lead(format!("planner: {tiers}")), "planner: a process fails: every tier is full");
@@ -145,8 +145,19 @@ impl ResidencyPlanner {
     /// allocation's outcome, a bind's or a restore's wait gone from the
     /// queue), and the process is terminated with the error's text, which
     /// its client reads. Whether it failed now (not one failing already).
-    pub(super) fn end_process(self: &Arc<Self>, victim: ProcessId, error: PlannerError) -> bool {
+    pub(super) fn end_process(
+        self: &Arc<Self>,
+        victim: ProcessId,
+        error: PlannerError,
+        request: Option<EntryKey>,
+    ) -> bool {
         let Some((signal, notify)) = self.with_inner(|inner| {
+            if let Some(key) = request {
+                let (head, waiter) = inner.unmet_head()?;
+                if head.1 != key.1 || waiter.pid != victim {
+                    return None;
+                }
+            }
             if inner.killing.contains(&victim) {
                 return None;
             }
