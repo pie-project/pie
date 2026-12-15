@@ -560,6 +560,8 @@ impl RsStore {
             return 0;
         };
         let shared = shared.lock().unwrap();
+        // The pool's free chunks are bounded by the device budget already
+        // (`SlotPool::headroom`): the one bound every take reads.
         let pool = shared.pool();
         let free = pool.free_chunks();
         let needed = pool

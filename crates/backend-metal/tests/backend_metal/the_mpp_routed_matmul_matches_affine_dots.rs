@@ -54,7 +54,10 @@ moe.tile_rows = [
         counts
     };
     assert!(counts(16, 40, 2).iter().all(|&c| c <= 8), "half tiles");
-    assert!(counts(12, 60, 2).iter().all(|&c| c > 8 && c < 16), "tiles past their first half");
+    assert!(
+        counts(12, 60, 2).iter().all(|&c| c > 8 && c < 16),
+        "tiles past their first half"
+    );
     for exact in [true, false] {
         for &(experts, tokens, top_k, k, n) in &cases {
             let (groups, pairs) = (k / 64, tokens * top_k);
