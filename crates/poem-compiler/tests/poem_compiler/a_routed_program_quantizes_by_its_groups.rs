@@ -1,11 +1,14 @@
 //! Qwen 3.6 35B-A3B's miniature as a program: its routed experts read from
 //! Transformers', MLX's and ModelOpt's checkpoints, and its activations
-//! quantized by group, as the older deployments quantize them weight by
-//! weight.
+//! quantized by group.
 
+use poem::star::Knobs;
+use poem::{Dtype, Platform};
 use poem_ir::ActQuant;
 
-use crate::equivalence::{Layout, Qwen35, Scratch, gate, gate_with, qwen35_checkpoint_with};
+use crate::equivalence::{
+    Layout, Qwen35, Scratch, imported, loads, program, qwen35_checkpoint_with, served,
+};
 
 const ENTRY: &str = "qwen36_35b_a3b_mini.poem";
 
@@ -32,14 +35,6 @@ pub(crate) const A3B_MINI: Qwen35 = Qwen35 {
     dflash: None,
 };
 
-/// ModelOpt's mix: experts NVFP4 (against NVFP4 activations, or not),
-/// projections FP8 against e4m3 activations, the rest bf16.
-const MIXED: [&str; 3] = [
-    "qwen36-35b-a3b-mini-bf16-nvfp4-e4m3tile128a8-kv-e4m3",
-    "qwen36-35b-a3b-mini-bf16-nvfp4-e4m3tile128a8-kv-bf16",
-    "qwen36-35b-a3b-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
-];
-
 fn checkpoint(dir: &Scratch, layout: Layout) -> ztensor::Source {
     qwen35_checkpoint_with(dir.path(), &A3B_MINI, layout, |_| {})
 }
@@ -56,29 +51,23 @@ fn misshapen(dir: &Scratch, name: &str, shape: &[u64]) -> ztensor::Source {
 }
 
 #[test]
-fn qwen36_a3b_mini_serves_as_its_older_deployments_do() {
+fn qwen36_a3b_mini_reads_each_release_s_experts() {
     for layout in [Layout::Hf, Layout::Mlx] {
         let dir = Scratch::new("a3b-mini");
         let src = checkpoint(&dir, layout);
-        let alike = gate("qwen36-35b-a3b-mini-u4g64-kv-bf16", ENTRY, Some(&src), None)
+        let d = imported(ENTRY, Dtype::U4g64.into(), &[], None)
             .unwrap_or_else(|e| panic!("{layout:?}: {e}"));
-        assert!(alike.contract, "{layout:?}: {alike:?}");
+        loads(&d, &src).unwrap_or_else(|e| panic!("{layout:?}: {e}"));
     }
     let dir = Scratch::new("a3b-mini-modelopt");
     let src = checkpoint(&dir, Layout::ModelOpt);
-    for deployment in MIXED {
-        let alike = gate(deployment, ENTRY, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
-        assert!(alike.contract, "{deployment}: {alike:?}");
-    }
+    let d = served(ENTRY, &src).unwrap_or_else(|e| panic!("{e}"));
+    loads(&d, &src).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
 fn a_routed_program_declares_its_experts_and_projections_groups() {
-    let program = poem::star::Program::open(
-        &poem::star::Source::dir(crate::equivalence::models()),
-        ENTRY,
-    )
-    .unwrap();
+    let program = program(ENTRY);
     let groups = program.groups();
     assert_eq!(groups["layers.0.mlp.gate"], "experts");
     assert_eq!(groups["layers.3.attn.o_proj"], "proj");
@@ -97,45 +86,62 @@ fn a_routed_program_declares_its_experts_and_projections_groups() {
     }
 }
 
+/// The knobs ModelOpt's mix is served by: each weight as it is stored, and
+/// the activations of `act`'s groups quantized.
+fn mixed(act: &[(&str, ActQuant)]) -> Knobs {
+    let dir = Scratch::new("a3b-mini-knobs");
+    let src = checkpoint(&dir, Layout::ModelOpt);
+    Knobs {
+        compute: Some(Dtype::Bf16),
+        precisions: program(ENTRY).stored_precisions(&src).unwrap(),
+        act: act.iter().map(|(g, a)| ((*g).to_string(), *a)).collect(),
+        ..Knobs::default()
+    }
+}
+
 #[test]
-fn activations_quantized_otherwise_than_the_deployment_are_caught() {
-    // NVFP4 experts read against bf16 activations where the deployment
-    // quantizes them to NVFP4.
-    let why = gate_with(MIXED[2], ENTRY, None, None, |knobs| {
-        knobs.act.remove("experts");
-    })
-    .unwrap_err();
-    assert!(why.contains(ENTRY), "{why}");
-    // And quantized where it reads them as they are.
-    let why = gate_with(MIXED[0], ENTRY, None, None, |knobs| {
-        knobs.act.insert("experts".to_string(), ActQuant::Nvfp4);
-    })
-    .unwrap_err();
-    assert!(why.contains(ENTRY), "{why}");
+fn activations_are_quantized_by_the_group_stated() {
+    let text = |act: &[(&str, ActQuant)]| {
+        let trace = program(ENTRY)
+            .trace("m", Platform::Cuda, &mixed(act))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        poem_ir::canon::normal(&trace)
+    };
+    let plain = text(&[]);
+    let experts = text(&[("experts", ActQuant::Nvfp4)]);
+    let proj = text(&[("proj", ActQuant::E4m3 { gran: 128 })]);
+    assert_ne!(plain, experts);
+    assert_ne!(plain, proj);
+    assert_ne!(experts, proj);
 }
 
 #[test]
 fn an_act_knob_naming_no_declared_group_is_refused() {
-    let why = gate_with(MIXED[0], ENTRY, None, None, |knobs| {
-        knobs
-            .act
-            .insert("attention".to_string(), ActQuant::E4m3 { gran: 128 });
-    })
-    .unwrap_err();
-    assert!(why.contains("names the group `attention`"), "{why}");
+    let knobs = mixed(&[("attention", ActQuant::E4m3 { gran: 128 })]);
+    let why = program(ENTRY)
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_err();
+    assert!(
+        format!("{why:#}").contains("names the group `attention`"),
+        "{why:#}"
+    );
 }
 
 #[test]
 fn activations_stated_by_weight_and_by_group_are_refused() {
-    let why = gate_with(MIXED[0], ENTRY, None, None, |knobs| {
-        let o = knobs
-            .precisions
-            .get_mut("layers.3.attn.o_proj")
-            .expect("the deployment states the projection's precision");
-        o.act = Some(ActQuant::E4m3 { gran: 128 });
-    })
-    .unwrap_err();
-    assert!(why.contains("for its group `proj` too"), "{why}");
+    let mut knobs = mixed(&[("proj", ActQuant::E4m3 { gran: 128 })]);
+    knobs
+        .precisions
+        .get_mut("layers.3.attn.o_proj")
+        .expect("the checkpoint tells the projection's precision")
+        .act = Some(ActQuant::E4m3 { gran: 128 });
+    let why = program(ENTRY)
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_err();
+    assert!(
+        format!("{why:#}").contains("for its group `proj` too"),
+        "{why:#}"
+    );
 }
 
 #[test]
@@ -173,10 +179,10 @@ fn a_quantized_plane_stored_at_other_extents_is_caught() {
     ] {
         let dir = Scratch::new("a3b-mini-misshapen");
         let src = misshapen(&dir, &name, &shape);
-        let why = gate(MIXED[0], ENTRY, Some(&src), None).expect_err(&name);
-        assert!(
-            why.contains("does not import") || why.contains("does not plan"),
-            "{name}: {why}"
-        );
+        let caught = match served(ENTRY, &src) {
+            Ok(d) => loads(&d, &src).is_err(),
+            Err(_) => true,
+        };
+        assert!(caught, "{name} at {shape:?} is read");
     }
 }

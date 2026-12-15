@@ -11,14 +11,19 @@
 //!
 //! The knobs are the deployment's, each weight's activations' quantization
 //! stated by its group (`act`), as a program is given it.
+//!
+//! The Qwen 3.5 family's older package is gone: its programs are tested by
+//! what they read and serve ([`served`], [`loads`]) over checkpoints spelled
+//! as its releases spell them, and held by their pinned digests.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use checkpoint::contract::ModelContract;
 use poem::Platform;
 use poem::star::{Knobs, Program, Source, same_lanes};
-use poem_compiler::catalog::Deployment;
+use poem_compiler::catalog::{Deployment, Refused, one_rank};
 use serde_json::Value;
 
 pub mod altered;
@@ -26,11 +31,9 @@ pub mod deepseek4;
 pub mod encoders;
 pub mod qwen;
 
-/// What the gate found alike: the lanes it compared, whether it read a
-/// checkpoint's contract, and the parts whose media it compared.
+/// What the gate found alike: whether it read a checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]
 pub struct Alike {
-    pub lanes: usize,
     pub contract: bool,
     pub media: Vec<String>,
 }
@@ -39,6 +42,68 @@ pub struct Alike {
 /// and where a program's entry and the files it loads sit.
 pub fn models() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
+}
+
+/// The program `entry` (a path under [`models`]).
+pub fn program(entry: &str) -> Program {
+    Program::open(&Source::dir(models()), entry).unwrap_or_else(|e| panic!("`{entry}`: {e:#}"))
+}
+
+/// `entry` served from `src` as it is stored, where no older deployment is
+/// left to set it against.
+pub fn served(entry: &str, src: &ztensor::Source) -> Result<Deployment, Refused> {
+    Deployment::of_program(program(entry), "default", src, None, None, 1, 1)
+}
+
+/// `entry` served from `src`, an import to the one dtype `weights` of it,
+/// with `parts` and drafting by `drafter`.
+pub fn imported(
+    entry: &str,
+    weights: poem::Precision,
+    parts: &[&str],
+    drafter: Option<&str>,
+) -> Result<Deployment, Refused> {
+    Deployment::of_target(
+        program(entry),
+        poem::star::Deploy {
+            weights: vec![weights],
+            parts: parts.iter().map(|p| (*p).to_string()).collect(),
+            drafter: drafter.map(str::to_string),
+            ..one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
+        },
+    )
+}
+
+/// What `d` reads of `src`, its load planned over the checkpoint: a plane
+/// read at extents its bytes do not hold (an unpack, a scale) fails here.
+pub fn loads(d: &Deployment, src: &ztensor::Source) -> Result<ModelContract, String> {
+    let contract = d
+        .contract(src, Platform::Cuda)
+        .map_err(|e| format!("does not read the checkpoint: {e}"))?;
+    planned(src, &contract)?;
+    Ok(contract)
+}
+
+/// The load of `contract` planned over `src`, its stated tables (a route's
+/// one-hots) mounted as a load mounts them.
+fn planned(src: &ztensor::Source, contract: &ModelContract) -> Result<(), String> {
+    let held = checkpoint::file::zt::describe(src)
+        .map_err(|e| format!("does not describe the checkpoint: {e}"))?;
+    let (held, mounted) = checkpoint::plan::constant::mounted(&held, contract)
+        .map_err(|e| format!("does not mount its constants: {e}"))?;
+    checkpoint::plan::build::build(&held, &mounted, checkpoint::plan::StorageTarget::default())
+        .map_err(|e| format!("does not plan its load of the checkpoint: {e:#}"))?;
+    Ok(())
+}
+
+/// How `contract` reads the plane `name`.
+pub fn read_of(contract: &ModelContract, name: &str) -> String {
+    let t = contract
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("the contract reads no `{name}`"));
+    format!("{:?}", t.expr)
 }
 
 /// The knobs a program is given to serve as `d` does: its kv dtype, the dtype
@@ -183,20 +248,12 @@ pub fn gate_with(
     ids: Option<&Ids>,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    gated(
-        deployment,
-        entry,
-        checkpoint,
-        ids,
-        Precisions::Older,
-        false,
-        knob,
-    )
+    gated(deployment, entry, checkpoint, ids, Precisions::Older, knob)
 }
 
 /// Where the gate's program takes each weight's precision from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Precisions {
+enum Precisions {
     /// The older deployment's, weight by weight.
     Older,
     /// What the checkpoint stores ([`Program::stored_precisions`]).
@@ -222,7 +279,6 @@ pub fn gate_by_target(
         checkpoint,
         ids,
         Precisions::Target,
-        false,
         |_| {},
     )
 }
@@ -243,41 +299,16 @@ pub fn gate_as_stored(
         Some(checkpoint),
         ids,
         Precisions::Stored,
-        false,
         |_| {},
     )
 }
 
-/// [`gate`] (or [`gate_by_target`]) over a checkpoint that names its
-/// tensors without holding them (a sparse GGUF): each import run in
-/// recording mode, the program asking of every builder what the older
-/// deployment asks, which builds the same contract of any checkpoint
-/// holding them ([`poem::import::recording`]).
-pub fn gate_reads(
-    deployment: &str,
-    entry: &str,
-    checkpoint: &ztensor::Source,
-    precisions: Precisions,
-) -> Result<Alike, String> {
-    gated(
-        deployment,
-        entry,
-        Some(checkpoint),
-        None,
-        precisions,
-        true,
-        |_| {},
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn gated(
     deployment: &str,
     entry: &str,
     checkpoint: Option<&ztensor::Source>,
     ids: Option<&Ids>,
     precisions: Precisions,
-    recorded: bool,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
     let d = poem_compiler::catalog::deployment(deployment)
@@ -326,8 +357,7 @@ fn gated(
     let new = program
         .trace(&d.name, platform, &knobs)
         .map_err(|e| format!("`{entry}` does not trace: {e:#}"))?;
-    let lanes =
-        same_lanes(&old, &new).map_err(|e| format!("`{entry}` against `{deployment}`: {e}"))?;
+    same_lanes(&old, &new).map_err(|e| format!("`{entry}` against `{deployment}`: {e}"))?;
     if let Some(how) = poem_ir::canon::difference(&old, &new) {
         return Err(format!(
             "`{entry}` against `{deployment}`: the lanes hash alike, the graphs do not: {how}"
@@ -335,39 +365,10 @@ fn gated(
     }
     let Some(src) = checkpoint else {
         return Ok(Alike {
-            lanes,
             contract: false,
             media,
         });
     };
-    if recorded {
-        let (was, was_log) = poem::import::recording(|| {
-            d.package()
-                .unwrap()
-                .import(&d.model.id, &d.deploy, src, platform)
-        });
-        was.map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
-        if was_log.is_empty() {
-            return Err(format!("`{deployment}` records no read of the checkpoint"));
-        }
-        let (is, is_log) = poem::import::recording(|| program.import(src, platform, &knobs));
-        is.map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
-        if let Some(at) =
-            (0..was_log.len().max(is_log.len())).find(|&i| was_log.get(i) != is_log.get(i))
-        {
-            return Err(format!(
-                "`{entry}` reads the checkpoint otherwise than `{deployment}`: its read {at} is \
-                 {:?}, the older one {:?}",
-                is_log.get(at),
-                was_log.get(at)
-            ));
-        }
-        return Ok(Alike {
-            lanes,
-            contract: true,
-            media,
-        });
-    }
     let was = d
         .package()
         .unwrap()
@@ -381,18 +382,8 @@ fn gated(
             "`{entry}` reads the checkpoint otherwise than `{deployment}`: {how}"
         ));
     }
-    // Its reads typed over the checkpoint, as a load's or an import's plan
-    // types them: a plane read at extents its bytes do not hold (an unpack,
-    // a scale) fails here.
-    let held = checkpoint::file::zt::describe(src)
-        .map_err(|e| format!("the checkpoint is not described: {e}"))?;
-    // Its stated tables (a route's one-hots) mounted as a load mounts them.
-    let (held, is) = checkpoint::plan::constant::mounted(&held, &is)
-        .map_err(|e| format!("`{entry}` does not mount its constants: {e}"))?;
-    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
-        .map_err(|e| format!("`{entry}` does not plan its load of the checkpoint: {e:#}"))?;
+    planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
     Ok(Alike {
-        lanes,
         contract: true,
         media,
     })

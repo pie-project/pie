@@ -107,7 +107,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let why = runtime::model::templated(&served).unwrap_err();
     assert!(format!("{why}").contains("serve it with a driver"), "{why}");
     let older = runtime::catalog::catalog()
-        .parse("qwen35-tiny-bf16-kv-bf16")
+        .parse("qwen38-flash-next-mini-bf16-kv-bf16")
         .unwrap();
     runtime::model::templated(&older).unwrap();
 
@@ -139,7 +139,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     Writer::create_serving(
         &artifact,
         &Default::default(),
-        Stamp::of("cuda", "qwen35-tiny-bf16-kv-bf16"),
+        Stamp::of("cuda", "qwen38-flash-next-mini-bf16-kv-bf16"),
     )
     .unwrap()
     .finish()
@@ -287,4 +287,37 @@ fn an_entry_with_no_models_beside_the_host_opens_as_this_build_embeds_it() {
         panic!("an entry this build embeds none of is refused");
     };
     assert!(why.0.contains("embeds none so named"), "{}", why.0);
+}
+
+/// An artifact the Qwen 3.5 family's older package imported: that package is
+/// gone, and the refusal names the entry that serves its size.
+#[test]
+fn an_artifact_of_a_package_that_is_gone_names_the_entry_to_import_it_with() {
+    let home = tempfile::tempdir().unwrap();
+    let stamped = |file: &str, deployment: &str| {
+        let path = home.path().join(file);
+        Writer::create_serving(
+            &path,
+            &Default::default(),
+            Stamp::of("cuda", deployment).with_package("qwen35", ""),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        let Err(why) = runtime::engine::load::carried(&path) else {
+            panic!("the package is gone");
+        };
+        format!("{why:#}")
+    };
+    let why = stamped("known.zt", "qwen35-d0.8b-vision-mtp-bf16-kv-bf16");
+    assert!(
+        why.contains("the package `qwen35`")
+            && why.contains("`--spec qwen35_d0p8b --weights <PRECISION>`"),
+        "{why}"
+    );
+    let why = stamped("unknown.zt", "yours-bf16-kv-bf16");
+    assert!(
+        why.contains("the package `qwen35`") && !why.contains("--spec"),
+        "{why}"
+    );
 }

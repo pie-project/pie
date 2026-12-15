@@ -124,78 +124,48 @@ impl Drop for Scratch {
     }
 }
 
-/// The reads the deployment `id` (weights `w`, one rank) asks of a GGUF
-/// stating `kvs`: grown, name by name, until its import asks for no tensor
-/// the GGUF does not name.
+/// The reads the older package's model `id` (weights `w`, one rank) asks of
+/// a GGUF stating `kvs`, as [`sparse_by`] grows it.
 pub fn reads(dir: &Path, id: &str, w: poem::Dtype, kvs: &[(&str, Kv)]) -> Vec<String> {
-    written(dir, id, w, kvs, &[]).1
-}
-
-/// A GGUF stating `kvs` and naming the tensors the older package's `id`
-/// reads of it, `seed` named first (a spelling of several it would take):
-/// its path.
-pub fn sparse(dir: &Path, id: &str, kvs: &[(&str, Kv)], seed: &[String]) -> PathBuf {
-    written(dir, id, poem::Dtype::Bf16, kvs, seed).0
-}
-
-fn written(
-    dir: &Path,
-    id: &str,
-    w: poem::Dtype,
-    kvs: &[(&str, Kv)],
-    seed: &[String],
-) -> (PathBuf, Vec<String>) {
     let package = poem_compiler::catalog::package_of(id).expect("a package holds the model");
     let deploy = poem::star::Deploy {
         weights: vec![w.into()],
-        kv: poem::Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: Vec::new(),
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
+        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
     };
-    let mut names: Vec<String> = seed.to_vec();
-    loop {
-        let path = dir.join(format!("{id}-{}.gguf", names.len()));
-        write(&path, kvs, &names);
-        let src = ztensor_compat::index(&path).unwrap();
-        let (read, log) =
-            poem::import::recording(|| package.import(id, &deploy, &src, poem::Platform::Metal));
-        match read {
-            Ok(_) => return (path, log),
-            Err(poem::import::Error::Missing(name)) => {
-                let first = name.split("` or `").next().unwrap().to_string();
-                assert!(
-                    !names.contains(&first),
-                    "`{first}` is named and still missing"
-                );
-                names.push(first);
-            }
-            Err(why) => panic!("`{id}` does not read the GGUF: {why}"),
-        }
-    }
+    reads_by(dir, id, kvs, |src| {
+        package.import(id, &deploy, src, poem::Platform::Metal)
+    })
 }
 
-/// The reads `import` asks of a GGUF stating `kvs`, as [`reads`] grows
-/// them: for a program, whose import is not a package's.
+/// The reads `import` asks of a GGUF stating `kvs`, as [`sparse_by`] grows
+/// it.
 pub fn reads_by<T>(
     dir: &Path,
     tag: &str,
     kvs: &[(&str, Kv)],
     import: impl Fn(&ztensor::Source) -> Result<T, poem::import::Error>,
 ) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
+    sparse_by(dir, tag, kvs, &[], import).1
+}
+
+/// A GGUF stating `kvs`, `seed` named first (a spelling of several `import`
+/// would take), grown name by name until `import` asks for no tensor it does
+/// not name: its path, and the reads asked of it.
+pub fn sparse_by<T>(
+    dir: &Path,
+    tag: &str,
+    kvs: &[(&str, Kv)],
+    seed: &[String],
+    import: impl Fn(&ztensor::Source) -> Result<T, poem::import::Error>,
+) -> (PathBuf, Vec<String>) {
+    let mut names: Vec<String> = seed.to_vec();
     loop {
         let path = dir.join(format!("{tag}-{}.gguf", names.len()));
         write(&path, kvs, &names);
         let src = ztensor_compat::index(&path).unwrap();
         let (read, log) = poem::import::recording(|| import(&src));
         match read {
-            Ok(_) => return log,
+            Ok(_) => return (path, log),
             Err(poem::import::Error::Missing(name)) => {
                 let first = name.split("` or `").next().unwrap().to_string();
                 assert!(

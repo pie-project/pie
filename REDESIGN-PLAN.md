@@ -231,7 +231,7 @@ that behavior.
   cases where compat differs from itself as unstable, and compares only stable cases.
 - **`step::dflash` is device-unverified.** It is a 1:1 port of compat's `speculative.rs` and
   still needs a byte-identity and tokens/s check on a block-drafter deployment. The smallest
-  Qwen3.5 dflash spec is `qwen35-d9b`.
+  Qwen3.5 dflash spec is `qwen35_d9b`.
 - **Driver performance: matches compat.** An earlier single-launch bench put chatml about 9%
   under compat, but it ran on a debug host and is not representative. The real cost was
   `token_id` scanning the whole vocabulary for non-special literals such as `<think>`: 3–6 ms
@@ -261,10 +261,9 @@ that behavior.
   still `load("//lib/…")`. New-style entry and family files must use `./` or `../`.
   **TODO at SPECS removal:** rewrite the six lib loads as relative paths in one go. This
   changes old package digests, which no longer matter at that point.
-- **qwen35 transition layout.** The new family is `models/lib/qwen35.poem`, for the
-  transition only. Entries are top-level `models/qwen35_<size>.poem`, which the catalog
-  ignores. After the last spec moves, the old file is deleted and the family becomes
-  `models/qwen35.poem`.
+- **Family layout.** A family's code lives in `models/lib/<family>.poem` for good (qwen35:
+  `models/lib/qwen35.poem`); its entries are top-level `models/<family>_<size>.poem`. The old
+  `models/<family>.poem` is deleted once its last spec has moved.
 - **Parts are declared.** A model that reads any weight with `part=` declares
   `model(…, parts = {"vision": "tower"})`, which maps each part name to the state field that
   holds it. Existing param names stay unchanged, which keeps the lanes and `.zt` names

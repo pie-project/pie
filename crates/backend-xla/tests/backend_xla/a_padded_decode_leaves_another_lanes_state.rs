@@ -2,7 +2,7 @@
 //! every other sequence's recurrent state as it was: a hybrid sequence that
 //! decodes, sits out a fire of two other sequences padded to four lanes,
 //! then decodes again answers bit for bit what it answers with no fire
-//! between. qwen35-tiny (gated-delta layers). Skipped without a PJRT plugin.
+//! between. qwen35_tiny (gated-delta layers). Skipped without a PJRT plugin.
 
 use crate::common_llm::{Model, Refs, Seq, tokens};
 

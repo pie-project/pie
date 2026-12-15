@@ -19,7 +19,7 @@
 //! (`backend-cerebras/profiles/cs3.toml`), else the defaults.
 //!
 //! `plan` writes `<dir>/plan.json` (the [`Plan`]) and names the preset it took.
-//! `--model` names a catalog deployment (`qwen35-d9b-bf16-kv-bf16`); `--set` pins the search's
+//! `--model` names a catalog deployment (`qwen35_d9b-bf16-kv-bf16`); `--set` pins the search's
 //! keys; `--positions` the positions the program must serve. The plan carries the kernel levers
 //! its program ships with; `build --levers` sets more over them. `--seats N` is `--set SEATS=N`;
 //! `--seats auto` picks the ring with the most seats the memory model fits

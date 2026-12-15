@@ -9,8 +9,9 @@
 //! ModelOpt's NVFP4 experts against bf16 an older package's recipe, and no
 //! release storing 8-bit affine codes, pin nothing), but for Qwen 3.8 27B's
 //! DFlash2 beside its tower, compared and pinned when the package gained it.
-//! Each row names the older deployment it stands for, the checkpoint (its
-//! dimensions and layout) and what was asked of the program.
+//! The package is gone; each row names the older deployment it stands for
+//! by the id the package spelled it, the checkpoint (its dimensions and
+//! layout) and what was asked of the program.
 //!
 //! Regenerate the digests (and say in the commit why they moved):
 //!

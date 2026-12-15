@@ -253,7 +253,7 @@ mod tests {
     fn ane_mlp_weights_are_found_and_excluded_from_plain_projections() {
         let catalog = super::catalog();
         let row = poem_compiler::catalog::deployment("qwen35_d0p8b-u4g64-kv-bf16")
-            .expect("qwen35-d0.8b-u4g64-kv-bf16 in catalog");
+            .expect("the 0.8B at u4g64");
         let covered = poem_compiler::fuse::select::annotate_specs(
             row.trace(poem_ir::Platform::Metal),
             &catalog,
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(
             mlp_keys.len(),
             24,
-            "qwen35-d0.8b has 24 dense SwiGLU MLPs eligible for ANE splitting"
+            "the 0.8B has 24 dense SwiGLU MLPs eligible for ANE splitting"
         );
         let claimed: Vec<_> = mlp_keys.iter().map(|&(g, d, _)| (g, d)).collect();
         let cover_gate_ups: std::collections::BTreeSet<_> = covered

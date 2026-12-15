@@ -75,3 +75,18 @@ fn qwen_3_5_s_tokenizer_pins_its_added_tokens() {
     assert_eq!(spec.specials, ids.into_iter().collect::<BTreeMap<_, _>>());
     assert_eq!(spec.vocab, 248_070);
 }
+
+#[test]
+fn the_family_reads_its_tokenizer_from_a_release_s_json_else_a_gguf_s_tables() {
+    let program = crate::equivalence::program("qwen35_d2b.poem");
+    let candidates: Vec<&Vec<String>> = (program.tokenizers().values())
+        .map(|(_, read)| read)
+        .collect();
+    assert_eq!(
+        candidates,
+        [&vec![
+            "tokenizer.json".to_string(),
+            "gguf:tokenizer.ggml".to_string()
+        ]]
+    );
+}
