@@ -1865,7 +1865,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     // A lane's own page list holds its slots apart from the
                     // set's: the set's rows there are no one token's.
                     _ if paged_reserve.is_some() => LogRows::Unknown,
-                    (Some(_), _)
+                    (_, _)
                         if !req.media.is_empty()
                             || (carries_media && slots.end > held + u64::from(keyed_after_map)) =>
                     {
