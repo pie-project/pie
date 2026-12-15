@@ -387,6 +387,25 @@ pub(crate) fn host_grid(
     Some(table)
 }
 
+/// Whether every grid rule of `trace` its chain reaches from the fire's grid
+/// maps a clip of `extent`, within the share its planes are carved at.
+pub(crate) fn maps_clip(trace: &poem_ir::Trace, extent: [u32; 3]) -> bool {
+    use poem_ir::{Conv, Operation};
+
+    let [t, h, w] = extent.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+    trace.nodes.iter().all(|node| {
+        let Operation::Conv(Conv::Grid { grid, rule, .. }) = &node.op else {
+            return true;
+        };
+        // An unreached grid, or one an earlier rule (checked itself) refuses.
+        let Some(table) = host_grid(trace, &[t, h, w, 0], *grid) else {
+            return true;
+        };
+        let extent = [table[0], table[1], table[2]].map(|n| u32::try_from(n).unwrap_or(0));
+        rule.out_extent(extent).is_some() && rule.admits(extent)
+    })
+}
+
 /// Refuses a fire whose clips some grid rule of the trace does not admit
 /// ([`poem_ir::GridRule::admits`]): its out rows would pass the share the
 /// rule's planes were carved at.
