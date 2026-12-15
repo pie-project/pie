@@ -14,6 +14,7 @@ load("./elemwise.poem", "copy", "residual_add", "sinusoid")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "layernorm")
 load("./staged.poem", "via")
+load("./text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 
 def group_norm(ch, groups, eps):
     """Spatial GroupNorm over a 2D/3D voxel grid with optional fused SiLU."""
@@ -664,6 +665,9 @@ def sdxl(c):
             dtype.bf16,
         ),
         vae = vae(c),
+        # A miniature's encoders embed too few rows to spell the releases' pieces.
+        tokenizer = CLIP_L_TOKENIZER if c.te1_vocab >= 49408 else None,
+        tokenizer_2 = CLIP_G_TOKENIZER if c.te2_vocab >= 49408 else None,
     )
 
     def forward(s, inputs):
@@ -675,9 +679,16 @@ def sdxl(c):
         s.unet(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    def checkpoints(b, s):
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
+        if s.tokenizer_2 != None:
+            b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"])
+        return checkpoints_of(c)
+
     return model(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints_of(c),
+        checkpoints = checkpoints,
         latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
     )

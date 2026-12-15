@@ -16,7 +16,7 @@ load("./nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head",
 load("./norm.poem", "layernorm_no_scale")
 load("./schedules.poem", "pinned_flow_sigmas")
 load("./staged.poem", "via")
-load("./text_tokenizers.poem", "LLAMA3_TOKENIZER")
+load("./text_tokenizers.poem", "CLIP_L_TOKENIZER", "LLAMA3_TOKENIZER")
 
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled vector, or guidance."""
@@ -678,11 +678,13 @@ def hunyuan_video(c):
     if c.heads * c.head_dim != c.dim:
         fail("plain MHA: heads * head_dim must equal dim")
     s = struct(
-        tokenizer = LLAMA3_TOKENIZER,
         dit = denoiser(c),
         te = llama_encoder(c, dtype.bf16),
         clip = clip_encoder(c, dtype.bf16),
         vae = vae(c),
+        # A miniature's encoders embed too few rows to spell the releases' pieces.
+        tokenizer = LLAMA3_TOKENIZER if c.te_vocab >= 128259 else None,
+        tokenizer_2 = CLIP_L_TOKENIZER if c.clip_vocab >= 49408 else None,
     )
 
     def forward(s, inputs):
@@ -697,7 +699,10 @@ def hunyuan_video(c):
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
     def checkpoints(b, s):
-        b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+        if s.tokenizer_2 != None:
+            b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"])
         return checkpoints_of(c)
 
     return model(

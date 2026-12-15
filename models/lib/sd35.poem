@@ -18,7 +18,7 @@ load("./nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./norm.poem", "layernorm_no_scale")
 load("./schedules.poem", "pinned_flow_sigmas")
 load("./staged.poem", "via")
-load("./text_tokenizers.poem", "T5_TOKENIZER")
+load("./text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep or pooled CLIP conditioning."""
@@ -766,7 +766,9 @@ def sd35(c):
         ),
         te3 = t5_encoder(c),
         vae = vae(c),
-        # A miniature's T5 embeds too few rows to spell the release's pieces.
+        # A miniature's encoders embed too few rows to spell the releases' pieces.
+        tokenizer = CLIP_L_TOKENIZER if c.clip1_vocab >= 49408 else None,
+        tokenizer_2 = CLIP_G_TOKENIZER if c.clip2_vocab >= 49408 else None,
         tokenizer_3 = T5_TOKENIZER if c.t5_vocab >= 32100 else None,
     )
 
@@ -782,8 +784,11 @@ def sd35(c):
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
     def checkpoints(b, s):
-        # T5's, the `text_3` reading's; the two CLIPs' (`tokenizer/`,
-        # `tokenizer_2/`) ship no tokenizer.json.
+        # The two CLIPs', then T5's: the `text`, `text_2` and `text_3` readings'.
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
+        if s.tokenizer_2 != None:
+            b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"])
         if s.tokenizer_3 != None:
             b.read_tokenizer(s.tokenizer_3, ["tokenizer_3/tokenizer.json"])
         return checkpoints_of(c)

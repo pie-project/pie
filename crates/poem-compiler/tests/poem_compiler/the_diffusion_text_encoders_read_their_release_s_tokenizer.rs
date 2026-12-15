@@ -1,122 +1,252 @@
-//! Each diffusion program's text encoder states the tokenizer its release
-//! ships, read and verified from that release's `tokenizer.json` where the
-//! end-to-end cache holds it (`~/.cache/pie-e2e/sources/<org>--<repo>/`).
+//! Each diffusion program's text encoders state the tokenizers their release
+//! ships, read and verified from that release's files where the end-to-end
+//! cache holds them (`~/.cache/pie-e2e/sources/<org>--<repo>/`), and the
+//! roles `bos` and `eos` exactly where the release's own tokenizer wraps a
+//! text with them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Each entry, the release whose tokenizer it states, and the path under
-/// the release its program reads it from.
-const RELEASED: [(&str, &str, &str); 9] = [
+use poem::star::{Program, Source};
+use serde_json::Value;
+use tokenizer::{Candidate, Tokenizer, TokenizerSpec};
+
+/// Each entry, the tokenizer's field, the folder its program reads it from,
+/// and the cached folder that holds the release's files.
+const RELEASED: [(&str, &str, &str, &str); 18] = [
     (
         "z_image_turbo.poem",
-        "Tongyi-MAI--Z-Image-Turbo",
-        "tokenizer/tokenizer.json",
+        "tokenizer",
+        "tokenizer",
+        "Tongyi-MAI--Z-Image-Turbo/tokenizer",
     ),
     (
         "p_image_oss.poem",
-        "PrunaAI--P-Image-OSS",
-        "tokenizer/tokenizer.json",
+        "tokenizer",
+        "tokenizer",
+        "PrunaAI--P-Image-OSS/tokenizer",
     ),
     (
         "qwen_image_2p1.poem",
-        "Qwen--Qwen-Image-2.1",
-        "processor/tokenizer.json",
+        "tokenizer",
+        "processor",
+        "Qwen--Qwen-Image-2.1/processor",
     ),
     (
         "hunyuan_video_13b.poem",
-        "hunyuanvideo-community--HunyuanVideo",
-        "tokenizer/tokenizer.json",
+        "tokenizer",
+        "tokenizer",
+        "hunyuanvideo-community--HunyuanVideo/tokenizer",
+    ),
+    (
+        "hunyuan_video_13b.poem",
+        "tokenizer_2",
+        "tokenizer_2",
+        "hunyuanvideo-community--HunyuanVideo/tokenizer_2",
     ),
     (
         "ltx25.poem",
-        "Lightricks--LTX-2",
-        "tokenizer/tokenizer.json",
+        "tokenizer",
+        "tokenizer",
+        "Lightricks--LTX-2/tokenizer",
     ),
     // FLUX.3 [klein]'s and Krea-2's releases are gated; their encoder is
     // Qwen3-VL's, whose own release ships the same file.
     (
         "flux3_klein.poem",
+        "tokenizer",
+        "text_encoder",
         "Qwen--Qwen3-VL-8B-Instruct",
-        "tokenizer.json",
     ),
-    // FLUX.1's and SD 3.5's releases are gated; their T5-v1.1-XXL encoder
-    // ships T5's own SentencePiece model, as t5-base's (a tokenizer.json of
-    // the older form, its model untyped) and FLAN-T5's do.
-    ("flux1_dev.poem", "google-t5--t5-base", "tokenizer.json"),
-    ("sd35_large.poem", "google--flan-t5-xxl", "tokenizer.json"),
-    // Wan 2's release ships UMT5-XXL's under `tokenizer/`.
-    ("wan22_t2v_a14b.poem", "google--umt5-xxl", "tokenizer.json"),
+    (
+        "sd15_base.poem",
+        "tokenizer",
+        "tokenizer",
+        "stable-diffusion-v1-5--stable-diffusion-v1-5/tokenizer",
+    ),
+    (
+        "sdxl_base_1p0.poem",
+        "tokenizer",
+        "tokenizer",
+        "stabilityai--stable-diffusion-xl-base-1.0/tokenizer",
+    ),
+    (
+        "sdxl_base_1p0.poem",
+        "tokenizer_2",
+        "tokenizer_2",
+        "stabilityai--stable-diffusion-xl-base-1.0/tokenizer_2",
+    ),
+    // FLUX.1's and SD 3.5's releases are gated: their CLIPs are read from
+    // SDXL's, their T5 from t5-base's (the older file, its model untyped)
+    // and FLAN-T5's.
+    (
+        "flux1_dev.poem",
+        "tokenizer",
+        "tokenizer",
+        "stabilityai--stable-diffusion-xl-base-1.0/tokenizer",
+    ),
+    (
+        "flux1_dev.poem",
+        "tokenizer_2",
+        "tokenizer_2",
+        "google-t5--t5-base",
+    ),
+    (
+        "sd35_large.poem",
+        "tokenizer",
+        "tokenizer",
+        "stabilityai--stable-diffusion-xl-base-1.0/tokenizer",
+    ),
+    (
+        "sd35_large.poem",
+        "tokenizer_2",
+        "tokenizer_2",
+        "stabilityai--stable-diffusion-xl-base-1.0/tokenizer_2",
+    ),
+    (
+        "sd35_large.poem",
+        "tokenizer_3",
+        "tokenizer_3",
+        "google--flan-t5-xxl",
+    ),
+    (
+        "wan21_t2v_1p3b.poem",
+        "tokenizer",
+        "tokenizer",
+        "Wan-AI--Wan2.1-T2V-1.3B-Diffusers/tokenizer",
+    ),
+    (
+        "wan22_ti2v_5b.poem",
+        "tokenizer",
+        "tokenizer",
+        "Wan-AI--Wan2.2-TI2V-5B-Diffusers/tokenizer",
+    ),
+    (
+        "wan22_t2v_a14b.poem",
+        "tokenizer",
+        "tokenizer",
+        "Wan-AI--Wan2.2-T2V-A14B-Diffusers/tokenizer",
+    ),
 ];
 
-/// The field of each entry's tokenizer: the one its text reading's encoder
-/// reads, named as its release's folder is.
-fn field(entry: &str) -> &'static str {
-    match entry {
-        "flux1_dev.poem" => "tokenizer_2",
-        "sd35_large.poem" => "tokenizer_3",
-        _ => "tokenizer",
-    }
+fn opened(entry: &str) -> Program {
+    Program::open(&Source::dir(crate::equivalence::models()), entry)
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
 }
 
-fn cached(release: &str, path: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").expect("a home");
-    PathBuf::from(home)
-        .join(".cache/pie-e2e/sources")
-        .join(release)
-        .join(path)
+/// The one candidate `entry` reads `field` from, its files taken out of
+/// `folder`: a file, or a vocabulary and its merges.
+fn files(
+    program: &Program,
+    entry: &str,
+    field: &str,
+    folder: &str,
+) -> (TokenizerSpec, Vec<String>) {
+    let (spec, candidates) = &program.tokenizers()[field];
+    let [candidate] = &candidates[..] else {
+        panic!("{entry} reads `{field}` from one place, not {candidates:?}");
+    };
+    let paths = match Candidate::parse(candidate).unwrap_or_else(|e| panic!("{entry}: {e:#}")) {
+        Candidate::File(file) => vec![file],
+        Candidate::VocabMerges { vocab, merges } => vec![vocab, merges],
+        other => panic!("{entry} reads `{field}` from {other:?}"),
+    };
+    let within = |p: &str| {
+        p.strip_prefix(folder)
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or_else(|| panic!("{entry} reads `{field}` from {p}, outside {folder}/"))
+            .to_string()
+    };
+    (spec.clone(), paths.into_iter().map(within).collect())
+}
+
+fn json(path: &Path) -> Value {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The tokens the release's tokenizer puts before and after one text: a
+/// `tokenizer.json`'s post-processor's, or, of a CLIP pair, which ships none,
+/// its config's `bos_token` and `eos_token`, with which `CLIPTokenizer`
+/// always wraps.
+fn wraps(dir: &Path, paths: &[String]) -> (Option<String>, Option<String>) {
+    if let [file] = paths {
+        let post = &json(&dir.join(file))["post_processor"];
+        if post["type"] == "ByteLevel" {
+            return (None, None);
+        }
+        assert_eq!(post["type"], "TemplateProcessing", "{}", dir.display());
+        let single = post["single"].as_array().expect("a template of one text");
+        let text = (single.iter().position(|p| !p["Sequence"].is_null())).expect("the text");
+        let spelled = |part: &[Value]| {
+            assert!(part.len() <= 1, "{}: one token a side", dir.display());
+            part.first().map(|p| {
+                p["SpecialToken"]["id"]
+                    .as_str()
+                    .expect("a token")
+                    .to_string()
+            })
+        };
+        return (spelled(&single[..text]), spelled(&single[text + 1..]));
+    }
+    let config = json(&dir.join("tokenizer_config.json"));
+    assert_eq!(config["tokenizer_class"], "CLIPTokenizer");
+    let token = |key: &str| {
+        let t = &config[key];
+        Some(
+            t.as_str()
+                .or(t["content"].as_str())
+                .expect("a token")
+                .to_string(),
+        )
+    };
+    (token("bos_token"), token("eos_token"))
 }
 
 #[test]
 #[ignore = "reads releases' tokenizers from the end-to-end cache"]
 fn each_text_encoder_s_tokenizer_reads_its_release_s_file() {
-    for (entry, release, path) in RELEASED {
-        let program = poem::star::Program::open(
-            &poem::star::Source::dir(crate::equivalence::models()),
-            entry,
-        )
-        .unwrap_or_else(|e| panic!("{e:#}"));
-        let spec = &program.tokenizers()[field(entry)].0;
-        let file = cached(release, path);
-        tokenizer::Tokenizer::from_spec_file(spec, &file)
-            .unwrap_or_else(|e| panic!("{entry} against {}: {e:#}", file.display()));
+    let home = PathBuf::from(std::env::var_os("HOME").expect("a home"));
+    for (entry, field, folder, release) in RELEASED {
+        let (spec, paths) = files(&opened(entry), entry, field, folder);
+        let dir = home.join(".cache/pie-e2e/sources").join(release);
+        match &paths[..] {
+            [file] => Tokenizer::from_spec_file(&spec, &dir.join(file)),
+            [vocab, merges] => {
+                Tokenizer::from_spec_pair(&spec, &dir.join(vocab), &dir.join(merges))
+            }
+            _ => unreachable!("one file or a pair"),
+        }
+        .unwrap_or_else(|e| panic!("{entry}'s `{field}` against {}: {e:#}", dir.display()));
+        let stated = |role: &str| spec.roles.get(role).cloned();
+        assert_eq!(
+            (stated("bos"), stated("eos")),
+            wraps(&dir, &paths),
+            "{entry}'s `{field}` wraps as {} does",
+            dir.display()
+        );
     }
 }
 
 #[test]
-fn a_miniature_without_its_encoder_states_no_tokenizer() {
-    let program = poem::star::Program::open(
-        &poem::star::Source::dir(crate::equivalence::models()),
+fn each_encoder_s_tokenizer_is_read_from_its_release_s_folder() {
+    for (entry, field, folder, _) in RELEASED {
+        files(&opened(entry), entry, field, folder);
+    }
+}
+
+/// A miniature has no encoder, or one that embeds too few rows to spell the
+/// release's pieces.
+#[test]
+fn a_miniature_states_no_tokenizer() {
+    for entry in [
         "z_image_mini.poem",
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    assert!(program.tokenizers().is_empty());
-}
-
-#[test]
-fn a_miniature_whose_t5_embeds_too_few_rows_states_no_tokenizer() {
-    for entry in ["flux1_mini.poem", "sd35_mini.poem", "wan22_mini_nano.poem"] {
-        let program = poem::star::Program::open(
-            &poem::star::Source::dir(crate::equivalence::models()),
-            entry,
-        )
-        .unwrap_or_else(|e| panic!("{e:#}"));
-        assert!(program.tokenizers().is_empty(), "{entry}");
-    }
-}
-
-#[test]
-fn each_t5_reads_its_release_s_folder() {
-    for (entry, path) in [
-        ("flux1_dev.poem", "tokenizer_2/tokenizer.json"),
-        ("sd35_large.poem", "tokenizer_3/tokenizer.json"),
-        ("wan22_t2v_a14b.poem", "tokenizer/tokenizer.json"),
+        "flux1_mini.poem",
+        "sd15_mini.poem",
+        "sd35_mini.poem",
+        "sdxl_mini.poem",
+        "hunyuan_video_mini.poem",
+        "wan22_mini_nano.poem",
     ] {
-        let program = poem::star::Program::open(
-            &poem::star::Source::dir(crate::equivalence::models()),
-            entry,
-        )
-        .unwrap_or_else(|e| panic!("{e:#}"));
-        let (_, candidates) = &program.tokenizers()[field(entry)];
-        assert_eq!(candidates, &[path.to_string()], "{entry}");
+        assert!(opened(entry).tokenizers().is_empty(), "{entry}");
     }
 }

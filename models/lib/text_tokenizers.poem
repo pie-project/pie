@@ -1,9 +1,10 @@
 # The tokenizers of the diffusion families' text encoders, as their releases
 # ship them (`tokenizer.json`): each the vocabulary it spells, the added
 # tokens a driver frames a prompt with pinned at their ids, and the
-# normalization its file must state. CLIP's are not here: its pipelines ship
-# `vocab.json` and `merges.txt`, no `tokenizer.json`, which no tokenizer
-# source reads yet.
+# normalization its file must state. CLIP's pipelines ship `vocab.json` and
+# `merges.txt` in its place. The roles `bos` and `eos` are stated where the
+# release's own tokenizer wraps a text with them, and only there: Qwen's
+# wraps with neither.
 
 load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
@@ -44,7 +45,7 @@ LLAMA3_TOKENIZER = tokenizer.byte_bpe(
         "<|eot_id|>": 128009,
         "<pad>": 128258,
     },
-    roles = {"pad": "<pad>"},
+    roles = {"bos": "<|begin_of_text|>", "pad": "<pad>"},
 )
 
 # Gemma 3's (LTX-2's encoder): SentencePiece-style BPE, spaces as `▁`, bytes
@@ -61,7 +62,7 @@ GEMMA3_TOKENIZER = tokenizer.sentencepiece_bpe(
         "<start_of_turn>": 105,
         "<end_of_turn>": 106,
     },
-    roles = {"pad": "<pad>"},
+    roles = {"bos": "<bos>", "pad": "<pad>"},
 )
 
 # T5's (FLUX.1's and SD 3.5's T5-v1.1-XXL encoder): a SentencePiece Unigram,
@@ -72,7 +73,7 @@ T5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 2,
     specials = {"<pad>": 0, "</s>": 1, "<unk>": 2},
-    roles = {"pad": "<pad>"},
+    roles = {"eos": "</s>", "pad": "<pad>"},
 )
 
 # UMT5's (Wan 2's UMT5-XXL encoder): T5's form over 256300 pieces (the last
@@ -83,5 +84,28 @@ UMT5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 3,
     specials = {"<pad>": 0, "</s>": 1, "<s>": 2, "<unk>": 3},
-    roles = {"pad": "<pad>"},
+    roles = {"eos": "</s>", "pad": "<pad>"},
 )
+
+# CLIP's split: its two markers, English contractions, runs of letters, one
+# digit, runs of anything else but spaces.
+CLIP_SPLIT_REGEX = r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"
+
+def clip_tokenizer(pad):
+    """CLIP's, padded with `pad`: byte-level BPE over lowercased text, a
+    word's last piece spelled with `</w>`."""
+    return tokenizer.byte_bpe(
+        vocab = 49408,
+        split = CLIP_SPLIT_REGEX,
+        nfc = True,
+        collapse_whitespace = True,
+        lowercase = True,
+        end_of_word = "</w>",
+        specials = {"<|startoftext|>": 49406, "<|endoftext|>": 49407},
+        roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>", "pad": pad},
+    )
+
+# CLIP-L's, and OpenCLIP bigG's (SDXL's and SD 3.5's second encoder): the
+# same files, padded with `!`.
+CLIP_L_TOKENIZER = clip_tokenizer("<|endoftext|>")
+CLIP_G_TOKENIZER = clip_tokenizer("!")

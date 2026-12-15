@@ -13,6 +13,7 @@ load("./elemwise.poem", "copy", "residual_add", "sinusoid")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "layernorm")
 load("./staged.poem", "via")
+load("./text_tokenizers.poem", "CLIP_L_TOKENIZER")
 
 def quick_gelu(x):
     """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
@@ -641,6 +642,8 @@ def sd15(c):
         unet = unet(c),
         te = clip_encoder(c, None),
         vae = vae(c),
+        # A miniature's encoders embed too few rows to spell the releases' pieces.
+        tokenizer = CLIP_L_TOKENIZER if c.te_vocab >= 49408 else None,
     )
 
     def forward(s, inputs):
@@ -653,9 +656,14 @@ def sd15(c):
         s.unet(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    def checkpoints(b, s):
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
+        return checkpoints_of(c)
+
     return model(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints_of(c),
+        checkpoints = checkpoints,
         latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
     )
