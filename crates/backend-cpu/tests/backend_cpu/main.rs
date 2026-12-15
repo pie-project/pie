@@ -3,6 +3,7 @@
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 
+mod a_cast_to_ints_lands_ints;
 mod a_max_pool_keeps_each_blocks_largest;
 mod a_peft_adapted_group_answers_what_one_rank_answers;
 mod a_tensor_parallel_group_answers_what_one_rank_answers;

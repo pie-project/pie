@@ -852,7 +852,33 @@ impl Run<'_> {
                 self.put(y, rows, vec![value; rows * width as usize])
             }
             Elemwise::Cast { x, y } => {
-                if let Ok(xs) = self.floats(x) {
+                let to_ints = matches!(
+                    self.trace.values[y.0 as usize].ty,
+                    Ty::Tensor {
+                        dtype: poem_ir::Dtype::I32
+                            | poem_ir::Dtype::I64
+                            | poem_ir::Dtype::U32
+                            | poem_ir::Dtype::U64,
+                        ..
+                    }
+                );
+                if to_ints {
+                    // floats to integers truncate toward zero, as a
+                    // device's conversion does; integers stay as they are
+                    let (rows, width, v) = match self.floats(x) {
+                        Ok(xs) => (
+                            xs.rows,
+                            xs.width,
+                            xs.v.iter().map(|&f| f as i32).collect(),
+                        ),
+                        Err(_) => {
+                            let xs = self.ints(x)?;
+                            (xs.rows, xs.width, xs.v.to_vec())
+                        }
+                    };
+                    self.put_ints(y, rows, width, v);
+                    Ok(())
+                } else if let Ok(xs) = self.floats(x) {
                     let rows = xs.rows;
                     let v = xs.v.to_vec();
                     self.put(y, rows, v)
