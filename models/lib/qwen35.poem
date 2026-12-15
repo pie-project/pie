@@ -240,7 +240,9 @@ def gated_attn(c, kv):
         # A model reading stills places each token by M-RoPE.
         pos = inputs.mrope_positions() if vision else inputs.positions()
         mode = rotary.mrope([11, 11, 10], "interleaved", c.rotary_dim) if vision else rotary.partial(c.rotary_dim)
-        q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = rope_scaling(None))
+        # A deployment may stretch it by YaRN over the native 262144 tokens
+        # (the cards: factor 4 toward a million).
+        q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = stretched(262144))
         ops.attn.kv_append(k, v, pages, write_page, write_offset)
         if plan != None:
             o = ops.attn.paged(q, plan, pages, None, hd, c.kv_heads, sm_scale)

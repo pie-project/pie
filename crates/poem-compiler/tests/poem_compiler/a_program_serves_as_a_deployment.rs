@@ -288,10 +288,10 @@ fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
     refused(
         "qwen35_d0p8b.poem",
         poem::star::Deploy {
-            yarn: Some(2),
+            tap: Some("hidden".to_string()),
             ..bf16()
         },
-        "a rope stretch",
+        "a tap",
     );
     refused(
         "qwen35_d0p8b.poem",

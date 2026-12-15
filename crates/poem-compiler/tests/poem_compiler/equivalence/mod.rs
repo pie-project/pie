@@ -58,6 +58,7 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
         act: BTreeMap::new(),
         weights: None,
         layers: None,
+        yarn: d.deploy.yarn,
     })
 }
 

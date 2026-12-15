@@ -49,6 +49,10 @@ thread_local! {
     /// model's `precisions(target)` states it.
     pub(crate) static POLICY: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The factor the deployment stretches its model's rope by (YaRN), and
+    /// whether a rope the model states took it (`stretched(native)`).
+    pub(crate) static STRETCH: Cell<Option<u32>> = const { Cell::new(None) };
+    pub(crate) static STRETCHED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the weight `name`'s activations' quantization is the one its

@@ -130,7 +130,6 @@ impl Deployment {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         for (stated, what) in [
-            (deploy.yarn.is_some(), "a rope stretch"),
             (deploy.tap.is_some(), "a tap"),
             (deploy.experts.is_some(), "an expert count"),
         ] {
@@ -174,6 +173,7 @@ impl Deployment {
             weights: Some(target.dtype),
             parts: Some(parts),
             layers: deploy.layers,
+            yarn: deploy.yarn,
             ..Knobs::default()
         };
         let name = Path::new(&entry)

@@ -865,7 +865,9 @@ impl Program {
                 crate::star::paths::named(heap, root)?
             };
             let states = crate::star::state::declared(m);
-            crate::star::run::traced_root(name, states, &mut eval, m, platform)
+            let traced = crate::star::run::traced_root(name, states, &mut eval, m, platform)?;
+            unstretched(&self.entry, knobs.yarn)?;
+            Ok(traced)
         })
     }
 
@@ -1956,6 +1958,19 @@ fn cleared<'v>(value: Value<'v>, path: &[String], heap: Heap<'v>) -> anyhow::Res
     Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
 }
 
+/// A stretch (`knobs.yarn`) no rope the model states took: refused.
+fn unstretched(entry: &str, yarn: Option<u32>) -> anyhow::Result<()> {
+    match yarn {
+        Some(factor) if !crate::star::layout::STRETCHED.with(std::cell::Cell::get) => {
+            anyhow::bail!(
+                "`{entry}` states no rope a stretch applies to (`stretched(native)`): it \
+                 serves no `-yarn{factor}`"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `state` with its `layers` cut to the first `layers`, fewer than it
 /// holds; as it is given none.
 fn cut<'v>(state: Value<'v>, layers: Option<u32>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
@@ -2055,6 +2070,10 @@ pub struct Knobs {
     /// The model cut to its first so many layers: its state's `layers`
     /// that many long, fewer than the model's depth.
     pub layers: Option<u32>,
+    /// The factor the deployment stretches the model's rope by (YaRN,
+    /// `-yarn{f}`): applied to each rope the model states may be stretched
+    /// (`stretched(native)`); refused where it states none.
+    pub yarn: Option<u32>,
 }
 
 /// The activations' quantization a model states of what it stores, set
@@ -2085,6 +2104,8 @@ struct Held {
     act: BTreeMap<String, poem_ir::ActQuant>,
     target: Option<Dtype>,
     policy: BTreeMap<String, crate::Precision>,
+    stretch: Option<u32>,
+    stretched: bool,
 }
 
 impl Held {
@@ -2105,6 +2126,8 @@ impl Held {
             act: crate::star::layout::ACT.with(|a| a.replace(knobs.act.clone())),
             target: crate::star::layout::TARGET.with(|t| t.replace(knobs.weights)),
             policy: crate::star::layout::POLICY.with(|p| p.replace(policy)),
+            stretch: crate::star::layout::STRETCH.with(|s| s.replace(knobs.yarn)),
+            stretched: crate::star::layout::STRETCHED.with(|s| s.replace(false)),
         }
     }
 }
@@ -2118,6 +2141,8 @@ impl Drop for Held {
         crate::star::layout::ACT.with(|a| *a.borrow_mut() = std::mem::take(&mut self.act));
         crate::star::layout::TARGET.with(|t| t.set(self.target));
         crate::star::layout::POLICY.with(|p| *p.borrow_mut() = std::mem::take(&mut self.policy));
+        crate::star::layout::STRETCH.with(|s| s.set(self.stretch));
+        crate::star::layout::STRETCHED.with(|s| s.set(self.stretched));
     }
 }
 
