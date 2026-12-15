@@ -13,6 +13,14 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
+/// A split, a part and each kind of drafter, on one program.
+const PROGRAM_ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+];
+
 /// Rows of three routed forms: plain selects (qwen3), a quantized down bank
 /// with a bias sum after (gpt-oss) and route weights the experts read
 /// (deepseek v4).
@@ -158,7 +166,9 @@ fn a_dense_trace_dispatches_nothing() {
 #[test]
 fn every_moe_row_dispatches_every_layer() {
     every_moe_row_dispatches_every_layer_over(
-        poem_compiler::catalog::deployment_sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployment_sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(PROGRAM_ROWS)),
     );
 }
 
@@ -167,7 +177,9 @@ fn every_moe_row_dispatches_every_layer() {
 #[ignore = "every row: the nightly sweep"]
 fn every_moe_row_dispatches_every_layer_every_row() {
     every_moe_row_dispatches_every_layer_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(PROGRAM_ROWS)),
     );
 }
 

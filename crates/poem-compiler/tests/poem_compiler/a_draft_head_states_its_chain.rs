@@ -6,6 +6,14 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
+/// A split, a part and each kind of drafter, on one program.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+];
+
 fn mtp_row(id: &str) -> &'static poem_compiler::catalog::Deployment {
     poem_compiler::catalog::deployments()
         .find(|row| {
@@ -21,7 +29,9 @@ fn a_draft_head_states_its_chain_every_case() {
     one_unchained_layer_drafts_one();
     a_chained_head_drafts_its_chain();
     every_head_output_states_a_depth(
-        poem_compiler::catalog::deployment_sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployment_sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -30,7 +40,9 @@ fn a_draft_head_states_its_chain_every_case() {
 #[ignore = "every row: the nightly sweep"]
 fn every_head_output_states_a_depth_every_row() {
     every_head_output_states_a_depth(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 

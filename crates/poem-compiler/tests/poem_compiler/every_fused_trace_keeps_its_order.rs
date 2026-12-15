@@ -8,13 +8,23 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
+/// A split, a part and each kind of drafter, on one program.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+];
+
 /// Every built-in pattern run over every catalog trace leaves a trace whose
 /// values are each written by the op that claims them, read only after it, and
 /// whose laminar cover tree verifies cleanly.
 #[test]
 fn every_fused_trace_keeps_its_order() {
     every_fused_trace_keeps_its_order_over(
-        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -23,7 +33,9 @@ fn every_fused_trace_keeps_its_order() {
 #[ignore = "every row: the nightly sweep"]
 fn every_fused_trace_keeps_its_order_every_row() {
     every_fused_trace_keeps_its_order_over(
-        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::every()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 

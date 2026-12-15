@@ -670,12 +670,23 @@ mod tests {
         (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
     ];
 
+    /// A split, a part and each kind of drafter, on one program.
+    const ROWS: &[&str] = &[
+        "qwen35_d9b-u4g64-kv-bf16-tp2",
+        "qwen35_d9b-vision-u4g64-kv-bf16",
+        "qwen35_d9b-mtp-u4g64-kv-bf16",
+        "qwen35_d9b-dflash-u4g64-kv-bf16",
+    ];
+
     #[test]
     fn star_catalog_annotates_laminar_bound_calls_across_all_packages() {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments().chain(crate::catalog::targets(TARGETS)) {
+        for row in crate::catalog::deployments()
+            .chain(crate::catalog::targets(TARGETS))
+            .chain(crate::catalog::rows(ROWS))
+        {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
@@ -740,7 +751,10 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments().chain(crate::catalog::targets(TARGETS)) {
+        for row in crate::catalog::deployments()
+            .chain(crate::catalog::targets(TARGETS))
+            .chain(crate::catalog::rows(ROWS))
+        {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)

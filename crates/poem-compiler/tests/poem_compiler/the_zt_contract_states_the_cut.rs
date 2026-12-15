@@ -11,6 +11,14 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
+/// A split, a part and each kind of drafter, on one program.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+];
+
 const GROUP: u64 = 32;
 
 struct Stated {
@@ -217,7 +225,9 @@ fn by_load(row: &poem_compiler::catalog::Deployment) -> bool {
 #[test]
 fn the_zt_contract_states_the_cut_every_case() {
     the_zt_contract_states_the_cut(
-        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -227,7 +237,9 @@ fn the_zt_contract_states_the_cut_every_case() {
 #[ignore = "every row: the nightly sweep"]
 fn the_zt_contract_states_the_cut_every_row() {
     the_zt_contract_states_the_cut(
-        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::every()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
