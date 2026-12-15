@@ -645,3 +645,31 @@ fn two_models_served_at_once_answer_what_each_answers_alone() {
         }
     }
 }
+
+/// What a load measures it keeps, and the next load of the same model on
+/// the same device reads: no decode product is timed twice.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_second_load_times_no_decode_product_again() {
+    let _one = serialized();
+    if !backend_cuda::device::present() {
+        eprintln!("skipping: no CUDA device on this machine");
+        return;
+    }
+    // One of each family: dots3's loads time none.
+    for &model in &MODELS[..2] {
+        let fixture = fixture(model);
+        let timed = |shell: &Shell| -> Vec<String> {
+            shell
+                .measured_at_load()
+                .iter()
+                .filter(|what| what.starts_with("product_ns"))
+                .cloned()
+                .collect()
+        };
+        let first = timed(&load(&fixture, "", TOKENS));
+        assert_eq!(first.len(), 1, "{model}: a first load times its products");
+        let second = timed(&load(&fixture, "", TOKENS));
+        assert!(second.is_empty(), "{model}: timed again: {second:?}");
+    }
+}
