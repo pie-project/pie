@@ -4,7 +4,7 @@ load("./lib/gpt_neox.poem", "gpt_neox")
 
 SIZE = struct(
     layers = 32,
-    vocab = 50304,
+    vocab = 50432,
     hidden = 4096,
     heads = 32,
     head_dim = 128,

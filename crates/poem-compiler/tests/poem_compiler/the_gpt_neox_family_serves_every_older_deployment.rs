@@ -34,12 +34,12 @@ const SIZES: [(&str, &str, GptNeox); 8] = [
     (
         "pythia-6.9b",
         "gpt_neox_pythia_6p9b.poem",
-        size(32, 50304, 4096, 16384),
+        size(32, 50432, 4096, 16384),
     ),
     (
         "pythia-12b",
         "gpt_neox_pythia_12b.poem",
-        size(36, 50304, 5120, 20480),
+        size(36, 50688, 5120, 20480),
     ),
     (
         "gpt-neox-20b",
