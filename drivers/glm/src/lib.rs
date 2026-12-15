@@ -24,8 +24,9 @@ use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
     Logprob, LogprobsMode, ResponseFormat, Token, ToolCall, ToolChoice, call_id, emit_error,
-    emit_json, parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
-    sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
+    emit_json, parse_chat_pictured, sse_content, sse_done, sse_finish, sse_logprobs,
+    sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start,
+    sse_tokens, sse_tool_call,
 };
 
 use crate::relay::Relay;
@@ -38,7 +39,7 @@ const STOPPED: &str = "stopped by policy: ";
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
-    let (protocol, req) = parse_chat(&envelope).map_err(emit_error)?;
+    let (protocol, req) = parse_chat_pictured(&envelope).map_err(emit_error)?;
     let short_id = match &envelope.continuation {
         Some(continued) => continued.id.clone(),
         None => inferlet::runtime::instance_id()

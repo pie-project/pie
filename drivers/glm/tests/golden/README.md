@@ -44,9 +44,10 @@ tests alone.
   are written as such, and any other as `Max`, as the template does.
 - **Thinking cannot be turned off on GLM-5.3 or 5.3-Flash**: their template
   has no form for it, so a request for none is answered with thinking.
-- GLM-5.3-Flash's pictures stand where the client put them, the host
-  spelling each one's tokens. GLM-5.3 reads the template's words in a
-  picture's place, and the releases before it refuse one.
+- GLM-5.3-Flash's pictures stand where the client put them, in a user's, a
+  system's or a tool's message, the host spelling each one's tokens. GLM-5.3
+  reads the template's words in a picture's place, and the releases before
+  it refuse one. An assistant message's is refused by all of them.
 - GLM-4.5's cue opens no thinking block (the model does), so a grammar there
   holds from the first token, and a forced call has no reasoning before it.
 - A call's values are bare text: the driver reads each by its tool's schema,

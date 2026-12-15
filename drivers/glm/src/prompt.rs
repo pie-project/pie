@@ -28,17 +28,12 @@ pub fn build(req: &ChatRequest, v: &Variant) -> Result<Prompt, String> {
         pieces.data(raw).close();
         pieces
     } else {
-        let mut spans = Vec::new();
-        for m in &req.messages {
-            let mut message = Vec::new();
-            for bytes in m.images.iter().filter(|_| v.vision) {
-                let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-                message.push(image.tokens());
-                images.push(image);
-            }
-            spans.push(message);
-        }
-        v.write(req, &spans)?
+        v.write(req, &mut |bytes| {
+            let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
+            let tokens = image.tokens();
+            images.push(image);
+            Ok(tokens)
+        })?
     };
     let mut encoded = pieces.encode(encode);
     // The prefill needs at least one token.
