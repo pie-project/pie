@@ -1,6 +1,10 @@
 /** @module Interface pie:inferlet/grammar@0.3.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
 
+/**
+* Describes the structure that the LLM output must conform to.
+* Constructed via static factory methods for each supported format.
+*/
 export class Grammar {
   /**
    * This type does not have a public constructor.
@@ -8,6 +12,8 @@ export class Grammar {
   private constructor();
   /**
   * Construct from a JSON Schema string.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromJsonSchema(schema: string): Grammar;
   /**
@@ -16,10 +22,14 @@ export class Grammar {
   static json(): Grammar;
   /**
   * Construct from a regular expression pattern.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromRegex(pattern: string): Grammar;
   /**
   * Construct from an EBNF grammar string.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   static fromEbnf(ebnf: string): Grammar;
   /**
@@ -29,6 +39,12 @@ export class Grammar {
   toString(): string;
 }
 
+/**
+* Stateful matcher that walks the grammar automaton as tokens are
+* accepted, producing a bitmask of valid next tokens at each step.
+* The host compiles and may cache the grammar when its resource is
+* constructed; matcher construction reuses that compiled result.
+*/
 export class Matcher {
   /**
   * Create a new matcher from a grammar. `stop-tokens` are the tokens
@@ -47,6 +63,8 @@ export class Matcher {
   /**
   * Accept one or more decoded tokens, advancing the matcher state.
   * Returns an error if any token violates the grammar.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   acceptTokens(tokenIds: Uint32Array): void;
   /**
