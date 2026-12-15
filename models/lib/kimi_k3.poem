@@ -511,20 +511,22 @@ def _gguf(b, r, m):
 def checkpoints_of(c):
     has_dsa = getattr(c, "index_heads", None) != None
     first_mla_ix = "layers.{}.self_attn.indexer.wq_b.weight".format(c.full_attn_every - 1)
+    # The release's first layer is a KDA one, as no other family's is.
+    kda = "layers.0.self_attn.f_a_proj.weight"
     return [
         checkpoint(
             "hf",
-            recognizes = lambda chk: has("language_model.model.embed_tokens.weight") and (has("language_model.model." + first_mla_ix) == has_dsa),
+            recognizes = lambda chk: has("language_model.model." + kda) and (has("language_model.model." + first_mla_ix) == has_dsa),
             extra = lambda b, s: _huggingface(reads(b), c, s, "language_model.model.", "language_model.lm_head.weight"),
         ),
         checkpoint(
             "hf",
-            recognizes = lambda chk: has("model.embed_tokens.weight") and not has("language_model.model.embed_tokens.weight") and (has("model." + first_mla_ix) == has_dsa),
+            recognizes = lambda chk: has("model." + kda) and (has("model." + first_mla_ix) == has_dsa),
             extra = lambda b, s: _huggingface(reads(b), c, s, "model.", "lm_head.weight"),
         ),
         checkpoint(
             "gguf",
-            recognizes = lambda chk: has(GGUF_EMBED) and not has_dsa,
+            recognizes = lambda chk: has("blk.0.ssm_f_a.weight") and not has_dsa,
             extra = lambda b, s: _gguf(b, reads(b), s),
         ),
     ]

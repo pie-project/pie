@@ -213,7 +213,7 @@ def checkpoints(b, s, c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has(TRUNK + "embed_tokens.weight"),
+            recognizes = lambda ckpt: has(TRUNK + "self_conditioning.pre_norm.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]

@@ -798,17 +798,17 @@ def checkpoints(b, s, c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has(HF.trunk + "embed_tokens.weight"),
+            recognizes = lambda ckpt: has(HF.trunk + "layers.0.layer_scalar"),
             extra = lambda b, s: read_safetensors(b, s, c, HF),
         ),
         checkpoint(
             "mlx",
-            recognizes = lambda ckpt: has(MLX.trunk + "embed_tokens.weight"),
+            recognizes = lambda ckpt: has(MLX.trunk + "layers.0.layer_scalar"),
             extra = lambda b, s: read_safetensors(b, s, c, MLX),
         ),
         checkpoint(
             "gguf",
-            recognizes = lambda ckpt: text_attribute("general.architecture") != None,
+            recognizes = lambda ckpt: text_attribute("general.architecture") == "gemma4",
             extra = lambda b, s: read_gguf(b, s, c),
         ),
     ]

@@ -261,20 +261,28 @@ def read_hf(b, s, trunk, tower):
     if tower and hasattr(s, "tower"):
         read_tower(b, s.tower)
 
-TEXT = "model.layers.0.pre_feedforward_layernorm.weight"
-MULTIMODAL = "language_model.model.layers.0.pre_feedforward_layernorm.weight"
+def _ours(trunk):
+    """Whether a checkpoint's `trunk` is Gemma 3's: normed around its
+    feedforward, as Gemma 2 is, and over its queries, as Gemma 2 is not, with
+    no layer scaled, as Gemma 4's are."""
+    n = trunk + "layers.0."
+    return (
+        has(n + "pre_feedforward_layernorm.weight") and
+        has(n + "self_attn.q_norm.weight") and
+        not has(n + "layer_scalar")
+    )
 
 def checkpoints(b, s):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has(TEXT),
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and _ours("model."),
             extra = lambda b, s: read_hf(b, s, "model.", False),
         ),
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and has(MULTIMODAL),
+            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and _ours("language_model.model."),
             extra = lambda b, s: read_hf(b, s, "language_model.model.", True),
         ),
     ]
