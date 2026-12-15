@@ -1,8 +1,8 @@
 //! The OWLv2 family's closure: every older deployment of the `owl2`
 //! package is served by the program of its size, gated weight by weight
 //! (`gate`), imported to its one dtype as its target (`gate_by_target`),
-//! each reading a fixture of its checkpoint (f32, as released); none is
-//! stored at a deployment's dtype, so none is served as stored.
+//! each reading a fixture of its checkpoint (f32, as released), which served
+//! as stored is its bf16 deployment.
 
 use crate::equivalence::altered::altered_gate;
 use crate::equivalence::owl2::{OWL2_MINI, OWLV2_BASE, OWLV2_LARGE, owl2_checkpoint};
@@ -69,9 +69,12 @@ fn a_checkpoint_stored_at_other_extents_is_caught() {
 }
 
 #[test]
-fn an_f32_checkpoint_served_as_bf16_is_caught() {
-    let dir = Scratch::new("owl2-stored-otherwise");
+fn an_f32_checkpoint_served_as_stored_is_its_bf16_deployment() {
+    // A weight stored wider than the deployment computes is read over to it
+    // at load.
+    let dir = Scratch::new("owl2-stored-wide");
     let src = owl2_checkpoint(dir.path(), &OWL2_MINI, |_| {});
-    let why = gate_as_stored("owl2-mini-bf16-kv-bf16", MINI, &src, None).unwrap_err();
-    assert!(why.contains(MINI), "{why}");
+    let alike = gate_as_stored("owl2-mini-bf16-kv-bf16", MINI, &src, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(alike.contract, "{alike:?}");
 }
