@@ -8,7 +8,7 @@ use super::{
 };
 use crate::inferlet::host::working_set::WorkingSet;
 use crate::pipeline::Pipeline;
-use crate::pipeline::instance::ForwardPass;
+use crate::pipeline::instance::{FloatLane, ForwardPass};
 use crate::store::kv::working_set::{FireLeaseError, KvWorkingSet};
 
 type Anyhow<T> = anyhow::Result<T>;
@@ -31,33 +31,81 @@ fn fold_one_plan(ids: &[crate::store::rs::RsWorkingSetId]) -> rs::RsPlan {
     rs::RsPlan::Groups(groups)
 }
 
+/// Each lane's tokens, one a row: the span of `embedded` (the pass's ids and
+/// the bounds that split them, a span a lane) it embeds, or, for a lane that
+/// embeds nothing, a placeholder for each row its inputs state.
+fn lane_tokens(
+    embedded: Option<(&[u32], &[u32])>,
+    lanes: &[FloatLane],
+) -> Result<Vec<Vec<u32>>, String> {
+    let placeholders = |lane: &FloatLane| vec![0; lane.rows as usize];
+    let Some((tokens, indptr)) = embedded else {
+        return Ok(lanes.iter().map(placeholders).collect());
+    };
+    let split = indptr.len() == lanes.len() + 1
+        && indptr.first() == Some(&0)
+        && indptr.last().copied() == u32::try_from(tokens.len()).ok()
+        && indptr.windows(2).all(|pair| pair[0] <= pair[1]);
+    if !split {
+        return Err(format!(
+            "pipeline: this pass's {} lane(s) embed {} tokens and its indptr is {indptr:?}; a \
+             leading 0 and one ascending entry a lane, ending at the token count",
+            lanes.len(),
+            tokens.len()
+        ));
+    }
+    indptr
+        .windows(2)
+        .zip(lanes)
+        .enumerate()
+        .map(|(at, (pair, lane))| match (pair[1] - pair[0], lane.rows) {
+            (0, 0) => Err(format!(
+                "pipeline: lane {at} embeds no tokens and no input states its rows"
+            )),
+            (0, _) => Ok(placeholders(lane)),
+            _ => Ok(tokens[pair[0] as usize..pair[1] as usize].to_vec()),
+        })
+        .collect()
+}
+
 /// The rows each lane reads out, its own counted from 0: those the pass's
 /// `readout` states over all its rows (`stated`), or every row where it
-/// states none. `rows` is each lane's count.
+/// states none. `rows` is each lane's count. A row past the pass's is
+/// refused, and one stated after a later lane's: the outputs land lane by
+/// lane, not in that order.
 fn lane_readouts(stated: Option<&[u32]>, rows: &[u32]) -> Result<Vec<Vec<u32>>, String> {
     let Some(stated) = stated else {
         return Ok(rows.iter().map(|&rows| (0..rows).collect()).collect());
     };
-    let mut start = 0u32;
-    let mut out = Vec::with_capacity(rows.len());
-    for &rows in rows {
-        let end = start.saturating_add(rows);
-        out.push(
-            stated
-                .iter()
-                .filter(|&&row| (start..end).contains(&row))
-                .map(|&row| row - start)
-                .collect(),
-        );
-        start = end;
+    let starts: Vec<u32> = rows
+        .iter()
+        .scan(0u32, |at, &rows| {
+            let start = *at;
+            *at = at.saturating_add(rows);
+            Some(start)
+        })
+        .collect();
+    let mut out = vec![Vec::new(); rows.len()];
+    let mut last = 0;
+    for &row in stated {
+        let Some(lane) = (0..rows.len()).find(|&lane| {
+            row.checked_sub(starts[lane])
+                .is_some_and(|own| own < rows[lane])
+        }) else {
+            return Err(format!(
+                "pipeline: this pass reads out row {row}, and its lanes hold {rows:?} row(s)"
+            ));
+        };
+        if lane < last {
+            return Err(format!(
+                "pipeline: this pass's `readout` states row {row}, of lane {lane}, after a row \
+                 of lane {last}; state each lane's rows together, in lane order"
+            ));
+        }
+        last = lane;
+        out[lane].push(row - starts[lane]);
     }
-    match stated.iter().find(|&&row| row >= start) {
-        Some(row) => Err(format!(
-            "pipeline: this pass reads out row {row}, and its {} lane(s) hold {start} row(s)",
-            rows.len()
-        )),
-        None => Ok(out),
-    }
+    Ok(out)
 }
 
 /// A float pass: no kv; a lane reading a recurrent state folds one slot of it a fire.
@@ -178,27 +226,8 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
         });
     }
 
-    // Each lane's rows: its embedded tokens, else as many placeholder rows as its row inputs carry.
-    let lane_tokens: Vec<Vec<u32>> = match embed_ids {
-        Some((Some(tokens), Some(indptr))) => {
-            let lanes = float.lanes.len();
-            let bounds_ok = indptr.len() == lanes + 1
-                && indptr.first() == Some(&0)
-                && indptr.last().copied() == u32::try_from(tokens.len()).ok()
-                && indptr.windows(2).all(|pair| pair[0] < pair[1]);
-            if !bounds_ok {
-                return Ok(Err(format!(
-                    "pipeline: this pass's {lanes} lane(s) embed {} tokens and its indptr is \
-                     {indptr:?}; one ascending entry a lane past a leading 0, ending at the \
-                     token count",
-                    tokens.len()
-                )));
-            }
-            indptr
-                .windows(2)
-                .map(|pair| tokens[pair[0] as usize..pair[1] as usize].to_vec())
-                .collect()
-        }
+    let embedded = match &embed_ids {
+        Some((Some(tokens), Some(indptr))) => Some((tokens.as_slice(), indptr.as_slice())),
         Some(_) => {
             return Ok(Err(
                 "pipeline: this pass's lanes embed tokens and its `embed` ports bind a channel \
@@ -207,13 +236,12 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                     .to_string(),
             ));
         }
-        None => float
-            .lanes
-            .iter()
-            .map(|lane| vec![0; lane.rows as usize])
-            .collect(),
+        None => None,
     };
-
+    let lane_tokens = match lane_tokens(embedded, &float.lanes) {
+        Ok(tokens) => tokens,
+        Err(error) => return Ok(Err(error)),
+    };
     let stated_readout = match stated_readout {
         Some(None) => {
             return Ok(Err(
@@ -469,7 +497,7 @@ fn fold_one(
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_one, fold_one_plan, lane_readouts, rs};
+    use super::{FloatLane, fold_one, fold_one_plan, lane_readouts, lane_tokens, rs};
     use crate::store::rs::{RsGeometry, RsStore};
 
     fn geom() -> RsGeometry {
@@ -498,11 +526,66 @@ mod tests {
         );
         // None stated: every row.
         assert_eq!(lane_readouts(None, &[2, 1]), Ok(vec![vec![0, 1], vec![0]]));
+        // A lane's own rows keep the order they are stated in.
+        assert_eq!(
+            lane_readouts(Some(&[1, 0, 4]), &[2, 3]),
+            Ok(vec![vec![1, 0], vec![2]])
+        );
         let why = lane_readouts(Some(&[1, 5]), &[2, 3]).unwrap_err();
+        assert!(why.contains("row 5") && why.contains("[2, 3]"), "{why}");
+        let why = lane_readouts(Some(&[4, 1]), &[2, 3]).unwrap_err();
         assert!(
-            why.contains("row 5") && why.contains("hold 5 row(s)"),
+            why.contains("row 1, of lane 0, after a row of lane 1"),
             "{why}"
         );
+    }
+
+    /// The rows a pass of `lanes` reads out where it states `stated`.
+    fn read(
+        embedded: Option<(&[u32], &[u32])>,
+        lanes: &[FloatLane],
+        stated: &[u32],
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let rows: Vec<u32> = lane_tokens(embedded, lanes)?
+            .iter()
+            .map(|tokens| tokens.len() as u32)
+            .collect();
+        lane_readouts(Some(stated), &rows)
+    }
+
+    fn lane_of(rows: u32) -> FloatLane {
+        FloatLane {
+            rows,
+            clips: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_lane_that_embeds_nothing_reads_out_its_inputs_rows() {
+        assert_eq!(
+            read(None, &[lane_of(4), lane_of(2)], &[3, 4, 5]),
+            Ok(vec![vec![3], vec![0, 1]])
+        );
+    }
+
+    #[test]
+    fn a_lane_that_embeds_is_read_beside_one_that_does_not() {
+        let lanes = [lane_of(0), lane_of(4), lane_of(0)];
+        let embedded = (&[7, 8, 9][..], &[0, 2, 2, 3][..]);
+        assert_eq!(
+            lane_tokens(Some(embedded), &lanes),
+            Ok(vec![vec![7, 8], vec![0; 4], vec![9]])
+        );
+        assert_eq!(
+            read(Some(embedded), &lanes, &[1, 2, 5, 6]),
+            Ok(vec![vec![1], vec![0, 3], vec![0]])
+        );
+        let why = lane_tokens(Some(embedded), &[lane_of(0), lane_of(0), lane_of(0)]).unwrap_err();
+        assert!(why.contains("lane 1 embeds no tokens"), "{why}");
+        for indptr in [&[0, 2, 3][..], &[0, 2, 1, 3], &[0, 1, 2, 2], &[1, 2, 2, 3]] {
+            let why = lane_tokens(Some((&[7, 8, 9], indptr)), &lanes).unwrap_err();
+            assert!(why.contains("3 lane(s) embed 3 tokens"), "{why}");
+        }
     }
 
     #[test]
