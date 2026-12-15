@@ -326,3 +326,32 @@ fn a_patch_rectangle_is_carved_at_the_compositions_own_patch_rows() {
         "a token-only carve sizes a tower's input at nothing and does not fault",
     );
 }
+
+#[test]
+fn a_narrow_text_fire_fits_its_image_patches() {
+    use backend_metal::api::patch_ladder;
+    use engine::load::Budgets;
+
+    let deployment = poem_compiler::catalog::deployment("qwen3-vl-mini-vision-bf16-kv-bf16")
+        .expect("the vision miniature");
+    let mut trace = deployment.trace(Platform::Metal);
+    assert_eq!(trace.facts.image_block, Some(2));
+    let mut budgets = Budgets {
+        max_tokens: 512,
+        ..Budgets::default()
+    };
+    let patches =
+        |trace: &Trace, budgets: &Budgets| patch_ladder(trace, budgets).unwrap().max_patches;
+    assert_eq!(patches(&trace, &budgets), 2048);
+
+    trace.facts.image_block = Some(3);
+    budgets.max_tokens = 256;
+    assert_eq!(patches(&trace, &budgets), 2304);
+    budgets.max_tokens = 512;
+    assert_eq!(patches(&trace, &budgets), 4096);
+
+    trace.facts.image_block = None;
+    assert_eq!(patches(&trace, &budgets), 512);
+    budgets.max_patches = Some(1024);
+    assert_eq!(patches(&trace, &budgets), 1024);
+}
