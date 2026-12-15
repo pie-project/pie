@@ -199,7 +199,8 @@ pub struct Landed {
 
 /// The channels a step reads beside the logits: its rng, the histogram
 /// (`(counts, present)`) where it penalizes, the grammar mask where it is
-/// guided, and where it lands logprobs (`(values, ids)`).
+/// guided (packed u32 words, a bit a token, or a bool a token), and where it
+/// lands logprobs (`(values, ids)`).
 pub struct Slots {
     pub rng: Channel,
     pub hist: Option<(Channel, Channel)>,
@@ -364,7 +365,11 @@ pub fn sample(
         }
     }
     if let Some(mask) = mask {
-        logits = mask_apply(&logits, mask);
+        logits = if mask.dtype() == dtype::u32 {
+            mask_apply_packed(&logits, mask)
+        } else {
+            mask_apply(&logits, mask)
+        };
     }
     let processed = k.logprobs.is_some() && mode.processed();
     let (token, drawn_from) = match &k.temperature {
