@@ -3175,7 +3175,9 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
       finalize_m<KTraits>(variant, m);
 
       const uint32_t num_kv_chunks =
-          ceil_div(min(kv_len_safe, window_left + CTA_TILE_Q), kv_chunk_size);
+          ceil_div(AttentionVariant::open_ahead ? kv_len_safe
+                                                : min(kv_len_safe, window_left + CTA_TILE_Q),
+                   kv_chunk_size);
 
       if constexpr (KTraits::USE_VO_SPLIT) {
         if (params.maybe_sinks != nullptr && !partition_kv)

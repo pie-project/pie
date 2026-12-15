@@ -120,6 +120,14 @@ struct DefaultAttention : AttentionVariantBase {
   })
 };
 
+// PIE: `Base` under a window whose rows read every key ahead of them: a
+// tile's chunks are counted over its whole lane, as its planner counts them.
+template <class Base>
+struct OpenAhead : Base {
+  static constexpr bool open_ahead = true;
+  using Base::Base;
+};
+
 // PIE: `Base` under a window that also ends, `AHEAD` keys past the row's own.
 template <class Base, uint32_t AHEAD>
 struct TwoSided : Base {

@@ -346,3 +346,32 @@ fn a_window_with_no_bound_ahead_reads_every_key_ahead() {
         agree(micro, &[&[40, 8, 1]]);
     }
 }
+
+// Past the window and a tile, where FA2 cuts a tile's keys over more than one
+// block: every key ahead is in some block's share.
+#[test]
+fn a_window_with_no_bound_ahead_loses_no_key_of_a_long_lane() {
+    if !backend_cuda::device::present() {
+        eprintln!("no CUDA device: skipping");
+        return;
+    }
+    let micro = Micro {
+        head_dim: 64,
+        window: Some(16),
+        ahead: None,
+        causal: false,
+    };
+    for rows in [257, 272, 300, 400] {
+        agree(micro, &[&[rows]]);
+    }
+    // DiffusionGemma's: a canvas of 256 rows behind a prompt past the window
+    agree(
+        Micro {
+            head_dim: 256,
+            window: Some(1024),
+            ahead: None,
+            causal: false,
+        },
+        &[&[1100, 256]],
+    );
+}

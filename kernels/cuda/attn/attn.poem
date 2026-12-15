@@ -1192,12 +1192,18 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                 # (a causal tile's bounds, moved `ahead` keys on)
                 mask_mode = mask_mode if has_mask else "kCausal"
                 arm_var = "TwoSided<::pie::attn::fa2::{}, {}>".format(arm_var, ahead)
+            elif window_left >= 0 and not causal_bool:
+                arm_var = "OpenAhead<::pie::attn::fa2::{}>".format(arm_var)
             params_ty = "PrefillParams8" if kv_fp8 else "PrefillParams"
             pages_suffix = (", ::pie::attn::fa2::" + params_ty + ", __nv_fp8_e4m3") if kv_fp8 else ""
 
+            # The planner counts a tile's chunks over its window and itself, which
+            # holds every key of causal rows alone: rows that read the keys ahead
+            # of them are planned over the whole lane (`OpenAhead`, the kernel's).
+            plan_window = window_left if causal_bool else -1
             prep = launch(
                 key = "fa2_pre_w{}_pb{}_ml{}_mr{}_ctq{}_g{}_as{}_fs{}".format(
-                    window_left, padded_batch, max_lanes, max_rows, cta_tile_q, group, allow_split, force_split
+                    plan_window, padded_batch, max_lanes, max_rows, cta_tile_q, group, allow_split, force_split
                 ),
                 source = "fa2.cu",
                 entry = "pie_fa2_prefill_prepare",
@@ -1213,7 +1219,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                     u32_val(max_rows),
                     u32_val(cta_tile_q),
                     u32_val(group),
-                    i32_val(window_left),
+                    i32_val(plan_window),
                     u32_val(allow_split),
                     u32_val(force_split),
                     NULL_PTR,
