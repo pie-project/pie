@@ -60,7 +60,12 @@ pub fn paddleocr_vl_hf_with(
         biased(p("embeddings.patch_embedding"), vec![th, 3, 14, 14]);
         for l in 0..depth {
             let b = |leaf: &str| p(&format!("encoder.layers.{l}.{leaf}"));
-            for leaf in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.out_proj"] {
+            for leaf in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.out_proj",
+            ] {
                 biased(b(leaf), vec![th, th]);
             }
             biased(b("mlp.fc1"), vec![ti, th]);
@@ -74,7 +79,10 @@ pub fn paddleocr_vl_hf_with(
         biased("mlp_AR.pre_norm".into(), vec![th]);
         biased("mlp_AR.linear_1".into(), vec![merged, merged]);
         biased("mlp_AR.linear_2".into(), vec![c.hidden, merged]);
-        put(p("embeddings.position_embedding.weight"), vec![grid * grid, th]);
+        put(
+            p("embeddings.position_embedding.weight"),
+            vec![grid * grid, th],
+        );
     }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)

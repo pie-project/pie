@@ -229,7 +229,9 @@ fn gated(
 ) -> Result<Alike, String> {
     let program = Program::open(&Source::dir(models()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
-    gate_program(deployment, entry, &program, checkpoint, ids, precisions, knob)
+    gate_program(
+        deployment, entry, &program, checkpoint, ids, precisions, knob,
+    )
 }
 
 /// [`gate`] of a program opened already (one edited in memory, say), named

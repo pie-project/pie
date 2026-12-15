@@ -77,11 +77,7 @@ const SIZES: [(&str, &str, Qwen25Vl); 5] = [
             vision: Some((32, 1280, 3456)),
         },
     ),
-    (
-        "qwen25-vl-mini",
-        "qwen25_vl_mini.poem",
-        MINI,
-    ),
+    ("qwen25-vl-mini", "qwen25_vl_mini.poem", MINI),
 ];
 
 const MINI: Qwen25Vl = Qwen25Vl {
@@ -138,7 +134,13 @@ fn a_qwen25_vl_checkpoint_without_its_tower_serves_without_it_and_one_with_half_
     assert_eq!(live.into_iter().collect::<Vec<_>>(), ["vision"]);
 
     let dir = Scratch::new("qwen25-vl-text");
-    let text = qwen25_vl_hf(dir.path(), &Qwen25Vl { vision: None, ..MINI });
+    let text = qwen25_vl_hf(
+        dir.path(),
+        &Qwen25Vl {
+            vision: None,
+            ..MINI
+        },
+    );
     assert!(program.live_parts(&text).unwrap().is_empty());
     // The text deployment reads it as the older one would its tower-less
     // reads: the older package recognizes no checkpoint without the tower,
@@ -189,7 +191,10 @@ fn a_qwen25_vl_program_serving_its_tower_otherwise_than_its_deployment_is_caught
         |knobs| knobs.parts = Some(["vision".to_string()].into()),
     )
     .unwrap_err();
-    assert!(why.contains("reads stills and the deployment none"), "{why}");
+    assert!(
+        why.contains("reads stills and the deployment none"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -206,8 +211,8 @@ fn a_qwen25_vl_checkpoint_a_projection_off_its_width_is_caught() {
         "qwen25-vl-mini-bf16-kv-bf16",
         "qwen25-vl-mini-u4g64-kv-bf16",
     ] {
-        let why =
-            gate_by_target(deployment, "qwen25_vl_mini.poem", Some(&src), Some(&ids())).unwrap_err();
+        let why = gate_by_target(deployment, "qwen25_vl_mini.poem", Some(&src), Some(&ids()))
+            .unwrap_err();
         // Named by the tensor where it is read as stored, by the weight it
         // fills where it is quantized: either way at the extent it holds.
         let named = why.contains("model.layers.1.self_attn.k_proj.weight")
@@ -220,7 +225,12 @@ fn a_qwen25_vl_checkpoint_a_projection_off_its_width_is_caught() {
 fn a_bf16_qwen25_vl_release_served_as_a_quantized_deployment_is_caught() {
     let dir = Scratch::new("qwen25-vl-as-stored");
     let src = qwen25_vl_hf(dir.path(), &THREE_B);
-    let why = gate_as_stored("qwen25-vl-3b-u4g64-kv-bf16", "qwen25_vl_3b.poem", &src, Some(&ids()))
-        .unwrap_err();
+    let why = gate_as_stored(
+        "qwen25-vl-3b-u4g64-kv-bf16",
+        "qwen25_vl_3b.poem",
+        &src,
+        Some(&ids()),
+    )
+    .unwrap_err();
     assert!(why.contains("differs"), "{why}");
 }

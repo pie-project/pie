@@ -73,7 +73,11 @@ pub fn florence2_hf_with(
             };
             biased(&mut put, format!("vision_tower.convs.{si}.proj"), conv);
             let norm = if si == 0 { out } else { dims[si - 1] };
-            biased(&mut put, format!("vision_tower.convs.{si}.norm"), vec![norm]);
+            biased(
+                &mut put,
+                format!("vision_tower.convs.{si}.norm"),
+                vec![norm],
+            );
             for bi in 0..depths[si] {
                 for (block, attn) in [
                     ("spatial_block", "window_attn"),

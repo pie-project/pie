@@ -320,7 +320,9 @@ mod tests {
             end: 1,
         };
         let rgb = media::front::Rgb8::new(64, 64, vec![0; 64 * 64 * 3]).expect("a frame");
-        let mut span = image.encode(&rgb, (64, 64), |s, _, _| s.clone()).expect("encodes");
+        let mut span = image
+            .encode(&rgb, (64, 64), |s, _, _| s.clone())
+            .expect("encodes");
         span.spell_with(vec![1], PAD, vec![2]);
         Arc::new(span)
     }
@@ -356,7 +358,8 @@ mod tests {
             assert_eq!(mark, want, "row {row}");
         }
         assert!(landed.iter().all(|&r| m.marks[r as usize] == 0));
-        m.validate(lane_rows).expect("the marks are one per lane row");
+        m.validate(lane_rows)
+            .expect("the marks are one per lane row");
     }
 
     fn a_span_marking_nothing_leaves_the_lane_unmarked() {

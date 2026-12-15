@@ -9,7 +9,9 @@ use poem::star::{Knobs, Program, Source};
 
 use crate::equivalence::family::{Gated, closure, edited, lanes_against};
 use crate::equivalence::paddleocr_vl::{PaddleOcrVl, paddleocr_vl_hf, paddleocr_vl_hf_with};
-use crate::equivalence::{Scratch, added_tokens, gate_as_stored, gate_by_target, gate_with, models};
+use crate::equivalence::{
+    Scratch, added_tokens, gate_as_stored, gate_by_target, gate_with, models,
+};
 
 const P1P8: PaddleOcrVl = PaddleOcrVl {
     vocab: 103_424,
@@ -49,7 +51,16 @@ fn every_older_paddleocr_vl_deployment_is_served_by_its_size_s_program() {
         &entries,
         dir.path(),
         |_| "hf",
-        |id, _, at| paddleocr_vl_hf(at, if id == "paddleocr-vl-mini" { &MINI } else { &P1P8 }),
+        |id, _, at| {
+            paddleocr_vl_hf(
+                at,
+                if id == "paddleocr-vl-mini" {
+                    &MINI
+                } else {
+                    &P1P8
+                },
+            )
+        },
         Some(&ids()),
         // The release stores bf16.
         |name| name.contains("-bf16-kv-"),
@@ -70,11 +81,21 @@ fn a_paddleocr_vl_checkpoint_without_its_tower_serves_without_it_and_one_with_ha
     let dir = Scratch::new("paddleocr-vl-parts");
     let whole = paddleocr_vl_hf(dir.path(), &MINI);
     assert_eq!(
-        program.live_parts(&whole).unwrap().into_iter().collect::<Vec<_>>(),
+        program
+            .live_parts(&whole)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
         ["vision"]
     );
     let dir = Scratch::new("paddleocr-vl-text");
-    let text = paddleocr_vl_hf(dir.path(), &PaddleOcrVl { vision: None, ..MINI });
+    let text = paddleocr_vl_hf(
+        dir.path(),
+        &PaddleOcrVl {
+            vision: None,
+            ..MINI
+        },
+    );
     assert!(program.live_parts(&text).unwrap().is_empty());
     let knobs = Knobs {
         parts: Some(Default::default()),
@@ -129,7 +150,10 @@ fn a_paddleocr_vl_checkpoint_a_projection_off_its_width_or_served_as_quantized_i
     )
     .unwrap_err();
     // Named by the weight it fills, at the extent the checkpoint holds.
-    assert!(why.contains("'layers.2.mlp.up'") && why.contains("1088"), "{why}");
+    assert!(
+        why.contains("'layers.2.mlp.up'") && why.contains("1088"),
+        "{why}"
+    );
     let dir = Scratch::new("paddleocr-vl-stored");
     let src = paddleocr_vl_hf(dir.path(), &MINI);
     let why = gate_as_stored(

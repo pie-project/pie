@@ -90,7 +90,13 @@ fn a_florence2_still_is_stretched_to_its_tower_s_square() {
 fn a_florence2_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_refused() {
     let program = Program::open(&Source::dir(models()), "florence2_mini.poem").unwrap();
     let dir = Scratch::new("florence2-text");
-    let text = florence2_hf(dir.path(), &Florence2 { vision: None, ..MINI });
+    let text = florence2_hf(
+        dir.path(),
+        &Florence2 {
+            vision: None,
+            ..MINI
+        },
+    );
     assert!(program.live_parts(&text).unwrap().is_empty());
     let dir = Scratch::new("florence2-half");
     let half = florence2_hf_with(dir.path(), &MINI, |t| {

@@ -61,7 +61,12 @@ pub fn closure(
             });
         let alike = gate(&d.name, entry, Some(src), ids).unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract, "{}: {alike:?}", d.name);
-        let served = d.deploy.parts.iter().filter(|p| alike.media.contains(p)).count();
+        let served = d
+            .deploy
+            .parts
+            .iter()
+            .filter(|p| alike.media.contains(p))
+            .count();
         assert_eq!(served, alike.media.len(), "{}: {alike:?}", d.name);
         gated.weighed += 1;
         if d.deploy.weights.len() == 1 {

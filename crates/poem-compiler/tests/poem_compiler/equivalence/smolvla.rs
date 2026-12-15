@@ -81,7 +81,11 @@ pub fn smolvla_hf_with(
         mlp(&mut put, &p, eh, c.expert_inter);
     }
     biased(&mut put, "model.action_in_proj".into(), vec![eh, ACTION]);
-    biased(&mut put, "model.action_time_mlp_in".into(), vec![eh, 2 * eh]);
+    biased(
+        &mut put,
+        "model.action_time_mlp_in".into(),
+        vec![eh, 2 * eh],
+    );
     biased(&mut put, "model.action_time_mlp_out".into(), vec![eh, eh]);
     biased(&mut put, "model.action_out_proj".into(), vec![ACTION, eh]);
     if let Some((depth, th, ti, grid)) = c.vision {

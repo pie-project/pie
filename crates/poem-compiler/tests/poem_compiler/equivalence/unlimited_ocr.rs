@@ -97,8 +97,14 @@ pub fn unlimited_ocr_tensors(c: &UnlimitedOcr) -> Vec<Held> {
         put(sam("net_3.weight"), vec![1024, 512, 3, 3]);
         let clip = |leaf: &str| format!("model.vision_model.{leaf}");
         put(clip("embeddings.class_embedding"), vec![1024]);
-        put(clip("embeddings.patch_embedding.weight"), vec![1024, 3, 14, 14]);
-        put(clip("embeddings.position_embedding.weight"), vec![257, 1024]);
+        put(
+            clip("embeddings.patch_embedding.weight"),
+            vec![1024, 3, 14, 14],
+        );
+        put(
+            clip("embeddings.position_embedding.weight"),
+            vec![257, 1024],
+        );
         biased(&mut put, clip("pre_layrnorm"), vec![1024]);
         for i in 0..v.clip_depth {
             let b = |leaf: &str| clip(&format!("transformer.layers.{i}.{leaf}"));

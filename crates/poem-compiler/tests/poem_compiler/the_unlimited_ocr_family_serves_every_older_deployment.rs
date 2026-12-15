@@ -160,8 +160,16 @@ fn every_older_unlimited_ocr_deployment_is_served_by_its_size_s_program_but_for_
                 (_, Precisions::Target) => 1,
                 _ => 2,
             };
-            let alike = gate_program(&name, entry, &program, Some(src), Some(&ids()), precisions, |_| {})
-                .unwrap_or_else(|e| panic!("{e}"));
+            let alike = gate_program(
+                &name,
+                entry,
+                &program,
+                Some(src),
+                Some(&ids()),
+                precisions,
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
             assert!(alike.contract, "{name}: {alike:?}");
             gated[k] += 1;
         }
@@ -209,8 +217,8 @@ fn an_unlimited_ocr_still_s_rows_past_its_blocks_are_its_newline_and_separator()
     // release's `image_newline` and `view_seperator`.
     let dir = Scratch::new("unlimited-ocr-marks");
     let src = unlimited_ocr_hf(dir.path(), &MINI);
-    let contract = serde_json::to_string(&program.import(&src, Platform::Cuda, &knobs).unwrap())
-        .unwrap();
+    let contract =
+        serde_json::to_string(&program.import(&src, Platform::Cuda, &knobs).unwrap()).unwrap();
     for read in ["model.image_newline", "model.view_seperator"] {
         assert!(contract.contains(read), "{read}");
     }
@@ -243,7 +251,10 @@ fn the_deep_encoder_program_reads_the_releases_tensors_by_name() {
         .map(|n| n.as_str().unwrap().to_string())
         .collect();
     // The fixture the gate reads is the release, name for name.
-    let held: BTreeSet<String> = unlimited_ocr_tensors(&FULL).into_iter().map(|t| t.0).collect();
+    let held: BTreeSet<String> = unlimited_ocr_tensors(&FULL)
+        .into_iter()
+        .map(|t| t.0)
+        .collect();
     assert_eq!(held, release);
     // Each program reads every tensor of it but CLIP's patch embedding,
     // which the DeepEncoder never runs (its CLIP reads SAM's features).
@@ -256,8 +267,8 @@ fn the_deep_encoder_program_reads_the_releases_tensors_by_name() {
         let program = Program::open(&Source::dir(models()), entry).unwrap();
         let d = poem_compiler::catalog::deployment(deployment).unwrap();
         let knobs = crate::equivalence::knobs(d).unwrap();
-        let contract = serde_json::to_string(&program.import(&src, Platform::Cuda, &knobs).unwrap())
-            .unwrap();
+        let contract =
+            serde_json::to_string(&program.import(&src, Platform::Cuda, &knobs).unwrap()).unwrap();
         let unread: Vec<&String> = release
             .iter()
             .filter(|n| !contract.contains(&format!("\"{n}\"")))
@@ -288,7 +299,8 @@ fn every_older_unlimited_svg_text_deployment_is_served_and_its_tower_is_unlimite
         gate(&name, entry, Some(&src), Some(&ids())).unwrap_or_else(|e| panic!("{e}"));
         gated[0] += 1;
         if one {
-            gate_by_target(&name, entry, Some(&src), Some(&ids())).unwrap_or_else(|e| panic!("{e}"));
+            gate_by_target(&name, entry, Some(&src), Some(&ids()))
+                .unwrap_or_else(|e| panic!("{e}"));
             gated[1] += 1;
         }
         if bf16 {
@@ -322,7 +334,12 @@ fn every_older_unlimited_svg_text_deployment_is_served_and_its_tower_is_unlimite
 
 #[test]
 fn an_unlimited_ocr_entry_a_width_off_is_caught() {
-    let program = edited("unlimited_ocr_3b.poem", "dense_inter = 6848", "dense_inter = 7104").unwrap();
+    let program = edited(
+        "unlimited_ocr_3b.poem",
+        "dense_inter = 6848",
+        "dense_inter = 7104",
+    )
+    .unwrap();
     let why = lanes_against(&program, "unlimited-ocr-bf16-kv-bf16").unwrap_err();
     assert!(why.contains("differs") && why.contains("7104"), "{why}");
 }

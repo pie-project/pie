@@ -74,7 +74,11 @@ fn a_granite_docling_checkpoint_serves_the_parts_it_holds_and_refuses_half_of_on
     let dir = Scratch::new("granite-docling-parts");
     let whole = granite_docling_hf(dir.path(), &MINI);
     assert_eq!(
-        program.live_parts(&whole).unwrap().into_iter().collect::<Vec<_>>(),
+        program
+            .live_parts(&whole)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
         ["mtp", "vision"]
     );
     let dir = Scratch::new("granite-docling-text");

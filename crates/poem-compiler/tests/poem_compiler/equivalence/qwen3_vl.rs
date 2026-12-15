@@ -57,7 +57,11 @@ pub fn qwen3_vl_checkpoint_with(
 ) -> ztensor::Source {
     let mlx = layout == Layout::Mlx;
     let (lm, head, visual) = if mlx {
-        ("language_model.model.", "language_model.lm_head.weight", "vision_tower.")
+        (
+            "language_model.model.",
+            "language_model.lm_head.weight",
+            "vision_tower.",
+        )
     } else {
         ("model.language_model.", "lm_head.weight", "model.visual.")
     };
@@ -136,7 +140,11 @@ pub fn qwen3_vl_checkpoint_with(
         {
             biased(&mut put, format!("{stem}.norm"), vec![norm]);
             biased(&mut put, format!("{stem}.linear_fc1"), vec![merged, merged]);
-            biased(&mut put, format!("{stem}.linear_fc2"), vec![c.hidden, merged]);
+            biased(
+                &mut put,
+                format!("{stem}.linear_fc2"),
+                vec![c.hidden, merged],
+            );
         }
     }
     if layout == Layout::Fp8 {

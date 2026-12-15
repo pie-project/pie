@@ -72,8 +72,15 @@ pub fn granite_docling_hf_with(
             put(format!("{stem}.bias"), vec![rows]);
         };
         // A 16-pixel patch convolution.
-        biased(&mut put, p("embeddings.patch_embedding"), vec![th, 3, 16, 16]);
-        put(p("embeddings.position_embedding.weight"), vec![grid * grid, th]);
+        biased(
+            &mut put,
+            p("embeddings.patch_embedding"),
+            vec![th, 3, 16, 16],
+        );
+        put(
+            p("embeddings.position_embedding.weight"),
+            vec![grid * grid, th],
+        );
         for l in 0..depth {
             let b = |leaf: &str| p(&format!("encoder.layers.{l}.{leaf}"));
             for leaf in [
@@ -97,7 +104,10 @@ pub fn granite_docling_hf_with(
         }
         biased(&mut put, p("post_layernorm"), vec![th]);
         biased(&mut put, p("connector.ln_in"), vec![th]);
-        put(p("connector.coarse.projection.weight"), vec![c.hidden, merged]);
+        put(
+            p("connector.coarse.projection.weight"),
+            vec![c.hidden, merged],
+        );
         biased(&mut put, p("connector.ln_mid"), vec![c.hidden]);
         put(p("connector.mlp_fc2.weight"), vec![c.hidden, c.hidden]);
         biased(&mut put, p("connector.ln_out"), vec![c.hidden]);

@@ -43,10 +43,7 @@ fn ids() -> crate::equivalence::Ids {
 
 #[test]
 fn every_older_pi0_deployment_is_served_by_its_size_s_program() {
-    let entries = BTreeMap::from([
-        ("pi0-base", "pi0_base.poem"),
-        ("pi0-mini", "pi0_mini.poem"),
-    ]);
+    let entries = BTreeMap::from([("pi0-base", "pi0_base.poem"), ("pi0-mini", "pi0_mini.poem")]);
     let dir = Scratch::new("pi0");
     let gated = closure(
         "pi0",
@@ -85,7 +82,13 @@ fn a_pi0_camera_frame_is_stretched_to_its_tower_s_square_and_an_empty_one_refuse
 fn a_pi0_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_refused() {
     let program = Program::open(&Source::dir(models()), "pi0_mini.poem").unwrap();
     let dir = Scratch::new("pi0-text");
-    let text = pi0_hf(dir.path(), &Pi0 { vision: None, ..MINI });
+    let text = pi0_hf(
+        dir.path(),
+        &Pi0 {
+            vision: None,
+            ..MINI
+        },
+    );
     assert!(program.live_parts(&text).unwrap().is_empty());
     let dir = Scratch::new("pi0-half");
     let half = pi0_hf_with(dir.path(), &MINI, |t| {
@@ -97,7 +100,12 @@ fn a_pi0_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_ref
 
 #[test]
 fn a_pi0_entry_a_width_off_is_caught() {
-    let program = edited("pi0_base.poem", "expert_inter = 4096", "expert_inter = 4352").unwrap();
+    let program = edited(
+        "pi0_base.poem",
+        "expert_inter = 4096",
+        "expert_inter = 4352",
+    )
+    .unwrap();
     let why = lanes_against(&program, "pi0-base-bf16-kv-bf16").unwrap_err();
     assert!(why.contains("differs") && why.contains("4352"), "{why}");
 }
@@ -119,7 +127,12 @@ fn a_pi0_program_serving_its_tower_otherwise_than_its_deployment_is_caught() {
 fn a_bf16_pi0_release_served_as_a_quantized_deployment_is_caught() {
     let dir = Scratch::new("pi0-stored");
     let src = pi0_hf(dir.path(), &BASE);
-    let why = gate_as_stored("pi0-base-u4g64-kv-bf16", "pi0_base.poem", &src, Some(&ids()))
-        .unwrap_err();
+    let why = gate_as_stored(
+        "pi0-base-u4g64-kv-bf16",
+        "pi0_base.poem",
+        &src,
+        Some(&ids()),
+    )
+    .unwrap_err();
     assert!(why.contains("differs"), "{why}");
 }

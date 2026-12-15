@@ -83,7 +83,13 @@ fn a_smolvla_camera_frame_is_stretched_to_its_tower_s_square_and_an_empty_one_re
 fn a_smolvla_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_refused() {
     let program = Program::open(&Source::dir(models()), "smolvla_mini.poem").unwrap();
     let dir = Scratch::new("smolvla-text");
-    let text = smolvla_hf(dir.path(), &SmolVla { vision: None, ..MINI });
+    let text = smolvla_hf(
+        dir.path(),
+        &SmolVla {
+            vision: None,
+            ..MINI
+        },
+    );
     assert!(program.live_parts(&text).unwrap().is_empty());
     let dir = Scratch::new("smolvla-half");
     let half = smolvla_hf_with(dir.path(), &MINI, |t| {
@@ -95,7 +101,12 @@ fn a_smolvla_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is
 
 #[test]
 fn a_smolvla_entry_a_width_off_is_caught() {
-    let program = edited("smolvla_base.poem", "expert_inter = 2048", "expert_inter = 2304").unwrap();
+    let program = edited(
+        "smolvla_base.poem",
+        "expert_inter = 2048",
+        "expert_inter = 2304",
+    )
+    .unwrap();
     let why = lanes_against(&program, "smolvla-base-bf16-kv-bf16").unwrap_err();
     assert!(why.contains("differs") && why.contains("2304"), "{why}");
 }
@@ -117,7 +128,12 @@ fn a_smolvla_program_serving_its_tower_otherwise_than_its_deployment_is_caught()
 fn a_bf16_smolvla_release_served_as_a_quantized_deployment_is_caught() {
     let dir = Scratch::new("smolvla-stored");
     let src = smolvla_hf(dir.path(), &BASE);
-    let why = gate_as_stored("smolvla-base-u4g64-kv-bf16", "smolvla_base.poem", &src, Some(&ids()))
-        .unwrap_err();
+    let why = gate_as_stored(
+        "smolvla-base-u4g64-kv-bf16",
+        "smolvla_base.poem",
+        &src,
+        Some(&ids()),
+    )
+    .unwrap_err();
     assert!(why.contains("differs"), "{why}");
 }

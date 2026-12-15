@@ -47,7 +47,16 @@ fn every_older_moondream2_deployment_is_served_by_its_size_s_program() {
         &entries,
         dir.path(),
         |_| "hf",
-        |id, _, at| moondream2_hf(at, if id == "moondream2-mini" { &MINI } else { &TWO_B }),
+        |id, _, at| {
+            moondream2_hf(
+                at,
+                if id == "moondream2-mini" {
+                    &MINI
+                } else {
+                    &TWO_B
+                },
+            )
+        },
         Some(&ids()),
         // The release stores bf16.
         |name| name.contains("-bf16-kv-"),
@@ -75,7 +84,13 @@ fn a_moondream2_still_is_stretched_to_its_tower_s_square() {
 fn a_moondream2_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_refused() {
     let program = Program::open(&Source::dir(models()), "moondream2_mini.poem").unwrap();
     let dir = Scratch::new("moondream2-text");
-    let text = moondream2_hf(dir.path(), &Moondream2 { vision: None, ..MINI });
+    let text = moondream2_hf(
+        dir.path(),
+        &Moondream2 {
+            vision: None,
+            ..MINI
+        },
+    );
     assert!(program.live_parts(&text).unwrap().is_empty());
     let dir = Scratch::new("moondream2-half");
     let half = moondream2_hf_with(dir.path(), &MINI, |t| {

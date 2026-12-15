@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use poem::star::{Program, Source};
 
 use crate::equivalence::family::{Gated, closure, edited, lanes_against};
-use crate::equivalence::qwen3_vl::{Layout, Qwen3Vl, qwen3_vl_checkpoint, qwen3_vl_checkpoint_with};
+use crate::equivalence::qwen3_vl::{
+    Layout, Qwen3Vl, qwen3_vl_checkpoint, qwen3_vl_checkpoint_with,
+};
 use crate::equivalence::{
     Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with, models,
 };
@@ -117,7 +119,11 @@ fn every_older_qwen3_vl_deployment_is_served_by_its_size_s_program() {
         // The FP8 deployments read Qwen's FP8 releases; the rest bf16 ones.
         |name| if fp8(name) { "fp8" } else { "hf" },
         |id, layout, at| {
-            let layout = if layout == "fp8" { Layout::Fp8 } else { Layout::Hf };
+            let layout = if layout == "fp8" {
+                Layout::Fp8
+            } else {
+                Layout::Hf
+            };
             qwen3_vl_checkpoint(at, &dims[id], layout)
         },
         Some(&ids()),
@@ -142,12 +148,18 @@ fn qwen3_vl_reads_an_mlx_checkpoint_as_its_older_deployments_do() {
         (
             "qwen3_vl_mini.poem",
             MINI,
-            &["qwen3-vl-mini-bf16-kv-bf16", "qwen3-vl-mini-vision-bf16-kv-bf16"][..],
+            &[
+                "qwen3-vl-mini-bf16-kv-bf16",
+                "qwen3-vl-mini-vision-bf16-kv-bf16",
+            ][..],
         ),
         (
             "qwen3_vl_30b_a3b.poem",
             A3B,
-            &["qwen3-vl-30b-a3b-bf16-kv-bf16", "qwen3-vl-30b-a3b-vision-bf16-kv-bf16"][..],
+            &[
+                "qwen3-vl-30b-a3b-bf16-kv-bf16",
+                "qwen3-vl-30b-a3b-vision-bf16-kv-bf16",
+            ][..],
         ),
     ] {
         let dir = Scratch::new("qwen3-vl-mlx");
@@ -165,7 +177,14 @@ fn qwen3_vl_reads_an_mlx_checkpoint_as_its_older_deployments_do() {
 fn a_qwen3_vl_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_refused() {
     let program = Program::open(&Source::dir(models()), "qwen3_vl_mini.poem").unwrap();
     let dir = Scratch::new("qwen3-vl-text");
-    let text = qwen3_vl_checkpoint(dir.path(), &Qwen3Vl { vision: None, ..MINI }, Layout::Hf);
+    let text = qwen3_vl_checkpoint(
+        dir.path(),
+        &Qwen3Vl {
+            vision: None,
+            ..MINI
+        },
+        Layout::Hf,
+    );
     assert!(program.live_parts(&text).unwrap().is_empty());
     let dir = Scratch::new("qwen3-vl-half");
     let half = qwen3_vl_checkpoint_with(dir.path(), &MINI, Layout::Hf, |t| {
