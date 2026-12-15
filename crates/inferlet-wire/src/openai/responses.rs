@@ -10,7 +10,7 @@
 //! `function_call_output` items (a user message's `input_image` parts as
 //! base64 `data:` URLs), `instructions`, function `tools`,
 //! `tool_choice`, `text.format` (`text`/`json_object`/`json_schema`),
-//! `reasoning.effort` (`none` switches thinking off), `max_output_tokens`,
+//! `reasoning.effort` (read as Chat Completions' `reasoning_effort`), `max_output_tokens`,
 //! `temperature`, `top_p`, `top_k`, `stream`.
 //!
 //! Refused with 400: `previous_response_id` (this server keeps no
@@ -25,7 +25,7 @@ use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finish, Finished, Host};
-use crate::request::{ChatRequest, Message, ResponseFormat, Role, Thinking, ToolCall, ToolChoice};
+use crate::request::{ChatRequest, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -319,16 +319,10 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
             ));
         }
     };
-    req.thinking = match body
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
-    {
-        Some("none") => Thinking::Disabled,
-        Some(_) => Thinking::Enabled,
-        None => Thinking::ModelDefault,
-    };
+    (req.thinking, req.effort) = super::reasoning_effort(
+        body.reasoning.as_ref().and_then(|r| r.get("effort")),
+        "reasoning.effort",
+    )?;
     if let Some(max) = body.max_output_tokens {
         if max == 0 {
             return Err(invalid(

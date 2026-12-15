@@ -12,13 +12,13 @@
 //! `temperature`, `top_p`, `top_k`, the penalties, vLLM's `min_tokens` and
 //! `min_p`, `n`, `logprobs`/`top_logprobs`/`logprobs_mode`, vLLM's
 //! `prompt_logprobs` (an integer, unstreamed, text prompts),
-//! `reasoning_effort` (`none` switches thinking off; `low`, `medium` and
-//! `high`/`xhigh` state the effort a template writes) and
+//! `reasoning_effort` (`none` switches thinking off; `minimal`/`low`,
+//! `medium`, `high` and `xhigh`/`max` state the effort a template writes) and
 //! `chat_template_kwargs.enable_thinking`, and an assistant message's
 //! `reasoning_content` replayed.
 //!
-//! Refused with 400: content parts other than text and images, and a
-//! non-empty `logit_bias`. Every other unknown field is ignored, as OpenAI
+//! Refused with 400: content parts other than text and images, a reasoning
+//! effort of another name, and a non-empty `logit_bias`. Every other unknown field is ignored, as OpenAI
 //! does.
 
 use serde::Deserialize;
@@ -32,7 +32,7 @@ use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finish, Finished, Host, Logprob, Token};
-use crate::request::{ChatRequest, Effort, Message, Role, Thinking, ToolCall, ToolChoice};
+use crate::request::{ChatRequest, Message, Role, Thinking, ToolCall, ToolChoice};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -66,7 +66,7 @@ struct Body {
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<Value>,
     chat_template_kwargs: Option<Value>,
     logit_bias: Option<Value>,
 }
@@ -323,22 +323,12 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     req.stop_token_ids = body.stop_token_ids.unwrap_or_default();
     req.include_stop_str_in_output = body.include_stop_str_in_output;
     let kwargs = body.chat_template_kwargs.as_ref();
-    let effort = body.reasoning_effort.as_deref().or_else(|| {
-        kwargs
-            .and_then(|k| k.get("reasoning_effort"))
-            .and_then(Value::as_str)
-    });
-    req.thinking = match effort {
-        Some("none") => Thinking::Disabled,
-        Some(_) => Thinking::Enabled,
-        None => Thinking::ModelDefault,
-    };
-    req.effort = match effort {
-        None | Some("none") => None,
-        Some("low" | "minimal") => Some(Effort::Low),
-        Some("medium") => Some(Effort::Medium),
-        Some("high") => Some(Effort::High),
-        Some(_) => Some(Effort::Xhigh),
+    (req.thinking, req.effort) = match &body.reasoning_effort {
+        Some(stated) => super::reasoning_effort(Some(stated), "reasoning_effort")?,
+        None => super::reasoning_effort(
+            kwargs.and_then(|k| k.get("reasoning_effort")),
+            "chat_template_kwargs.reasoning_effort",
+        )?,
     };
     if let Some(enable) = kwargs
         .and_then(|k| k.get("enable_thinking"))
