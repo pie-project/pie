@@ -33,9 +33,9 @@ const INTER: u64 = 1152;
 /// The release's MXFP8 layers; NVFP4 before them.
 const MX_FROM: u64 = 20;
 
-type Named = (String, Vec<u64>, Leaf);
+pub(crate) type Named = (String, Vec<u64>, Leaf);
 
-fn release() -> Vec<Named> {
+pub(crate) fn release() -> Vec<Named> {
     let mut out: Vec<Named> = Vec::new();
     let mut push = |name: String, shape: Vec<u64>, leaf: Leaf| {
         out.push((format!("model.llm.{name}"), shape, leaf))
@@ -157,7 +157,7 @@ fn bytes_of(leaf: Leaf) -> u64 {
     }
 }
 
-fn synthetic(dir: &Path, tensors: &[Named]) -> ztensor::Source {
+pub(crate) fn synthetic(dir: &Path, tensors: &[Named]) -> ztensor::Source {
     let path = dir.join("synthetic.bin");
     let mut catalog = Catalog::new();
     let mut offset = 0u64;
@@ -298,7 +298,7 @@ fn the_inkling_2_import_reads_the_release() {
 
 /// mlx-community's Inkling-2-Mini-4bit: mlx_lm's renaming of the release,
 /// its quantized linears as MLX affine words, scales and biases.
-fn mlx_release() -> Vec<Named> {
+pub(crate) fn mlx_release() -> Vec<Named> {
     let mut out: Vec<Named> = Vec::new();
     let t = |leaf: &str| format!("model.language_model.{leaf}");
     let full = |l: u64| (l + 1).is_multiple_of(6);

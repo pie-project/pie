@@ -26,11 +26,12 @@ mod state;
 mod tokenizers;
 mod values;
 
+pub use formats::Shared;
 pub use manifest::{Manifest, Model, Published, Template, Tokenizer, dtype_of, precision_of};
 pub use media::{Image, Markers, Media, Resize};
 pub use package::{Package, is_entry};
 pub use paths::{AliasOf, aliases, renamed};
-pub use program::{Knobs, Program, same_lanes};
+pub use program::{Fit, Holding, Knobs, Program, Shelf, same_lanes};
 pub use run::{Deploy, ImageSpec};
 pub use schema::{
     AxisRegistry, InstantiatedPackage, Rejection, Schema, SchemaField, SchemaType, SchemaVal,

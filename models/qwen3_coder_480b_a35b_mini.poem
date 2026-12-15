@@ -1,7 +1,7 @@
 # Qwen3-Coder-480B-A35B as a miniature: its first four layers and sixteen
 # of its experts, at the release's widths.
 
-load("./lib/qwen3_moe.poem", "qwen3_moe")
+load("./lib/qwen3_moe.poem", "CHAT_CODER", "qwen3_moe")
 
 QWEN3_CODER_480B_A35B_MINI = struct(
     layers = 4,
@@ -15,6 +15,7 @@ QWEN3_CODER_480B_A35B_MINI = struct(
     inter = 2560,
     theta = 10000000.0,
     eps = 1e-6,
+    chat = CHAT_CODER,
 )
 
 MODEL = qwen3_moe(QWEN3_CODER_480B_A35B_MINI)

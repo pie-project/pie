@@ -1,0 +1,36 @@
+# InfiX-V1 (InfiX-ai/InfiX-V1-base): 42 layers, every fourth and the last two
+# full attention, the rest sliding; one dense layer, then 288 routed
+# experts, thirteen a token, beside a shared one.
+
+load("./lib/infix.poem", "infix")
+
+INFIX_V1 = struct(
+    vocab = 129280,
+    hidden = 4096,
+    layers = 42,
+    q_heads = 64,
+    kv_heads = 4,
+    head_dim = 128,
+    swa_q_heads = 80,
+    swa_kv_heads = 8,
+    swa_qk_dim = 192,
+    swa_v_dim = 128,
+    swa_padded = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    swa_theta = 50000.0,
+    window = 512,
+    full_layers = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 41],
+    dense_layers = 1,
+    dense_inter = 15488,
+    experts = 288,
+    top_k = 13,
+    moe_inter = 1408,
+    shared_inter = 1408,
+    scaling = 2.0,
+    limit_from_layer = 39,
+    swiglu_limit = 16.0,
+    eps = 1e-5,
+)
+
+MODEL = infix(INFIX_V1)

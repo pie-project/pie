@@ -1147,8 +1147,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 /// Looked up the home's own cache first, then the covers committed for the
 /// engines' devices (`::engine::Engine::committed_covers`, the same entries
 /// under the same key), then measured; where every engine skips measuring
-/// (`skipped`, `[engine] measure = false`), the estimate in place of the
-/// warm runs ([`cover_estimate`]), said by name and kept nowhere.
+/// (`skipped`, `[engine] measure = false`), or the model states no driver to
+/// launch, the estimate in place of the warm runs ([`cover_estimate`]), said by name and kept nowhere.
 async fn host_cover(
     model: &str,
     context: usize,
@@ -1165,23 +1165,21 @@ async fn host_cover(
             false,
         ));
     }
-    // The key a stored cover is read under. Under `measure = false` a
-    // sampler that is not installed names no key (the tab's has none), and
-    // nothing is resolved further, launched or measured.
-    let keyed = match cache {
-        None => None,
-        Some(cache) => {
-            let reference = program::ProgramRef::parse("compat-openai")?;
-            match program::resolve(None, &reference).await {
-                Ok(built) => Some((cache, cover_key(cache, &built.hash, context))),
-                Err(why) if skipped => {
-                    tracing::info!(%why, "the host cover's sampler names no key: none is read");
-                    None
-                }
-                Err(why) => return Err(why),
-            }
+    // What the warm runs launch: the API routes' program. Under
+    // `measure = false` one that is not installed (the tab's has none) names
+    // no key; a model that states no driver has none to launch either way.
+    let reference = program::ProgramRef::parse("compat-openai")?;
+    let sampler = match program::resolve(None, &reference).await {
+        Ok(built) => Some(built),
+        Err(why) if skipped || crate::inferlet::driver::undriven().is_some() => {
+            tracing::info!(%why, "the host cover's sampler names no key: none is read");
+            None
         }
+        Err(why) => return Err(why),
     };
+    let keyed = cache
+        .zip(sampler.as_ref())
+        .map(|(cache, built)| (cache, cover_key(cache, &built.hash, context)));
     let stored = keyed
         .as_ref()
         .and_then(|(cache, (key, path))| stored_cover(cache, key, path));
@@ -1189,7 +1187,24 @@ async fn host_cover(
         CoverChoice::Stored(cover) => Ok((cover, false)),
         CoverChoice::Estimate(why) => Ok((cover_estimate(why), false)),
         CoverChoice::Measure => {
-            let (cover, frame_us, turnaround_us) = measure_host_cover(model, context).await?;
+            let Some(sampler) = &sampler else {
+                return Ok((
+                    cover_estimate("the model states no driver, so no program runs a warm decode"),
+                    false,
+                ));
+            };
+            let (cover, frame_us, turnaround_us) =
+                match measure_host_cover(model, sampler, context).await {
+                    Ok(measured) => measured,
+                    Err(why) if why.is::<Declined>() => {
+                        tracing::warn!("{why}");
+                        return Ok((
+                            cover_estimate("the API routes' program declined the warm run"),
+                            false,
+                        ));
+                    }
+                    Err(why) => return Err(why),
+                };
             if let Some((cache, (key, path))) = &keyed {
                 let held = serde_json::json!({
                     "key": key,
@@ -1353,25 +1368,74 @@ fn cover_estimate(why: &str) -> usize {
     cover
 }
 
-async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, f64)> {
+/// The warm run's request, answered with a refusal (a 4xx) by the program
+/// serving the API routes: it serves no raw prompt, which is no fault of the
+/// engine's.
+#[derive(Debug)]
+struct Declined(String);
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the warm run was declined: {}", self.0)
+    }
+}
+
+impl std::error::Error for Declined {}
+
+/// Why a warm run failed, of the error its program ended with.
+fn warm_failure(why: String) -> anyhow::Error {
+    let declined = serde_json::from_str::<serde_json::Value>(&why)
+        .ok()
+        .and_then(|answer| answer.get("status")?.as_u64())
+        .is_some_and(|status| (400..500).contains(&status));
+    match declined {
+        true => Declined(why).into(),
+        false => anyhow::anyhow!("the warm run failed: {why}"),
+    }
+}
+
+async fn measure_host_cover(
+    model: &str,
+    sampler: &program::Program,
+    context: usize,
+) -> Result<(usize, f64, f64)> {
     let depth = crate::scheduler::configured_dispatch_depth();
     crate::scheduler::set_dispatch_depth(1);
-    let reference = program::ProgramRef::parse("compat-openai")?;
-    let built = program::resolve(None, &reference).await?;
-    program::load(&built).await?;
+    let measured = warm_runs(model, sampler, context).await;
+    crate::scheduler::set_dispatch_depth(depth);
+    let (cover, frame_us, turnaround_us) = measured?;
+    tracing::info!(
+        cover,
+        frame_us,
+        turnaround_us,
+        frames_in_flight = depth,
+        "the host cover, measured at load: a guest turnaround over one frame's device time"
+    );
+    Ok((cover, frame_us, turnaround_us))
+}
+
+/// [`measure_host_cover`]'s runs, at the dispatch depth it set.
+async fn warm_runs(
+    model: &str,
+    sampler: &program::Program,
+    context: usize,
+) -> Result<(usize, f64, f64)> {
+    program::load(sampler).await?;
     let frame = crate::scheduler::configured_frame_size().max(1);
     let mut tokens = frame;
     let mut last: Option<usize> = None;
     let mut most = 0usize;
     // the previous round's growth: fires, device us, turnarounds, turnaround us
     let mut prev: Option<(u64, u64, u64, u64)> = None;
-    let measured = loop {
+    loop {
         let before = crate::scheduler::get_stats().await;
         let input = serde_json::json!({
-            "path": "/v1/chat/completions",
+            // A raw prompt of token ids: no chat template, no tokenizer.
+            "path": "/v1/completions",
             "body": {
                 "model": model,
-                "messages": [{"role": "user", "content": "Write a short story about a robot."}],
+                "prompt": [1, 2, 3, 4, 5, 6, 7, 8],
+                "ignore_eos": true,
                 "max_tokens": tokens,
                 "temperature": 0.8,
                 "top_p": 0.9,
@@ -1382,7 +1446,7 @@ async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, 
         let (tx, rx) = tokio::sync::oneshot::channel();
         process::spawn(
             "pie".to_string(),
-            built.clone(),
+            sampler.clone(),
             input,
             std::sync::Arc::new(Default::default()),
             None,
@@ -1394,7 +1458,7 @@ async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, 
         )?;
         match rx.await {
             Ok(Ok(_)) => {}
-            Ok(Err(why)) => anyhow::bail!("the warm run failed: {why}"),
+            Ok(Err(why)) => return Err(warm_failure(why.to_string())),
             Err(_) => anyhow::bail!("the warm run ended unanswered"),
         }
         let after = crate::scheduler::get_stats().await;
@@ -1447,7 +1511,7 @@ async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, 
             );
             most = most.max(cover);
             if last == Some(cover) || past_context {
-                break (most, frame_us, turnaround_us);
+                break Ok((most, frame_us, turnaround_us));
             }
             last = Some(cover);
         } else if past_context {
@@ -1455,17 +1519,7 @@ async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, 
         }
         prev = Some(grown);
         tokens = next;
-    };
-    crate::scheduler::set_dispatch_depth(depth);
-    let (cover, frame_us, turnaround_us) = measured;
-    tracing::info!(
-        cover,
-        frame_us,
-        turnaround_us,
-        frames_in_flight = depth,
-        "the host cover, measured at load: a guest turnaround over one frame's device time"
-    );
-    Ok((cover, frame_us, turnaround_us))
+    }
 }
 
 /// What each built-in's name runs for the system (the operator's install of
@@ -1958,5 +2012,24 @@ mod sandbox_refusal_tests {
             super::sandbox_refusal(&other),
             "failed to parse: magic header not detected"
         );
+    }
+}
+
+#[cfg(test)]
+mod warm_run_tests {
+    use super::{Declined, warm_failure};
+
+    #[test]
+    fn a_declined_warm_run_is_no_failure_of_the_engine() {
+        let declined = r#"{"status":400,"body":{"error":{"message":"no such route"}}}"#;
+        assert!(warm_failure(declined.to_string()).is::<Declined>());
+        for failed in [
+            r#"{"status":500,"body":{}}"#,
+            "Call error: error while executing at wasm backtrace",
+        ] {
+            let why = warm_failure(failed.to_string());
+            assert!(!why.is::<Declined>(), "{why}");
+            assert!(why.to_string().starts_with("the warm run failed"), "{why}");
+        }
     }
 }

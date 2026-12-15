@@ -3,7 +3,7 @@
 //! runtime's count lags: the device-folding fires of one set are pipelined
 //! (the next submitted before the previous settles), each stating the
 //! `folded` the runtime held at submit, before the device fold it carries
-//! landed. qwen35-tiny (recurrent layers); the fold count rides a device-geometry program's `fold` port.
+//! landed. qwen35_tiny (recurrent layers); the fold count rides a device-geometry program's `fold` port.
 //! Skipped without a PJRT plugin.
 
 use engine::Engine;

@@ -191,10 +191,39 @@ pub struct Tokenizer {
     pipeline: Pipeline,
 
     special_token_ids: Vec<u32>,
-    added_token_matcher: Option<AhoCorasick>,
+    added_token_matcher: Option<AddedMatcher>,
+    /// The added tokens matched in a segment's normalized text
+    /// ([`Tokenizer::match_after_normalizer`]).
+    normalized_token_matcher: Option<AddedMatcher>,
     added_tokens: Vec<AddedToken>,
 
     grammar: OnceLock<GrammarVocabulary>,
+}
+
+/// Some of the added tokens, the leftmost longest of them matched first.
+struct AddedMatcher {
+    automaton: AhoCorasick,
+    /// Each pattern's index into `Tokenizer::added_tokens`.
+    tokens: Vec<usize>,
+}
+
+impl AddedMatcher {
+    /// The matcher of the `added` tokens `takes` takes, `None` where it
+    /// takes none.
+    fn of(
+        added: &[AddedToken],
+        takes: impl Fn(&AddedToken) -> bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let tokens: Vec<usize> = (0..added.len()).filter(|&i| takes(&added[i])).collect();
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let automaton = AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(tokens.iter().map(|&i| added[i].content.as_str()))
+            .context("building added-token matcher")?;
+        Ok(Some(AddedMatcher { automaton, tokens }))
+    }
 }
 
 struct GrammarVocabulary {
@@ -232,26 +261,35 @@ impl Tokenizer {
             .collect();
         special_token_ids.sort_unstable();
 
-        let added_token_matcher = if !added_tokens.is_empty() {
-            let patterns: Vec<&str> = added_tokens.iter().map(|t| t.content.as_str()).collect();
-            Some(
-                AhoCorasick::builder()
-                    .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-                    .build(&patterns)
-                    .context("building added-token matcher")?,
-            )
-        } else {
-            None
-        };
+        let added_token_matcher = AddedMatcher::of(&added_tokens, |_| true)?;
 
         Ok(Tokenizer {
             bpe,
             pipeline,
             special_token_ids,
             added_token_matcher,
+            normalized_token_matcher: None,
             added_tokens,
             grammar: OnceLock::new(),
         })
+    }
+
+    /// Match the added tokens `ids` in what the normalizer makes of each
+    /// segment the others leave, not in the text as given: a run of spaces
+    /// and literal markers is then one run of markers to them.
+    pub(crate) fn match_after_normalizer(mut self, ids: &[u32]) -> anyhow::Result<Self> {
+        let after = |token: &AddedToken| ids.contains(&token.id);
+        self.added_token_matcher = AddedMatcher::of(&self.added_tokens, |t| !after(t))?;
+        self.normalized_token_matcher = AddedMatcher::of(&self.added_tokens, after)?;
+        Ok(self)
+    }
+
+    /// The added tokens [`Tokenizer::match_after_normalizer`] took.
+    pub(crate) fn matched_after_normalizer(&self) -> Vec<u32> {
+        (self.normalized_token_matcher.iter())
+            .flat_map(|matcher| &matcher.tokens)
+            .map(|&i| self.added_tokens[i].id)
+            .collect()
     }
 
     pub fn from_vocab(vocab: &[String]) -> Self {
@@ -299,21 +337,37 @@ impl Tokenizer {
         if text.is_empty() {
             return;
         }
-        let Some(matcher) = &self.added_token_matcher else {
-            self.encode_text(text, true, ids);
+        self.encode_around(
+            self.added_token_matcher.as_ref(),
+            text,
+            ids,
+            |segment, starts, ids| self.encode_text(segment, starts, ids),
+        );
+    }
+
+    /// `text`'s added tokens as `matcher` finds them, and `rest_of` each
+    /// segment between them (and whether it starts `text`).
+    fn encode_around(
+        &self,
+        matcher: Option<&AddedMatcher>,
+        text: &str,
+        ids: &mut Vec<u32>,
+        rest_of: impl Fn(&str, bool, &mut Vec<u32>),
+    ) {
+        let Some(matcher) = matcher else {
+            rest_of(text, true, ids);
             return;
         };
-
         let mut last_end = 0;
-        for matched in matcher.find_iter(text) {
-            let token = &self.added_tokens[matched.pattern().as_usize()];
+        for matched in matcher.automaton.find_iter(text) {
+            let token = &self.added_tokens[matcher.tokens[matched.pattern().as_usize()]];
             let mut segment_end = matched.start().max(last_end);
             if token.lstrip {
                 let segment = &text[last_end..segment_end];
                 segment_end = last_end + segment.trim_end_matches(char::is_whitespace).len();
             }
             if segment_end > last_end {
-                self.encode_text(&text[last_end..segment_end], last_end == 0, ids);
+                rest_of(&text[last_end..segment_end], last_end == 0, ids);
             }
             ids.push(token.id);
             last_end = last_end.max(matched.end());
@@ -323,7 +377,7 @@ impl Tokenizer {
             }
         }
         if last_end < text.len() {
-            self.encode_text(&text[last_end..], last_end == 0, ids);
+            rest_of(&text[last_end..], last_end == 0, ids);
         }
     }
 
@@ -455,7 +509,12 @@ impl Tokenizer {
                     prefixed.push_str(&text);
                     self.encode_piece(&prefixed, ids);
                 } else {
-                    self.encode_piece(&text, ids);
+                    self.encode_around(
+                        self.normalized_token_matcher.as_ref(),
+                        &text,
+                        ids,
+                        |segment, _, ids| self.encode_piece(segment, ids),
+                    );
                 }
             }
             Pipeline::Unigram {

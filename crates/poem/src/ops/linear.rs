@@ -421,13 +421,16 @@ pub mod select {
     }
 }
 
-/// Strict 2-form Einstein contraction (`ops.einsum(spec, a, b)`):
+/// Strict 3-form Einstein contraction (`ops.einsum(spec, a, b)`):
 ///
 /// 1. Dense projection (`B = ∅`): `a[M, K]`, `b[N, K]`, spec `"mk,nk->mn"` ->
 ///    lowers strictly to [`Linear::Matmul`].
 /// 2. Batched head projection (`B != ∅`): `a[M, B, K]`, `b[B, N, K]` (`"mbk,bnk->mbn"`,
 ///    `w_transposed = true`) or `b[B, K, N]` (`"mbk,bkn->mbn"`, `w_transposed = false`) ->
 ///    lowers strictly to [`Linear::BatchedMatmul`] (sharded via `Rule::Heads`).
+/// 3. Head mix (`H` contracted, `D` kept): `a[M, H, D]`, `b[N, H]` (`"mhd,nh->mnd"`)
+///    or `b[H, N]` (`"mhd,hn->mnd"`) -> lowers strictly to [`Linear::MixHeads`],
+///    accumulated in f32, held whole by every rank.
 ///
 /// Any other contraction pattern panics/rejects immediately at trace time.
 #[must_use]
@@ -586,7 +589,61 @@ pub fn try_einsum(spec: &str, a: &Value, b: &Weight) -> Result<Value, String> {
         return Ok(y);
     }
 
+    // Form 3: Head mix: `"mhd,nh->mnd"` or `"mhd,hn->mnd"` (`a: [M, H, D]`).
+    if sa.len() == 3 && sb.len() == 2 && sr.len() == 3 {
+        let (h_ax, d_ax) = (sa[1], sa[2]);
+        let n_ax = sr[1];
+        let w_transposed = if sb == [n_ax, h_ax] {
+            true
+        } else if sb == [h_ax, n_ax] {
+            false
+        } else {
+            return Err(format!(
+                "head mix `{spec}` must match `mhd,nh->mnd` or `mhd,hn->mnd`"
+            ));
+        };
+        if sr[2] != d_ax || n_ax == h_ax || n_ax == d_ax || h_ax == d_ax {
+            return Err(format!(
+                "head mix `{spec}` must match `mhd,nh->mnd` or `mhd,hn->mnd`"
+            ));
+        }
+        let (heads, d) = (a_static[0], a_static[1]);
+        let (b_n, b_heads) = if w_transposed {
+            (b.shape[0], b.shape[1])
+        } else {
+            (b.shape[1], b.shape[0])
+        };
+        if heads != b_heads {
+            return Err(format!(
+                "head axis `{}` mismatch: operand 0 has {heads}, weight has {b_heads}",
+                h_ax as char
+            ));
+        }
+        unquantized(b, "a head mix");
+        let heads_u32 = u32::try_from(heads).map_err(|_| "heads overflow u32".to_string())?;
+        let n_u32 = u32::try_from(b_n).map_err(|_| "n overflows u32".to_string())?;
+        let d_u32 = u32::try_from(d).map_err(|_| "d overflows u32".to_string())?;
+        let r = a.rec();
+        let y = r.fresh(poem_ir::Ty::Tensor {
+            shape: vec![a.rows(), Dim::Const(b_n), Dim::Const(d)],
+            dtype: a.dtype(),
+        });
+        r.push(
+            Linear::MixHeads {
+                act: a.id(),
+                w: r.weight(b),
+                heads: heads_u32,
+                n: n_u32,
+                d: d_u32,
+                w_transposed,
+                y: y.id(),
+            },
+            &[a],
+        );
+        return Ok(y);
+    }
+
     Err(format!(
-        "unsupported contraction pattern `{spec}`: only 2-form dense (`mk,nk->mn`) or batched (`mbk,bnk->mbn` / `mbk,bkn->mbn`) are accepted"
+        "unsupported contraction pattern `{spec}`: only dense (`mk,nk->mn`), batched (`mbk,bnk->mbn` / `mbk,bkn->mbn`) or head-mix (`mhd,nh->mnd` / `mhd,hn->mnd`) forms are accepted"
     ))
 }

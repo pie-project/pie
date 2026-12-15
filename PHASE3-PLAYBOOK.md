@@ -9,7 +9,7 @@ file is deleted. The pilot is qwen35 (W6, W8). Every rule below was learned ther
 This document is meant to be handed to one agent per family. The agent needs this file,
 `REDESIGN-PLAN.md` (decision log), and the qwen35 sources as a worked example:
 
-- family: `models/lib/qwen35.poem` (moves to `models/qwen35.poem` when the old file goes)
+- family: `models/lib/qwen35.poem` (family code stays under `models/lib/`)
 - entries: `models/qwen35_d0p8b.poem`, `models/qwen35_d9b.poem`, `models/qwen36_35b_a3b_mini.poem`
 - gate harness: `crates/poem-compiler/tests/poem_compiler/equivalence/mod.rs`
 - gate tests: `crates/poem-compiler/tests/poem_compiler/a_program_*.rs`,
@@ -182,9 +182,10 @@ reads over the checkpoint.
 
 ## 9. Serving switch (after the family is green)
 
-Old slugs (`qwen35-d0.8b-vision-mtp-bf16-kv-bf16`) must keep resolving, now to (entry, knobs).
-The runtime and catalog wiring for that is W8 scope; check its status before planning it per
-family. Until it lands, a family is "converted, not served". It is not done for the
+Old slugs (`qwen35-d0.8b-vision-mtp-bf16-kv-bf16`) go with the old package: an entry is served
+by its stem (`qwen35_d0p8b`), its parts, drafter and dtypes by knobs, and an artifact the old
+package stamped is refused, naming the entry to import it again with. Until the old package
+is deleted, a family is "converted, not served". It is not done for the
 integration PR until the serving switch has landed for it.
 
 ## 10. Pitfalls (all real, all from qwen35)

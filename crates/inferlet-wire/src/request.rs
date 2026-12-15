@@ -33,6 +33,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// For a [`Role::Tool`] message: the name of the tool that answered.
     pub tool_name: Option<String>,
+    /// For a [`Role::Tool`] message: the id of the call it answers, as the
+    /// client sent it. None where it sent none, or the API has none (Gemini).
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -44,6 +47,7 @@ impl Message {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
+            tool_call_id: None,
         }
     }
 }
@@ -125,11 +129,10 @@ impl StructuralTag {
 
 /// How hard a thinking request asks the model to think; a template that
 /// states an instruction for it writes that into the system turn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
-    /// The template's default.
-    #[default]
     Xhigh,
+    High,
     Medium,
     Low,
 }
@@ -174,7 +177,8 @@ pub struct ChatRequest {
     pub stop_token_ids: Vec<u32>,
     pub include_stop_str_in_output: bool,
     pub thinking: Thinking,
-    pub effort: Effort,
+    /// None where the request states none: the model's own default.
+    pub effort: Option<Effort>,
     pub stream: bool,
     pub return_token_ids: bool,
     /// Which of a request's choices this is, 0 for the first: it keeps the
@@ -246,7 +250,7 @@ impl ChatRequest {
             stop_token_ids: Vec::new(),
             include_stop_str_in_output: false,
             thinking: Thinking::ModelDefault,
-            effort: Effort::Xhigh,
+            effort: None,
             stream: false,
             return_token_ids: false,
             choice: 0,

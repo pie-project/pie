@@ -1518,7 +1518,7 @@ impl Tree {
     }
 
     /// This tree with `files` written over it, each named by its path under a
-    /// models directory: `qwen35.poem`, `mimo2/model.poem` or `lib/nn.poem`.
+    /// models directory: `glm5.poem`, `mimo2/model.poem` or `lib/nn.poem`.
     pub fn overlay(
         mut self,
         files: impl IntoIterator<Item = (String, String)>,
@@ -2118,7 +2118,6 @@ mod lb1_tests {
             ("qwen3", "qwen3-sim-bf16-kv-bf16"),
             ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
             ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
-            ("qwen35", "qwen35-122b-a10b-mini-bf16-kv-bf16"),
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
@@ -2286,8 +2285,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            114,
-            "expected 114 single-file model packages in models/"
+            113,
+            "expected 113 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

@@ -174,19 +174,15 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
     use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
     fn recorded_reads(trunk: &str, head: &str, weights: Dtype, parts: &[&str]) -> Vec<String> {
-        let package =
-            poem_compiler::catalog::package_of("qwen38-27b").expect("qwen38-27b package exists");
-        let deploy = poem::star::Deploy {
-            weights: vec![weights.into()],
-            kv: Dtype::Bf16,
-            tp: 1,
-            ep: 1,
-            parts: parts.iter().map(|part| (*part).into()).collect(),
-            drafter: Some("dflash2".into()),
-            yarn: None,
-            tap: None,
-            layers: None,
-            experts: None,
+        let program = crate::equivalence::program("qwen38_27b.poem");
+        let mut parts: std::collections::BTreeSet<String> =
+            parts.iter().map(|part| (*part).into()).collect();
+        parts.insert("dflash2".into());
+        let knobs = poem::star::Knobs {
+            compute: Some(Dtype::Bf16),
+            weights: Some(weights),
+            parts: Some(parts),
+            ..poem::star::Knobs::default()
         };
         let dir = std::env::temp_dir().join(format!(
             "pie_qwen38_dflash2_norm_{}_{:?}",
@@ -332,9 +328,8 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
             }
             let store = Store::index(&path, "safetensors").unwrap();
             let src = ztensor::Source::from_parts(vec![store], catalog).unwrap();
-            let (res, log) = poem::import::recording(|| {
-                package.import("qwen38-27b", &deploy, &src, Platform::Cuda)
-            });
+            let (res, log) =
+                poem::import::recording(|| program.import(&src, Platform::Cuda, &knobs));
             match res {
                 Ok(_) => break log,
                 Err(poem::import::Error::Missing(missing)) => {

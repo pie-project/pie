@@ -1,5 +1,5 @@
 //! Records what compat's prompt (its prompt.rs, compiled as it is) built
-//! over the host's ChatML for each variant qwen35.poem states.
+//! over the host's ChatML for each variant lib/qwen35.poem states.
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ mod request {
 #[allow(dead_code)]
 mod prompt;
 
-/// qwen35.poem's four ChatML templates, and the driver_args that name each.
+/// lib/qwen35.poem's four ChatML templates, and the driver_args that name each.
 fn variants() -> Vec<(&'static str, chat_template::chatml::ChatML, Value)> {
     let stop = vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()];
     let chatml = |preserve: bool, effort: bool, xml: bool, suffix: &str| chat_template::chatml::ChatML {
@@ -25,9 +25,9 @@ fn variants() -> Vec<(&'static str, chat_template::chatml::ChatML, Value)> {
     };
     vec![
         ("chatml", chatml(false, false, true, "<think>\n"), json!({})),
-        ("interleaved", chatml(true, false, false, "<think>\n"), json!({"preserve_thinking": true, "xml_tools": false})),
+        ("interleaved", chatml(true, false, false, "<think>\n"), json!({"preserve_thinking": true, "tools": "json"})),
         ("qwen38", chatml(true, true, true, "<think>\n"), json!({"preserve_thinking": true, "reasoning_effort": true})),
-        ("next", chatml(false, false, false, ""), json!({"xml_tools": false, "think_cue": false})),
+        ("next", chatml(false, false, false, ""), json!({"tools": "json", "think_cue": false})),
     ]
 }
 

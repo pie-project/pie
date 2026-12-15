@@ -30,7 +30,7 @@ use inferlet_wire::{
 
 use crate::demux::{Demux, Event, Text};
 use crate::relay::Relay;
-use crate::template::{Specials, Template, Variant, tool_call_grammar};
+use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar};
 
 /// How a fire refused because the host stopped the process reads: this,
 /// then the reason. The runtime's `policy::STOPPED`.
@@ -63,9 +63,9 @@ async fn main(input: String) -> Result<String, String> {
     };
     let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
     // The deployment's variant of the template: its config, never the model.
-    let variant = Variant::of_args(&envelope.driver_args)
+    let template = Variant::of_args(&envelope.driver_args)
+        .and_then(|variant| Template::new(inferlet::model::encode, Specials::of_model()?, variant))
         .map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    let template = Template::new(inferlet::model::encode, Specials::of_model()?, variant);
     let continued = continues.map(|c| c.tokens).unwrap_or_default();
 
     let outcomes = join_all((0..n).map(|index| {
@@ -365,8 +365,8 @@ async fn generate(
     // Ahead of the stream's first frame: a grammar that cannot be built is
     // the request's mistake, a 400 in its protocol's shape.
     let stops = t.specials.stops();
-    let mut matcher =
-        guide(&req, stops, t.variant.xml_tools).map_err(|e| emit_error(protocol.invalid(e)))?;
+    let mut matcher = guide(&req, stops, t.variant.tools.xml_calls())
+        .map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
@@ -380,33 +380,39 @@ async fn generate(
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
-    let thinking = prompt::thinks(&req);
     // A grammar that holds from the first token (a forced call, a JSON
     // response_format) under a cue that opened a thinking block: the model
     // reasons first, and the answer is held to the grammar once the block
-    // closes (as vLLM holds a guided answer past the reasoning). A
+    // closes (as vLLM holds a guided answer past the reasoning). A raw
+    // prompt has no cue, so its grammar holds from the first token. A
     // structural tag waits for its own triggers.
     let whole = req.forces_tool_call()
         || matches!(
             req.response_format,
             ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
         );
-    if whole && t.cue_opens(thinking) {
+    if whole
+        && prompt.thinking
+        && let Some((_, close)) = t.think
+    {
         matcher = matcher.map(|then| Guide::Held {
-            close: t.specials.think_close,
+            close,
             then: Box::new(then),
         });
     }
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
-        (t.specials.think_open, t.specials.think_close),
-        t.cue_opens(thinking),
+        t.think,
+        prompt.thinking,
         host.short_id.clone(),
         req.choice,
         callable,
-        t.variant.xml_tools,
+        t.variant.tools.xml_calls(),
     );
+    if t.variant.tools == ToolSyntax::Coder {
+        demux.python(&req.callable_tools());
+    }
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }

@@ -135,7 +135,7 @@ fn load(
     .expect("the micro shell loads")
 }
 
-/// A Qwen3.5 shell (`qwen35-tiny`: gated-delta layers and attention, no
+/// A Qwen3.5 shell (`qwen35_tiny`: gated-delta layers and attention, no
 /// PLE) over its own synthetic checkpoint.
 fn ready_gdn() -> Option<Shell> {
     if !backend_metal::device::present() {

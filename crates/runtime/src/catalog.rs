@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
-use poem::star::Package;
+use poem::star::{Package, Shelf, Source};
 pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
+pub use poem_compiler::identify::Unidentified;
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/packages.rs"));
@@ -255,14 +256,7 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
     let path = if spec.contains('/') || spec.ends_with(".poem") {
         PathBuf::from(spec)
     } else {
-        let exe = std::env::current_exe()
-            .map_err(|e| Refused(format!("`{spec}`: where this executable is: {e}")))?;
-        let dir = exe.parent().unwrap_or(Path::new("."));
-        let file = format!("{spec}.poem");
-        let candidates = [
-            dir.join("../share/pie/models").join(&file),
-            dir.join("../../models").join(&file),
-        ];
+        let candidates = beside_this(spec)?;
         match candidates.iter().find(|p| p.is_file()) {
             Some(path) => path.clone(),
             // A host with no models beside it (a browser's) opens the
@@ -286,18 +280,112 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
 }
 
+/// Where the entry `stem` is looked for beside this executable.
+fn beside_this(stem: &str) -> Result<[PathBuf; 2], Refused> {
+    let exe = std::env::current_exe()
+        .map_err(|e| Refused(format!("`{stem}`: where this executable is: {e}")))?;
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    let file = format!("{stem}.poem");
+    Ok([
+        dir.join("../share/pie/models").join(&file),
+        dir.join("../../models").join(&file),
+    ])
+}
+
+/// The entries this build embeds, each by its stem.
+pub fn entries() -> &'static [&'static str] {
+    static ENTRIES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        embedded::PACKAGES
+            .iter()
+            .filter(|(_, files)| matches!(files, [(_, text)] if poem::star::is_entry(text)))
+            .map(|(name, _)| *name)
+            .collect()
+    });
+    &ENTRIES
+}
+
+/// The embedded entry that replaced the older package's deployment `older`
+/// (`qwen35-d0.8b-u4g64-kv-bf16`), where its size is one: an entry spells an
+/// older model id with `_` for `-` and `p` for `.`.
+pub fn entry_replacing(older: &str) -> Option<&'static str> {
+    let spelled = older.replace('-', "_").replace('.', "p");
+    entries()
+        .iter()
+        .copied()
+        .filter(|stem| {
+            spelled
+                .strip_prefix(stem)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        })
+        .max_by_key(|stem| stem.len())
+}
+
+/// The entry that reads the checkpoint at `checkpoint` (a directory or a
+/// GGUF, `source` opened and `metadata` described), serving it as stored, of
+/// those this build embeds: told by its tensors' names and shapes, and, among
+/// entries those do not tell apart, by whether each one's statement of its
+/// tokenizer reads the release's.
+pub fn identify_entry(
+    checkpoint: &Path,
+    source: &ztensor::Source,
+    metadata: &checkpoint::file::Metadata,
+    platform: poem::Platform,
+) -> Result<Deployment, Unidentified> {
+    // Each entry as `open_spec` opens it: the file beside this executable,
+    // else the one embedded.
+    let mut shelves: BTreeMap<Option<PathBuf>, Shelf> = BTreeMap::new();
+    let programs = entries().iter().map(|stem| {
+        let beside = beside_this(stem)
+            .ok()
+            .and_then(|paths| paths.into_iter().find(|path| path.is_file()))
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let program = shelves
+            .entry(beside.clone())
+            .or_insert_with(|| {
+                Shelf::over(match &beside {
+                    Some(dir) => Source::dir(dir),
+                    None => embedded_source(entries()),
+                })
+            })
+            .open(&format!("{stem}.poem"))
+            .unwrap_or_else(|why| panic!("this build's entry `{stem}` does not open: {why:#}"));
+        (*stem, program)
+    });
+    let found = poem_compiler::identify::identify_entry(
+        programs,
+        source,
+        metadata,
+        |program| crate::model::tokenizers::refuses(program, checkpoint),
+        platform,
+    )?;
+    for (part, whole) in &found.within {
+        tracing::debug!(
+            "`{part}` reads {checkpoint:?} too, and only a piece of what `{whole}` reads: left out"
+        );
+    }
+    Ok(found.served)
+}
+
+/// The entries `stems` this build embeds, over the libraries it embeds.
+fn embedded_source(stems: &[&str]) -> Source {
+    let entries = embedded::PACKAGES
+        .iter()
+        .filter(|(name, files)| stems.contains(name) && files.len() == 1)
+        .flat_map(|(_, files)| files.iter().copied());
+    let library = embedded::LIBRARY
+        .iter()
+        .map(|(f, s)| (f.strip_prefix("//").unwrap_or(f), *s));
+    Source::files(entries.chain(library)).expect("the files a build embeds are named apart")
+}
+
 /// The entry `stem` this build embeds (`models/<stem>.poem`), opened over
 /// the libraries it embeds; none where it embeds no entry so named.
 fn embedded_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
-    let (_, files) = embedded::PACKAGES
+    embedded::PACKAGES
         .iter()
         .find(|(name, files)| *name == stem && files.len() == 1 && files[0].0 == file)?;
-    let library = embedded::LIBRARY
-        .iter()
-        .map(|(f, s)| (f.strip_prefix("//").unwrap_or(f), *s));
-    let opened = poem::star::Source::files(files.iter().copied().chain(library))
-        .and_then(|source| poem::star::Program::open(&source, &file))
+    let opened = poem::star::Program::open(&embedded_source(&[stem]), &file)
         .map_err(|e| Refused(format!("`{stem}` (embedded): {e:#}")));
     Some(opened)
 }
@@ -410,8 +498,32 @@ mod tests {
         let tree = embedded_tree();
         assert!(tree.packages.iter().any(|(n, _)| n == "qwen35_tiny"));
         let catalog = embedded();
-        assert!(catalog.package("qwen35").is_some());
+        assert!(catalog.package("qwen4").is_some());
         assert!(catalog.package("qwen35_tiny").is_none());
+    }
+
+    #[test]
+    fn an_older_deployment_is_replaced_by_the_entry_of_its_size() {
+        for (older, entry) in [
+            ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", Some("qwen35_d0p8b")),
+            ("qwen36-35b-a3b-u4g64-kv-bf16", Some("qwen36_35b_a3b")),
+            (
+                "qwen36-35b-a3b-mini-u4g64-kv-bf16",
+                Some("qwen36_35b_a3b_mini"),
+            ),
+            (
+                "qwen36-35b-a3b-mini64-u4g64-kv-bf16",
+                Some("qwen36_35b_a3b_mini64"),
+            ),
+            (
+                "qwen3-next-80b-a3b-bf16-kv-bf16-tp2",
+                Some("qwen3_next_80b_a3b"),
+            ),
+            ("qwen35-d7b-bf16-kv-bf16", None),
+            ("", None),
+        ] {
+            assert_eq!(entry_replacing(older), entry, "{older}");
+        }
     }
 
     #[test]
@@ -419,7 +531,7 @@ mod tests {
         let entry = "MODEL = model(struct(), lambda s, inputs: None)\n";
         let catalog = overlaid([("glm5.poem".to_string(), entry.to_string())]).unwrap();
         assert!(catalog.package("glm5").is_none());
-        assert!(catalog.package("qwen35").is_some());
+        assert!(catalog.package("qwen4").is_some());
     }
 
     #[test]
@@ -428,13 +540,13 @@ mod tests {
         let tree = embedded
             .clone()
             .overlay([
-                ("qwen35.poem".to_string(), "# edited\n".to_string()),
+                ("qwen4.poem".to_string(), "# edited\n".to_string()),
                 ("yours/model.poem".to_string(), "# mine\n".to_string()),
                 ("lib/mine.poem".to_string(), "# shared\n".to_string()),
             ])
             .unwrap();
         let files = |name: &str| &tree.packages.iter().find(|(n, _)| n == name).unwrap().1;
-        assert_eq!(files("qwen35")[0].1, "# edited\n");
+        assert_eq!(files("qwen4")[0].1, "# edited\n");
         assert_eq!(files("yours")[0].0, "model.poem");
         assert!(tree.library.iter().any(|(f, _)| f == "//lib/mine.poem"));
         assert_eq!(tree.packages.len(), embedded.packages.len() + 1);
@@ -447,11 +559,11 @@ mod tests {
         let (_, files) = embedded
             .packages
             .iter()
-            .find(|(n, _)| n == "qwen35")
+            .find(|(n, _)| n == "qwen4")
             .unwrap();
         let edited = format!("# edited\n{}", files[0].1);
-        let catalog = overlaid([("qwen35.poem".to_string(), edited)]).unwrap();
-        assert!(catalog.package("qwen35").is_some());
+        let catalog = overlaid([("qwen4.poem".to_string(), edited)]).unwrap();
+        assert!(catalog.package("qwen4").is_some());
     }
 
     #[test]
@@ -464,8 +576,8 @@ mod tests {
 
     #[test]
     fn an_overlay_refuses_a_package_that_does_not_load() {
-        let broken = overlaid([("qwen35.poem".to_string(), "def (\n".to_string())]);
-        assert!(broken.err().unwrap().0.contains("qwen35"));
+        let broken = overlaid([("qwen4.poem".to_string(), "def (\n".to_string())]);
+        assert!(broken.err().unwrap().0.contains("qwen4"));
     }
 
     #[test]
@@ -475,15 +587,15 @@ mod tests {
         let (_, files) = embedded
             .packages
             .iter()
-            .find(|(n, _)| n == "qwen35")
+            .find(|(n, _)| n == "qwen4")
             .unwrap();
         std::fs::write(
-            tmp.path().join("qwen35.poem"),
+            tmp.path().join("qwen4.poem"),
             format!("# custom\n{}", files[0].1),
         )
         .unwrap();
         let loaded = overlaid(on_disk(tmp.path()).unwrap()).unwrap();
-        assert!(loaded.package("qwen35").is_some());
+        assert!(loaded.package("qwen4").is_some());
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 }

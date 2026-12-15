@@ -1,5 +1,3 @@
-# TRANSITION ONLY: the Qwen 3.5 family sits under `lib/` (the shared helpers' place) while `../qwen35.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/qwen35.poem`.
-#
 # The Qwen 3.5 / 3.6 family as a program: `qwen35(c)` is the model a size's
 # entry binds (`MODEL = qwen35(SIZE)`), `c` its dimensions. Its weights state
 # no dtype: the deployment's precisions hold them. Its kv rows are kept at the
@@ -960,17 +958,17 @@ def checkpoints(b, s, c, variants = []):
 
 # The chatml driver's knobs, each family's chat template's: whether a
 # turn's thinking is kept in the history it replays (`preserve_thinking`),
-# its tool calls are XML (`xml_tools`), a thinking request's system turn
+# the syntax its tools are written in (`tools`), a thinking request's system turn
 # opens with a reasoning-effort instruction (`reasoning_effort`), and the
 # prompt ends inside an open `<think>` (`think_cue`). A config states one
 # as `chat`, else Qwen 3.5's.
-CHAT_QWEN35 = {"preserve_thinking": False, "xml_tools": True, "reasoning_effort": False, "think_cue": True}
+CHAT_QWEN35 = {"preserve_thinking": False, "tools": "xml", "reasoning_effort": False, "think_cue": True}
 # Interleaved thinking: each turn's kept in the history.
-CHAT_INTERLEAVED = {"preserve_thinking": True, "xml_tools": False, "reasoning_effort": False, "think_cue": True}
-CHAT_QWEN38 = {"preserve_thinking": True, "xml_tools": True, "reasoning_effort": True, "think_cue": True}
+CHAT_INTERLEAVED = {"preserve_thinking": True, "tools": "json", "reasoning_effort": False, "think_cue": True}
+CHAT_QWEN38 = {"preserve_thinking": True, "tools": "xml", "reasoning_effort": True, "think_cue": True}
 # Qwen3-Next's Instruct and Thinking releases share one configuration; its
 # Instruct template's cue opens no thinking block.
-CHAT_NEXT = {"preserve_thinking": False, "xml_tools": False, "reasoning_effort": False, "think_cue": False}
+CHAT_NEXT = {"preserve_thinking": False, "tools": "json", "reasoning_effort": False, "think_cue": False}
 
 def qwen35(c, layers = None):
     """The Qwen 3.5 model of dimensions `c`, `layers` deep (`c.layers` if

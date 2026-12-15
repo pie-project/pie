@@ -1,22 +1,17 @@
 //! A program served as a deployment (`Deployment::of_program`): its entry
 //! and a checkpoint, served as the checkpoint stores it; it traces, reads
-//! the checkpoint and names what serves it as the older deployment of its
-//! size at the checkpoint's dtype does.
+//! the checkpoint and names what serves it.
 
 use std::sync::Arc;
 
 use poem::Platform;
 use poem_compiler::catalog::Deployment;
 
-use crate::a_program_serves_what_its_older_deployment_does::QWEN35_TINY;
-use crate::equivalence::{Scratch, contract_difference, models, qwen35_hf};
-
-fn program(entry: &str) -> poem::star::Program {
-    poem::star::Program::open(&poem::star::Source::dir(models()), entry).unwrap()
-}
+use crate::a_program_reads_a_checkpoint_as_it_is_spelled::QWEN35_TINY;
+use crate::equivalence::{Scratch, loads, program, qwen35_hf};
 
 #[test]
-fn a_program_serves_its_checkpoint_as_its_older_deployment_does() {
+fn a_program_serves_its_checkpoint_as_it_is_stored() {
     let dir = Scratch::new("served-tiny");
     let src = qwen35_hf(dir.path(), &QWEN35_TINY);
     let served = Deployment::of_program(
@@ -29,28 +24,14 @@ fn a_program_serves_its_checkpoint_as_its_older_deployment_does() {
         1,
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let older = poem_compiler::catalog::repository()
-        .parse("qwen35-tiny-bf16-kv-bf16")
-        .expect("the tiny package spells a bf16 deployment");
-
-    let (was, is) = (
-        older.recorded(Platform::Cuda).unwrap(),
-        served.recorded(Platform::Cuda).unwrap(),
-    );
-    poem::star::same_lanes(&was, &is).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(poem_ir::canon::difference(&was, &is), None);
-    let (was, is) = (
-        older.contract(&src, Platform::Cuda).unwrap(),
-        served.contract(&src, Platform::Cuda).unwrap(),
-    );
-    assert_eq!(contract_difference(&was, &is), None);
+    loads(&served, &src).unwrap_or_else(|e| panic!("{e}"));
     served
         .try_trace(Platform::Cuda)
         .unwrap_or_else(|e| panic!("{e}"));
 
     // Served as stored: bf16 weights and kv, no part, its own name.
     assert_eq!(served.name, "default");
-    assert_eq!(served.deploy.weights, older.deploy.weights);
+    assert_eq!(served.deploy.weights, [poem::Dtype::Bf16]);
     assert_eq!(served.deploy.kv, poem::Dtype::Bf16);
     assert!(
         served.deploy.parts.is_empty() && served.deploy.drafter.is_none(),
@@ -61,7 +42,6 @@ fn a_program_serves_its_checkpoint_as_its_older_deployment_does() {
     assert_eq!(served.model.id, "qwen35_tiny");
     assert_eq!(served.model.layers, 4);
     // Its vocabulary the logits' width, past the ids its tokenizer spells.
-    assert_eq!(served.model.vocab, older.model.vocab);
     assert_eq!(served.model.vocab, 248_320);
     assert!(
         served.model.template.is_none(),
@@ -110,8 +90,8 @@ fn a_program_whose_checkpoint_holds_a_part_partly_is_refused() {
     );
 }
 
-/// The 0.8B of `c` served as stored, against the older deployment `older`.
-fn served_as(c: &crate::equivalence::Qwen35, older: &str, tag: &str) -> Deployment {
+/// The 0.8B of `c` served as stored.
+fn served_as(c: &crate::equivalence::Qwen35, tag: &str) -> Deployment {
     let dir = Scratch::new(tag);
     let src = qwen35_hf(dir.path(), c);
     let served = Deployment::of_program(
@@ -124,41 +104,22 @@ fn served_as(c: &crate::equivalence::Qwen35, older: &str, tag: &str) -> Deployme
         1,
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let older = poem_compiler::catalog::deployment(older).expect("an older deployment");
-    let (was, is) = (
-        older.recorded(Platform::Cuda).unwrap(),
-        served.recorded(Platform::Cuda).unwrap(),
-    );
-    poem::star::same_lanes(&was, &is).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(poem_ir::canon::difference(&was, &is), None);
-    let (was, is) = (
-        older.contract(&src, Platform::Cuda).unwrap(),
-        served.contract(&src, Platform::Cuda).unwrap(),
-    );
-    assert_eq!(contract_difference(&was, &is), None);
+    loads(&served, &src).unwrap_or_else(|e| panic!("{e}"));
     served
 }
 
 #[test]
 fn a_checkpoint_shipping_a_trained_head_drafts_by_it_and_one_shipping_none_by_itself() {
-    use crate::a_program_serves_what_its_older_deployment_does::QWEN35_D0P8B;
-    // The 0.8B release, its MTP head held: served by default as `-mtp`.
+    use crate::a_program_reads_a_checkpoint_as_it_is_spelled::QWEN35_D0P8B;
+    // The 0.8B release, its MTP head held: served by it by default.
     let release = crate::equivalence::Qwen35 {
         mtp: true,
         ..QWEN35_D0P8B
     };
-    let with_head = served_as(
-        &release,
-        "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
-        "served-head",
-    );
+    let with_head = served_as(&release, "served-head");
     assert_eq!(with_head.deploy.drafter.as_deref(), Some("mtp"));
-    // Without a head: it drafts by itself, as the deployment naming none.
-    let by_itself = served_as(
-        &QWEN35_D0P8B,
-        "qwen35-d0.8b-vision-bf16-kv-bf16",
-        "served-self",
-    );
+    // Without a head: it drafts by itself.
+    let by_itself = served_as(&QWEN35_D0P8B, "served-self");
     assert_eq!(by_itself.deploy.drafter, None);
     let parts = by_itself.program().unwrap().knobs.parts.clone().unwrap();
     assert!(parts.contains("self"), "{parts:?}");
@@ -217,8 +178,8 @@ fn a_program_imported_to_a_target_lays_its_groups_out_as_its_model_says() {
     // Its projections and its table at the target, as the family states.
     assert_eq!(dtype_of(&d, "layers.3.attn.o_proj"), Dtype::U4g64);
     assert_eq!(dtype_of(&d, "embed"), Dtype::U4g64);
-    // Naming no drafter or part: drafting by itself, as an older
-    // deployment naming none did; no tower.
+    // Naming no drafter or part: drafting by itself; no
+    // tower.
     let parts = d.program().unwrap().knobs.parts.clone().unwrap();
     assert_eq!(parts.into_iter().collect::<Vec<_>>(), ["self"]);
     assert!(d.deploy.parts.is_empty() && d.deploy.drafter.is_none());

@@ -1,0 +1,41 @@
+# GLM-5.3 as a miniature: its first seven layers at full width (three dense
+# layers that rank, three that share, one that ranks) and its first eight
+# routed experts.
+
+load("./lib/glm5.poem", "glm5")
+
+SIZE = struct(
+    layers = 7,
+    vocab = 154880,
+    hidden = 6144,
+    dense_layers = 3,
+    heads = 64,
+    q_lora_rank = 2048,
+    kv_lora_rank = 512,
+    qk_nope_head_dim = 192,
+    qk_rope_head_dim = 64,
+    v_head_dim = 256,
+    theta = 8000000.0,
+    interleaved = True,
+    index_heads = 32,
+    index_head_dim = 128,
+    index_top_k = 2048,
+    # Layers 0, 1, 2 rank, then every fourth from 6; the layers between
+    # read the selection of the last that ranked.
+    index_freq = 4,
+    index_offset = 3,
+    index_weights_from = "hidden",
+    index_norm_eps = 1e-6,
+    dense_inter = 12288,
+    experts = 8,
+    top_k = 8,
+    moe_inter = 2048,
+    shared_inter = 2048,
+    scaling = 2.5,
+    router_bias = True,
+    norm_weights = True,
+    norm_eps = 1e-5,
+    chat = {"format": "glm53"},
+)
+
+MODEL = glm5(SIZE)

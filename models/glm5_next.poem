@@ -765,7 +765,7 @@ def checkpoints(m):
             reads,
             own,
             k.conv.w,
-            lambda: concat(k.conv.w.cut_axis, [squeezed(n("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]]),
+            lambda: concat(k.conv.w.cut_axis or 0, [squeezed(n("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]]),
         )
         read(reads, own, k.f_a, n("self_attn.f_a_proj.weight"))
         read(reads, own, k.f_b, n("self_attn.f_b_proj.weight"))

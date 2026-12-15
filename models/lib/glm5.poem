@@ -1,0 +1,369 @@
+# TRANSITION ONLY: the GLM-5 family sits under `lib/` while `../glm5.poem` still serves its specs; once the last moves, that file goes and this one becomes `models/glm5.poem`.
+#
+# GLM-5 and GLM-5.3 as a program: `glm5(c)` is the model a size's entry
+# binds, `c` its dimensions. A mixture of experts behind multi-head latent
+# attention, its keys chosen per query by a lightning indexer (on every
+# layer, or on one in `c.index_freq` from `c.index_offset`, the layers
+# between reusing the last selection); GLM-5.3's MTP draft head, the part
+# `mtp`, where `c.drafters` names it.
+#
+# Its projections state no dtype: the deployment's precisions hold them,
+# each declared in a group: `proj` (the attentions' and indexers'
+# projections and the shared experts), `dense` (the dense layers' MLPs),
+# `experts` (the routed banks) and `draft` (the draft head's routed banks).
+# The table, the head, the routers, the indexers' head weights and norms,
+# the latents' up-projections and the draft head's own projections are bf16
+# whatever it deploys, as vLLM reads them. Its latent rows are kept at the
+# deployment's kv dtype; on an e4m3 kv as one fp8 row a token, the
+# indexers' keys bf16.
+#
+# Read from Transformers' names, each expert's projections a tensor of
+# their own, GLM-5.3's draft head the layer after the last: bf16, the
+# release's 128-square block FP8 (`*_scale_inv`), or ModelOpt's export
+# (attention and shared experts bf16, the dense MLP per-tensor e4m3, the
+# routed experts NVFP4).
+
+load("./attn.poem", "attend_mla", "index_rope")
+load("./glm4.poem", "glm_tokenizer")
+load("./checkpoints.poem", "read_tensor", "read_weight")
+load("./codec.poem", "bank", "dequantized", "kept", "land")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./peft.poem", "lora")
+
+# GLM-5's tokenizer (one file in GLM-5, 5.1 and 5.3): GLM-4.5's added
+# tokens after a larger merges' vocabulary.
+TOKENIZER = glm_tokenizer(154820)
+
+def indexer(c, keys):
+    """Lightning indexer picking the `index_top_k` keys each query reads.
+    Called with `q_a = None` to land keys ahead of the query path, then with
+    `q_a` and `cached` to score and pick top-k."""
+    index_width = c.index_heads * c.index_head_dim
+    index_in = c.q_lora_rank if c.index_weights_from == "q_a" else c.hidden
+    rope_dim = c.qk_rope_head_dim
+    s = struct(
+        q_proj = linear(c.q_lora_rank, index_width, group = "proj"),
+        k_proj = linear(c.hidden, c.index_head_dim, group = "proj"),
+        weights_proj = linear(index_in, c.index_heads, dtype.bf16),
+        k_norm = layernorm(c.index_head_dim, dtype.bf16, eps = c.index_norm_eps),
+        keys = keys,
+    )
+
+    def forward(s, x, inputs, positions, q_a = None, cached = None):
+        if q_a == None:
+            cached_keys = inputs.kv(s.keys)
+            k = index_rope(s.k_norm(s.k_proj(x)), positions, 1, c.index_head_dim, rope_dim, c.theta)
+            ops.attn.index_kv_append(k, cached_keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
+            return cached_keys
+        q = index_rope(s.q_proj(q_a), positions, c.index_heads, c.index_head_dim, rope_dim, c.theta)
+        scores = s.weights_proj(q_a if c.index_weights_from == "q_a" else x)
+        return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
+
+    return module(s, forward)
+
+def latent(c):
+    """An attention's latent rows: the latent and its rotated dims a token;
+    on an e4m3 kv as vLLM's standard fp8 rows (a byte a dim, one plane)."""
+    return state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], by_kv = {dtype.e4m3: kv_rows.fp8})
+
+def index_keys(c):
+    """An indexer's keys: at the kv dtype, bf16 on an e4m3 kv."""
+    return state([tokens, c.index_head_dim], by_kv = {dtype.e4m3: dtype.bf16})
+
+def attention(c, kv, ix = None, adapted = False):
+    """Latent attention, its latent rows the state `kv`; `ix` ranks its keys,
+    or with none it reuses the last ranking."""
+    qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
+    v_width = c.heads * c.v_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
+    rope_dim = c.qk_rope_head_dim
+    o_proj = linear(v_width, c.hidden, group = "proj")
+    s = struct(
+        q_a_proj = linear(c.hidden, c.q_lora_rank, group = "proj"),
+        q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
+        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, group = "proj"),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, group = "proj"),
+        kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
+        kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), dtype.bf16),
+        o_proj = lora(o_proj) if adapted else o_proj,
+        kv = kv,
+        indexer = ix,
+    )
+
+    def forward(s, x, inputs, positions, selection = None, prefill_only = False):
+        cached = None
+        if s.indexer != None:
+            cached = s.indexer(x, inputs, positions)
+        elif selection == None:
+            fail("a layer reading the selection of an indexer follows no layer that ranked")
+
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+
+        q_a = s.q_a_norm(s.q_a_proj(x))
+        q_b = s.q_b_proj(q_a)
+        kv_a = s.kv_a_proj(x)
+
+        if s.indexer != None:
+            selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
+
+        kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
+        kv_c = s.kv_a_norm(kv_c_raw)
+        if c.interleaved:
+            k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        else:
+            k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
+
+        q_nope, q_pe = ops.attn.mla_split_q_b(q_b, c.heads, c.qk_nope_head_dim, rope_dim)
+        if c.interleaved:
+            q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        else:
+            q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+
+        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
+        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
+        ops.attn.mla_plan(inputs, c.heads, c.kv_lora_rank)
+        q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        scored = attend_mla(
+            q,
+            q_pe,
+            inputs,
+            s.kv,
+            c.heads,
+            c.kv_lora_rank,
+            sm_scale,
+            selection = selection,
+            prefill_only = prefill_only,
+        )
+        o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        return s.o_proj(o), selection
+
+    return module(s, forward)
+
+def glm5_moe(c, experts, banks):
+    """Routed SwiGLU experts, their banks the group `banks`, beside a shared
+    expert."""
+    return moe(
+        c.hidden,
+        c.moe_inter,
+        experts,
+        min(c.top_k, experts),
+        None,
+        score = routing.sigmoid(renormalize = c.norm_weights, scaling = c.scaling),
+        bias = c.router_bias,
+        shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
+        group = banks,
+        router_dt = dtype.bf16,
+    )
+
+def decoder_layer(l, c, experts, keys):
+    """Pre-norm MLA decoder layer: indexed or shared-selection latent attention
+    (LoRA-adapted) and dense or routed SwiGLU MLP."""
+    ix = indexer(c, keys) if keys != None else None
+    mlp = swiglu(c.hidden, c.dense_inter, group = "dense") if l < c.dense_layers else glm5_moe(c, experts, "experts")
+    s = struct(
+        attn = attention(c, latent(c), ix = ix, adapted = True),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = mlp,
+    )
+
+    def forward(s, carried, inputs, positions):
+        y, selection = carried
+        x = s.attn_norm(y)
+        o, selection = s.attn(x, inputs, positions, selection)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y), selection
+
+    return module(s, forward)
+
+def mtp_drafter(c, experts):
+    """Multi-token prediction draft head over trunk hidden states and logits:
+    the part `mtp`."""
+    s = struct(
+        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
+        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
+        e_proj = linear(c.hidden, c.hidden, dtype.bf16),
+        h_proj = linear(c.hidden, c.hidden, dtype.bf16),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(c, latent(c), ix = indexer(c, index_keys(c))),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = glm5_moe(c, experts, "draft"),
+        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs, hidden, positions, logits, embed, head):
+        drafted = inputs.on(fact.drafts)
+        hidden = hidden.on(fact.drafts)
+        positions = positions.on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
+
+        e = s.enorm(embed(token))
+        h = s.hnorm(hidden)
+        fused = residual_add(s.e_proj(e), s.h_proj(h))
+        o, _ = s.attn(s.attn_norm(fused), drafted, positions, prefill_only = True)
+        r = residual_add(o, fused)
+        r = residual_add(s.mlp(s.mlp_norm(r)), r)
+        proposal = ops.linear.lm_head(s.norm(r), head)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal]))
+        draft_depth(1)
+
+    return module(s, forward)
+
+def named(a, at):
+    """`a`'s weights, each beside the name `at` gives its transformers leaf,
+    in the order a checkpoint lists them."""
+    out = [
+        (a.q_a_proj, at("self_attn.q_a_proj.weight")),
+        (a.q_a_norm.w, at("self_attn.q_a_layernorm.weight")),
+        (a.q_b_proj, at("self_attn.q_b_proj.weight")),
+        (a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight")),
+        (a.kv_a_norm.w, at("self_attn.kv_a_layernorm.weight")),
+        (a.kv_b_proj, at("self_attn.kv_b_proj.weight")),
+        (a.o_proj, at("self_attn.o_proj.weight")),
+    ]
+    ix = a.indexer
+    if ix != None:
+        out.extend([
+            (ix.q_proj, at("self_attn.indexer.wq_b.weight")),
+            (ix.k_proj, at("self_attn.indexer.wk.weight")),
+            (ix.weights_proj, at("self_attn.indexer.weights_proj.weight")),
+            (ix.k_norm.w, at("self_attn.indexer.k_norm.weight")),
+            (ix.k_norm.bias, at("self_attn.indexer.k_norm.bias")),
+        ])
+    return out
+
+def read_experts(b, w, names, part = None):
+    """A routed bank: as the release stores it where `w` keeps its encoding,
+    else each expert dequantized to bf16 and encoded to `w`'s dtype."""
+    if not b.reads_weights:
+        b.reads_leaf(w, names)
+        if part != None:
+            b.reads_part(part, names)
+        return
+    if w == None:
+        return
+    if kept(w):
+        bank(b, w, [[name] for name in names])
+    else:
+        land(b, w, concat(0, [dequantized(b, name).transmute([1] + w.shape[1:], raw(dtype.bf16)) for name in names]))
+
+def read_moe(b, at, f, part = None):
+    read_tensor(b, f.router, at("mlp.gate.weight"), part = part)
+    if f.bias != None:
+        read_tensor(b, f.bias, at("mlp.gate.e_score_correction_bias"), part = part)
+    for w, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+        read_experts(b, w, [at("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(w.shape[0])], part = part)
+    for w, leaf in [(f.shared.gate, "gate_proj"), (f.shared.up, "up_proj"), (f.shared.down, "down_proj")]:
+        read_weight(b, w, at("mlp.shared_experts.{}.weight".format(leaf)), quantized = "widen", part = part)
+
+def read_mtp(b, s, hidden):
+    """GLM-5.3's draft head, the layer after the last, as the part `mtp`:
+    its fused `eh_proj` dequantized and cut in two."""
+    if not hasattr(s, "mtp"):
+        return
+    m = s.mtp
+    at = lambda tail: "model.layers.{}.{}".format(len(s.layers), tail)
+    t = lambda w, name: read_tensor(b, w, at(name), part = "mtp")
+    t(m.enorm.w if m != None else None, "enorm.weight")
+    t(m.hnorm.w if m != None else None, "hnorm.weight")
+    eh = at("eh_proj.weight")
+    if not b.reads_weights:
+        for w in [m.e_proj, m.h_proj] if m != None else [None]:
+            b.reads_leaf(w, eh)
+        b.reads_part("mtp", eh)
+    elif m != None:
+        whole = dequantized(b, eh)
+        land(b, m.e_proj, whole.slice(1, 0, hidden))
+        land(b, m.h_proj, whole.slice(1, hidden, hidden))
+    t(m.attn_norm.w if m != None else None, "input_layernorm.weight")
+    t(m.mlp_norm.w if m != None else None, "post_attention_layernorm.weight")
+    if m == None:
+        # Probed with the part cut: the names its attention and experts
+        # read, as a checkpoint holding it spells them.
+        return
+    for w, name in named(m.attn, at):
+        read_tensor(b, w, name, part = "mtp")
+    read_moe(b, at, m.mlp, part = "mtp")
+    t(m.norm.w, "shared_head.norm.weight")
+
+def read(b, s):
+    read_tensor(b, s.embed, "model.embed_tokens.weight")
+    read_tensor(b, s.final_norm.w, "model.norm.weight")
+    read_tensor(b, s.head, "lm_head.weight")
+    for l, layer in enumerate(s.layers):
+        at = lambda tail: "model.layers.{}.{}".format(l, tail)
+        read_tensor(b, layer.attn_norm.w, at("input_layernorm.weight"))
+        read_tensor(b, layer.mlp_norm.w, at("post_attention_layernorm.weight"))
+        for w, name in named(layer.attn, at):
+            read_weight(b, w, name, quantized = "widen")
+        f = layer.mlp
+        if hasattr(f, "router"):
+            read_moe(b, at, f)
+        else:
+            read_weight(b, f.gate, at("mlp.gate_proj.weight"), quantized = "widen")
+            read_weight(b, f.up, at("mlp.up_proj.weight"), quantized = "widen")
+            read_weight(b, f.down, at("mlp.down_proj.weight"), quantized = "widen")
+    read_mtp(b, s, s.final_norm.w.shape[0])
+
+def glm5(c, layers = None, experts = None):
+    """The GLM-5 model of dimensions `c`, `layers` deep and `experts` routed
+    experts wide (`c`'s if none: a miniature reads its checkpoint's first
+    layers and experts); `c.chat` the glm driver's knobs, its release's chat
+    template's, or none for a release whose template was not read."""
+    chat = getattr(c, "chat", None)
+    layers = layers or c.layers
+    experts = experts or c.experts
+    # Whether layer `l` runs an indexer of its own.
+    ranks = lambda l: max(l - c.index_offset + 1, 0) % c.index_freq == 0
+    drafts = "mtp" in getattr(c, "drafters", [])
+    fields = dict(
+        embed = embed(c.vocab, c.hidden, dtype.bf16),
+        head = linear(c.hidden, c.vocab, dtype.bf16),
+        layers = [
+            decoder_layer(l, c, experts, index_keys(c) if ranks(l) else None)
+            for l in range(layers)
+        ],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+    )
+    if drafts:
+        fields["mtp"] = mtp_drafter(c, experts)
+    s = struct(**fields)
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+
+        carried = (y, None)
+        for layer in s.layers:
+            carried = layer(carried, inputs, positions)
+        y, _ = carried
+        y = ops.gather.rows(y, inputs.readout_rows())
+        x = s.final_norm(y)
+        logits = ops.linear.lm_head(x, s.head)
+        if getattr(s, "mtp", None) != None:
+            s.mtp(inputs, y, positions, logits, s.embed, s.head)
+        output("logits", logits)
+
+    def checkpoints(b, s):
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
+            extra = read,
+        )]
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        parts = {"mtp": "mtp"} if drafts else {},
+        driver = "glm" if chat != None else None,
+        driver_args = chat,
+    )

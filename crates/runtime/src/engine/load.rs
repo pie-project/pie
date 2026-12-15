@@ -234,10 +234,18 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
     let package = crate::catalog::package(&stamp.package).ok_or_else(|| {
         anyhow!(
             "{path:?} was imported with the package `{}`, which this build's catalog does not \
-             hold{}",
+             hold{}{}",
             stamp.package,
             match crate::catalog::overlay_path() {
                 Some(models) => format!(" (it reads {models:?} over what it embeds)"),
+                None => String::new(),
+            },
+            match crate::catalog::entry_replacing(&stamp.deployment) {
+                Some(entry) => format!(
+                    ": `{}` is served by the model entry `{entry}` now; import the checkpoint \
+                     again with `--spec {entry} --weights <PRECISION>`",
+                    stamp.deployment
+                ),
                 None => String::new(),
             }
         )

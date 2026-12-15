@@ -450,6 +450,30 @@ def test_structural_tag(http: Http):
     assert isinstance(json.loads(inside.split("</city>", 1)[0])["name"], str), out
 
 
+def test_apis_a_chat_model_does_not_serve(http: Http):
+    for path, body in (
+        ("/v1/embeddings", {"input": "hi"}),
+        ("/v1/images/generations", {"prompt": "a cat"}),
+    ):
+        status, _, text = http.post(path, body)
+        assert status == 404, (path, status, text)
+        assert path in json.loads(text)["error"]["message"], text
+
+
+def test_a_prompt_past_the_context_holds_up_no_one(http: Http):
+    """It is refused whole, before any of it runs: the next request does not wait on it."""
+    ids = [1000 + i * 7919 % 9000 for i in range(1_000_000)]
+    for extra in ({}, {"prompt_logprobs": 1}):
+        status, _, text = http.post("/v1/completions", {"prompt": ids, "max_tokens": 4, **extra})
+        assert status == 400, (status, text)
+        assert json.loads(text)["error"]["code"] == "context_length_exceeded", text
+        began = time.monotonic()
+        status, _, text = http.post("/v1/completions", {"prompt": ids[:5], "max_tokens": 4})
+        waited = time.monotonic() - began
+        assert status == 200, text
+        assert waited < 2.0, f"the next request took {waited:.1f}s"
+
+
 def test_bad_requests(http: Http):
     status, _, text = chat(http, messages=[])
     assert status == 400, (status, text)
@@ -979,8 +1003,8 @@ def test_chat_token_ids(http: Http):
 def test_speculative_image_tokens_match(http: Http):
     status, text = http.get("/v1/models")
     assert status == 200, text
-    if not any("qwen38-27b-vision-dflash2" in model["id"] for model in json.loads(text)["data"]):
-        raise Skip("requires the Qwen3.8-27B vision DFlash2 deployment")
+    if not any("qwen38_27b" in model["id"] for model in json.loads(text)["data"]):
+        raise Skip("requires Qwen3.8-27B drafting by DFlash2 beside its tower")
     red = (
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ"
         "d1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
@@ -1403,8 +1427,10 @@ TESTS = [
     test_json_schema_while_thinking,
     test_json_object,
     test_structural_tag,
+    test_apis_a_chat_model_does_not_serve,
     test_bad_requests,
     test_a_grammar_that_cannot_be_built_is_a_bad_request,
+    test_a_prompt_past_the_context_holds_up_no_one,
     test_official_openai_client,
     test_anthropic_non_streaming,
     test_anthropic_streaming,

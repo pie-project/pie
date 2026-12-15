@@ -15,6 +15,7 @@ use inferlet_wire::{ApiError, Envelope, emit_error, is_emitted};
 #[inferlet::main]
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    envelope.asks_for("/v1/embeddings").map_err(emit_error)?;
     let req = embeddings::parse(&envelope.body).map_err(emit_error)?;
     let (vectors, tokens) = embed(&req).await.map_err(|e| {
         if is_emitted(&e) {

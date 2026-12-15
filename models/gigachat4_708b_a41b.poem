@@ -1,0 +1,46 @@
+# GigaChat-4 708B-A41B (ai-sage/GigaChat4-708B-A41B): 64 layers, every fourth
+# a gated MLA, the rest Gated DeltaNet; three dense layers, then 256 routed
+# experts, eight a token, beside a shared one.
+
+load("./lib/gigachat4.poem", "gigachat4")
+
+GIGACHAT4_708B_A41B = struct(
+    layers = 64,
+    vocab = 128256,
+    hidden = 7168,
+    dense_layers = 3,
+    dense_inter = 18432,
+    mla_every = 4,
+    mla_heads = 64,
+    q_lora_rank = 1536,
+    kv_lora_rank = 512,
+    qk_nope_head_dim = 128,
+    qk_rope_head_dim = 64,
+    v_head_dim = 128,
+    theta = 100000.0,
+    rope_factor = 32.0,
+    rope_beta_fast = 32.0,
+    rope_beta_slow = 1.0,
+    rope_original_max_position = 32768,
+    # 0.1 * ln(32) + 1: YaRN's mscale at factor 32, mscale_all_dim 1.
+    attn_mscale = 1.3465735902799727,
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 2048,
+    k_heads = 32,
+    v_heads = 64,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    experts = 256,
+    top_k = 8,
+    moe_inter = 2048,
+    shared_inter = 2048,
+    scaling = 2.5,
+    swiglu_limit = 10.0,
+    softcap = 30.0,
+    gate_weight = 2.0,
+    eps = 1e-6,
+)
+
+MODEL = gigachat4(GIGACHAT4_708B_A41B)
