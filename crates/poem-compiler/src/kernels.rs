@@ -3588,7 +3588,7 @@ kernel(
 
         let deployments = [
             "qwen3-0.6b-bf16-kv-bf16",
-            "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
+            "qwen35_d0p8b-vision-mtp-bf16-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
             "gptoss-20b-u4g64-mxfp4-kv-bf16",
             "gptoss-20b-bf16-kv-bf16",

@@ -377,7 +377,7 @@ fn per_token(shape: &SlotLayout) -> u64 {
 
 #[test]
 fn qwen3_next_packs_36_delta_and_conv_states_with_next_to_no_waste() {
-    let (trace, recipe) = planned("qwen3-next-80b-a3b-bf16-kv-bf16");
+    let (trace, recipe) = planned("qwen3_next_80b_a3b-bf16-kv-bf16");
     assert_eq!(
         fixed_rows(&trace, &recipe, "delta_state"),
         (36, vec![1 << 20])
@@ -514,7 +514,7 @@ fn planned_on(name: &str, chunk: ChunkProfile) -> (Trace, ChunkRecipe) {
 #[test]
 fn a_hybrids_state_pool_is_sized_without_the_fire_width() {
     let deployment =
-        catalog::deployment("qwen35-d0.8b-vision-mtp-bf16-kv-bf16").expect("the hybrid is listed");
+        catalog::deployment("qwen35_d0p8b-vision-mtp-bf16-kv-bf16").expect("the hybrid is listed");
     let trace = deployment.trace(Platform::Cuda);
     for (preset, chunk) in PRESETS {
         let at = |max_lanes: u32| {
@@ -544,7 +544,7 @@ fn rs_runs(recipe: &ChunkRecipe) -> &[chunk::TokenRun] {
 #[test]
 fn qwen35_vision_mtp_lays_its_rs_rows_in_an_rs_list_layer_major() {
     for (preset, chunk) in PRESETS {
-        let (trace, recipe) = planned_on("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", chunk);
+        let (trace, recipe) = planned_on("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", chunk);
         let runs = rs_runs(&recipe);
         // A row a gated-delta layer: 18 of the 24 (every fourth is attention).
         assert_eq!(runs.len(), 18, "{preset}");
@@ -652,7 +652,7 @@ fn kimik3_2_8t_buffers_a_token_a_slot_of_its_rs_list() {
 
 #[test]
 fn a_kv_u4_deployment_lists_its_heads_packed() {
-    let deployment = catalog::deployment("qwen35-d0.8b-bf16-kv-bf16").unwrap();
+    let deployment = catalog::deployment("qwen35_d0p8b-bf16-kv-bf16").unwrap();
     let mut trace = deployment.trace(Platform::Cuda);
     let (mut want, mut rows) = (0, 0);
     for row in &mut trace.caches {

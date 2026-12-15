@@ -25,11 +25,13 @@ fn every_head_output_states_a_depth_every_row() {
 }
 
 /// Qwen3.5's head is one MTP layer, not chained: its `mtp.drafts` holds four
-/// copies of the one proposal (`models/qwen35.poem`), and the depth a guest
+/// copies of the one proposal (`models/lib/qwen35.poem`), and the depth a guest
 /// reads is 1.
 fn one_unchained_layer_drafts_one() {
     for platform in [Platform::Cuda, Platform::Metal] {
-        let trace = mtp_row("qwen35-d0.8b").trace(platform);
+        let trace = poem_compiler::catalog::deployment("qwen35_d0p8b-mtp-bf16-kv-bf16")
+            .expect("the target is spelled")
+            .trace(platform);
         assert_eq!(trace.facts.draft_depth, Some(1), "{platform:?}");
     }
 }

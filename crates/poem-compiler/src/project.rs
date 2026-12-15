@@ -2054,19 +2054,16 @@ mod tests {
             ("llama31-8b-bf16-kv-bf16", 32u32),
             ("gemma4-e4b-bf16-kv-bf16", 42u32),
             ("gemma4-e4b-mini-l6-bf16-kv-bf16", 6u32),
-            ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", 24u32),
+            ("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", 24u32),
             ("qwen38-flash-next-mini-bf16-kv-bf16", 4u32),
             ("dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16", 8u32),
             ("gptoss-20b-mini-bf16-mxfp4-kv-bf16", 5u32),
         ] {
-            let dep = catalog
-                .deployment(dep_name)
+            let dep = crate::catalog::deployment(dep_name)
                 .unwrap_or_else(|| panic!("missing `{dep_name}`"));
             let whole = dep
-                .package()
-                .unwrap()
-                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-                .unwrap_or_else(|e| panic!("trace `{dep_name}`: {e}"));
+                .recorded(Platform::Cuda)
+                .unwrap_or_else(|e| panic!("trace `{dep_name}`: {}", e.0));
             let (_, total) = effective_node_layers(&whole);
             assert_eq!(
                 total, expected_layers,

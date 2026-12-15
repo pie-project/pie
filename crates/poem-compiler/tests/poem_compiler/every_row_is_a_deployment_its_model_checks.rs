@@ -60,14 +60,14 @@ fn check(id: &str, deploy: Deploy, platform: Platform) -> Result<(), String> {
 #[test]
 fn a_deployment_is_checked_against_its_model() {
     check(
-        "qwen36-27b",
+        "gemma3-4b",
         deploy(&[Dtype::Bf16], 1, &["vision"], None),
         Platform::Cuda,
     )
-    .expect("a bf16 qwen36-27b serves its vision tower without a drafter");
+    .expect("a bf16 gemma3-4b serves its vision tower without a drafter");
     assert!(
         check(
-            "qwen36-27b",
+            "gemma3-4b",
             deploy(&[Dtype::Bf16], 1, &["selfcond"], None),
             Platform::Cuda
         )
@@ -75,7 +75,7 @@ fn a_deployment_is_checked_against_its_model() {
     );
     assert!(
         check(
-            "qwen36-27b",
+            "gemma3-4b",
             deploy(&[Dtype::Bf16], 1, &[], Some("eagle")),
             Platform::Cuda
         )

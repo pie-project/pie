@@ -139,7 +139,7 @@ fn one_expert_rank_is_the_trace_as_written() {
 /// A trace with no routed experts runs as written on every rank.
 #[test]
 fn a_dense_trace_dispatches_nothing() {
-    let row = poem_compiler::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16").expect("listed");
+    let row = poem_compiler::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16").expect("listed");
     let trace = row.trace(Platform::Cuda);
     assert_eq!(
         poem_compiler::expert::lower(trace.clone(), EP, 0).unwrap(),

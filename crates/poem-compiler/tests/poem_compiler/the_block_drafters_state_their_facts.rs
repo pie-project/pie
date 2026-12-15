@@ -3,10 +3,12 @@ use poem_ir::Ssm;
 
 const PLATFORMS: [Platform; 2] = [Platform::Metal, Platform::Cuda];
 
-fn row(prefix: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployments()
-        .find(|row| row.name.starts_with(prefix))
-        .unwrap_or_else(|| panic!("this build ships no `{prefix}*` row"))
+/// The deployment `name` spells, else the first listed whose name starts
+/// with it.
+fn row(name: &str) -> &'static poem_compiler::catalog::Deployment {
+    poem_compiler::catalog::deployment(name)
+        .or_else(|| poem_compiler::catalog::deployments().find(|row| row.name.starts_with(name)))
+        .unwrap_or_else(|| panic!("this build ships no `{name}*` row"))
 }
 
 fn count(trace: &Trace, op: impl Fn(&Operation) -> bool) -> usize {
@@ -51,11 +53,17 @@ fn every_drafter_text_states_its_block() {
         proposals_from,
     };
     let table = [
-        ("qwen36-27b-dflash-", drafter(16, 248_070, 1)),
-        ("qwen36-35b-a3b-dflash-", drafter(16, 248_077, 1)),
-        ("qwen38-27b-dflash2-", drafter(8, 248_070, 1)),
-        ("qwen36-35b-a3b-dflash2-", drafter(8, 248_077, 1)),
-        ("qwen38-27b-dspark-", drafter(15, 248_200, 0)),
+        ("qwen36_27b-dflash-u4g64-kv-bf16", drafter(16, 248_070, 1)),
+        (
+            "qwen36_35b_a3b-dflash-u4g64-kv-bf16",
+            drafter(16, 248_077, 1),
+        ),
+        ("qwen38_27b-dflash2-u4g64-kv-bf16", drafter(8, 248_070, 1)),
+        (
+            "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+            drafter(8, 248_077, 1),
+        ),
+        ("qwen38_27b-dspark-u4g64-kv-bf16", drafter(15, 248_200, 0)),
         ("gemma4-26b-a4b-dflash-", drafter(16, 4, 1)),
         ("gptoss-20b-dflash-", drafter(8, 200_000, 1)),
     ];
@@ -73,22 +81,20 @@ fn every_drafter_text_states_its_block() {
 }
 
 fn a_plain_row_states_no_drafter() {
-    for (id, weights) in [("qwen38-27b", Some(Dtype::U4g64)), ("gemma4-26b-a4b", None)] {
-        let row = poem_compiler::catalog::deployments()
-            .find(|row| {
-                row.model.id == id
-                    && row.deploy.drafter.is_none()
-                    && row.deploy.parts.is_empty()
-                    && weights.is_none_or(|w| row.deploy.weights.contains(&w.into()))
-            })
-            .unwrap_or_else(|| panic!("this build ships no plain `{id}` row"));
-        assert_eq!(row.trace(Platform::Metal).drafter, None, "{}", row.name);
-    }
+    let plain = row("qwen38_27b-u4g64-kv-bf16");
+    assert_eq!(plain.trace(Platform::Metal).drafter, None, "{}", plain.name);
+    let id = "gemma4-26b-a4b";
+    let row = poem_compiler::catalog::deployments()
+        .find(|row| {
+            row.model.id == id && row.deploy.drafter.is_none() && row.deploy.parts.is_empty()
+        })
+        .unwrap_or_else(|| panic!("this build ships no plain `{id}` row"));
+    assert_eq!(row.trace(Platform::Metal).drafter, None, "{}", row.name);
 }
 
 fn the_dflash2_plan_convolves_and_reads_its_block_out_once() {
     for platform in PLATFORMS {
-        let trace = row("qwen38-27b-dflash2-").trace(platform);
+        let trace = row("qwen38_27b-dflash2-u4g64-kv-bf16").trace(platform);
         assert_eq!(
             count(&trace, block_dyn_conv),
             20,
@@ -106,7 +112,7 @@ fn the_dflash2_plan_convolves_and_reads_its_block_out_once() {
 }
 
 fn the_dspark_plan_walks_a_bigram_from_the_anchor() {
-    let trace = row("qwen38-27b-dspark-").trace(Platform::Metal);
+    let trace = row("qwen38_27b-dspark-u4g64-kv-bf16").trace(Platform::Metal);
     assert_eq!(count(&trace, block_dyn_conv), 0);
     assert_eq!(count(&trace, top_k), 1);
     let walks: Vec<_> = trace
@@ -137,12 +143,12 @@ fn a_drafter_head_reads_its_block_both_ways() {
             "every layer of this head is full attention over the block",
         ),
         (
-            "qwen38-27b-dflash2-",
+            "qwen38_27b-dflash2-u4g64-kv-bf16",
             5,
             "every sliding layer of this head reads its block both ways",
         ),
         (
-            "qwen36-35b-a3b-dflash2-",
+            "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
             6,
             "every sliding layer of this head reads its block both ways",
         ),

@@ -229,9 +229,9 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // where a `post_anchor` form let the anchored region take the product in.
     let targets: [(&str, usize); 6] = [
         ("qwen3-0.6b-bf16-kv-bf16", 290),
-        ("qwen35-d0.8b-bf16-kv-bf16", 378),
-        ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", 550),
-        ("qwen35-d9b-bf16-kv-bf16", 400),
+        ("qwen35_d0p8b-bf16-kv-bf16", 378),
+        ("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", 550),
+        ("qwen35_d9b-bf16-kv-bf16", 400),
         ("gemma4-e2b-bf16-kv-bf16", 500),
         ("gptoss-20b-u4g64-mxfp4-kv-bf16", 450),
     ];
@@ -277,7 +277,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
         // Interleaved M-RoPE in Qwen3.5 decoder layers must anchor into
         // `SynthAnchored` alongside QK-norm + KV-append (zero uncovered
         // interleaved M-RoPE nodes left outside covers).
-        if dep_id == "qwen35-d0.8b-vision-mtp-bf16-kv-bf16" {
+        if dep_id == "qwen35_d0p8b-vision-mtp-bf16-kv-bf16" {
             let uncovered_mrope: Vec<usize> = covered
                 .nodes
                 .iter()
