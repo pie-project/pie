@@ -49,7 +49,8 @@ ztensor=$target_dir/ztensor
 
 cargo build "${cargo_profile[@]}" -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build "${cargo_profile[@]}" -p pie-worker --features cuda
-bash scripts/build-policies.sh  # the daemons load them from policies/target/components
+# Beside the profile's directory, as an install's: a release build looks in no checkout.
+bash scripts/build-policies.sh "${CARGO_TARGET_DIR:-target}/share/pie/policies"
 
 # The driver, installed under the built-in names it stands in for.
 if [ "$driver" != none ]; then

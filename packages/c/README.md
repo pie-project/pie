@@ -7,7 +7,8 @@ In-process C ABI (`include/pie.h`) wrapping `worker::Server`.
 
 pie_server *server = NULL;
 char *error = NULL;
-if (pie_server_start("qwen.vulkan.zt", NULL, "/var/lib/myapp/pie", NULL, &server, &error) != PIE_OK) {
+const char *config = "{\"share_dir\": \"/opt/myapp/share/pie\"}";
+if (pie_server_start("qwen.vulkan.zt", config, &server, &error) != PIE_OK) {
     fprintf(stderr, "%s\n", error);
     pie_string_free(error);
     return 1;
@@ -25,4 +26,7 @@ pie_server_free(server);
 ```bash
 cargo build --release -p pie-c                    # macOS/iOS (Metal), Android (Vulkan)
 cargo build --release -p pie-c --features vulkan  # Linux, Windows (or cuda, wgpu)
+scripts/build-policies.sh /opt/myapp/share/pie/policies
 ```
+
+Ship `share/pie/` with the library and name it in the config's `share_dir`: the runtime loads its scheduling policies from it, and does not boot without `policies/default.wasm`.

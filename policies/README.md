@@ -1,9 +1,11 @@
 # Stock policies
 
 The stock PLEX 1.1 policies, named in the configuration by the names here.
-Pie loads `<name>.wasm` from `<exe_dir>/../share/pie/policies` (in a
-checkout, from `policies/target/components`, which
-`scripts/build-policies.sh` and the policy hosts' tests fill).
+Pie loads `<name>.wasm` from `<exe_dir>/../share/pie/policies`, or from the
+`share/pie` an embedding package states (`daemon::paths::set_share_dir`). A
+debug build also looks in its checkout's `policies/target/components`, which
+`scripts/build-policies.sh` and the policy hosts' tests fill; for a release
+build run from a checkout, `scripts/build-policies.sh <target>/share/pie/policies`.
 A policy of your own is named by its `.wasm` path.
 
 ## Worker: `[runtime] worker_policy`

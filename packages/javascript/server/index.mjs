@@ -34,6 +34,13 @@ export function addonPath() {
   }
 }
 
+/** `share/pie` beside the addon, which the runtime loads its policies from; null when it was built without. */
+export function shareDir() {
+  const addon = addonPath();
+  const share = addon && join(dirname(addon), 'share', 'pie');
+  return share && existsSync(share) ? share : null;
+}
+
 let native = null;
 function load() {
   if (native) return native;
@@ -189,7 +196,8 @@ export class Server {
       };
     }
     const api = load();
-    const handle = typeof config === 'string' ? await api.startToml(config) : await api.start(config);
+    const share = shareDir();
+    const handle = typeof config === 'string' ? await api.startToml(config, share) : await api.start(config, share);
     const server = new Server(handle);
     try {
       await importInstalledLanguages();

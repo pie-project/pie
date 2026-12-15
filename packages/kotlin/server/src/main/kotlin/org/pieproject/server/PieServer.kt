@@ -60,6 +60,8 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          * was imported with `ztensor import --spec`; null serves an artifact by its stamp.
          */
         @SerialName("spec") public var spec: String? = null
+        /** The `share/pie` the runtime loads its policies from: [unpackShare]'s. */
+        @SerialName("share_dir") internal var shareDir: String? = null
     }
 
     /**
@@ -83,7 +85,8 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         /**
          * Boots [model] (a `.vulkan.zt` from `ztensor import`) with [languages]
          * installed; [cacheDir] (such as `File(context.cacheDir, "pie")` on Android)
-         * optionally overrides the OS derived-cache directory. One server per process.
+         * optionally overrides the OS derived-cache directory, and is where the
+         * runtime's own files are unpacked. One server per process.
          */
         public suspend fun start(
             model: File,
@@ -97,6 +100,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
                     this.cacheDir = cacheDir.path
                 }
                 configure()
+                shareDir = unpackShare(File(this.cacheDir ?: System.getProperty("java.io.tmpdir")))?.path
             }
             val config = json.encodeToString(Configuration.serializer(), cfg)
             val server = PieServer(NativeCore.start(model.path, config))
@@ -139,6 +143,27 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
     override fun close() {
         NativeCore.shutdown(handle)
     }
+}
+
+/**
+ * Writes the files this package ships (`share/pie`, which `share.index`
+ * lists) under [into], since the runtime reads files and a package holds
+ * resources; returns their `share/pie`. null in a build that
+ * `build-native.sh` put none in.
+ */
+internal fun unpackShare(into: File): File? {
+    fun resource(path: String) = PieServer::class.java.getResourceAsStream("/org/pieproject/server/$path")
+    val files = resource("share.index")?.use { it.reader().readLines() } ?: return null
+    for (path in files) {
+        val file = File(into, path)
+        val folder = file.parentFile!!
+        folder.mkdirs()
+        val written = File.createTempFile(file.name, null, folder)
+        val packaged = resource(path) ?: throw PieException.Server("$path is in share.index and not in the package")
+        packaged.use { from -> written.outputStream().use { from.copyTo(it) } }
+        if (!written.renameTo(file)) throw PieException.Server("cannot write $file")
+    }
+    return File(into, "share/pie")
 }
 
 internal class InProcessTransport(private val handle: Long, private val session: Int) : PieTransport {
