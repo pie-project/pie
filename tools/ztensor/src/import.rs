@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor};
+use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor, TensorContract, TensorType};
 use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
 use checkpoint::file::meta::CONFIG_OBJECT;
@@ -173,6 +173,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     // The entry as `--spec` names it (a stem or a path), what the import's
     // own check serves the artifact by again.
     let mut spec_entry = None;
+    let mut picked = match &args.deployment {
+        Some(_) => "named by --deployment".to_string(),
+        None => "named by --spec".to_string(),
+    };
     // One stating no weights is read from the checkpoint, once it is open.
     let mut as_stored = None;
     if let Some(spec) = args.spec.take() {
@@ -273,8 +277,12 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             Ok((name, entry)) => {
                 args.deployment = Some(name);
                 spec_entry = Some(entry);
+                picked = "identified by its weights; `--spec` names another".to_string();
             }
-            Err(why) => closest = Some(why),
+            Err(why) => {
+                picked = format!("the first that fits, as {why}");
+                closest = Some(why);
+            }
         }
     }
     let args = args;
@@ -296,6 +304,14 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     let deployment = deployment.as_str();
     drop(opened);
+    let serves = runtime::engine::load::deployment(deployment)?;
+    eprintln!(
+        "{}{}",
+        picked_line(&source.name, &serves, &picked),
+        Widened::over(&contract, &metadata)
+            .map(|w| format!("; {w}"))
+            .unwrap_or_default()
+    );
 
     let stamp = stamp_of_deployment(deployment, platform)?;
     let final_out = specialized_path(&out_file, &source.name, &stamp, args.out.as_deref());
@@ -1614,17 +1630,6 @@ fn identified(
     match runtime::catalog::identify_entry(&source.path, opened, metadata, platform) {
         Ok(served) => {
             let name = served.name.clone();
-            let or = |none: &str, words: Vec<String>| match words.is_empty() {
-                true => none.to_string(),
-                false => words.join("+"),
-            };
-            eprintln!(
-                "{}: the model entry `{name}` reads it (parts {}, drafter {}); `--spec` names \
-                 another",
-                source.name,
-                or("none", served.deploy.parts.clone()),
-                or("none", served.deploy.drafter.iter().cloned().collect()),
-            );
             runtime::catalog::serve(served);
             Ok(Ok((name.clone(), name)))
         }
@@ -1636,6 +1641,114 @@ fn identified(
             )
         }
         Err(none) => Ok(Err(none)),
+    }
+}
+
+/// What imports `source`, in one line: the model entry or the older package,
+/// and `how` it was picked.
+fn picked_line(source: &str, serves: &runtime::catalog::Deployment, how: &str) -> String {
+    let what = if serves.program().is_some() {
+        "the model entry"
+    } else {
+        "the older package"
+    };
+    let or_none = |words: Vec<&str>| match words.is_empty() {
+        true => "none".to_string(),
+        false => words.join("+"),
+    };
+    format!(
+        "{source}: imported by {what} `{}` as `{}` (parts {}, drafter {}), {how}",
+        serves.origin_name(),
+        serves.name,
+        or_none(serves.deploy.parts.iter().map(String::as_str).collect()),
+        or_none(serves.deploy.drafter.iter().map(String::as_str).collect()),
+    )
+}
+
+/// The weights a checkpoint stores as codes that land as wider floats, and
+/// the bytes that adds.
+#[derive(Debug, PartialEq, Eq)]
+struct Widened {
+    weights: usize,
+    added: u64,
+}
+
+impl std::fmt::Display for Widened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} weight(s) stored as codes are decoded to a wider dtype, {} more than stored",
+            self.weights,
+            crate::ui::bytes(self.added)
+        )
+    }
+}
+
+impl Widened {
+    fn over(contract: &ModelContract, metadata: &Metadata) -> Option<Widened> {
+        let declared: BTreeMap<&str, &TensorContract> = contract
+            .tensors
+            .iter()
+            .map(|t| (t.name.as_str(), t))
+            .collect();
+        let held: BTreeMap<&str, &RawTensor> =
+            metadata.weights().map(|t| (t.name.as_str(), t)).collect();
+        let float =
+            |e: &Encoding| matches!(e, Encoding::Raw(DType::F32 | DType::F16 | DType::Bf16));
+        // Each plane landing as floats, and what it reads through the planes
+        // between.
+        let mut planes: Vec<(u64, BTreeSet<&str>)> = Vec::new();
+        for tensor in &contract.tensors {
+            if !tensor.visibility.is_public() || !float(&tensor.encoding) {
+                continue;
+            }
+            let Some(landed) = tensor.shape.as_ref().and_then(|shape| {
+                TensorType::new(shape.clone(), tensor.encoding.clone())
+                    .byte_size()
+                    .ok()
+            }) else {
+                continue;
+            };
+            let mut reads = BTreeSet::new();
+            let mut open = vec![tensor];
+            let mut seen = BTreeSet::new();
+            while let Some(at) = open.pop() {
+                reads.extend(at.expr.sources());
+                for name in at.expr.outputs() {
+                    if seen.insert(name) {
+                        open.extend(declared.get(name));
+                    }
+                }
+            }
+            if reads
+                .iter()
+                .any(|name| held.get(name).is_some_and(|t| !float(&t.encoding)))
+            {
+                planes.push((landed, reads));
+            }
+        }
+        // A tensor several planes read (a bank's rows) is shared among them.
+        let mut readers: BTreeMap<&str, u64> = BTreeMap::new();
+        for (_, reads) in &planes {
+            for name in reads {
+                *readers.entry(name).or_default() += 1;
+            }
+        }
+        let mut widened = Widened {
+            weights: 0,
+            added: 0,
+        };
+        for (landed, reads) in &planes {
+            let stored: u64 = reads
+                .iter()
+                .filter_map(|name| Some(held.get(name)?.span_bytes / readers[name]))
+                .sum();
+            if *landed > stored {
+                widened.weights += 1;
+                widened.added += landed - stored;
+            }
+        }
+        (widened.weights > 0).then_some(widened)
     }
 }
 
@@ -2570,6 +2683,90 @@ mod tests {
         two_imports_beside_one_output_spool_apart();
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
+        what_imports_a_checkpoint_is_said_in_one_line();
+        codes_landing_as_wider_floats_are_counted_with_what_they_add();
+    }
+
+    fn what_imports_a_checkpoint_is_said_in_one_line() {
+        let package = runtime::engine::load::deployment("gemma4-e4b-vision-bf16-kv-bf16").unwrap();
+        let said = picked_line("gemma", &package, "named by --deployment");
+        assert!(
+            said.starts_with("gemma: imported by the older package `")
+                && said.contains("as `gemma4-e4b-vision-bf16-kv-bf16` (parts vision")
+                && said.ends_with(", named by --deployment")
+                && !said.contains('\n'),
+            "{said}"
+        );
+        let entry = runtime::catalog::Deployment::of_target(
+            runtime::catalog::open_spec("qwen35_d0p8b").unwrap(),
+            poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
+        )
+        .unwrap();
+        let said = picked_line("qwen", &entry, "identified by its weights");
+        assert!(
+            said.starts_with("qwen: imported by the model entry `qwen35_d0p8b"),
+            "{said}"
+        );
+    }
+
+    /// Six-bit codes decoded to bf16 through a plane between; a plane kept as
+    /// codes, and one stored as floats, add nothing.
+    fn codes_landing_as_wider_floats_are_counted_with_what_they_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).unwrap();
+        for (name, shape, leaf, bytes) in [
+            ("kept", vec![64u64, 32], ztensor::Leaf::U32, 64 * 32 * 4),
+            ("norm", vec![64], ztensor::Leaf::BF16, 64 * 2),
+            ("table", vec![64, 48], ztensor::Leaf::U32, 64 * 48 * 4),
+            ("table.scales", vec![64, 4], ztensor::Leaf::BF16, 64 * 4 * 2),
+        ] {
+            writer.add(name, shape, leaf, &vec![0u8; bytes]).unwrap();
+        }
+        writer.finish().unwrap();
+        let metadata = runtime::engine::load::checkpoint_metadata(&path).unwrap();
+        let bf16 = Encoding::Raw(DType::Bf16);
+        let between = TensorContract::new(
+            "between",
+            Expr::src("table".to_string()).scale_per_block(Expr::src("table.scales".to_string())),
+            vec![64, 256],
+            bf16.clone(),
+        )
+        .internal();
+        let mut contract = ModelContract {
+            alignment: 64,
+            tensors: vec![
+                TensorContract::new(
+                    "kept",
+                    Expr::src("kept".to_string()),
+                    vec![64, 32],
+                    Encoding::Raw(DType::U32),
+                ),
+                TensorContract::new(
+                    "norm",
+                    Expr::src("norm".to_string()),
+                    vec![64],
+                    bf16.clone(),
+                ),
+            ],
+            groups: Vec::new(),
+        };
+        assert_eq!(Widened::over(&contract, &metadata), None);
+        contract.tensors.push(between);
+        contract.tensors.push(TensorContract::new(
+            "table",
+            Expr::out("between".to_string()),
+            vec![64, 256],
+            bf16,
+        ));
+        let widened = Widened::over(&contract, &metadata).unwrap();
+        assert_eq!(
+            widened,
+            Widened {
+                weights: 1,
+                added: 64 * 256 * 2 - (64 * 48 * 4 + 64 * 4 * 2),
+            }
+        );
     }
 
     fn import_never_deletes_or_consumes_source_without_explicit_flag() {
