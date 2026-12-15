@@ -23,14 +23,22 @@ fn every_routed_row_answers_its_experts_exact_mxfp4_reference() {
         r#"
 [kernel]
 moe.path = "mpp"
-moe.tile_rows = [{ when = "per_expert >= 64", value = 64 }, { value = 32 }]
+moe.tile_rows = [
+  { when = "per_expert >= 64", value = 64 },
+  { when = "per_expert < 16", value = 16 },
+  { value = 32 },
+]
 "#,
         false,
     );
-    // (experts, tokens, fan-out, K, N, codes as one row an expert): row tiles of 64 and 32.
+    // (experts, tokens, fan-out, K, N, codes as one row an expert): row tiles of 64, 32 and
+    // 16, the last two of 16 rows holding 4 to 6 routes an expert (each tile's second half
+    // padding, which the 8-row multiply skips) and 9 to 11 (no tile's).
     let cases = [
         (4u32, 160u32, 2u32, 128u32, 128u32, false),
         (6, 120, 2, 256, 192, true),
+        (16, 40, 2, 128, 128, false),
+        (12, 60, 2, 256, 128, true),
     ];
     for exact in [true, false] {
         for biased in [false, true] {
