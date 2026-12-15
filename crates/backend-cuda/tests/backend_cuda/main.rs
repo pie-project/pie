@@ -123,6 +123,7 @@ mod every_op_agrees_with_the_host_interpreter;
 mod every_suite_step_agrees_with_the_host_interpreter;
 mod masked_axis;
 mod no_shell_reads_the_environment;
+mod relative_position_attention_answers_the_host_reference;
 mod routed_experts_stream;
 #[cfg(feature = "rocm")]
 mod score_rows_gather_and_scatter_on_rocm;
