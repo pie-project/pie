@@ -116,6 +116,46 @@ pub(crate) fn input_rows(inputs: &[InputBinding]) -> Result<Option<u32>, String>
     Ok(rows.map(|(rows, _)| rows))
 }
 
+/// How many lanes a pass fires: its working sets, where it binds a `state`
+/// (`stated`); without one, what the bounds of its `embed` split its tokens
+/// into (`bounds`, one more than the lanes); with neither, the lanes that
+/// bind anything of their own (`binding`), or one. A lane past the count
+/// that binds a switch, an input, a group or media is refused.
+fn lane_count(
+    stated: Option<usize>,
+    bounds: Option<usize>,
+    binding: usize,
+) -> Result<usize, String> {
+    let (count, says) = match (stated, bounds) {
+        (Some(sets), _) => (
+            sets,
+            format!("`state` binds {sets} working set(s): one a lane"),
+        ),
+        (None, Some(bounds)) => {
+            let lanes = bounds.saturating_sub(1);
+            if lanes == 0 {
+                return Err(format!(
+                    "the indptr channel bound to `embed` holds {bounds} element(s) and so \
+                     splits its tokens into no lane; it holds a leading 0 and one ascending \
+                     bound a lane"
+                ));
+            }
+            (
+                lanes,
+                format!("`embed` splits its tokens into {lanes} lane(s) by its indptr"),
+            )
+        }
+        (None, None) => return Ok(binding.max(1)),
+    };
+    if binding > count {
+        return Err(format!(
+            "lane {} binds a switch, an input, a group or media, and the pass's {says}",
+            binding - 1
+        ));
+    }
+    Ok(count)
+}
+
 /// One float lane's rows and clips, as `program` counts them against
 /// `model.max-pass-rows()`: its row inputs' rows, else one a patch of each
 /// clip padded to its voxel input's stated `rows`.
@@ -1020,40 +1060,31 @@ impl ProcessCtx {
         channels: Vec<Resource<Channel>>,
     ) -> Anyhow<Result<(), String>> {
         let (embed, state, readout, mask, facts, input_bindings, float, readouts) = {
-            let embed_ids: Option<usize> = {
-                let rep = self
-                    .ctx()
-                    .table
-                    .get(&this)?
-                    .bindings
-                    .embed
-                    .map(|e| e.tokens);
-                match rep {
-                    Some(rep) => {
+            // The elements of `embed`'s two channels: the ids, and the bounds
+            // that split them into lanes.
+            let bound = self.ctx().table.get(&this)?.bindings.embed;
+            let (embed_ids, embed_bounds): (Option<usize>, Option<usize>) = match bound {
+                Some(embed) => {
+                    let [ids, bounds] = [embed.tokens, embed.indptr].map(|rep| {
                         let resource: Resource<Channel> = Resource::new_borrow(rep);
                         let cell = self.ctx().table.get(&resource)?.cell.clone();
-                        let ids = cell.lock().unwrap().numel();
-                        Some(ids)
-                    }
-                    None => None,
+                        let held = cell.lock().unwrap().numel();
+                        anyhow::Ok(held)
+                    });
+                    (Some(ids?), Some(bounds?))
                 }
+                None => (None, None),
             };
             let pass = self.ctx().table.get(&this)?;
             if pass.is_bound() {
                 return Ok(Err("forward pass program is already attached".to_string()));
             }
             let model = crate::model::model();
-            let count = match &pass.bindings.state {
-                Some(state) => state.lanes.len(),
-                None => pass.bindings.lanes.len().max(1),
+            let stated = pass.bindings.state.as_ref().map(|state| state.lanes.len());
+            let count = match lane_count(stated, embed_bounds, pass.bindings.lanes.len()) {
+                Ok(count) => count,
+                Err(error) => return Ok(Err(error)),
             };
-            if pass.bindings.lanes.len() > count {
-                return Ok(Err(format!(
-                    "lane {} binds a switch, an input, a group or media, and the pass's \
-                     `state` binds {count} working set(s): one a lane",
-                    pass.bindings.lanes.len() - 1
-                )));
-            }
             let mut lanes = pass.bindings.lanes.clone();
             lanes.resize_with(count, Default::default);
             let mut decls = Vec::with_capacity(count);
@@ -2009,7 +2040,7 @@ pub(crate) fn eta_output(output: &poem_ir::OutputDecl) -> eta_ir::registry::Outp
 
 #[cfg(test)]
 mod tests {
-    use super::{input_rows, state_rebind_diff, validate_input_channel};
+    use super::{input_rows, lane_count, state_rebind_diff, validate_input_channel};
     use crate::pipeline::instance::{InputBinding, StateBinding};
     use eta_ir::types::Dtype;
 
@@ -2417,6 +2448,29 @@ mod tests {
                 && err.contains("can never fit"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_pass_binding_no_state_counts_its_lanes_by_its_embed_indptr() {
+        // Working sets count them where a pass binds any, whatever `embed` holds.
+        assert_eq!(lane_count(Some(2), Some(9), 1), Ok(2));
+        assert_eq!(lane_count(None, Some(9), 0), Ok(8));
+        // A lane that binds nothing is one of the count all the same.
+        assert_eq!(lane_count(None, Some(4), 2), Ok(3));
+        // No ids: the lanes that bind something, or one.
+        assert_eq!(lane_count(None, None, 0), Ok(1));
+        assert_eq!(lane_count(None, None, 3), Ok(3));
+        for bounds in [0, 1] {
+            let why = lane_count(None, Some(bounds), 0).unwrap_err();
+            assert!(why.contains(&format!("holds {bounds} element(s)")), "{why}");
+        }
+        let why = lane_count(None, Some(3), 4).unwrap_err();
+        assert!(
+            why.contains("lane 3 binds") && why.contains("into 2 lane(s)"),
+            "{why}"
+        );
+        let why = lane_count(Some(1), Some(3), 2).unwrap_err();
+        assert!(why.contains("binds 1 working set(s)"), "{why}");
     }
 
     fn a_rebind_changes_working_sets_not_geometry() {
