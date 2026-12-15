@@ -240,7 +240,7 @@ fn conformer_encoders_answer_transformers() {
         };
         let want = take(CLIPS.iter().sum());
         let want_features = take(f.features);
-        let trace = traced(&Source::dir(&models()), f);
+        let trace = traced(&Source::dir(models()), f);
         let conv = distance(&features(&trace), want_features);
         let conv_f32 = distance(&features(&in_f32(trace.clone())), want_features);
         eprintln!(
