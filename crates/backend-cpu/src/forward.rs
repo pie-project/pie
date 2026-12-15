@@ -624,10 +624,15 @@ impl Forward {
                     v.len()
                 ));
             }
+            // A plane declared f32 is read at f32; any other at bf16.
+            let v = match param.dtype {
+                Dtype::F32 => v,
+                _ => v.into_iter().map(bf16).collect(),
+            };
             weights[id] = Some(Held::Floats {
                 rows,
                 width: each,
-                v: std::sync::Arc::new(laid(param.layout, v.into_iter().map(bf16).collect())),
+                v: std::sync::Arc::new(laid(param.layout, v)),
             });
         }
         let mut pre_allreduce = vec![false; trace.values.len()];
