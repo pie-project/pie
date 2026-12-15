@@ -329,7 +329,8 @@ fn gated(
     precisions: Precisions,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    let d = poem_compiler::catalog::deployment(deployment)
+    let d = poem_compiler::catalog::repository()
+        .deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let program = Program::open(&Source::dir(root()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
