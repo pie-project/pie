@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
-use poem::star::Package;
+use poem::star::{Package, Shelf, Source};
 pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
+pub use poem_compiler::identify::Unidentified;
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/packages.rs"));
@@ -255,14 +256,7 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
     let path = if spec.contains('/') || spec.ends_with(".poem") {
         PathBuf::from(spec)
     } else {
-        let exe = std::env::current_exe()
-            .map_err(|e| Refused(format!("`{spec}`: where this executable is: {e}")))?;
-        let dir = exe.parent().unwrap_or(Path::new("."));
-        let file = format!("{spec}.poem");
-        let candidates = [
-            dir.join("../share/pie/models").join(&file),
-            dir.join("../../models").join(&file),
-        ];
+        let candidates = beside_this(spec)?;
         match candidates.iter().find(|p| p.is_file()) {
             Some(path) => path.clone(),
             // A host with no models beside it (a browser's) opens the
@@ -286,18 +280,96 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
 }
 
+/// Where the entry `stem` is looked for beside this executable.
+fn beside_this(stem: &str) -> Result<[PathBuf; 2], Refused> {
+    let exe = std::env::current_exe()
+        .map_err(|e| Refused(format!("`{stem}`: where this executable is: {e}")))?;
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    let file = format!("{stem}.poem");
+    Ok([
+        dir.join("../share/pie/models").join(&file),
+        dir.join("../../models").join(&file),
+    ])
+}
+
+/// The entries this build embeds, each by its stem.
+pub fn entries() -> &'static [&'static str] {
+    static ENTRIES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        embedded::PACKAGES
+            .iter()
+            .filter(|(_, files)| matches!(files, [(_, text)] if poem::star::is_entry(text)))
+            .map(|(name, _)| *name)
+            .collect()
+    });
+    &ENTRIES
+}
+
+/// The entry that reads the checkpoint at `checkpoint` (a directory or a
+/// GGUF, `source` opened and `metadata` described), serving it as stored, of
+/// those this build embeds: told by its tensors' names and shapes, and, among
+/// entries those do not tell apart, by whether each one's statement of its
+/// tokenizer reads the release's.
+pub fn identify_entry(
+    checkpoint: &Path,
+    source: &ztensor::Source,
+    metadata: &checkpoint::file::Metadata,
+    platform: poem::Platform,
+) -> Result<Deployment, Unidentified> {
+    // Each entry as `open_spec` opens it: the file beside this executable,
+    // else the one embedded.
+    let mut shelves: BTreeMap<Option<PathBuf>, Shelf> = BTreeMap::new();
+    let programs = entries().iter().map(|stem| {
+        let beside = beside_this(stem)
+            .ok()
+            .and_then(|paths| paths.into_iter().find(|path| path.is_file()))
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let program = shelves
+            .entry(beside.clone())
+            .or_insert_with(|| {
+                Shelf::over(match &beside {
+                    Some(dir) => Source::dir(dir),
+                    None => embedded_source(entries()),
+                })
+            })
+            .open(&format!("{stem}.poem"))
+            .unwrap_or_else(|why| panic!("this build's entry `{stem}` does not open: {why:#}"));
+        (*stem, program)
+    });
+    let found = poem_compiler::identify::identify_entry(
+        programs,
+        source,
+        metadata,
+        |program| crate::model::tokenizers::refuses(program, checkpoint),
+        platform,
+    )?;
+    for (part, whole) in &found.within {
+        tracing::debug!(
+            "`{part}` reads {checkpoint:?} too, and only a piece of what `{whole}` reads: left out"
+        );
+    }
+    Ok(found.served)
+}
+
+/// The entries `stems` this build embeds, over the libraries it embeds.
+fn embedded_source(stems: &[&str]) -> Source {
+    let entries = embedded::PACKAGES
+        .iter()
+        .filter(|(name, files)| stems.contains(name) && files.len() == 1)
+        .flat_map(|(_, files)| files.iter().copied());
+    let library = embedded::LIBRARY
+        .iter()
+        .map(|(f, s)| (f.strip_prefix("//").unwrap_or(f), *s));
+    Source::files(entries.chain(library)).expect("the files a build embeds are named apart")
+}
+
 /// The entry `stem` this build embeds (`models/<stem>.poem`), opened over
 /// the libraries it embeds; none where it embeds no entry so named.
 fn embedded_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
-    let (_, files) = embedded::PACKAGES
+    embedded::PACKAGES
         .iter()
         .find(|(name, files)| *name == stem && files.len() == 1 && files[0].0 == file)?;
-    let library = embedded::LIBRARY
-        .iter()
-        .map(|(f, s)| (f.strip_prefix("//").unwrap_or(f), *s));
-    let opened = poem::star::Source::files(files.iter().copied().chain(library))
-        .and_then(|source| poem::star::Program::open(&source, &file))
+    let opened = poem::star::Program::open(&embedded_source(&[stem]), &file)
         .map_err(|e| Refused(format!("`{stem}` (embedded): {e:#}")));
     Some(opened)
 }

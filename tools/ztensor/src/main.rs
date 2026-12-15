@@ -259,7 +259,7 @@ impl ui::Report for ArtifactInfo {
         println!("{}", palette.bold(ui::short_path(&self.path)));
         let mut table = Table::new([Align::Left, Align::Left], 1);
         let mut row = |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
-        if let Some(deployment) = &self.deployment {
+        if let Some(deployment) = self.deployment.as_ref().filter(|d| !d.is_empty()) {
             row("deployment", deployment.clone());
         }
         if let Some(backend) = &self.backend {

@@ -126,6 +126,9 @@ fn encode(
 #[inferlet::main]
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    envelope
+        .asks_for("/v1/images/generations")
+        .map_err(emit_error)?;
     let req = images::parse(&envelope.body).map_err(emit_error)?;
     let (pngs, trace) = generate(&req).await.map_err(|e| {
         if is_emitted(&e) {

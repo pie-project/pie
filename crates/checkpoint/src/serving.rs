@@ -257,6 +257,9 @@ impl Stamp {
             // The kv a deployment caches at is the config's to choose: no
             // plane of the artifact depends on it.
             let same = match field {
+                // One of a program's target names the program's entry and no
+                // deployment: the host serving it matched the entry.
+                Field::Deployment if artifact.is_empty() && self.package.ends_with(".poem") => true,
                 Field::Deployment => without_kv(&artifact) == without_kv(&wanted),
                 _ => artifact == wanted,
             };

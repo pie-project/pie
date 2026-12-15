@@ -626,7 +626,9 @@ pub struct ModelConfig {
     /// (`qwen35_d0p8b`, a file of the installed models) or a path to one
     /// (`./my_model.poem`). It serves the checkpoint (a directory or a
     /// GGUF) as stored: of the keys below, `kv_dtype` alone applies.
-    /// Unstated, the catalog's packages identify the checkpoint.
+    /// Unstated, the entry an artifact's stamp names serves it; a checkpoint
+    /// is served by the one entry that reads it, told by its tensors' names
+    /// and shapes, else by a package of the catalog.
     #[serde(default)]
     pub spec: Option<String>,
     /// The weight precision to serve (`bf16`, `u4g64`, or a mixed recipe's
@@ -743,22 +745,27 @@ impl ModelConfig {
                 !spec.trim().is_empty(),
                 "model.spec must name an entry or a path"
             );
-            // A program serves its checkpoint as stored: what these keys
-            // pick, the checkpoint states.
-            for (stated, key) in [
-                (self.weight_precision.is_some(), "weight_precision"),
-                (!self.skip_parts.is_empty(), "skip_parts"),
-                (self.drafter.is_some(), "drafter"),
-                (self.rope_scaling.is_some(), "rope_scaling"),
-            ] {
-                ensure!(
-                    !stated,
-                    "model.{key} does not apply to a program (`model.spec = {spec:?}`), which \
-                     serves the checkpoint as it is stored: delete it"
-                );
-            }
+            self.refuse_unserved_keys(spec)?;
         }
         self.overrides()?;
+        Ok(())
+    }
+
+    /// Refuses the keys a program, `spec`, has no use for: it serves its
+    /// checkpoint as stored, and what these pick, the checkpoint states.
+    pub(crate) fn refuse_unserved_keys(&self, spec: &str) -> Result<()> {
+        for (stated, key) in [
+            (self.weight_precision.is_some(), "weight_precision"),
+            (!self.skip_parts.is_empty(), "skip_parts"),
+            (self.drafter.is_some(), "drafter"),
+            (self.rope_scaling.is_some(), "rope_scaling"),
+        ] {
+            ensure!(
+                !stated,
+                "model.{key} does not apply to a program (`model.spec = {spec:?}`), which \
+                 serves the checkpoint as it is stored: delete it"
+            );
+        }
         Ok(())
     }
 }

@@ -12,6 +12,8 @@ pub mod cse;
 pub mod error;
 pub mod expert;
 pub mod fuse;
+#[cfg(feature = "star")]
+pub mod identify;
 pub mod kernels;
 pub mod layout;
 pub mod lowering;

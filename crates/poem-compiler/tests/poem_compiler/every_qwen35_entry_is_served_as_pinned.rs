@@ -7,9 +7,10 @@
 //! older deployment was compared with its program served from the
 //! checkpoint it stores (84 of the 99 alike, 10 imported; the 4 reading
 //! ModelOpt's NVFP4 experts against bf16 an older package's recipe, and no
-//! release storing 8-bit affine codes, pin nothing). Each row names the
-//! older deployment it stands for, the checkpoint (its dimensions and
-//! layout) and what was asked of the program.
+//! release storing 8-bit affine codes, pin nothing), but for Qwen 3.8 27B's
+//! DFlash2 beside its tower, compared and pinned when the package gained it.
+//! Each row names the older deployment it stands for, the checkpoint (its
+//! dimensions and layout) and what was asked of the program.
 //!
 //! Regenerate the digests (and say in the commit why they moved):
 //!
@@ -28,18 +29,18 @@ use poem_ir::Platform;
 use crate::equivalence::{Dflash, Layout, Qwen35, Readout, Scratch, models, qwen35_checkpoint};
 
 /// An older deployment, as a program serves it.
-struct Pin {
+pub(crate) struct Pin {
     /// The older deployment it stands for.
-    older: &'static str,
-    entry: &'static str,
+    pub(crate) older: &'static str,
+    pub(crate) entry: &'static str,
     /// The checkpoint: how it spells its tensors, and its dimensions.
-    layout: Layout,
-    dims: Qwen35,
-    kv: Dtype,
+    pub(crate) layout: Layout,
+    pub(crate) dims: Qwen35,
+    pub(crate) kv: Dtype,
     /// Imported to this one dtype; else served as stored.
-    target: Option<Dtype>,
-    parts: &'static [&'static str],
-    drafter: Option<&'static str>,
+    pub(crate) target: Option<Dtype>,
+    pub(crate) parts: &'static [&'static str],
+    pub(crate) drafter: Option<&'static str>,
 }
 
 fn pins_file() -> PathBuf {
@@ -103,7 +104,7 @@ fn served(pin: &Pin) -> Result<(String, String), String> {
 }
 
 #[test]
-#[ignore = "builds and reads 94 release-size checkpoints"]
+#[ignore = "builds and reads 95 release-size checkpoints"]
 fn every_release_size_qwen35_entry_is_served_as_pinned() {
     let update = std::env::var_os("PIE_PIN_UPDATE").is_some_and(|v| v == "1");
     let mut is = BTreeMap::new();
@@ -139,7 +140,7 @@ fn every_release_size_qwen35_entry_is_served_as_pinned() {
     );
 }
 
-const PINS: &[Pin] = &[
+pub(crate) const PINS: &[Pin] = &[
     Pin {
         older: "qwen36-27b-mtp-u4g64-kv-bf16",
         entry: "qwen36_27b.poem",
@@ -516,6 +517,45 @@ const PINS: &[Pin] = &[
         kv: Dtype::Bf16,
         target: Some(Dtype::U4g64),
         parts: &[],
+        drafter: Some("dflash2"),
+    },
+    Pin {
+        older: "qwen38-27b-vision-dflash2-u4g64-kv-bf16",
+        entry: "qwen38_27b.poem",
+        layout: Layout::Hf,
+        dims: Qwen35 {
+            vocab: 248320,
+            hidden: 5120,
+            layers: 64,
+            attn_every: 4,
+            q_heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            k_heads: 16,
+            v_heads: 48,
+            k_dim: 128,
+            v_dim: 128,
+            conv_kernel: 4,
+            inter: 17408,
+            tied: false,
+            vision: Some((27, 1152, 4304)),
+            mtp: false,
+            eagle: false,
+            routed: None,
+            dflash: Some(Dflash {
+                taps: 5,
+                blocks: 5,
+                q_heads: 32,
+                kv_heads: 8,
+                head_dim: 128,
+                inter: 17408,
+                conv: Some((2, 16)),
+                readout: Some((Readout::Selector, 256)),
+            }),
+        },
+        kv: Dtype::Bf16,
+        target: Some(Dtype::U4g64),
+        parts: &["vision"],
         drafter: Some("dflash2"),
     },
     Pin {

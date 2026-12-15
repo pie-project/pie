@@ -84,6 +84,7 @@ qwen38-27b-mtp-bf16-kv-bf16 24469272e0e7d6bb 55e421cef9d207d3
 qwen38-27b-mtp-u4g64-kv-bf16 f4590c0f85e5c010 c238a33813ed5ddb
 qwen38-27b-u4g64-kv-bf16 5a351dc4967004ff 13edee27e3b8d701
 qwen38-27b-u4g64-kv-e4m3 b36d01c99a1ab64e 13edee27e3b8d701
+qwen38-27b-vision-dflash2-u4g64-kv-bf16 b4166b6f637e5d9d 6d5dfb20418c29b1
 qwen38-27b-vision-mtp-bf16-kv-bf16 7d201bc3cd38963e 649d183c3e039fbd
 qwen38-27b-vision-u4g64-kv-bf16 6ed678ffda164599 78883227db4f493a
 qwen38-max-bf16-kv-bf16 559852c45192f218 32098a6becdc95a3

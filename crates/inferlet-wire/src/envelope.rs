@@ -22,7 +22,9 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::error::ApiError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Envelope {
@@ -89,6 +91,21 @@ fn strings(value: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 impl Envelope {
+    /// Whether the request asks for `path`, the one API a driver serves: a
+    /// 404 for one that came by another route. The API routes all launch the
+    /// model's driver, and their bodies read alike (a completion's `prompt`
+    /// is a picture's too). An input that names no path is `path`'s.
+    pub fn asks_for(&self, path: &str) -> Result<(), ApiError> {
+        match self.path.trim_end_matches('/') {
+            "" => Ok(()),
+            asked if asked == path => Ok(()),
+            asked => Err(ApiError::new(
+                404,
+                json!({"error": {"message": format!("this model serves `{path}`, not `{asked}`"), "type": "invalid_request_error", "param": null, "code": null}}),
+            )),
+        }
+    }
+
     pub fn parse(input: &str) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(input).map_err(|e| format!("input is not JSON: {e}"))?;
@@ -156,7 +173,41 @@ impl Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    /// What every chat driver reads its request by.
+    #[test]
+    fn a_chat_driver_refuses_the_apis_it_does_not_serve() {
+        for path in ["/v1/embeddings", "/v1/images/generations"] {
+            let body = json!({"input": "x", "prompt": "x", "messages": []});
+            let asked = Envelope::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
+            let why = crate::parse_chat(&asked).err().expect("refused");
+            assert_eq!(why.status, 404);
+            assert!(why.body.to_string().contains(path), "{}", why.body);
+        }
+    }
+
+    #[test]
+    fn a_request_for_another_api_is_a_404() {
+        let to = |path: &str| Envelope::parse(&json!({"path": path, "body": {}}).to_string());
+        let images = "/v1/images/generations";
+        assert!(to(images).unwrap().asks_for(images).is_ok());
+        assert!(
+            to("/v1/images/generations/")
+                .unwrap()
+                .asks_for(images)
+                .is_ok()
+        );
+        // A body handed to the driver by itself.
+        assert!(
+            Envelope::parse(r#"{"prompt":"x"}"#)
+                .unwrap()
+                .asks_for(images)
+                .is_ok()
+        );
+        let why = to("/v1/completions").unwrap().asks_for(images).unwrap_err();
+        assert_eq!(why.status, 404);
+        assert!(why.body.to_string().contains(images), "{}", why.body);
+    }
 
     #[test]
     fn envelope_every_case() {

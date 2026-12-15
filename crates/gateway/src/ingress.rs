@@ -6,10 +6,12 @@ pub mod ws;
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{get, post},
 };
 
 use crate::GatewayState;
+use crate::worker::MAX_CLIENT_FRAME_BYTES;
 
 pub fn router(state: GatewayState) -> Router {
     let router = Router::new()
@@ -31,5 +33,7 @@ pub fn router(state: GatewayState) -> Router {
         .fold(router, |router, (path, inferlet)| {
             router.route(path, compat::route(inferlet))
         })
+        // A request is as large here as over the socket.
+        .layer(DefaultBodyLimit::max(MAX_CLIENT_FRAME_BYTES))
         .with_state(state)
 }
