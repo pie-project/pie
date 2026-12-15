@@ -517,25 +517,24 @@ impl Pool {
     }
 
     /// Holds the top's heaps under the bottom's first `chunks` chunks mapped
-    /// for it, zeroing those from `fresh` on (newly committed).
+    /// for it.
     ///
     /// # Safety
     ///
-    /// No frame reads the chunks zeroed or given back.
+    /// No frame reads the chunks given back.
     #[cfg(target_vendor = "apple")]
-    unsafe fn hold_seam(&mut self, chunks: u32, fresh: u32) -> Result<()> {
+    unsafe fn hold_seam(&mut self, chunks: u32) -> Result<()> {
         if self.act == 0 {
             return Ok(());
         }
         let start = self.last_start();
         let end = (u64::from(chunks) * self.chunk_bytes).saturating_sub(start);
-        let fresh = (u64::from(fresh) * self.chunk_bytes).saturating_sub(start);
         let part = self
             .parts
             .last_mut()
             .expect("a pool has one buffer at least");
         // SAFETY: the caller's contract above.
-        unsafe { part.store.hold_low(end, fresh) }
+        unsafe { part.store.hold_low(end) }
     }
 
     /// Where the backed top starts in bytes ([`pinned_from`]); the range's
@@ -951,7 +950,7 @@ impl Pool {
             elastic::map_all(&mut targets)?;
             // SAFETY: these chunks are no frame's yet. Defer clearing the seam
             // until all mappings succeed, then fill from the pool's old end.
-            unsafe { self.hold_seam(chunks, chunks)? };
+            unsafe { self.hold_seam(chunks)? };
             let from = u64::from(self.committed_chunks()) * self.chunk_bytes;
             #[cfg(not(feature = "test-slot-fill"))]
             self.zero(from, bytes - from)?;
@@ -978,9 +977,9 @@ impl Pool {
         #[cfg(target_vendor = "apple")]
         {
             let chunks = self.chunks_of(segments);
-            // SAFETY: the caller's contract below: the chunks given back are
+            // SAFETY: the caller's contract above: the chunks given back are
             // no frame's.
-            unsafe { self.hold_seam(chunks, u32::MAX)? };
+            unsafe { self.hold_seam(chunks)? };
             let bytes = (u64::from(chunks) * self.chunk_bytes).min(self.pinned_from());
             let shares = self.shares(bytes);
             let mut targets: Vec<elastic::Target<'_>> = self
