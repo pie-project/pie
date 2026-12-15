@@ -182,7 +182,7 @@ fn qwen3_tts() -> TokenizerSpec {
         kind: Kind::ByteBpe {
             split: Some(
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-                    .to_string(),
+                    .into(),
             ),
             prefer_whole_token: false,
             nfc: true,
