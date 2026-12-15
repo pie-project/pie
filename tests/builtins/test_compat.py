@@ -287,6 +287,22 @@ def test_named_tool_call_streaming(http: Http):
     assert finishes[-1] == "tool_calls", finishes
 
 
+def test_named_tool_is_called_once(http: Http):
+    # The question asks for three calls; a choice that names the tool makes one.
+    status, _, text = chat(
+        http,
+        messages=[{"role": "user", "content": "Get the weather in Tokyo, in Paris and in London."}],
+        tools=[WEATHER_TOOL],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        max_tokens=256,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert status == 200, text
+    choice = json.loads(text)["choices"][0]
+    assert len(choice["message"]["tool_calls"]) == 1, choice
+    assert choice["finish_reason"] == "tool_calls", choice
+
+
 def test_tool_result_round_trip(http: Http):
     status, _, text = chat(
         http,
@@ -332,6 +348,23 @@ def test_json_schema(http: Http):
     content = json.loads(text)["choices"][0]["message"]["content"]
     parsed = json.loads(content)
     assert isinstance(parsed["city"], str) and isinstance(parsed["population"], int), parsed
+
+
+def test_json_schema_top_level_number(http: Http):
+    # Such a grammar could end after any digit and could go on as well: the
+    # answer ends where the model stops, not at the first digit.
+    for kind, number in (("integer", "48151623"), ("number", "2718.28")):
+        status, _, text = chat(
+            http,
+            messages=[{"role": "user", "content": f"Repeat this number exactly, and nothing else: {number}"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": kind}}},
+            max_tokens=32,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        assert status == 200, text
+        choice = json.loads(text)["choices"][0]
+        assert choice["message"]["content"] == number, choice
+        assert choice["finish_reason"] == "stop", choice
 
 
 def test_json_schema_while_thinking(http: Http):
@@ -1306,8 +1339,10 @@ TESTS = [
     test_forced_tool_call,
     test_forced_tool_call_while_thinking,
     test_named_tool_call_streaming,
+    test_named_tool_is_called_once,
     test_tool_result_round_trip,
     test_json_schema,
+    test_json_schema_top_level_number,
     test_json_schema_while_thinking,
     test_json_object,
     test_structural_tag,
