@@ -43,7 +43,7 @@ pub use request::{
     Effort, Message, Request, ResponseFormat, Role, StructuralTag, Structure, Thinking, ToolCall,
     ToolChoice,
 };
-pub use run::{Finish, Outcome, run};
+pub use run::{Finish, Outcome, check, run};
 
 /// Runs `futures` side by side to their ends, their outputs in order: the
 /// `n` choices of one request, each its own generation, fly together.
