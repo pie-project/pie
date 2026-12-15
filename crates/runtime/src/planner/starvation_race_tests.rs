@@ -1478,7 +1478,7 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             "{error}"
         );
         assert!(
-            error.to_string().contains("this process alone holds"),
+            error.to_string().contains("could not free enough memory"),
             "{error}"
         );
         assert_eq!(error.code(), Some(super::STARVED));

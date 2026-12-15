@@ -228,6 +228,7 @@ fn kv_shortage_reclaims_recurrent_checkpoints_without_a_segment_walker() {
 #[cfg(not(target_arch = "wasm32"))]
 async fn snapshot_reclaims_idle_recurrent_checkpoint() {
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use futures::FutureExt;
@@ -306,6 +307,14 @@ async fn snapshot_reclaims_idle_recurrent_checkpoint() {
         Ok(Err(error)) => panic!("a snapshot load holds the room: {error}"),
         Ok(Ok(_)) => panic!("the draw did not wait for the snapshot load"),
     }
+    planner.poke();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), ask.as_mut())
+            .await
+            .is_err(),
+        "the draw must still wait while the snapshot loads"
+    );
+    assert_eq!(planner.stats.stall_dumps.load(Ordering::Relaxed), 0);
     let reading = async move {
         let _load = grant;
         std::future::pending::<()>().await
