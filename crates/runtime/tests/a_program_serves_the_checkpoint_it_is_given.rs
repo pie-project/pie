@@ -229,6 +229,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
             has_lora: false,
             adapter_attachments: false,
             rs_snapshots: 0,
+            step_snapshots: 0,
             budget: eta_ir::validate::Budget {
                 room_bytes: 1 << 20,
                 submit: None,
