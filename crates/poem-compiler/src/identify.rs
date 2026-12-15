@@ -1,6 +1,6 @@
 //! Which model entry reads a checkpoint nothing named one for: told from the
-//! names and shapes its headers state, never from a word of its
-//! configuration, and never by a guess between entries that read it alike.
+//! names and shapes its headers state and the configuration facts each
+//! entry states of itself (`checkpoint(..., states = ...)`), and never by a guess between entries that read it alike.
 
 use std::collections::BTreeSet;
 
@@ -35,8 +35,8 @@ impl std::fmt::Display for Unidentified {
             ),
             Self::Several { entries } => write!(
                 f,
-                "several model entries read this checkpoint alike, and its weights do not tell \
-                 which it is: {}; name one (`--spec <entry>`, or `[model] spec` in a config)",
+                "several model entries read this checkpoint alike, and nothing it states tells \
+                 which it is: {}",
                 entries
                     .iter()
                     .map(|e| format!("`{e}`"))
@@ -48,6 +48,21 @@ impl std::fmt::Display for Unidentified {
 }
 
 impl std::error::Error for Unidentified {}
+
+impl Unidentified {
+    /// This refusal, and where several entries read the checkpoint, the
+    /// `command` that names each, a line apiece, for its host to print.
+    #[must_use]
+    pub fn naming_each(&self, command: impl Fn(&str) -> String) -> String {
+        match self {
+            Self::None { .. } => self.to_string(),
+            Self::Several { entries } => std::iter::once(format!("{self}; name one:"))
+                .chain(entries.iter().map(|entry| format!("  {}", command(entry))))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
 
 /// An entry that reads the checkpoint whole, and the tensors its weights of
 /// no part read.

@@ -18,7 +18,7 @@ load("./checkpoints.poem", "read_bank", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "attention", "rmsnorm")
-load("./qwen3.poem", "CHAT", "CHAT_2507", "TOKENIZER")
+load("./qwen3.poem", "CHAT", "CHAT_2507", "TOKENIZER", "turns_at")
 
 # The dtypes a release keeps its planes at, its tables at the compute dtype
 # beside them: Qwen's block FP8 and ModelOpt's NVFP4. A target is a stored
@@ -104,17 +104,19 @@ def read_hf(b, s, mlx):
             for leg, name in [(w.gate, "gate_proj"), (w.up, "up_proj"), (w.down, "down_proj")]:
                 read_bank(b, leg, [[e(i, name)] for i in range(count)])
 
-def checkpoints(b, s):
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
+            states = turns_at(c.theta),
             extra = lambda b, s: read_hf(b, s, False),
         ),
         checkpoint(
             "mlx",
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.switch_mlp.down_proj.weight"),
+            states = turns_at(c.theta),
             extra = lambda b, s: read_hf(b, s, True),
         ),
     ]
@@ -151,7 +153,7 @@ def qwen3_moe(c, layers = None, experts = None):
     return model(
         s,
         forward,
-        checkpoints = checkpoints,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
         precisions = precisions,
         driver = "chatml",
         driver_args = getattr(c, "chat", CHAT),

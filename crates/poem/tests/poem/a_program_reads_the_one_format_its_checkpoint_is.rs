@@ -250,14 +250,53 @@ fn a_dimension_the_checkpoint_disagrees_on_fails_on_its_extent() {
 }
 
 #[test]
-fn a_program_s_format_states_no_configuration_nor_map() {
-    let stating = ENTRY.replace(
-        "extra = read_hf)",
-        "extra = read_hf, states = [config(\"hidden_size\", 16)])",
+fn a_checkpoint_whose_configuration_disagrees_with_the_format_is_refused() {
+    use ztensor::format::cbor::Value;
+    let stating = |states: &str| {
+        ENTRY.replace(
+            "extra = read_hf)",
+            &format!("extra = read_hf, states = {states})"),
+        )
+    };
+    let p = program(&stating(r#"{"rope_theta": 1e6, "rope.theta": 1e6}"#)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let import = |config: Option<Value>| {
+        let src = checkpoint(dir.path(), &HF);
+        let src = match config {
+            Some(config) => src.with_attribute("config", config),
+            None => src,
+        };
+        p.import(&src, Platform::Cuda, &serving(&["vision"]))
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+    };
+    let map = |key: &str, value| Value::Map(vec![(Value::Text(key.into()), value)]);
+    assert_eq!(import(None), Ok(()), "no configuration");
+    assert_eq!(import(Some(map("eps", Value::Uint(1)))), Ok(()), "silent");
+    assert_eq!(
+        import(Some(map("rope_theta", Value::Uint(1_000_000)))),
+        Ok(())
     );
+    for (config, key) in [
+        (map("rope_theta", Value::Uint(5_000_000)), "`rope_theta`"),
+        (map("rope", map("theta", Value::Float(5e6))), "`rope.theta`"),
+    ] {
+        let why = import(Some(config)).unwrap_err();
+        assert!(
+            why.contains(key) && why.contains("5000000") && why.contains("built for 1000000"),
+            "{why}"
+        );
+    }
+
     // Refused when it is opened: its formats are probed then.
-    let why = format!("{:#}", program(&stating).unwrap_err());
-    assert!(why.contains("states a configuration"), "{why}");
+    for states in [r#"{"rope_theta": "theta"}"#, "{1: 1.0}", "[1.0]"] {
+        let why = format!("{:#}", program(&stating(states)).unwrap_err());
+        assert!(why.contains("format states"), "{why}");
+    }
+}
+
+#[test]
+fn a_program_reads_weights_in_its_body_or_lists_formats() {
     let dir = tempfile::tempdir().unwrap();
     let src = checkpoint(dir.path(), &HF);
 

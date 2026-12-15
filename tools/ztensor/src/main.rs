@@ -86,8 +86,9 @@ pub struct ImportArgs {
     pub deployment: Option<String>,
 
     /// A model's program, by its entry (`qwen35_d0p8b`, or a `.poem` path),
-    /// imported to the target `--weights` states.
-    #[arg(long, value_name = "ENTRY", requires = "weights")]
+    /// imported to the target `--weights` states, or as the checkpoint is
+    /// stored where none is given.
+    #[arg(long, value_name = "ENTRY")]
     pub spec: Option<String>,
 
     /// The precision `--spec`'s target holds its weights at (`bf16`, `u4g64`,
@@ -99,12 +100,13 @@ pub struct ImportArgs {
     #[arg(long, value_name = "DTYPE", requires = "spec")]
     pub kv: Option<String>,
 
-    /// The parts `--spec`'s target serves (`vision`), comma-separated.
+    /// The parts `--spec`'s target serves (`vision`), comma-separated; as
+    /// stored, it serves those the checkpoint holds.
     #[arg(
         long,
         value_name = "PART,...",
         value_delimiter = ',',
-        requires = "spec"
+        requires = "weights"
     )]
     pub parts: Vec<String>,
 
@@ -446,7 +448,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 deployment: args.deployment,
                 spec: args.spec.map(|entry| import::SpecTarget {
                     entry,
-                    weights: args.weights.unwrap_or_default(),
+                    weights: args.weights,
                     kv: args.kv,
                     parts: args.parts,
                     drafter: args.drafter,

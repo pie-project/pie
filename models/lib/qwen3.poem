@@ -203,7 +203,12 @@ def read_hf(b, s):
     if hasattr(s, "mtp"):
         read_mtp(b, s.mtp)
 
-def checkpoints(b, s):
+def turns_at(theta):
+    """What a Qwen configuration states of a rope turning at `theta`, under
+    the key of Transformers 4 and that of 5: no weight's shape shows it."""
+    return {"rope_theta": theta, "rope_parameters.rope_theta": theta}
+
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
@@ -213,6 +218,7 @@ def checkpoints(b, s):
                 and has("model.layers.0.self_attn.q_norm.weight")
                 and not has("model.layers.0.mlp.experts.0.down_proj.weight")
             ),
+            states = turns_at(c.theta),
             extra = read_hf,
         ),
     ]
@@ -277,7 +283,7 @@ def qwen3(c, layers = None, yarn = None):
     return model(
         s,
         forward,
-        checkpoints = checkpoints,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
         parts = parts,
         exclusive = [["mtp", "self"]] if drafts else [],
         precisions = precisions,
