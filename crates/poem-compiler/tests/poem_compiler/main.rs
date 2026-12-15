@@ -10,6 +10,7 @@ mod each_qwen_and_deepseek4_size_states_its_release_s_tokenizer;
 mod each_size_reads_its_release_s_tokenizer;
 mod each_tokenizer_source_spells_as_its_release_s_reference;
 mod equivalence;
+mod every_gemma_entry_states_its_chat_template;
 mod every_gpt_group_entry_states_its_chat_template;
 mod flux_2_dims;
 mod hunyuan_image_3_dims;

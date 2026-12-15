@@ -20,6 +20,7 @@ D12B = struct(
     sm_scale = 1.0,
     softcap = 30.0,
     norm_eps = 1e-6,
+    thought_cue = True,
 )
 
 MODEL = gemma4(D12B)

@@ -332,4 +332,6 @@ def gemma3(c, layers = None):
         precisions = precisions,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
+        driver = "gemma",
+        driver_args = {"format": "gemma3"},
     )

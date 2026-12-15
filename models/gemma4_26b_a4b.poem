@@ -55,6 +55,7 @@ A4B = struct(
         mask_token = 4,
         proposals_from = 1,
     ),
+    thought_cue = True,
 )
 
 MODEL = gemma4(A4B)
