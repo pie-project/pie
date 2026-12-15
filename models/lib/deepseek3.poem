@@ -245,7 +245,8 @@ def read(b, s):
 
 def deepseek3(c, layers = None, experts = None):
     """The DeepSeek-V3 model of dimensions `c`, `layers` deep and `experts`
-    routed experts wide (`c`'s if none)."""
+    routed experts wide (`c`'s if none); V3's tokenizer unless `c.tokenizer`
+    states another (or none, as a synthetic miniature does)."""
     layers = layers or c.layers
     experts = experts or c.experts
     s = struct(
@@ -253,7 +254,7 @@ def deepseek3(c, layers = None, experts = None):
         head = linear(c.hidden, c.vocab, dtype.bf16),
         layers = [decoder_layer(l, c, experts) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+        tokenizer = getattr(c, "tokenizer", TOKENIZER),
     )
 
     def forward(s, inputs):
@@ -271,7 +272,8 @@ def deepseek3(c, layers = None, experts = None):
         output("logits", ops.linear.lm_head(x, s.head))
 
     def checkpoints(b, s):
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
         return [checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),

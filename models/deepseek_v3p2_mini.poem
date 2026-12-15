@@ -1,7 +1,7 @@
 # A miniature of DeepSeek-V3.2's architecture: four narrow layers, one
 # dense, eight routed experts, a lightning indexer on each.
 
-load("./lib/deepseek3.poem", "deepseek3", "V32_TOKENIZER")
+load("./lib/deepseek3.poem", "deepseek3")
 
 SIZE = struct(
     layers = 4,
@@ -30,7 +30,9 @@ SIZE = struct(
     shared_inter = 1024,
     scaling = 2.5,
     norm_eps = 1e-6,
-    tokenizer = V32_TOKENIZER,
+    # Its 32768-row table holds no DeepSeek vocabulary (128815 ids):
+    # the synthetic checkpoint ships no tokenizer of its own.
+    tokenizer = None,
 )
 
 MODEL = deepseek3(SIZE)
