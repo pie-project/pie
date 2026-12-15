@@ -334,7 +334,10 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
     pass.release_on_drop();
     pass.switch(0, "reading", "schedule")?;
     pass.input(0, "steps", &row(steps as f32))?;
-    pass.input(0, "latent_cells", &row(cells as f32))?;
+    // A schedule whose shift is fixed reads no extent, and its lane none.
+    if lane.inputs.iter().any(|i| i.name == "latent_cells") {
+        pass.input(0, "latent_cells", &row(cells as f32))?;
+    }
     let sig = Channel::new([1, width], crate::eta::dtype::f32);
     let ts = timesteps.then(|| Channel::new([1, width], crate::eta::dtype::f32));
     let ex = experts.then(|| Channel::new([1, width], crate::eta::dtype::f32));
