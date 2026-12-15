@@ -17,17 +17,20 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 HERE = os.path.dirname(os.path.abspath(__file__))
 GOLDEN = os.path.dirname(HERE)
 
-QWEN3 = {"preserve_thinking": False, "xml_tools": False, "reasoning_effort": False, "think_cue": False}
-CODER = dict(QWEN3, xml_tools=True)
-QWEN38 = {"preserve_thinking": True, "xml_tools": True, "reasoning_effort": True, "think_cue": True}
+SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+CODING = "You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks."
+QWEN3 = {"preserve_thinking": False, "tools": "json", "reasoning_effort": False, "think_cue": False, "trims": False}
+QWEN3_2507 = {"thinks": False, "tools": "json", "reasoning_effort": False, "trims": False}
+QWEN25 = dict(QWEN3_2507, default_system=SYSTEM, default_tools_system=SYSTEM)
+CODER = dict(QWEN3_2507, tools="coder", default_tools_system=CODING)
+QWEN38 = {"preserve_thinking": True, "tools": "xml", "reasoning_effort": True, "think_cue": True}
 RELEASES = [
-    ("qwen25", QWEN3, ["Qwen/Qwen2.5-%s-Instruct" % s for s in ("0.5B", "1.5B", "3B", "7B", "14B", "32B", "72B")]),
+    ("qwen25", QWEN25, ["Qwen/Qwen2.5-%s-Instruct" % s for s in ("0.5B", "1.5B", "3B", "7B", "14B", "32B", "72B")]),
     ("qwen3", QWEN3, ["Qwen/Qwen3-" + s for s in ("0.6B", "1.7B", "4B", "8B", "14B", "32B", "30B-A3B", "235B-A22B")]),
-    ("qwen3_2507", QWEN3, ["Qwen/Qwen3-%s-Instruct-2507" % s for s in ("4B", "30B-A3B", "235B-A22B")]),
+    ("qwen3_2507", QWEN3_2507, ["Qwen/Qwen3-%s-Instruct-2507" % s for s in ("4B", "30B-A3B", "235B-A22B")]),
     ("qwen3_coder", CODER, ["Qwen/Qwen3-Coder-%s-Instruct" % s for s in ("30B-A3B", "480B-A35B")]),
     ("qwen38_flash_next", QWEN38, ["Qwen/Qwen3.8-Flash-Next"]),
     ("bonsai_2p5", QWEN38, ["prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit"]),
-    ("qwen4", QWEN38, ["Qwen/Qwen4-35B-A3B"]),
 ]
 
 

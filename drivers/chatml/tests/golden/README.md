@@ -53,9 +53,8 @@ functions call it), and records both sets:
 writes for the same requests, read from its public repository and rendered by
 `harness/releases.py` (which names every repository and the knobs its programs
 state). `src/golden.rs` holds the driver to it, and lists where the two are
-known to differ. It compares text over Qwen3.5's tokenizer, so it does not see
-what a release's own tokenizer lacks: Qwen 2.5's has no `<think>`, and the
-driver refuses a model without one.
+known to differ. It compares text over Qwen3.5's tokenizer, not each
+release's own.
 
     pip install jinja2
     python3 harness/releases.py

@@ -57,12 +57,12 @@ SPECIALS = {
     "</think>": 151668,
 }
 
-# The chatml driver's knobs, as Qwen 3's chat templates have it (the hybrid
-# one and the 2507 Instructs'): Hermes JSON calls, and a cue that opens no
-# thinking block. Known to differ: the 2507s' template knows no thinking, and
-# the driver still writes an empty block for a request that turns it off and
-# keeps the current tool loop's reasoning.
-CHAT = {"preserve_thinking": False, "xml_tools": False, "reasoning_effort": False, "think_cue": False}
+# The chatml driver's knobs, as Qwen 3's chat template has it: Hermes JSON
+# calls, a message as it came, and a cue that opens no thinking block. A
+# config states another template's as `chat`.
+CHAT = {"preserve_thinking": False, "tools": "json", "reasoning_effort": False, "think_cue": False, "trims": False}
+# The 2507 Instructs' template knows no thinking.
+CHAT_2507 = {"thinks": False, "tools": "json", "reasoning_effort": False, "trims": False}
 
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 151669,
@@ -282,5 +282,5 @@ def qwen3(c, layers = None, yarn = None):
         exclusive = [["mtp", "self"]] if drafts else [],
         precisions = precisions,
         driver = "chatml",
-        driver_args = CHAT,
+        driver_args = getattr(c, "chat", CHAT),
     )
