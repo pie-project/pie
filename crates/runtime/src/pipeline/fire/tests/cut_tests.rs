@@ -567,3 +567,6 @@ fn a_masked_pass_is_cut_with_its_rows_masks() {
     assert_eq!(masks.len(), 32);
     assert_eq!(masks[0].runs, [27, 1], "row 27's own mask");
 }
+
+#[path = "reported_media_tests.rs"]
+mod reported_media_tests;
