@@ -14,10 +14,13 @@ held to it with no DeepSeek model on hand:
 - `cue.expected.json`: not compat's but the releases' own. Conversations with
   thinking asked for, refused and unsaid, as the chat templates of V3, R1, an
   R1 distill, R1-0528, V3.1 and V3.2-Exp and the encoders of V3.2 and V4
-  write them, beside the `driver_args` their models state. `harness/cue.py` renders them, at pinned revisions. The
-  test spells the driver's tokens back, so it needs no tokenizer.
+  write them, beside the `driver_args` their models state. `harness/cue.py` renders them, at pinned revisions. One
+  test spells the driver's tokens back, so it needs no tokenizer; another
+  compares them over R1's tokenizer, not each release's own.
 
-`src/golden.rs` checks the driver against them. The parse test runs on the
+`src/golden.rs` checks the driver against them. A prompt is its text's tokens, the
+text encoded whole as a release encodes it: the host encoded the system prompt
+and the tools apart, and split a token where they meet in two recordings. The parse test runs on the
 recorded bytes alone. The render test needs the tokenizer the goldens were
 recorded with, so it is `#[ignore]`d:
 
