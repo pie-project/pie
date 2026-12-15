@@ -1,0 +1,384 @@
+# TRANSITION ONLY: the Llama 4 family sits under `lib/` (the shared helpers' place) while `../llama4.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/llama4.poem`.
+#
+# The Llama 4 family as a program: `llama4(c)` is the model a size's entry
+# binds (`MODEL = llama4(SIZE)`), `c` its dimensions. Interleaved RoPE /
+# NoPE grouped-query attention (iRoPE: every `c.no_rope_every`-th layer
+# global, without rotation, its queries temperature-tuned by position; the
+# rest chunked, rotated, their queries and keys L2-normed where
+# `c.use_qk_norm`), a residual single-request LoRA beside it, and every
+# `c.moe_step`-th layer's MLP routed (top-k sigmoid among `c.experts`, beside
+# a shared expert), the rest dense; and, where `c.vision` states one, the
+# Llama 4 ViT with its pixel-shuffle adapter: the part `vision`. Read from
+# Hugging Face safetensors, multimodal (`language_model.model.`,
+# `vision_model.`, `multi_modal_projector.`) or text-only (`model.`), its
+# experts stacked (as released, gate and up fused) or expert by expert. Its
+# weights state no dtype but the router's (bf16): the deployment's
+# precisions hold them, the table, the head and the tower at the compute
+# dtype of the target a deployment imports to (`precisions(target)`).
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./norm.poem", "rmsnorm_no_scale")
+load("./peft.poem", "residual_lora")
+
+# Llama 4's byte-level BPE: 200000 merges' ids then its specials.
+SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 201135,
+    split = SPLIT_REGEX,
+    prefer_whole_token = True,
+    roles = {"bos": "<|begin_of_text|>"},
+    specials = {
+        "<|begin_of_text|>": 200000,
+        "<|end_of_text|>": 200001,
+        "<|header_start|>": 200005,
+        "<|header_end|>": 200006,
+        "<|eom|>": 200007,
+        "<|eot|>": 200008,
+        "<|image_start|>": 200080,
+        "<|image_end|>": 200081,
+        "<|patch|>": 200092,
+    },
+)
+
+def image(t):
+    """A still stretched to the tower's square, cut into `t.patch`-pixel
+    patches merged `t.merge` x `t.merge`."""
+    return media.image(
+        patch = t.patch,
+        block = t.merge,
+        mrope = False,
+        resize = resize.fixed(height = t.image_size, width = t.image_size),
+        mean = [0.5, 0.5, 0.5],
+        std = [0.5, 0.5, 0.5],
+    )
+
+def attention(c, is_nope, kv):
+    """iRoPE grouped-query attention: chunked and rotated (its queries and
+    keys L2-normed where `c.use_qk_norm`), or global without rotation, its
+    queries temperature-tuned by position."""
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    win = None if is_nope else c.chunk_size
+    s = struct(
+        q = linear(c.hidden, q_w),
+        k = linear(c.hidden, kv_w),
+        v = linear(c.hidden, kv_w),
+        o = linear(q_w, c.hidden),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions, scaling):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        if not is_nope:
+            q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(interleaved = True), k = k, scaling = scaling)
+            if c.use_qk_norm:
+                q = rmsnorm_no_scale(q, hd, c.norm_eps)
+                k = rmsnorm_no_scale(k, hd, c.norm_eps)
+        else:
+            pos_f = positions.cast(dtype.f32)
+            bucket = ((pos_f + 1.0) * (1.0 / c.floor_scale)).floor()
+            temp = (bucket + 1.0).log() * c.attn_scale + 1.0
+            q = (q.cast(dtype.f32) * temp).cast(q.dtype)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(
+            q,
+            inputs,
+            s.kv,
+            c.q_heads,
+            c.kv_heads,
+            hd,
+            sm_scale,
+            window = win,
+            mask = True,
+            scores = is_nope,
+        )
+        return s.o(o)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, experts, top_k):
+    is_nope = (l + 1) % c.no_rope_every == 0
+    is_moe = (l + 1) % c.moe_step == 0
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(c, is_nope, state([tokens, 2, c.kv_heads, c.head_dim])),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = (
+            moe(
+                c.hidden,
+                c.moe_inter,
+                experts,
+                top_k,
+                None,
+                router_dt = dtype.bf16,
+                score = routing.sigmoid(renormalize = False, scaling = 1.0),
+                shared = swiglu(c.hidden, c.shared_inter),
+                group = "experts",
+            )
+            if is_moe
+            else swiglu(c.hidden, c.inter)
+        ),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        x = s.attn_norm(y)
+        o = s.lora(x, s.attn(x, inputs, positions, scaling))
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def vision_block(t):
+    """One ViT encoder block: pre-LayerNorm 2D-RoPE attention, GELU MLP."""
+    th, ti = t.hidden, t.inter
+    hd = th // t.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    g = "tower"
+    s = struct(
+        norm1 = layernorm(th, eps = t.norm_eps),
+        q_proj = linear(th, th, bias = True, group = g),
+        k_proj = linear(th, th, bias = True, group = g),
+        v_proj = linear(th, th, bias = True, group = g),
+        o_proj = linear(th, th, bias = True, group = g),
+        norm2 = layernorm(th, eps = t.norm_eps),
+        fc1 = linear(th, ti, bias = True, group = g),
+        fc2 = linear(ti, th, bias = True, group = g),
+    )
+
+    def forward(s, y, segments, grid):
+        n = s.norm1(y)
+        q, k, v = s.q_proj(n), s.k_proj(n), s.v_proj(n)
+        q, k = ops.elemwise.rope(q, grid, hd, t.theta, rotary.mrope([0, hd // 4, hd // 4], "interleaved", hd), k = k)
+        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
+        y = residual_add(s.o_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def vision_tower(c, t):
+    """The Llama 4 ViT, its 2x2 pixel-shuffle adapter and projector."""
+    th = t.hidden
+    patch_width = 3 * t.patch * t.patch
+    grid_side = t.image_size // t.patch
+    positions = grid_side * grid_side
+    merged = t.merge * t.merge * th
+    g = "tower"
+    s = struct(
+        patch_embed = linear(patch_width, th, group = g),
+        pos_embed = weight([positions, th]),
+        ln_pre = layernorm(th, eps = t.norm_eps),
+        blocks = [vision_block(t) for _ in range(t.depth)],
+        ln_post = layernorm(th, eps = t.norm_eps),
+        adapter_fc1 = linear(merged, t.adapter_dim, group = g),
+        adapter_fc2 = linear(t.adapter_dim, t.adapter_dim, group = g),
+        mm_proj = linear(t.adapter_dim, c.hidden, group = g),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", grid_side)
+        y = s.ln_pre(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y))
+        for blk in s.blocks:
+            y = blk(y, segments, grid)
+        y = s.ln_post(y)
+        folded = ops.gather.merge_rows(y, t.merge)
+        h = ops.elemwise.gelu(s.adapter_fc1(folded), False)
+        h = ops.elemwise.gelu(s.adapter_fc2(h), False)
+        return s.mm_proj(h)
+
+    return module(s, forward)
+
+def at(x, path):
+    """The field at `path` below `x`, None where a step is None."""
+    for part in path.split("."):
+        if x == None:
+            return None
+        x = x[int(part)] if part.isdigit() else getattr(x, part)
+    return x
+
+def read_moe(b, f, n, c):
+    """A routed layer's router, shared expert and experts: stacked (gate
+    and up fused, as released, stored `[experts, hidden, 2 * inter]` or
+    already `[experts, 2 * inter, hidden]`) or expert by expert."""
+    read_weight(b, f.router, n("feed_forward.router.weight"))
+    read_weight(b, f.shared.gate, n("feed_forward.shared_expert.gate_proj.weight"))
+    read_weight(b, f.shared.up, n("feed_forward.shared_expert.up_proj.weight"))
+    read_weight(b, f.shared.down, n("feed_forward.shared_expert.down_proj.weight"))
+    gu_name = n("feed_forward.experts.gate_up_proj")
+    dn_name = n("feed_forward.experts.down_proj")
+    count = f.gate.shape[0]
+    probing = not b.reads_weights
+    stacked = has(gu_name)
+    upright = stacked and shape(gu_name)[1] == 2 * c.moe_inter and shape(gu_name)[2] == c.hidden
+    if probing or (stacked and upright):
+        read_fused(b, [f.gate, f.up], gu_name, axis = 1)
+        read_tensor(b, f.down, dn_name)
+    if probing or (stacked and not upright):
+        inter, hidden = c.moe_inter, c.hidden
+
+        def leg(name, at, width, rows, cols):
+            enc = stored(name)
+            per = lambda e: src(name).slice(0, e, 1)
+            if at != None:
+                per = lambda e: src(name).slice(0, e, 1).slice(2, at, width)
+            return lambda: concat(0, [per(e).permute([1, rows, cols], [0, 2, 1], enc) for e in range(count)])
+
+        read_expr(b, f.gate, gu_name, leg(gu_name, 0, inter, hidden, inter))
+        read_expr(b, f.up, gu_name, leg(gu_name, inter, inter, hidden, inter))
+        read_expr(b, f.down, dn_name, leg(dn_name, None, None, inter, hidden))
+    if probing or not stacked:
+        e = lambda i, leaf: n("feed_forward.experts.{}.{}.weight".format(i, leaf))
+        read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
+        read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
+        read_bank(b, f.down, [[e(i, "down_proj")] for i in range(count)])
+
+def read_tower(b, t, depth):
+    """The tower under `vision_model.` and `multi_modal_projector.`, read as
+    the part `vision`; `t` None where the part is cut."""
+    tensor = lambda path, name: read_weight(b, at(t, path), name, part = "vision")
+    tensor("patch_embed", "vision_model.patch_embedding.linear.weight")
+    pos_name = "vision_model.positional_embedding_vlm"
+    pos = at(t, "pos_embed")
+
+    def positions():
+        # Stored with a class token's row first, which no patch reads.
+        rows = pos.shape[0]
+        if shape(pos_name)[0] == rows + 1:
+            return src(pos_name).slice(0, 1, rows)
+        return src(pos_name)
+
+    read_expr(b, pos, pos_name, positions, part = "vision")
+    tensor("ln_pre.w", "vision_model.layernorm_pre.weight")
+    tensor("ln_pre.bias", "vision_model.layernorm_pre.bias")
+    tensor("ln_post.w", "vision_model.layernorm_post.weight")
+    tensor("ln_post.bias", "vision_model.layernorm_post.bias")
+    tensor("adapter_fc1", "vision_model.vision_adapter.mlp.fc1.weight")
+    tensor("adapter_fc2", "vision_model.vision_adapter.mlp.fc2.weight")
+    tensor("mm_proj", "multi_modal_projector.linear_1.weight")
+    for l in range(depth):
+        n = lambda leaf: "vision_model.model.layers.{}.{}".format(l, leaf)
+        p = lambda leaf: "blocks.{}.{}".format(l, leaf)
+        for path, name in [
+            ("norm1", "input_layernorm"),
+            ("q_proj", "self_attn.q_proj"),
+            ("k_proj", "self_attn.k_proj"),
+            ("v_proj", "self_attn.v_proj"),
+            ("o_proj", "self_attn.o_proj"),
+            ("norm2", "post_attention_layernorm"),
+            ("fc1", "mlp.fc1"),
+            ("fc2", "mlp.fc2"),
+        ]:
+            tensor(p(path + ".w"), n(name + ".weight"))
+            tensor(p(path + ".bias"), n(name + ".bias"))
+
+def read_safetensors(b, s, c, trunk, head_name, tower = None):
+    read_weight(b, s.embed, trunk + "embed_tokens.weight")
+    read_weight(b, s.final_norm.w, trunk + "norm.weight")
+    read_weight(b, s.head, head_name)
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+        read_weight(b, w.attn_norm.w, n("input_layernorm.weight"))
+        read_weight(b, w.attn.q, n("self_attn.q_proj.weight"))
+        read_weight(b, w.attn.k, n("self_attn.k_proj.weight"))
+        read_weight(b, w.attn.v, n("self_attn.v_proj.weight"))
+        read_weight(b, w.attn.o, n("self_attn.o_proj.weight"))
+        read_weight(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        f = w.mlp
+        if hasattr(f, "router"):
+            read_moe(b, f, n, c)
+        else:
+            read_weight(b, f.gate, n("feed_forward.gate_proj.weight"))
+            read_weight(b, f.up, n("feed_forward.up_proj.weight"))
+            read_weight(b, f.down, n("feed_forward.down_proj.weight"))
+    if tower != None:
+        read_tower(b, getattr(s, "tower", None), tower.depth)
+
+def routed_at(trunk):
+    return has(trunk + "layers.0.feed_forward.router.weight") or has(trunk + "layers.1.feed_forward.router.weight")
+
+def checkpoints(b, s, c):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    t = getattr(c, "vision", None)
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: routed_at("language_model.model."),
+            extra = lambda b, s: read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", tower = t),
+        ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: routed_at("model."),
+            extra = lambda b, s: read_safetensors(b, s, c, "model.", "lm_head.weight"),
+        ),
+    ]
+
+# Llama 4's chat template, by the `llama` driver's knobs: its own header
+# tokens, no date, and calls written as Python.
+CHAT = {"headers": "header_start", "date": "", "pythonic_tools": True}
+
+def llama4(c, layers = None, experts = None):
+    """The Llama 4 model of dimensions `c`, `layers` deep and its MLPs routed
+    among `experts` (`c.layers` and `c.experts` if none: a miniature reads its
+    checkpoint's first ones); with the ViT where `c.vision` states one."""
+    layers = layers or c.layers
+    experts = experts or c.experts
+    top_k = min(c.top_k, experts)
+    t = getattr(c, "vision", None)
+    fields = dict(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c, experts, top_k) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = TOKENIZER,
+    )
+    if t != None:
+        fields["tower"] = vision_tower(c, t)
+    s = struct(**fields)
+    rope_factor = getattr(c, "rope_factor", None)
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        scaling = rope_scaling({
+            "rope_type": "llama3",
+            "factor": rope_factor,
+            "low_freq_factor": c.rope_low_freq_factor,
+            "high_freq_factor": c.rope_high_freq_factor,
+            "original_max_position_embeddings": c.rope_original_max_position,
+        }) if rope_factor != None else None
+        tower = getattr(s, "tower", None)
+        towered = tower(inputs) if tower != None else None
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    def precisions(target):
+        held = {"table": compute(target), "head": compute(target)}
+        if t != None:
+            held["tower"] = compute(target)
+        return held
+
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        parts = {"vision": "tower"} if t != None else {},
+        media = {"vision": image(t)} if t != None else {},
+        precisions = precisions,
+        driver = "llama",
+        driver_args = CHAT,
+    )

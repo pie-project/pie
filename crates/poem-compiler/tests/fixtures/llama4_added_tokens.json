@@ -1,0 +1,14 @@
+{
+ "source": "unsloth/Llama-4-Scout-17B-16E-Instruct (a mirror) tokenizer.json, its added_tokens (config.json boi/eoi/image_token_index 200080/200081/200092). The miniature's weights fixture stores its experts upright, not as the release does: no load plans the miniature's 1024 x 1024 expert transposes; Scout's and Maverick's are stored as released",
+ "added": {
+  "<|begin_of_text|>": 200000,
+  "<|end_of_text|>": 200001,
+  "<|header_start|>": 200005,
+  "<|header_end|>": 200006,
+  "<|eom|>": 200007,
+  "<|eot|>": 200008,
+  "<|image_start|>": 200080,
+  "<|image_end|>": 200081,
+  "<|patch|>": 200092
+ }
+}

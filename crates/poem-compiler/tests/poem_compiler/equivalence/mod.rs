@@ -27,6 +27,7 @@ use poem_compiler::catalog::{Deployment, Refused, one_rank};
 use serde_json::Value;
 
 pub mod altered;
+pub mod closure;
 pub mod deepseek3;
 pub mod deepseek4;
 pub mod diffusion;
@@ -34,6 +35,7 @@ pub mod dots3_note;
 pub mod encoders;
 pub mod ergo;
 pub mod ernie5;
+pub mod falcon;
 pub mod gigachat4;
 pub mod glm4;
 pub mod glm5;
@@ -47,14 +49,18 @@ pub mod infix;
 pub mod inkling;
 pub mod lfm2_moe;
 pub mod lfm3;
+pub mod llama;
+pub mod llama4;
 pub mod mimo2;
 pub mod minicpm5;
 pub mod minimax_m2;
 pub mod minimax_m3;
+pub mod mistral3;
 pub mod muse;
 pub mod nanbeige4;
 pub mod nemotron_h;
 pub mod owl2;
+pub mod phi;
 pub mod quant;
 pub mod qwen;
 pub mod vision_encoders;
@@ -532,7 +538,12 @@ fn media_difference(
             let ids = ids.ok_or_else(|| {
                 format!("`{part}`'s markers: the gate is given no ids of the release's tokenizer")
             })?;
-            for marker in [&was.prefix, &was.placeholder, &was.suffix] {
+            // A package framing a still with no prefix (or suffix) names
+            // no marker there.
+            for marker in [&was.prefix, &was.placeholder, &was.suffix]
+                .into_iter()
+                .filter(|m| !m.is_empty())
+            {
                 let held: Vec<u32> = program
                     .tokenizers()
                     .values()
