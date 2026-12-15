@@ -20,6 +20,7 @@ use poem::star::{Knobs, Program, Source, same_lanes};
 use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
+pub mod deepseek4;
 pub mod qwen;
 
 /// What the gate found alike: the lanes it compared, whether it read a
@@ -982,8 +983,9 @@ fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
     let mut at = 0u64;
     for (name, shape, dtype) in &tensors {
         let width = match *dtype {
+            "I64" => 8,
             "F32" | "U32" => 4,
-            "U8" | "F8_E4M3" => 1,
+            "U8" | "F8_E4M3" | "I8" | "F8_E8M0" => 1,
             _ => 2,
         };
         let end = at + shape.iter().product::<u64>() * width;

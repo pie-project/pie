@@ -1,0 +1,42 @@
+# A miniature of DeepSeek-V4-Pro: source layers 0-4, the two hash-routed
+# layers pooling at 128, the third hash-routed layer with its indexer, then a
+# bias-routed layer of each ratio; sixteen experts.
+
+load("./lib/deepseek4.poem", "deepseek4")
+
+SIZE = struct(
+    layers = 5,
+    vocab = 129280,
+    variant = "v4_flash",
+    hidden = 7168,
+    pool = [128, 128, 4, 128, 4],
+    num_hash_layers = 3,
+    heads = 128,
+    head_dim = 512,
+    q_lora = 1536,
+    kv_latent = 512,
+    o_groups = 16,
+    o_lora = 1024,
+    rope_dim = 64,
+    theta = 10000.0,
+    compress_theta = 160000.0,
+    window = 128,
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 1024,
+    streams = 4,
+    gate_eps = 1e-6,
+    alpha = 2.0,
+    sinkhorn = 20,
+    experts = 16,
+    top_k = 6,
+    moe_inter = 3072,
+    shared_inter = 3072,
+    renorm = True,
+    scaling = 2.5,
+    swiglu_limit = 10.0,
+    norm_eps = 1e-6,
+    draft_experts = 256,
+)
+
+MODEL = deepseek4(SIZE)
