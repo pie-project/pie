@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use crate::common::bf16_bits;
 use backend_cuda::serve::{Clips, Seated};
-use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
+use backend_cuda::{Boot, EveryRung, Graphs, Knobs, Lane, Recording, Shell};
 use poem::ops::{attn, conv};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, trace_hybrid};
 use poem_compiler::{Budget, VoxelLadder};
@@ -153,6 +153,9 @@ fn a_windowed_attention_pools_its_queries() {
             voxels: Some(VoxelLadder::new(max_voxels, 4)),
             knobs: Knobs {
                 pin: Some((Graphs::Off, Some(Recording::Off))),
+                // With no weights to weigh, the load's own fire top is one
+                // row: too few for two lanes.
+                every_rung: Some(EveryRung::To(16)),
                 ..Knobs::default()
             },
             ..crate::common::boot(trace, &contract, &container, Budget::new(4, 16), 64, 4)

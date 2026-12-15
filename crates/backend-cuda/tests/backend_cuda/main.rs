@@ -131,6 +131,7 @@ mod every_suite_step_agrees_with_the_host_interpreter;
 mod masked_axis;
 mod no_shell_reads_the_environment;
 mod routed_experts_stream;
+mod sam2_hiera_answers_the_host;
 #[cfg(feature = "rocm")]
 mod score_rows_gather_and_scatter_on_rocm;
 mod the_operators_fraction_sizes_the_pool;
