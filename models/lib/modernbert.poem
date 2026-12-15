@@ -13,6 +13,7 @@
 # `head` the MLM head's dense, both at the compute dtype whatever an import's
 # target.
 
+load("./attn.poem", "two_sided")
 load("./checkpoints.poem", "read_tensor", "read_weight")
 load("./elemwise.poem", "add_bias", "residual_add")
 load("./nn.poem", "layernorm")
@@ -55,7 +56,7 @@ def modernbert_attention(c, is_global):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     theta = c.global_theta if is_global else c.local_theta
-    window = None if is_global else c.local_window
+    window, ahead = (None, None) if is_global else two_sided(c.local_window)
     s = struct(
         wqkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
         wo = linear(c.hidden, c.hidden, group = "proj"),
@@ -67,7 +68,7 @@ def modernbert_attention(c, is_global):
         q, k, v = ops.gather.split_qkv(s.wqkv(x), c.hidden, c.hidden)
         q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, s.kv)
-        a = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, c.heads, sm_scale, causal = False)
+        a = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, c.heads, sm_scale, causal = False, ahead = ahead)
         return s.wo(a)
 
     return module(s, forward)

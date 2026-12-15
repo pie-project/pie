@@ -584,3 +584,6 @@ that behavior.
   `</s>` as the token and `<s>` as text; ours reads each as its token. A raw prompt's spelled
   marker means the token. Chat text is the marked encode's (control against data), where a typed
   `</s>` stays text.
+- **Open: two window differences from the references, left as they are.**
+  - DFlash: SGLang keeps the keys at a distance `<= W` behind a row; ours keeps `<= W - 1`.
+  - DiffusionGemma: in Transformers every canvas row reads the same last `W - 1` cached keys and the whole canvas; in ours the window slides with each row.

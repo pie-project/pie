@@ -31,6 +31,11 @@ pub enum Attn {
     /// Unified paged attention over a request's KV cache (`causal`, optional
     /// per-lane `mask`, `selection`, relative `bias`, replay `floor`, `window`,
     /// and optional per-row `lse`). Replaces split `Attn::Decode`/`Prefill`.
+    ///
+    /// The row at position `p` reads the keys from `p - window + 1` (from the
+    /// first where `window` is None) up to `p` where `causal`, up to
+    /// `p + ahead` where not, and up to the last key its lane holds where not
+    /// causal and `ahead` is None.
     Paged {
         #[input]
         q: ValueId,
@@ -46,10 +51,15 @@ pub enum Attn {
         bias: Option<ValueId>,
         #[input(I32)]
         floor: Option<ValueId>,
+        /// The row's own key and those behind it: `window` keys in all.
         window: Option<u32>,
         head_dim: u32,
         kv_heads: u32,
         causal: bool,
+        /// The keys in front of the row's own. None states no bound in front
+        /// of a row that is not causal; a causal row states none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ahead: Option<u32>,
         sm_scale: f32,
         selected: Option<Blocks>,
         rel: Option<Relative>,

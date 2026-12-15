@@ -158,6 +158,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
                 mask: _,
@@ -209,6 +210,7 @@ impl Run<'_> {
             }
 
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -304,6 +306,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
                 mask: _,
@@ -338,6 +341,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 selection: Some(selection),
@@ -458,6 +462,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
                 mask: _,
@@ -500,6 +505,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -542,6 +548,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 mask,
@@ -574,6 +581,7 @@ impl Run<'_> {
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
+                ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
                 mask: _,
@@ -606,6 +614,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 mask,
@@ -639,6 +648,7 @@ impl Run<'_> {
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,

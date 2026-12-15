@@ -83,8 +83,8 @@ template <int GH, typename KV = int8_t, int DD = 256>
         continue;
       int pos = position_ids[row0 + r];
       const bool wide = window < 0 || (attention_mask_enabled[row0 + r] & 3u) == 2;
-      const int extent = window < 0 ? -window - 1 : window;
-      last = max(last, wide ? int(kv_page_indptr[req + 1] - kv_page_indptr[req]) * N - 1 : pos);
+      const int extent = pie_window_extent(window);
+      last = max(last, wide ? pie_window_last(window, pos, int(kv_page_indptr[req + 1] - kv_page_indptr[req]) * N - 1) : pos);
       first = min(first, extent > 0 ? max(0, pos - extent + 1) : 0);
     }
     const int firstpage = first / N, npages = last / N - firstpage + 1;
@@ -129,9 +129,9 @@ template <int GH, typename KV = int8_t, int DD = 256>
             keep[j] = active && kp <= pos;
           } else {
             const bool wide = window < 0 || (row < int(qrows) && (attention_mask_enabled[row] & 3u) == 2);
-            const int extent = window < 0 ? -window - 1 : window;
+            const int extent = pie_window_extent(window);
             keep[j] = active && row < int(qrows) && req_of_token[row] == req &&
-                      (wide || kp <= pos) && (extent <= 0 || kp >= pos - extent + 1);
+                      (wide ? kp <= pie_window_last(window, pos, kp) : kp <= pos) && (extent <= 0 || kp >= pos - extent + 1);
             if (keep[j] && (attention_mask_enabled[row] & 3u))
               keep[j] = pie_mask_admits(attention_mask, attention_mask_stride,
                                         attention_mask_enabled[row] >> 2, uint(row), uint(kp));

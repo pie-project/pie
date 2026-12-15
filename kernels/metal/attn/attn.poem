@@ -884,6 +884,9 @@ def _metal_attn_paged(call, dev):
     sm_scale = call.attr("sm_scale", 0.125)
     window = call.attr("window", 0)
     causal = call.attr("causal", True)
+    # (a window word stating the keys ahead is the Rust arbiter's)
+    if not causal and (call.attr("ahead", -1) >= 0 or window > 0xffff):
+        return None
     is_decode = call.attr("is_decode", True)
     use_mma = call.attr("use_mma", False)
     has_lse = call.has("lse") and call.dtype("lse") == dtype.f32
@@ -987,7 +990,7 @@ def _metal_attn_paged(call, dev):
         IN_AUX("plan", 2),
         IN_AUX("plan", 4),
         IN_AUX("plan", 3),
-        i32_val(window if causal else -1),
+        i32_val(window if causal else -1 - window),
         NULL_PTR,
         i32_val(rows),
     ]
@@ -1029,7 +1032,7 @@ kernel(
     stage = "pre",
     ins = ["q", "plan", "cache"],
     outs = ["o", "lse"],
-    attrs = ["head_dim", "kv_heads", "sm_scale", "window", "causal", "is_decode", "use_mma"],
+    attrs = ["head_dim", "kv_heads", "sm_scale", "window", "causal", "is_decode", "use_mma", "ahead"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _metal_attn_paged),
     ],
