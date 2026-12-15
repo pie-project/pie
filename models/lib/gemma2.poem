@@ -15,6 +15,7 @@ load("./checkpoints.poem", "read_tensor")
 load("./elemwise.poem", "residual_add")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "rmsnorm")
+load("./tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Gemma's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
 # bytes it cannot spell as `<0xNN>`), its 256000 ids. A driver finds its
@@ -34,6 +35,7 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
     },
     # its post-processor puts `<bos>` first
     roles = {"bos": "<bos>"},
+    text = markup(TEXT_TAGS),
 )
 
 def geglu(hidden, inter):

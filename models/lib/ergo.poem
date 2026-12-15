@@ -14,6 +14,7 @@ load("./mlp.poem", "relu2")
 load("./nn.poem", "rmsnorm", "rmsnorm_head")
 load("./norm.poem", "rmsnorm_no_scale")
 load("./peft.poem", "lora")
+load("./tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Ergo's tokenizer: SentencePiece-style BPE (byte fallback, no leading space
 # marker), its 262144 pieces, of which the release's 249 added tokens are
@@ -93,24 +94,12 @@ SPECIALS = dict(
     )
 )
 
-# The markup tags among them are ordinary text: HTML a request holds is read
-# as the release's tokenizer reads it.
-MARKUP = [
-    "<{}{}>".format(slash, tag)
-    for tag in [
-        "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td",
-        "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
-        "strong", "em", "b", "i", "u", "s", "sub", "sup", "code",
-    ]
-    for slash in ["", "/"]
-]
-
 TOKENIZER = tokenizer.sentencepiece_bpe(
     vocab = 262144,
     prepend = "none",
     unk_id = 3,
     specials = SPECIALS,
-    text = MARKUP,
+    text = markup(TEXT_TAGS),
 )
 
 def residual_gate(hidden, scale_w, residual):

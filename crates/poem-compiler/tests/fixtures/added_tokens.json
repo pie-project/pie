@@ -1,7 +1,7 @@
 [
 {
   "releases": ["Amazon-FMR/Ergo"],
-  "entries": ["ergo_1p1t", "ergo_mini"],
+  "entries": ["ergo_1p1t"],
   "text": ["</b>", "</blockquote>", "</caption>", "</code>", "</em>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</i>", "</s>", "</strong>", "</sub>", "</sup>", "</table>", "</tbody>", "</td>", "</tfoot>", "</th>", "</thead>", "</tr>", "</u>", "<b>", "<blockquote>", "<caption>", "<code>", "<em>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>", "<i>", "<s>", "<strong>", "<sub>", "<sup>", "<table>", "<tbody>", "<td>", "<tfoot>", "<th>", "<thead>", "<tr>", "<u>"],
   "markers": ["<2mass>", "<end_of_turn>", "<mask>", "<start_of_turn>", "[@BOS@]"]
 },
@@ -93,13 +93,13 @@
 },
 {
   "releases": ["unsloth/gemma-2-27b-it", "unsloth/gemma-2-2b-it", "unsloth/gemma-2-9b-it"],
-  "entries": [],
+  "entries": ["gemma2_27b", "gemma2_2b", "gemma2_9b", "gemma2_mini"],
   "text": ["</b>", "</blockquote>", "</caption>", "</code>", "</em>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</i>", "</s>", "</strong>", "</sub>", "</sup>", "</table>", "</tbody>", "</td>", "</tfoot>", "</th>", "</thead>", "</tr>", "</u>", "<b>", "<blockquote>", "<caption>", "<code>", "<em>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>", "<i>", "<s>", "<strong>", "<sub>", "<sup>", "<table>", "<tbody>", "<td>", "<tfoot>", "<th>", "<thead>", "<tr>", "<u>"],
   "markers": ["<2mass>", "<mask>", "<unused#>", "[@BOS@]", "[toxicity=0]"]
 },
 {
   "releases": ["unsloth/gemma-3-12b-it", "unsloth/gemma-3-1b-it", "unsloth/gemma-3-27b-it", "unsloth/gemma-3-4b-it"],
-  "entries": [],
+  "entries": ["gemma3_12b", "gemma3_1b", "gemma3_27b", "gemma3_4b", "gemma3_mini"],
   "text": ["</a>", "</b>", "</bbox>", "</blockquote>", "</body>", "</caption>", "</code>", "</div>", "</em>", "</footer>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</html>", "</i>", "</iframe>", "</img>", "</li>", "</s>", "</span>", "</strong>", "</sub>", "</sup>", "</table>", "</tbody>", "</td>", "</tfoot>", "</th>", "</thead>", "</tr>", "</u>", "</ul>", "<a>", "<b>", "<bbox>", "<blockquote>", "<body>", "<caption>", "<code>", "<div>", "<em>", "<footer>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>", "<html>", "<i>", "<iframe>", "<img>", "<li>", "<s>", "<span>", "<strong>", "<sub>", "<sup>", "<table>", "<tbody>", "<td>", "<tfoot>", "<th>", "<thead>", "<tr>", "<u>", "<ul>"],
   "markers": ["<mask>", "<unused#>", "[multimodal]"]
 },

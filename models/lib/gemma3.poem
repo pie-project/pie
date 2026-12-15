@@ -19,6 +19,10 @@ load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./peft.poem", "residual_lora")
 load("./reads.poem", "flattened")
+load("./tokenizers.poem", "TEXT_TAGS", "markup")
+
+# The tags Gemma 3 adds past Gemma 2's.
+WEB_TAGS = ["a", "html", "body", "img", "span", "bbox", "ul", "li", "div", "iframe", "footer"]
 
 # Gemma 3's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
 # bytes it cannot spell as `<0xNN>`), its 262144 merges' ids then
@@ -42,6 +46,7 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
     },
     # its post-processor puts `<bos>` first
     roles = {"bos": "<bos>"},
+    text = markup(TEXT_TAGS + WEB_TAGS),
 )
 
 MEAN = [0.5, 0.5, 0.5]
