@@ -232,6 +232,44 @@ fn a_prompt_is_the_tokens_of_each_releases_template_but_where_known() {
     assert_eq!(recorded.len(), DIFFERS.len() * scenarios.len());
 }
 
+/// A user turn's pictures and texts, in every order a client sends them, as
+/// the picture-reading releases' templates write them
+/// (`picture.expected.json`). A picture here is the span the template marks,
+/// one placeholder long.
+#[test]
+#[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
+fn a_picture_stands_where_each_releases_template_writes_it() {
+    let scenarios = golden("picture.scenario.json");
+    let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
+    let recorded = golden("picture.expected.json");
+    assert_eq!(recorded.len() % scenarios.len(), 0);
+    assert!(!recorded.is_empty());
+    for want in recorded {
+        let at = format!("{}/{}", want["release"], want["name"]);
+        let variant = Variant::of_args(&want["driver_args"]).unwrap();
+        let t = Template::new(encode, specials, variant).unwrap();
+        let scenario = scenarios
+            .iter()
+            .find(|s| s["name"] == want["name"])
+            .unwrap();
+        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        let prompt = prompt::build_with(&req, &t, |bytes| {
+            let span = encode("<|vision_start|><|image_pad|><|vision_end|>");
+            Ok((span, bytes.to_vec()))
+        })
+        .unwrap();
+        assert_eq!(
+            prompt.tokens,
+            encode(want["text"].as_str().unwrap()),
+            "{at}"
+        );
+        let sent: Vec<&Vec<u8>> = req.messages.iter().flat_map(|m| &m.images).collect();
+        assert_eq!(prompt.images.iter().collect::<Vec<_>>(), sent, "{at}");
+    }
+}
+
 /// Qwen 3.8 writes one instruction for `xhigh`, for `high` and for a
 /// request that states no effort.
 #[test]
