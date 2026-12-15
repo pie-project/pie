@@ -301,6 +301,14 @@ impl BatchScheduler {
         &cache.scan
     }
 
+    /// Whether a frame in flight carries a wide piece of a prompt whose rest
+    /// is queued behind it ([`crate::engine::FireRequest::more_behind`]).
+    fn prompt_behind(in_flight_launches: &VecDeque<PendingLaunchBatch>) -> bool {
+        in_flight_launches
+            .iter()
+            .any(|batch| batch.requests.iter().any(|fire| fire.request.more_behind))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_frame_work(
         scan_cache: &mut ScanCache,
@@ -337,8 +345,10 @@ impl BatchScheduler {
             // While a prompt is taken in beside decoding lanes, one frame
             // ahead: its next piece rides the frame after the one in flight,
             // not behind a second frame formed before that piece was
-            // submitted.
-            let max_depth = if batch::prompt_in() {
+            // submitted. Behind a wide piece of a prompt, the same: the rest
+            // of the prompt waits here, where the end of its process drops it
+            // (`reject_pipeline_queued`).
+            let max_depth = if batch::prompt_in() || Self::prompt_behind(in_flight_launches) {
                 1
             } else {
                 frame::configured_dispatch_depth()
