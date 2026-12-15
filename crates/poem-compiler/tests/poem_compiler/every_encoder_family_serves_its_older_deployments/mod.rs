@@ -198,8 +198,10 @@ pub fn negatives(n: &Negatives) {
     assert!(why.contains(n.entry), "bf16 served as quantized: {why}");
     let dir = Scratch::new("release");
     let release = (n.fixture)(dir.path(), Stored::F32, &mut |_| {});
-    let why = gate_as_stored(n.bf16, n.entry, &release, None).unwrap_err();
-    assert!(why.contains(n.entry), "f32 served as bf16: {why}");
+    let why = gate_as_stored(n.quantized, n.entry, &release, None).unwrap_err();
+    assert!(why.contains(n.entry), "f32 served as quantized: {why}");
+    // Stored wider than the deployment computes, it is read over at load.
+    gate_as_stored(n.bf16, n.entry, &release, None).unwrap_or_else(|e| panic!("{e}"));
 
     if let Some((stated, edited, because)) = n.refused {
         let text = std::fs::read_to_string(models().join(n.entry)).expect("the entry is read");

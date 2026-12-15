@@ -720,7 +720,9 @@ def checkpoints_of(c):
             read_vae(reads, m.vae)
 
     return [
-        checkpoint("hf", recognizes = lambda checkpoint: has_prefix("dit."), extra = via(read)),
+        # Its audio stream's attention to the video's: any pipeline holds
+        # tensors under `dit.`.
+        checkpoint("hf", recognizes = lambda checkpoint: has("dit.transformer_blocks.0.audio_to_video_attn.to_q.weight"), extra = via(read)),
     ]
 
 # The distilled model's eight sigmas.

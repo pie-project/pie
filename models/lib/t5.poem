@@ -245,7 +245,9 @@ def checkpoints(b, s):
             recognizes = lambda ckpt: (
                 has("shared.weight") and
                 has("encoder.block.0.layer.0.SelfAttention.q.weight") and
-                has("decoder.block.0.layer.1.EncDecAttention.q.weight")
+                has("decoder.block.0.layer.1.EncDecAttention.q.weight") and
+                # Chronos is a T5 over patches.
+                not has("input_patch_embedding.hidden_layer.weight")
             ),
             extra = read_hf,
         ),

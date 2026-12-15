@@ -79,17 +79,24 @@ def read_glimmer(b, s, trunk, lm_head):
         rd(w.mlp.up, n("mlp.up_proj.weight"))
         rd(w.mlp.down, n("mlp.down_proj.weight"))
 
+def gated(trunk):
+    """Whether the first layer under `trunk` gates its attention beside a
+    dense MLP: Muse Spark's gates it beside experts, and every multimodal
+    release under these prefixes holds the table."""
+    first = trunk + "layers.0."
+    return has(first + "self_attn.gate_proj.weight") and has(first + "mlp.gate_proj.weight")
+
 def checkpoints(b, s):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight"),
+            recognizes = lambda ckpt: gated("model.language_model."),
             extra = lambda b, s: read_glimmer(b, s, "model.language_model.", "lm_head.weight"),
         ),
         checkpoint(
             "mlx",
-            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight"),
+            recognizes = lambda ckpt: gated("language_model.model."),
             extra = lambda b, s: read_glimmer(b, s, "language_model.model.", "language_model.lm_head.weight"),
         ),
     ]
