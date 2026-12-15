@@ -511,6 +511,94 @@ fn folds_pool_and_merge_blocks_of_rows() {
     assert_close(&b.read_f32(merge), &x[..8 * width], 0.0, 0.0);
 }
 
+/// Each lane's rows pooled to one f32 row: an empty lane between two, and
+/// one of a single row. Held to the sums written out below.
+#[test]
+fn a_segment_pool_answers_the_reference() {
+    pool_lanes(|_| {});
+}
+
+/// A NaN in one lane's rows and an infinity in another's stay in those two:
+/// a lane beside them, and the empty one, pool as they would alone.
+#[test]
+fn a_segment_pool_keeps_a_lane_s_nan_to_itself() {
+    pool_lanes(|x| {
+        // Lane 0's middle row, which its mean alone reads, and lane 3's last.
+        x[POOL_WIDTH + 2] = f32::NAN;
+        x[9 * POOL_WIDTH + 4] = f32::INFINITY;
+    });
+}
+
+const POOL_WIDTH: usize = 6;
+
+fn pool_lanes(edit: impl FnOnce(&mut [f32])) {
+    let width = POOL_WIDTH;
+    let lanes = [3usize, 0, 1, 6];
+    let rows: usize = lanes.iter().sum();
+    let mut x = data(rows * width, 6);
+    edit(&mut x);
+    let csr: Vec<i32> = lanes
+        .iter()
+        .scan(0i32, |at, n| {
+            let was = *at;
+            *at += *n as i32;
+            Some(was)
+        })
+        .chain(std::iter::once(rows as i32))
+        .collect();
+    let mut b = Bench::new();
+    let xs = b.bf16(rows as u32, width as u32, &x);
+    let cs = b.i32(csr.len() as u32, 1, &csr);
+    let outs: Vec<_> = [
+        poem_ir::Pooling::First,
+        poem_ir::Pooling::Last,
+        poem_ir::Pooling::Mean,
+    ]
+    .map(|p| (p, b.zeros(Dtype::F32, lanes.len() as u32, width as u32)))
+    .to_vec();
+    if !b
+        .run(|ctx| {
+            for (pooling, o_y) in &outs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let x_v = l.read(xs)?;
+                    let c_v = l.read(cs)?;
+                    let v = gather::segment_pool(l.f(), x_v, c_v, *pooling, o_y.landing())?;
+                    l.land_head(*o_y, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (pooling, o_y) in &outs {
+        let mut want = vec![0.0f32; lanes.len() * width];
+        for (l, o) in want.chunks_exact_mut(width).enumerate() {
+            let (lo, hi) = (csr[l] as usize, csr[l + 1] as usize);
+            if hi <= lo {
+                continue;
+            }
+            for (c, o) in o.iter_mut().enumerate() {
+                let row = |r: usize| x[r * width + c];
+                *o = match pooling {
+                    poem_ir::Pooling::First => row(lo),
+                    poem_ir::Pooling::Last => row(hi - 1),
+                    poem_ir::Pooling::Mean => (lo..hi).map(row).sum::<f32>() / (hi - lo) as f32,
+                };
+            }
+        }
+        let got = b.read_f32(*o_y);
+        for (at, (g, w)) in got.iter().zip(&want).enumerate() {
+            let (lane, col) = (at / width, at % width);
+            assert!(
+                (g.is_nan() && w.is_nan()) || g == w || (g - w).abs() <= 1e-6,
+                "{pooling:?}: lane {lane} column {col} is {g}, not {w}"
+            );
+        }
+    }
+}
+
 /// `(byte / 255 - mean[ch]) / std[ch]` laid out channel- or pixel-major,
 /// the frame repeated `temporal` times.
 fn pixels_ref(

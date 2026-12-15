@@ -14,7 +14,7 @@ use dtype::Dtype;
 
 use crate::lower::stablehlo::check::elem_of;
 use crate::lower::stablehlo::error::{Error, refuse};
-use crate::lower::stablehlo::hlo::{Cmp, Elem, Func, Val};
+use crate::lower::stablehlo::hlo::{Built, Cmp, Elem, Fold, Func, Val};
 use crate::lower::stablehlo::tensor::{Bank, Landing, Operand, Stored};
 
 /// The index a best-of reduction carries for "nothing picked yet".
@@ -978,6 +978,99 @@ pub fn pool_rows(f: &mut Func, x: Operand, side: u32, y: Landing) -> Result<Val,
     let s = f.reduce(v, &[1], crate::lower::stablehlo::hlo::Fold::Sum)?;
     let s = f.scale(s, f64::from(1.0 / block as f32))?;
     Ok(s)
+}
+
+/// One f32 row a lane of `x`'s rows, the segments `csr` bounds (a
+/// `[lanes + 1]` i32 indptr): its first row, its last, or the mean of them,
+/// and zeros for a lane of none. The shapes are static, the bounds being
+/// values XLA cannot see: a first or last row is taken by its index, and a
+/// mean folds every row, those outside the lane (`lo <= r < hi`) selected
+/// to zero. Selected, not multiplied by a zero: a NaN or an infinity times
+/// zero is NaN, and one lane's would reach every other.
+pub fn segment_pool(
+    f: &mut Func,
+    x: Operand,
+    csr: Operand,
+    pooling: poem_ir::Pooling,
+    y: Landing,
+) -> Result<Val, Error> {
+    const OP: &str = "gather.segment_pool";
+    if y.dtype != Dtype::F32 || csr.dtype != Dtype::I32 {
+        return Err(refuse(
+            OP,
+            "an i32 indptr of the lanes' bounds, pooled into f32 rows",
+        ));
+    }
+    if y.width != x.width || csr.rows < y.rows + 1 {
+        return Err(refuse(
+            OP,
+            format!(
+                "{} lanes of {}-wide rows take a {}-entry indptr and land {}x{}",
+                y.rows,
+                x.width,
+                y.rows + 1,
+                y.rows,
+                y.width
+            ),
+        ));
+    }
+    let (lanes, width, rows) = (i64::from(y.rows), i64::from(y.width), i64::from(x.rows));
+    nonzero(OP, "lanes to pool", y.rows)?;
+    let zeros = f.const_f(Elem::F32, 0.0, &[lanes, width]);
+    if rows == 0 {
+        return Ok(zeros);
+    }
+    // Each lane's bounds, clamped onto the rows it may read.
+    let indptr = index_vec(f, OP, csr, y.rows + 1)?;
+    let lo = f.slice_axis(indptr, 0, 0, lanes)?;
+    let hi = f.slice_axis(indptr, 0, 1, lanes + 1)?;
+    let clamp = |f: &mut Func, v: Val| -> Built<Val> {
+        let floor = f.like_i(v, 0);
+        let v = f.max(v, floor)?;
+        let ceiling = f.like_i(v, rows);
+        f.min(v, ceiling)
+    };
+    let lo = clamp(f, lo)?;
+    let hi = clamp(f, hi)?;
+    let v = x.f32(f);
+    let v = f.slice_axis(v, 0, 0, rows)?;
+    if pooling != poem_ir::Pooling::Mean {
+        // A lane of none takes some row in range, and keeps its zeros.
+        let at = if pooling == poem_ir::Pooling::First {
+            lo
+        } else {
+            let one = f.like_i(hi, 1);
+            f.sub(hi, one)?
+        };
+        let floor = f.like_i(at, 0);
+        let at = f.max(at, floor)?;
+        let ceiling = f.like_i(at, rows - 1);
+        let at = f.min(at, ceiling)?;
+        let picked = f.take_rows(v, at)?;
+        let some = f.compare(Cmp::Lt, lo, hi)?;
+        let some = f.broadcast(some, &[lanes, width], &[0])?;
+        return Ok(f.select(some, picked, zeros)?);
+    }
+    // The rows each lane takes: `lo <= r < hi`.
+    let r = f.iota(Elem::I32, &[lanes, rows], 1);
+    let lob = f.broadcast(lo, &[lanes, rows], &[0])?;
+    let hib = f.broadcast(hi, &[lanes, rows], &[0])?;
+    let at_or_after = f.compare(Cmp::Ge, r, lob)?;
+    let before = f.compare(Cmp::Lt, r, hib)?;
+    let taken = f.and(at_or_after, before)?;
+    let cube = [lanes, rows, width];
+    let each = f.broadcast(v, &cube, &[1, 2])?;
+    let taken = f.broadcast(taken, &cube, &[0, 1])?;
+    let off = f.const_f(Elem::F32, 0.0, &cube);
+    let own = f.select(taken, each, off)?;
+    let sums = f.reduce(own, &[1], Fold::Sum)?;
+    // Divided by how many rows it took; a lane of none keeps its zeros.
+    let n = f.sub(hi, lo)?;
+    let one = f.like_i(n, 1);
+    let n = f.max(n, one)?;
+    let n = f.convert(n, Elem::F32);
+    let n = f.broadcast(n, &[lanes, width], &[0])?;
+    Ok(f.div(sums, n)?)
 }
 
 /// `y[o] = x[o * side²] ‖ … ‖ x[(o + 1) * side² - 1]`.
