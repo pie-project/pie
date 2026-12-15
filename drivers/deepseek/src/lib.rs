@@ -20,6 +20,7 @@ use inferlet::grammar::Grammar;
 use inferlet::guide::Guide;
 use inferlet::holdback::HoldBack;
 use inferlet::step;
+use inferlet::tokenizer::token_id;
 use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
@@ -310,6 +311,18 @@ async fn generate(
         && let Some((_, close)) = t.think
     {
         matcher = matcher.map(|guide| guide.past(close));
+        // R1 writes two newlines after the block. Kept from them, it opens
+        // its answer with them where the grammar can and runs a bare number
+        // on where it cannot (tests/drivers/README.md). The demux drops
+        // them; a raw prompt's text is kept whole, so it has none.
+        let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
+        if !raw && !req.forces_tool_call() {
+            let lines = [("\n", 1), ("\n\n", 2)]
+                .into_iter()
+                .filter_map(|(text, n)| Some((token_id(text)?, n)))
+                .collect();
+            matcher = matcher.map(|guide| guide.after_lines(lines, 2));
+        }
     }
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {

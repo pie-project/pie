@@ -68,12 +68,29 @@ impl Hold for Trigger {
     }
 }
 
+/// The newlines a model writes between its reasoning and its answer.
+#[derive(Default)]
+struct Gap {
+    /// Each token that spells newlines alone, with how many.
+    lines: Vec<(u32, u8)>,
+    /// How many more may come.
+    left: u8,
+}
+
+impl Gap {
+    fn fits(&self) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.lines.iter().copied().filter(|&(_, n)| n <= self.left)
+    }
+}
+
 /// What holds the output, fire by fire.
 pub struct Guide {
     /// The token that closes the thinking block the cue opened, till it
     /// comes: what is asked for is the answer after the reasoning, not the
     /// reasoning itself.
     past: Option<u32>,
+    /// What may still come between that block and the answer.
+    gap: Gap,
     /// The token the answer opens on, till it is taken: a special one, which
     /// no grammar's mask allows (the model would spell it in ordinary ones),
     /// so it is held by its id and the rest holds what follows.
@@ -97,6 +114,7 @@ impl Guide {
     pub fn by(hold: impl Hold + 'static) -> Self {
         Self {
             past: None,
+            gap: Gap::default(),
             opens: None,
             hold: Box::new(hold),
         }
@@ -117,6 +135,16 @@ impl Guide {
         self
     }
 
+    /// Past the reasoning, up to `left` newlines may come before the answer,
+    /// each of `lines` a token that spells so many of them: a model trained
+    /// to write them there writes a worse answer without. They are the
+    /// turn's, not the answer's: what reads it drops them.
+    #[must_use]
+    pub fn after_lines(mut self, lines: Vec<(u32, u8)>, left: u8) -> Self {
+        self.gap = Gap { lines, left };
+        self
+    }
+
     /// The tokens allowed next as a packed bitmask, empty for any.
     #[must_use]
     pub fn mask(&self) -> Vec<u32> {
@@ -130,6 +158,11 @@ impl Guide {
                 *word = 1 << (id % 32);
             }
         }
+        for (id, _) in self.gap.fits() {
+            if let Some(word) = mask.get_mut(id as usize / 32) {
+                *word |= 1 << (id % 32);
+            }
+        }
         mask
     }
 
@@ -141,6 +174,12 @@ impl Guide {
             }
             return Ok(());
         }
+        let line = self.gap.fits().find(|&(id, _)| id == token);
+        if let Some((_, n)) = line {
+            self.gap.left -= n;
+            return Ok(());
+        }
+        self.gap.left = 0;
         if let Some(id) = self.opens {
             if token != id {
                 return Err(format!(
@@ -285,6 +324,28 @@ num ::= [0-9]+"#,
         );
         held.replay(&[OPEN, 10]).unwrap();
         assert_eq!(held.mask()[0], (1 << 10) - 1, "a digit");
+    }
+
+    #[test]
+    fn newlines_before_the_answer_are_allowed_up_to_their_count_and_not_in_it() {
+        const LINE: u32 = 40;
+        const TWO: u32 = 41;
+        let gapped = || list().past(CLOSE).after_lines(vec![(LINE, 1), (TWO, 2)], 2);
+        for lines in [&[][..], &[LINE], &[LINE, LINE], &[TWO]] {
+            let turn = [&[7, CLOSE][..], lines, &ANSWER].concat();
+            cut_anywhere(gapped, &turn);
+        }
+        let mut guide = gapped();
+        assert!(guide.mask().is_empty(), "still reasoning");
+        guide.accept(CLOSE).unwrap();
+        let lines = |guide: &Guide| (guide.mask()[1] >> 8) & 3;
+        assert_eq!(lines(&guide), 0b11);
+        guide.accept(LINE).unwrap();
+        assert_eq!(lines(&guide), 0b01, "two more would be three");
+        assert_eq!(guide.mask()[0], 1 << 10, "or the answer");
+        guide.accept(10).unwrap();
+        assert_eq!(lines(&guide), 0, "none once it began");
+        assert!(guide.accept(LINE).is_err());
     }
 
     #[test]

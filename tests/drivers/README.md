@@ -65,6 +65,23 @@ The comparison is meaningful on one machine, one model, one build of the
 host: the same seeds on another GPU or kernel build may draw other tokens
 on both sides alike.
 
+## Newlines between the reasoning and a held answer
+
+A `response_format` past a thinking block holds the answer from the token
+after `</think>`. DeepSeek-R1 writes two newlines there, so its driver allows
+up to two before the grammar takes hold, and drops them. On
+R1-Distill-Qwen-1.5B, 10 seeds each of an object, an integer and a patterned
+string, without the newlines and with them:
+
+| | valid | right object | integer ran on |
+|---|---|---|---|
+| none allowed | 18 of 30 | 4 of 10 | 9 of 10 |
+| two allowed | 26 of 30 | 7 of 10 | 3 of 10 |
+
+Qwen 3.5 writes them too, but the chatml driver allows none: on
+Qwen3.5-0.8B, 40 seeds each, integers that ran on to the length limit went
+from 1 to 15 and valid ones from 34 to 17, for 27 right objects to 29.
+
 ## The latent driver
 
 `latent.py` holds `drivers/latent` (OpenAI `/v1/images/generations`) to
