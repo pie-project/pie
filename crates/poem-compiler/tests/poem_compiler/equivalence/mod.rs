@@ -27,6 +27,7 @@ pub mod dots3_note;
 pub mod encoders;
 pub mod ergo;
 pub mod haru;
+pub mod hunyuan4;
 pub mod infix;
 pub mod minicpm5;
 pub mod nanbeige4;
