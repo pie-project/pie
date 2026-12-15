@@ -40,6 +40,8 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<end_of_image>": 256000,
         "<image_soft_token>": 262144,
     },
+    # its post-processor puts `<bos>` first
+    roles = {"bos": "<bos>"},
 )
 
 MEAN = [0.5, 0.5, 0.5]
