@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::equivalence::vision_encoders::Stored;
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, models};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, knobs, models};
+use poem::star::{Knobs, Program, Source, same_lanes};
 
 mod chronos;
 mod clip;
@@ -143,7 +144,6 @@ pub struct Negatives<'a> {
 /// checkpoint stored otherwise than the deployment serves; and the refusal
 /// the older package states, carried over.
 pub fn negatives(n: &Negatives) {
-    use crate::equivalence::gate_with;
     let why = gate(n.bf16, n.other, None, None).unwrap_err();
     assert!(why.contains("differs"), "another size: {why}");
 
@@ -168,13 +168,29 @@ pub fn negatives(n: &Negatives) {
         "a misshapen weight: {why}"
     );
 
-    let why = gate_with(n.quantized, n.entry, None, None, |knobs| {
-        knobs
-            .act
-            .insert("proj".to_string(), poem_ir::ActQuant::E4m3 { gran: 128 });
-    })
-    .unwrap_err();
-    assert!(why.contains(n.entry), "activations quantized: {why}");
+    // The quantized deployment's weights held at NVFP4, a dtype with a
+    // product over quantized activations (its own has none, and reads its
+    // activations as they are whatever its group states).
+    let d = poem_compiler::catalog::deployment(n.quantized).expect("the catalog serves it");
+    let mut plain = knobs(d).expect("its knobs");
+    for p in plain.precisions.values_mut() {
+        if d.deploy.weights.iter().any(|w| w.dtype == p.dtype) {
+            *p = poem::Precision::of(poem::Dtype::Nvfp4);
+        }
+    }
+    let mut acted = plain.clone();
+    acted
+        .act
+        .insert("proj".to_string(), poem_ir::ActQuant::Nvfp4);
+    let program = Program::open(&Source::dir(models()), n.entry).expect("the entry opens");
+    let traced = |knobs: &Knobs| {
+        program
+            .trace("m", poem::Platform::Cuda, knobs)
+            .unwrap_or_else(|e| panic!("`{}` at NVFP4: {e:#}", n.entry))
+    };
+    let (plain, acted) = (traced(&plain), traced(&acted));
+    same_lanes(&plain, &plain).expect("a trace has its own lanes");
+    same_lanes(&plain, &acted).expect_err("activations quantized otherwise are other lanes");
 
     let dir = Scratch::new("repack");
     let repack = (n.fixture)(dir.path(), Stored::Bf16, &mut |_| {});
