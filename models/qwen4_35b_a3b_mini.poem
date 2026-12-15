@@ -1,7 +1,7 @@
 # Qwen 4 35B-A3B's miniature: four layers and sixteen experts of the whole
 # model's checkpoint, a two-block tower.
 
-load("./lib/qwen4.poem", "qwen4")
+load("./lib/qwen4.poem", "QWEN4_TOKENIZER", "qwen4")
 
 QWEN4_35B_A3B_MINI = struct(
     layers = 4,
@@ -51,6 +51,7 @@ QWEN4_35B_A3B_MINI = struct(
     vision_grid_side = 48,
     vision_theta = 10000.0,
     vision_norm_eps = 1e-6,
+    tokenizer = QWEN4_TOKENIZER,
 )
 
 MODEL = qwen4(QWEN4_35B_A3B_MINI)

@@ -21,12 +21,21 @@ load("./hyper.poem", "hc_expand", "hc_inject", "hc_mix")
 load("./mlp.poem", "gelu_tanh")
 load("./nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
-load("./qwen35.poem", "IMAGE", "QWEN38_TOKENIZER", "at")
+load("./qwen35.poem", "IMAGE", "QWEN38_SPECIALS", "QWEN38_TOKENIZER", "at")
 load("./reads.poem", "flattened", "product", "squeezed")
 load("./rope.poem", _yarn = "yarn")
 load("./ssm.poem", "gdn_gates")
+load("./tokenizers.poem", "QWEN4_SPLIT_REGEX")
 
-TOKENIZER = QWEN38_TOKENIZER
+# Qwen 4's: Qwen 3.8's ranks and added tokens read as tiktoken reads them, the
+# text not normalized and a whole token taken before any merge. Qwen 3.8 Flash
+# Next keeps Qwen 3.8's own.
+QWEN4_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 248077,
+    split = QWEN4_SPLIT_REGEX,
+    prefer_whole_token = True,
+    specials = QWEN38_SPECIALS,
+)
 
 def grouped_rmsnorm(width, group, eps = 1e-6):
     """Per-group RMSNorm over a 1D `[width]` `(1 + w)` gain split into `group`-wide slices."""
@@ -765,7 +774,8 @@ def read(b, s, c, layout):
     read_mixer(reader(b, s, None), "mixer.", norm, trunk("hyper_connection_mixer"), c, False, probing)
 
 def checkpoints(b, s, c):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    # Qwen 4's release holds its ranks, and no `tokenizer.json` beside them.
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "tiktoken.model"])
     layers = len(s.layers)
 
     def format(layout):
@@ -810,7 +820,7 @@ def qwen4(c, layers = None, experts = None, yarn = None):
         mtp = mtp_head(c, num_experts, attn_kv(), rope_cfg),
         ple = ple_embedding(c),
         tower = vision_tower(c),
-        tokenizer = TOKENIZER,
+        tokenizer = getattr(c, "tokenizer", None) or QWEN38_TOKENIZER,
     )
 
     def forward(s, inputs):
