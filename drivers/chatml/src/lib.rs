@@ -354,10 +354,17 @@ async fn generate(
     let stops = t.specials.stops();
     let thinking = prompt::thinks(&req);
     let mut matcher = guide(&req, stops, t.variant.xml_tools)?;
-    // A forced call under a cue that opened a thinking block: the model
-    // reasons first, and the call is held to its grammar once the block
-    // closes (as vLLM holds a guided answer past the reasoning).
-    if req.forces_tool_call() && t.cue_opens(thinking) {
+    // A grammar that holds from the first token (a forced call, a JSON
+    // response_format) under a cue that opened a thinking block: the model
+    // reasons first, and the answer is held to the grammar once the block
+    // closes (as vLLM holds a guided answer past the reasoning). A
+    // structural tag waits for its own triggers.
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    if whole && t.cue_opens(thinking) {
         matcher = matcher.map(|then| Guide::Held {
             close: t.specials.think_close,
             then: Box::new(then),
