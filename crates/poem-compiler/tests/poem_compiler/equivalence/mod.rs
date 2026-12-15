@@ -25,6 +25,7 @@ pub mod altered;
 pub mod audio;
 pub mod deepseek4;
 pub mod encoders;
+pub mod moonshine;
 pub mod qwen;
 pub mod whisper;
 
