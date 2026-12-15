@@ -32,9 +32,30 @@ pub fn read_all(
         .collect()
 }
 
+/// Whether the checkpoint at `weights` ships a tokenizer `program`'s
+/// statement of its own refuses: its size, its split or a special it pins.
+/// One shipping none is refused by no statement.
+#[must_use]
+pub fn refuses(program: &poem::star::Program, weights: &Path) -> bool {
+    program
+        .tokenizers()
+        .values()
+        .any(|(spec, candidates)| held(spec, candidates, weights).is_err())
+}
+
 /// The tokenizer `spec` states, read from the first of `candidates` the
 /// checkpoint at `weights` holds.
 pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<Tokenizer> {
+    held(spec, candidates, weights)?.ok_or_else(|| {
+        anyhow!(
+            "the checkpoint at {} holds none of the tokenizer candidates {candidates:?}",
+            weights.display()
+        )
+    })
+}
+
+/// [`read`], none where the checkpoint holds no candidate.
+fn held(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<Option<Tokenizer>> {
     if candidates.is_empty() {
         bail!(
             "the model's `checkpoints(b, s)` names no candidate to read it from \
@@ -51,7 +72,7 @@ pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Resu
             Candidate::File(relative) => {
                 let path = dir.join(relative);
                 if path.is_file() {
-                    return Tokenizer::from_spec_file(spec, &path);
+                    return Tokenizer::from_spec_file(spec, &path).map(Some);
                 }
             }
             Candidate::GgufMetadata => {
@@ -73,14 +94,12 @@ pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Resu
                         merges: &tables.merges,
                     }),
                 )
-                .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display()));
+                .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display()))
+                .map(Some);
             }
         }
     }
-    bail!(
-        "the checkpoint at {} holds none of the tokenizer candidates {candidates:?}",
-        weights.display()
-    )
+    Ok(None)
 }
 
 /// The GGUF file whose metadata `weights` carries: `weights` itself when it
@@ -468,5 +487,30 @@ mod tests {
             texts.push(format!("  {a}  "));
         }
         texts
+    }
+
+    /// A program whose one tokenizer states `vocab` ids and pins `<|end|>`
+    /// at `end`, read from `tokenizer.json`.
+    fn program(vocab: u32, end: u32) -> poem::star::Program {
+        let entry = format!(
+            "def read(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\"])\n\
+             MODEL = model(struct(tok = tokenizer.byte_bpe(split = {SPLIT:?}, vocab = {vocab}, \
+             specials = {{\"<|end|>\": {end}}})), lambda s, inputs: None, checkpoints = read)\n"
+        );
+        let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
+        poem::star::Program::open(&source, "entry.poem").unwrap_or_else(|e| panic!("{e:#}"))
+    }
+
+    #[test]
+    fn a_program_is_ruled_out_by_a_tokenizer_its_statement_refuses() {
+        let dir = std::env::temp_dir().join(format!("pie-tok-refuses-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Shipping none refuses none.
+        assert!(!refuses(&program(300, 258), &dir));
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_json()).unwrap();
+        assert!(!refuses(&program(259, 258), &dir));
+        assert!(refuses(&program(300, 258), &dir), "a larger vocabulary");
+        assert!(refuses(&program(259, 257), &dir), "a special elsewhere");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

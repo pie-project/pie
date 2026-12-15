@@ -481,23 +481,31 @@ fn load_without_engine(
     })
 }
 
-/// Serves the program `[model] spec` names over the checkpoint at
-/// `checkpoint`, where it names one (an artifact's planes lowered for
-/// `platform`, the boot's backend): the deployment's name. Else the
-/// catalog's packages serve, by the checkpoint's stamp or what it holds.
+/// Serves a program over the checkpoint at `checkpoint` (an artifact's
+/// planes lowered for `platform`, the boot's backend): the one `[model] spec`
+/// names, else the one an artifact's stamp names or a checkpoint is read by.
+/// Its deployment's name. None where a package serves: by the artifact's
+/// stamp, or because no entry reads the checkpoint.
 fn served_program(
     m: &config::ModelConfig,
     checkpoint: &Path,
     overrides: &runtime::engine::load::Overrides,
     platform: Option<poem_ir::Platform>,
 ) -> Result<Option<String>> {
-    let Some(spec) = &m.spec else {
-        runtime::catalog::clear_program();
-        return Ok(None);
-    };
+    runtime::catalog::clear_program();
     let said = |why: &dyn std::fmt::Display| anyhow!("model {:?}: {why}", m.name);
-    let served = runtime::catalog::serve_program(spec, checkpoint, overrides.kv, platform)
-        .map_err(|why| said(&why.0))?;
+    let spec = match &m.spec {
+        Some(spec) => spec.clone(),
+        None => {
+            let Some(entry) = unnamed_entry(checkpoint, platform).map_err(|why| said(&why))? else {
+                return Ok(None);
+            };
+            m.refuse_unserved_keys(&entry)?;
+            entry
+        }
+    };
+    let served = runtime::catalog::serve_program(&spec, checkpoint, overrides.kv, platform)
+        .map_err(|why| said(&why))?;
     // A driver this build has not is refused before any weight is read.
     if let Some(program) = served.program().map(|s| &s.program)
         && let Some((driver, _)) = program.driver()
@@ -515,6 +523,36 @@ fn served_program(
         "a program serves the checkpoint as stored"
     );
     Ok(Some(served.name))
+}
+
+/// The entry serving `checkpoint`, no `spec` naming one: the one an
+/// artifact's stamp names, or the one that reads a checkpoint
+/// ([`runtime::catalog::identify_entry`]); none where a package serves it.
+fn unnamed_entry(checkpoint: &Path, platform: Option<poem_ir::Platform>) -> Result<Option<String>> {
+    use runtime::catalog::Unidentified;
+    use runtime::engine::load;
+    if let Some(stamp) = checkpoint::file::serve::stamp_of(checkpoint)? {
+        // An entry this build embeds. Another's (a path's) is the config's
+        // to name: the load says so.
+        return Ok(stamp
+            .package
+            .strip_suffix(".poem")
+            .filter(|stem| runtime::catalog::entries().contains(stem))
+            .map(str::to_string));
+    }
+    let Some(platform) = platform else {
+        return Ok(None);
+    };
+    let source = load::open_source(checkpoint)?;
+    let metadata = load::checkpoint_metadata(checkpoint)?;
+    match runtime::catalog::identify_entry(checkpoint, &source, &metadata, platform) {
+        Ok(served) => Ok(Some(served.name)),
+        Err(several @ Unidentified::Several { .. }) => Err(anyhow!("{checkpoint:?}: {several}")),
+        Err(none) => {
+            tracing::info!(?checkpoint, "{none}; trying the catalog's packages");
+            Ok(None)
+        }
+    }
 }
 
 fn artifact_name(path: &Path) -> String {

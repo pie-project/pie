@@ -224,13 +224,28 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         merge_metadata(&mut metadata, overlay.metadata.clone());
     }
     let metadata = metadata;
+    let mut closest = None;
+    if args.deployment.is_none() {
+        match identified(&source, &opened, &metadata, platform)? {
+            Ok((name, entry)) => {
+                args.deployment = Some(name);
+                spec_entry = Some(entry);
+            }
+            Err(why) => closest = Some(why),
+        }
+    }
+    let args = args;
     let (deployment, contract) = choose_deployment(
         args.deployment.as_deref(),
         &opened,
         &metadata,
         platform,
         &source.path,
-    )?;
+    )
+    .map_err(|why| match closest {
+        Some(closest) => why.context(closest),
+        None => why,
+    })?;
     let (deployment, contract) = match args.deployment {
         Some(_) => (deployment, contract),
         None => pinned_sibling(&deployment, &source, &opened, &metadata, platform)
@@ -1539,6 +1554,41 @@ fn specialized_path(
     match written.parent() {
         Some(directory) => directory.join(checkpoint::serving::Name::of(stamp, slug).render()),
         None => written.to_path_buf(),
+    }
+}
+
+/// The model entry that reads `opened`, served by this process as the
+/// checkpoint is stored so the import finds it by its name: that name and the
+/// entry. Where none does, why, for a package to be tried; where several read
+/// it alike, the import is refused.
+fn identified(
+    source: &Source,
+    opened: &ztensor::Source,
+    metadata: &Metadata,
+    platform: Platform,
+) -> Result<std::result::Result<(String, String), runtime::catalog::Unidentified>> {
+    use runtime::catalog::Unidentified;
+    match runtime::catalog::identify_entry(&source.path, opened, metadata, platform) {
+        Ok(served) => {
+            let name = served.name.clone();
+            let or = |none: &str, words: Vec<String>| match words.is_empty() {
+                true => none.to_string(),
+                false => words.join("+"),
+            };
+            eprintln!(
+                "{}: the model entry `{name}` reads it (parts {}, drafter {}); `--spec` names \
+                 another",
+                source.name,
+                or("none", served.deploy.parts.clone()),
+                or("none", served.deploy.drafter.iter().cloned().collect()),
+            );
+            runtime::catalog::serve(served);
+            Ok(Ok((name.clone(), name)))
+        }
+        Err(several @ Unidentified::Several { .. }) => {
+            bail!("{}: {several}", crate::ui::short_path(&source.path))
+        }
+        Err(none) => Ok(Err(none)),
     }
 }
 

@@ -29,18 +29,18 @@ use poem_ir::Platform;
 use crate::equivalence::{Dflash, Layout, Qwen35, Readout, Scratch, models, qwen35_checkpoint};
 
 /// An older deployment, as a program serves it.
-struct Pin {
+pub(crate) struct Pin {
     /// The older deployment it stands for.
-    older: &'static str,
-    entry: &'static str,
+    pub(crate) older: &'static str,
+    pub(crate) entry: &'static str,
     /// The checkpoint: how it spells its tensors, and its dimensions.
-    layout: Layout,
-    dims: Qwen35,
-    kv: Dtype,
+    pub(crate) layout: Layout,
+    pub(crate) dims: Qwen35,
+    pub(crate) kv: Dtype,
     /// Imported to this one dtype; else served as stored.
-    target: Option<Dtype>,
-    parts: &'static [&'static str],
-    drafter: Option<&'static str>,
+    pub(crate) target: Option<Dtype>,
+    pub(crate) parts: &'static [&'static str],
+    pub(crate) drafter: Option<&'static str>,
 }
 
 fn pins_file() -> PathBuf {
@@ -140,7 +140,7 @@ fn every_release_size_qwen35_entry_is_served_as_pinned() {
     );
 }
 
-const PINS: &[Pin] = &[
+pub(crate) const PINS: &[Pin] = &[
     Pin {
         older: "qwen36-27b-mtp-u4g64-kv-bf16",
         entry: "qwen36_27b.poem",

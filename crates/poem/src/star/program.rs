@@ -795,9 +795,69 @@ impl std::fmt::Debug for Program {
     }
 }
 
+/// How much of a model a checkpoint holds ([`Program::held_of`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Holding {
+    /// Its weights belonging to no part that the checkpoint holds a tensor
+    /// of, none told to be of another shape.
+    pub held: usize,
+    /// Its weights belonging to no part.
+    pub weights: usize,
+    /// The first of them not held, and why.
+    pub missed: Option<String>,
+}
+
+/// How a program fares over a checkpoint, as far as its first reads tell
+/// ([`Program::fits`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// No format the model lists reads the checkpoint.
+    Foreign,
+    /// It needs a tensor the checkpoint lacks or holds at another shape.
+    Misfit(String),
+    /// Nothing so far: whether it reads the whole is its import's to tell.
+    Likely,
+}
+
+/// Programs opened over one source, the library files they load (`lib/`)
+/// evaluated once for all of them.
+pub struct Shelf {
+    source: Source,
+    library: crate::star::package::Evaluated,
+}
+
+impl Shelf {
+    #[must_use]
+    pub fn over(source: Source) -> Shelf {
+        Shelf {
+            source,
+            library: crate::star::package::Evaluated::default(),
+        }
+    }
+
+    /// [`Program::open`].
+    pub fn open(&mut self, entry: &str) -> anyhow::Result<Program> {
+        Program::opened(&self.source, entry, &mut self.library)
+    }
+}
+
 impl Program {
     /// The program whose entry is the file at `entry` under `source`.
     pub fn open(source: &Source, entry: &str) -> anyhow::Result<Program> {
+        Program::opened(
+            source,
+            entry,
+            &mut crate::star::package::Evaluated::default(),
+        )
+    }
+
+    /// [`Program::open`], the library files `library` holds evaluated already
+    /// not evaluated again, and those it lacks left in it.
+    fn opened(
+        source: &Source,
+        entry: &str,
+        library: &mut crate::star::package::Evaluated,
+    ) -> anyhow::Result<Program> {
         // An in-memory source without the importer's codecs is read with the
         // ones embedded, as a package is.
         let with_codec;
@@ -830,7 +890,7 @@ impl Program {
         }
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
-        let (modules, order, model) = evaluate(source, &key, &Knobs::default())?;
+        let (modules, order, model) = evaluate(source, &key, &Knobs::default(), library)?;
         let (tokenizers, read) = stated_of(&key, &model, None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
@@ -951,8 +1011,21 @@ impl Program {
                 }
             }
         }
+        // Of an in-memory source, the files it is made of alone.
+        let source = match source {
+            Source::Files(files) => Source::Files(
+                files
+                    .iter()
+                    .filter(|(file, _)| {
+                        order.contains(file) || *file == crate::star::package::CODEC_PATH
+                    })
+                    .map(|(file, text)| (file.clone(), text.clone()))
+                    .collect(),
+            ),
+            dir => dir.clone(),
+        };
         Ok(Program {
-            source: source.clone(),
+            source,
             entry: key,
             modules,
             order,
@@ -1120,7 +1193,7 @@ impl Program {
         self.acted(&knobs)?;
         let dead = self.dead(&knobs)?;
         let served = self.served(&knobs)?;
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
+        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
         let policy = self.policy(&model, &knobs)?;
         let _facts = Facts::set(self.facts(&knobs, &policy)?);
         let _held = Held::with(&knobs, policy);
@@ -1194,8 +1267,8 @@ impl Program {
         let served = self
             .served(&knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
-        let (_, _, model) =
-            evaluate(&self.source, &self.entry, &knobs).map_err(|e| illegible(format!("{e:#}")))?;
+        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())
+            .map_err(|e| illegible(format!("{e:#}")))?;
         let policy = self
             .policy(&model, &knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
@@ -1363,6 +1436,114 @@ impl Program {
             .collect()
     }
 
+    /// The tensors each weight reads in the format that reads `src`, by the
+    /// weight's name; none where no format the model lists reads it.
+    fn leaves(&self, src: &ztensor::Source) -> anyhow::Result<crate::star::formats::LeafReads> {
+        use crate::star::formats::LEAVES;
+        struct Surveyed;
+        impl Drop for Surveyed {
+            fn drop(&mut self) {
+                LEAVES.with(|l| *l.borrow_mut() = None);
+            }
+        }
+        LEAVES.with(|l| *l.borrow_mut() = Some(BTreeMap::new()));
+        let surveyed = Surveyed;
+        stated_of(&self.entry, &self.model, Some(src))?;
+        let leaves = LEAVES.with(|l| l.borrow_mut().take()).unwrap_or_default();
+        drop(surveyed);
+        Ok(leaves)
+    }
+
+    /// Whether `src` may hold this model, told by the first read that cannot
+    /// be filled: the probe ends there, so a checkpoint of another shape is
+    /// told apart by the first tensor read, no contract built.
+    pub fn fits(&self, src: &ztensor::Source) -> Fit {
+        match self.fitted(src, true) {
+            (unfit, _) if !unfit.is_empty() => Fit::Misfit(unfit[0].1.clone()),
+            (_, Ok(leaves)) if leaves.is_empty() => Fit::Foreign,
+            (_, Ok(_)) => Fit::Likely,
+            (_, Err(why)) => Fit::Misfit(format!("{why:#}")),
+        }
+    }
+
+    /// [`Program::leaves`], and the reads `src` cannot fill, the first ending
+    /// the survey where it `stops`.
+    fn fitted(
+        &self,
+        src: &ztensor::Source,
+        stops: bool,
+    ) -> (
+        Vec<(String, String)>,
+        anyhow::Result<crate::star::formats::LeafReads>,
+    ) {
+        use crate::star::formats::FITTING;
+        struct Surveying;
+        impl Drop for Surveying {
+            fn drop(&mut self) {
+                FITTING.with(|f| *f.borrow_mut() = None);
+            }
+        }
+        FITTING.with(|f| {
+            *f.borrow_mut() = Some(crate::star::formats::Fitting {
+                stops,
+                unfit: Vec::new(),
+            });
+        });
+        let _surveying = Surveying;
+        let leaves = self.leaves(src);
+        let fitted = FITTING.with(|f| f.borrow_mut().take()).unwrap_or_default();
+        (fitted.unfit, leaves)
+    }
+
+    /// How much of the model `src` holds, told by its tensors' names and the
+    /// shapes of those read as they are stored: of the weights belonging to
+    /// no part, how many it holds any tensor of, of how many, and the first
+    /// it does not hold. A weight's reader may look for
+    /// it under several spellings, so one held in part is told by its import
+    /// ([`Program::import`]), not here. None where no format the model lists
+    /// reads `src`.
+    pub fn held_of(&self, src: &ztensor::Source) -> anyhow::Result<Option<Holding>> {
+        let (unfit, leaves) = self.fitted(src, false);
+        let leaves = leaves?;
+        if leaves.is_empty() {
+            return Ok(None);
+        }
+        let unfit_of: BTreeSet<&String> = unfit.iter().map(|(w, _)| w).collect();
+        let fields: Vec<&String> = self
+            .declared
+            .parts
+            .values()
+            .flat_map(|p| p.fields.iter())
+            .collect();
+        let of_a_part = |name: &str| {
+            fields.iter().any(|f| {
+                name.strip_prefix(f.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+        };
+        let mut out = Holding::default();
+        for (name, (_, legs, _)) in &leaves {
+            if of_a_part(name) {
+                continue;
+            }
+            out.weights += 1;
+            if unfit_of.contains(name) {
+                continue;
+            }
+            if legs.iter().any(|leg| src.get(leg).is_some()) {
+                out.held += 1;
+            } else if out.missed.is_none() {
+                out.missed = legs
+                    .first()
+                    .map(|leg| format!("it misses `{name}` (no tensor `{leg}`)"));
+            }
+        }
+        if let Some((_, why)) = unfit.into_iter().next() {
+            out.missed = Some(why);
+        }
+        Ok(Some(out))
+    }
+
     /// The precision each weight `src` stores is held at, served as it is
     /// stored, by the weight's name: the dtype its legs are stored at (an
     /// artifact's encoding, a release's own quantization, or a plain
@@ -1376,18 +1557,7 @@ impl Program {
         &self,
         src: &ztensor::Source,
     ) -> anyhow::Result<BTreeMap<String, crate::Precision>> {
-        use crate::star::formats::LEAVES;
-        struct Surveyed;
-        impl Drop for Surveyed {
-            fn drop(&mut self) {
-                LEAVES.with(|l| *l.borrow_mut() = None);
-            }
-        }
-        LEAVES.with(|l| *l.borrow_mut() = Some(BTreeMap::new()));
-        let surveyed = Surveyed;
-        stated_of(&self.entry, &self.model, Some(src))?;
-        let leaves = LEAVES.with(|l| l.borrow_mut().take()).unwrap_or_default();
-        drop(surveyed);
+        let leaves = self.leaves(src)?;
         if leaves.is_empty() {
             anyhow::bail!(
                 "`{}`: no format the model lists reads this checkpoint, so it tells no weight's \
@@ -1783,7 +1953,7 @@ impl Program {
         knobs: &Knobs,
     ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
         let knobs = self.resolved(knobs);
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs)?;
+        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
         let policy = self.policy(&model, &knobs)?;
         self.facts(&knobs, &policy)
     }
@@ -2515,20 +2685,28 @@ impl Drop for Held {
 }
 
 /// The files of the program whose entry is `key`, evaluated under `knobs`,
-/// and the model its entry binds.
+/// and the model its entry binds. The library files `library` holds, which
+/// it evaluated under the same `knobs`, are read from it.
 fn evaluate(
     source: &Source,
     key: &str,
     knobs: &Knobs,
+    library: &mut Evaluated,
 ) -> anyhow::Result<(
     BTreeMap<String, FrozenModule>,
     Vec<String>,
     OwnedFrozenValue,
 )> {
     let _held = Held::set(knobs);
-    let mut evaluated = Evaluated::default();
-    evaluated.freeze("", key, source, Stage::Declare, &mut Vec::new())?;
-    let Evaluated { modules, order, .. } = evaluated;
+    library.freeze("", key, source, Stage::Declare, &mut Vec::new())?;
+    let order = library.order_of(key);
+    let modules: BTreeMap<String, FrozenModule> = order
+        .iter()
+        .map(|file| (file.clone(), library.modules[file].clone()))
+        .collect();
+    library
+        .modules
+        .retain(|file, _| crate::star::package::is_library(file));
     let model = modules[key]
         .get("MODEL")
         .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;

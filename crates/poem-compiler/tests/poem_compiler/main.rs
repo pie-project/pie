@@ -14,6 +14,7 @@ mod wan_2_dims;
 mod z_image_dims;
 
 mod a_banded_head_gathers_the_logits_it_holds_a_band_of;
+mod a_checkpoint_is_read_by_the_entry_it_fits;
 mod a_dag_schedule_orders_every_wait_after_its_close;
 mod a_deployment_stretched_by_yarn_turns_at_the_scaled_frequencies;
 mod a_draft_head_states_its_chain;

@@ -40,6 +40,14 @@ pie config init
 pie model import Qwen/Qwen3.5-0.8B
 ```
 
+The checkpoint's tensors tell which model it is. Where two models store theirs
+alike, as Qwen 3.6 and Qwen 3.8 27B do, the import lists them, and you name
+one:
+
+```bash
+pie model import Qwen/Qwen3.8-27B --spec qwen38_27b
+```
+
 See the [install guide](https://pie-project.org/docs/install) for manual
 archives and GPU flavors, or run Pie in your browser on the [Playground].
 

@@ -551,6 +551,7 @@ fn shown(v: Option<&Value>) -> String {
 }
 
 /// A Qwen 3.5 model's dimensions, as its spec and its entry state them.
+#[derive(Clone, Copy)]
 pub struct Qwen35 {
     pub vocab: u64,
     pub hidden: u64,
