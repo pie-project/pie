@@ -296,7 +296,7 @@ const HY_WB_TOKENS: u32 = 8;
 /// A hybrid of recurrent and windowed layers: the kv list, the ring shape
 /// (before the state's), the recurrent state (`CONV`), the rs list (4 rows
 /// a slot) and the window buffer (8 rows a slot).
-fn hybrid_facts() -> ChunkFacts {
+pub(crate) fn hybrid_facts() -> ChunkFacts {
     let mut facts = facts();
     facts
         .shapes

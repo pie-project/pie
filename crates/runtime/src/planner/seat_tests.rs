@@ -60,6 +60,63 @@ fn one_slot() -> Demand {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn allocation_waits_for_room_for_both_state_buffers() {
+    use super::proc::{PendingBind, Residency};
+    use super::wait::WaitKind;
+    use crate::store::{registry, shared};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
+    let mut shared =
+        shared::SharedPool::new(&shared::tests::windowed::hybrid_facts(), 256).unwrap();
+    let window = shared.window_buffer().unwrap();
+    let count = u64::from(shared.pool().free_chunks() - 1) * u64::from(window.slots_per_chunk);
+    let held = shared.take_refs(window.pool, count).unwrap();
+    let pages = shared.list().unwrap().slots_per_chunk;
+    let shared = Arc::new(std::sync::Mutex::new(shared));
+    let engines = [registry::EngineStores {
+        shared: Some(shared.clone()),
+        ..Default::default()
+    }];
+    let model = registry::register_model_with_chunks(16, &engines);
+    let port = Arc::new(RegistryPool::new(model, 0, true));
+    let planner = Arc::new(ResidencyPlanner::new(port));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let mut need = Demand {
+        kv_pages: 0,
+        rs: RsUnits {
+            wbuf: 1,
+            ..RsUnits::of(0, 2)
+        },
+    };
+    let fire = planner.fire_in_flight(pid);
+    let mut request = std::pin::pin!(planner.acquire(pid, pid, need));
+    assert!(request.as_mut().now_or_never().is_none());
+    shared.lock().unwrap().give_refs(window.pool, &held[..1]);
+    assert!(matches!(
+        request.as_mut().now_or_never(),
+        Some(Ok(super::Acquired::Granted(_)))
+    ));
+    drop(fire);
+    need.rs.pages += 1;
+    need.rs.wbuf += 1;
+    planner.with_inner(|inner| {
+        let proc = inner.procs.get_mut(&pid).unwrap();
+        proc.state = Residency::Evicted;
+        proc.bind_room = Some(PendingBind {
+            run: 1,
+            pieces: 1,
+            singles: 0,
+            pages,
+        });
+        inner.enqueue(pid, WaitKind::Restore { demand: need });
+    });
+    assert_eq!(planner.victim_set().unwrap().deficit.pages, 2 * pages);
+    shared.lock().unwrap().give_refs(window.pool, &held[1..]);
+}
+
 /// A fork whose copy the pool can never hold beside what its process holds
 /// is refused by name, not left waiting.
 #[tokio::test(flavor = "current_thread")]

@@ -77,7 +77,7 @@ impl ResidencyPlanner {
                 let reserve =
                     self.lock_inner()
                         .seating_reserve(pid, self.rs_growth(), demand.rs, rs_total);
-                if !rs_free.covers(demand.rs.add(reserve)) {
+                if !self.port.rs_fits(rs_free, demand.rs.add(reserve)) {
                     return None;
                 }
             }
