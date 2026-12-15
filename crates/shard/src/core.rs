@@ -1222,6 +1222,8 @@ mod tests {
     use engine::fire::{FrameId, FrameTicket};
     use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+    mod refusal_tests;
+
     #[test]
     fn a_machines_own_budget_bounds_the_coordinators() {
         let gib = 1u64 << 30;
