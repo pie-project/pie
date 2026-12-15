@@ -256,4 +256,7 @@ def clip(c, layers = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
+        # The default reading, `text`, pools each lane at its last token, the
+        # closing eos, to one normalized vector: what `/v1/embeddings` asks.
+        driver = "embed",
     )

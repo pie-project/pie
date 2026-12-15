@@ -25,7 +25,9 @@ load("./norm.poem", "l2_normalize")
 load("./reads.poem", "flattened")
 
 # SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
-# spaces (each a `▁`), no prefix space, bytes falling back.
+# spaces (each a `▁`), no prefix space, bytes falling back. It keeps case, as
+# the releases' processor does; their training lower-cased its texts, so a
+# caller who wants that lower-cases first.
 GEMMA_TOKENIZER = tokenizer.sentencepiece_bpe(
     vocab = 256000,
     prepend = "none",
@@ -37,12 +39,14 @@ GEMMA_TOKENIZER = tokenizer.sentencepiece_bpe(
         "<unk>": 3,
     },
     # Its post-processor ends a text with `<eos>` and begins it with nothing.
-    roles = {"eos": "<eos>"},
+    roles = {"eos": "<eos>", "pad": "<pad>"},
 )
 # SigLIP's tokenizer: a SentencePiece unigram, a prefix space always, a
 # character no piece spells falling back to its bytes. Its normalizer
 # (lowercase, punctuation dropped, whitespace collapsed and stripped, the
-# precompiled charsmap) is the release's, read from its tokenizer.json.
+# precompiled charsmap) is the release's, read from its tokenizer.json,
+# which pie follows where the release's processor reads a text otherwise
+# (`/`, `<` and `>`, a typed special token, a final sigma).
 SIGLIP_TOKENIZER = tokenizer.unigram(
     vocab = 32000,
     prepend_always = True,
@@ -53,8 +57,9 @@ SIGLIP_TOKENIZER = tokenizer.unigram(
         "</s>": 1,
         "<unk>": 2,
     },
-    # Its post-processor ends a text with `</s>` and begins it with nothing.
-    roles = {"eos": "</s>"},
+    # Its post-processor ends a text with `</s>` and begins it with nothing;
+    # its processor pads with `</s>` too, not `<pad>`.
+    roles = {"eos": "</s>", "pad": "</s>"},
 )
 
 def siglip_layer(dim, inter, hd, eps):
@@ -265,4 +270,10 @@ def siglip2(c, layers = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
+        # The default reading, `text`, pools each lane's last row to one
+        # normalized vector: what `/v1/embeddings` asks. The releases read a
+        # text at their whole position table, padded, with no mask: a shorter
+        # one answers otherwise.
+        driver = "embed",
+        driver_args = {"pad_to": c.max_pos},
     )
