@@ -28,8 +28,8 @@ pub mod deepseek4;
 pub mod encoders;
 pub mod mimi;
 pub mod moonshine;
-pub mod qwen3_asr;
 pub mod qwen;
+pub mod qwen3_asr;
 pub mod wav2vec2;
 pub mod whisper;
 
