@@ -2182,12 +2182,7 @@ mod lb1_tests {
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
             ("xlm_roberta", "xlm-roberta-embed-mini-bf16-kv-bf16"),
-            ("chronos", "chronos-mini-bf16-kv-bf16"),
-            ("clip", "clip-mini-bf16-kv-bf16"),
             ("csm", "csm-mini-bf16-kv-bf16"),
-            ("depth_anything2", "depth-anything2-mini-bf16-kv-bf16"),
-            ("dino2", "dino2-mini-bf16-kv-bf16"),
-            ("dino3", "dino3-mini-bf16-kv-bf16"),
             ("esm2", "esm2-mini-bf16-kv-bf16"),
             ("esm_c", "esm-c-mini-bf16-kv-bf16"),
             ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
@@ -2196,18 +2191,12 @@ mod lb1_tests {
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
             ("owl2", "owl2-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
-            ("sam2", "sam2-mini-bf16-kv-bf16"),
             ("sd35", "sd35-mini-bf16-kv-bf16"),
-            ("siglip2", "siglip2-mini-bf16-kv-bf16"),
             ("smolvla", "smolvla-mini-bf16-kv-bf16"),
             ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
             ("t5", "t5-mini-bf16-kv-bf16"),
-            ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
-            ("vggt", "vggt-mini-bf16-kv-bf16"),
-            ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
             ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
             ("bart", "bart-mini-bf16-kv-bf16"),
-            ("convnext", "convnext-mini-bf16-kv-bf16"),
             ("falcon", "falcon1-mini-bf16-kv-bf16"),
             ("gemma2", "gemma2-mini-bf16-kv-bf16"),
             ("gpt2", "gpt2-mini-bf16-kv-bf16"),
@@ -2218,7 +2207,22 @@ mod lb1_tests {
             ("mixtral", "mixtral-mini-bf16-kv-bf16"),
             ("phi2", "phi2-mini-bf16-kv-bf16"),
             ("sd15", "sd15-mini-bf16-kv-bf16"),
-            ("vit", "vit-mini-bf16-kv-bf16"),
+        ];
+        // Those served by a program: a target of each family's miniature.
+        let targets = [
+            "chronos_mini",
+            "chronos_bolt_mini",
+            "clip_mini",
+            "convnext_mini",
+            "depth_anything2_mini",
+            "dino2_mini",
+            "dino3_mini",
+            "sam2_mini",
+            "siglip2_mini",
+            "timesfm2_mini",
+            "vggt_mini",
+            "vit_mini",
+            "vjepa2_mini",
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
         let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
@@ -2227,10 +2231,19 @@ mod lb1_tests {
         w.finish().expect("finish dummy ztensor");
         let empty_src = ztensor::Source::open(&tmp_zt).expect("open dummy ztensor");
 
-        for &(pkg, dep_name) in deployments_list {
-            let dep = deployments()
-                .find(|d| d.origin_name() == pkg && d.name == dep_name)
-                .unwrap_or_else(|| panic!("missing deployment {pkg}/{dep_name}"));
+        let packaged = deployments_list.iter().map(|&(pkg, name)| {
+            deployments()
+                .find(|d| d.origin_name() == pkg && d.name == name)
+                .unwrap_or_else(|| panic!("missing deployment {pkg}/{name}"))
+        });
+        let programs = targets.iter().map(|stem| {
+            let dep = deployment(&format!("{stem}-bf16-kv-bf16"))
+                .unwrap_or_else(|| panic!("missing target of {stem}"));
+            assert!(dep.program().is_some(), "{stem} is served by a program");
+            dep
+        });
+        for dep in packaged.chain(programs) {
+            let (pkg, dep_name) = (dep.origin_name(), &dep.name);
             let mut trace = dep.trace(Platform::Cuda);
             poem_ir::check(&trace).unwrap_or_else(|e| panic!("raw trace check `{pkg}`: {e:?}"));
             crate::regime::desugar_with_defaults(&mut trace, &[])

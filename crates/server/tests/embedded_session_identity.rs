@@ -1,19 +1,43 @@
 use anyhow::Result;
-use checkpoint::{file::write::Writer, serving::Stamp};
+use checkpoint::file::write::Writer;
+use checkpoint::serving::Stamp;
+use checkpoint::types::{Encoding, TensorDecl, TensorId, Visibility};
 use client::{ClientMessage, HandleOp, ServerMessage};
 use serde_json::{Value, json};
 use server::{Engine, Server, Settings};
+use ztensor::format::plane_of::{PlaneOf, Role};
 
 #[test]
 fn an_embedded_session_reads_only_its_tenants_saved_names() -> Result<()> {
     let home = tempfile::tempdir()?;
     let artifact = home.path().join("model.zt");
-    let package = runtime::catalog::package("vit").unwrap();
+    // A program's artifact: every plane its target reads, zeroed, each
+    // stating its format.
+    let target = poem_compiler::catalog::deployment("vit_mini-bf16-kv-bf16").unwrap();
     let mut writer = Writer::create_serving(
         &artifact,
         &Default::default(),
-        Stamp::of("metal", "vit-mini-bf16-kv-bf16").with_package(package.name(), &package.digest()),
+        Stamp::of("metal", "").with_package(target.origin_name(), ""),
     )?;
+    let planes = poem_compiler::pack::pack(target.trace(poem_ir::Platform::Metal)).params;
+    for (id, plane) in planes.into_iter().enumerate() {
+        let width = poem_compiler::arena::elem_bytes(plane.dtype).unwrap();
+        let bytes = plane.shape.iter().product::<u64>() * width;
+        let decl = TensorDecl {
+            id: TensorId(id as u32),
+            name: plane.name,
+            shape: plane.shape.iter().map(|&n| n as i64).collect(),
+            encoding: Encoding::Raw(plane.dtype),
+            alignment: 256,
+            visibility: Visibility::Public,
+        };
+        let format = PlaneOf {
+            format: plane.dtype.spelling().to_string(),
+            role: Role::Codes,
+        };
+        writer.plane_of(&decl.name, format);
+        writer.add_tensor(&decl, &vec![0; bytes as usize])?;
+    }
     writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
     writer.finish()?;
     // The test lists state and never runs a forward pass. Snapshots persist
