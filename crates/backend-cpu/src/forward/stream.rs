@@ -430,7 +430,13 @@ impl Forward {
             rows: Some(&rows),
         };
         let (mut ins, mut outs, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
+        let dies = deaths(&self.trace, wanted.unwrap_or_default());
         for (at, node) in self.trace.nodes.iter().enumerate() {
+            if let Some(before) = at.checked_sub(1) {
+                for &v in &dies[before] {
+                    run.vals[v.0 as usize] = None;
+                }
+            }
             if need.as_ref().is_some_and(|n| !n[at]) {
                 continue;
             }
@@ -519,6 +525,63 @@ impl Forward {
         }
         Ok((out, captured))
     }
+}
+
+/// The values no node after each one reads, so a stream step holds only what it still needs: a
+/// value a merge takes lives as long as the merge. Weights, caches, the trace's outputs and
+/// `wanted` are in none.
+fn deaths(trace: &poem_ir::Trace, wanted: &[ValueId]) -> Vec<Vec<ValueId>> {
+    const KEPT: usize = usize::MAX;
+    let mut last: Vec<Option<usize>> = (trace.values.iter())
+        .map(|decl| match &decl.def {
+            Def::Op(node) => Some(*node as usize),
+            Def::Merge(_) | Def::Input(_) => None,
+            _ => Some(KEPT),
+        })
+        .collect();
+    let (mut reads, mut aliases) = (Vec::new(), Vec::new());
+    for (at, node) in trace.nodes.iter().enumerate() {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        aliases.clear();
+        node.op.aliases(&mut aliases);
+        reads.extend(aliases.iter().map(|&(_, into)| into));
+        for v in &reads {
+            let held = &mut last[v.0 as usize];
+            *held = (*held).max(Some(at));
+        }
+    }
+    let outputs = trace.outputs.iter().flat_map(poem_ir::Output::values);
+    for v in outputs.chain(wanted.iter().copied()) {
+        last[v.0 as usize] = Some(KEPT);
+    }
+    // a merge's arms, to the arms of the merges among them
+    loop {
+        let mut grew = false;
+        for (id, decl) in trace.values.iter().enumerate() {
+            let Def::Merge(arms) = &decl.def else {
+                continue;
+            };
+            let until = last[id];
+            for (arm, _) in arms {
+                let held = &mut last[arm.0 as usize];
+                if *held < until {
+                    *held = until;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut dies = vec![Vec::new(); trace.nodes.len()];
+    for (id, at) in last.into_iter().enumerate() {
+        if let Some(at) = at.filter(|&at| at != KEPT) {
+            dies[at].push(ValueId(id as u32));
+        }
+    }
+    dies
 }
 
 impl Run<'_> {
