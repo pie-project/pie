@@ -287,6 +287,7 @@ mod tests {
             vocab: 259,
             specials: BTreeMap::from([("<|end|>".to_string(), 258)]),
             roles: BTreeMap::new(),
+            text: std::collections::BTreeSet::new(),
             offset: 0,
         }
     }
@@ -489,6 +490,7 @@ mod tests {
             vocab: from_json.vocab_size() as u32,
             specials: specials.clone(),
             roles: BTreeMap::new(),
+            text: std::collections::BTreeSet::new(),
             offset: 0,
         };
         let (spec, from_json) = [true, false]
@@ -689,6 +691,7 @@ mod tests {
             vocab: from_file.vocab_size() as u32,
             specials: BTreeMap::new(),
             roles: BTreeMap::new(),
+            text: std::collections::BTreeSet::new(),
             offset: 0,
         };
         let dir = tempfile::tempdir().unwrap();

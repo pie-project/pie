@@ -98,6 +98,7 @@ fn spec(
     vocab: u32,
     specials: UnpackDictEntries<String, u32>,
     roles: UnpackDictEntries<String, String>,
+    text: UnpackListOrTuple<String>,
     kind: Kind,
 ) -> SpecValue {
     SpecValue(TokenizerSpec {
@@ -105,6 +106,7 @@ fn spec(
         vocab,
         specials: specials.entries.into_iter().collect(),
         roles: roles.entries.into_iter().collect(),
+        text: text.items.into_iter().collect(),
         offset: 0,
     })
 }
@@ -147,6 +149,9 @@ fn kinds(builder: &mut MethodsBuilder) {
     /// `offset` (here, `char_bpe` and `sentencepiece_bpe`): how much higher
     /// the model's ids are than the source's, each id below it a special
     /// `specials` states.
+    /// `text` (in every kind): the added tokens that are ordinary text to the
+    /// release, matched in what a request says; any other is a marker, which
+    /// only a template spells.
     fn byte_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
@@ -155,6 +160,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         specials: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackListOrTuple::default())]
+        text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = false)] prefer_whole_token: bool,
         #[starlark(require = named, default = false)] nfc: bool,
         #[starlark(require = named, default = false)] collapse_whitespace: bool,
@@ -167,6 +174,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 vocab,
                 specials,
                 roles,
+                text,
                 Kind::ByteBpe {
                     split: split_of(split)?,
                     prefer_whole_token,
@@ -190,6 +198,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         specials: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackListOrTuple::default())]
+        text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = NoneOr::None)] unk_id: NoneOr<u32>,
         #[starlark(require = named, default = NoneOr::None)] space_as: NoneOr<String>,
         #[starlark(require = named, default = 0)] offset: u32,
@@ -199,6 +209,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 vocab,
                 specials,
                 roles,
+                text,
                 Kind::CharBpe {
                     split: split_of(split)?,
                     unk_id: unk_id.into_option(),
@@ -219,6 +230,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         specials: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackListOrTuple::default())]
+        text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
         #[starlark(require = named, default = false)] byte_fallback: bool,
     ) -> anyhow::Result<SpecValue> {
@@ -226,6 +239,7 @@ fn kinds(builder: &mut MethodsBuilder) {
             vocab,
             specials,
             roles,
+            text,
             Kind::Unigram {
                 replacement,
                 prepend_always,
@@ -244,6 +258,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         specials: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackListOrTuple::default())]
+        text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = "##".to_owned())] prefix: String,
         #[starlark(require = named, default = false)] lowercase: bool,
     ) -> anyhow::Result<SpecValue> {
@@ -251,6 +267,7 @@ fn kinds(builder: &mut MethodsBuilder) {
             vocab,
             specials,
             roles,
+            text,
             Kind::WordPiece {
                 prefix,
                 unk_id,
@@ -273,6 +290,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         specials: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackListOrTuple::default())]
+        text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
         #[starlark(require = named, default = false)] split_cjk: bool,
         #[starlark(require = named, default = 0)] offset: u32,
@@ -292,6 +311,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 vocab,
                 specials,
                 roles,
+                text,
                 Kind::SentencePieceBpe {
                     replacement,
                     prepend,

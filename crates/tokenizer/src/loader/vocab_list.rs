@@ -67,6 +67,7 @@ pub(crate) fn from_spec(spec: &TokenizerSpec, text: &str) -> Result<Tokenizer> {
             special: true,
             lstrip: false,
             rstrip: false,
+            text: false,
         });
     }
     Tokenizer::new(bpe, pipeline, added)

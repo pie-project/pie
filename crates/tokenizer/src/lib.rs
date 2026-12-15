@@ -27,6 +27,17 @@ pub struct AddedToken {
     pub special: bool,
     pub lstrip: bool,
     pub rstrip: bool,
+    /// Whether it is ordinary text to its release ([`TokenizerSpec::text`]):
+    /// matched in a request's text as in a template's.
+    pub text: bool,
+}
+
+impl AddedToken {
+    /// Whether it matches in data: text, or whitespace alone, which marks
+    /// nothing.
+    pub(crate) fn matches_in_data(&self) -> bool {
+        self.text || marked::blank(&self.content)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +256,14 @@ fn cjk_splits(bpe: &BpeTable, pipeline: &Pipeline) -> rustc_hash::FxHashMap<u32,
     splits
 }
 
+/// The ids of the added tokens data never spells, sorted.
+fn markers(added: &[AddedToken]) -> Vec<u32> {
+    let marking = added.iter().filter(|token| !token.matches_in_data());
+    let mut ids: Vec<u32> = marking.map(|token| token.id).collect();
+    ids.sort_unstable();
+    ids
+}
+
 pub struct Tokenizer {
     bpe: BpeTable,
 
@@ -299,12 +318,7 @@ impl Tokenizer {
             .map(|at| at.id)
             .collect();
         special_token_ids.sort_unstable();
-        let mut markers: Vec<u32> = added_tokens
-            .iter()
-            .filter(|at| !marked::blank(&at.content))
-            .map(|at| at.id)
-            .collect();
-        markers.sort_unstable();
+        let markers = markers(&added_tokens);
 
         let added_token_matcher = AddedMatcher::of(&added_tokens, |_| true)?;
 
@@ -330,6 +344,48 @@ impl Tokenizer {
         self.added_token_matcher = AddedMatcher::of(&self.added_tokens, |t| !after(t))?;
         self.normalized_token_matcher = AddedMatcher::of(&self.added_tokens, after)?;
         Ok(self)
+    }
+
+    /// State the added tokens `contents` spell to be ordinary text. Each is
+    /// an added token its release flags no special, and not a token of
+    /// `roles`.
+    pub fn with_text(
+        mut self,
+        contents: &std::collections::BTreeSet<String>,
+        roles: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<Self> {
+        if contents.is_empty() {
+            return Ok(self);
+        }
+        for content in contents {
+            if let Some((role, _)) = roles.iter().find(|(_, token)| *token == content) {
+                anyhow::bail!(
+                    "the spec states {content:?} as text and gives it the role {role:?}; a \
+                     token of a role marks something"
+                );
+            }
+            let token = (self.added_tokens.iter_mut())
+                .find(|token| token.content == *content)
+                .with_context(|| {
+                    format!(
+                        "the spec states {content:?} as text and the tokenizer holds no such \
+                         added token"
+                    )
+                })?;
+            anyhow::ensure!(
+                !token.special,
+                "the spec states {content:?} as text and the tokenizer flags it special"
+            );
+            token.text = true;
+        }
+        self.markers = markers(&self.added_tokens);
+        let after = self.matched_after_normalizer();
+        self.match_after_normalizer(&after)
+    }
+
+    /// The tokens its release adds to the vocabulary.
+    pub fn added_tokens(&self) -> &[AddedToken] {
+        &self.added_tokens
     }
 
     /// The added tokens [`Tokenizer::match_after_normalizer`] took.
@@ -419,6 +475,7 @@ impl Tokenizer {
                 special: true,
                 lstrip: false,
                 rstrip: false,
+                text: false,
             })
             .collect();
         added_tokens.extend(self.added_tokens.into_iter().map(|token| AddedToken {
@@ -474,9 +531,9 @@ impl Tokenizer {
     }
 
     /// The ids of `run`'s pieces as one text. An added token is matched
-    /// where its whole literal is [`Mark::Control`], or where it is
-    /// whitespace alone; any other spelled in [`Mark::Data`] is ordinary
-    /// text. Where data spells none, these are the joined text's ids.
+    /// where its whole literal is [`Mark::Control`]; one of whitespace alone,
+    /// or stated as text ([`TokenizerSpec::text`]), anywhere. Any other
+    /// spelled in [`Mark::Data`] is ordinary text. Where data spells none, these are the joined text's ids.
     pub fn encode_marked(&self, run: &[(Mark, &str)]) -> Vec<u32> {
         let run = Marked::of(run);
         let mut ids = Vec::with_capacity(run.text.len() / 3 + 1);

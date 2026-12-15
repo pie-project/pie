@@ -8,7 +8,7 @@
 //! count and every pinned special are verified before the tokenizer is
 //! returned.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,6 +32,12 @@ pub struct TokenizerSpec {
     /// ([`crate::contract::roles`]) and answered to a guest by name.
     #[serde(default)]
     pub roles: BTreeMap<String, String>,
+    /// The added tokens that are ordinary text to the release (`"<b>"`,
+    /// `"python"`), so a request's text spells them as its tokenizer does.
+    /// One not stated is a marker, which only a template spells
+    /// ([`crate::Mark`]); whitespace needs no stating.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub text: BTreeSet<String>,
     /// How much higher the model's ids are than the source's: a source
     /// id `i` is the model's `i + offset`. Each id below it is one of
     /// `specials`, a token the source does not hold. The kind's ids
@@ -652,6 +658,7 @@ impl TokenizerSpec {
                 .map(|(token, id)| (token.clone(), id - self.offset))
                 .collect(),
             roles: self.roles.clone(),
+            text: self.text.clone(),
             offset: 0,
         })
     }
@@ -715,7 +722,7 @@ impl Tokenizer {
         };
         let tokenizer = spec.kind.amend(tokenizer)?;
         spec.verify(&tokenizer)?;
-        Ok(tokenizer)
+        tokenizer.with_text(&spec.text, &spec.roles)
     }
 
     /// The tokenizer `source` holds, read with `spec`'s kind and checked
@@ -846,6 +853,7 @@ mod tests {
             vocab: 300,
             specials: BTreeMap::from([("<|end|>".to_string(), 299)]),
             roles: BTreeMap::from([("pad".to_string(), "<|end|>".to_string())]),
+            text: BTreeSet::from(["<b>".to_string()]),
             offset: 0,
         };
         let json = serde_json::to_string(&spec).unwrap();

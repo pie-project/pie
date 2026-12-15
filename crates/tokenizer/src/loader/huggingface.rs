@@ -330,6 +330,7 @@ fn added_tokens_of(root: &serde_json::Value) -> Result<Vec<AddedToken>> {
             special: hf.special,
             lstrip: hf.lstrip,
             rstrip: hf.rstrip,
+            text: false,
         });
     }
     Ok(out)
@@ -445,6 +446,7 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
             special: token.special,
             lstrip: token.lstrip,
             rstrip: token.rstrip,
+            text: false,
         });
     }
 

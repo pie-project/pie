@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use tokenizer::loader::gguf::Tables;
-use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Split, Tokenizer, TokenizerSpec};
+use tokenizer::{
+    Candidate, Kind, Mark, Prepend, Source, Specials, Split, Tokenizer, TokenizerSpec,
+};
 
 use crate::common::{MergeFormat, TEXTS, byte_level_json, gemma_json, mapped, unigram_json};
 
@@ -28,6 +30,7 @@ fn spec(kind: Kind, vocab: u32, specials: &[(&str, u32)]) -> TokenizerSpec {
             .map(|(token, id)| (token.to_string(), *id))
             .collect::<BTreeMap<_, _>>(),
         roles: BTreeMap::new(),
+        text: BTreeSet::new(),
         offset: 0,
     }
 }
@@ -594,6 +597,7 @@ impl Vocabulary {
                 ("<|im_end|>".to_string(), vocab - 2),
             ]),
             roles: BTreeMap::new(),
+            text: BTreeSet::new(),
             offset: 0,
         }
     }
@@ -1261,4 +1265,52 @@ fn a_gguf_json_candidate_names_a_metadata_key() {
     );
     assert_eq!(tokenizer::GGUF_JSON, "gguf-json:");
     refusal(Candidate::parse("gguf-json:"));
+}
+
+#[test]
+fn a_token_stated_as_text_is_matched_in_data_and_a_marker_is_not() {
+    let added = |content: &str, id: u32, special: bool| {
+        json!({
+            "id": id, "content": content, "special": special, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false,
+        })
+    };
+    let mut json = byte_level();
+    let tokens = json["added_tokens"].as_array_mut().unwrap();
+    tokens.push(added("<b>", 261, false));
+    tokens.push(added("<think>", 262, false));
+    let stated = |text: &[&str], roles: &[(&str, &str)]| TokenizerSpec {
+        text: text.iter().map(|t| t.to_string()).collect(),
+        roles: roles
+            .iter()
+            .map(|(role, token)| (role.to_string(), token.to_string()))
+            .collect(),
+        ..spec(byte_bpe(Some(SPLIT)), 263, &[("<|special|>", 260)])
+    };
+    let plain = |text: &str| text.bytes().map(u32::from).collect::<Vec<_>>();
+    let data = |t: &Tokenizer, text: &str| t.encode_marked(&[(Mark::Data, text)]);
+
+    let t = read(&stated(&["<b>"], &[]), &json).unwrap();
+    assert_eq!(data(&t, "<b>"), [261]);
+    assert_eq!(data(&t, "<think>"), plain("<think>"));
+    assert_eq!(t.encode("<b><think>"), [261, 262]);
+    // An artifact keeps it.
+    let baked = Tokenizer::from_canonical(&t.to_canonical().unwrap()).unwrap();
+    assert_eq!(data(&baked, "<b><think>"), data(&t, "<b><think>"));
+    // Nothing stated, nothing matched.
+    let t = read(&stated(&[], &[]), &json).unwrap();
+    assert_eq!(data(&t, "<b>"), plain("<b>"));
+
+    for (spec, says) in [
+        (stated(&["<i>"], &[]), "holds no such added token"),
+        (stated(&["12"], &[]), "holds no such added token"),
+        (stated(&["<|special|>"], &[]), "flags it special"),
+        (
+            stated(&["<b>"], &[("eos", "<b>")]),
+            "gives it the role \"eos\"",
+        ),
+    ] {
+        let why = refusal(read(&spec, &json));
+        assert!(why.contains(says), "{why}");
+    }
 }

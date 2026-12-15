@@ -1,7 +1,8 @@
 //! Text whose parts are marked by who wrote them, and where the added
 //! tokens match in it: one matches where its whole literal is control text,
-//! so data never spells a turn marker. A token of whitespace alone marks
-//! nothing and matches anywhere, as the ids of ordinary text need.
+//! so data never spells a turn marker. A token of whitespace alone, or one
+//! the model states as text, marks nothing and matches anywhere, as the ids
+//! of ordinary text need.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -160,7 +161,7 @@ pub(crate) fn blank(content: &str) -> bool {
 pub(crate) struct AddedMatcher {
     all: Literals,
     /// Those that match in data.
-    blank: Option<Literals>,
+    text: Option<Literals>,
 }
 
 struct Literals {
@@ -206,8 +207,8 @@ impl AddedMatcher {
         let Some(all) = Literals::of(added, takes)? else {
             return Ok(None);
         };
-        let blank = Literals::of(added, |t| takes(t) && blank(&t.content))?;
-        Ok(Some(AddedMatcher { all, blank }))
+        let text = Literals::of(added, |t| takes(t) && t.matches_in_data())?;
+        Ok(Some(AddedMatcher { all, text }))
     }
 
     /// The tokens it takes, by their index into `Tokenizer::added_tokens`.
@@ -218,12 +219,12 @@ impl AddedMatcher {
     /// The matches in `run`, in order and apart.
     pub(crate) fn matches<'m>(&'m self, run: &'m Marked<'_>) -> impl Iterator<Item = Match> + 'm {
         let text = &*run.text;
-        let blank = self.blank.as_ref().filter(|_| run.has_data());
+        let of_text = self.text.as_ref().filter(|_| run.has_data());
         let mut at = 0;
         let mut spans = run.control.iter().peekable();
         // The next match of each, looked for again once `at` is past its start.
         let mut in_control: Option<Match> = None;
-        let mut anywhere = blank.and_then(|b| b.find(text, 0..text.len()));
+        let mut anywhere = of_text.and_then(|b| b.find(text, 0..text.len()));
         std::iter::from_fn(move || {
             if in_control.as_ref().is_none_or(|(_, m)| m.start < at) {
                 in_control = None;
@@ -239,7 +240,7 @@ impl AddedMatcher {
                 }
             }
             if anywhere.as_ref().is_some_and(|(_, m)| m.start < at) {
-                anywhere = blank.and_then(|b| b.find(text, at..text.len()));
+                anywhere = of_text.and_then(|b| b.find(text, at..text.len()));
             }
             let first = match (&in_control, &anywhere) {
                 (Some(c), Some(b)) if (b.1.start, c.1.end) < (c.1.start, b.1.end) => b,
@@ -266,6 +267,7 @@ mod tests {
                 special: true,
                 lstrip: false,
                 rstrip: false,
+                text: *content == "<b>",
             })
             .collect();
         let matcher = AddedMatcher::of(&added, |_| true).unwrap().unwrap();
@@ -276,7 +278,7 @@ mod tests {
 
     #[test]
     fn a_marker_matches_where_all_of_it_is_control() {
-        let tokens = ["<a>", "<a><b>", "\n", "\n\n", "\n\n\n"];
+        let tokens = ["<a>", "<b>", "<a><b>", "\n", "\n\n", "\n\n\n"];
         for (run, want) in [
             (vec![(Control, "x<a>y")], vec!["<a>"]),
             (vec![(Control, "x<"), (Control, "a>y")], vec!["<a>"]),
@@ -284,7 +286,7 @@ mod tests {
             (vec![(Control, "<a"), (Data, ">")], vec![]),
             (vec![(Data, "<"), (Control, "a>")], vec![]),
             // The longer crosses into data; the shorter does not.
-            (vec![(Control, "<a>"), (Data, "<b>")], vec!["<a>"]),
+            (vec![(Control, "<a>"), (Data, "<b>")], vec!["<a>", "<b>"]),
             (
                 vec![(Data, "<a>"), (Control, "<a>"), (Data, "<a>")],
                 vec!["<a>"],
@@ -299,6 +301,10 @@ mod tests {
                 vec!["<a>", "\n\n", "\n\n\n", "\n"],
             ),
             (vec![(Data, ""), (Control, "")], vec![]),
+            // So does a token stated as text, the longer marker not.
+            (vec![(Data, "x<b>y")], vec!["<b>"]),
+            (vec![(Data, "<a><b>")], vec!["<b>"]),
+            (vec![(Data, "<"), (Control, "b><a>")], vec!["<b>", "<a>"]),
         ] {
             assert_eq!(found(&tokens, &run), want, "{run:?}");
         }

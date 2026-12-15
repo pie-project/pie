@@ -35,7 +35,8 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 # LFM2's: byte-level BPE over 64400 ids, its specials first, a text begun
-# with `<|startoftext|>` (LFM2.5's file adds nothing).
+# with `<|startoftext|>` (LFM2.5's file adds nothing). Two of its added
+# tokens are words, which a request's text spells as any other.
 LFM2_TOKENIZER = tokenizer.byte_bpe(
     vocab = 64400,
     specials = {
@@ -46,6 +47,7 @@ LFM2_TOKENIZER = tokenizer.byte_bpe(
         "<|im_end|>": 7,
     },
     roles = {"bos": "<|startoftext|>"},
+    text = ["Mathias", "python"],
 )
 
 # The gated short convolution: one projection to B, C and x, the conv over

@@ -193,6 +193,10 @@ struct AddedTokenDescriptor {
     lstrip: bool,
     #[serde(default)]
     rstrip: bool,
+    /// Whether the model states it as text; an artifact baked before it was
+    /// kept states none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    text: bool,
 }
 
 impl Tokenizer {
@@ -275,6 +279,7 @@ impl Tokenizer {
                 special: self.special_token_ids.binary_search(&token.id).is_ok(),
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect()
     }
@@ -463,6 +468,7 @@ impl Tokenizer {
                 special: token.special,
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect();
         Tokenizer::new(bpe, pipeline, added_tokens)?

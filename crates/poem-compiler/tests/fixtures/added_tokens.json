@@ -1,0 +1,116 @@
+[
+{
+  "releases": ["Amazon-FMR/Ergo"],
+  "entries": ["ergo_1p1t", "ergo_mini"],
+  "text": ["</b>", "</blockquote>", "</caption>", "</code>", "</em>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</i>", "</s>", "</strong>", "</sub>", "</sup>", "</table>", "</tbody>", "</td>", "</tfoot>", "</th>", "</thead>", "</tr>", "</u>", "<b>", "<blockquote>", "<caption>", "<code>", "<em>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>", "<i>", "<s>", "<strong>", "<sub>", "<sup>", "<table>", "<tbody>", "<td>", "<tfoot>", "<th>", "<thead>", "<tr>", "<u>"],
+  "markers": ["<2mass>", "<end_of_turn>", "<mask>", "<start_of_turn>", "[@BOS@]"]
+},
+{
+  "releases": ["LiquidAI/LFM2-8B-A1B"],
+  "entries": ["lfm2_moe_8b_a1b"],
+  "text": ["Mathias", "python"],
+  "markers": ["<|tool_call_end|>", "<|tool_call_start|>"]
+},
+{
+  "releases": ["LiquidAI/LFM2.5-24B-A2B"],
+  "text": [],
+  "markers": ["</think>", "<think>", "<|tool_call_end|>", "<|tool_call_start|>"]
+},
+{
+  "releases": ["LiquidAI/LFM3-1.7B"],
+  "text": [],
+  "markers": ["</additional_tools>", "</function>", "</parameter>", "</think>", "</tool_call>", "</tool_response>", "</tools>", "<additional_tools>", "<function=", "<parameter=", "<think>", "<tool_call>", "<tool_response>", "<tools>", "<|tool_call_end|>", "<|tool_call_start|>"]
+},
+{
+  "releases": ["MiniMaxAI/MiniMax-M2", "MiniMaxAI/MiniMax-M2.5", "MiniMaxAI/MiniMax-M2.7"],
+  "text": [],
+  "markers": ["</minimax:tool_call>", "</think>", "<minimax:tool_call>", "<think>"]
+},
+{
+  "releases": ["MiniMaxAI/MiniMax-M3", "MiniMaxAI/MiniMax-M3.1-Flash"],
+  "text": [],
+  "markers": ["</mm:think>", "</think>", "</tool_call>", "<mm:think>", "<think>", "<tool_call>", "]<]minimax[>["]
+},
+{
+  "releases": ["Nanbeige/Nanbeige4.3-3B"],
+  "text": [],
+  "markers": ["</think>", "</tool_call>", "<think>", "<tool_call>"]
+},
+{
+  "releases": ["Qwen/Qwen3-Embedding-0.6B", "XiaomiMiMo/MiMo-V2.6-Flash-MOPD", "XiaomiMiMo/MiMo-V2.6-Flash-RL", "XiaomiMiMo/MiMo-V2.6-Pro-MOPD", "XiaomiMiMo/MiMo-V2.6-Pro-RL"],
+  "text": [],
+  "markers": ["</think>", "</tool_call>", "</tool_response>", "<think>", "<tool_call>", "<tool_response>", "<|file_sep|>", "<|fim_middle|>", "<|fim_pad|>", "<|fim_prefix|>", "<|fim_suffix|>", "<|repo_name|>"]
+},
+{
+  "releases": ["Qwen/Qwen3-Embedding-4B", "Qwen/Qwen3-Embedding-8B"],
+  "text": [],
+  "markers": ["</tool_call>", "<tool_call>", "<|file_sep|>", "<|fim_middle|>", "<|fim_pad|>", "<|fim_prefix|>", "<|fim_suffix|>", "<|repo_name|>"]
+},
+{
+  "releases": ["ai-sage/GigaChat4-37B-A4B", "ai-sage/GigaChat4-708B-A41B"],
+  "text": [],
+  "markers": ["｜GCML｜"]
+},
+{
+  "releases": ["answerdotai/ModernBERT-base", "answerdotai/ModernBERT-large"],
+  "text": [],
+  "markers": ["[unused#]", "|||EMAIL_ADDRESS|||", "|||IP_ADDRESS|||", "|||PHONE_NUMBER|||"]
+},
+{
+  "releases": ["baidu/ERNIE-5.5-Flash-Preview"],
+  "text": [],
+  "markers": ["</ernie:think>", "</ernie:tool_call>", "</ernie:tool_output>", "<ernie:think>", "<ernie:tool_call>", "<ernie:tool_output>", "<|ERNIE_middleoftext|>", "<|ERNIE_prefixoftext|>", "<|ERNIE_suffixoftext|>"]
+},
+{
+  "releases": ["dots-studio/dots3-note-prev"],
+  "text": [],
+  "markers": ["</dots_function_call>", "</dots_function_response>", "</think>", "<dots_function_call>", "<dots_function_response>", "<no_think>", "<think>"]
+},
+{
+  "releases": ["microsoft/Phi-4-mini-instruct"],
+  "text": [],
+  "markers": ["<|/tool_call|>", "<|/tool|>", "<|tool_call|>", "<|tool_response|>", "<|tool|>"]
+},
+{
+  "releases": ["moonshotai/Kimi-K3", "moonshotai/Kimi-K3.1-Pro"],
+  "text": [],
+  "markers": ["<|close|>", "<|open|>", "<|sep|>"]
+},
+{
+  "releases": ["nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16", "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16", "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16"],
+  "text": [],
+  "markers": ["</think>", "</tool_call>", "</tool_response>", "<think>", "<tool_call>", "<tool_response>"]
+},
+{
+  "releases": ["openbmb/MiniCPM5-15B-A2.5B"],
+  "text": [],
+  "markers": ["</think>", "<think>", "<unused_token_#>"]
+},
+{
+  "releases": ["tencent/Hy4-preview"],
+  "text": [],
+  "markers": ["</arg_key:opensource>", "</arg_value:opensource>", "</box:opensource>", "</det:opensource>", "</mask:opensource>", "</pFig:opensource>", "</point:opensource>", "</quad:opensource>", "</ref:opensource>", "</think:opensource>", "</tool_call:opensource>", "</tool_calls:opensource>", "<arg_key:opensource>", "<arg_value:opensource>", "<box:opensource>", "<det:opensource>", "<mask:opensource>", "<pFig:opensource>", "<point:opensource>", "<quad:opensource>", "<ref:opensource>", "<think:opensource>", "<tool_call:opensource>", "<tool_calls:opensource>", "<｜hy_place▁holder▁no▁13｜>", "<｜hy_place▁holder▁no▁14｜>"]
+},
+{
+  "releases": ["unsloth/gemma-2-27b-it", "unsloth/gemma-2-2b-it", "unsloth/gemma-2-9b-it"],
+  "entries": [],
+  "text": ["</b>", "</blockquote>", "</caption>", "</code>", "</em>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</i>", "</s>", "</strong>", "</sub>", "</sup>", "</table>", "</tbody>", "</td>", "</tfoot>", "</th>", "</thead>", "</tr>", "</u>", "<b>", "<blockquote>", "<caption>", "<code>", "<em>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>", "<i>", "<s>", "<strong>", "<sub>", "<sup>", "<table>", "<tbody>", "<td>", "<tfoot>", "<th>", "<thead>", "<tr>", "<u>"],
+  "markers": ["<2mass>", "<mask>", "<unused#>", "[@BOS@]", "[toxicity=0]"]
+},
+{
+  "releases": ["unsloth/gemma-3-12b-it", "unsloth/gemma-3-1b-it", "unsloth/gemma-3-27b-it", "unsloth/gemma-3-4b-it"],
+  "entries": [],
+  "text": ["</a>", "</b>", "</bbox>", "</blockquote>", "</body>", "</caption>", "</code>", "</div>", "</em>", "</footer>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</html>", "</i>", "</iframe>", "</img>", "</li>", "</s>", "</span>", "</strong>", "</sub>", "</sup>", "</table>", "</tbody>", "</td>", "</tfoot>", "</th>", "</thead>", "</tr>", "</u>", "</ul>", "<a>", "<b>", "<bbox>", "<blockquote>", "<body>", "<caption>", "<code>", "<div>", "<em>", "<footer>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>", "<html>", "<i>", "<iframe>", "<img>", "<li>", "<s>", "<span>", "<strong>", "<sub>", "<sup>", "<table>", "<tbody>", "<td>", "<tfoot>", "<th>", "<thead>", "<tr>", "<u>", "<ul>"],
+  "markers": ["<mask>", "<unused#>", "[multimodal]"]
+},
+{
+  "releases": ["zai-org/GLM-4.5", "zai-org/GLM-4.5-Air", "zai-org/GLM-4.6", "zai-org/GLM-4.7"],
+  "text": [],
+  "markers": ["</arg_key>", "</arg_value>", "</think>", "</tool_call>", "</tool_response>", "<arg_key>", "<arg_value>", "<think>", "<tool_call>", "<tool_response>", "<|begin_of_box|>", "<|end_of_box|>", "<|image|>", "<|video|>"]
+},
+{
+  "releases": ["zai-org/GLM-5", "zai-org/GLM-5.1", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"],
+  "text": [],
+  "markers": ["/nothink", "</arg_key>", "</arg_value>", "</think>", "</tool_call>", "</tool_response>", "<arg_key>", "<arg_value>", "<think>", "<tool_call>", "<tool_response>", "<|begin_of_box|>", "<|code_middle|>", "<|code_prefix|>", "<|code_suffix|>", "<|end_of_box|>", "<|image|>", "<|video|>"]
+}
+]
