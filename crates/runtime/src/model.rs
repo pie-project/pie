@@ -488,10 +488,9 @@ impl Model {
         self.image.as_ref()
     }
 
-    /// The size a `h` × `w` still is framed to before the tower reads it.
-    pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32)> {
-        let d = &self.deployment;
-        Ok(d.frame(h, w, budget)?)
+    /// How a `h` × `w` still is laid out before the tower reads it.
+    pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid> {
+        Ok(self.deployment.laid(h, w, budget)?)
     }
 
     /// Its template as the host builds it, where it states one.
