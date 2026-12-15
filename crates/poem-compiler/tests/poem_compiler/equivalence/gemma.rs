@@ -470,3 +470,127 @@ fn gemma4_modelopt(tensors: Vec<Held>, routed: bool) -> Vec<Held> {
     }
     out
 }
+
+/// DiffusionGemma's dimensions, as its spec and its entry state them.
+#[derive(Clone, Copy, Debug)]
+pub struct DiffusionGemma {
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub global_kv_heads: u64,
+    pub inter: u64,
+    pub full_every: u64,
+    pub experts: u64,
+    pub moe_inter: u64,
+}
+
+/// A DiffusionGemma checkpoint of dimensions `c` (`model.decoder.`): its
+/// experts Transformers' fused banks where `bits` quantizes none of
+/// them, else MLX's `switch_glu`; each matrix `bits` names stored as MLX's
+/// affine codes of that many bits in groups of 64 (`.weight` u32 words
+/// beside bf16 `.scales` and `.biases`), the rest bf16.
+pub fn diffusion_checkpoint(
+    dir: &Path,
+    c: &DiffusionGemma,
+    bits: impl Fn(&str) -> Option<u64>,
+) -> ztensor::Source {
+    let p = "model.decoder.";
+    let h = c.hidden;
+    let full_at = |l: u64| l % c.full_every == c.full_every - 1;
+    let switch = bits(&format!("{p}layers.0.experts.switch_glu.gate_proj.weight")).is_some();
+    let mut tensors: Vec<Held> = Vec::new();
+    let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
+    put(format!("{p}embed_tokens.weight"), vec![c.vocab, h]);
+    put(format!("{p}norm.weight"), vec![h]);
+    for l in 0..c.layers {
+        let n = |leaf: &str| format!("{p}layers.{l}.{leaf}");
+        for norm in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+            "pre_feedforward_layernorm_2",
+            "post_feedforward_layernorm_1",
+            "post_feedforward_layernorm_2",
+        ] {
+            put(n(&format!("{norm}.weight")), vec![h]);
+        }
+        let (hd, kv) = if full_at(l) {
+            (GLOBAL_HEAD_DIM, c.global_kv_heads)
+        } else {
+            (HEAD_DIM, c.kv_heads)
+        };
+        put(n("self_attn.q_norm.weight"), vec![hd]);
+        put(n("self_attn.k_norm.weight"), vec![hd]);
+        put(n("self_attn.q_proj.weight"), vec![c.q_heads * hd, h]);
+        put(n("self_attn.k_proj.weight"), vec![kv * hd, h]);
+        put(n("self_attn.v_proj.weight"), vec![kv * hd, h]);
+        put(n("self_attn.o_proj.weight"), vec![h, c.q_heads * hd]);
+        put(n("mlp.gate_proj.weight"), vec![c.inter, h]);
+        put(n("mlp.up_proj.weight"), vec![c.inter, h]);
+        put(n("mlp.down_proj.weight"), vec![h, c.inter]);
+        put(n("layer_scalar"), vec![1]);
+        put(n("router.scale"), vec![h]);
+        put(n("router.proj.weight"), vec![c.experts, h]);
+        put(n("router.per_expert_scale"), vec![c.experts]);
+        let (e, mi) = (c.experts, c.moe_inter);
+        if switch {
+            let s = |leg: &str| n(&format!("experts.switch_glu.{leg}.weight"));
+            put(s("gate_proj"), vec![e, mi, h]);
+            put(s("up_proj"), vec![e, mi, h]);
+            put(s("down_proj"), vec![e, h, mi]);
+        } else {
+            put(n("experts.gate_up_proj"), vec![e, 2 * mi, h]);
+            put(n("experts.down_proj"), vec![e, h, mi]);
+        }
+    }
+    put(format!("{p}self_conditioning.pre_norm.weight"), vec![h]);
+    put(
+        format!("{p}self_conditioning.gate_proj.weight"),
+        vec![c.inter, h],
+    );
+    put(
+        format!("{p}self_conditioning.up_proj.weight"),
+        vec![c.inter, h],
+    );
+    put(
+        format!("{p}self_conditioning.down_proj.weight"),
+        vec![h, c.inter],
+    );
+    let mut out = Vec::new();
+    for (name, shape, dtype) in tensors {
+        let Some(b) = bits(&name) else {
+            out.push((name, shape, dtype));
+            continue;
+        };
+        let stem = name.strip_suffix(".weight").expect("a matrix").to_string();
+        let (lead, cols) = shape.split_at(shape.len() - 1);
+        let words: Vec<u64> = lead.iter().copied().chain([cols[0] * b / 32]).collect();
+        let groups: Vec<u64> = lead.iter().copied().chain([cols[0] / 64]).collect();
+        out.push((name, words, "U32"));
+        out.push((format!("{stem}.scales"), groups.clone(), "BF16"));
+        out.push((format!("{stem}.biases"), groups, "BF16"));
+    }
+    sparse_safetensors(&dir.join("model.safetensors"), out)
+}
+
+/// [`super::gate_as_stored`], the knobs the deployment states changed by
+/// `knob` first.
+pub fn gate_as_stored_with(
+    deployment: &str,
+    entry: &str,
+    checkpoint: &ztensor::Source,
+    ids: Option<&super::Ids>,
+    knob: impl FnOnce(&mut poem::star::Knobs),
+) -> Result<super::Alike, String> {
+    super::gated(
+        deployment,
+        entry,
+        Some(checkpoint),
+        ids,
+        super::Precisions::Stored,
+        knob,
+    )
+}
