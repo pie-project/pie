@@ -11,12 +11,15 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
-/// A part and each kind of drafter, on one program. No split: this backend
-/// has one device, and refuses the collectives a split names.
+/// A part and each kind of drafter, each on a small program that has it. No
+/// split: this backend has one device, and refuses the collectives one names.
 const ROWS: &[&str] = &[
     "qwen35_d9b-vision-u4g64-kv-bf16",
     "qwen35_d9b-mtp-u4g64-kv-bf16",
     "qwen35_d9b-dflash-u4g64-kv-bf16",
+    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+    "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+    "qwen38_27b-dspark-u4g64-kv-bf16",
 ];
 
 const SHELL: &str = "backend-metal";
