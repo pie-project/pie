@@ -56,6 +56,98 @@ pub struct Protocol {
     pub hold: Vec<String>,
 }
 
+/// Calls read together: each one's name and its arguments as a JSON document.
+pub type CallList = Vec<(String, String)>;
+
+/// Calls that run to the end of the turn, where no text closes one: one
+/// call or several, read together once the turn ends ([`Demux::turn_calls`]).
+#[derive(Clone, Debug)]
+pub struct TurnCalls {
+    pub opens: Opens,
+    /// The calls' names and arguments, from the text after a marker or the
+    /// turn's whole text. `None` is no call: the text goes out as content.
+    pub parse: fn(&str) -> Option<CallList>,
+}
+
+/// Where the calls of a [`TurnCalls`] begin.
+#[derive(Clone, Debug)]
+pub enum Opens {
+    /// After this text, wherever the content holds it.
+    Marker(String),
+    /// At the first text of the content, or not at all: whether the text so
+    /// far (from its first character that is no whitespace) opens a call,
+    /// `None` while more of it is needed to tell.
+    Start(fn(&str) -> Option<bool>),
+}
+
+/// How far a turn is into its calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TurnState {
+    /// Text held that may yet open a call.
+    Held(String),
+    /// The calls, as written so far.
+    Calls(String),
+    /// Content to the end of the turn.
+    Content,
+}
+
+impl TurnCalls {
+    /// `state` after `delta`, and the content it lets out.
+    fn feed(&self, state: &mut TurnState, delta: &str) -> String {
+        match state {
+            TurnState::Content => return delta.to_string(),
+            TurnState::Calls(calls) => {
+                calls.push_str(delta);
+                return String::new();
+            }
+            TurnState::Held(held) => held.push_str(delta),
+        }
+        let TurnState::Held(held) = state else {
+            return String::new();
+        };
+        match &self.opens {
+            Opens::Marker(marker) => {
+                if let Some(at) = held.find(marker.as_str()) {
+                    let content = held[..at].to_string();
+                    *state = TurnState::Calls(held[at + marker.len()..].to_string());
+                    return content;
+                }
+                let keep = (1..marker.len())
+                    .rev()
+                    .filter(|&n| marker.is_char_boundary(n))
+                    .find(|&n| held.ends_with(&marker[..n]))
+                    .unwrap_or(0);
+                let tail = held.split_off(held.len() - keep);
+                std::mem::replace(held, tail)
+            }
+            Opens::Start(opens) => match opens(held.trim_start()) {
+                None => String::new(),
+                Some(true) => {
+                    *state = TurnState::Calls(std::mem::take(held));
+                    String::new()
+                }
+                Some(false) => {
+                    let content = std::mem::take(held);
+                    *state = TurnState::Content;
+                    content
+                }
+            },
+        }
+    }
+
+    /// The turn ended: its calls, or the content still held.
+    fn finish(&self, state: TurnState) -> Result<CallList, String> {
+        match state {
+            TurnState::Content => Err(String::new()),
+            TurnState::Held(held) => Err(held),
+            TurnState::Calls(calls) => (self.parse)(&calls).ok_or_else(|| match &self.opens {
+                Opens::Marker(marker) => format!("{marker}{calls}"),
+                Opens::Start(_) => calls,
+            }),
+        }
+    }
+}
+
 /// Tokens to text by the bytes `bytes` says each stands for: the model's
 /// ([`Text::model`]), or a table's in a test.
 pub struct Text {
@@ -230,6 +322,8 @@ pub struct Demux {
     /// Drop whitespace at the start of the next content: a template puts a
     /// blank line after a thinking block or a tool call.
     strip_leading: bool,
+    /// The turn's calls where they run to its end, in place of `calls`.
+    turn: Option<(TurnCalls, TurnState)>,
     /// All the reasoning so far.
     pub reasoning_text: String,
 }
@@ -272,7 +366,16 @@ impl Demux {
             verbatim: false,
             content_filter: HoldBack::new(hold),
             strip_leading: true,
+            turn: None,
             reasoning_text: String::new(),
+        }
+    }
+
+    /// Read calls that run to the end of the turn, rather than the
+    /// protocol's, where the request's tools can be called.
+    pub fn turn_calls(&mut self, calls: TurnCalls) {
+        if self.tools_on {
+            self.turn = Some((calls, TurnState::Held(String::new())));
         }
     }
 
@@ -331,6 +434,15 @@ impl Demux {
             Thought::Delta(_) => {}
         }
 
+        if let Some((calls, state)) = &mut self.turn {
+            let delta = self.chat.feed(&[token]);
+            let text = calls.feed(state, &delta);
+            if !text.is_empty() {
+                self.emit_text(&text, &mut events);
+            }
+            return events;
+        }
+
         if self.tools_on
             && let Some((name, arguments)) = self.calls.feed(token)
         {
@@ -353,9 +465,23 @@ impl Demux {
         events
     }
 
-    /// The stream ended: release held content.
+    /// The stream ended: release held content, or the calls the turn ended
+    /// with.
     pub fn finish(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
+        if let Some((calls, state)) = self.turn.take()
+            && !self.verbatim
+        {
+            match calls.finish(state) {
+                Ok(calls) => events.extend(
+                    calls
+                        .into_iter()
+                        .map(|(name, arguments)| Event::ToolCall { name, arguments }),
+                ),
+                Err(rest) => self.emit_text(&rest, &mut events),
+            }
+            return events;
+        }
         if !self.in_tool_call {
             let rest = self.content_filter.flush();
             self.emit_text(&rest, &mut events);
@@ -511,6 +637,99 @@ mod tests {
                 Event::ReasoningEnd,
                 Event::Text("world".into()),
             ]
+        );
+    }
+
+    /// `f(x)`s, separated by `;`.
+    fn parse_all(span: &str) -> Option<CallList> {
+        span.split(';').map(parse).collect()
+    }
+
+    fn in_turn(opens: Opens, tools: bool) -> Demux {
+        let mut d = Demux::new(
+            || {
+                Text::new(|token| {
+                    let text = match token {
+                        11 => "Sure.",
+                        12 => " [CA",
+                        13 => "LLS] f(x)",
+                        14 => ";g(y)",
+                        15 => "LM",
+                        16 => "\nf",
+                        17 => "(x)",
+                        18 => "oo",
+                        19 => ";oops",
+                        _ => "",
+                    };
+                    text.as_bytes().to_vec()
+                })
+            },
+            protocol(Vec::new(), false),
+            tools,
+        );
+        d.turn_calls(TurnCalls {
+            opens,
+            parse: parse_all,
+        });
+        d
+    }
+
+    fn call(name: &str, arguments: &str) -> Event {
+        Event::ToolCall {
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn calls_after_a_marker_run_to_the_end_of_the_turn() {
+        let marker = || Opens::Marker("[CALLS]".into());
+        assert_eq!(
+            run(&mut in_turn(marker(), true), &[11, 12, 13, 14]),
+            vec![
+                Event::Text("Sure.".into()),
+                Event::Text(" ".into()),
+                call("f", "x"),
+                call("g", "y"),
+            ]
+        );
+        // What only began like the marker is content, as is everything
+        // where no tool can be called.
+        let text = |tools, tokens: &[u32]| {
+            run(&mut in_turn(marker(), tools), tokens)
+                .into_iter()
+                .map(|e| match e {
+                    Event::Text(text) => text,
+                    other => panic!("{other:?}"),
+                })
+                .collect::<String>()
+        };
+        assert_eq!(text(true, &[11, 12, 15]), "Sure. [CALM");
+        assert_eq!(text(true, &[11, 12]), "Sure. [CA");
+        assert_eq!(text(false, &[11, 12, 13]), "Sure. [CALLS] f(x)");
+        // Calls that do not read are content, marker and all.
+        assert_eq!(text(true, &[12, 13, 19]), "[CALLS] f(x);oops");
+    }
+
+    #[test]
+    fn calls_at_the_start_of_the_turn_run_to_its_end() {
+        let opens = || {
+            Opens::Start(|text| match text {
+                "" | "f" => None,
+                _ => Some(text.starts_with("f(")),
+            })
+        };
+        assert_eq!(
+            run(&mut in_turn(opens(), true), &[16, 17, 14]),
+            vec![call("f", "x"), call("g", "y")]
+        );
+        assert_eq!(
+            run(&mut in_turn(opens(), true), &[16, 18, 17]),
+            vec![Event::Text("foo".into()), Event::Text("(x)".into())]
+        );
+        assert_eq!(
+            run(&mut in_turn(opens(), true), &[16]),
+            vec![Event::Text("f".into())]
         );
     }
 }
