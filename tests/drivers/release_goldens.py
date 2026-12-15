@@ -87,6 +87,21 @@ def messages(body):
     return out
 
 
+def options(body):
+    """What the body says of thinking, under the names the releases' templates
+    read, as the drivers read it: an effort asks for thinking, `none` for none."""
+    effort = body.get("reasoning_effort")
+    thinks = None if effort is None else effort != "none"
+    thinks = (body.get("chat_template_kwargs") or {}).get("enable_thinking", thinks)
+    out = {}
+    if thinks is not None:
+        out["enable_thinking"] = thinks
+        out["thinking_mode"] = "enabled" if thinks else "disabled"
+    if effort not in (None, "none"):
+        out["reasoning_effort"] = effort
+    return out
+
+
 def main():
     golden = pathlib.Path(sys.argv[1]) / "tests" / "golden"
     releases = json.loads((golden / "releases.json").read_text())
@@ -103,7 +118,10 @@ def main():
             row = {"release": release["name"], "name": scenario["name"], "tokenizer_sha256": sha}
             try:
                 row["text"] = template(release, scenario.get("time", 0)).render(
-                    messages=messages(body), tools=body.get("tools"), add_generation_prompt=True
+                    messages=messages(body),
+                    tools=body.get("tools"),
+                    add_generation_prompt=True,
+                    **options(body),
                 )
                 row["tokens"] = tokenizer.encode(row["text"], add_special_tokens=False).ids
             except jinja2.TemplateError as e:

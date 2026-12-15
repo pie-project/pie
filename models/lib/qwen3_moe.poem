@@ -18,12 +18,21 @@ load("./checkpoints.poem", "read_bank", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "attention", "rmsnorm")
-load("./qwen3.poem", "TOKENIZER")
+load("./qwen3.poem", "CHAT", "CHAT_2507", "TOKENIZER")
 
 # The dtypes a release keeps its planes at, its tables at the compute dtype
 # beside them: Qwen's block FP8 and ModelOpt's NVFP4. A target is a stored
 # dtype (the `act` knob quantizes activations apart).
 RELEASED = [dtype.e4m3tile128, dtype.nvfp4]
+
+# Qwen3-Coder's knobs: no thinking, as the 2507 Instructs', its own tool syntax,
+# and a system text of its own where a request offers tools and has no system
+# message.
+CHAT_CODER = dict(
+    CHAT_2507,
+    tools = "coder",
+    default_tools_system = "You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.",
+)
 
 def layer(c, n_experts):
     """Pre-norm layer: GQA with per-head q/k norms, then routed experts."""
@@ -139,4 +148,11 @@ def qwen3_moe(c, layers = None, experts = None):
         table = compute(target) if target in RELEASED else target
         return {"table": table, "head": table, "router": compute(target)}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "chatml",
+        driver_args = getattr(c, "chat", CHAT),
+    )

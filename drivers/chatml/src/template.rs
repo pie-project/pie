@@ -347,7 +347,7 @@ impl Template {
             return None;
         }
         match effort? {
-            Effort::Xhigh => Some(EFFORT_XHIGH),
+            Effort::Xhigh | Effort::High => Some(EFFORT_XHIGH),
             Effort::Low => Some(EFFORT_LOW),
             Effort::Medium => None,
         }

@@ -57,6 +57,13 @@ SPECIALS = {
     "</think>": 151668,
 }
 
+# The chatml driver's knobs, as Qwen 3's chat template has it: Hermes JSON
+# calls, a message as it came, and a cue that opens no thinking block. A
+# config states another template's as `chat`.
+CHAT = {"preserve_thinking": False, "tools": "json", "reasoning_effort": False, "think_cue": False, "trims": False}
+# The 2507 Instructs' template knows no thinking.
+CHAT_2507 = {"thinks": False, "tools": "json", "reasoning_effort": False, "trims": False}
+
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 151669,
     split = QWEN2_SPLIT_REGEX,
@@ -274,4 +281,6 @@ def qwen3(c, layers = None, yarn = None):
         parts = parts,
         exclusive = [["mtp", "self"]] if drafts else [],
         precisions = precisions,
+        driver = "chatml",
+        driver_args = getattr(c, "chat", CHAT),
     )

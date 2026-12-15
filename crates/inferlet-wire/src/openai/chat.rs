@@ -13,7 +13,7 @@
 //! `min_p`, `n`, `logprobs`/`top_logprobs`/`logprobs_mode`, vLLM's
 //! `prompt_logprobs` (an integer, unstreamed, text prompts),
 //! `reasoning_effort` (`none` switches thinking off; `low`, `medium` and
-//! `high`/`xhigh` set the effort a template states) and
+//! `high`/`xhigh` state the effort a template writes) and
 //! `chat_template_kwargs.enable_thinking`, and an assistant message's
 //! `reasoning_content` replayed.
 //!
@@ -329,9 +329,11 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
         None => Thinking::ModelDefault,
     };
     req.effort = match effort {
-        Some("low" | "minimal") => Effort::Low,
-        Some("medium") => Effort::Medium,
-        _ => Effort::Xhigh,
+        None | Some("none") => None,
+        Some("low" | "minimal") => Some(Effort::Low),
+        Some("medium") => Some(Effort::Medium),
+        Some("high") => Some(Effort::High),
+        Some(_) => Some(Effort::Xhigh),
     };
     if let Some(enable) = kwargs
         .and_then(|k| k.get("enable_thinking"))

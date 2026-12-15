@@ -22,10 +22,10 @@ pub fn thinks(req: &ChatRequest) -> bool {
     req.thinking != Thinking::Disabled
 }
 
-/// The reasoning effort the system turn states: none for a request the
-/// model answers without thinking.
+/// The reasoning effort the system turn states, `xhigh` where the request
+/// states none: none for a request the model answers without thinking.
 fn effort(req: &ChatRequest) -> Option<Effort> {
-    thinks(req).then_some(req.effort)
+    thinks(req).then(|| req.effort.unwrap_or(Effort::Xhigh))
 }
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
