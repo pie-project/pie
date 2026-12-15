@@ -281,7 +281,7 @@ fn walk_segments(
 
 /// A model whose state is fixed records, its unfolded rows in an rs list
 /// (CONTRACT-BC 18), the shapes' last.
-fn fixed_facts() -> ChunkFacts {
+pub(crate) fn fixed_facts() -> ChunkFacts {
     let mut facts = facts();
     facts.shapes.push(Facts {
         role: SlotRole::RsBuffer,

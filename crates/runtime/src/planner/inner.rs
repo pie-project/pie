@@ -366,6 +366,7 @@ impl Inner {
         let mut changed = false;
         for (pid, proc) in self.procs.iter_mut().filter(|(pid, proc)| {
             !proc.holder
+                && !proc.snapshot
                 && only.is_none_or(|only| only.contains(&crate::policy::schedule::plex_id(**pid)))
         }) {
             let now = order_of(pid);
@@ -640,7 +641,7 @@ impl Inner {
     pub(super) fn queued_quantum(&self) -> u32 {
         self.queue
             .values()
-            .filter(|waiter| waiter.is_unmet())
+            .filter(|waiter| waiter.is_unmet() && !waiter.is_snapshot())
             .filter(|waiter| {
                 matches!(&waiter.kind, WaitKind::Allocation { demand, .. } if demand.kv_pages == 1)
             })

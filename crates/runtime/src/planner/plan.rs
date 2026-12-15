@@ -187,6 +187,10 @@ impl ResidencyPlanner {
         let mut on_grow = on_grow;
         let mut passed = false;
         while !on_grow && let Some(stuck) = self.stuck_head() {
+            if self.refuse_snapshot(stuck.0) {
+                on_grow = self.plan_once();
+                continue;
+            }
             self.with_inner(|inner| inner.passed.push(stuck));
             passed = true;
             on_grow = self.plan_once();
@@ -565,6 +569,9 @@ impl ResidencyPlanner {
                 inner.stall_dumped = None;
                 return None;
             };
+            if waiter.is_snapshot() {
+                return None;
+            }
             // A rung raise taking the room it was served is in flight.
             // So is a grant or a bind's room served and not yet taken:
             // its waiter takes it and fires (a head passed over for it,
