@@ -11,6 +11,12 @@ held to it with no DeepSeek model on hand:
   each tokenized, and the events compat's demux answered for each token,
   with each token's bytes.
 
+- `cue.expected.json`: not compat's but the releases' own. Conversations with
+  thinking asked for, refused and unsaid, as the chat templates of V3, R1, an
+  R1 distill, R1-0528, V3.1 and V3.2-Exp write them, beside the `driver_args`
+  their models state. `harness/cue.py` renders them, at pinned revisions. The
+  test spells the driver's tokens back, so it needs no tokenizer.
+
 `src/golden.rs` checks the driver against them. The parse test runs on the
 recorded bytes alone. The render test needs the tokenizer the goldens were
 recorded with, so it is `#[ignore]`d:
@@ -43,6 +49,7 @@ What compat did that the driver keeps:
 - The content held back where tools can be called is `<tool_call>`, so
   DeepSeek's own call markup streams out as content before the call is
   reported.
-- The cue is `<｜Assistant｜>` whether or not the request thinks, and the
+- Where a model states no `think_cue`, the cue is `<｜Assistant｜>` whether or
+  not the request thinks, and the
   demux starts outside a thinking block: `<think>` streams out as content,
   and the block opens on the newline after it.

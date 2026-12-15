@@ -29,7 +29,7 @@ use inferlet_wire::{
 
 use crate::demux::{Demux, Event, Text};
 use crate::relay::Relay;
-use crate::template::{Specials, Template, tool_call_grammar};
+use crate::template::{Specials, Template, Variant, tool_call_grammar};
 
 /// How a fire refused because the host stopped the process reads: this,
 /// then the reason. The runtime's `policy::STOPPED`.
@@ -47,7 +47,10 @@ async fn main(input: String) -> Result<String, String> {
             .take(12)
             .collect(),
     };
-    let template = Template::new(inferlet::model::encode, Specials::of_model()?);
+    // The release's form of the template: its model's fact, never the request's.
+    let template = Variant::of_args(&envelope.driver_args)
+        .and_then(|variant| Template::new(inferlet::model::encode, Specials::of_model()?, variant))
+        .map_err(|e| emit_error(ApiError::openai_server(e)))?;
     let host = Host {
         short_id: short_id.clone(),
         created: envelope.time,
@@ -365,6 +368,7 @@ async fn generate(
     let mut demux = Demux::new(
         Text::model,
         t.think.clone(),
+        prompt.thinking,
         host.short_id.clone(),
         req.choice,
         callable,

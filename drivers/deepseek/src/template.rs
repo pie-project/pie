@@ -130,27 +130,128 @@ impl Specials {
     }
 }
 
+/// How a release's generation cue ends, past `<｜Assistant｜>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThinkCue {
+    /// With nothing: the model opens a block of its own, or reasons in none
+    /// (DeepSeek-V3, R1-0528).
+    #[default]
+    None,
+    /// Inside an open `<think>\n`, whatever the request asks (DeepSeek-R1
+    /// and its distills). After a tool result the release writes no cue.
+    Open,
+    /// `<think>` for a request that thinks, `</think>` for one that does not
+    /// and on every past turn (DeepSeek-V3.1 and later). `default` is for a
+    /// request that says neither.
+    Switch { default: bool },
+}
+
+/// Where the DeepSeek releases differ, as a model's `driver_args` state it:
+/// `{ think_cue, think_default }`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Variant {
+    pub think_cue: ThinkCue,
+}
+
+impl Variant {
+    /// The variant `driver_args` states; `{}` opens no block. What this
+    /// driver does not read is refused by name: a key, a value, and a
+    /// `think_default` missing under "switch" or stated where nothing
+    /// reads it.
+    pub fn of_args(args: &Value) -> Result<Self, String> {
+        let empty = serde_json::Map::new();
+        let args = match args {
+            Value::Null => &empty,
+            Value::Object(args) => args,
+            other => {
+                return Err(format!(
+                    "the DeepSeek driver's `driver_args` is a table, not {other}"
+                ));
+            }
+        };
+        let (mut cue, mut default) = ("none", None);
+        for (key, value) in args {
+            match key.as_str() {
+                "think_cue" => {
+                    cue = value.as_str().ok_or_else(|| {
+                        format!("`driver_args.think_cue` is a string, not {value}")
+                    })?;
+                }
+                "think_default" => {
+                    default = Some(value.as_bool().ok_or_else(|| {
+                        format!("`driver_args.think_default` is a boolean, not {value}")
+                    })?);
+                }
+                other => {
+                    return Err(format!(
+                        "the DeepSeek driver reads `think_cue` and `think_default` from \
+                         `driver_args`, not `{other}`"
+                    ));
+                }
+            }
+        }
+        let think_cue = match (cue, default) {
+            ("none", None) => ThinkCue::None,
+            ("open", None) => ThinkCue::Open,
+            ("switch", Some(default)) => ThinkCue::Switch { default },
+            ("switch", None) => {
+                return Err(
+                    "`driver_args.think_cue` \"switch\" needs `think_default`: whether a request \
+                     that says neither thinks"
+                        .into(),
+                );
+            }
+            ("none" | "open", Some(_)) => {
+                return Err(format!(
+                    "`driver_args.think_default` is read under `think_cue` \"switch\", not \"{cue}\""
+                ));
+            }
+            (other, _) => {
+                return Err(format!(
+                    "`driver_args.think_cue` is \"none\", \"open\" or \"switch\", not \"{other}\""
+                ));
+            }
+        };
+        Ok(Self { think_cue })
+    }
+}
+
 /// The template over a tokenizer's `encode`.
 pub struct Template {
     encode: fn(&str) -> Vec<u32>,
     pub specials: Specials,
-    /// The tokens that open a thinking block (`<think>` and a newline) and
+    pub variant: Variant,
+    /// The tokens that open a thinking block (`<think>` and a newline;
+    /// `<think>` alone in a release that switches its cue by it) and
     /// the one that closes it, where the tokenizer has them.
     pub think: Option<(Vec<u32>, u32)>,
 }
 
 impl Template {
-    pub fn new(encode: fn(&str) -> Vec<u32>, specials: Specials) -> Self {
+    /// Refused where `variant`'s cue writes think tokens the tokenizer lacks.
+    pub fn new(
+        encode: fn(&str) -> Vec<u32>,
+        specials: Specials,
+        variant: Variant,
+    ) -> Result<Self, String> {
+        if variant.think_cue != ThinkCue::None && specials.think.is_none() {
+            return Err(format!(
+                "this model's `think_cue` writes `{THINK_OPEN}`, and its tokenizer has none"
+            ));
+        }
         let think = specials.think.map(|(open, close)| {
             let mut opens = vec![open];
-            opens.extend(encode("\n"));
+            if !matches!(variant.think_cue, ThinkCue::Switch { .. }) {
+                opens.extend(encode("\n"));
+            }
             (opens, close)
         });
-        Self {
+        Ok(Self {
             encode,
             specials,
+            variant,
             think,
-        }
+        })
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -195,6 +296,11 @@ impl Template {
     /// An assistant turn, its reasoning dropped.
     pub fn assistant(&self, msg: &str) -> Vec<u32> {
         let mut tokens = vec![self.specials.assistant];
+        if let (ThinkCue::Switch { .. }, Some((_, close))) =
+            (self.variant.think_cue, self.specials.think)
+        {
+            tokens.push(close);
+        }
         // V3's template, whose model reasons in no block, keeps the text.
         let msg = match self.think {
             Some(_) => without_thinking(msg),
@@ -244,9 +350,23 @@ impl Template {
             .collect()
     }
 
-    /// The generation cue, thinking or not.
-    pub fn cue(&self) -> Vec<u32> {
-        vec![self.specials.assistant]
+    /// The generation cue, for a request that asks to think, asks not to or
+    /// says neither (`asked`), and whether it ends inside an open thinking
+    /// block. `answered`: the prompt ends in a tool's result.
+    pub fn cue(&self, asked: Option<bool>, answered: bool) -> (Vec<u32>, bool) {
+        let assistant = self.specials.assistant;
+        match (self.variant.think_cue, &self.think) {
+            (ThinkCue::Open, Some(_)) if answered => (Vec::new(), false),
+            (ThinkCue::Open, Some((open, _))) => ([&[assistant], open.as_slice()].concat(), true),
+            (ThinkCue::Switch { default }, Some((open, close))) => {
+                if asked.unwrap_or(default) {
+                    ([&[assistant], open.as_slice()].concat(), true)
+                } else {
+                    (vec![assistant, *close], false)
+                }
+            }
+            _ => (vec![assistant], false),
+        }
     }
 }
 
@@ -404,7 +524,8 @@ mod tests {
     #[test]
     fn a_tokenizer_without_the_tool_tokens_calls_no_tools() {
         let tools = [r#"{"name": "f"}"#.to_string()];
-        let without = Template::new(bytes, specials(false));
+        let new = |tools| Template::new(bytes, specials(tools), Variant::default()).unwrap();
+        let without = new(false);
         assert!(!without.calls_tools());
         assert_eq!(
             without.open(Some("x"), &tools),
@@ -412,7 +533,7 @@ mod tests {
         );
         assert_eq!(without.answers(&["x".into()]), Vec::<u32>::new());
 
-        let with = Template::new(bytes, specials(true));
+        let with = new(true);
         assert!(with.calls_tools());
         assert_ne!(with.open(Some("x"), &tools), with.open(Some("x"), &[]));
         assert_eq!(with.answers(&["x".into()]).len(), 5);
@@ -435,7 +556,7 @@ mod tests {
     #[test]
     fn a_tokenizer_without_the_think_tokens_is_served() {
         assert_eq!(find(&V3).unwrap().think, None);
-        let t = Template::new(bytes, find(&V3).unwrap());
+        let t = Template::new(bytes, find(&V3).unwrap(), Variant::default()).unwrap();
         assert_eq!(t.think, None);
         // Its template strips no past turn.
         let past = t.assistant("a</think>b");
@@ -469,5 +590,63 @@ mod tests {
                 .contains("tool-call+")
         );
         assert_eq!(tool_call_grammar(&["x".into()], false), None);
+    }
+
+    #[test]
+    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+        let of = |args: Value| Variant::of_args(&args).map(|v| v.think_cue);
+        use serde_json::json;
+        assert_eq!(of(Value::Null), Ok(ThinkCue::None));
+        assert_eq!(of(json!({})), Ok(ThinkCue::None));
+        assert_eq!(of(json!({"think_cue": "open"})), Ok(ThinkCue::Open));
+        assert_eq!(
+            of(json!({"think_cue": "switch", "think_default": false})),
+            Ok(ThinkCue::Switch { default: false })
+        );
+        for (args, named) in [
+            (json!({"think_cue": "shut"}), "shut"),
+            (json!({"think_cue": true}), "a string"),
+            (json!({"think_cue": "switch"}), "needs `think_default`"),
+            (
+                json!({"think_cue": "open", "think_default": true}),
+                "\"open\"",
+            ),
+            (json!({"think_default": true}), "\"none\""),
+            (
+                json!({"think_cue": "switch", "think_default": 1}),
+                "a boolean",
+            ),
+            (json!({"xml_tools": true}), "xml_tools"),
+            (json!([]), "a table"),
+        ] {
+            let why = of(args.clone()).unwrap_err();
+            assert!(why.contains(named), "{args}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_cue_that_writes_think_tokens_needs_them() {
+        for think_cue in [ThinkCue::Open, ThinkCue::Switch { default: true }] {
+            let why = Template::new(bytes, find(&V3).unwrap(), Variant { think_cue })
+                .err()
+                .unwrap();
+            assert!(why.contains(THINK_OPEN), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_tools_result_is_answered_past_no_cue_where_the_cue_opens_a_block() {
+        let cue = |think_cue, answered| {
+            let t = Template::new(bytes, specials(true), Variant { think_cue }).unwrap();
+            t.cue(None, answered)
+        };
+        let (assistant, open) = (1002, 1005);
+        assert_eq!(
+            cue(ThinkCue::Open, false),
+            (vec![assistant, open, u32::from(b'\n')], true)
+        );
+        // R1's template writes none after a result; today's cue stays.
+        assert_eq!(cue(ThinkCue::Open, true), (vec![], false));
+        assert_eq!(cue(ThinkCue::None, true), (vec![assistant], false));
     }
 }

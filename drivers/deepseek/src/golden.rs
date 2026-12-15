@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::demux::{Demux, Event, Text};
 use crate::prompt;
-use crate::template::{Specials, Template};
+use crate::template::{Specials, Template, Variant};
 
 fn golden(name: &str) -> Vec<Value> {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -86,6 +86,7 @@ fn the_demux_reads_a_turn_as_the_hosts_did() {
         let mut demux = Demux::new(
             || Text::new(bytes),
             Some(think.clone()),
+            false,
             "SHORTID00000".into(),
             0,
             tools,
@@ -136,7 +137,7 @@ fn encode(text: &str) -> Vec<u32> {
 #[ignore = "needs DEEPSEEK_TOKENIZER: DeepSeek-R1's tokenizer.json"]
 fn a_prompt_is_the_tokens_the_hosts_template_wrote() {
     let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
-    let t = Template::new(encode, specials);
+    let t = Template::new(encode, specials, Variant::default()).unwrap();
     let scenarios = golden("render.scenario.json");
     let expected = golden("render.expected.json");
     assert_eq!(scenarios.len(), expected.len());
@@ -159,12 +160,62 @@ fn a_prompt_is_the_tokens_the_hosts_template_wrote() {
             tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep),
             want["text"]
         );
-        assert_eq!(
-            prompt::thinks(&req),
-            want["thinks"].as_bool().unwrap(),
-            "{name}"
-        );
+        assert!(!prompt.thinking, "{name}");
         let stops: Vec<u32> = t.specials.stops().to_vec();
         assert_eq!(json!(stops), want["stops"], "{name}: stops");
     }
+}
+
+/// The specials' ids here, past every byte's; a text's tokens are its bytes.
+const LITERALS: [&str; 7] = [
+    "<｜begin▁of▁sentence｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜end▁of▁sentence｜>",
+    "<|EOT|>",
+    "<think>",
+    "</think>",
+];
+
+#[test]
+fn a_prompt_ends_as_its_releases_template_ends_it() {
+    let mut inside = 0;
+    for case in golden("cue.expected.json") {
+        let name = case["name"].as_str().unwrap();
+        let held = if case["think_tokens"].as_bool().unwrap() {
+            7
+        } else {
+            5
+        };
+        let specials = Specials::find(|literal| {
+            LITERALS[..held]
+                .iter()
+                .position(|l| *l == literal)
+                .map(|at| 256 + at as u32)
+        })
+        .unwrap();
+        let variant = Variant::of_args(&case["driver_args"]).unwrap();
+        let encode = |text: &str| text.bytes().map(u32::from).collect();
+        let t = Template::new(encode, specials, variant).unwrap();
+        let envelope = Envelope::parse(&case["body"].to_string()).unwrap();
+        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
+        let prompt = prompt::build(&req, &t).unwrap();
+        let spelled: Vec<u8> = prompt
+            .tokens
+            .iter()
+            .flat_map(|&id| match id.checked_sub(256) {
+                Some(at) => LITERALS[at as usize].as_bytes().to_vec(),
+                None => vec![id as u8],
+            })
+            .collect();
+        let want = case["text"].as_str().unwrap();
+        assert_eq!(String::from_utf8(spelled).unwrap(), want, "{name}");
+        assert_eq!(
+            prompt.thinking,
+            want.trim_end().ends_with("<think>"),
+            "{name}: whether it ends inside a block"
+        );
+        inside += usize::from(prompt.thinking);
+    }
+    assert!(inside > 0, "no golden ends inside a block");
 }
