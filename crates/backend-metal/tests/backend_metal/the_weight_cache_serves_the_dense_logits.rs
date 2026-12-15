@@ -517,6 +517,14 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
     quantized("dsv41-flash-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
 }
 
+/// MXFP4 experts with expert biases (gpt-oss: the gate-up's read by the
+/// select, the down's added by a route-weighted gather, read in place).
+#[test]
+fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4_biased() {
+    let _device = crate::device_alone();
+    quantized("gptoss-20b-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
+}
+
 /// MXFP4 experts as released beside u4g64 projections (widened from the
 /// release's fp8), the Engram tables MXFP8 rows: stated as rows shapes held
 /// or not, they land the logits the contiguous table does.
@@ -727,7 +735,7 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled();
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
     let facts = ringed.pool_chunk_facts();
     let lendable: Vec<_> = facts.weights.iter().filter(|w| w.lendable > 0).collect();
     assert!(
@@ -761,7 +769,7 @@ fn a_ring_filled_load_under_the_kernel_profile_lands_its_fills() {
             backend_metal::reset_kernel_profile();
         }
     }
-    let (fixture, want, mut ringed) = ring_filled();
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
     assert!(!ringed.weight_rings().is_empty(), "the load ring-fills");
     let _ = ringed.take_host_bridged();
     let _profiled = Profiled;
@@ -783,7 +791,7 @@ fn a_ring_beside_a_table_held_whole_keeps_no_copy_of_the_table() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled();
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
     let facts = ringed.pool_chunk_facts();
     let seated: Vec<ResidentWeight> = facts
         .weights
@@ -840,7 +848,7 @@ fn a_ring_grows_into_lent_chunks_and_an_atom_in_a_returned_chunk_is_refilled() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled();
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
     let facts = ringed.pool_chunk_facts();
     let segment = facts.segment_chunks.max(1);
     let first = ringed.pool_layout().free_chunk().div_ceil(segment) * segment;
@@ -915,11 +923,44 @@ fn a_ring_grows_into_lent_chunks_and_an_atom_in_a_returned_chunk_is_refilled() {
     same("lent again", &decode(&fixture, &mut ringed), &want);
 }
 
-/// The dsv41 miniature held twice: its pool seating every atom (the logits
-/// it lands), and its pool cut to the seats and half the atoms' chunks, so
-/// it ring-fills.
-fn ring_filled() -> (Fixture, Vec<Vec<f32>>, Shell) {
-    let name = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+/// A ring-filled gpt-oss miniature (MXFP4 experts with expert biases, its
+/// banks cut into pieces, a ring smaller than one decode's atoms) lands
+/// the logits of its load seating every atom, bit for bit, decode after
+/// decode.
+#[test]
+fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let (fixture, want, mut ringed) = ring_filled("gptoss-20b-mini-bf16-mxfp4-kv-bf16");
+    assert!(
+        ringed
+            .pool_chunk_facts()
+            .weights
+            .iter()
+            .any(|w| w.kind == WeightKind::Expert && w.lendable > 0),
+        "the experts ring-fill"
+    );
+    // Its decodes refill a slot an earlier layer of the same fire read: a
+    // fill that landed after the reads of its slots were committed was
+    // read stale in about half of a fresh load's decodes.
+    for round in 0..4 {
+        same(
+            &format!("a ring of biased MXFP4 experts, decode {round}"),
+            &decode(&fixture, &mut ringed),
+            &want,
+        );
+    }
+}
+
+const DSV41: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+
+/// Miniature `name` held twice: its pool seating every atom (the logits it
+/// lands), and its pool cut to the seats and half the atoms' chunks, so it
+/// ring-fills.
+fn ring_filled(name: &str) -> (Fixture, Vec<Vec<f32>>, Shell) {
     let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
     let boot = |kv_budget: Option<u64>| Boot {
         trace: fixture.trace.clone(),
