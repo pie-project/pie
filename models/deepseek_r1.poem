@@ -1,5 +1,6 @@
 # DeepSeek-R1 (deepseek-ai/DeepSeek-R1): DeepSeek-V3's dimensions, its own
-# tokenizer.
+# tokenizer. Not DeepSeek-R1-0528, which keeps both but ends its generation
+# prompt otherwise.
 
 load("./lib/deepseek3.poem", "deepseek3", "R1_TOKENIZER")
 

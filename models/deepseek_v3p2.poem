@@ -1,5 +1,6 @@
 # DeepSeek-V3.2 (deepseek-ai/DeepSeek-V3.2): DeepSeek-V3's dimensions and a
-# lightning indexer on every layer.
+# lightning indexer on every layer. Not DeepSeek-V3.2-Exp, whose tokenizer
+# holds placeholders where this one's DSML markers are.
 
 load("./lib/deepseek3.poem", "deepseek3", "V32_TOKENIZER")
 
