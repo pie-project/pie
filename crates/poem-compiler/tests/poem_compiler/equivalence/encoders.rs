@@ -185,3 +185,88 @@ pub fn modernbert_checkpoint_with(
     }
     t.written(dir, edit)
 }
+
+/// An XLM-RoBERTa encoder's dimensions and the heads beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct XlmRoberta {
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub inter: u64,
+    pub max_pos: u64,
+    /// A reranker's classifier labels: its checkpoint
+    /// `XLMRobertaForSequenceClassification`'s, under `roberta.`.
+    pub labels: Option<u64>,
+    /// Whether BGE-M3's ColBERT projection is merged in.
+    pub colbert: bool,
+    /// Whether BGE-M3's sparse projection is merged in.
+    pub sparse: bool,
+}
+
+/// An XLM-RoBERTa checkpoint of dimensions `c` stored at `dtype`, as a
+/// release spells it (one token type, its pooler beside where bare).
+pub fn xlm_roberta_checkpoint(dir: &Path, c: &XlmRoberta, dtype: Stored) -> ztensor::Source {
+    xlm_roberta_checkpoint_with(dir, c, dtype, |_| {})
+}
+
+/// [`xlm_roberta_checkpoint`], its tensors edited by `edit` before it is
+/// written.
+pub fn xlm_roberta_checkpoint_with(
+    dir: &Path,
+    c: &XlmRoberta,
+    dtype: Stored,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let p = if c.labels.is_some() { "roberta." } else { "" };
+    let h = c.hidden;
+    let mut t = Tensors::new(dtype);
+    roberta_encoder(&mut t, p, c.vocab, h, c.layers, c.inter, c.max_pos);
+    match c.labels {
+        Some(labels) => {
+            t.linear("classifier.dense", h, h, true);
+            t.linear("classifier.out_proj", labels, h, true);
+        }
+        None => t.linear("pooler.dense", h, h, true),
+    }
+    if c.colbert {
+        t.linear("colbert_linear", h, h, true);
+    }
+    if c.sparse {
+        t.linear("sparse_linear", 1, h, true);
+    }
+    t.written(dir, edit)
+}
+
+/// A Transformers (XLM-)RoBERTa encoder's tensors under `p`: one token type,
+/// learned positions, post-LayerNorm layers.
+fn roberta_encoder(
+    t: &mut Tensors,
+    p: &str,
+    vocab: u64,
+    h: u64,
+    layers: u64,
+    inter: u64,
+    max_pos: u64,
+) {
+    t.put(format!("{p}embeddings.word_embeddings.weight"), &[vocab, h]);
+    t.put(
+        format!("{p}embeddings.position_embeddings.weight"),
+        &[max_pos, h],
+    );
+    t.put(
+        format!("{p}embeddings.token_type_embeddings.weight"),
+        &[1, h],
+    );
+    t.norm(&format!("{p}embeddings.LayerNorm"), h, true);
+    for l in 0..layers {
+        let n = |leaf: &str| format!("{p}encoder.layer.{l}.{leaf}");
+        for x in ["query", "key", "value"] {
+            t.linear(&n(&format!("attention.self.{x}")), h, h, true);
+        }
+        t.linear(&n("attention.output.dense"), h, h, true);
+        t.norm(&n("attention.output.LayerNorm"), h, true);
+        t.linear(&n("intermediate.dense"), inter, h, true);
+        t.linear(&n("output.dense"), h, inter, true);
+        t.norm(&n("output.LayerNorm"), h, true);
+    }
+}
