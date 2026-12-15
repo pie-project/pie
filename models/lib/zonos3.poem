@@ -19,17 +19,19 @@ load("./ssm.poem", "gdn_gates")
 
 # ZONOS3's tokenizer: a byte-level BPE (`superbpe8192.json`, held as a string
 # under the GGUF's `zonos3.tokenizer.json` key), its ids 4 above the
-# source's (`text_tokenizer_spec.offset`). Below them, bos 2 and eos 3; the
-# release names neither of ids 0 and 1, so the spec names them reserved.
+# source's (`text_tokenizer_spec.offset`). The four below
+# are named as the release's `ZONOS3-Mini-hf` tokenizer names them, and it
+# wraps each text in its bos and eos.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 8196,
     split = r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]{2,}[\r\n/]*| +(?!\S)",
     offset = 4,
+    roles = {"bos": "<|zonos_bos|>", "eos": "<|zonos_eos|>"},
     specials = {
-        "<|reserved_0|>": 0,
-        "<|reserved_1|>": 1,
-        "<|bos|>": 2,
-        "<|eos|>": 3,
+        "<|zonos_pad|>": 0,
+        "<|zonos_unk|>": 1,
+        "<|zonos_bos|>": 2,
+        "<|zonos_eos|>": 3,
         "<|endoftext|>": 4,
         "<|pad|>": 5,
     },
