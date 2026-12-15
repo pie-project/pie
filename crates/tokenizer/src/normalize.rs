@@ -31,6 +31,12 @@ pub(crate) enum Step {
     },
 }
 
+/// `text` lower-cased a character at a time, as Hugging Face's `Lowercase`
+/// does: a final `Σ` is `σ`, where [`str::to_lowercase`] writes `ς`.
+pub(crate) fn lowercased(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
 pub(crate) enum Pattern {
     Literal(String),
     Regex(fancy_regex::Regex),
@@ -45,7 +51,7 @@ impl std::fmt::Debug for Step {
 impl Step {
     fn apply(&self, text: String) -> String {
         match self {
-            Self::Lowercase => text.to_lowercase(),
+            Self::Lowercase => lowercased(&text),
             Self::Nfc => text.nfc().collect(),
             Self::Nfkc => text.nfkc().collect(),
             Self::Replace {
@@ -232,4 +238,14 @@ pub(crate) fn steps_of(node: Option<&serde_json::Value>) -> Result<Vec<Step>> {
         }
         other => bail!("unsupported normalizer: {other:?}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lowercased;
+
+    #[test]
+    fn a_final_sigma_is_lower_cased_as_any_other() {
+        assert_eq!(lowercased("ΟΔΟΣ ΣΟΦΟΣ. İA"), "οδοσ σοφοσ. i̇a");
+    }
 }

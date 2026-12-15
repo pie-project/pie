@@ -454,7 +454,7 @@ impl Tokenizer {
                     text
                 };
                 let text = if *lowercase {
-                    Cow::Owned(text.to_lowercase())
+                    Cow::Owned(normalize::lowercased(&text))
                 } else {
                     text
                 };
