@@ -1784,7 +1784,11 @@ impl VmPool {
         if hard > trimmed {
             self.budget_chunks = hard;
             let mut slot = self.try_alloc_slot_below(meta, self.committed_phys_limit());
-            while slot.is_none() && self.try_commit_more_segments(engine)? {
+            while slot.is_none()
+                && self
+                    .try_commit_more_segments(engine)
+                    .inspect_err(|_| self.budget_chunks = trimmed)?
+            {
                 slot = self.try_alloc_slot_below(meta, self.committed_phys_limit());
             }
             self.budget_chunks = trimmed;
@@ -4505,6 +4509,7 @@ mod tests {
 
     struct MockPoolEngine {
         table: ChunkTable,
+        fail_commit: bool,
         fail_copy: bool,
         fail_kv_copy: bool,
         kv_copies: Vec<KvCopy>,
@@ -4516,6 +4521,7 @@ mod tests {
         fn new(n: u32) -> Self {
             Self {
                 table: ChunkTable::identity(n),
+                fail_commit: false,
                 fail_copy: false,
                 fail_kv_copy: false,
                 kv_copies: Vec::new(),
@@ -4540,6 +4546,9 @@ mod tests {
             Ok(self.table.clone())
         }
         fn commit_segments(&mut self, _: u32) -> Result<()> {
+            if self.fail_commit {
+                return Err(Error::Device("injected segment commit refusal".into()));
+            }
             Ok(())
         }
         fn release_segments(&mut self, target: u32) -> Result<()> {
@@ -4902,9 +4911,22 @@ mod tests {
     fn a_live_page_short_of_a_yield_trim_is_seated_and_stated_as_debt() {
         let (mut pool, mut eng) = init_pool(6, 0, 0, false);
         pool.budget_chunks = 3;
+        pool.segment_chunks = 3;
+        pool.max_segments = 2;
+        pool.facts.segments.growth = Growth::Bottom;
         let mut ev = Vec::new();
         pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2, 3, 4], &mut ev)
             .unwrap();
+        eng.fail_commit = true;
+        assert!(matches!(
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[5], &mut ev),
+            Err(Error::Device(_))
+        ));
+        assert_eq!(
+            pool.budget_chunks, 3,
+            "the trimmed target stands after refusal"
+        );
+        eng.fail_commit = false;
         ev.clear();
         pool.alloc_pages(&mut eng, PageKind::Kv, &[5], &mut ev)
             .unwrap();
