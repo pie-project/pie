@@ -866,11 +866,7 @@ impl Run<'_> {
                     // floats to integers truncate toward zero, as a
                     // device's conversion does; integers stay as they are
                     let (rows, width, v) = match self.floats(x) {
-                        Ok(xs) => (
-                            xs.rows,
-                            xs.width,
-                            xs.v.iter().map(|&f| f as i32).collect(),
-                        ),
+                        Ok(xs) => (xs.rows, xs.width, xs.v.iter().map(|&f| f as i32).collect()),
                         Err(_) => {
                             let xs = self.ints(x)?;
                             (xs.rows, xs.width, xs.v.to_vec())

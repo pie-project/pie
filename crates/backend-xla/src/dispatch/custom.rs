@@ -1383,9 +1383,9 @@ impl Run<'_> {
             Conv::MaxDown { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
                 op: "conv.max_down",
             }),
-            Conv::Windows { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "conv.windows",
-            }),
+            Conv::Windows { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: "conv.windows" })
+            }
             Conv::Unwindows { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
                 op: "conv.unwindows",
             }),

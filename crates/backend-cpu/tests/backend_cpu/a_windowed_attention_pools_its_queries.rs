@@ -42,7 +42,11 @@ impl ForwardHybrid for Windowed {
         let (q, pg) = conv::max_down(&conv::unwindows(&xw, &g, [w, w], SHARE), &g, [1, 2, 2]);
         let (qw, qp) = conv::windows(&q, &pg, [w / 2, w / 2], SHARE);
         let o = attn::ragged(&qw, &xw, &xw, &qp, &kv, C as u32, scale, RaggedMask::None);
-        poem::output("y", &conv::unwindows(&o, &pg, [w / 2, w / 2], SHARE), Some(&pg));
+        poem::output(
+            "y",
+            &conv::unwindows(&o, &pg, [w / 2, w / 2], SHARE),
+            Some(&pg),
+        );
     }
 }
 
@@ -91,8 +95,7 @@ fn reference(x: &[f32], [_, h, w]: [usize; 3], pool: bool) -> Vec<f32> {
             let scores: Vec<f64> = keys
                 .iter()
                 .map(|k| {
-                    q.iter().zip(*k).map(|(a, b)| f64::from(a * b)).sum::<f64>()
-                        / (C as f64).sqrt()
+                    q.iter().zip(*k).map(|(a, b)| f64::from(a * b)).sum::<f64>() / (C as f64).sqrt()
                 })
                 .collect();
             let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -111,8 +114,8 @@ fn reference(x: &[f32], [_, h, w]: [usize; 3], pool: bool) -> Vec<f32> {
 fn a_windowed_attention_pools_its_queries() {
     for pool in [false, true] {
         let trace = poem::trace_hybrid("windowed", &Windowed { pool }, Platform::Cuda);
-        let mut forward = Forward::new(trace, None, &|_: &str, _: usize| Vec::new())
-            .expect("no weights to load");
+        let mut forward =
+            Forward::new(trace, None, &|_: &str, _: usize| Vec::new()).expect("no weights to load");
         let clips: Vec<Vec<f32>> = (BOXES.iter().enumerate())
             .map(|(i, b)| drawn(i as u64 + 7, b[1] * b[2] * C))
             .collect();
@@ -129,14 +132,21 @@ fn a_windowed_attention_pools_its_queries() {
             tokens: Vec::new(),
         };
         let outs = forward.stream(&step).expect("the step runs");
-        let y = outs.iter().find(|o| o.name == "y").expect("the step reads out y");
+        let y = outs
+            .iter()
+            .find(|o| o.name == "y")
+            .expect("the step reads out y");
         let Values::F32(got) = &y.values else {
             panic!("a float output")
         };
         let want: Vec<f32> = (clips.iter().zip(BOXES))
             .flat_map(|(x, b)| reference(x, b, pool))
             .collect();
-        assert_eq!(got.len(), want.len(), "pool {pool}: each clip's rows, cropped");
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "pool {pool}: each clip's rows, cropped"
+        );
         let worst = got
             .iter()
             .zip(&want)

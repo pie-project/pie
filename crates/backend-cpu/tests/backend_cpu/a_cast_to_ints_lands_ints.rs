@@ -27,8 +27,8 @@ impl ForwardHybrid for Cast {
 #[test]
 fn a_cast_to_ints_lands_ints() {
     let trace = poem::trace_hybrid("cast", &Cast, Platform::Cuda);
-    let mut forward = Forward::new(trace, None, &|_: &str, _: usize| Vec::new())
-        .expect("no weights to load");
+    let mut forward =
+        Forward::new(trace, None, &|_: &str, _: usize| Vec::new()).expect("no weights to load");
     let x = vec![2.75, -2.75, 0.5, -0.5, 7.0, 3.25];
     let step = StreamStep {
         lanes: vec![StreamLane {
@@ -40,7 +40,10 @@ fn a_cast_to_ints_lands_ints() {
         tokens: Vec::new(),
     };
     let outs = forward.stream(&step).expect("the step runs");
-    let ids = outs.iter().find(|o| o.name == "ids").expect("the step reads out ids");
+    let ids = outs
+        .iter()
+        .find(|o| o.name == "ids")
+        .expect("the step reads out ids");
     let Values::I32(got) = &ids.values else {
         panic!("an integer output, not {:?}", ids.values)
     };

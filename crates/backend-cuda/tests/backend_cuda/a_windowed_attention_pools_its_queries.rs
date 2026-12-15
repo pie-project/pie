@@ -48,7 +48,11 @@ impl ForwardHybrid for Windowed {
         let (q, pg) = conv::max_down(&conv::unwindows(&xw, &g, [w, w], SHARE), &g, [1, 2, 2]);
         let (qw, qp) = conv::windows(&q, &pg, [w / 2, w / 2], SHARE);
         let o = attn::ragged(&qw, &xw, &xw, &qp, &kv, C as u32, scale, RaggedMask::None);
-        poem::output("y", &conv::unwindows(&o, &pg, [w / 2, w / 2], SHARE), Some(&pg));
+        poem::output(
+            "y",
+            &conv::unwindows(&o, &pg, [w / 2, w / 2], SHARE),
+            Some(&pg),
+        );
     }
 }
 
@@ -96,8 +100,7 @@ fn reference(x: &[f32], [_, h, w]: [usize; 3], pool: bool) -> Vec<f32> {
             let scores: Vec<f64> = keys
                 .iter()
                 .map(|k| {
-                    q.iter().zip(*k).map(|(a, b)| f64::from(a * b)).sum::<f64>()
-                        / (C as f64).sqrt()
+                    q.iter().zip(*k).map(|(a, b)| f64::from(a * b)).sum::<f64>() / (C as f64).sqrt()
                 })
                 .collect();
             let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -182,14 +185,21 @@ fn a_windowed_attention_pools_its_queries() {
         assert_eq!(answered.len(), 2, "one answer a lane");
         for (lane, (got, _)) in answered.iter().enumerate() {
             let want = reference(&clips[lane], BOXES[lane], pool);
-            assert_eq!(got.len(), want.len(), "pool {pool}, lane {lane}: its rows, cropped");
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "pool {pool}, lane {lane}: its rows, cropped"
+            );
             let worst = got
                 .iter()
                 .zip(&want)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             eprintln!("pool {pool}, lane {lane}: max |delta| {worst:.3e}");
-            assert!(worst < 2e-2, "pool {pool}, lane {lane}: max |delta| {worst}");
+            assert!(
+                worst < 2e-2,
+                "pool {pool}, lane {lane}: max |delta| {worst}"
+            );
         }
         drop(shell);
     }

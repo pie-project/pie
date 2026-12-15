@@ -54,8 +54,8 @@ fn reference(x: &[f32], [t, h, w]: [usize; 3]) -> Vec<f32> {
 #[test]
 fn a_max_pool_keeps_each_blocks_largest() {
     let trace = poem::trace_hybrid("max-pool", &Pool, Platform::Cuda);
-    let mut forward = Forward::new(trace, None, &|_: &str, _: usize| Vec::new())
-        .expect("no weights to load");
+    let mut forward =
+        Forward::new(trace, None, &|_: &str, _: usize| Vec::new()).expect("no weights to load");
     // (distinct values a clip, exact in bf16)
     let clips: Vec<Vec<f32>> = (BOXES.iter().enumerate())
         .map(|(i, b)| {
@@ -78,7 +78,10 @@ fn a_max_pool_keeps_each_blocks_largest() {
         tokens: Vec::new(),
     };
     let outs = forward.stream(&step).expect("the step runs");
-    let y = outs.iter().find(|o| o.name == "y").expect("the step reads out y");
+    let y = outs
+        .iter()
+        .find(|o| o.name == "y")
+        .expect("the step reads out y");
     let Values::F32(got) = &y.values else {
         panic!("a float output")
     };
