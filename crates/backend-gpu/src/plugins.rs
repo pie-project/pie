@@ -3339,6 +3339,12 @@ mod tests {
                     set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
                     set_slot(&mut c, "y", Dtype::F32, 16, 4);
                 }
+                "gather.segment_pool" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "csr", Dtype::I32, 5, 1);
+                    set_slot(&mut c, "y", Dtype::F32, 4, 128);
+                    c.attrs.insert("pooling".into(), BoundAttr::U32(2));
+                }
                 "gather.group_rows" => {
                     set_slot(&mut c, "csr", Dtype::I32, 5, 1);
                     set_slot(&mut c, "groups", Dtype::I32, 4, 1);

@@ -16,6 +16,9 @@
 //   in[i]`; `PIE_SCATTER_LIVE`: the same, skipping a negative row.
 // - `PIE_POOL`: bf16 rows averaged in blocks of `block` (a word a lane, two
 //   values).
+// - `PIE_SEGMENT_POOL`: one f32 row a lane of `x`'s rows, the segments `csr`
+//   bounds: the first (`pooling` 0), the last (1) or the mean (2), zeros for
+//   a lane of none. By values, not words: a bf16 row of any width.
 // - `PIE_SELECT`: a `width`-word slice at `offset` of each `stride`-word row.
 // - `PIE_PLACE`: a `width`-word row landed at `offset` of each `stride`-word row.
 // - `PIE_SPLIT`: each row cut into a left and a right part; `PIE_SPLIT_QKV`:
@@ -207,6 +210,54 @@ void main(uint3 gid : SV_DispatchThreadID) {
     y[o * params.words + c] = pack_bf16(acc.x, acc.y);
 }
 
+#elif defined(PIE_SEGMENT_POOL)
+
+#if defined(PIE_BF16)
+[[vk::binding(0)]] StructuredBuffer<uint> x;
+#define PIE_X(i) bf16_at(x, i)
+#else
+[[vk::binding(0)]] StructuredBuffer<float> x;
+#define PIE_X(i) x[i]
+#endif
+[[vk::binding(1)]] StructuredBuffer<int> csr;
+[[vk::binding(2)]] RWStructuredBuffer<float> y;
+
+struct Params {
+    uint width;
+    uint x_rows;
+    uint lanes;
+    uint pooling;
+};
+PIE_PARAMS_FIRED(3, Params, params);
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint c = gid.x;
+    uint lane = gid.y;
+    uint width = params.width;
+    if (c >= width || lane >= PIE_FIRE(lanes)) {
+        return;
+    }
+    int x_rows = int(PIE_FIRE(x_rows));
+    uint lo = uint(clamp(csr[lane], 0, x_rows));
+    uint hi = uint(clamp(csr[lane + 1u], 0, x_rows));
+    float v = 0.0;
+    if (hi > lo) {
+        if (params.pooling == 0u) {
+            v = PIE_X(lo * width + c);
+        } else if (params.pooling == 1u) {
+            v = PIE_X((hi - 1u) * width + c);
+        } else {
+            for (uint r = lo; r < hi; r++) {
+                v += PIE_X(r * width + c);
+            }
+            v /= float(hi - lo);
+        }
+    }
+    y[lane * width + c] = v;
+}
+
 #elif defined(PIE_SELECT)
 
 [[vk::binding(0)]] StructuredBuffer<uint> table;
@@ -355,6 +406,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_rows_scatter_words PIE_SCATTER=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_scatter_live_words PIE_SCATTER_LIVE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_pool_bf16 PIE_POOL=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_segment_pool_bf16 PIE_SEGMENT_POOL=1 PIE_BF16=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_segment_pool_f32 PIE_SEGMENT_POOL=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_select_words PIE_SELECT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_place_words PIE_PLACE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_words PIE_SPLIT=1 PIE_GROUP_X=256

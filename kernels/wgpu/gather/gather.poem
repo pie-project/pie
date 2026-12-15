@@ -653,3 +653,41 @@ kernel(
     attrs = [],
     variants = [variant(when = {"csr.dtype": dtype.i32}, configure = _wgpu_group_rows)],
 )
+
+# 15. gather.segment_pool (3 bufs)
+def _wgpu_segment_pool(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "gather_rows_segment_pool_bf16"
+    elif dt == dtype.f32:
+        entry = "gather_rows_segment_pool_f32"
+    else:
+        return None
+    if call.dtype("csr") != dtype.i32 or call.dtype("y") != dtype.f32:
+        return None
+    width = call.cols("x")
+    lanes = call.rows("y")
+    pooling = call.attr("pooling", 0)
+    if width <= 0 or call.cols("y") != width or lanes <= 0 or call.rows("csr") != lanes + 1:
+        return None
+    if pooling < 0 or pooling > 2:
+        return None
+    return launch(
+        source = "gather/rows.slang",
+        entry = entry,
+        grid = [(width + 255) // 256, lanes, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), IN("csr"), OUT("y"), width, call.rows("x"), lanes, pooling],
+    )
+
+kernel(
+    "gather.segment_pool",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "csr"],
+    outs = ["y"],
+    attrs = ["pooling"],
+    variants = [variant(when = {"y.dtype": dtype.f32}, configure = _wgpu_segment_pool)],
+)

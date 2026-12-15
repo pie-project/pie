@@ -9,6 +9,78 @@ use poem_ir::Dtype;
 
 const W: usize = 48;
 
+fn t(buf: u32, r: usize, w: usize, d: Dtype) -> Tensor {
+    Tensor::new(buf, r as u32, w as u32, d)
+}
+
+/// Each lane's rows of a fire pooled to one f32 row, over bf16 and f32
+/// rows: an empty lane between two, and one of a single row.
+#[test]
+fn a_segment_pool_answers_the_reference() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const LANES: [usize; 4] = [3, 0, 1, 6];
+    let rows: usize = LANES.iter().sum();
+    let csr: Vec<i32> = LANES
+        .iter()
+        .scan(0i32, |at, n| {
+            let was = *at;
+            *at += *n as i32;
+            Some(was)
+        })
+        .chain(std::iter::once(rows as i32))
+        .collect();
+    let ct = Tensor::new(gpu.up_i32(&csr), csr.len() as u32, 1, Dtype::I32);
+    // bf16-exact values, so both elements pool the same numbers.
+    let (xb, xr) = gpu.up(&noise(7, rows * W));
+    let xf = gpu.up_f32(&xr);
+    let xv: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
+    for (dtype, src) in [(Dtype::Bf16, xb), (Dtype::F32, xf)] {
+        for (pooling, name) in [
+            (poem_ir::Pooling::First, "first"),
+            (poem_ir::Pooling::Last, "last"),
+            (poem_ir::Pooling::Mean, "mean"),
+        ] {
+            let mut want = vec![0.0; LANES.len() * W];
+            for (l, o) in want.chunks_exact_mut(W).enumerate() {
+                let (lo, hi) = (csr[l] as usize, csr[l + 1] as usize);
+                if hi <= lo {
+                    continue;
+                }
+                let row = |r: usize| &xv[r * W..][..W];
+                match pooling {
+                    poem_ir::Pooling::First => o.copy_from_slice(row(lo)),
+                    poem_ir::Pooling::Last => o.copy_from_slice(row(hi - 1)),
+                    poem_ir::Pooling::Mean => {
+                        for (c, o) in o.iter_mut().enumerate() {
+                            *o = (lo..hi).map(|r| row(r)[c]).sum::<f64>() / (hi - lo) as f64;
+                        }
+                    }
+                }
+            }
+            landed(
+                &mut gpu,
+                &format!("segment pool {name} {dtype:?}"),
+                &|g| vec![(g.zeros(2 * LANES.len() * W), LANES.len() * W, true)],
+                &[want],
+                &|g, o| {
+                    g.run(|c| {
+                        backend_gpu::kernels_slang::gather::rows::segment_pool(
+                            c,
+                            t(src, rows, W, dtype),
+                            ct,
+                            pooling,
+                            t(o[0].0, LANES.len(), W, Dtype::F32),
+                        )
+                    })
+                },
+            );
+        }
+    }
+}
+
 #[test]
 fn the_row_movers_answer_the_reference() {
     let Some(mut gpu) = Gpu::open() else {
@@ -21,7 +93,6 @@ fn the_row_movers_answer_the_reference() {
     let xf = gpu.up_f32(&xv);
     let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
     let xf64: Vec<f64> = xv.iter().map(|v| f64::from(*v)).collect();
-    let t = |buf: u32, r: usize, w: usize, d: Dtype| Tensor::new(buf, r as u32, w as u32, d);
     let pick = [4i32, 0, 5, 2];
     let idx = gpu.up_i32(&pick);
     let it = t(idx, pick.len(), 1, Dtype::I32);
