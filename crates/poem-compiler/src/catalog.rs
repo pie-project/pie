@@ -121,7 +121,7 @@ impl Deployment {
     /// The program `program` imported to `deploy`'s target, its one dtype
     /// (each group laid out as the model's `precisions(target)` states, its
     /// activations as the model computes over them): its parts and drafter
-    /// `deploy`'s, a weightless one (`self`) by name, none if it names none;
+    /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
     /// its kv and ranks `deploy`'s; under its entry's stem. What
     /// `ztensor import --spec` stamps. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
@@ -155,7 +155,6 @@ impl Deployment {
             }
             parts.insert(part.clone());
         }
-        // Naming none, it drafts by none, as its spelling says.
         if let Some(d) = &deploy.drafter {
             if !drafters.contains(d) {
                 return Err(said(&format!("the model has no drafter `{d}`")));
@@ -170,19 +169,37 @@ impl Deployment {
                 )));
             }
         }
-        let knobs = Knobs {
+        let knobs = |parts: BTreeSet<String>| Knobs {
             kv: Some(deploy.kv),
             weights: Some(target.dtype),
             parts: Some(parts),
             layers: deploy.layers,
             ..Knobs::default()
         };
-        let digest = program.digest().map_err(|e| said(&e))?;
         let name = Path::new(&entry)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&entry)
             .to_string();
+        // Naming none, it drafts by itself where it can (its weightless
+        // drafter), as an older deployment naming none did: not where a cut
+        // leaves it nothing to draft by.
+        let mut knobs = knobs(parts.clone());
+        if deploy.drafter.is_none() {
+            let weightless = program.weightless();
+            let mut drafting = parts;
+            drafting.extend(drafters.iter().filter(|d| weightless.contains(*d)).cloned());
+            let by_itself = Knobs {
+                parts: Some(drafting),
+                ..knobs.clone()
+            };
+            if by_itself.parts != knobs.parts
+                && program.trace(&name, Platform::Cuda, &by_itself).is_ok()
+            {
+                knobs = by_itself;
+            }
+        }
+        let digest = program.digest().map_err(|e| said(&e))?;
         let served =
             Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;
         // Its activations as the target states them: the model's to state.
@@ -1625,8 +1642,44 @@ pub fn package_of(id: &str) -> Option<&'static Arc<Package>> {
         .or_else(|| FIXTURE_CATALOG.package_of(id))
 }
 
+/// The deployment `name` spells: a package's model's, listed or not, else
+/// the test spelling of a program's target ([`deployment`]).
+#[must_use]
+pub fn parse(name: &str) -> Option<Deployment> {
+    repository().parse(name).or_else(|| spelled(name).cloned())
+}
+
+/// `model` deployed as `deploy`, traced as recorded under `name`: a
+/// package's model by its id, else the repository's program by its entry
+/// stem (its target as [`deployment`] spells it).
+pub fn traced(
+    model: &str,
+    deploy: &Deploy,
+    name: &str,
+    platform: Platform,
+) -> Result<Trace, Refused> {
+    if let Some(package) = package_of(model) {
+        return package
+            .trace(model, deploy, name, platform)
+            .map_err(|why| Refused(format!("{why:#}")));
+    }
+    let spelling = format!("{model}-{deploy}");
+    let d = spelled(&spelling)
+        .ok_or_else(|| Refused(format!("no package or program holds `{model}`")))?;
+    let s = d.program().expect("a spelled target is a program's");
+    s.program
+        .trace(name, platform, &s.knobs)
+        .map_err(|why| Refused(format!("{why:#}")))
+}
+
+/// The model `id` traced with every plane at `w` and its kv at `kv`: a
+/// package's, else the repository's program by its entry stem.
 #[must_use]
 pub fn trace_of(id: &str, w: Dtype, kv: Dtype, platform: Platform) -> Trace {
+    if package_of(id).is_none() {
+        return traced(id, &one_rank(w, kv), id, platform)
+            .unwrap_or_else(|why| panic!("`{id}` does not trace: {}", why.0));
+    }
     if repository().package_of(id).is_some() {
         repository().trace_of(id, w, kv, platform)
     } else {

@@ -214,9 +214,10 @@ fn a_program_imported_to_a_target_lays_its_groups_out_as_its_model_says() {
     // Its projections and its table at the target, as the family states.
     assert_eq!(dtype_of(&d, "layers.3.attn.o_proj"), Dtype::U4g64);
     assert_eq!(dtype_of(&d, "embed"), Dtype::U4g64);
-    // Naming no drafter or part: drafting by none, no tower.
+    // Naming no drafter or part: drafting by itself, as an older
+    // deployment naming none did; no tower.
     let parts = d.program().unwrap().knobs.parts.clone().unwrap();
-    assert!(parts.is_empty());
+    assert_eq!(parts.into_iter().collect::<Vec<_>>(), ["self"]);
     assert!(d.deploy.parts.is_empty() && d.deploy.drafter.is_none());
 
     // Its tower and MTP head, named.
