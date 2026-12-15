@@ -54,6 +54,7 @@ fn frame_every_case() {
     one_pass_measured_holds_for_no_one();
     a_pass_costing_its_tokens_alone_holds_for_no_one();
     an_arrival_older_than_a_pass_is_waited_for_no_longer();
+    prompts_arriving_while_the_device_is_busy_join_the_frame_that_stages_when_it_frees();
 }
 
 /// More processes than execution permits arrive together (lanes would
@@ -1523,5 +1524,83 @@ fn a_lone_arrival_and_a_busy_device_hold_for_no_one() {
         fires(&plan(&mut policy, &queued, Instant::now())),
         vec![50],
         "without the hold an arrival is not waited for"
+    );
+}
+
+/// A prompt runs on the device, and its lane's next pass (two steps run
+/// ahead) is submitted behind it; prompts arrive meanwhile, one of them
+/// still to fire. Under the arrival hold nothing seals while the prompt
+/// runs: its lane's pass goes on the device only once the prompt lands,
+/// and sealed now it would go alone, the arrivals' prompts in a frame of
+/// their own behind it, waiting out its pass. Once the prompt lands, the
+/// pass and every prompt there by then seal in one frame. With no prompt
+/// to join it, the pass seals at once, and without the hold it seals at
+/// once whatever waits.
+fn prompts_arriving_while_the_device_is_busy_join_the_frame_that_stages_when_it_frees() {
+    fn running_prompt(hold: bool) -> (FramePolicy, ProcessId) {
+        let mut policy = FramePolicy::new(2, 64, 4096, None).with_arrival_hold(hold);
+        let a = pid();
+        policy.on_fire_enqueued(stamp(a, 0, 0, 1), Some(a), 10, 30, 1);
+        let queued: QueuedFireIds = [10].into_iter().collect();
+        assert_eq!(fires(&plan(&mut policy, &queued, Instant::now())), vec![10]);
+        policy.on_frame_posted([a], Instant::now());
+        // Its next pass, two steps, submitted while the prompt runs.
+        policy.on_fire_enqueued(stamp(a, 1, 0, 2), Some(a), 11, 1, 1);
+        policy.on_fire_enqueued(stamp(a, 1, 1, 2), Some(a), 12, 1, 1);
+        (policy, a)
+    }
+
+    let (mut policy, a) = running_prompt(true);
+    let (b, c) = (pid(), pid());
+    policy.on_process_arrived(b);
+    policy.on_process_arrived(c);
+    policy.on_fire_enqueued(stamp(b, 0, 0, 1), Some(b), 20, 25, 1);
+    let queued: QueuedFireIds = [11, 12, 20].into_iter().collect();
+    assert!(
+        !matches!(
+            plan_in_flight(&mut policy, &queued, Instant::now()),
+            FramePlan::Dispatch(_)
+        ),
+        "a's pass stays open while its prompt runs, b's prompt held behind that prompt"
+    );
+    policy.on_fire_enqueued(stamp(c, 0, 0, 1), Some(c), 21, 40, 1);
+    let queued: QueuedFireIds = [11, 12, 20, 21].into_iter().collect();
+    assert!(
+        !matches!(
+            plan_in_flight(&mut policy, &queued, Instant::now()),
+            FramePlan::Dispatch(_)
+        ),
+        "c's prompt arrives while the device is still busy: nothing seals"
+    );
+    policy.on_frame_retired([a]);
+    let mut sealed = fires(&plan(&mut policy, &queued, Instant::now()));
+    sealed.sort_unstable();
+    assert_eq!(
+        sealed,
+        vec![11, 12, 20, 21],
+        "the prompt landed: a's pass and both arrivals' prompts go in one frame"
+    );
+
+    let (mut policy, _) = running_prompt(true);
+    let queued: QueuedFireIds = [11, 12].into_iter().collect();
+    let mut sealed = fires(&plan_in_flight(&mut policy, &queued, Instant::now()));
+    sealed.sort_unstable();
+    assert_eq!(
+        sealed,
+        vec![11, 12],
+        "no prompt to join it: a's pass seals at once"
+    );
+
+    let (mut policy, _) = running_prompt(false);
+    let b = pid();
+    policy.on_process_arrived(b);
+    policy.on_fire_enqueued(stamp(b, 0, 0, 1), Some(b), 20, 25, 1);
+    let queued: QueuedFireIds = [11, 12, 20].into_iter().collect();
+    let mut sealed = fires(&plan_in_flight(&mut policy, &queued, Instant::now()));
+    sealed.sort_unstable();
+    assert_eq!(
+        sealed,
+        vec![11, 12],
+        "without the hold a's pass seals at once, b's prompt held behind a's"
     );
 }

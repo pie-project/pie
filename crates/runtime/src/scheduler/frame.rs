@@ -223,6 +223,9 @@ struct SealSkips {
     unfit: usize,
     /// A prompt behind another in flight.
     prompt_held: usize,
+    /// A lane's pass behind its own prompt in flight, kept open for the
+    /// prompts that join it when that prompt lands ([`FramePolicy::seal`]).
+    behind_prompt: usize,
 }
 
 pub(crate) struct FramePolicy {

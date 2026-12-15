@@ -51,6 +51,30 @@ impl FramePolicy {
             self.prompts_executing,
             self.in_flight_lanes
         );
+        // A lane's pass behind its own prompt in flight goes on the device
+        // only once that prompt lands (the pass reads what it writes, and
+        // an engine whose frames run long stages nothing of a lane behind
+        // its prompt pass). Sealed now, it would go as a frame of its own
+        // when the prompt lands, and the prompts held behind that one, or
+        // still arriving, would form another behind it, waiting out its
+        // pass. So it is sealed at that landing, the latest moment it goes
+        // without delay, and the prompts there by then ride with it. Only
+        // under the arrival hold ([`Self::with_arrival_hold`]), and only
+        // while a prompt is there to join: alone, it is sealed now and
+        // staged the moment its prompt lands.
+        let keep_open = self.arrival_hold
+            && !prompting_in_flight.is_empty()
+            && (!self.arriving.is_empty()
+                || self.is_joining()
+                || self.lanes.iter().any(|(lane_id, lane)| {
+                    !prompting_in_flight.contains(lane_id)
+                        && lane.frames.front().is_some_and(|front| {
+                            front.is_complete()
+                                && front.fires.iter().any(|fire| {
+                                    fire.fire_id.is_some() && fire.tokens > fire.rows.max(1)
+                                })
+                        })
+                }));
         loop {
             // Lanes that have not fired this boundary go ahead of those that
             // have: a first-come, first-served turn per boundary, so no lane
@@ -155,6 +179,10 @@ impl FramePolicy {
                     .any(|fire| fire.rung_rows > self.fire_cap)
                 {
                     skipped.capped += 1;
+                    continue;
+                }
+                if keep_open && prompting_in_flight.contains(lane_id) {
+                    skipped.behind_prompt += 1;
                     continue;
                 }
                 let mut live: Vec<PlacedFire> = front
@@ -634,7 +662,11 @@ impl FramePolicy {
                     // Every expected lane in and a complete frame unsealed:
                     // say what each ready lane was passed over for, once a
                     // while, so a held frame names its cause.
+                    // (a pass kept open behind its own prompt in flight goes
+                    // at that prompt's landing)
+                    let kept_open = executing && self.seal_skips.behind_prompt > 0;
                     if self.have_seal_candidate()
+                        && !kept_open
                         && self.unsealed_said.is_none_or(|said| {
                             now.saturating_duration_since(said) >= HOLD_SAYS_AFTER
                         })
