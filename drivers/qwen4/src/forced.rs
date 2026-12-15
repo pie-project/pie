@@ -4,6 +4,7 @@
 //! a grammar holds only what goes between them.
 
 use inferlet::grammar::{Grammar, Matcher};
+use inferlet::guide::Hold;
 
 /// Where a held answer stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,16 +82,17 @@ impl Forced {
             call,
         }
     }
+}
 
-    /// The tokens allowed next as a packed bitmask.
-    pub fn mask(&self) -> Vec<u32> {
+impl Hold for Forced {
+    fn mask(&self) -> Vec<u32> {
         match self.place {
             Place::Inside => self.call.mask(),
             place => packed(&self.tokens.allowed(place), self.words),
         }
     }
 
-    pub fn accept(&mut self, token: u32) -> Result<(), String> {
+    fn accept(&mut self, token: u32) -> Result<(), String> {
         let next = self.tokens.after(self.place, token)?;
         match self.place {
             Place::Inside => self
@@ -105,7 +107,7 @@ impl Forced {
     }
 
     /// A stop token ended the answer.
-    pub fn ended(&self) -> bool {
+    fn ended(&self) -> bool {
         self.place == Place::Ended
     }
 }
