@@ -278,7 +278,11 @@ def minimax_m3(c, layers = None, experts = None):
             "hf",
             # Its first routed layer's router: every mlx conversion of a
             # multimodal release holds the table under this name.
-            recognizes = lambda ckpt: has("language_model.model.layers.{}.block_sparse_moe.gate.weight".format(c.dense_layers)),
+            # Kimi K3's is there too, its first layer's attention unnormed.
+            recognizes = lambda ckpt: (
+                has("language_model.model.layers.{}.block_sparse_moe.gate.weight".format(c.dense_layers))
+                and has("language_model.model.layers.0.self_attn.q_norm.weight")
+            ),
             extra = read,
         )]
 

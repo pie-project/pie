@@ -1722,7 +1722,7 @@ def base_checkpoints(b, s):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_a_proj.weight"),
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.hc_attn_base"),
             extra = huggingface,
         ),
         # Its hyper-connections: every GGUF holds the table.

@@ -795,9 +795,10 @@ const RELEASES: &[(&str, &[&str])] = &[
         "lfm3",
         &[
             "model.embed_tokens.weight",
-            "model.layers.0.self_attn.q_proj.weight",
-            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.conv.conv.weight",
+            "model.layers.10.self_attn.q_norm.weight",
             "model.layers.0.operator_norm.weight",
+            "model.layers.0.post_operator_norm.weight",
             "model.embedding_norm.weight",
         ],
     ),
@@ -953,23 +954,72 @@ fn a_release_stored_alike_is_refused_by_the_theta_its_configuration_states() {
 
 #[test]
 fn a_format_recognizes_its_own_family_s_release_and_no_other_s() {
+    let rows = RELEASES.iter().map(|(family, names)| Release {
+        name: format!("{family}'s"),
+        family: (*family).into(),
+        tensors: names.iter().map(|name| (*name).into()).collect(),
+        bytes: Vec::new(),
+    });
+    misrecognized(rows.collect());
+}
+
+/// The same of the names the releases themselves hold: a row written from
+/// what a family reads has the reader's mistakes in it.
+#[test]
+fn a_format_recognizes_the_names_its_own_releases_hold_and_no_other_s() {
+    let held: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/release_tensor_names.json")).unwrap();
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+    let texts = |value: &serde_json::Value| value.as_array().unwrap().iter().map(text).collect();
+    let rows = held["releases"].as_array().unwrap().iter();
+    misrecognized(
+        rows.map(|row| Release {
+            name: text(&row["release"]),
+            family: text(&row["family"]),
+            tensors: texts(&row["tensors"]),
+            bytes: texts(&row["u8"]),
+        })
+        .collect(),
+    );
+}
+
+/// A checkpoint's tensor names, and the libraries of the families that read
+/// it, separated by spaces: none where no entry does, two where they store the
+/// same names and the configuration tells them apart.
+struct Release {
+    name: String,
+    family: String,
+    tensors: Vec<String>,
+    /// Those of them stored as bytes: codes.
+    bytes: Vec<String>,
+}
+
+/// Fails with each release that another family's entry recognizes, and each
+/// that none of its own does.
+fn misrecognized(releases: Vec<Release>) {
     let mut shelf = Shelf::over(poem::star::Source::dir(models()));
     let programs: Vec<Program> = entries()
         .iter()
         .map(|stem| shelf.open(&format!("{stem}.poem")).unwrap())
         .collect();
     let mut wrong = Vec::new();
-    for (family, names) in RELEASES {
-        let dir = Scratch::new(&format!("names-{family}"));
+    for Release {
+        name,
+        family,
+        mut tensors,
+        bytes,
+    } in releases
+    {
+        let dir = Scratch::new(&format!("names-{}", name.replace('/', "-")));
         let path = dir.path().join("model.zt");
         let mut writer = ztensor::Writer::create(&path).unwrap();
-        let mut names = names.to_vec();
-        names.sort_unstable();
-        for name in names {
-            let held = vec![1u64, 1];
-            writer
-                .add(name, held, ztensor::Leaf::BF16, &[0, 0])
-                .unwrap();
+        tensors.sort_unstable();
+        for tensor in &tensors {
+            let (leaf, held): (_, &[u8]) = match bytes.contains(tensor) {
+                true => (ztensor::Leaf::U8, &[0]),
+                false => (ztensor::Leaf::BF16, &[0, 0]),
+            };
+            writer.add(tensor, vec![1u64, 1], leaf, held).unwrap();
         }
         writer.finish().unwrap();
         let src = ztensor::Source::open(&path).unwrap();
@@ -983,11 +1033,11 @@ fn a_format_recognizes_its_own_family_s_release_and_no_other_s() {
             let recognized = !matches!(program.fits(&src), Fit::Foreign);
             read |= own && recognized;
             if recognized && !own {
-                wrong.push(format!("{family}'s is recognized by `{}`", program.entry()));
+                wrong.push(format!("{name} is recognized by `{}`", program.entry()));
             }
         }
         if !read && !family.is_empty() {
-            wrong.push(format!("{family}'s is recognized by no entry of its own"));
+            wrong.push(format!("{name} is recognized by no entry of its own"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

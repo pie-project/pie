@@ -145,6 +145,8 @@ def checkpoints(b, s):
                     has("model.embed_tokens.weight")
                     and has("model.layers.0.block_sparse_moe.gate.weight")
                     and has("model.layers.0.block_sparse_moe.experts.0.w1.weight")
+                    # MiniMax M2 stores its experts so too.
+                    and not has("model.layers.0.block_sparse_moe.e_score_correction_bias")
                 ),
                 extra = read_hf,
             ),
