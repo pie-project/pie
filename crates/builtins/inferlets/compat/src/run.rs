@@ -11,10 +11,10 @@ use inferlet::grammar::{Grammar, Matcher};
 use inferlet::pie::inferlet::tools;
 
 use crate::demux::{Demux, Event};
-use crate::generate::{Guide, Logprob, generate};
+use crate::generate::{Guide, Logprob, Whole, generate};
 use crate::holdback::HoldBack;
 use crate::prompt;
-use crate::request::{Request, ResponseFormat, ToolCall};
+use crate::request::{Request, ResponseFormat, ToolCall, ToolChoice};
 use crate::trigger::{self, Triggered};
 
 /// Why generation ended.
@@ -120,7 +120,13 @@ fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
         // A model with no tool-call syntax cannot be held to one.
         let grammar = tools::format(&callable)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        return Ok(Some(Box::new(Matcher::new(&grammar))));
+        // A tool named is called once, so the answer ends as soon as the
+        // grammar could; `required` may call several times, to a stop.
+        let stops = match req.tool_choice {
+            ToolChoice::Named(_) => Vec::new(),
+            _ => chat::stop_tokens(),
+        };
+        return Ok(Some(Box::new(Whole::new(Matcher::new(&grammar), stops))));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -133,7 +139,10 @@ fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Box::new(Matcher::new(&grammar))))
+    Ok(Some(Box::new(Whole::new(
+        Matcher::new(&grammar),
+        chat::stop_tokens(),
+    ))))
 }
 
 /// Content on its way to the sink passes the stop-sequence filter; what the
