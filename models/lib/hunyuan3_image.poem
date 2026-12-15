@@ -16,6 +16,7 @@ load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./schedules.poem", "shifted_flow_sigmas")
 load("./staged.poem", "via")
+load("./text_tokenizers.poem", "HUNYUAN_IMAGE_3_TOKENIZER")
 
 def group_norm(channels, groups = 32, eps = 1e-5):
     s = struct(
@@ -352,6 +353,7 @@ def hunyuan3_image(c):
     if c.head_dim % 4 != 0:
         fail("the 2-D rope splits a head into two even blocks")
     s = struct(
+        tokenizer = HUNYUAN_IMAGE_3_TOKENIZER,
         trunk = trunk(c, None),
         image_in = image_in(c),
         image_out = image_out(c),
@@ -376,10 +378,14 @@ def hunyuan3_image(c):
             held["proj"] = dtype.bf16
         return held
 
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return checkpoints_of(c)
+
     return model(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints_of(c),
+        checkpoints = checkpoints,
         precisions = precisions,
         latent = latent_space(channels = c.latent_channels, spatial_compression = c.spatial_compression, temporal_compression = 1, first_frames = 1),
     )

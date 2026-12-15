@@ -24,6 +24,7 @@ load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "rmsnorm")
 load("./norm.poem", "norm_gate", "rmsnorm_gated", "rmsnorm_no_scale")
 load("./peft.poem", "lora")
+load("./text_tokenizers.poem", "MUSE_SPARK_TOKENIZER")
 
 def pooled_moe(c, experts, bank):
     """The routed experts at the pooled width: routed on the row, the row
@@ -201,6 +202,7 @@ def muse_spark(c, layers = None, experts = None):
     layers = layers or c.layers
     experts = experts or c.experts
     s = struct(
+        tokenizer = MUSE_SPARK_TOKENIZER,
         embed = embed(c.vocab, c.hidden, group = "table"),
         lm_head = linear(c.hidden, c.vocab, group = "head"),
         layers = [decoder_layer(l, c, experts) for l in range(layers)],
@@ -224,6 +226,14 @@ def muse_spark(c, layers = None, experts = None):
         x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [checkpoint(
+            "hf",
+            recognizes = lambda checkpoint: has("model.language_model.embed_tokens.weight"),
+            extra = lambda b, s: read_spark(b, s, c),
+        )]
+
     # Imported to `target`, as the older package lays the family out: the
     # router at the compute dtype; under mlx's 4-bit codes the head bf16
     # too (mlx-lm casts the head's input to the head weight's dtype).
@@ -236,10 +246,6 @@ def muse_spark(c, layers = None, experts = None):
     return model(
         s,
         forward,
-        checkpoints = lambda b, s: [checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: has("model.language_model.embed_tokens.weight"),
-            extra = lambda b, s: read_spark(b, s, c),
-        )],
+        checkpoints = checkpoints,
         precisions = precisions,
     )

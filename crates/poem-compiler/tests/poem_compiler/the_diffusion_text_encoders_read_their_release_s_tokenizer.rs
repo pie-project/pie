@@ -1,5 +1,5 @@
-//! Each diffusion program's text encoders state the tokenizers their release
-//! ships, read and verified from that release's files where the end-to-end
+//! Each diffusion program's text encoders, and Muse's and HunyuanImage 3's
+//! programs, state the tokenizers their release ships, read and verified from that release's files where the end-to-end
 //! cache holds them (`~/.cache/pie-e2e/sources/<org>--<repo>/`), and the
 //! roles `bos` and `eos` exactly where the release's own tokenizer wraps a
 //! text with them.
@@ -10,9 +10,9 @@ use poem::star::{Program, Source};
 use serde_json::Value;
 use tokenizer::{Candidate, Tokenizer, TokenizerSpec};
 
-/// Each entry, the tokenizer's field, the folder its program reads it from,
-/// and the cached folder that holds the release's files.
-const RELEASED: [(&str, &str, &str, &str); 18] = [
+/// Each entry, the tokenizer's field, the folder its program reads it from
+/// (none where the release ships it beside its weights), and the cached folder that holds the release's files.
+const RELEASED: [(&str, &str, &str, &str); 23] = [
     (
         "z_image_turbo.poem",
         "tokenizer",
@@ -128,6 +128,38 @@ const RELEASED: [(&str, &str, &str, &str); 18] = [
         "tokenizer",
         "Wan-AI--Wan2.2-T2V-A14B-Diffusers/tokenizer",
     ),
+    (
+        "muse_glimmer_30b.poem",
+        "tokenizer",
+        "",
+        "meta-models--Muse-Glimmer-30B",
+    ),
+    (
+        "muse_glimmer_30b.poem",
+        "tokenizer",
+        "",
+        "nvidia--Muse-Glimmer-30B-NVFP4",
+    ),
+    // Meta's own Spark Open releases are gated; AMD's is the public one the
+    // family serves.
+    (
+        "muse_spark_open.poem",
+        "tokenizer",
+        "",
+        "amd--Muse-Spark-Open-816B-A42B-Quark-MXFP4",
+    ),
+    (
+        "hunyuanimage3_80b_a13b.poem",
+        "tokenizer",
+        "",
+        "tencent--HunyuanImage-3.0",
+    ),
+    (
+        "hunyuanimage3_80b_a13b.poem",
+        "tokenizer",
+        "",
+        "tencent--HunyuanImage-3.0-Instruct",
+    ),
 ];
 
 fn opened(entry: &str) -> Program {
@@ -153,6 +185,10 @@ fn files(
         other => panic!("{entry} reads `{field}` from {other:?}"),
     };
     let within = |p: &str| {
+        if folder.is_empty() {
+            assert!(!p.contains('/'), "{entry} reads `{field}` from {p}");
+            return p.to_string();
+        }
         p.strip_prefix(folder)
             .and_then(|p| p.strip_prefix('/'))
             .unwrap_or_else(|| panic!("{entry} reads `{field}` from {p}, outside {folder}/"))

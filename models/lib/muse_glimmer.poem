@@ -16,6 +16,7 @@ load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./nn.poem", "rmsnorm", "swiglu")
 load("./norm.poem", "rmsnorm_no_scale")
 load("./peft.poem", "lora")
+load("./text_tokenizers.poem", "MUSE_GLIMMER_TOKENIZER")
 
 def layer(l, c):
     full = l % c.full_every == c.full_every - 1
@@ -81,6 +82,7 @@ def read_glimmer(b, s, trunk, lm_head):
         rd(w.mlp.down, n("mlp.down_proj.weight"))
 
 def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
@@ -99,6 +101,7 @@ def muse_glimmer(c, layers = None):
     if none: a miniature reads its checkpoint's first layers)."""
     layers = layers or c.layers
     s = struct(
+        tokenizer = MUSE_GLIMMER_TOKENIZER,
         embed = embed(c.vocab, c.hidden, group = "table"),
         lm_head = linear(c.hidden, c.vocab, group = "head"),
         layers = [layer(l, c) for l in range(layers)],
