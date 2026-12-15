@@ -29,6 +29,7 @@ pub mod ergo;
 pub mod infix;
 pub mod minicpm5;
 pub mod nanbeige4;
+pub mod owl2;
 pub mod qwen;
 
 /// What the gate found alike: the lanes it compared, whether it read a
