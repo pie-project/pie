@@ -560,11 +560,8 @@ impl RsStore {
             return 0;
         };
         let shared = shared.lock().unwrap();
-        let tracker = self.slots.vm_tracker().or_else(|| self.pages.vm_tracker());
-        let target = tracker.map_or(0, |tracker| tracker.target_capacity_pages());
-        let budget = (target > 0).then(|| shared.vm_combined_free_chunks(target));
         let pool = shared.pool();
-        let free = pool.free_chunks().min(budget.unwrap_or(u32::MAX));
+        let free = pool.free_chunks();
         let needed = pool
             .chunks_for(&shared.state_takes(need))
             .expect("pool state shapes");
