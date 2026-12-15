@@ -15,7 +15,7 @@ load(
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("//lib/norm.poem", "layernorm_no_scale", "standardize")
-load("//lib/schedules.poem", "shifted_flow_sigmas")
+load("//lib/schedules.poem", "experts_by_boundary", "shifted_flow_sigmas")
 
 TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(
@@ -68,6 +68,8 @@ SPECS = [
         text_dim = 4096,
         freq_dim = 256,
         shift = 3.0,
+        experts = 2,
+        boundary = 0.875,
         spatial_compression = 8,
         whole = True,
     ),
@@ -649,27 +651,41 @@ def vae(c, banks):
 # Root model: Wan 2.1/2.2 denoiser, with its UMT5 text encoder and causal 3D
 # VAE for the whole models.
 
+def two_experts(c):
+    """Whether the model is two experts splitting the schedule at
+    `c.boundary` (Wan 2.2 A14B), not one denoiser."""
+    experts = getattr(c, "experts", 1)
+    if experts not in [1, 2]:
+        fail("a Wan model is one denoiser or two experts, not {}".format(experts))
+    return experts == 2
+
 def model(c, deploy):
     banks = roles(deploy, "banks", exact = True).banks
     if c.heads * c.head_dim != c.dim:
         fail("plain MHA: heads × head_dim is the width")
     s = struct(
         dit = denoiser(c, banks),
+        dit2 = denoiser(c, banks) if two_experts(c) else None,
         te = text_encoder(banks) if c.whole else None,
         vae = vae(c, dtype.bf16) if c.whole else None,
     )
 
     def forward(s, inputs):
         vae_readings = ["vae.decode", "vae.encode"] if s.vae != None else []
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings + ["schedule"])
+        denoise = ["denoise"] + (["denoise_2"] if s.dit2 != None else [])
+        switch("reading", (["text"] if s.te != None else []) + denoise + vae_readings + ["schedule"])
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers, as FLUX.2's: the flow schedule its fact states, a static shift.
-        shifted_flow_sigmas(reading("schedule"), 64, c.shift, 1000)
+        sigmas = shifted_flow_sigmas(reading("schedule"), 64, c.shift, 1000)
+        if s.dit2 != None:
+            experts_by_boundary(sigmas, c.boundary, 1000)
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))
+        if s.dit2 != None:
+            s.dit2(reading("denoise_2"))
         if s.vae != None:
             s.vae(reading("vae.decode"), reading("vae.encode"))
 
@@ -905,6 +921,8 @@ def checkpoints(m):
 
     def read(reads, m, prefix):
         read_dit(reads, m.dit, prefix)
+        if m.dit2 != None:
+            read_dit(reads, m.dit2, "dit2.")
         if m.te != None:
             read_text_encoder(reads, m.te)
         if m.vae != None:

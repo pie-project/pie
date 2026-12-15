@@ -2210,71 +2210,82 @@ pub fn wan_release(deployment: &str) -> Tensors {
         let before: usize = (0..s).map(|s| blocks(s) + usize::from(resampled(s))).sum();
         before + block.unwrap_or_else(|| blocks(s))
     };
-    release(
-        &params,
-        kernels(
-            |p, path, at| {
-                let segs: Vec<&str> = path.split('.').collect();
-                if !residual && segs.len() > 4 && segs[..3] == ["vae", "enc", "down"] {
-                    let s: usize = segs[3].parse().unwrap();
-                    let (i, leaf) = if segs[4] == "resnets" {
-                        let b: usize = segs[5].parse().unwrap();
-                        (flat(p, s, Some(b)), segs[6..].join("."))
-                    } else {
-                        (flat(p, s, None), segs[4..].join("."))
-                    };
-                    let leaf = match leaf.as_str() {
-                        "norm1.w" => "norm1.gamma",
-                        "norm2.w" => "norm2.gamma",
-                        "conv1.w" => "conv1.weight",
-                        "conv1.bias" => "conv1.bias",
-                        "conv2.w" => "conv2.weight",
-                        "conv2.bias" => "conv2.bias",
-                        "shortcut.w" => "conv_shortcut.weight",
-                        "shortcut.bias" => "conv_shortcut.bias",
-                        "resample.w" => "resample.1.weight",
-                        "resample.bias" => "resample.1.bias",
-                        "time_conv.w" => "time_conv.weight",
-                        "time_conv.bias" => "time_conv.bias",
-                        other => panic!("no rule names `{path}` ({other})"),
-                    };
-                    return vec![(format!("vae.encoder.down_blocks.{i}.{leaf}"), at.to_vec())];
+    let names = kernels(
+        |p, path, at| {
+            let segs: Vec<&str> = path.split('.').collect();
+            if !residual && segs.len() > 4 && segs[..3] == ["vae", "enc", "down"] {
+                let s: usize = segs[3].parse().unwrap();
+                let (i, leaf) = if segs[4] == "resnets" {
+                    let b: usize = segs[5].parse().unwrap();
+                    (flat(p, s, Some(b)), segs[6..].join("."))
+                } else {
+                    (flat(p, s, None), segs[4..].join("."))
+                };
+                let leaf = match leaf.as_str() {
+                    "norm1.w" => "norm1.gamma",
+                    "norm2.w" => "norm2.gamma",
+                    "conv1.w" => "conv1.weight",
+                    "conv1.bias" => "conv1.bias",
+                    "conv2.w" => "conv2.weight",
+                    "conv2.bias" => "conv2.bias",
+                    "shortcut.w" => "conv_shortcut.weight",
+                    "shortcut.bias" => "conv_shortcut.bias",
+                    "resample.w" => "resample.1.weight",
+                    "resample.bias" => "resample.1.bias",
+                    "time_conv.w" => "time_conv.weight",
+                    "time_conv.bias" => "time_conv.bias",
+                    other => panic!("no rule names `{path}` ({other})"),
+                };
+                return vec![(format!("vae.encoder.down_blocks.{i}.{leaf}"), at.to_vec())];
+            }
+            match path {
+                "dit.head_proj.w" => vec![(
+                    "dit.condition_embedder.time_embedder.linear_2.weight".to_string(),
+                    vec![at[0] / 2, at[1]],
+                )],
+                "dit.head_proj.bias" => vec![(
+                    "dit.condition_embedder.time_embedder.linear_2.bias".to_string(),
+                    vec![at[0] / 2],
+                )],
+                "dit.head_table" => {
+                    vec![("dit.scale_shift_table".to_string(), vec![1, 2, dim])]
                 }
-                match path {
-                    "dit.head_proj.w" => vec![(
-                        "dit.condition_embedder.time_embedder.linear_2.weight".to_string(),
-                        vec![at[0] / 2, at[1]],
-                    )],
-                    "dit.head_proj.bias" => vec![(
-                        "dit.condition_embedder.time_embedder.linear_2.bias".to_string(),
-                        vec![at[0] / 2],
-                    )],
-                    "dit.head_table" => {
-                        vec![("dit.scale_shift_table".to_string(), vec![1, 2, dim])]
-                    }
-                    "vae.enc.quant.w" => {
-                        vec![("vae.quant_conv.weight".to_string(), vec![2 * at[0], at[1]])]
-                    }
-                    "vae.enc.quant.bias" => {
-                        vec![("vae.quant_conv.bias".to_string(), vec![2 * at[0]])]
-                    }
-                    // A 16- or 48-channel latent's `[1, 2, 2]` patches.
-                    "dit.patch_embed.w" => vec![(
-                        "dit.patch_embedding.weight".to_string(),
-                        vec![at[0], at[1] / 4, 1, 2, 2],
-                    )],
-                    _ if segs.len() == 4 && segs[1] == "blocks" && segs[3] == "table" => {
-                        vec![(
-                            format!("dit.blocks.{}.scale_shift_table", segs[2]),
-                            vec![1, 6, dim],
-                        )]
-                    }
-                    _ => plain(p, path, at),
+                "vae.enc.quant.w" => {
+                    vec![("vae.quant_conv.weight".to_string(), vec![2 * at[0], at[1]])]
                 }
-            },
-            3,
-        ),
-    )
+                "vae.enc.quant.bias" => {
+                    vec![("vae.quant_conv.bias".to_string(), vec![2 * at[0]])]
+                }
+                // A 16- or 48-channel latent's `[1, 2, 2]` patches.
+                "dit.patch_embed.w" => vec![(
+                    "dit.patch_embedding.weight".to_string(),
+                    vec![at[0], at[1] / 4, 1, 2, 2],
+                )],
+                _ if segs.len() == 4 && segs[1] == "blocks" && segs[3] == "table" => {
+                    vec![(
+                        format!("dit.blocks.{}.scale_shift_table", segs[2]),
+                        vec![1, 6, dim],
+                    )]
+                }
+                _ => plain(p, path, at),
+            }
+        },
+        3,
+    );
+    release(&params, |p, path, at| match path.strip_prefix("dit2.") {
+        // The low-noise expert (`transformer_2`): the high-noise one's
+        // names, under `dit2.`.
+        Some(rest) => names(p, &format!("dit.{rest}"), at)
+            .into_iter()
+            .map(|(name, at)| {
+                (
+                    format!("dit2.{}", name.strip_prefix("dit.").unwrap_or(&name)),
+                    at,
+                )
+            })
+            .collect(),
+        None => names(p, path, at),
+    })
 }
 
 /// A Wan VAE resnet's weights under `a`, the diffusers release's under `b`

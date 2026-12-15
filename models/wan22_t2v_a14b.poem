@@ -1,5 +1,7 @@
-# Wan 2.2 T2V-A14B: the 14B Wan video DiT over UMT5-XXL, with Wan 2.1's
-# 16-channel VAE.
+# Wan 2.2 T2V-A14B: two 14B Wan video DiTs over UMT5-XXL, with Wan 2.1's
+# 16-channel VAE. The high-noise expert (`transformer`) denoises the steps
+# whose timestep is at or past `boundary · 1000`, the low-noise one
+# (`transformer_2`) the rest.
 
 load("./lib/wan2.poem", "wan2")
 
@@ -15,6 +17,8 @@ WAN22_T2V_A14B = struct(
     text_dim = 4096,
     freq_dim = 256,
     shift = 3.0,
+    experts = 2,
+    boundary = 0.875,
     spatial_compression = 8,
     whole = True,
 )

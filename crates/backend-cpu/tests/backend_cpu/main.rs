@@ -14,3 +14,5 @@ mod esm_2_mini_embeds_as_transformers;
 mod experts_cut_by_their_experts_answer_what_one_rank_answers;
 mod flux_2_minis_denoise_answers_diffusers;
 mod inkling_2_mini_answers_transformers;
+mod schedule;
+mod wan_2_2_a14b_hands_each_step_to_diffusers_expert;
