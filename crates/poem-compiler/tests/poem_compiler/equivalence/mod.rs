@@ -34,6 +34,7 @@ pub mod dots3_note;
 pub mod encoders;
 pub mod ergo;
 pub mod ernie5;
+pub mod gemma;
 pub mod gigachat4;
 pub mod glm4;
 pub mod glm5;
