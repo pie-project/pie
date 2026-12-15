@@ -29,6 +29,7 @@ pub mod ergo;
 pub mod haru;
 pub mod hunyuan4;
 pub mod infix;
+pub mod inkling;
 pub mod minicpm5;
 pub mod nanbeige4;
 pub mod owl2;
