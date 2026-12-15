@@ -111,7 +111,9 @@ fn run(
     let handle = handles.bind(&buf, 0, buf.bytes()).expect("a handle");
     let x = Tensor::new(handle, rows, width, Dtype::F32);
     let out_buf = Buffer::zeroed(device, bytes).expect("an output buffer");
-    let out_handle = handles.bind(&out_buf, 0, out_buf.bytes()).expect("an output handle");
+    let out_handle = handles
+        .bind(&out_buf, 0, out_buf.bytes())
+        .expect("an output handle");
     let (y, y_handle) = if apart {
         (Tensor::new(out_handle, rows, width, Dtype::F32), out_handle)
     } else {
@@ -138,7 +140,9 @@ fn run(
     if apart {
         let src = f32_floats(&handles.read(handle, bytes).expect("read x"));
         assert!(
-            src.iter().zip(data).all(|(a, b)| a.to_bits() == b.to_bits()),
+            src.iter()
+                .zip(data)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "a turn apart wrote its source"
         );
     }
@@ -168,9 +172,15 @@ fn agrees(
     let x: Vec<f32> = (0..n).map(|at| unit(at ^ salt)).collect();
     let want = blockwise_h_signed(&x, block as usize, None);
     for apart in [false, true] {
-        let got = run(device, handles, pipelines, rows, width, block, &x, None, apart);
+        let got = run(
+            device, handles, pipelines, rows, width, block, &x, None, apart,
+        );
         for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-            close(g, w, &format!("[{rows}x{width}] block {block} apart {apart} element {i}"));
+            close(
+                g,
+                w,
+                &format!("[{rows}x{width}] block {block} apart {apart} element {i}"),
+            );
         }
     }
 }
@@ -275,7 +285,17 @@ fn the_hadamard_transform_agrees() {
         let k = 3usize;
         let mut x = vec![0.0f32; bl * 2];
         x[bl + k] = 1.0;
-        let got = run(&device, &handles, &pipelines, 1, block * 2, block, &x, None, false);
+        let got = run(
+            &device,
+            &handles,
+            &pipelines,
+            1,
+            block * 2,
+            block,
+            &x,
+            None,
+            false,
+        );
         for (i, &g) in got.iter().take(bl).enumerate() {
             close(g, 0.0, &format!("probe block0 (n={block}) entry {i}"));
         }
@@ -302,8 +322,12 @@ fn the_hadamard_transform_agrees() {
         let x: Vec<f32> = (0..n)
             .map(|at| unit(at ^ 0xABCD ^ u64::from(block)))
             .collect();
-        let once = run(&device, &handles, &pipelines, 1, width, block, &x, None, true);
-        let twice = run(&device, &handles, &pipelines, 1, width, block, &once, None, false);
+        let once = run(
+            &device, &handles, &pipelines, 1, width, block, &x, None, true,
+        );
+        let twice = run(
+            &device, &handles, &pipelines, 1, width, block, &once, None, false,
+        );
         for (i, (&t, &orig)) in twice.iter().zip(x.iter()).enumerate() {
             close(t, orig, &format!("round-trip (n={block}) element {i}"));
         }
