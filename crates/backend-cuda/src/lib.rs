@@ -163,7 +163,7 @@ mod tests {
     use poem_ir::Operation;
 
     /// The formats each program is swept at.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
         (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
         (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
@@ -171,7 +171,7 @@ mod tests {
 
     /// A split, a part and each kind of drafter, each on a small program that
     /// has it.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     const ROWS: &[&str] = &[
         "qwen35_d9b-u4g64-kv-bf16-tp2",
         "qwen35_d9b-vision-u4g64-kv-bf16",
