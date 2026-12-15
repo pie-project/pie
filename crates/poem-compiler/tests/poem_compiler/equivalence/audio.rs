@@ -191,6 +191,32 @@ fn served_alone(
     Ok(())
 }
 
+/// Whether `entry`, `from` replaced by `to`, traces as `entry` does at the
+/// deployment `deployment`'s knobs: the lanes compared, or how they differ.
+/// For a size whose program diverges from its older deployment, the
+/// program is its own reference.
+pub fn edited_against_itself(
+    deployment: &str,
+    entry: &str,
+    from: &str,
+    to: &str,
+) -> Result<usize, String> {
+    let d = poem_compiler::catalog::deployment(deployment)
+        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
+    let k = knobs(d)?;
+    let trace = |source: &Source| {
+        Program::open(source, entry)
+            .map_err(|e| format!("`{entry}` does not open: {e:#}"))?
+            .trace(&d.name, Platform::Cuda, &k)
+            .map_err(|e| format!("{e:#}"))
+    };
+    let (was, is) = (
+        trace(&Source::dir(models()))?,
+        trace(&edited(entry, from, to))?,
+    );
+    same_lanes(&was, &is).map_err(|e| e.to_string())
+}
+
 /// The tensor `name` of `tensors` edited by `f`; refused where there is none.
 pub fn edit_tensor(tensors: &mut [super::Held], name: &str, f: impl FnOnce(&mut super::Held)) {
     let t = tensors

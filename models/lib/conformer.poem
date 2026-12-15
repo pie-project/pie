@@ -135,19 +135,25 @@ def conformer_layer(c, biased = False, norm = "batch", causal = False):
 
     return module(s, forward)
 
-def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False):
-    """The conformer layers over a clip's subsampled rows, then projected to
-    `out_dim`."""
-    s = struct(
+def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False, then = None):
+    """The conformer layers over a clip's subsampled rows, then (where
+    `then`, a field's name and a module of `enc_dim` rows, is given) through
+    that module, then projected to `out_dim`."""
+    fields = dict(
         layers = [conformer_layer(c, biased, norm, causal) for _ in range(c.enc_layers)],
         proj = linear(c.enc_dim, out_dim, bias = True, group = "dense"),
     )
+    if then != None:
+        fields[then[0]] = then[1]
+    s = struct(**fields)
 
     def forward(s, arm):
         grid = arm.grid()
         y = arm.input("rows", dtype.bf16, "voxel", c.enc_dim)
         for layer in s.layers:
             y = layer(y, grid)
+        if then != None:
+            y = getattr(s, then[0])(y)
         h = s.proj(y)
         output("hidden", h, grid = grid)
         return h

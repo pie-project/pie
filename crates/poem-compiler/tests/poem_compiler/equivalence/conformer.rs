@@ -22,6 +22,9 @@ pub struct Conformer {
     /// A seq2seq decoder's MLP width and its positions (Cohere).
     pub dec_ffn: u64,
     pub max_pos: u64,
+    /// A language prompt's one-hot width and its projector's (Nemotron).
+    pub prompts: u64,
+    pub prompt_ffn: u64,
 }
 
 /// How a checkpoint spells a FastConformer model's tensors.
@@ -150,6 +153,16 @@ pub fn conformer_checkpoint_with(
     let dd = c.dec_dim;
     match layout {
         Layout::ParakeetHf | Layout::Nemotron => {
+            if c.prompts > 0 {
+                let p = "prompt_projector.";
+                put(
+                    format!("{p}linear_1.weight"),
+                    vec![c.prompt_ffn, d + c.prompts],
+                );
+                put(format!("{p}linear_1.bias"), vec![c.prompt_ffn]);
+                put(format!("{p}linear_2.weight"), vec![d, c.prompt_ffn]);
+                put(format!("{p}linear_2.bias"), vec![d]);
+            }
             put("encoder_projector.weight".into(), vec![dd, d]);
             put("encoder_projector.bias".into(), vec![dd]);
             put("decoder.embedding.weight".into(), vec![c.vocab, dd]);
