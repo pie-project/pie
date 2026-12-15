@@ -81,6 +81,7 @@ mod the_esm_c_family_serves_every_older_deployment;
 mod the_flux_2_import_reads_the_klein_snapshot;
 mod the_flux_2_rows_bake;
 mod the_flux_2_vae_bakes;
+mod the_gigachat4_family_serves_every_older_deployment;
 mod the_gpt_oss_mlx_checkpoint_is_identified;
 mod the_gpt_oss_rows_mask_and_score;
 mod the_haru_family_serves_every_older_deployment;
