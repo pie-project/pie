@@ -33,6 +33,8 @@ TOKENIZER = tokenizer.byte_bpe(
         "<|startoftext|>": 49406,
         "<|endoftext|>": 49407,
     },
+    # Its post-processor wraps a text as `<|startoftext|> … <|endoftext|>`.
+    roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
 )
 
 def quick_gelu(x):

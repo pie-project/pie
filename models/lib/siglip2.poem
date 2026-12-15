@@ -36,6 +36,8 @@ GEMMA_TOKENIZER = tokenizer.sentencepiece_bpe(
         "<bos>": 2,
         "<unk>": 3,
     },
+    # Its post-processor ends a text with `<eos>` and begins it with nothing.
+    roles = {"eos": "<eos>"},
 )
 # SigLIP's tokenizer: a SentencePiece unigram, a prefix space always.
 SIGLIP_TOKENIZER = tokenizer.unigram(
@@ -47,6 +49,8 @@ SIGLIP_TOKENIZER = tokenizer.unigram(
         "</s>": 1,
         "<unk>": 2,
     },
+    # Its post-processor ends a text with `</s>` and begins it with nothing.
+    roles = {"eos": "</s>"},
 )
 
 def siglip_layer(dim, inter, hd, eps):
