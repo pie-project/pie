@@ -64,6 +64,27 @@ GEMMA4_TEXT_TOKENIZER = tokenizer.sentencepiece_bpe(
     roles = {"pad": "<pad>"},
 )
 
+# Mistral Small 3.1's (FLUX.2 [dev]'s encoder; the gated release ships the
+# public one's file, its sha256 alike): byte-level BPE over Llama 3's split,
+# a word the vocabulary holds whole its token, its first 1000 ids the added
+# tokens.
+MISTRAL3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 131072,
+    split = LLAMA3_SPLIT_REGEX,
+    prefer_whole_token = True,
+    specials = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "[INST]": 3,
+        "[/INST]": 4,
+        "<pad>": 11,
+        "[SYSTEM_PROMPT]": 17,
+        "[/SYSTEM_PROMPT]": 18,
+    },
+    roles = {"bos": "<s>", "pad": "<pad>"},
+)
+
 # T5's (FLUX.1's and SD 3.5's T5-v1.1-XXL encoder): a SentencePiece Unigram,
 # spaces as `▁` and one prepended to the text, its 32000 pieces then the 100
 # `<extra_id_N>` sentinels, which its embedding's 32128 rows pad past.

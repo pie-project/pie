@@ -360,6 +360,17 @@ const RELEASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "flux2",
+        &[
+            "dit.x_embedder.weight",
+            "dit.context_embedder.weight",
+            "dit.double_stream_modulation_img.linear.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.attn.add_q_proj.weight",
+            "dit.single_transformer_blocks.0.attn.to_out.weight",
+        ],
+    ),
+    (
         "hunyuan_video",
         &[
             "dit.x_embedder.proj.weight",

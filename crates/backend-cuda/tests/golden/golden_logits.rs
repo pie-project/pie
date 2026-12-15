@@ -77,9 +77,9 @@ const MODELS: &[&str] = &[
     // Compressed pools and hash-routed layers.
     "dsv4-flash-mini",
     // Dots3's normed k.
-    "dots3-note-mini",
+    "dots3_note_prev_mini",
     // Lightning attention beside full, routed experts.
-    "minimax-m3-mini",
+    "minimax_m3_mini",
     // Windowed and full GQA, routed experts.
     "mimo26-flash-mini",
 ];

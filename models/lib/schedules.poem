@@ -62,6 +62,25 @@ def resolution_shifted_flow_sigmas(arm, width, cells_per_token, seq, shifts, tra
         sigma = ((sigma * -1.0 + 1.0) / scale) * -1.0 + 1.0
     return _schedule(n, i, sigma, train_steps)
 
+def empirically_shifted_flow_sigmas(arm, width, cells_per_token, train_steps):
+    """BFL's FLUX.2 schedule (`sampling.get_schedule`, diffusers'
+    `compute_empirical_mu`): `e^mu / (e^mu + 1/t - 1)` on `t_i = 1 - i/n`,
+    where `mu` is the empirical shift of the latent's token count
+    (`latent_cells / cells_per_token`) and the step count: the line between
+    the 10- and 200-step fits, the 200-step fit alone past 4300 tokens."""
+    a1, b1 = 8.73809524e-5, 1.89833333
+    a2, b2 = 0.00016927, 0.45666666
+    n, cells, i = _inputs(arm, width)
+    seq = cells * (1.0 / float(cells_per_token))
+    m_200 = seq * a2 + b2
+    m_10 = seq * a1 + b1
+    a = (m_200 - m_10) * (1.0 / 190.0)
+    b = m_200 - a * 200.0
+    mu = seq.gt(4300.0).select(m_200, a * n + b)
+    shift = mu.exp()
+    t = (i / n) * -1.0 + 1.0
+    return _schedule(n, i, shift / (shift + t.recip() - 1.0), train_steps)
+
 def pinned_flow_sigmas(arm, width, pinned, train_steps):
     """The `pinned` sigmas resampled to `n` steps, each column `i` read at
     `i · (len(pinned) - 1) / (max(n, 2) - 1)` between its two nearest pinned

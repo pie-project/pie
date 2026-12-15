@@ -2,10 +2,15 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use inferlet::pieces::Mark;
+use inferlet_wire::{ChatRequest, Envelope, parse_chat_pictured};
 use serde_json::{Value, json};
 
 use crate::template::{STOPS, Variant};
+
+/// What a release's template writes for a picture, its processor widening the
+/// middle token to the picture's own count.
+const PICTURE: &str = "<|begin_of_image|><|image|><|end_of_image|>";
 
 fn golden(name: &str) -> Vec<Value> {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -34,7 +39,7 @@ fn rows() -> Vec<Row> {
             let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             Row {
                 release: named(&releases, &want["release"]).clone(),
-                req: parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap(),
+                req: parse_chat_pictured(&envelope).unwrap().1,
                 want,
             }
         })
@@ -46,12 +51,22 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
     for Row { release, req, want } in rows() {
         let variant = Variant::of_args(&release["driver_args"]).unwrap();
         let at = format!("{}/{}", want["release"], want["name"]);
-        let written = variant.write(&req, &[]);
+        // Characters for tokens, so that a picture's place shows.
+        let chars = |t: &str| t.chars().map(u32::from).collect::<Vec<u32>>();
+        let written = variant.write(&req, &mut |_| Ok(chars(PICTURE)));
         if want["refused"].is_string() {
             assert!(written.is_err(), "{at}: {}", want["refused"]);
             continue;
         }
-        assert_eq!(json!(written.unwrap().text()), want["text"], "{at}");
+        let written = written
+            .unwrap()
+            .encode(|run| run.iter().flat_map(|(_, t)| chars(t)).collect());
+        let text: String = written
+            .tokens
+            .into_iter()
+            .filter_map(char::from_u32)
+            .collect();
+        assert_eq!(json!(text), want["text"], "{at}");
     }
 }
 
@@ -74,9 +89,9 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
             held = Some(t);
             loaded = release["name"].clone();
         }
-        let pieces = variant.write(&req, &[]).unwrap();
         goldens.check(held.as_ref().unwrap(), &want, &want["tokens"], |encode| {
-            let prompt = pieces.encode(encode);
+            let mut picture = |_: &[u8]| Ok(encode(&[(Mark::Control, PICTURE)]));
+            let prompt = variant.write(&req, &mut picture).unwrap().encode(encode);
             assert!(!prompt.ends.is_empty());
             prompt.tokens
         });

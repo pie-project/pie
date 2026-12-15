@@ -16,10 +16,11 @@
 
 use poem_ir::ActQuant;
 
+use crate::equivalence::altered::altered_models;
 use crate::equivalence::minimax_m3::{
     M3_MINI, MinimaxM3Layout, minimax_m3_checkpoint, minimax_m3_checkpoint_with,
 };
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with, within};
 
 const MINI: &str = "minimax_m3_mini.poem";
 const FLASH_MINI: &str = "minimax_m31_flash_mini.poem";
@@ -48,10 +49,7 @@ fn ranks_every_layer(entry: &str) -> bool {
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut diverged) = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "minimax_m3"))
-    {
+    for d in crate::equivalence::retired::older_of("minimax_m3") {
         let entry = entry(&d.model.id, &d.name);
         if ranks_every_layer(entry) {
             let why = gate(&d.name, entry, None, None).expect_err(&d.name);
@@ -72,6 +70,29 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     // M3's six; M3.1-Flash's two and the two of M3's spec serving its
     // mixed release diverge.
     assert_eq!((weighed, targeted, diverged), (6, 6, 4));
+}
+
+/// Where M3.1-Flash's indexers start is all that sets its program apart:
+/// ranking from layer 3, it serves each older deployment as its package did.
+#[test]
+fn m3_1_flash_ranking_from_layer_3_is_its_older_deployments() {
+    const FLASH: &str = "minimax_m31_flash.poem";
+    let from = ("    index_from = 0,\n", "    index_from = 3,\n");
+    let older = altered_models(
+        &[FLASH, FLASH_MINI],
+        &[(FLASH, from.0, from.1), (FLASH_MINI, from.0, from.1)],
+    );
+    let mut gated = 0;
+    within(older.path(), || {
+        for d in crate::equivalence::retired::older_of("minimax_m3") {
+            let entry = entry(&d.model.id, &d.name);
+            if ranks_every_layer(entry) {
+                gate(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
+                gated += 1;
+            }
+        }
+    });
+    assert_eq!(gated, 4);
 }
 
 #[test]

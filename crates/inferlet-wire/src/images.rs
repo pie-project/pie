@@ -121,6 +121,16 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
     })
 }
 
+/// A 400 for a request that names no `steps`, of a model that states no count
+/// of its own.
+#[must_use]
+pub fn steps_required() -> ApiError {
+    invalid(
+        "`steps` is required: this model states no number of its own",
+        "steps",
+    )
+}
+
 /// A 400 for a size whose denoising pass binds more rows than one fire of
 /// this deployment carries (`max`, `model.max-pass-rows()`), or more in one
 /// lane than a lane's seat holds (`seat`, `model.max-sequence-tokens()`; 0:

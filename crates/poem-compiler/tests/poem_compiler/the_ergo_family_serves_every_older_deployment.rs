@@ -16,10 +16,7 @@ const MINI: &str = "ergo_mini.poem";
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let mut gated = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "ergo"))
-    {
+    for d in crate::equivalence::retired::older_of("ergo") {
         let (entry, c) = match d.model.id.as_str() {
             "ergo-1.1t" => (ENTRY, ERGO_1P1T),
             "ergo-mini" => (MINI, ERGO_MINI),

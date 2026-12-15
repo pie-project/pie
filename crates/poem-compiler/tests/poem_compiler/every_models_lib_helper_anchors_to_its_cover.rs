@@ -309,7 +309,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // audio, video, KDA) verified for zero uncovered Reduce ops after the full
     // CUDA cover pipeline.
     let extra_families = [
-        "dots3-note-mini-bf16-kv-bf16",
+        "dots3_note_prev_mini-bf16-kv-bf16",
         "qwen3-asr-0.6b-bf16-kv-bf16",
         "qwen3-tts-0.6b-bf16-kv-bf16",
         "wan22-mini-nano-bf16-kv-bf16",

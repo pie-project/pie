@@ -14,7 +14,7 @@ use poem_ir::{Binding, Trace};
 
 /// Rows whose routed MLPs the mega-MoE forms: GLM's bf16 banks under the
 /// weighted sum.
-const ROWS: [&str; 1] = ["glm45-air-mini-bf16-kv-bf16"];
+const ROWS: [&str; 1] = ["glm45_air_mini-bf16-kv-bf16"];
 const CEILING: u32 = 256;
 struct Scratch(PathBuf);
 

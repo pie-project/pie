@@ -100,14 +100,12 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
 fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
     let catalog =
         poem_compiler::kernels::catalog_for_symbols(&["fused.moe_mega", "fused.moe_experts"]);
-    for deployment in [
-        "dsv4-flash-bf16-mxfp4-kv-bf16",
-        "glm47-bf16-nvfp4a4-nvfp4-kv-bf16",
+    for (deployment, entry) in [
+        ("dsv4-flash-bf16-mxfp4-kv-bf16", "deepseek_v4_flash.poem"),
+        ("glm47-bf16-nvfp4a4-nvfp4-kv-bf16", "glm47.poem"),
     ] {
-        let row = poem_compiler::catalog::deployment(deployment)
-            .unwrap_or_else(|| panic!("the catalog states {deployment}"));
         let fused = poem_compiler::fuse::select::annotate_specs(
-            row.trace(Platform::Cuda),
+            crate::equivalence::retired::traced(deployment, entry),
             &catalog,
             &BTreeMap::new(),
         );

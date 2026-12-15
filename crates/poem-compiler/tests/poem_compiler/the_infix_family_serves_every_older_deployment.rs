@@ -21,10 +21,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
         let mini = Scratch::new("infix-mini");
         let whole = infix_checkpoint(whole.path(), &infix_v1(), stacked, |_| {});
         let mini = infix_checkpoint(mini.path(), &infix_v1_mini(), stacked, |_| {});
-        for d in poem_compiler::catalog::repository()
-            .deployments()
-            .filter(|d| d.package().is_some_and(|p| p.name() == "infix"))
-        {
+        for d in crate::equivalence::retired::older_of("infix") {
             let (entry, src) = match d.model.id.as_str() {
                 "infix-v1" => (ENTRY, &whole),
                 "infix-v1-mini" => (MINI, &mini),
