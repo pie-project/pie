@@ -70,19 +70,21 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 # Qwen 3.8's: Qwen 3.5's, and its audio tokens pinned after.
+QWEN38_SPECIALS = dict(QWEN35_SPECIALS, **{
+    "<|audio_start|>": 248070,
+    "<|audio_end|>": 248071,
+    "<tts_pad>": 248072,
+    "<tts_text_bos>": 248073,
+    "<tts_text_eod>": 248074,
+    "<tts_text_bos_single>": 248075,
+    "<|audio_pad|>": 248076,
+})
+
 QWEN38_TOKENIZER = tokenizer.byte_bpe(
     vocab = 248077,
     split = QWEN4_SPLIT_REGEX,
     nfc = True,
-    specials = dict(QWEN35_SPECIALS, **{
-        "<|audio_start|>": 248070,
-        "<|audio_end|>": 248071,
-        "<tts_pad>": 248072,
-        "<tts_text_bos>": 248073,
-        "<tts_text_eod>": 248074,
-        "<tts_text_bos_single>": 248075,
-        "<|audio_pad|>": 248076,
-    }),
+    specials = QWEN38_SPECIALS,
 )
 
 # Qwen 3's, which Qwen 3.5 3B and Qwen3-Next keep: byte-level BPE, its

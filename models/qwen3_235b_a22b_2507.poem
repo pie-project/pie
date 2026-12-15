@@ -1,0 +1,20 @@
+# Qwen 3 235B-A22B's 2507 releases (`Qwen/Qwen3-235B-A22B-Instruct-2507`):
+# its widths turning at theta 5e6.
+
+load("./lib/qwen3_moe.poem", "qwen3_moe")
+
+QWEN3_235B_A22B_2507 = struct(
+    layers = 94,
+    vocab = 151936,
+    hidden = 4096,
+    q_heads = 64,
+    kv_heads = 4,
+    head_dim = 128,
+    experts = 128,
+    top_k = 8,
+    inter = 1536,
+    theta = 5000000.0,
+    eps = 1e-6,
+)
+
+MODEL = qwen3_moe(QWEN3_235B_A22B_2507)

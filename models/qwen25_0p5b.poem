@@ -1,0 +1,18 @@
+# Qwen 2.5 0.5B (`Qwen/Qwen2.5-0.5B-Instruct`): its embedding tied as the head.
+
+load("./lib/qwen25.poem", "qwen25")
+
+QWEN25_0P5B = struct(
+    layers = 24,
+    vocab = 151936,
+    hidden = 896,
+    q_heads = 14,
+    kv_heads = 2,
+    head_dim = 64,
+    inter = 4864,
+    tied = True,
+    theta = 1000000.0,
+    norm_eps = 1e-6,
+)
+
+MODEL = qwen25(QWEN25_0P5B)
