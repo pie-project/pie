@@ -135,4 +135,12 @@ def gpt_neox(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
-    return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c), precisions = precisions)
+    # A base model: no chat template, completions alone.
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        precisions = precisions,
+        driver = "turns",
+        driver_args = {"stop": "<|endoftext|>"},
+    )

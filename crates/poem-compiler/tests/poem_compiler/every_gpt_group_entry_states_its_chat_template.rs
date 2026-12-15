@@ -77,3 +77,29 @@ fn every_mimo_entry_states_its_chat_template() {
         states(entry, "mimo", &golden("mimo", release));
     }
 }
+
+/// Base models: no chat template, so completions alone.
+#[test]
+fn every_gpt2_and_gpt_neox_entry_states_that_it_has_no_chat_template() {
+    for entry in [
+        "gpt2_large",
+        "gpt2_medium",
+        "gpt2_mini",
+        "gpt2_small",
+        "gpt2_xl",
+        "gpt_neox_20b",
+        "gpt_neox_mini",
+        "gpt_neox_pythia_12b",
+        "gpt_neox_pythia_1b",
+        "gpt_neox_pythia_2p8b",
+        "gpt_neox_pythia_410m",
+        "gpt_neox_pythia_6p9b",
+        "gpt_neox_pythia_70m",
+    ] {
+        states(
+            entry,
+            "turns",
+            &serde_json::json!({"stop": "<|endoftext|>"}),
+        );
+    }
+}
