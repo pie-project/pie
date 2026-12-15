@@ -1,0 +1,39 @@
+# Inkling 2 Mini (thinkingmachines/Inkling-2-Mini), the text tower: 24
+# layers, the middle twelve looped three passes over shared weights, 128
+# routed experts, eight a token.
+
+load("./lib/inkling2.poem", "inkling2")
+
+INKLING2_MINI = struct(
+    layers = 24,
+    loop_end = 18,
+    experts = 128,
+    vocab = 200058,
+    embed_vocab = 201024,
+    hidden = 2304,
+    heads = 24,
+    kv_heads = 8,
+    head_dim = 128,
+    d_rel = 16,
+    extent = 1024,
+    window = 1024,
+    conv_width = 4,
+    global_every = 6,
+    block = 6,
+    loop_start = 6,
+    passes = 3,
+    gate_rank = 64,
+    top_k = 8,
+    moe_inter = 1152,
+    route_scale = 8.0,
+    gate_cap = 4.0,
+    up_cap = 25.0,
+    qk_clip = 22.627416997969522,
+    rel_clip = 8.0,
+    log_floor = 8192,
+    log_alpha = 0.1,
+    logit_cap = 30.0,
+    norm_eps = 1e-6,
+)
+
+MODEL = inkling2(INKLING2_MINI)
