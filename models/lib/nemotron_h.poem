@@ -1,0 +1,321 @@
+# TRANSITION ONLY: the Nemotron-H family sits under `lib/` (the shared helpers' place) while `../nemotron_h.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/nemotron_h.poem`.
+#
+# The Nemotron-3 family (`nemotron_h`) as a program: `nemotron_h(c)` is the
+# model a size's entry binds (`MODEL = nemotron_h(SIZE)`), `c` its
+# dimensions. Pre-norm layers, each one mixer added to the residual, as
+# `c.pattern` lays them out: Mamba-2 (`M`), NoPE GQA attention (`*`), routed
+# relu2 experts beside a shared relu2 expert (`E`; Super's and Ultra's read
+# the residual squeezed to `c.latent`, Nano's read it whole), or a dense
+# relu2 MLP (`-`, Nano 4B). Its weights state no dtype but Nano's
+# attention and the Mamba-2 ahead of each (bf16, as Nano is served): the
+# Mamba-2 projections, the attention's and the latent projections (the
+# group `proj`), the routed experts (`experts`), the shared expert
+# (`shared`), the dense MLPs (`mlp`), the table (`table`) and the head
+# (`head`) take the deployment's precisions, or its `weights` knob as
+# `precisions(target)` lays them out (Nano's table and head at the compute
+# dtype); the router computes at bf16. Its kv rows are kept
+# at the deployment's kv dtype. Read from Hugging Face names under
+# `backbone.` (a release's bf16, or modelopt's mixed-precision export), or
+# mlx_lm's conversion (the experts stacked under `switch_mlp`).
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_bank", "read_expr", "read_tensor", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "relu2")
+load("./nn.poem", "causal_conv", "rmsnorm")
+
+# Nemotron's byte-level BPE, preferring whole tokens: 131072 ids, its
+# specials first.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 131072,
+    prefer_whole_token = True,
+    specials = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "<|im_start|>": 10,
+        "<|im_end|>": 11,
+        "<think>": 12,
+        "</think>": 13,
+    },
+)
+
+def mamba_mixer(c, kept):
+    """A Mamba-2 mixer, its projections bf16 where `kept`."""
+    inner = c.mamba_heads * c.mamba_head_dim
+    conv_dim = inner + 2 * c.groups * c.state_dim
+    dt = dtype.bf16 if kept else None
+    grp = None if kept else "proj"
+    s = struct(
+        # tensor parallel: a rank holds a share of the Mamba heads and of the B/C groups
+        in_proj = linear(c.hidden, inner + conv_dim + c.mamba_heads, dt, group = grp),
+        conv = causal_conv(conv_dim, c.conv_kernel, bias = True),
+        a_log = weight([c.mamba_heads], dtype.f32),
+        dt_bias = weight([c.mamba_heads], dtype.f32),
+        d = weight([c.mamba_heads], dtype.f32),
+        norm = weight([inner]),
+        out_proj = linear(inner, c.hidden, dt, group = grp),
+        conv_state = state([c.conv_kernel, conv_dim], dtype.bf16),
+        ssm_state = state([c.mamba_heads, c.mamba_head_dim, c.state_dim], dtype.f32),
+    )
+
+    def forward(s, x):
+        z, rest = ops.gather.split_cols(s.in_proj(x), inner)
+        xbc, dt = ops.gather.split_cols(rest, conv_dim)
+        o = ops.ssm.mamba2(
+            s.conv(xbc, s.conv_state),
+            dt,
+            z,
+            s.a_log,
+            s.dt_bias,
+            s.d,
+            s.norm,
+            c.eps,
+            s.ssm_state,
+            c.mamba_heads,
+            c.groups,
+            c.state_dim,
+        )
+        return s.out_proj(o)
+
+    return module(s, forward)
+
+def nope_attention(c, kept):
+    """NoPE GQA, its projections bf16 where `kept`."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    dt = dtype.bf16 if kept else None
+    grp = None if kept else "proj"
+    s = struct(
+        q = linear(c.hidden, c.heads * hd, dt, group = grp),
+        k = linear(c.hidden, c.kv_heads * hd, dt, group = grp),
+        v = linear(c.hidden, c.kv_heads * hd, dt, group = grp),
+        o = linear(c.heads * hd, c.hidden, dt, group = grp),
+        kv = state([tokens, 2, c.kv_heads, hd]),
+    )
+
+    def forward(s, x, inputs):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        ops.attn.kv_append(k, v, s.kv)
+        # Each lane by its kind; a lane may bring its own mask. A lane capturing
+        # scores reads them out too.
+        o = attend(q, inputs, s.kv, c.heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o(o)
+
+    return module(s, forward)
+
+def moe_mixer(c, n_experts, top_k):
+    latent = getattr(c, "latent", None)
+    expert_dim = latent if latent != None else c.hidden
+    s = struct(
+        # The router computes at bf16, however it is stored
+        # (Nano's ModelOpt export and mlx_lm's keep it f32).
+        router = linear(c.hidden, n_experts, dtype.bf16),
+        bias = weight([n_experts], dtype.f32),
+        down_latent = linear(c.hidden, latent, group = "proj") if latent != None else None,
+        up_latent = linear(latent, c.hidden, group = "proj") if latent != None else None,
+        up = expert_bank(n_experts, c.moe_inter, expert_dim, group = "experts"),
+        down = expert_bank(n_experts, expert_dim, c.moe_inter, group = "experts"),
+        shared_up = linear(c.hidden, c.shared_inter, group = "shared"),
+        shared_down = linear(c.shared_inter, c.hidden, group = "shared"),
+    )
+
+    def forward(s, x):
+        routes, weights = ops.linear.moe_route(
+            ops.linear.matmul_f32(x, s.router),
+            n_experts,
+            top_k,
+            routing.sigmoid(renormalize = True, scaling = c.scaling),
+            bias = s.bias,
+        )
+        # Super's and Ultra's experts read the residual squeezed to the latent
+        # width; Nano's read it whole.
+        z = s.down_latent(x) if s.down_latent != None else x
+        hidden = relu2(ops.linear.indexed_matmul(z, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
+        shared = s.shared_down(relu2(s.shared_up(x)))
+        if s.up_latent != None:
+            routed = s.up_latent(routed)
+        return residual_add(routed, shared)
+
+    return module(s, forward)
+
+def mlp_mixer(c):
+    s = struct(
+        up = linear(c.hidden, c.inter, group = "mlp"),
+        down = linear(c.inter, c.hidden, group = "mlp"),
+    )
+
+    def forward(s, x):
+        return s.down(relu2(s.up(x)))
+
+    return module(s, forward)
+
+def hybrid_layer(c, mamba = None, attn = None, moe = None, mlp = None):
+    s = struct(
+        norm = rmsnorm(c.hidden, eps = c.eps),
+        mamba = mamba,
+        attn = attn,
+        moe = moe,
+        mlp = mlp,
+    )
+
+    def forward(s, y, inputs):
+        x = s.norm(y)
+        if s.mamba != None:
+            o = s.mamba(x)
+        elif s.attn != None:
+            o = s.attn(x, inputs)
+        elif s.mlp != None:
+            o = s.mlp(x)
+        else:
+            o = s.moe(x)
+        return residual_add(o, y)
+
+    return module(s, forward)
+
+# How a Nemotron-3 checkpoint is laid out: Hugging Face names under `backbone.`.
+# Super as modelopt's mixed-precision export stores it: routed experts NVFP4 an
+# expert a tensor, the projections it quantized e4m3 under one scale, one shared
+# expert's down projection NVFP4 (widened here), the rest bf16. Ultra's release:
+# every plane bf16, an expert a tensor. mlx_lm.convert's checkpoint: experts
+# stacked (`switch_mlp.fc1` / `fc2`) with quantized scales and biases beside them.
+
+BF = raw(dtype.bf16)
+
+def read_experts(b, w, stems):
+    """A routed bank: NVFP4 legs as the export stores them, or bf16 planes
+    stacked on the leading axis."""
+    names = [s + ".weight" for s in stems]
+    if not b.reads_weights:
+        b.reads_leaf(w, names)
+        return
+    if w.dtype != dtype.bf16:
+        read_bank(b, w, [[n] for n in names])
+        return
+
+    def stacked():
+        dims = list(w.shape)
+        # A bank cut across ranks reads its rank's share; a whole one, every row.
+        if w.cut_axis != None:
+            dims[w.cut_axis] = -1
+        return concat(0, [src(n) for n in names]).transmute(dims, BF)
+
+    read_expr(b, w, names, stacked)
+
+def read_release(b, s, c, mlx):
+    inner = c.mamba_heads * c.mamba_head_dim
+    conv_dim = inner + 2 * c.groups * c.state_dim
+    plain = lambda w, name: read_tensor(b, w, name)
+    widen = lambda w, name: read_weight(b, w, name, quantized = "widen")
+    plain(s.embed, "backbone.embeddings.weight")
+    plain(s.final_norm.w, "backbone.norm_f.weight")
+    plain(s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        at = lambda leaf: "backbone.layers.{}.{}".format(l, leaf)
+        mixer = lambda leaf: at("mixer." + leaf)
+        plain(w.norm.w, at("norm.weight"))
+        if w.mamba != None:
+            k = w.mamba
+            widen(k.in_proj, mixer("in_proj.weight"))
+            conv = mixer("conv1d.weight")
+            if b.reads_weights:
+                b.push(tensor(k.conv.w.name, src(conv).transmute([conv_dim, c.conv_kernel], BF), BF))
+            else:
+                b.reads_leaf(k.conv.w, conv)
+            plain(k.conv.bias, mixer("conv1d.bias"))
+            plain(k.a_log, mixer("A_log"))
+            plain(k.dt_bias, mixer("dt_bias"))
+            plain(k.d, mixer("D"))
+            plain(k.norm, mixer("norm.weight"))
+            widen(k.out_proj, mixer("out_proj.weight"))
+        elif w.attn != None:
+            a = w.attn
+            plain(a.q, mixer("q_proj.weight"))
+            plain(a.k, mixer("k_proj.weight"))
+            plain(a.v, mixer("v_proj.weight"))
+            widen(a.o, mixer("o_proj.weight"))
+        elif w.mlp != None:
+            p = w.mlp
+            widen(p.up, mixer("up_proj.weight"))
+            widen(p.down, mixer("down_proj.weight"))
+        else:
+            f = w.moe
+            plain(f.router, mixer("gate.weight"))
+            plain(f.bias, mixer("gate.e_score_correction_bias"))
+            if f.down_latent != None:
+                widen(f.down_latent, mixer("fc1_latent_proj.weight"))
+                widen(f.up_latent, mixer("fc2_latent_proj.weight"))
+            if mlx:
+                plain(f.up, mixer("switch_mlp.fc1.weight"))
+                plain(f.down, mixer("switch_mlp.fc2.weight"))
+            else:
+                count = f.up.shape[0]
+                expert = lambda e, leaf: mixer("experts.{}.{}".format(e, leaf))
+                read_experts(b, f.up, [expert(e, "up_proj") for e in range(count)])
+                read_experts(b, f.down, [expert(e, "down_proj") for e in range(count)])
+            widen(f.shared_up, mixer("shared_experts.up_proj.weight"))
+            widen(f.shared_down, mixer("shared_experts.down_proj.weight"))
+
+
+def checkpoints(b, s, c):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("backbone.embeddings.weight") and not has("backbone.embeddings.scales"),
+            extra = lambda b, s: read_release(b, s, c, False),
+        ),
+        checkpoint(
+            "mlx",
+            recognizes = lambda ckpt: has("backbone.embeddings.scales"),
+            extra = lambda b, s: read_release(b, s, c, True),
+        ),
+    ]
+
+def nemotron_h(c, layers = None, experts = None):
+    """The Nemotron-3 model of dimensions `c`, `layers` deep and `experts`
+    wide (`c.layers` and `c.experts` if none: a miniature reads its
+    checkpoint's first layers and experts)."""
+    n_layers = layers or c.layers
+    n_experts = experts or c.experts
+    top_k = min(c.top_k, n_experts)
+    latent = getattr(c, "latent", None)
+    # Nano (routed experts on the residual itself) serves its attention and
+    # the Mamba-2 ahead of each bf16, whatever its other weights are.
+    nano = latent == None and n_experts > 0
+    kept = lambda l: nano and (c.pattern[l] == "*" or (l + 1 < len(c.pattern) and c.pattern[l + 1] == "*"))
+    layers_ = []
+    for l in range(n_layers):
+        kind = c.pattern[l]
+        layers_.append(hybrid_layer(
+            c,
+            mamba = mamba_mixer(c, kept(l)) if kind == "M" else None,
+            attn = nope_attention(c, kept(l)) if kind == "*" else None,
+            moe = moe_mixer(c, n_experts, top_k) if kind == "E" else None,
+            mlp = mlp_mixer(c) if kind == "-" else None,
+        ))
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = layers_,
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs)
+        x = s.final_norm(y)
+        x = ops.gather.rows(x, inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`, as the older package lays the family out: Nano
+    # keeps its table and head at the compute dtype.
+    def precisions(target):
+        if nano:
+            return {"table": compute(target), "head": compute(target)}
+        return {}
+
+    return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c), precisions = precisions)

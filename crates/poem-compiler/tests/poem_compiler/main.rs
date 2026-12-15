@@ -81,6 +81,7 @@ mod the_mimo2_family_serves_every_older_deployment;
 mod the_minimax_h3_import_reads_the_fl2va_index;
 mod the_minimax_h3_rows_bake;
 mod the_muse_spark_rows_bake;
+mod the_nemotron_h_family_serves_every_older_deployment;
 mod the_qwen35_family_serves_every_older_deployment;
 mod the_qwen4_text_reads_the_full_two_bit_flash;
 mod the_qwen_3_gguf_reads_gdn_heads_in_block_order;
