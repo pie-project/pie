@@ -19,12 +19,14 @@ const PLATFORMS: [Platform; 4] = [
 ];
 
 fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployment(deployment).unwrap_or_else(|| {
-        let names: Vec<&str> = poem_compiler::catalog::deployments()
-            .map(|row| row.name.as_str())
-            .collect();
-        panic!("this build ships no `{deployment}`; rows are {names:#?}")
-    })
+    poem_compiler::catalog::repository()
+        .deployment(deployment)
+        .unwrap_or_else(|| {
+            let names: Vec<&str> = poem_compiler::catalog::deployments()
+                .map(|row| row.name.as_str())
+                .collect();
+            panic!("this build ships no `{deployment}`; rows are {names:#?}")
+        })
 }
 
 fn trace(deployment: &str, platform: Platform) -> Trace {
