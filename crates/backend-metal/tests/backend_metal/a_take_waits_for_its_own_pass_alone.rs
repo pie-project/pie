@@ -313,7 +313,8 @@ fn prompt_take(fixture: &Fixture, held: bool) -> (Vec<u8>, Duration) {
     submit(&mut shell, fixture, y, 1, 2, &tx);
     // Let go from a thread of its own, so a take that waits on frame 2
     // ends, late, rather than hangs.
-    let release = held.then(|| backend_metal::device::release_held_frame_after(Duration::from_secs(3)));
+    let release =
+        held.then(|| backend_metal::device::release_held_frame_after(Duration::from_secs(3)));
     if !held {
         heard(&rx, 2);
     }
@@ -372,7 +373,10 @@ fn reader_cells(fixture: &Fixture, passes: u64, airborne: bool) -> Vec<Vec<u8>> 
         GeometryClass::DecodeEnvelope,
         &[engine::ChannelId(80), engine::ChannelId(81)],
     );
-    assert!(shell.programs_runs_ahead(id), "a decode envelope runs ahead");
+    assert!(
+        shell.programs_runs_ahead(id),
+        "a decode envelope runs ahead"
+    );
     shell.open(0).expect("the envelope's slot opens");
     let (tx, rx) = mpsc::channel();
     let mut cells = Vec::new();

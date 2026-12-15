@@ -2162,7 +2162,11 @@ fn a_frame_stopped_before_its_first_step_goes_once_the_step_in_flight_lands() {
     stop.store(true, std::sync::atomic::Ordering::Release);
     device.join().expect("the device thread ends");
     let staged = staged.lock().unwrap().clone();
-    assert_eq!(staged.len(), 2, "each frame's one step is staged once: {staged:?}");
+    assert_eq!(
+        staged.len(),
+        2,
+        "each frame's one step is staged once: {staged:?}"
+    );
     assert!(
         asked.load(std::sync::atomic::Ordering::Acquire) > 2,
         "the second frame was stopped before its first step at least once"

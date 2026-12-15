@@ -1411,7 +1411,10 @@ fn a_burst_goes_as_one_frame_however_its_prompts_cost() {
     }
     let queued: QueuedFireIds = (100..131).collect();
     assert!(
-        matches!(plan(&mut policy, &queued, Instant::now()), FramePlan::Hold(_)),
+        matches!(
+            plan(&mut policy, &queued, Instant::now()),
+            FramePlan::Hold(_)
+        ),
         "31 prompts ready still wait for the 32nd"
     );
     policy.on_fire_enqueued(stamp(owners[31], 0, 0, 1), Some(owners[31]), 131, 100, 1);

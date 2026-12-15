@@ -66,7 +66,9 @@ pub fn cap_parts(bytes: u64) {
 pub fn part_cap(device: &Context) -> u64 {
     let device_cap = crate::diag::on()
         .pool_part_ceiling
-        .map_or(device.max_buffer(), |stated| stated.min(device.max_buffer()));
+        .map_or(device.max_buffer(), |stated| {
+            stated.min(device.max_buffer())
+        });
     match PART_CAP.with(std::cell::Cell::get) {
         0 => device_cap,
         cap => cap.min(device_cap),
