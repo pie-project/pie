@@ -60,3 +60,11 @@ release's own.
 
     pip install jinja2
     python3 harness/releases.py
+
+A number in a call's arguments is written as serde_json writes it. An integer
+of 64 bits, signed or not, keeps its digits (`compact_args`). Two kinds differ
+from a release's `tojson`, in every driver that writes arguments again: a
+longer integer becomes a float (Python keeps its digits), and a float written
+with an exponent is spelled otherwise (`1e-7` for `1e-07`, `1e16` for
+`1e+16`). serde_json's `arbitrary_precision` keeps the first but also leaves
+`1.50` and `1E5` as they came, which `tojson` writes `1.5` and `100000.0`.
