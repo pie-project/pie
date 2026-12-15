@@ -166,16 +166,11 @@ const RERANKERS: &[&str] = &["bge_reranker_v2_m3.poem"];
 
 #[test]
 #[ignore = "reads the releases' tokenizers from the end-to-end suite's sources"]
-fn each_embedder_states_its_release_s_wrap_as_its_roles() {
-    // The embedders and rerankers: every entry but the encoder-decoders
-    // (T5's and BART's releases wrap otherwise, and no embedding is read
-    // from them).
-    for (entry, release) in RELEASES
-        .iter()
-        .filter(|(entry, _)| !entry.contains("t5") && !entry.contains("bart"))
-    {
+fn each_encoder_states_its_release_s_wrap_as_its_roles() {
+    for (entry, release) in RELEASES {
         let wrap = wrap(release);
-        assert!(wrap.bos.is_some() && wrap.eos.is_some(), "{release}");
+        // T5's releases end a text with `</s>` and open it with nothing.
+        assert!(wrap.eos.is_some(), "{release}");
         let sep = if RERANKERS.contains(entry) {
             // The pair's `a eos sep b`: `between` is `eos` then `sep`.
             assert_eq!(wrap.between.len(), 2, "{release}: {:?}", wrap.between);

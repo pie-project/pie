@@ -21,6 +21,8 @@ load("./nn.poem", "layernorm")
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50265,
     specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 50264},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<s>", "eos": "</s>"},
 )
 
 # Submodules: post-LN bidirectional BART encoder and post-LN KV-cached causal +
