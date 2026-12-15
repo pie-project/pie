@@ -34,8 +34,8 @@ pub fn edited_lanes(deployment: &str, entry: &str, from: &str, to: &str) -> Resu
     let program = Program::open(&edited(entry, from, to), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
     let k = knobs(d)?;
-    let old = d
-        .package
+    let old = (d.package())
+        .ok_or_else(|| format!("no older package serves `{deployment}`"))?
         .trace(&d.model.id, &d.deploy, &d.name, Platform::Cuda)
         .map_err(|e| format!("{e:#}"))?;
     let new = program
@@ -57,7 +57,7 @@ pub fn gate_family(package: &str, moved: &[(&str, &str, Fixture)]) -> (usize, us
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == package)
+        .filter(|d| d.package().is_some_and(|p| p.name() == package))
     {
         let id = d.model.id.as_str();
         let (_, entry, fixture) = moved
@@ -112,7 +112,7 @@ pub fn gate_family_diverging(
     let (mut weighed, mut targeted, mut stored, mut diverged) = (0, 0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == package)
+        .filter(|d| d.package().is_some_and(|p| p.name() == package))
     {
         let id = d.model.id.as_str();
         let (_, entry, fixture) = moved
