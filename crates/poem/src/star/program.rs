@@ -1208,6 +1208,41 @@ impl Program {
         Ok(live)
     }
 
+    /// The field of the state the part `part` is, where the model declares it.
+    #[must_use]
+    pub fn field_of(&self, part: &str) -> Option<&str> {
+        self.declared.parts.get(part).map(|p| p.field.as_str())
+    }
+
+    /// What an artifact's planes state the model's weights are stored at,
+    /// by the weight's name: each object's format (`formats`, by the
+    /// object's name), held by the weight it is or by each leg of the join
+    /// it is (`joins`), its tiling the lowering's, not the weight's. A
+    /// weight stating its own dtype, which it holds whatever is stored, is
+    /// left out, as [`Program::stored_precisions`] leaves it.
+    #[must_use]
+    pub fn artifact_precisions(
+        &self,
+        formats: &BTreeMap<String, Dtype>,
+        joins: &[crate::Join],
+    ) -> BTreeMap<String, crate::Precision> {
+        let mut held = BTreeMap::new();
+        for (object, dtype) in formats {
+            let dtype = match dtype {
+                Dtype::U4g64tiled => Dtype::U4g64,
+                other => *other,
+            };
+            let legs = joins
+                .iter()
+                .find(|j| j.name == *object)
+                .map_or_else(|| vec![object.clone()], |j| j.legs.clone());
+            for leg in legs.into_iter().filter(|l| self.unstated.contains(l)) {
+                held.insert(leg, crate::Precision::of(dtype));
+            }
+        }
+        held
+    }
+
     /// The groups of parts the model serves one of at most
     /// (`model(..., exclusive = [...])`), each in its declared order: a
     /// model's drafters, say.

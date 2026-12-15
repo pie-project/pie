@@ -492,6 +492,9 @@ pub fn run(args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> 
             )
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     }
+    for (name, plane_of) in planes_of(&trace) {
+        writer.plane_of(name, plane_of);
+    }
     if consume {
         eprintln!(
             "import: consuming the source as it is read; the source files will not survive this run"
@@ -792,6 +795,9 @@ fn overlay_onto_artifact(
                     group.tiled,
                 )
                 .map_err(|err| anyhow!("cannot append to the artifact: {err}"))?;
+        }
+        for (name, plane_of) in planes_of(&trace) {
+            writer.plane_of(name, plane_of);
         }
         let written = write_artifact(
             &mut writer,
@@ -1874,6 +1880,36 @@ struct Group {
     object: String,
     planes: Vec<String>,
     tiled: bool,
+}
+
+/// What each plane the trace reads stands for in its weight: the param's
+/// format by its dtype's spelling, and the plane's role in it. A companion
+/// plane a trace also reads as a param of its own keeps its role.
+fn planes_of(
+    trace: &runtime::engine::load::Trace,
+) -> BTreeMap<String, ztensor::format::plane_of::PlaneOf> {
+    use ztensor::format::plane_of::{PlaneOf, Role};
+    let mut planes = BTreeMap::new();
+    let of = |param: &poem::Param, role| PlaneOf {
+        format: param.dtype.spelling().to_string(),
+        role,
+    };
+    for param in &trace.params {
+        for (name, role) in [
+            (poem::scales_name(&param.name), Role::Scales),
+            (poem::biases_name(&param.name), Role::Biases),
+            (poem::global_scales_name(&param.name), Role::GlobalScales),
+            (poem::input_scales_name(&param.name), Role::InputScales),
+        ] {
+            planes.insert(name, of(param, role));
+        }
+    }
+    for param in &trace.params {
+        planes
+            .entry(param.name.clone())
+            .or_insert_with(|| of(param, Role::Codes));
+    }
+    planes
 }
 
 fn groups_of(plan: &LoadPlan, trace: &runtime::engine::load::Trace) -> Result<Vec<Group>> {

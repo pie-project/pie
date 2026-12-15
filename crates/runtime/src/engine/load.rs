@@ -224,6 +224,13 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
             "{path:?} names no model package; import the checkpoint again with this build"
         ));
     }
+    if let Some(stem) = stamp.package.strip_suffix(".poem") {
+        return Err(anyhow!(
+            "{path:?} was imported to a target of the model entry `{}`: serve it by that \
+             entry, as stored (`[model] spec = \"{stem}\"`)",
+            stamp.package
+        ));
+    }
     let package = crate::catalog::package(&stamp.package).ok_or_else(|| {
         anyhow!(
             "{path:?} was imported with the package `{}`, which this build's catalog does not \

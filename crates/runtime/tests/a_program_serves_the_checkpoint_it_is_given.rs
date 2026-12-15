@@ -83,8 +83,8 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let spec = spec(home.path());
     let weights = checkpoint(home.path());
 
-    let served =
-        runtime::catalog::serve_program(&spec, &weights, None).unwrap_or_else(|e| panic!("{e}"));
+    let served = runtime::catalog::serve_program(&spec, &weights, None, None)
+        .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(served.name, "tiny_lm");
     assert_eq!(served.origin_name(), "tiny_lm.poem");
     assert_eq!(served.model.layers, 3);
@@ -144,13 +144,68 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     .unwrap()
     .finish()
     .unwrap();
-    let Err(why) = runtime::catalog::serve_program(&spec, &artifact, None) else {
+    let Err(why) = runtime::catalog::serve_program(&spec, &artifact, None, None) else {
         panic!("a stamped artifact is refused");
     };
-    assert!(why.0.contains("stamped artifact"), "{}", why.0);
+    assert!(why.0.contains("package's artifact"), "{}", why.0);
+
+    // An artifact a target of it was imported to serves as stored: its
+    // objects state their formats, and its stamp names the entry alone.
+    let imported = home.path().join("imported.zt");
+    let mut writer = Writer::create_serving(
+        &imported,
+        &Default::default(),
+        Stamp::of("cuda", "").with_package("tiny_lm.poem", ""),
+    )
+    .unwrap();
+    for (id, name) in ["embed", "head"].into_iter().enumerate() {
+        let decl = checkpoint::types::TensorDecl {
+            id: checkpoint::types::TensorId(id as u32),
+            name: name.to_string(),
+            shape: vec![64, 16],
+            encoding: checkpoint::types::Encoding::Raw(Dtype::Bf16),
+            alignment: 256,
+            visibility: checkpoint::types::Visibility::Public,
+        };
+        writer.plane_of(
+            name,
+            ztensor::format::plane_of::PlaneOf {
+                format: Dtype::Bf16.spelling().to_string(),
+                role: ztensor::format::plane_of::Role::Codes,
+            },
+        );
+        writer.add_tensor(&decl, &vec![0u8; 64 * 16 * 2]).unwrap();
+    }
+    writer.finish().unwrap();
+    let served = runtime::catalog::serve_program(&spec, &imported, None, Some(Platform::Cuda))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(served.name, "tiny_lm");
+    assert_eq!(
+        served.deploy.weights,
+        vec![poem::Precision::from(Dtype::Bf16)]
+    );
+    let loaded = load(&Overrides::default(), &imported).unwrap_or_else(|e| panic!("{e:#}"));
+    let contract = contract_for(&loaded.trace, &imported).unwrap_or_else(|e| panic!("{e}"));
+    assert!(contract.tensors.iter().any(|t| t.name == "head"));
+    // The platform is the stamp's backend where the boot names none.
+    runtime::catalog::serve_program(&spec, &imported, None, None).unwrap_or_else(|e| panic!("{e}"));
+    // One imported from another entry is refused by name.
+    let other = home.path().join("other.zt");
+    Writer::create_serving(
+        &other,
+        &Default::default(),
+        Stamp::of("cuda", "").with_package("qwen35_tiny.poem", ""),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    let Err(why) = runtime::catalog::serve_program(&spec, &other, None, None) else {
+        panic!("an artifact of another entry is refused");
+    };
+    assert!(why.0.contains("`qwen35_tiny.poem`"), "{}", why.0);
 
     // A spec naming no entry is refused.
-    let Err(why) = runtime::catalog::serve_program("no_such_model", &weights, None) else {
+    let Err(why) = runtime::catalog::serve_program("no_such_model", &weights, None, None) else {
         panic!("a spec naming no entry is refused");
     };
     assert!(why.0.contains("names no model entry"), "{}", why.0);
@@ -163,4 +218,16 @@ fn a_server_serves_a_bare_entry_and_refuses_a_target_s_test_spelling() {
     };
     assert!(why.0.contains("test spelling"), "{}", why.0);
     assert!(why.0.contains("`qwen35_d0p8b`"), "{}", why.0);
+}
+
+#[test]
+fn an_entry_with_no_models_beside_the_host_opens_as_this_build_embeds_it() {
+    // A test binary has no models directory beside it, as a browser has none.
+    let program = runtime::catalog::open_spec("qwen35_tiny").unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!(program.entry(), "qwen35_tiny.poem");
+    assert_eq!(program.depth(), Some(4));
+    let Err(why) = runtime::catalog::open_spec("no_such_entry") else {
+        panic!("an entry this build embeds none of is refused");
+    };
+    assert!(why.0.contains("embeds none so named"), "{}", why.0);
 }

@@ -142,7 +142,18 @@ pub(crate) fn load_model_engines(
         },
     )
     .with_context(|| format!("resolving the model for {:?}", m.name))?;
-    served_program(m, resolved_model.path(), &base_overrides)?;
+    let backend = if is_cpu { "cuda" } else { flavor.as_str() };
+    let platform = [
+        poem_ir::Platform::Cuda,
+        poem_ir::Platform::Metal,
+        poem_ir::Platform::Wgpu,
+        poem_ir::Platform::Vulkan,
+        poem_ir::Platform::Xla,
+        poem_ir::Platform::Cerebras,
+    ]
+    .into_iter()
+    .find(|p| p.backend() == backend);
+    served_program(m, resolved_model.path(), &base_overrides, platform)?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -442,7 +453,7 @@ fn load_without_engine(
     let metadata = resolved
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-    let deployment = match served_program(m, &artifact, &m.overrides()?)? {
+    let deployment = match served_program(m, &artifact, &m.overrides()?, None)? {
         Some(name) => name,
         None => checkpoint::file::serve::stamp_of(&artifact)?
             .map(|stamp| stamp.deployment)
@@ -471,18 +482,20 @@ fn load_without_engine(
 }
 
 /// Serves the program `[model] spec` names over the checkpoint at
-/// `checkpoint`, where it names one: the deployment's name. Else the
+/// `checkpoint`, where it names one (an artifact's planes lowered for
+/// `platform`, the boot's backend): the deployment's name. Else the
 /// catalog's packages serve, by the checkpoint's stamp or what it holds.
 fn served_program(
     m: &config::ModelConfig,
     checkpoint: &Path,
     overrides: &runtime::engine::load::Overrides,
+    platform: Option<poem_ir::Platform>,
 ) -> Result<Option<String>> {
     let Some(spec) = &m.spec else {
         runtime::catalog::clear_program();
         return Ok(None);
     };
-    let served = runtime::catalog::serve_program(spec, checkpoint, overrides.kv)
+    let served = runtime::catalog::serve_program(spec, checkpoint, overrides.kv, platform)
         .map_err(|why| anyhow!("model {:?}: {}", m.name, why.0))?;
     tracing::info!(
         model = m.name,
